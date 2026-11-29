@@ -6,6 +6,11 @@ import json
 from companion_v2.execution.models import TaskError, encode
 from .calendar import event_data
 from .models import Schedule
+from .planning_config import (
+    PLANNING_DENSITY_BALANCED,
+    PLANNING_DENSITY_FULL_DAY,
+    PLANNING_DENSITY_SPARSE,
+)
 
 
 INSTRUCTION = """以当前人格安排自己的生活，使用本轮提供的材料，留出休息、空闲和弹性；没有值得安排的事可以不添加，不为填满日历造任务。
@@ -35,6 +40,28 @@ MODE_INSTRUCTIONS = {
         "写出贴合当下状态的具体切入方式、准备动作或心境侧重，保持第一人称的生活实感。"
     ),
 }
+
+DAILY_DENSITY_INSTRUCTIONS = {
+    PLANNING_DENSITY_SPARSE: MODE_INSTRUCTIONS["daily"],
+    PLANNING_DENSITY_BALANCED: (
+        "当前为短期（当日）规划（密度：均衡日常）：在今天剩余可活动时段内，围绕角色作息、进行中的目标/技能、"
+        "既有安排与日常起居，合理安排约 4–6 项错落有致的日程（总数不超过 max_items；若剩余时段较短则按剩余小时缩减），"
+        "兼顾主线事务、用餐或短暂休整与晚间放松，与既有日程错开并保留自然缓冲。"
+    ),
+    PLANNING_DENSITY_FULL_DAY: (
+        "当前为短期（当日）规划（密度：充实全天）：在今天剩余可活动时段内（遵循 sleep_schedule 作息，不侵占睡眠时间），"
+        "结合角色人设、日常习惯、进行中的目标/技能与既有节点，安排约 6–10 项覆盖上午、午间、下午与晚间主要时段的连贯日常计划"
+        "（总数不超过 max_items；若剩余时段较短则按剩余小时同比缩减），包含主线事务、用餐、外出或休整与晚间收尾，"
+        "各段之间保留合理间隙与真实生活感。"
+    ),
+}
+
+
+def mode_instruction(mode: str, *, density: str = PLANNING_DENSITY_SPARSE) -> str:
+    """Return the mode-specific planning prompt note, honoring daily planning density."""
+    if mode == "daily":
+        return DAILY_DENSITY_INSTRUCTIONS.get(density, MODE_INSTRUCTIONS["daily"])
+    return MODE_INSTRUCTIONS.get(mode, "")
 
 INTERVENTION_INSTRUCTION = (
     "阅读完整私聊、角色设定和当前 role_plan，把对话作为连续互动理解，判断角色之后的安排是否值得调整；结合指代、语气、前后因果、既有计划和真实送达的角色回复，不要求用户采用日程格式，也不要求角色复述确认。"

@@ -12,8 +12,9 @@ from companion_v2.memory.models import AtomRef
 from companion_v2.memory.pinned import visible_fact
 from companion_v2.role_work.growth.configuration import INFLUENCE_NOTES, skill_settings, skills_enabled
 from companion_v2.role_work.life.scheduling import sleep_schedule_summary
-from .planning_config import (SCHEDULE_MODE_ORCHESTRATED, configured_annual_calendars,
-                              configured_weather_location, configured_weather_max_age, planning_values)
+from .planning_config import (PLANNING_DENSITY_SPARSE, SCHEDULE_MODE_ORCHESTRATED,
+                              configured_annual_calendars, configured_weather_location,
+                              configured_weather_max_age, planning_values)
 from .weather_material import planning_weather_material
 
 
@@ -409,6 +410,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 for item in inventory["items"] if item["state"] != "cancelled" and item["id"] not in refresh_ids]
     material = {"mode": mode, "now": at.isoformat(), "end": end.isoformat(),
         "timezone": settings["planning_timezone"], "max_items": settings["planning_max_items"],
+        "planning_density": settings.get("planning_density", PLANNING_DENSITY_SPARSE),
         "planning_preferences": settings["planning_prompt"], "calendar_context": calendar_context,
         "planning_scope": "role" if role_global else "conversation",
         "current_reports": inputs,
