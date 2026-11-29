@@ -59,11 +59,16 @@ class RelationshipContext:
             "basis": "subjective_relationship_interpretation",
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
-    def capture(self, context: TaskContext, at: datetime) -> dict:
+    def capture(self, context: TaskContext, at: datetime, *,
+                limit: int = MAX_MEMORIES, max_chars: int = MAX_PAYLOAD_CHARS) -> dict:
         snapshot = {"version": SNAPSHOT_VERSION, "context_key": context.key,
                     "state": "ready", "references": [], "truncated": False, "reason": None}
         if not self._private_audience(context):
             return {**snapshot, "state": "unavailable", "reason": "relationship_private_audience_required"}
+        item_limit = max(0, min(MAX_MEMORIES, int(limit)))
+        char_limit = max(0, min(MAX_PAYLOAD_CHARS, int(max_chars)))
+        if item_limit == 0 or char_limit == 0:
+            return snapshot
         result = self.service.adopted_for_relationship(
             actor=context.actor, scope=context.scope, limit=SCAN_LIMIT, observed_at=at)
         if not result.is_success:
@@ -77,7 +82,7 @@ class RelationshipContext:
             if not self._in_scope(memory, context):
                 continue
             size = len(self._payload(memory))
-            if len(snapshot["references"]) == MAX_MEMORIES or used_chars + size > MAX_PAYLOAD_CHARS:
+            if len(snapshot["references"]) >= item_limit or used_chars + size > char_limit:
                 snapshot["truncated"] = True
                 continue
             snapshot["references"].append({"memory_id": memory.memory_id, "revision": memory.revision})
