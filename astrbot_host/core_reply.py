@@ -7,12 +7,15 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import is_dataclass
 from inspect import isawaitable
 import json
+import logging
 import time
 from typing import Any
 
 from companion_v2.execution.models import TaskContext, TaskError, encode, require
 from companion_v2.foundation.outcome import Outcome
 
+
+logger = logging.getLogger(__name__)
 
 CORE_REPLY_CONTEXT_EXTRA = "_companion_v2_core_reply_context"
 # Pre-send verification rejections that intentionally silence an outbound reply
@@ -203,6 +206,45 @@ def _watch_delivery_turn_end(event: Any, state: dict) -> None:
     task.add_done_callback(delivery_net_done)
 
 
+def private_reply_interrupted(state):
+    signal = state.get("_private_input_signal")
+    if signal is None or not signal.is_set():
+        return False
+    if not state.get("reply_interrupted"):
+        state["reply_interrupted"] = True
+        logger.info("[CompanionV2] 新私聊消息中断未发送的回复分段 event_ref=%s confirmed=%s",
+                    state["prepared"].get("event_ref"), state["send_returns"])
+    return True
+
+
+def keep_confirmed_interrupted_reply(event, run_context, response):
+    """Keep the assistant history consistent with its confirmed partial reply."""
+    state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    original = getattr(response, "completion_text", None)
+    messages = getattr(run_context, "messages", None)
+    if not (isinstance(state, dict) and state.get("reply_interrupted")
+            and original and messages and getattr(response, "role", None) == "assistant"):
+        return
+    message = messages[-1]
+    if getattr(message, "role", None) != "assistant" or getattr(message, "tool_calls", None):
+        return
+    confirmed = "\n".join(state.get("_confirmed_reply_texts") or ())
+    body = message.content
+    if body == original:
+        message.content = confirmed
+    elif isinstance(body, list):
+        from astrbot.core.agent.message import TextPart
+
+        if "".join(part.text for part in body if isinstance(part, TextPart)) != original:
+            return
+        message.content = [part for part in body if not isinstance(part, TextPart)]
+        if confirmed:
+            message.content.append(TextPart(text=confirmed))
+    else:
+        return
+    response.completion_text = confirmed
+
+
 def prepare_core_reply_event(
     event: Any,
     prepared: Any,
@@ -260,6 +302,19 @@ def prepare_core_reply_event(
                     return None
                 raise
 
+        def arm_private_reply_interrupt() -> None:
+            if "_private_input_signal" in state:
+                return
+            prepared = state["prepared"]
+            runtime = getattr(state.get("application"), "runtime", None)
+            if runtime is None or not isinstance(prepared, Mapping) or prepared.get("channel") != "private":
+                return
+            scope = getattr(prepared.get("context"), "scope", None)
+            if scope is not None:
+                from companion_v2.conversation.native_turns import watch_private_window_input
+
+                state["_private_input_signal"] = watch_private_window_input(runtime, scope)
+
         async def guarded_send(message: Any, *args: Any, **kwargs: Any) -> Any:
             if getattr(message, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
                 return await state["_original_send"](message, *args, **kwargs)
@@ -289,6 +344,8 @@ def prepare_core_reply_event(
                         pass
                 return send_result
             if state.get("silent_suppressed") or state.get("group_participation", {}).get("mode") == "skip":
+                return None
+            if private_reply_interrupted(state):
                 return None
             if state["send_unknown"]:
                 raise TaskError("core_reply_delivery_unknown", "the platform send outcome is unknown; do not replay this reply")
@@ -344,6 +401,8 @@ def prepare_core_reply_event(
                     state["_qq_last_send_had_record"] = had_record
 
             for part in outbound_parts:
+                if private_reply_interrupted(state):
+                    break
                 # A repeat right after an accepted body is the same delivery twice.
                 # Only this guarded native loop is compared: send_streaming paths
                 # that do not re-enter it (native streaming bubbles) are not seen.
@@ -362,6 +421,10 @@ def prepare_core_reply_event(
                 except BaseException:
                     release_pending_voice_claim(event)
                     raise
+                if private_reply_interrupted(state):
+                    release_pending_voice_claim(event)
+                    break
+                arm_private_reply_interrupt()
                 state["send_attempts"] += 1
                 notify_delivery("started")
                 from .core_reply_behavior import observe_core_behavior_delivery
@@ -400,7 +463,9 @@ def prepare_core_reply_event(
             # accepted by the platform.  Retrieve the optional image only now,
             # then deliver it as its own native message so retrieval latency
             # cannot delay the final text segment.
-            if any(sent_core_text(part).strip() for part in outbound_parts):
+            signal = state.get("_private_input_signal")
+            if ((signal is None or not signal.is_set())
+                    and any(sent_core_text(part).strip() for part in outbound_parts)):
                 from .core_reply_reaction_delivery import prepare_deferred_core_reaction_image
                 attachment = await prepare_deferred_core_reaction_image(
                     event, authorize=authorize_delivery)
@@ -417,6 +482,10 @@ def prepare_core_reply_event(
                     except BaseException:
                         release_pending_voice_claim(event)
                         raise
+                    if private_reply_interrupted(state):
+                        release_pending_voice_claim(event)
+                        return result
+                    arm_private_reply_interrupt()
                     state["send_attempts"] += 1
                     notify_delivery("started")
                     from .core_reply_behavior import observe_core_behavior_delivery
@@ -457,6 +526,8 @@ def prepare_core_reply_event(
                 finish_core_reply_presence(event, force=True)
 
         def notify_sent(text: str) -> None:
+            if text and "_private_input_signal" in state:
+                state.setdefault("_confirmed_reply_texts", []).append(text)
             callback = state.get("on_sent")
             if callback is not None and text:
                 try:
@@ -578,6 +649,9 @@ def prepare_core_reply_event(
     state.pop("_text_presentation_removed", None)
     state.pop("_prepared_decoration", None)
     state.pop("_deferred_t2i", None)
+    state.pop("_private_input_signal", None)
+    state.pop("_confirmed_reply_texts", None)
+    state.pop("reply_interrupted", None)
     old_task, old_callback = state.pop("_presence_owner_task", None), state.pop("_presence_task_done", None)
     if old_task is not None and old_callback is not None:
         old_task.remove_done_callback(old_callback)

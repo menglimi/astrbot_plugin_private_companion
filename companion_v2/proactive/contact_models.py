@@ -3,11 +3,18 @@
 from dataclasses import dataclass
 from datetime import datetime
 
+from companion_v2.conversation.native_turns import private_window_input_after
 from companion_v2.execution.models import TaskContext
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 
 from .configuration import PURPOSES
 from .models import Thought, ThoughtKind
+
+
+def contact_window_input_changed(runtime, context, draft):
+    checked_at = draft.get("input_checked_at") or draft.get("opened_at")
+    return bool(checked_at and draft.get("administrator_test") is not True
+                and private_window_input_after(runtime, context.scope, datetime.fromisoformat(checked_at)))
 
 
 @dataclass(frozen=True)

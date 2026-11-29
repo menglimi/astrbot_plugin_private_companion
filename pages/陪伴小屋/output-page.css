@@ -482,6 +482,10 @@
 .output-album-copy:hover{border-color:var(--t-accent);color:var(--t-accent-ink)}
 .output-album-specs{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.45;overflow-wrap:anywhere}
 .output-album-outfit-context{color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.5;overflow-wrap:anywhere}
+.output-album-prompt{font-size:var(--fs-tiny);min-width:0;color:var(--t-text)}
+.output-album-prompt summary{cursor:pointer}
+.output-album-prompt pre{margin:var(--sp-1) 0;max-height:min(10rem,25vh);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.output-album-prompt p{margin:var(--sp-1) 0 0}
 .output-album-lightbox-foot-actions{display:flex;align-items:center;gap:var(--sp-2);flex:none}
 .output-album-download{display:inline-flex;align-items:center;gap:6px;text-decoration:none;white-space:nowrap}
 @media(max-width:760px){.output-album-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.output-album-lightbox{padding:var(--sp-2)}.output-album-lightbox-stage{grid-template-columns:minmax(0,1fr);padding:var(--sp-2)}.output-album-nav{display:none}.output-album-lightbox-foot{padding:var(--sp-2)}.output-album-lightbox-foot-actions{width:100%}.output-album-download{width:100%;justify-content:center}}

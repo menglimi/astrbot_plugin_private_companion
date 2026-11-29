@@ -10,6 +10,7 @@ from companion_v2.conversation.media.output_settings import (effective_settings,
                                                              is_rule_image_request, prompt_instruction)
 from companion_v2.execution.models import TaskError
 from companion_v2.references.prompts import (
+    DAILY_OUTFIT_REFERENCE_INSTRUCTION,
     IMAGE_REFERENCE_INSTRUCTION,
     TEXT_WARDROBE_INSTRUCTION,
     text_wardrobe_material,
@@ -330,6 +331,8 @@ def inject_core_image_prompt(session, request, offered, values):
                         route_guidance = _identity_reference_guidance(material, reference_limit)
                         if route_guidance:
                             instruction += "\n" + route_guidance
+                        if material.get("daily_outfit_photo"):
+                            instruction += "\n" + DAILY_OUTFIT_REFERENCE_INSTRUCTION
                 else:
                     text_only = text_wardrobe_material(material)
                     if text_only is not None:

@@ -145,6 +145,28 @@ class ProactiveReactionTests(NativeImageFixture, ContactFixture, unittest.Isolat
         history = app.background_history.recent(self.contact_context()).unwrap()
         self.assertEqual([part["text"] for part in history], ["", "我在这里。"])
 
+    async def test_automatic_image_gate_explains_disabled_switch_without_blocking_text(self):
+        app = await self.enabled_reactions(proactive=False)
+        context = self.contact_context()
+        self.settings(app, {"automatic_enabled": True}).unwrap()
+        app.contact_schedule.validate_origin = Mock()
+        opportunity = self.opportunity("text-while-image-off")
+
+        async def respond(envelope):
+            self.assertNotIn("image_prompt", envelope.original.user_instruction)
+            return answered('{"decision":"send","text":"窗台上的光很柔。"}')
+
+        self.model_behavior = respond
+        task = (await app.proactive.contact(context, opportunity, (self.intent(opportunity),),
+            role_instruction="原角色", selection_seed="disabled-image", automatic_origin={
+                "batch_id": "image-off-batch", "role_hash": digest("原角色"),
+            })).unwrap().task
+        await self.delivery_state(app, task.task_id, "delivered")
+        status = app.proactive.observe(context, task.task_id).unwrap()
+        self.assertEqual(status["stage_metrics"]["image_generation"],
+                         {"state": "skipped", "code": "proactive_image_disabled"})
+        self.assertEqual([message.text for message in self.sent], ["窗台上的光很柔。"])
+
     async def test_new_image_uses_the_generation_route_only_after_persona_approval(self):
         registry = self.create_image_port(self.root.parent / "proactive-image-native", self.clock.now)
         context = self.contact_context()

@@ -1758,6 +1758,13 @@ class AstrBotMultiController:
             return None
         return find_persona_mapping(self.settings.personas, target.bot_id, persona_id)
 
+    def observe_private_window_input(self, event, target):
+        from companion_v2.conversation.native_turns import note_private_window_input
+
+        if self.runtime is not None and event_peer_id(event) != target.account_id:
+            window = (target.platform_id, target.account_id, target.bot_id, event_session_id(event))
+            note_private_window_input(self.runtime, window, self.now())
+
     def claims(self, event):
         from .recalls import is_notice_event
         if is_notice_event(event):

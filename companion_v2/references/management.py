@@ -101,10 +101,10 @@ class _DailyOutfitDescriptor:
 
 class _DailyOutfitAlbumItem:
     __slots__ = ("image_id", "created_at", "action", "descriptor", "content",
-                 "local_date", "weather", "activities")
+                 "local_date", "weather", "activities", "generation_prompt")
 
     def __init__(self, *, image_id: str, created_at: str, action: str, descriptor, content: bytes,
-                 local_date: str = "", weather=None, activities=()):
+                 local_date: str = "", weather=None, activities=(), generation_prompt=None):
         self.image_id = image_id
         self.created_at = created_at
         self.action = action
@@ -113,6 +113,7 @@ class _DailyOutfitAlbumItem:
         self.local_date = local_date
         self.weather = weather
         self.activities = list(activities or ())
+        self.generation_prompt = generation_prompt
 
 
 def _build_daily_outfit_album_item(loaded: dict) -> _DailyOutfitAlbumItem:
@@ -145,6 +146,7 @@ def _build_daily_outfit_album_item(loaded: dict) -> _DailyOutfitAlbumItem:
         local_date=loaded.get("local_date") or "",
         weather=loaded.get("weather"),
         activities=loaded.get("activities") or (),
+        generation_prompt=loaded.get("generation_prompt"),
     )
 
 
@@ -957,6 +959,9 @@ class ReferenceMaterialManagement:
         activities = getattr(item, "activities", None)
         if isinstance(activities, list) and activities:
             response["activities"] = list(activities)
+        generation_prompt = getattr(item, "generation_prompt", None)
+        if isinstance(generation_prompt, dict):
+            response["generation_prompt"] = generation_prompt
         return response
 
     @staticmethod

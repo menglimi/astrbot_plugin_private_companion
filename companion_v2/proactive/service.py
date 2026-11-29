@@ -6,7 +6,7 @@ current persona; interrupted model work is never silently replayed.
 
 import asyncio
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import json
 import logging
 import re
@@ -46,9 +46,11 @@ from companion_v2.storage.models import OperationState
 from companion_v2.system_prompts.context import SystemPromptContext
 from companion_v2.storage.repositories import OperationRepository
 
+from companion_v2.conversation.native_turns import private_window_input_after
+
 from .configuration import GROUP
 from .budget import DIAGNOSTIC_TASK_PREFIX, ContactBudget, local_day_start
-from .contact_models import ContactIntent, ContactJob
+from .contact_models import ContactIntent, ContactJob, contact_window_input_changed
 from .generated_images import DIAGNOSTIC_PROMPT, ProactiveImages
 from .inspirations import ProactiveInspirations
 from .persona_judge import (KIND as JUDGE_KIND, PersonaJudge, JudgeVerdict, exempt_purposes, judge_output,
@@ -158,7 +160,7 @@ class ProactiveContacts:
         # contact exactly as it was, and a memory failure never withholds a
         # message the user may be waiting for.
         self.memory_context = None
-        self.role_state = self.life_context = None
+        self.role_state = self.life_context = self.calendar = None
         self.expression_context = self.expression_review = None
         self.persona_judge = PersonaJudge(self.runtime)
         self._pending, self._plan_results, self._invocations = {}, {}, set()
@@ -300,6 +302,29 @@ class ProactiveContacts:
             return configured_annual_calendars(values.get("planning_annual_calendars") or "")
         except Exception:
             return ()
+
+    def _invitation_schedule(self, context, at, timezone_name):
+        if self.calendar is None:
+            return None
+        zone = ZoneInfo(timezone_name)
+        local_date = at.astimezone(zone).date()
+        start = datetime.combine(local_date, time.min, tzinfo=zone)
+        end = datetime.combine(local_date + timedelta(days=1), time.min, tzinfo=zone)
+        try:
+            result = self.calendar.occurrences(context, start=start, end=end, kinds=("role_plan",))
+        except TaskError:
+            return None
+        items = [item for item in result["items"] if item["state"] == "accepted"]
+        now = stamp(at)
+        relevant = sorted(items, key=lambda item: (item["end"] <= now, item["start"]))[:6]
+        return {
+            "date": local_date.isoformat(),
+            "partial": result["partial"] or len(items) > len(relevant),
+            "items": [{"title": item["title"][:120], "detail": item["detail"][:160],
+                       **{key: datetime.fromisoformat(item[key]).astimezone(zone).isoformat(timespec="minutes")
+                          for key in ("start", "end")}}
+                      for item in relevant],
+        }
 
     def _recent_life_summary(self, context, at):
         if self.life_context is None:
@@ -465,6 +490,11 @@ class ProactiveContacts:
         if marker_purpose is not None and marker_purpose != purpose:
             return {key: value for key, value in origin.items() if key != "relationship_event"}
         return origin
+
+    def _require_current_input(self, job):
+        if not job.administrator_test and private_window_input_after(
+                self.runtime, job.context.scope, job.intent.thought.evidence.captured_at):
+            raise TaskError("contact_conversation_changed", "new private input superseded the contact draft")
 
     def _continuity(self, context, history, interaction, origin, at, *, last_reply=None,
                     dialogue_history=None, diagnostic_origin=None, diagnostic_role_instruction=None):
@@ -897,6 +927,7 @@ class ProactiveContacts:
                 or job.context != spec.context or spec.not_before != job.intent.thought.opportunity.opened_at
                 or spec.deadline_at != (job.deadline_at or job.intent.thought.opportunity.expires_at)):
             raise TaskError("contact_request_unavailable", "original contact inputs are no longer held")
+        self._require_current_input(job)
         preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
                                    contact_id="contact-" + digest(spec.task_id),
                                    administrator_test=job.administrator_test)
@@ -916,6 +947,7 @@ class ProactiveContacts:
                 or spec.not_before != job.intent.thought.opportunity.opened_at
                 or spec.deadline_at != (job.deadline_at or job.intent.thought.opportunity.expires_at)):
             raise TaskError("contact_plan_unavailable", "original planning inputs are no longer held")
+        self._require_current_input(job)
         self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
                      administrator_test=job.administrator_test)
         self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
@@ -988,12 +1020,14 @@ class ProactiveContacts:
             last_reply = self.history.latest_reply(job.context, at,
                 within_minutes=preferences.values["dedup_last_message_window_minutes"], action=GROUP)
         memory = () if job.administrator_test else self._memory_materials(job, records)
+        invitation_schedule = (self._invitation_schedule(job.context, at, preferences.values["quiet_timezone"])
+                               if job.intent.purpose == "invitation" and not job.administrator_test else None)
         base = request_for(job, records, preferences, history, last_reply=last_reply,
             dialogue=dialogue, memory=memory,
             rhythm_snapshot=None if job.administrator_test else self.budget.rhythm_snapshot(job.context, preferences, at),
             role_state=None if job.administrator_test else role_state_for_prompt(
                 self._role_state_summary(job.context, at), job.intent.purpose),
-            annual_calendars=self._annual_calendars(job.context))
+            invitation_schedule=invitation_schedule, annual_calendars=self._annual_calendars(job.context))
         request = plan_request_for(base, job, records, prompt_overrides=prompt_overrides,
                                    history_count=history_count)
         fits, detail = self._contact_request_fits(run, request)
@@ -1001,6 +1035,7 @@ class ProactiveContacts:
             if detail["limit_code"] == "host_model_limit_output":
                 self._contact_profile_failure(run, detail)
             base = request_for(job, records, preferences, (), last_reply=None, dialogue=(), memory=(),
+                               invitation_schedule=invitation_schedule,
                                annual_calendars=self._annual_calendars(job.context))
             request = plan_request_for(base, job, records, prompt_overrides=prompt_overrides,
                                        history_count=history_count)
@@ -1047,15 +1082,18 @@ class ProactiveContacts:
             reactions_available = False
         if job.diagnostic_generated_image:
             reactions_available = False
-            if not self.delivery.sender.supports_images:
-                raise TaskError("proactive_image_route_unavailable", "the active delivery route does not support images")
-        generated_images_available = (
-            self.delivery.sender.supports_images
-            and outfit_event is None
-            and (not job.administrator_test or job.diagnostic_generated_image)
-            and self.images.available(job.context, self.tasks.now(), job.request_hash,
-                                      diagnostic=job.diagnostic_generated_image)
-        )
+        image_preflight = None
+        generated_images_available = False
+        if outfit_event is None and (not job.administrator_test or job.diagnostic_generated_image):
+            try:
+                if not self.delivery.sender.supports_images:
+                    raise TaskError("proactive_image_route_unavailable", "the active delivery route does not support images")
+                self.images.check(job.context, at, job.request_hash, diagnostic=job.diagnostic_generated_image)
+                generated_images_available = True
+            except TaskError as error:
+                if job.diagnostic_generated_image:
+                    raise
+                image_preflight = {"state": "skipped", "code": error.code}
         try:
             voice_available = self._voice_available(job.context, preferences, at)
             poke_available = self._poke_available(job.context, preferences, at)
@@ -1131,6 +1169,8 @@ class ProactiveContacts:
             recent_life = (None if job.administrator_test
                            or (source_origin and any(k in source_origin for k in ("activity_event", "journal_event")))
                            else self._recent_life_summary(job.context, at))
+            invitation_schedule = (self._invitation_schedule(job.context, at, preferences.values["quiet_timezone"])
+                                   if job.intent.purpose == "invitation" and not job.administrator_test else None)
             request = request_for(job, records, preferences, history,
                 last_reply=last_reply, dialogue=dialogue,
                 reactions_available=reactions_available,
@@ -1138,7 +1178,8 @@ class ProactiveContacts:
                 voice_available=voice_available, poke_available=poke_available,
                 memory=memory_materials, expression=expression_materials,
                 rhythm_snapshot=rhythm_snapshot, role_state=role_state, recent_life=recent_life,
-                annual_calendars=self._annual_calendars(job.context), prompt_overrides=prompt_overrides)
+                invitation_schedule=invitation_schedule, annual_calendars=self._annual_calendars(job.context),
+                prompt_overrides=prompt_overrides)
             stable_extra = "\n".join(text for text in
                 (segmentation.instruction, presentation.instruction) if text)
             variable_extra = (news_presentation_instruction(segmentation)
@@ -1169,7 +1210,8 @@ class ProactiveContacts:
                     generated_images_available=generated_images_available,
                     voice_available=voice_available, poke_available=poke_available,
                     memory=(), expression=(), rhythm_snapshot=None,
-                    role_state=None, recent_life=None, prompt_overrides=prompt_overrides)
+                    role_state=None, recent_life=None, invitation_schedule=invitation_schedule,
+                    prompt_overrides=prompt_overrides)
                 if stable_extra:
                     compact = replace(compact, instruction=compact.instruction + "\n" + stable_extra)
                 if variable_extra:
@@ -1359,7 +1401,8 @@ class ProactiveContacts:
             # An image offer publishes original bytes, so it is never chosen before a
             # pending judgement: the judged payload stays body-only until it is allowed,
             # and the chosen reaction_intent is resolved once the judge approves it.
-            generated = generation = pending_image_prompt = None
+            generated = pending_image_prompt = None
+            generation = image_preflight
             image_prompt = DIAGNOSTIC_PROMPT if job.diagnostic_generated_image else decision_data.get("image_prompt")
             if body is not None and outfit_event is not None and judge_task is None:
                 generated = await self._outfit_attachment(job.context, outfit_event)
@@ -1373,6 +1416,8 @@ class ProactiveContacts:
                         job.request_hash, diagnostic=job.diagnostic_generated_image)
                     if job.diagnostic_generated_image and generated is None:
                         body, segments, skip_reason = None, (), generation["code"]
+            elif body is not None and generated_images_available:
+                generation = {"state": "skipped", "code": "proactive_image_no_prompt"}
             if body is not None and reaction_intent and reactions_available:
                 if judge_task is not None:
                     deferred_reaction_intent = reaction_intent
@@ -1397,6 +1442,7 @@ class ProactiveContacts:
                 "diagnostic_image": job.diagnostic_image_intent is not None,
                 "diagnostic_generated_image": job.diagnostic_generated_image,
                 "opened_at": job.intent.thought.opportunity.opened_at,
+                "input_checked_at": job.intent.thought.evidence.captured_at,
                 "expires_at": job.deadline_at or job.intent.thought.opportunity.expires_at,
                 "thought_id": job.intent.thought.thought_id, "feasible_count": job.feasible_count,
                 "thought_summary": job.intent.thought.summary,
@@ -1647,9 +1693,18 @@ class ProactiveContacts:
                             context=original.context, delivered_at=datetime.fromisoformat(delivered["delivered_at"]))
                 except Exception as error:
                     logger.warning("V2 proactive expression receipt unavailable: %s", type(error).__name__)
-            if original.sequence == len(parts) - 1 or self.tasks.now() >= deadline:
+            if (original.sequence == len(parts) - 1 or self.tasks.now() >= deadline
+                    or data.get("interrupted_at")):
                 return False
-            with self.runtime.transaction():
+            router = getattr(self.delivery, "private_account_router", None)
+            actual = router.actual_context(delivery_id) if router is not None else None
+            with self.runtime.transaction() as connection:
+                if (contact_window_input_changed(self.runtime, original.context, data)
+                        or (actual is not None and contact_window_input_changed(self.runtime, actual, data))):
+                    connection.execute("""UPDATE proactive_contacts
+                        SET record_json = json_set(record_json, '$.interrupted_at', ?)
+                        WHERE contact_id = ?""", (stamp(self.tasks.now()), original.source_ref))
+                    return False
                 previous_at, previous_text = None, ""
                 for sequence in range(len(parts)):
                     probe = self._part_request(original.source_ref, original.context, data, sequence, opened_at)
@@ -1685,7 +1740,9 @@ class ProactiveContacts:
         if type(limit) is not int or not 1 <= limit <= 32:
             raise ValueError("proactive delivery advancement must be bounded")
         rows = self.runtime.read_all("""SELECT d.delivery_id FROM background_deliveries d
+            JOIN proactive_contacts c ON c.contact_id = json_extract(d.request_json, '$.source_ref')
             WHERE d.owner = ? AND d.state = 'delivered'
+              AND json_extract(c.record_json, '$.interrupted_at') IS NULL
               AND julianday(json_extract(d.request_json, '$.deadline_at')) > julianday(?)
               AND COALESCE(json_extract(d.request_json, '$.sequence'), 0)
                     < COALESCE(json_extract(d.request_json, '$.part_count'), 1) - 1
@@ -1760,6 +1817,8 @@ class ProactiveContacts:
                         and saved.parameter_hash == digest([spec.request_ref, judge["signature"]])):
                     return True
             raise TaskError("contact_judge_unavailable", "draft already has a resolved judgement")
+        if contact_window_input_changed(self.runtime, spec.context, data):
+            raise TaskError("contact_conversation_changed", "new private input superseded the contact draft")
         return True
 
     async def _judge_generate(self, run):
@@ -1831,6 +1890,8 @@ class ProactiveContacts:
                  "dedup_instruction": dedup_instruction, "dedup_cutoff": dedup_cutoff,
                  "role_state": role_state_for_prompt(
                      self._role_state_summary(context, at), data["purpose"])}
+        if data["purpose"] == "invitation" and not data.get("administrator_test"):
+            entry["invitation_schedule"] = self._invitation_schedule(context, at, preferences.values["quiet_timezone"])
         completion = await self.gateway.generate(run, judge_request(entry))
         if completion.draft is None:
             raise ValueError("persona judgement requires a final decision")
@@ -2093,6 +2154,8 @@ class ProactiveContacts:
     @outcome
     def delivery_text(self, request, at):
         row, data, voice, poke, parts = self._draft(request, at)
+        if data.get("interrupted_at") or contact_window_input_changed(self.runtime, request.context, data):
+            raise TaskError("contact_conversation_changed", "new private input superseded the contact delivery")
         opened_at = datetime.fromisoformat(data["opened_at"])
         if (request.deadline_at != datetime.fromisoformat(data["expires_at"])
                 or request.not_before < opened_at or request.not_before >= request.deadline_at
@@ -2297,13 +2360,15 @@ class ProactiveContacts:
                 deadline = data.get("expires_at")
                 expired = deadline is not None and self.tasks.now() >= (
                     deadline if isinstance(deadline, datetime) else datetime.fromisoformat(deadline))
-                delivery_state = "partial" if expired else "pending"
+                delivery_state = "partial" if expired or data.get("interrupted_at") else "pending"
             elif all(state == "delivered" for state in states) and (not expected_parts or len(deliveries) == expected_parts):
                 delivery_state = "delivered"
             elif any(state in ("dispatched", "accepted", "unknown") for state in states):
                 delivery_state = next(state for state in reversed(states) if state in ("dispatched", "accepted", "unknown"))
             elif "pending" in states:
                 delivery_state = "pending"
+            elif "delivered" in states:
+                delivery_state = "partial"
             elif "failed" in states:
                 delivery_state = "failed"
             else:

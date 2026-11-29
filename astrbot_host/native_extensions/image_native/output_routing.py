@@ -731,8 +731,13 @@ class OnlineImageBackend:
                     image = await self._read(response)
             else:
                 raise NativeImageError("backend_result_unconfirmed")
+            if platform == "bailian":
+                saved_prompt = invocation.outfit_prompt_receipt(
+                    invocation.prompt, body["input"].get("negative_prompt", ""))
+            else:
+                saved_prompt = invocation.outfit_prompt_receipt(body["prompt"], "")
             return BackendResult((image,), receipt={"backend":"online_api", "endpoint_id":config["id"],
-                                                   "model":config["model"], "response_received":True})
+                                                   "model":config["model"], "response_received":True, **saved_prompt})
 
     async def _failure(self, response, secrets):
         """Classify one response into a definitive refusal or an unconfirmed one."""

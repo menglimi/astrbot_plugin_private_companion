@@ -29,6 +29,7 @@ from companion_v2.execution.models import TaskError, stamp
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeRef
 from companion_v2.qzone import life_publish
 from companion_v2.qzone.capability import PUBLISH_CONVERSATION_CHANGED
+from companion_v2.qzone.policy import life_publish_pause_reason
 from companion_v2.qzone.service import owner_key
 
 logger = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ CHECK_SECONDS = 900
 DRAFT_TIMEOUT_SECONDS = 120
 _QUIET_REASONS = frozenset({
     "host_not_running", "qzone_unavailable", "life_publish_disabled",
-    "publish_disabled", "qzone_disabled", "interval", "probability_miss",
+    "publish_disabled", "qzone_disabled", "interval", "probability_miss", "out_of_window",
 })
 _UNKNOWN_DELIVERY_CODES = frozenset({
     "qzone_delivery_unknown", "qzone_operation_unresolved",
@@ -58,6 +59,7 @@ _REASON_PRIORITY = {
     "retry_wait": 4,
     "probability_miss": 5,
     "interval": 5,
+    "out_of_window": 5,
     "life_publish_disabled": 6,
     "publish_disabled": 6,
     "qzone_disabled": 6,
@@ -128,7 +130,7 @@ class QzoneLifePublisher:
         results = []
         for context, _authorized in candidates:
             results.append(await self._tick_context(
-                session, application, service, context, at))
+                session, application, service, context, now or controller.now()))
         if len(results) == 1:
             return results[0]
         return min(results, key=lambda item: _REASON_PRIORITY.get(item.get("reason"), 99))
@@ -185,6 +187,14 @@ class QzoneLifePublisher:
         authorization_reason = self._publish_authorization_reason(service, context)
         if authorization_reason:
             return {"reason": authorization_reason}
+        image_at = self.controller.now()
+        try:
+            current_settings = application.qzone_settings.read(context, image_at)
+            pause = life_publish_pause_reason(current_settings, image_at)
+        except (TaskError, ValueError):
+            return {"reason": "qzone_settings_unavailable"}
+        if pause:
+            return {"reason": pause}
         op_key = life_publish.operation_key(owner, decision.day, at)
         images, source_refs = await self._prepare_images(application, context, plan, at=at, operation_key=op_key)
         if self._closed or getattr(application, "state", "") != "running":
@@ -198,7 +208,7 @@ class QzoneLifePublisher:
             result = await service.publish(
                 context, text=plan.text, topic=life_publish.TOPIC.value,
                 scene=life_publish.SCENE.value, confidence=0.82, topic_confirmed=True,
-                source_refs=source_refs, images=images, operation_key=op_key)
+                source_refs=source_refs, images=images, operation_key=op_key, automatic_life=True)
         except Exception as error:  # noqa: BLE001 - publish reports its own codes; log and space the retry
             code = getattr(error, "code", "qzone_publish_failed")
             reason_text = str(error) if isinstance(error, TaskError) and code == "qzone_action_blocked" else ""
@@ -214,6 +224,8 @@ class QzoneLifePublisher:
                 defer_interval=code not in _SHORT_RETRY_PUBLISH_CODES,
             )
             return {"reason": "publish_failed", "code": code}
+        if result.get("status") == "skipped":
+            return {"reason": result["reason"]}
         logger.info("[CompanionV2] 生活说说已发布 status=%s image_count=%s", result.get("status"), len(images))
         reply = {"reason": "published", "status": result.get("status"),
                  "operation_id": result.get("operation_id")}

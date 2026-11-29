@@ -12,14 +12,17 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 import json
+from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import digest, encode, stamp
 from companion_v2.storage.runtime import StorageRuntime
 
+from .configuration import DEFAULTS, parse_life_publish_active_hours
 from .topics import allowed_scenes, normalize_scene, normalize_topic, topic_spec, validate_confidence
 
 
 KIND = "qzone.runtime.v1"
+LOCAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
 COOLDOWN_STEPS = (12.0, 24.0, 24.0 * 7)
 FAILURE_MEMORY_SECONDS = 7 * 24 * 3600
 SIMILARITY_THRESHOLD = 8
@@ -114,6 +117,37 @@ def clear_failure(state):
         return state
     return replace(state, auth_block_until="", auth_failure_count=0, last_auth_failure_reason="",
                    last_auth_failure_source="", last_auth_status="ready")
+
+
+def local_day(at):
+    return at.astimezone(LOCAL_TIMEZONE).date().isoformat()
+
+
+def life_publish_pause_reason(settings, at):
+    if not settings.get("enabled"):
+        return "qzone_disabled"
+    if not settings.get("publish_enabled"):
+        return "publish_disabled"
+    if not settings.get("life_publish_enabled"):
+        return "life_publish_disabled"
+    key = "life_publish_active_hours"
+    start, end = parse_life_publish_active_hours(settings.get(key, DEFAULTS[key]))
+    local = at.astimezone(LOCAL_TIMEZONE)
+    minute = local.hour * 60 + local.minute
+    if start < end:
+        inside = start <= minute < end
+    else:
+        inside = minute >= start or minute < end
+    return "" if inside else "out_of_window"
+
+
+def life_publish_daily_limit_reached(state, settings, *, day):
+    try:
+        cap = max(1, int(settings.get("life_publish_max_daily") or 1))
+    except (TypeError, ValueError):
+        cap = 1
+    return (settings.get("daily_limits_enabled", True) and state.publish_day == day
+            and state.publish_count >= cap)
 
 
 def action_reason(state, settings, *, kind, at, day):

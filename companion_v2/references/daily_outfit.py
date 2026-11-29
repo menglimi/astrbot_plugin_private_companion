@@ -217,6 +217,7 @@ def load_daily_outfit_record(runtime, owner: str, image_id: str) -> dict | None:
         "width": width,
         "height": height,
         "size_bytes": len(content),
+        "generation_prompt": photo.get("generation_prompt"),
         "weather": photo.get("weather") if isinstance(photo.get("weather"), dict) else None,
         "activities": list(photo.get("activities")) if isinstance(photo.get("activities"), list) else [],
     }
@@ -280,7 +281,9 @@ class DailyOutfitPhotos:
         day, _, _ = self._day(context, at)
         photo = self._read(self._key(context, day)).get("photo")
         if (not isinstance(photo, dict) or not isinstance(photo.get("content_hash"), str)
-                or not _HEX64_RE.fullmatch(photo["content_hash"])):
+                or not _HEX64_RE.fullmatch(photo["content_hash"])
+                or not isinstance(photo.get("marker"), str)
+                or not _marker_file_available(self.runtime.data_root, photo["marker"])):
             return None
         owner = self.app.references.owner(context)
         image_id = daily_outfit_image_id(owner, day.isoformat(), photo["content_hash"])
@@ -468,6 +471,10 @@ class DailyOutfitPhotos:
                 return TaskResult("failed", effect="not_committed", receipt_ref=result.receipt_ref)
             return TaskResult("uncertain", effect="unknown", receipt_ref=result.receipt_ref)
         image = result.images[0]
+        generation_prompt = None
+        reader = getattr(self.port, "outfit_generation_prompt", None)
+        if callable(reader):
+            generation_prompt = await asyncio.to_thread(reader, spec, result, image.descriptor.content_hash)
         marker = await asyncio.to_thread(store_image, self.runtime.data_root, image.content,
                                          mime_type=image.descriptor.mime_type)
         with self.runtime.transaction() as connection:
@@ -480,6 +487,7 @@ class DailyOutfitPhotos:
                 "mime_type": image.descriptor.mime_type,
                 "width": image.descriptor.width, "height": image.descriptor.height,
                 "size_bytes": image.descriptor.byte_count,
+                "generation_prompt": generation_prompt or {"positive": prompt, "negative": ""},
             }})
         return TaskResult("succeeded", effect="committed", result_ref=spec.task_id,
                           operation_id=result.operation_id, receipt_ref=result.receipt_ref)
@@ -498,6 +506,8 @@ class DailyOutfitPhotos:
             image_id = (daily_outfit_image_id(owner, local_date, photo_hash)
                         if type(photo_hash) is str and _HEX64_RE.fullmatch(photo_hash.lower()) else "")
             entry = {key: photo[key] for key in ("created_at", "weather", "activities")}
+            if isinstance(photo.get("generation_prompt"), dict):
+                entry["generation_prompt"] = photo["generation_prompt"]
             entry["local_date"] = local_date
             if image_id:
                 entry["image_id"] = image_id

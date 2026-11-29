@@ -488,6 +488,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertFalse(values["like_enabled"])
         self.assertFalse(values["publish_enabled"])
         self.assertTrue(values["daily_limits_enabled"])
+        self.assertEqual(values["life_publish_active_hours"], "9-23")
         self.assertEqual(values["feed_recent_posts"], 10)
         self.patch({GROUP + ".enabled": True, GROUP + ".publish_enabled": True, GROUP + ".feed_recent_posts": 7},
                    key="qzone-config-1").unwrap()
@@ -495,6 +496,14 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(updated["enabled"])
         self.assertTrue(updated["publish_enabled"])
         self.assertEqual(updated["feed_recent_posts"], 7)
+
+    def test_active_hours_round_trip_and_reject_invalid_ranges(self):
+        name = GROUP + ".life_publish_active_hours"
+        self.patch({name: "22:30-02:15"}, key="qzone-publish-window").unwrap()
+        for index, invalid in enumerate(("", "9-9", "23-24:01", "25-26", "9:60-23")):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(self.patch({name: invalid}, key=f"qzone-invalid-window-{index}").is_success)
+                self.assertEqual(self.settings.read(self.context, NOW)["life_publish_active_hours"], "22:30-02:15")
 
     def test_an_out_of_range_value_is_refused_before_it_is_stored(self):
         self.assertFalse(self.patch({GROUP + ".feed_recent_posts": 99}, key="qzone-config-2").is_success)
