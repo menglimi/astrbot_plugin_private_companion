@@ -15,7 +15,7 @@ from companion_v2.agenda.planning_config import configured_annual_calendars, con
 from companion_v2.proactive.weather_alerts import active_official_alerts
 from companion_v2.capabilities.reality_access import ACTION as REALITY_SNAPSHOT_ACTION, RealitySnapshotAccess
 from companion_v2.capabilities.reality_camera import ACTION as REALITY_CAMERA_ACTION, RealityCameraAccess
-from companion_v2.configuration.models import ConfigurationError
+from companion_v2.configuration.models import ConfigLayer, ConfigurationError
 from companion_v2.conversation.perception_management import PerceptionManagement
 from companion_v2.conversation.date_context import project_local_date
 from companion_v2.conversation.native_tool_results import operation_rows, snapshot as native_snapshot
@@ -52,6 +52,8 @@ class NativePerceptionWebAPI:
                 (PREFIX + "/runtime", self.runtime_snapshot, ["GET"], "Read current perception data"),
                 (PREFIX + "/materials", self.material_pool, ["GET"], "Read current proactive materials"),
                 (PREFIX + "/configure", self.configure, ["POST"], "Save native perception settings"),
+                (PREFIX + "/reset-window", self.reset_window, ["POST"],
+                 "Reset window-layer perception overrides to inherit role defaults"),
                 (PREFIX + "/news-diagnostic", self.news_diagnostic, ["POST"],
                  "Check the configured news source")]
 
@@ -121,8 +123,10 @@ class NativePerceptionWebAPI:
             raise TaskError("perception_request_invalid", "invalid material date filter") from error
         return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
 
-    def _status(self, app, context, operator, at=None):
-        model = require(PerceptionManagement(app, context).status(operator))
+    def _status(self, app, context, operator, at=None, *, layer=ConfigLayer.ROLE):
+        perception_manager = (PerceptionManagement(app, context) if layer is ConfigLayer.ROLE
+                              else PerceptionManagement(app, context, layer=layer))
+        model = require(perception_manager.status(operator))
         state = require(StateManagement(app, context).status(operator))
         contact = require(ContactManagement(app, context).status(operator))
         at = at or self.controller.now()
@@ -657,11 +661,38 @@ class NativePerceptionWebAPI:
         except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
             return outcome_response(Outcome.failed("perception_request_invalid", "invalid perception request"))
 
-    async def _run(self, data=None):
+    @staticmethod
+    def _resolve_layer(query, body_layer=None):
+        keys = set(query.keys()) if query else set()
+        if keys - {"layer"}:
+            raise TaskError("perception_request_invalid", "target overrides are not accepted")
+        query_explicit = "layer" in keys
+        layer = ConfigLayer.ROLE
+        if query_explicit:
+            getlist = getattr(query, "getlist", None)
+            if callable(getlist):
+                values = getlist("layer")
+                if len(values) != 1:
+                    raise TaskError("perception_request_invalid", "select role defaults or this conversation window")
+                raw_query_layer = values[0]
+            else:
+                raw_query_layer = query.get("layer")
+            if raw_query_layer not in ("role", "window"):
+                raise TaskError("perception_request_invalid", "select role defaults or this conversation window")
+            layer = ConfigLayer(raw_query_layer)
+        if body_layer is not None:
+            if body_layer not in ("role", "window"):
+                raise TaskError("perception_request_invalid", "select role defaults or this conversation window")
+            resolved_body = ConfigLayer(body_layer)
+            if query_explicit and resolved_body is not layer:
+                raise TaskError("perception_request_invalid", "conflicting configuration layer selection")
+            layer = resolved_body
+        return layer
+
+    async def _run(self, data=None, *, action="status", body_layer=None):
         from .web_api import outcome_response
         try:
-            if request.query:
-                raise TaskError("perception_request_invalid", "target overrides are not accepted")
+            layer = self._resolve_layer(request.query, body_layer=body_layer)
             username = request.username
             if type(username) is not str or not username.strip() or username.startswith("api_key:"):
                 raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
@@ -678,16 +709,23 @@ class NativePerceptionWebAPI:
 
             def execute():
                 operator = dashboard_operator(runtime, username, at=observed_at)
-                if data is None:
-                    return self._status(app, context, operator)
+                if action == "status":
+                    return self._status(app, context, operator, layer=layer)
+                if action == "reset_window":
+                    manager = (PerceptionManagement(app, context) if layer is ConfigLayer.ROLE
+                               else PerceptionManagement(app, context, layer=layer))
+                    result = require(manager.reset_window_overrides(operator, data))
+                    return {"result": result, "status": self._status(app, context, operator, layer=layer)}
                 section = data["section"]
                 if section == "model":
-                    result = require(PerceptionManagement(app, context).configure(operator, data["command"]))
+                    manager = (PerceptionManagement(app, context) if layer is ConfigLayer.ROLE
+                               else PerceptionManagement(app, context, layer=layer))
+                    result = require(manager.configure(operator, data["command"]))
                 else:
                     if set(data["command"]["changes"]) - CONTACT_FIELDS:
                         raise TaskError("perception_request_invalid", "unknown news field")
                     result = require(ContactManagement(app, context).configure(operator, data["command"]))
-                return {"result": result, "status": self._status(app, context, operator)}
+                return {"result": result, "status": self._status(app, context, operator, layer=layer)}
 
             return outcome_response(Outcome.success(await asyncio.to_thread(execute)))
         except (TaskError, ConfigurationError) as error:
@@ -697,7 +735,7 @@ class NativePerceptionWebAPI:
 
     async def status(self):
         from .http_etag import conditional_response
-        result = await self._run()
+        result = await self._run(action="status")
         return conditional_response(result, req=request, ignore_keys=("observed_at", "read_at"))
 
     async def configure(self):
@@ -715,12 +753,45 @@ class NativePerceptionWebAPI:
                 return result
             data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
                               parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite value")))
-            if (type(data) is not dict or set(data) != {"section", "command"}
+            if (type(data) is not dict or not {"section", "command"} <= set(data)
+                    or set(data) - {"section", "command", "layer"}
                     or data["section"] not in ("model", "news")
-                    or type(data["command"]) is not dict
-                    or set(data["command"]) != {"operation_key", "edit_token", "changes"}
-                    or type(data["command"]["changes"]) is not dict or not data["command"]["changes"]):
+                    or type(data["command"]) is not dict):
                 raise ValueError("invalid perception command")
-            return await self._run(data)
+            body_layer = data.pop("layer", None)
+            command = data["command"]
+            allowed_cmd = ({"operation_key", "edit_token", "changes", "reset_to_inherit"}
+                           if data["section"] == "model" else {"operation_key", "edit_token", "changes"})
+            if (not {"operation_key", "edit_token", "changes"} <= set(command)
+                    or set(command) - allowed_cmd
+                    or type(command["changes"]) is not dict):
+                raise ValueError("invalid perception command")
+            resets = command.get("reset_to_inherit", [])
+            if type(resets) is not list or (not command["changes"] and not resets):
+                raise ValueError("invalid perception command")
+            return await self._run(data, action="configure", body_layer=body_layer)
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
             return outcome_response(Outcome.failed("perception_request_invalid", "invalid UTF-8 perception command"))
+
+    async def reset_window(self):
+        from .web_api import outcome_response
+        try:
+            raw = await request.body()
+            if len(raw) > 16 * 1024:
+                raise ValueError("request is too large")
+            def unique(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate field")
+                    result[key] = value
+                return result
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                              parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite value")))
+            if (type(data) is not dict or "operation_key" not in data
+                    or set(data) - {"operation_key", "fields", "edit_token", "layer"}):
+                raise ValueError("invalid perception reset command")
+            body_layer = data.pop("layer", None)
+            return await self._run(data, action="reset_window", body_layer=body_layer)
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
+            return outcome_response(Outcome.failed("perception_request_invalid", "invalid UTF-8 perception reset command"))

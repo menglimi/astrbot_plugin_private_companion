@@ -47,6 +47,8 @@ class GroupReplyWebAPI:
         routes = [(prefix, self.status, ["GET"], "Read this group's reply preferences"),
                 (prefix + "/preview", self.preview, ["POST"], "Preview this group's reply without model access"),
                 (prefix + "/configure", self.configure, ["POST"], "Save this group's reply preferences"),
+                (prefix + "/reset-window", self.reset_window, ["POST"],
+                 "Reset this group's reply overrides to inherit role defaults"),
                 (prefix + "/expression", self.expression, ["GET"], "Read this group's expression-learning bounds"),
                 (prefix + "/expression/configure", self.expression_configure, ["POST"],
                  "Save this group's expression-learning bounds"),
@@ -78,9 +80,12 @@ class GroupReplyWebAPI:
         return [(path, bind(handler.__name__), methods, description)
                 for path, handler, methods, description in routes]
 
-    def _selected_target(self, settings):
+    def _selected_target(self, settings, *, allow_wildcard=False):
         configured = settings.target(self.target_id)
         if self.group_id is None:
+            if not allow_wildcard and isinstance(configured, GroupTarget) and configured.group_id == "*":
+                raise TaskError("group_reply_target_required",
+                                "通配群目标不承载单群覆盖，请选择具体群聊或编辑角色默认设置")
             return configured
         if not isinstance(configured, GroupTarget) or configured.group_id != "*" or self.group_id == "*":
             raise TaskError("group_reply_target_required", "select a group covered by the wildcard target")
@@ -102,20 +107,59 @@ class GroupReplyWebAPI:
         return account
 
     @staticmethod
-    def _session(group_id, *, allowed=()):
+    def _query_value(query, key, default=None):
+        if key not in query:
+            return default
+        getlist = getattr(query, "getlist", None)
+        if callable(getlist):
+            values = getlist(key)
+            if len(values) != 1:
+                raise ValueError("repeated group reply query")
+            return values[0]
+        return query.get(key, default)
+
+    @classmethod
+    def _session(cls, group_id, *, allowed=()):
         query = request.query
-        if set(query.keys()) - {"session_id", *allowed} or any(
-                len(query.getlist(key)) != 1 for key in query.keys()):
+        keys = set(query.keys()) if query else set()
+        if keys - {"session_id", *allowed}:
             raise ValueError("unexpected group reply query")
-        session_id = query.get("session_id", group_id)
+        getlist = getattr(query, "getlist", None)
+        if callable(getlist) and any(len(getlist(key)) != 1 for key in keys):
+            raise ValueError("unexpected group reply query")
+        session_id = cls._query_value(query, "session_id", group_id)
         if not group_session_matches(session_id, group_id):
             raise TaskError("group_reply_session_invalid", "select this group's shared or per-member native session")
         return session_id
 
+    @classmethod
+    def _resolve_layer(cls, action, data):
+        allow_layer = action in ("status", "preview", "configure", "reset_window")
+        query = request.query
+        query_explicit = bool(query and "layer" in query)
+        layer = ConfigLayer.WINDOW
+        if query_explicit:
+            if not allow_layer:
+                raise TaskError("group_reply_request_invalid", "this route does not accept layer overrides")
+            raw_query_layer = cls._query_value(query, "layer")
+            if raw_query_layer not in ("role", "window"):
+                raise TaskError("group_reply_request_invalid", "select role defaults or this group window")
+            layer = ConfigLayer(raw_query_layer)
+        if isinstance(data, dict) and "layer" in data:
+            raw_body_layer = data.pop("layer")
+            if raw_body_layer not in ("role", "window"):
+                raise TaskError("group_reply_request_invalid", "select role defaults or this group window")
+            body_layer = ConfigLayer(raw_body_layer)
+            if query_explicit and body_layer is not layer:
+                raise TaskError("group_reply_request_invalid", "conflicting configuration layer selection")
+            layer = body_layer
+        return layer
+
     @staticmethod
     async def _body(action):
         raw = await request.body()
-        if len(raw) > (300000 if action == "preview" else 8192):
+        limit = 300000 if action == "preview" else 16384 if action == "reset_window" else 8192
+        if len(raw) > limit:
             raise ValueError("group reply request is too large")
 
         def unique(pairs):
@@ -130,9 +174,16 @@ class GroupReplyWebAPI:
             raise ValueError("nonfinite value")
 
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=finite)
-        expected = {"settings", "text"} if action == "preview" else {"operation_key", "edit_token", "changes"}
-        optional = ({"image_count"} if action == "preview" else
-                    {"reset_to_inherit"} if action in ("configure", "participation_configure") else set())
+        if action == "preview":
+            expected, optional = {"settings", "text"}, {"image_count"}
+        elif action == "configure":
+            expected, optional = {"operation_key", "edit_token", "changes"}, {"reset_to_inherit", "layer"}
+        elif action == "reset_window":
+            expected, optional = {"operation_key"}, {"fields", "edit_token", "layer"}
+        elif action == "participation_configure":
+            expected, optional = {"operation_key", "edit_token", "changes"}, {"reset_to_inherit"}
+        else:
+            expected, optional = {"operation_key", "edit_token", "changes"}, set()
         if type(data) is not dict or not expected <= set(data) or set(data) - expected - optional:
             raise ValueError("unexpected or missing group reply fields")
         return data
@@ -150,10 +201,14 @@ class GroupReplyWebAPI:
                 if session is None or controller.runtime is None:
                     raise TaskError("staging_not_initialized", "load the V2 profile first")
                 selected = self._selected_target(controller.settings)
-                if not isinstance(selected, GroupTarget) or not any(
-                        p.bot_id == selected.bot_id and p.role_id == self.role_id for p in controller.settings.personas):
+                if (not isinstance(selected, GroupTarget) or selected.group_id == "*"
+                        or not any(p.bot_id == selected.bot_id and p.role_id == self.role_id
+                                   for p in controller.settings.personas)):
                     raise TaskError("group_reply_target_required", "the configured group/role is unavailable")
-                session_id = self._session(selected.group_id)
+                allow_layer = action in ("status", "preview", "configure", "reset_window")
+                session_id = self._session(selected.group_id, allowed=("layer",) if allow_layer else ())
+                payload = dict(data) if isinstance(data, dict) else data
+                layer = self._resolve_layer(action, payload)
                 operator = dashboard_operator(controller.runtime, username, at=controller.now())
                 bridge = session.bridge.groups
                 account = self._account(bridge, selected)
@@ -165,15 +220,16 @@ class GroupReplyWebAPI:
                 if bridge.target_for_scope(scope) != selected:
                     raise TaskError("group_reply_target_required", "the native group target changed")
                 target = ConfigTarget(scope.installation_id, ConfigLayer.WINDOW, role, scope)
-                manager = ReplyManagement(session.application, target=target)
+                manager = ReplyManagement(session.application, target=target, layer=layer)
                 if action == "status":
                     result = manager.status(operator)
                 elif action == "preview":
-                    result = manager.preview(operator, data["settings"], data["text"], data.get("image_count", 0))
+                    result = manager.preview(operator, payload["settings"], payload["text"],
+                                             payload.get("image_count", 0))
                 elif action == "expression":
                     result = manager.expression_status(operator)
                 elif action == "expression_configure":
-                    result = manager.expression_configure(operator, data)
+                    result = manager.expression_configure(operator, payload)
                 elif action == "participation":
                     result = self._participation_status(session.application, operator, target, controller.now())
                     if result.is_success:
@@ -181,15 +237,17 @@ class GroupReplyWebAPI:
                                             scope_kind="group")
                 elif action == "participation_configure":
                     return outcome_response(self._participation_configure(
-                        session.application, operator, target, data, controller.now(),
+                        session.application, operator, target, payload, controller.now(),
                         target_id=self.target_id, role_id=self.role_id, session_id=session_id))
+                elif action == "reset_window":
+                    result = manager.reset_window_overrides(operator, payload)
                 else:
-                    result = manager.configure(operator, data)
+                    result = manager.configure(operator, payload)
                 if result.is_success and action != "preview":
                     status = result.value if action in ("status", "expression", "participation") else result.value["status"]
                     status.update(target_id=self.target_id, role_id=self.role_id, session_id=session_id,
                                   scope_kind="group")
-                    if action in ("status", "configure"):
+                    if action in ("status", "configure", "reset_window"):
                         from .video.compressor import video_capabilities_status
                         status["video"] = video_capabilities_status()
                         try:
@@ -293,6 +351,13 @@ class GroupReplyWebAPI:
         except (ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
             return outcome_response(Outcome.failed("group_reply_request_invalid", "invalid UTF-8 group reply settings request"))
         return await self._run("configure", data)
+
+    async def reset_window(self):
+        try:
+            data = await self._body("reset_window")
+        except (ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
+            return outcome_response(Outcome.failed("group_reply_request_invalid", "invalid UTF-8 group reply reset request"))
+        return await self._run("reset_window", data)
 
     async def expression(self):
         return await self._run("expression")
@@ -475,8 +540,11 @@ class GroupReplyWebAPI:
                     session = controller.session or controller.last_session
                     if session is None or controller.runtime is None:
                         raise TaskError("staging_not_initialized", "load the V2 profile first")
-                    selected = self._selected_target(controller.settings)
-                    if not isinstance(selected, GroupTarget) or not any(
+                    selected = self._selected_target(controller.settings, allow_wildcard=not command)
+                    if not command and isinstance(selected, GroupTarget) and selected.group_id == "*":
+                        return outcome_response(Outcome.success(
+                            self._empty_style_page("group_reply_target_required", samples=method == "list_samples")))
+                    if not isinstance(selected, GroupTarget) or selected.group_id == "*" or not any(
                             p.bot_id == selected.bot_id and p.role_id == self.role_id for p in controller.settings.personas):
                         raise TaskError("group_reply_target_required", "the configured group/role is unavailable")
                     session_id = self._session(selected.group_id, allowed=allowed - {"session_id"})
