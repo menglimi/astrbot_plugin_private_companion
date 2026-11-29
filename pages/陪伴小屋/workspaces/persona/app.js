@@ -46,6 +46,8 @@
     persona_standardization_invalid: "填写参数不符合长度或格式要求，请检查后重试。",
     persona_model_output_invalid: "模型输出格式不规范，可重试或更换其他文本模型。",
     persona_standardization_source_too_large: "所选人格文本超出上限，请精简后再整理。",
+    persona_generation_cancelled: "本次生成已取消，当前编辑内容仍保留。",
+    persona_workshop_busy: "当前已有生成任务在进行中，请等待完成或先取消。",
     role_profile_model_unavailable: "所选模型暂时不可用，请切换其他文本模型后重试。",
     role_profile_draft_timeout: "模型生成超时，当前内容仍保留，可稍后重试或更换响应更快的模型。",
     role_profile_source_changed: "人格、角色或模型已变化，请重新读取后生成。",
@@ -55,12 +57,16 @@
     source_chars: 65536,
     draft_chars: 65536,
     note_chars: 200,
-    section_chars: 10000,
+    section_chars: 32000,
+    chunk_threshold_chars: 8000,
     answer_chars: 4000,
     reference_chars: 4000,
+    timeout_seconds: 180,
+    long_timeout_seconds: 240,
   };
   let bridge = null, state = null, sourceId = "", sourceMode = "current", strength = "medium", selectedProviderId = "";
   let activeStep = 1, unlockedStep = 1, busy = false, loadTicket = 0, genTicket = 0, genTimer = null, genStartedAt = 0;
+  let activeRequestId = "";
   let answers = {}, sourceSnapshot = "", rightSections = emptySections(), rightStyle = "", rightExamples = "", rightRaw = "";
   let leftSections = emptySections(), leftStyle = "", leftExamples = "", leftRaw = "", leftBaseline = null;
   let styleNotes = [], tryoutBatch = 0, tryoutRows = [], tryoutIndex = 0, tryoutSelections = {}, selectedVersion = null;
@@ -133,8 +139,20 @@
     if (!result || typeof result !== "object") throw new Error("没有收到服务结果。");
     return result;
   }
+  const uid = () => {
+    const bytes = new Uint8Array(16);
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") crypto.getRandomValues(bytes);
+    else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  };
   function errorText(error) { return errors[error && error.code] || errors[error && error.message] || (error && error.message) || "这一操作没有完成，请刷新后重试。"; }
-  const LONG_MODEL_TIMEOUT = {timeoutMs: 180000};
+  // 前端超时始终比后端总截止时间多留 15 秒缓冲，消除 180s == 180s 零余量竞态。
+  const TIMEOUT_BUFFER_MS = 15000;
+  const LONG_MODEL_TIMEOUT = {timeoutMs: 195000};
+  const modelTimeout = isLong => {
+    const backendSec = isLong ? limitOf("long_timeout_seconds") : limitOf("timeout_seconds");
+    return {timeoutMs: Math.min(300000, Math.max(LONG_MODEL_TIMEOUT.timeoutMs, backendSec * 1000 + TIMEOUT_BUFFER_MS))};
+  };
   function post(path, body, options) { return bridge.apiPost(path, body, options).then(unwrap); }
   function get(path, body) { return bridge.apiGet(path, body).then(unwrap); }
   const memoryDrafts = new Map();
@@ -804,19 +822,31 @@
       if (sourceMode === "paste") $("source-text").focus();
       return;
     }
+    const sourceLen = count(original);
+    const isLongPersona = sourceLen > limitOf("chunk_threshold_chars");
     const ticket = ++genTicket;
+    const requestId = uid();
+    activeRequestId = requestId;
     setBusy(true); notice("");
-    startProgress([
+    startProgress(isLongPersona ? [
+      [0, `检测到长人设（${sourceLen.toLocaleString("zh-CN")} 字），正在识别并保护原样透传块…`],
+      [6, "第 1 批：正在整理基本信息、外貌特征与世界设定…"],
+      [26, "第 2 批：正在整理性格特质、动机、习惯与边界…"],
+      [55, "正在合并分段、无损还原透传块并校验完整性…"],
+    ] : [
       [0, "正在读取原文与整理配置…"],
       [4, "正在按标准结构拆分人物设定…"],
       [16, "正在核对性格层次、习惯与边界细节…"],
-      [38, "模型正在收尾生成完整基础稿（长人设通常需 30–90 秒）…"],
+      [38, "模型正在收尾生成完整基础稿（通常需 20–60 秒）…"],
     ]);
     try {
-      const body = {persona_id: sourceId, answers, strength, source_mode: sourceMode, reference_material: $("reference-material").value};
+      const body = {
+        persona_id: sourceId, answers, strength, source_mode: sourceMode,
+        reference_material: $("reference-material").value, request_id: requestId,
+      };
       if (sourceMode === "paste") body.source_text = original;
       if (selectedProviderId) body.provider_id = selectedProviderId;
-      const result = await post("persona/standardize", body, LONG_MODEL_TIMEOUT);
+      const result = await post("persona/standardize", body, isLongPersona ? modelTimeout(true) : LONG_MODEL_TIMEOUT);
       if (ticket !== genTicket) return;
       const draft = result.draft || {};
       if (draft.sections) {
@@ -831,10 +861,16 @@
       startComparison(original); tryoutRows = []; tryoutIndex = 0; tryoutBatch = 0; tryoutSelections = {};
       unlockedStep = 5; activeStep = 2;
       paintReview(); paintTryouts(); paintStyleResult(); paintCompareRows(); paintFlow(); persist();
-      notice(styleNotes.length ? "基础稿已生成，有 " + styleNotes.length + " 条内容需要确认。" : "基础稿已生成，可逐区审核或直接跳过试答前往对照。");
+      const chunkInfo = draft.chunking && draft.chunking.passes
+        ? `（分 ${draft.chunking.passes} 批完成${draft.chunking.passthrough_blocks ? `，原样保护 ${draft.chunking.passthrough_blocks} 处透传块` : ""}）`
+        : "";
+      notice(styleNotes.length
+        ? `基础稿已生成${chunkInfo}，有 ${styleNotes.length} 条内容需要确认。`
+        : `基础稿已生成${chunkInfo}，可逐区审核或直接跳过试答前往对照。`);
     } catch (error) {
       if (ticket === genTicket) notice(errorText(error), true);
     } finally {
+      if (activeRequestId === requestId) activeRequestId = "";
       if (ticket === genTicket) { stopProgress(); setBusy(false); }
     }
   }
@@ -843,6 +879,8 @@
     if (!rightText().trim()) { notice("请先完成基础稿审核。", true); return; }
     const variation = Math.min(100, tryoutBatch);
     const ticket = ++genTicket;
+    const requestId = uid();
+    activeRequestId = requestId;
     setBusy(true); notice("");
     startProgress([
       [0, "正在按当前人设构思 6 组情景试答…"],
@@ -850,7 +888,7 @@
       [25, "模型正在收尾试答结果…"],
     ]);
     try {
-      const body = {persona_id: sourceId, draft_text: rightText(), variation};
+      const body = {persona_id: sourceId, draft_text: rightText(), variation, request_id: requestId};
       if (selectedProviderId) body.provider_id = selectedProviderId;
       const result = await post("persona/tryouts", body, LONG_MODEL_TIMEOUT);
       if (ticket !== genTicket) return;
@@ -861,6 +899,7 @@
     } catch (error) {
       if (ticket === genTicket) notice(errorText(error), true);
     } finally {
+      if (activeRequestId === requestId) activeRequestId = "";
       if (ticket === genTicket) { stopProgress(); setBusy(false); }
     }
   }
@@ -875,6 +914,8 @@
   async function generateStyle() {
     if (busy || (sourceMode === "current" && !sourceId)) return;
     const ticket = ++genTicket;
+    const requestId = uid();
+    activeRequestId = requestId;
     setBusy(true); notice("");
     startProgress([
       [0, "正在汇总已选试答与偏好线索…"],
@@ -885,7 +926,7 @@
       const body = {
         persona_id: sourceId, draft_text: rightText(), selections: selectedReplies(),
         reference_material: $("reference-material").value, speech_preference: $("speech-preference").value,
-        constraint_preference: $("constraint-preference").value,
+        constraint_preference: $("constraint-preference").value, request_id: requestId,
       };
       if (selectedProviderId) body.provider_id = selectedProviderId;
       const result = await post("persona/style-rules", body, LONG_MODEL_TIMEOUT);
@@ -896,6 +937,7 @@
     } catch (error) {
       if (ticket === genTicket) notice(errorText(error), true);
     } finally {
+      if (activeRequestId === requestId) activeRequestId = "";
       if (ticket === genTicket) { stopProgress(); setBusy(false); }
     }
   }
@@ -957,11 +999,32 @@
     }
   }
 
-  $("cancel-generation").addEventListener("click", () => {
+  async function cancelActiveGeneration() {
+    const reqId = activeRequestId;
+    activeRequestId = "";
     ++genTicket;
     stopProgress();
     setBusy(false);
-    notice("已取消本次等待，当前编辑内容仍保留。");
+    if (reqId && bridge) {
+      notice("正在通知后台停止模型调用，当前编辑内容仍保留…");
+      try {
+        const res = await post("persona/cancel", {request_id: reqId});
+        if (res && res.cancelled) {
+          notice("已停止后台生成，当前编辑内容仍保留。");
+          return;
+        }
+      } catch {}
+    }
+    notice("已取消本次生成，当前编辑内容仍保留。");
+  }
+
+  $("cancel-generation").addEventListener("click", () => { void cancelActiveGeneration(); });
+  window.addEventListener("pagehide", () => {
+    if (activeRequestId && bridge) {
+      const reqId = activeRequestId;
+      activeRequestId = "";
+      void post("persona/cancel", {request_id: reqId}).catch(() => {});
+    }
   });
   $("refresh").addEventListener("click", () => load({personaId: sourceId}));
   $("back-self").addEventListener("click", () => {

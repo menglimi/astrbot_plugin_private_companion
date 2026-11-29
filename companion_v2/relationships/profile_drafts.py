@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from companion_v2.persona_craft.json_extract import extract_json_object
 from companion_v2.persona_craft.models import MAX_PERSONA_SOURCE_CHARS
 
 from .profile import FIELD_LIMITS
@@ -56,26 +57,10 @@ def build_relationship_profile_prompt(persona_text: str, supplement: str = "", *
     )
 
 
-def _unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key")
-        result[key] = value
-    return result
-
-
 def parse_relationship_profile_draft(raw_text: object) -> dict:
     if type(raw_text) is not str or not raw_text.strip() or len(raw_text) > MAX_RESULT_CHARS:
         raise ValueError("model result is empty or too large")
-    text = raw_text.strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError("model result has no JSON object")
-    payload = json.loads(text[start:end + 1], object_pairs_hook=_unique_object,
-                         parse_constant=lambda _: (_ for _ in ()).throw(ValueError("invalid JSON number")))
+    payload = extract_json_object(raw_text)
     if type(payload) is not dict or type(payload.get("fields")) is not dict:
         raise ValueError("model result has no fields object")
     fields = {name: "" for name in FIELD_LIMITS}

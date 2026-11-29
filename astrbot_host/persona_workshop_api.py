@@ -17,11 +17,14 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
 import inspect
 import json
 import logging
 import re
+from uuid import uuid4
 
 from astrbot.api.web import request
 from companion_v2.adapters.astrbot.native import configured_default_persona_id, persona_instruction
@@ -34,11 +37,15 @@ from companion_v2.knowledge.catalog import KnowledgeCatalog
 from companion_v2.knowledge.configuration import read_settings as read_knowledge_settings
 from companion_v2.knowledge.retrieval import KnowledgeCandidate, KnowledgeRetriever, query_for_context
 from companion_v2.persona_craft import (
+    LONG_PERSONA_THRESHOLD_CHARS,
     MAX_DRAFT_CHARS,
     MAX_NOTE_CHARS,
     MAX_PERSONA_SOURCE_CHARS,
+    MAX_STANDARD_SECTION_CHARS,
     PersonaSnapshot,
     PersonaWorkshop,
+    extract_json_object,
+    run_chunked_standardization,
 )
 from companion_v2.legacy.data_migration import persona_profile_settings
 from companion_v2.role_profile.configuration import (CONTROL_FIELDS,
@@ -70,10 +77,37 @@ from .persona_catalog import available_personas, persona_choices
 
 logger = logging.getLogger(__name__)
 DRAFT_TEXT_TIMEOUT_SECONDS = 180
+LONG_STANDARDIZE_TIMEOUT_SECONDS = 240
 MAX_WORKSHOP_BODY_BYTES = 1024 * 1024
 DEFAULT_FALLBACK_MAX_TOKENS = 4096
-MAX_STANDARD_SECTION_CHARS = 10000
 WORLD_KNOWLEDGE_QUERY_MAX_CHARS = 9000
+REQUEST_ID_RE = re.compile(r"[a-f0-9]{32}\Z")
+
+
+@dataclass
+class WorkshopJob:
+    identifier: str
+    owner: str
+    operation: str
+    task: asyncio.Task
+    stopped: asyncio.Event
+
+
+def _workshop_jobs(controller) -> dict[tuple[str, str], WorkshopJob]:
+    """Share active cancellable jobs on the root controller across single/multi-host views."""
+    owner = getattr(controller, "controller", controller)
+    jobs = getattr(owner, "_persona_workshop_jobs", None)
+    if jobs is None:
+        jobs = {}
+        try:
+            setattr(owner, "_persona_workshop_jobs", jobs)
+        except Exception:
+            return jobs
+    return jobs
+
+
+def _operator_owner_key(username: str) -> str:
+    return sha256(str(username or "").encode("utf-8")).hexdigest()
 
 _WK_HEADING_RE = re.compile(
     r"^\s*(?:#{1,6}\s+.+|<(?:[A-Za-z_][\w-]*)(?:\s[^>]*)?>|\*\*[^*\n]{1,60}\*\*\s*[:：]?.*)\s*$"
@@ -244,37 +278,54 @@ async def _text_chat_with_fallback(
     prompt: str,
     max_tokens: int = 6800,
     timeout: float = DRAFT_TEXT_TIMEOUT_SECONDS,
+    deadline: float | None = None,
     fallback_max_tokens: int = DEFAULT_FALLBACK_MAX_TOKENS,
+    fallback_ladder: tuple[int, ...] | None = None,
     operation: str = "persona_workshop",
     provider_id: str = "",
 ):
-    """Call provider.text_chat with declared ceiling respect and 4096 retry on 400/max_tokens."""
+    """Call provider.text_chat with shared deadline propagation and cascading max_tokens fallback."""
     limit = max_tokens
     config = getattr(provider, "provider_config", None)
     if isinstance(config, dict):
         declared = config.get("max_tokens")
         if isinstance(declared, int) and not isinstance(declared, bool) and 0 < declared < limit:
             limit = declared
-    try:
-        return await asyncio.wait_for(provider.text_chat(prompt=prompt, max_tokens=limit), timeout=timeout)
-    except asyncio.TimeoutError:
-        raise
-    except Exception as error:
-        if limit <= fallback_max_tokens or not _is_max_tokens_rejection(error):
+
+    attempts = [limit]
+    ladder = fallback_ladder if fallback_ladder is not None else (fallback_max_tokens,)
+    for step in ladder:
+        if isinstance(step, int) and 0 < step < attempts[-1]:
+            attempts.append(step)
+
+    loop = asyncio.get_running_loop()
+    end_time = deadline if deadline is not None else (loop.time() + timeout)
+
+    for idx, attempt_limit in enumerate(attempts):
+        remaining = end_time - loop.time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError()
+        try:
+            return await asyncio.wait_for(
+                provider.text_chat(prompt=prompt, max_tokens=attempt_limit),
+                timeout=remaining,
+            )
+        except asyncio.TimeoutError:
             raise
-        logger.warning(
-            "[CompanionV2] 人格工坊模型拒绝输出上限 operation=%s provider_id=%s max_tokens=%s fallback=%s error_type=%s status=%s",
-            operation,
-            provider_id or "default",
-            limit,
-            fallback_max_tokens,
-            type(error).__name__,
-            getattr(error, "status_code", None) or getattr(error, "status", None),
-        )
-        return await asyncio.wait_for(
-            provider.text_chat(prompt=prompt, max_tokens=fallback_max_tokens),
-            timeout=timeout,
-        )
+        except Exception as error:
+            has_next = idx + 1 < len(attempts)
+            if not has_next or not _is_max_tokens_rejection(error):
+                raise
+            next_limit = attempts[idx + 1]
+            logger.warning(
+                "[CompanionV2] 人格工坊模型拒绝输出上限 operation=%s provider_id=%s max_tokens=%s fallback=%s error_type=%s status=%s",
+                operation,
+                provider_id or "default",
+                attempt_limit,
+                next_limit,
+                type(error).__name__,
+                getattr(error, "status_code", None) or getattr(error, "status", None),
+            )
 
 
 async def _persona_summaries(context, names, *, active_id: str = "") -> dict[str, dict]:
@@ -474,7 +525,9 @@ class PersonaWorkshopWebAPI:
                 (PREFIX + "/tryouts", self.tryouts, ["POST"],
                  "Generate persona-grounded scenario replies for voice calibration"),
                 (PREFIX + "/style-rules", self.style_rules, ["POST"],
-                 "Derive editable style rules from reviewed scenario replies")]
+                 "Derive editable style rules from reviewed scenario replies"),
+                (PREFIX + "/cancel", self.cancel, ["POST"],
+                 "Cancel an in-flight persona workshop model request")]
 
     @staticmethod
     def _document(raw):
@@ -771,9 +824,12 @@ class PersonaWorkshopWebAPI:
                 "draft_chars": MAX_DRAFT_CHARS,
                 "note_chars": MAX_NOTE_CHARS,
                 "section_chars": MAX_STANDARD_SECTION_CHARS,
+                "chunk_threshold_chars": LONG_PERSONA_THRESHOLD_CHARS,
                 "answer_chars": 4000,
                 "reference_chars": 4000,
                 "body_bytes": MAX_WORKSHOP_BODY_BYTES,
+                "timeout_seconds": DRAFT_TEXT_TIMEOUT_SECONDS,
+                "long_timeout_seconds": LONG_STANDARDIZE_TIMEOUT_SECONDS,
             }
             return outcome_response(Outcome.success(state))
         except TaskError as error:
@@ -980,9 +1036,10 @@ class PersonaWorkshopWebAPI:
             if len(raw) > 16384:
                 raise ValueError("supplement too large")
             data = self._document(raw)
-            if (set(data) - {"supplement", "target", "persona_id", "provider_id"}
+            if (set(data) - {"supplement", "target", "persona_id", "provider_id", "request_id"}
                     or "supplement" not in data or type(data["supplement"]) is not str):
                 raise ValueError("provide a supplement and an optional draft target")
+            request_id = self._clean_optional_request_id(data)
             requested_provider_id = data.get("provider_id", "")
             if requested_provider_id is not None and (
                     type(requested_provider_id) is not str or len(requested_provider_id) > 256):
@@ -997,6 +1054,7 @@ class PersonaWorkshopWebAPI:
             async with self.controller._control_lock:
                 controller = self.controller
                 session, _ = self._authorized(controller)
+                operator_username = request.username
                 persona_id = data.get("persona_id")
                 if persona_id is not None and (type(persona_id) is not str or not persona_id.strip()):
                     raise ValueError("invalid persona selection")
@@ -1041,9 +1099,16 @@ class PersonaWorkshopWebAPI:
                                     "the current role or relationship profile sources could not be read") from error
 
             try:
-                response = await _text_chat_with_fallback(
-                    provider, prompt=prompt, max_tokens=6800,
-                    operation="profile_draft", provider_id=provider_id,
+                response = await self._run_cancellable_job(
+                    controller,
+                    username=operator_username,
+                    request_id=request_id,
+                    operation="profile_draft",
+                    timeout_seconds=DRAFT_TEXT_TIMEOUT_SECONDS,
+                    runner=lambda deadline: _text_chat_with_fallback(
+                        provider, prompt=prompt, max_tokens=6800,
+                        deadline=deadline, operation="profile_draft", provider_id=provider_id,
+                    ),
                 )
             except asyncio.TimeoutError as error:
                 logger.warning(
@@ -1363,6 +1428,96 @@ class PersonaWorkshopWebAPI:
             raise ValueError("invalid provider selection")
         return requested_provider_id.strip()
 
+    @staticmethod
+    def _clean_optional_request_id(data) -> str:
+        raw_id = data.get("request_id", "")
+        if raw_id is None or raw_id == "":
+            return ""
+        if type(raw_id) is not str or not REQUEST_ID_RE.fullmatch(raw_id):
+            raise ValueError("invalid request identifier")
+        return raw_id
+
+    @staticmethod
+    async def _run_cancellable_job(
+        controller,
+        *,
+        username: str,
+        request_id: str,
+        operation: str,
+        timeout_seconds: float,
+        runner,
+    ):
+        """Run one cancellable, deadline-bounded workshop generation job owned by the caller."""
+        jobs = _workshop_jobs(controller)
+        owner = _operator_owner_key(username)
+        job_id = request_id or uuid4().hex
+        key = (owner, job_id)
+        if key in jobs:
+            raise TaskError("persona_workshop_busy", "该请求正在生成中，请等待完成或先取消。")
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        task = asyncio.create_task(
+            runner(deadline),
+            name=f"companion:persona-workshop:{operation}:{job_id[:8]}",
+        )
+        job = WorkshopJob(job_id, owner, operation, task, asyncio.Event())
+        jobs[key] = job
+
+        def completed(done: asyncio.Task) -> None:
+            if not done.cancelled():
+                done.exception()
+            if jobs.get(key) is job:
+                jobs.pop(key, None)
+
+        task.add_done_callback(completed)
+        stopped = asyncio.create_task(job.stopped.wait())
+        try:
+            ready, _ = await asyncio.wait(
+                (task, stopped),
+                timeout=timeout_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if job.stopped.is_set() or task.cancelled():
+                raise TaskError("persona_generation_cancelled", "本次生成已取消，当前编辑内容仍保留。")
+            if task not in ready:
+                raise asyncio.TimeoutError()
+            return task.result()
+        finally:
+            stopped.cancel()
+            if not task.done():
+                task.cancel()
+
+    async def cancel(self):
+        """Cancel an in-flight persona workshop model job owned by this Dashboard operator."""
+        from .web_api import outcome_response
+        try:
+            if request.query:
+                raise ValueError("cancel does not accept query fields")
+            raw = await request.body()
+            if len(raw) > 4096:
+                raise ValueError("cancel payload too large")
+            data = self._document(raw)
+            if set(data) != {"request_id"}:
+                raise ValueError("provide one request_id to cancel")
+            identifier = self._clean_optional_request_id(data)
+            if not identifier:
+                raise ValueError("provide a valid request_id")
+            async with self.controller._control_lock:
+                controller = self.controller
+                self._authorized(controller)
+                owner = _operator_owner_key(request.username)
+                job = _workshop_jobs(controller).get((owner, identifier))
+                cancelled = bool(job is not None and not job.task.done())
+                if cancelled:
+                    job.stopped.set()
+                    job.task.cancel()
+            return outcome_response(Outcome.success({"cancelled": cancelled, "request_id": identifier}))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
+            return outcome_response(Outcome.failed("persona_workshop_request_invalid", "invalid cancel request"))
+
     async def standardize(self):
         """Turn questionnaire answers and a selected or pasted persona into an editable draft."""
         from .web_api import outcome_response
@@ -1375,9 +1530,10 @@ class PersonaWorkshopWebAPI:
                 raise ValueError("questionnaire too large")
             data = self._document(raw)
             allowed_request = {"persona_id", "answers", "strength", "source_mode", "source_text",
-                               "reference_material", "provider_id"}
+                               "reference_material", "provider_id", "request_id"}
             if "answers" not in data or set(data) - allowed_request or type(data["answers"]) is not dict:
                 raise ValueError("provide a persona and questionnaire answers")
+            request_id = self._clean_optional_request_id(data)
             requested_provider_id = self._clean_optional_provider_id(data)
             answers = data["answers"]
             allowed = {"identity", "appearance", "personality", "values", "relationships", "speech",
@@ -1404,6 +1560,7 @@ class PersonaWorkshopWebAPI:
             async with self.controller._control_lock:
                 controller = self.controller
                 session, _ = self._authorized(controller)
+                operator_username = request.username
                 if source_mode == "paste":
                     if persona_id:
                         snapshot = await self._read_persona(controller, session, persona_id=persona_id,
@@ -1431,31 +1588,88 @@ class PersonaWorkshopWebAPI:
                     message="the selected model cannot create a persona draft")
                 effective_provider_id = requested_provider_id or str(
                     getattr(getattr(model_session, "model", None), "provider_id", "") or "")
-                prompt = build_persona_standardization_prompt(working_source, answers, strength=strength,
-                                                              reference_material=reference_material)
+                use_chunked = len(working_source) > LONG_PERSONA_THRESHOLD_CHARS
+                timeout_seconds = LONG_STANDARDIZE_TIMEOUT_SECONDS if use_chunked else DRAFT_TEXT_TIMEOUT_SECONDS
+                prompt = "" if use_chunked else build_persona_standardization_prompt(
+                    working_source, answers, strength=strength, reference_material=reference_material)
                 context_key = session.profile.target.key
 
-            try:
-                response = await _text_chat_with_fallback(
-                    provider, prompt=prompt, max_tokens=6800,
-                    operation="standardize", provider_id=effective_provider_id,
-                )
-            except asyncio.TimeoutError as error:
-                logger.warning(
-                    "[CompanionV2] 人格工坊模型请求超时 operation=standardize provider_id=%s timeout_s=%s",
-                    effective_provider_id or "default", DRAFT_TEXT_TIMEOUT_SECONDS,
-                )
-                raise TaskError("role_profile_draft_timeout", "the persona draft request timed out") from error
-            raw_text = getattr(response, "completion_text", response)
-            try:
-                draft = parse_persona_standardization_draft(raw_text)
-            except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError) as error:
-                logger.warning(
-                    "[CompanionV2] 人格工坊模型输出解析失败 operation=standardize provider_id=%s error_type=%s raw_chars=%s",
-                    effective_provider_id or "default", type(error).__name__,
-                    len(raw_text) if isinstance(raw_text, str) else -1,
-                )
-                raise TaskError("persona_model_output_invalid", "模型输出格式不规范，可重试或更换模型。") from error
+            if use_chunked:
+                async def run_chunked(deadline: float):
+                    async def call_chunk(chunk_prompt: str, chunk_max_tokens: int, pass_idx: int, total_passes: int):
+                        return await _text_chat_with_fallback(
+                            provider,
+                            prompt=chunk_prompt,
+                            max_tokens=chunk_max_tokens,
+                            deadline=deadline,
+                            fallback_ladder=(8192, DEFAULT_FALLBACK_MAX_TOKENS),
+                            operation=f"standardize_chunk_{pass_idx}_of_{total_passes}",
+                            provider_id=effective_provider_id,
+                        )
+
+                    try:
+                        return await run_chunked_standardization(
+                            working_source,
+                            answers,
+                            question_fields=PERSONA_QUESTION_FIELDS,
+                            strength=strength,
+                            reference_material=reference_material,
+                            call_model=call_chunk,
+                            canonical_builder=canonical_persona_text,
+                            max_section_chars=MAX_STANDARD_SECTION_CHARS,
+                            max_draft_chars=MAX_DRAFT_CHARS,
+                        )
+                    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError) as error:
+                        logger.warning(
+                            "[CompanionV2] 人格工坊模型输出解析失败 operation=standardize_chunked provider_id=%s error_type=%s",
+                            effective_provider_id or "default", type(error).__name__,
+                        )
+                        raise TaskError("persona_model_output_invalid", "模型输出格式不规范，可重试或更换模型。") from error
+
+                try:
+                    draft = await self._run_cancellable_job(
+                        controller,
+                        username=operator_username,
+                        request_id=request_id,
+                        operation="standardize",
+                        timeout_seconds=timeout_seconds,
+                        runner=run_chunked,
+                    )
+                except asyncio.TimeoutError as error:
+                    logger.warning(
+                        "[CompanionV2] 人格工坊模型请求超时 operation=standardize provider_id=%s timeout_s=%s",
+                        effective_provider_id or "default", timeout_seconds,
+                    )
+                    raise TaskError("role_profile_draft_timeout", "the persona draft request timed out") from error
+            else:
+                try:
+                    response = await self._run_cancellable_job(
+                        controller,
+                        username=operator_username,
+                        request_id=request_id,
+                        operation="standardize",
+                        timeout_seconds=timeout_seconds,
+                        runner=lambda deadline: _text_chat_with_fallback(
+                            provider, prompt=prompt, max_tokens=6800,
+                            deadline=deadline, operation="standardize", provider_id=effective_provider_id,
+                        ),
+                    )
+                except asyncio.TimeoutError as error:
+                    logger.warning(
+                        "[CompanionV2] 人格工坊模型请求超时 operation=standardize provider_id=%s timeout_s=%s",
+                        effective_provider_id or "default", timeout_seconds,
+                    )
+                    raise TaskError("role_profile_draft_timeout", "the persona draft request timed out") from error
+                raw_text = getattr(response, "completion_text", response)
+                try:
+                    draft = parse_persona_standardization_draft(raw_text)
+                except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError) as error:
+                    logger.warning(
+                        "[CompanionV2] 人格工坊模型输出解析失败 operation=standardize provider_id=%s error_type=%s raw_chars=%s",
+                        effective_provider_id or "default", type(error).__name__,
+                        len(raw_text) if isinstance(raw_text, str) else -1,
+                    )
+                    raise TaskError("persona_model_output_invalid", "模型输出格式不规范，可重试或更换模型。") from error
 
             await self._confirm_generation(
                 persona_id=persona_id if source_mode == "current" else "",
@@ -1495,11 +1709,12 @@ class PersonaWorkshopWebAPI:
             if len(raw) > MAX_WORKSHOP_BODY_BYTES:
                 raise ValueError("draft too large")
             data = self._document(raw)
-            if set(data) - {"persona_id", "draft_text", "variation", "provider_id"} \
+            if set(data) - {"persona_id", "draft_text", "variation", "provider_id", "request_id"} \
                     or "draft_text" not in data \
                     or type(data["draft_text"]) is not str or not data["draft_text"].strip() \
                     or len(data["draft_text"]) > MAX_DRAFT_CHARS:
                 raise ValueError("provide the selected persona and a reviewed draft")
+            request_id = self._clean_optional_request_id(data)
             raw_persona_id = data.get("persona_id", "")
             if raw_persona_id is None:
                 raw_persona_id = ""
@@ -1513,6 +1728,7 @@ class PersonaWorkshopWebAPI:
             async with self.controller._control_lock:
                 controller = self.controller
                 session, _ = self._authorized(controller)
+                operator_username = request.username
                 snapshot = None
                 if persona_id:
                     snapshot = await self._read_persona(controller, session, persona_id=persona_id,
@@ -1527,9 +1743,16 @@ class PersonaWorkshopWebAPI:
                 context_key = session.profile.target.key
                 prompt = build_persona_tryouts_prompt(data["draft_text"], variation=variation)
             try:
-                response = await _text_chat_with_fallback(
-                    provider, prompt=prompt, max_tokens=3600,
-                    operation="tryouts", provider_id=effective_provider_id,
+                response = await self._run_cancellable_job(
+                    controller,
+                    username=operator_username,
+                    request_id=request_id,
+                    operation="tryouts",
+                    timeout_seconds=DRAFT_TEXT_TIMEOUT_SECONDS,
+                    runner=lambda deadline: _text_chat_with_fallback(
+                        provider, prompt=prompt, max_tokens=3600,
+                        deadline=deadline, operation="tryouts", provider_id=effective_provider_id,
+                    ),
                 )
             except asyncio.TimeoutError as error:
                 logger.warning(
@@ -1580,12 +1803,13 @@ class PersonaWorkshopWebAPI:
                 raise ValueError("style evidence too large")
             data = self._document(raw)
             allowed = {"persona_id", "draft_text", "reference_material", "speech_preference",
-                       "constraint_preference", "selections", "provider_id"}
+                       "constraint_preference", "selections", "provider_id", "request_id"}
             if set(data) - allowed or not {"draft_text", "selections"}.issubset(data) \
                     or type(data["draft_text"]) is not str or not data["draft_text"].strip() \
                     or len(data["draft_text"]) > MAX_DRAFT_CHARS or type(data["selections"]) is not list \
                     or len(data["selections"]) > len(PERSONA_TRYOUT_SCENARIOS):
                 raise ValueError("provide the reviewed draft and selected scenario replies")
+            request_id = self._clean_optional_request_id(data)
             raw_persona_id = data.get("persona_id", "")
             if raw_persona_id is None:
                 raw_persona_id = ""
@@ -1612,6 +1836,7 @@ class PersonaWorkshopWebAPI:
             async with self.controller._control_lock:
                 controller = self.controller
                 session, _ = self._authorized(controller)
+                operator_username = request.username
                 snapshot = None
                 if persona_id:
                     snapshot = await self._read_persona(controller, session, persona_id=persona_id,
@@ -1628,9 +1853,16 @@ class PersonaWorkshopWebAPI:
                     reference_material=reference, speech_preference=speech,
                     constraint_preference=constraints)
             try:
-                response = await _text_chat_with_fallback(
-                    provider, prompt=prompt, max_tokens=2600,
-                    operation="style_rules", provider_id=effective_provider_id,
+                response = await self._run_cancellable_job(
+                    controller,
+                    username=operator_username,
+                    request_id=request_id,
+                    operation="style_rules",
+                    timeout_seconds=DRAFT_TEXT_TIMEOUT_SECONDS,
+                    runner=lambda deadline: _text_chat_with_fallback(
+                        provider, prompt=prompt, max_tokens=2600,
+                        deadline=deadline, operation="style_rules", provider_id=effective_provider_id,
+                    ),
                 )
             except asyncio.TimeoutError as error:
                 logger.warning(
@@ -1792,25 +2024,9 @@ def build_persona_style_prompt(draft_text, selections, *, reference_material="",
 
 
 def _model_json(raw_text):
-    if type(raw_text) is not str or not raw_text.strip() or len(raw_text) > 100000:
+    if type(raw_text) is not str or not raw_text.strip() or len(raw_text) > 160000:
         raise ValueError("model result is empty or too large")
-    text = raw_text.strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate result key")
-            result[key] = value
-        return result
-
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError("model result is not JSON")
-    return json.loads(text[start:end + 1], object_pairs_hook=unique,
-                      parse_constant=lambda _: (_ for _ in ()).throw(ValueError("invalid JSON number")))
+    return extract_json_object(raw_text)
 
 
 def extract_canonical_persona_sections(text: str) -> dict | None:

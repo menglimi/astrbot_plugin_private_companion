@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import re
 
 from companion_v2.execution.models import TaskError
+from companion_v2.persona_craft.json_extract import MAX_JSON_DECODE_ATTEMPTS, extract_json_object
 from companion_v2.persona_craft.models import MAX_DRAFT_CHARS, MAX_PERSONA_SOURCE_CHARS
 
 
@@ -16,60 +16,11 @@ TEXT_LIMITS = {"provider_id": 200, "source_persona_id": 200, "source_text": MAX_
 MAX_DOCUMENT_BYTES = 1024 * 1024
 MAX_MODEL_CONTEXT_CHARS = 200000
 MAX_MODEL_RESPONSE_CHARS = 180000
-_FENCE_BLOCK = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _RESPONSE_KEYS = frozenset({"reply", "options", "confirmed", "stage", "draft", "lorebook"})
 
 
-MAX_JSON_DECODE_ATTEMPTS = 256
-
-
 def _decode_response_object(raw: str) -> dict:
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate result key")
-            result[key] = value
-        return result
-
-    def reject_nonfinite(_token):
-        raise ValueError("invalid number")
-
-    decoder = json.JSONDecoder(object_pairs_hook=unique, parse_constant=reject_nonfinite)
-    text = raw.strip()
-    search_spaces = []
-    for match in _FENCE_BLOCK.finditer(text):
-        inner = match.group(1).strip()
-        if inner:
-            search_spaces.append(inner)
-    search_spaces.append(text)
-
-    seen_spaces = set()
-    last_error = None
-    for space in search_spaces:
-        if space in seen_spaces:
-            continue
-        seen_spaces.add(space)
-        pos = 0
-        attempts = 0
-        while attempts < MAX_JSON_DECODE_ATTEMPTS:
-            start = space.find("{", pos)
-            if start < 0:
-                break
-            attempts += 1
-            try:
-                parsed, _end = decoder.raw_decode(space, start)
-            except json.JSONDecodeError as error:
-                last_error = error
-                pos = start + 1
-                continue
-            if type(parsed) is dict:
-                return parsed
-            last_error = ValueError("response is not a JSON object")
-            pos = start + 1
-    if last_error is not None:
-        raise last_error
-    raise ValueError("no JSON object found")
+    return extract_json_object(raw, max_attempts=MAX_JSON_DECODE_ATTEMPTS)
 
 
 def invalid():
