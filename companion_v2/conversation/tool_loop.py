@@ -7,6 +7,7 @@ owns sending. External/plugin effects must use their own supervised task adapter
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, replace
 import json
 
@@ -853,43 +854,116 @@ class LocalRoleTools:
                     (stamp(self.tasks.now()), run.task.task_id, call.call_id))
             raise
 
-    async def _execute_authoring(self, run, model_call_id, call):
-        request, old, _ = self._prepare(run, model_call_id, call)
+    def _prepare_or_replay_sync(self, run, model_call_id, call):
+        request, old, rows = self._prepare(run, model_call_id, call)
         if old is not None:
             result, _ = self._validate_result(old, request, run.task.spec.context, self.tasks.now())
-            return ToolExchange(call, encode(result))
-        try:
-            prompt = self.messages.request(run, include_tools=False)
-            result = await self.authoring.execute(run, call, model_call_id, prompt, self.external)
+            return request, ToolExchange(call, encode(result)), rows
+        return request, None, rows
+
+    def _finish_tool_call_sync(self, run, call, *, state, effect, encoded, validate_run=True,
+                               budget_rows=None, budget_error_message=None):
+        if validate_run:
             run.validate()
-            encoded = encode(result)
-            with self.runtime.transaction() as connection:
+        if budget_rows is not None:
+            previous = sum(len(row["result_json"].encode("utf-8")) for row in budget_rows if row["result_json"])
+            if self.external is not None:
+                previous += self.external.material_bytes(run.task.spec.request_ref)
+            if (len(encoded.encode("utf-8")) > MAX_RESULT_BYTES
+                    or previous + len(encoded.encode("utf-8")) > MAX_TURN_RESULT_BYTES):
+                raise TaskError("tool_result_too_large", budget_error_message or "tool result exceeds the local material budget")
+        with self.runtime.transaction() as connection:
+            if validate_run:
                 run.validate()
-                connection.execute("""UPDATE conversation_tool_calls
-                    SET state='succeeded',effect=?,result_json=?,finished_at=?
-                    WHERE task_id=? AND tool_call_id=? AND state='started'""",
-                    (result["effect"], encoded, stamp(self.tasks.now()), run.task.task_id, call.call_id))
-            return ToolExchange(call, encoded)
-        except TaskError as error:
-            children = self.runtime.read_all("""SELECT action,state,effect FROM extension_tool_invocations
-                WHERE parent_task_id=? AND tool_call_id LIKE 'content-authoring-subcall:%'""",
-                (run.task.task_id,))
-            mutation = next((row for row in reversed(children)
-                if row["action"] in ("content.work.create", "content.work.save_candidate")), None)
-            unresolved = mutation is not None and mutation["state"] in ("queued", "running", "unknown", "succeeded")
-            result = {"state": "unknown" if unresolved else "failed", "code": error.code,
-                      "effect": "unknown" if unresolved else "not_committed"}
-            with self.runtime.transaction() as connection:
-                connection.execute("""UPDATE conversation_tool_calls SET state=?,effect=?,result_json=?,finished_at=?
-                    WHERE task_id=? AND tool_call_id=? AND state='started'""",
-                    (result["state"], result["effect"], encode(result), stamp(self.tasks.now()),
-                     run.task.task_id, call.call_id))
-            return ToolExchange(call, encode(result))
-        except BaseException:
-            with self.runtime.transaction() as connection:
+            connection.execute("""UPDATE conversation_tool_calls SET state=?,effect=?,result_json=?,finished_at=?
+                WHERE task_id=? AND tool_call_id=? AND state='started'""",
+                (state, effect, encoded, stamp(self.tasks.now()), run.task.task_id, call.call_id))
+        return ToolExchange(call, encoded)
+
+    def _mark_tool_call_unknown_sync(self, run, call, *, set_effect_unknown=False):
+        with self.runtime.transaction() as connection:
+            if set_effect_unknown:
                 connection.execute("""UPDATE conversation_tool_calls SET state='unknown',effect='unknown',finished_at=?
                     WHERE task_id=? AND tool_call_id=? AND state='started'""",
                     (stamp(self.tasks.now()), run.task.task_id, call.call_id))
+            else:
+                connection.execute("""UPDATE conversation_tool_calls SET state='unknown',finished_at=?
+                    WHERE task_id=? AND tool_call_id=? AND state='started'""",
+                    (stamp(self.tasks.now()), run.task.task_id, call.call_id))
+
+    def _record_authoring_task_error_sync(self, run, call, error):
+        children = self.runtime.read_all("""SELECT action,state,effect FROM extension_tool_invocations
+            WHERE parent_task_id=? AND tool_call_id LIKE 'content-authoring-subcall:%'""",
+            (run.task.task_id,))
+        mutation = next((row for row in reversed(children)
+            if row["action"] in ("content.work.create", "content.work.save_candidate")), None)
+        unresolved = mutation is not None and mutation["state"] in ("queued", "running", "unknown", "succeeded")
+        result = {"state": "unknown" if unresolved else "failed", "code": error.code,
+                  "effect": "unknown" if unresolved else "not_committed"}
+        encoded = encode(result)
+        with self.runtime.transaction() as connection:
+            connection.execute("""UPDATE conversation_tool_calls SET state=?,effect=?,result_json=?,finished_at=?
+                WHERE task_id=? AND tool_call_id=? AND state='started'""",
+                (result["state"], result["effect"], encoded, stamp(self.tasks.now()),
+                 run.task.task_id, call.call_id))
+        return ToolExchange(call, encoded)
+
+    def _check_memory_query_preconditions_sync(self, run, call):
+        if call.action not in {t.action for t in self.catalog_for(run.task.spec.context)}:
+            raise TaskError("memory_access_denied", "memory query is unavailable")
+        arguments = json.loads(call.arguments_json)
+        from companion_v2.memory.tools import ACTIONS
+        _, required, optional = ACTIONS[call.action]
+        if (type(arguments) is not dict or set(required) - set(arguments)
+                or set(arguments) - set(required) - set(optional)
+                or type(arguments.get("query_intent")) is not str
+                or len(arguments["query_intent"]) > 2000
+                or arguments.get("kind", "facts") not in ("facts", "sources", "experiences", "all")):
+            return None, True
+        if self.runtime.read_one("SELECT 1 FROM conversation_tool_calls WHERE task_id=? AND tool_call_id=?",
+                                 (run.task.task_id, call.call_id)):
+            return None, True
+        return arguments, False
+
+    def _commit_memory_rerank_sync(self, run, call, exchange, result, payload):
+        run.validate()
+        encoded = encode({**result, "payload": payload})
+        if len(encoded.encode("utf-8")) > MAX_RESULT_BYTES:
+            return exchange
+        with self.runtime.transaction() as db:
+            run.validate()
+            row = db.execute("SELECT * FROM conversation_tool_calls WHERE task_id=? AND tool_call_id=?",
+                             (run.task.task_id, call.call_id)).fetchone()
+            if row is not None and row["state"] == "succeeded" and row["result_json"] == exchange.result_json:
+                self._validate_result(row, None, run.task.spec.context, self.tasks.now())
+                total = sum(len(r["result_json"].encode("utf-8")) for r in self._rows(run.task.spec.request_ref)
+                            if r["result_json"] and r["tool_call_id"] != call.call_id)
+                if self.external is not None:
+                    total += self.external.material_bytes(run.task.spec.request_ref)
+                if total + len(encoded.encode("utf-8")) <= MAX_TURN_RESULT_BYTES:
+                    updated = db.execute("""UPDATE conversation_tool_calls SET result_json=?
+                        WHERE task_id=? AND tool_call_id=? AND state='succeeded' AND result_json=?""",
+                        (encoded, run.task.task_id, call.call_id, exchange.result_json))
+                    if updated.rowcount:
+                        return ToolExchange(call, encoded)
+        return exchange
+
+    async def _execute_authoring(self, run, model_call_id, call):
+        _, replay, _ = await asyncio.to_thread(self._prepare_or_replay_sync, run, model_call_id, call)
+        if replay is not None:
+            return replay
+        try:
+            prompt = await asyncio.to_thread(self.messages.request, run, include_tools=False)
+            result = await self.authoring.execute(run, call, model_call_id, prompt, self.external)
+            encoded = encode(result)
+            return await asyncio.to_thread(
+                self._finish_tool_call_sync, run, call,
+                state="succeeded", effect=result["effect"], encoded=encoded,
+            )
+        except TaskError as error:
+            return await asyncio.to_thread(self._record_authoring_task_error_sync, run, call, error)
+        except BaseException:
+            await asyncio.to_thread(self._mark_tool_call_unknown_sync, run, call, set_effect_unknown=True)
             raise
 
     async def execute_async(self, run, model_call_id: str, call: ToolCall) -> ToolExchange:
@@ -902,165 +976,96 @@ class LocalRoleTools:
                 return await self._execute_semantic(run, model_call_id, call)
             if call.action == "memory.query":
                 # Identity/catalog validation precedes any external embedding request.
-                if call.action not in {t.action for t in self.catalog_for(run.task.spec.context)}:
-                    raise TaskError("memory_access_denied", "memory query is unavailable")
-                arguments = json.loads(call.arguments_json)
-                from companion_v2.memory.tools import ACTIONS
-                _, required, optional = ACTIONS[call.action]
-                if (type(arguments) is not dict or set(required) - set(arguments)
-                        or set(arguments) - set(required) - set(optional)
-                        or type(arguments.get("query_intent")) is not str
-                        or len(arguments["query_intent"]) > 2000
-                        or arguments.get("kind", "facts") not in ("facts", "sources", "experiences", "all")):
-                    return self.execute(run, model_call_id, call)
-                if self.runtime.read_one("SELECT 1 FROM conversation_tool_calls WHERE task_id=? AND tool_call_id=?",
-                                         (run.task.task_id, call.call_id)):
-                    return self.execute(run, model_call_id, call)
+                arguments, fallback = await asyncio.to_thread(self._check_memory_query_preconditions_sync, run, call)
+                if fallback:
+                    return await asyncio.to_thread(self.execute, run, model_call_id, call)
                 prepared = await self.semantic.prepare_memory(run.task.spec.context, arguments)
-                exchange = self.execute(run, model_call_id, call, prepared=prepared)
+                exchange = await asyncio.to_thread(self.execute, run, model_call_id, call, prepared=prepared)
                 result = json.loads(exchange.result_json)
                 if result.get("state") == "succeeded":
                     self.semantic.memory.remember_cursor(run.task.spec.context, result["payload"], prepared)
                     payload = await self.semantic.memory.rerank(run.task.spec.context, arguments["query_intent"], result["payload"])
                     if payload != result["payload"]:
-                        run.validate()
-                        encoded = encode({**result, "payload": payload})
-                        if len(encoded.encode("utf-8")) <= MAX_RESULT_BYTES:
-                            with self.runtime.transaction() as db:
-                                run.validate()
-                                row = db.execute("SELECT * FROM conversation_tool_calls WHERE task_id=? AND tool_call_id=?",
-                                                 (run.task.task_id, call.call_id)).fetchone()
-                                if row is not None and row["state"] == "succeeded" and row["result_json"] == exchange.result_json:
-                                    self._validate_result(row, None, run.task.spec.context, self.tasks.now())
-                                    total = sum(len(r["result_json"].encode("utf-8")) for r in self._rows(run.task.spec.request_ref)
-                                                if r["result_json"] and r["tool_call_id"] != call.call_id)
-                                    if self.external is not None:
-                                        total += self.external.material_bytes(run.task.spec.request_ref)
-                                    if total + len(encoded.encode("utf-8")) <= MAX_TURN_RESULT_BYTES:
-                                        updated = db.execute("""UPDATE conversation_tool_calls SET result_json=?
-                                            WHERE task_id=? AND tool_call_id=? AND state='succeeded' AND result_json=?""",
-                                            (encoded, run.task.task_id, call.call_id, exchange.result_json))
-                                        if updated.rowcount:
-                                            exchange = ToolExchange(call, encoded)
+                        exchange = await asyncio.to_thread(
+                            self._commit_memory_rerank_sync, run, call, exchange, result, payload
+                        )
                 return exchange
         if self.authoring is not None and call.action in self.authoring.actions:
             return await self._execute_authoring(run, model_call_id, call)
         if self.external is None or call.action not in self.external.actions:
-            return self.execute(run, model_call_id, call)
+            return await asyncio.to_thread(self.execute, run, model_call_id, call)
         if run.task.spec.context.scope.kind is ScopeKind.GROUP and call.action not in GROUP_EXTERNAL_ACTIONS:
             raise TaskError("group_action_unavailable", "this external action is not exposed to groups")
-        request, old, _ = self._prepare(run, model_call_id, call)
-        if old is not None:
-            result, _ = self._validate_result(old, request, run.task.spec.context, self.tasks.now())
-            return ToolExchange(call, encode(result))
+        _, replay, _ = await asyncio.to_thread(self._prepare_or_replay_sync, run, model_call_id, call)
+        if replay is not None:
+            return replay
         try:
             try:
                 result = await self.external.execute(run, call)
             except TaskError as error:
                 # Only a rejection before a child exists proves this call did not dispatch.
-                if self.runtime.read_one("SELECT 1 FROM extension_tool_invocations WHERE parent_task_id = ? AND tool_call_id = ?",
-                                         (run.task.task_id, call.call_id)):
+                if await asyncio.to_thread(
+                    self.runtime.read_one,
+                    "SELECT 1 FROM extension_tool_invocations WHERE parent_task_id = ? AND tool_call_id = ?",
+                    (run.task.task_id, call.call_id),
+                ):
                     raise
                 unresolved = error.code == "external_effect_unresolved"
                 result = {"state": "unknown" if unresolved else "failed", "code": error.code,
                           "effect": ("unknown" if unresolved else "not_committed") if self._effectful(call.action) else "none"}
-            with self.runtime.transaction() as connection:
-                run.validate()
-                encoded = encode(result)
-                connection.execute("""UPDATE conversation_tool_calls SET state = ?, effect = ?, result_json = ?,
-                    finished_at = ? WHERE task_id = ? AND tool_call_id = ? AND state = 'started'""",
-                    (result["state"], result["effect"], encoded, stamp(self.tasks.now()), run.task.task_id, call.call_id))
-            return ToolExchange(call, encoded)
+            return await asyncio.to_thread(
+                self._finish_tool_call_sync, run, call,
+                state=result["state"], effect=result["effect"], encoded=encode(result),
+            )
         except BaseException:
-            with self.runtime.transaction() as connection:
-                connection.execute("""UPDATE conversation_tool_calls SET state = 'unknown', finished_at = ?
-                    WHERE task_id = ? AND tool_call_id = ? AND state = 'started'""",
-                    (stamp(self.tasks.now()), run.task.task_id, call.call_id))
+            await asyncio.to_thread(self._mark_tool_call_unknown_sync, run, call)
             raise
 
     async def _execute_weather(self, run, model_call_id, call):
-        request, old, rows = self._prepare(run, model_call_id, call)
-        if old is not None:
-            result, _ = self._validate_result(old, request, run.task.spec.context, self.tasks.now())
-            return ToolExchange(call, encode(result))
+        _, replay, rows = await asyncio.to_thread(self._prepare_or_replay_sync, run, model_call_id, call)
+        if replay is not None:
+            return replay
         try:
             result = await self.weather.execute(run, run.task.spec.context,
                 json.loads(call.arguments_json), observed_at=self.tasks.now())
-            run.validate()
-            encoded = encode(result)
-            previous = sum(len(row["result_json"].encode("utf-8")) for row in rows if row["result_json"])
-            if self.external is not None:
-                previous += self.external.material_bytes(run.task.spec.request_ref)
-            if (len(encoded.encode("utf-8")) > MAX_RESULT_BYTES
-                    or previous + len(encoded.encode("utf-8")) > MAX_TURN_RESULT_BYTES):
-                raise TaskError("tool_result_too_large", "weather result exceeds the local material budget")
-            with self.runtime.transaction() as connection:
-                run.validate()
-                connection.execute("""UPDATE conversation_tool_calls SET state=?,effect=?,result_json=?,finished_at=?
-                    WHERE task_id=? AND tool_call_id=? AND state='started'""",
-                    (result["state"], result["effect"], encoded, stamp(self.tasks.now()),
-                     run.task.task_id, call.call_id))
-            return ToolExchange(call, encoded)
+            return await asyncio.to_thread(
+                self._finish_tool_call_sync, run, call,
+                state=result["state"], effect=result["effect"], encoded=encode(result),
+                budget_rows=rows, budget_error_message="weather result exceeds the local material budget",
+            )
         except BaseException:
-            with self.runtime.transaction() as connection:
-                connection.execute("""UPDATE conversation_tool_calls SET state='unknown',finished_at=?
-                    WHERE task_id=? AND tool_call_id=? AND state='started'""",
-                    (stamp(self.tasks.now()), run.task.task_id, call.call_id))
+            await asyncio.to_thread(self._mark_tool_call_unknown_sync, run, call)
             raise
 
     async def _execute_web_search(self, run, model_call_id, call):
-        request, old, rows = self._prepare(run, model_call_id, call)
-        if old is not None:
-            result, _ = self._validate_result(old, request, run.task.spec.context, self.tasks.now())
-            return ToolExchange(call, encode(result))
+        _, replay, rows = await asyncio.to_thread(self._prepare_or_replay_sync, run, model_call_id, call)
+        if replay is not None:
+            return replay
         try:
             result = await self.web.execute(run, run.task.spec.context,
                 json.loads(call.arguments_json), observed_at=self.tasks.now())
-            run.validate()
-            encoded = encode(result)
-            previous = sum(len(row["result_json"].encode("utf-8")) for row in rows if row["result_json"])
-            if self.external is not None:
-                previous += self.external.material_bytes(run.task.spec.request_ref)
-            if (len(encoded.encode("utf-8")) > MAX_RESULT_BYTES
-                    or previous + len(encoded.encode("utf-8")) > MAX_TURN_RESULT_BYTES):
-                raise TaskError("tool_result_too_large", "web search result exceeds the local material budget")
-            with self.runtime.transaction() as connection:
-                run.validate()
-                connection.execute("""UPDATE conversation_tool_calls SET state=?,effect=?,result_json=?,finished_at=?
-                    WHERE task_id=? AND tool_call_id=? AND state='started'""",
-                    (result["state"], result["effect"], encoded, stamp(self.tasks.now()),
-                     run.task.task_id, call.call_id))
-            return ToolExchange(call, encoded)
+            return await asyncio.to_thread(
+                self._finish_tool_call_sync, run, call,
+                state=result["state"], effect=result["effect"], encoded=encode(result),
+                budget_rows=rows, budget_error_message="web search result exceeds the local material budget",
+            )
         except BaseException:
-            with self.runtime.transaction() as connection:
-                connection.execute("""UPDATE conversation_tool_calls SET state='unknown',finished_at=?
-                    WHERE task_id=? AND tool_call_id=? AND state='started'""",
-                    (stamp(self.tasks.now()), run.task.task_id, call.call_id))
+            await asyncio.to_thread(self._mark_tool_call_unknown_sync, run, call)
             raise
 
     async def _execute_semantic(self, run, model_call_id, call):
-        request, old, rows = self._prepare(run, model_call_id, call)
-        if old is not None:
-            result, _ = self._validate_result(old, request, run.task.spec.context, self.tasks.now())
-            return ToolExchange(call, encode(result))
+        _, replay, rows = await asyncio.to_thread(self._prepare_or_replay_sync, run, model_call_id, call)
+        if replay is not None:
+            return replay
         try:
             result = await self.semantic.execute(run, call)
-            run.validate()
-            encoded = encode(result)
-            previous = sum(len(r["result_json"].encode("utf-8")) for r in rows if r["result_json"])
-            if self.external is not None:
-                previous += self.external.material_bytes(run.task.spec.request_ref)
-            if len(encoded.encode("utf-8")) > MAX_RESULT_BYTES or previous + len(encoded.encode("utf-8")) > MAX_TURN_RESULT_BYTES:
-                raise TaskError("tool_result_too_large", "semantic result exceeds the material budget")
-            with self.runtime.transaction() as db:
-                db.execute("""UPDATE conversation_tool_calls SET state='succeeded',effect=?,result_json=?,finished_at=?
-                    WHERE task_id=? AND tool_call_id=? AND state='started'""",
-                    (result["effect"], encoded, stamp(self.tasks.now()), run.task.task_id, call.call_id))
-            return ToolExchange(call, encoded)
+            return await asyncio.to_thread(
+                self._finish_tool_call_sync, run, call,
+                state="succeeded", effect=result["effect"], encoded=encode(result),
+                budget_rows=rows, budget_error_message="semantic result exceeds the material budget",
+            )
         except BaseException:
-            with self.runtime.transaction() as db:
-                db.execute("""UPDATE conversation_tool_calls SET state='unknown',finished_at=?
-                    WHERE task_id=? AND tool_call_id=? AND state='started'""", (stamp(self.tasks.now()), run.task.task_id, call.call_id))
+            await asyncio.to_thread(self._mark_tool_call_unknown_sync, run, call)
             raise
 
     def observe(self, batch_id):
