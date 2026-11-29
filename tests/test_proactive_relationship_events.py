@@ -485,6 +485,7 @@ class OpenLoopContactEventTests(ContactScheduleFixture, unittest.IsolatedAsyncio
         self.clock.advance(timedelta(minutes=10))
         plan = app.contact_schedule._plan(self._latest_row(app, context), self.clock.now())
         self.assertIsNotNone(plan)
+        self.assertTrue(app.agenda.repository.claim_open_loop_followup(memo_id, at=self.clock.now()))
         result = await app.contact_schedule._run(plan)
         self.assertTrue(result.is_success, getattr(result, "failure", None))
         memo = app.agenda.read_memo(context.actor, target=target, memo_id=memo_id,
