@@ -1352,6 +1352,17 @@ test("PR-20: room.editor search/openRoomEditor dispatch and expanded SEARCH_EXTE
   roomOpened = h.window.__roomOpened;
   assert.equal(roomOpened, 2, "openSearchSetting with roomEditor:true must invoke openRoomEditor()");
 
+  /* 2b. Opening 事实治理 entry clicks #memory-area-facts and highlights it */
+  let factsClicked = false;
+  h.elementsById.set("memory-area-facts", {
+    click() { factsClicked = true; },
+    scrollIntoView() {},
+    focus() {},
+    classList: { add() {}, remove() {} },
+  });
+  await h.run(`openSearchPage(searchIndex.find(item => item[0] === "事实治理"))`);
+  assert.equal(factsClicked, true, "openSearchPage with 事实治理 entry must click #memory-area-facts");
+
   /* 3. SEARCH_EXTENDED_FIELD_SELECTOR includes all newly expanded standalone data-*-field attributes */
   const selectorStr = h.run("SEARCH_EXTENDED_FIELD_SELECTOR");
   for (const attr of [

@@ -513,7 +513,10 @@ for (const group of requiredGroups) {
   }
 }
 
-/* 5. All 8 学习与反思 sub-tabs must exist in searchIndex */
+/* 5. Permanent structural immunization gate:
+ *    EVERY sidebar nav tab, life tab, perception-detail-* single-item panel,
+ *    output/expression/understanding/models/data/learning/governance/contact sub-tab
+ *    must be reachable through searchIndex or searchableConfigEntries(). */
 const learningSubtabs = new Set(
   searchIndex
     .filter(item => item[3] === "manage" && item[4] === "learning")
@@ -524,8 +527,83 @@ for (const expected of ["overview", "strategy", "review", "chain", "expression",
     errors.push(`Missing learning sub-tab in searchIndex: ${expected}`);
   }
 }
+const manageTabIds = vm.runInContext("manageTabs.map(t => t[0])", ctx);
+const indexedManageTabs = new Set(searchIndex.filter(item => item[3] === "manage").map(item => item[4]));
+for (const tabId of manageTabIds) {
+  if (!indexedManageTabs.has(tabId)) {
+    errors.push(`Sidebar manageTab "${tabId}" is missing from searchIndex`);
+  }
+}
+const indexedLifeTabs = new Set(searchIndex.filter(item => item[3] === "life").map(item => item[4]));
+for (const lifeTab of ["home", "state", "diary"]) {
+  if (!indexedLifeTabs.has(lifeTab)) {
+    errors.push(`Life nav tab "${lifeTab}" is missing from searchIndex`);
+  }
+}
 
-/* 6. Fuzzy / Synonym / Pinyin (including ü→u) / Alias / Restored-section recall verification */
+const coveredPercPanels = new Set();
+const coveredOutTabs = new Set();
+const coveredExprModules = new Set();
+const coveredUndTabs = new Set();
+const coveredContactViews = new Set();
+const coveredModelsTabs = new Set();
+const coveredDataSubtabs = new Set();
+const coveredGovPanes = new Set();
+for (const item of searchIndex) {
+  const [, , , , tab, opts = {}] = item;
+  if (opts.perceptionTab) { const p = String(opts.perceptionTab).split(":")[1]; if (p) coveredPercPanels.add(p); }
+  if (opts.outputTab) coveredOutTabs.add(opts.outputTab);
+  if (opts.understandingTab) coveredUndTabs.add(opts.understandingTab);
+  if (opts.contactView) coveredContactViews.add(opts.contactView);
+  if (tab === "models") coveredModelsTabs.add(opts.modelsTab || opts.subtab || "fn");
+  if (tab === "data") coveredDataSubtabs.add(opts.subtab || "storage");
+  if (tab === "governance") coveredGovPanes.add(opts.subtab || "profile");
+}
+for (const r of entries) {
+  const loc = r.location || {};
+  if (loc.perceptionTab) { const p = String(loc.perceptionTab).split(":")[1]; if (p) coveredPercPanels.add(p); }
+  if (loc.outputTab) coveredOutTabs.add(loc.outputTab);
+  if (loc.expressionModule) coveredExprModules.add(loc.expressionModule);
+  if (loc.understandingTab) coveredUndTabs.add(loc.understandingTab);
+  if (loc.contactView) coveredContactViews.add(loc.contactView);
+  if (loc.tab === "models") coveredModelsTabs.add(loc.modelsTab || loc.subtab || "fn");
+  if (loc.tab === "data") coveredDataSubtabs.add(loc.subtab || "storage");
+  if (loc.tab === "governance") coveredGovPanes.add(loc.subtab || "profile");
+}
+for (const panelId of [...perceptionHtml.matchAll(/id="(perception-detail-[a-z0-9-]+)"/g)].map(m => m[1])) {
+  if (!coveredPercPanels.has(panelId)) {
+    errors.push(`Uncovered perception single-item panel (no search entry routes to it): #${panelId}`);
+  }
+}
+for (const outId of outputPanelIds.keys()) {
+  if (!coveredOutTabs.has(outId)) {
+    errors.push(`Uncovered output sub-tab (no search entry routes to it): ${outId}`);
+  }
+}
+for (const exprId of expressionPanelIds.keys()) {
+  if (!coveredExprModules.has(exprId)) {
+    errors.push(`Uncovered expression module (no search entry routes to it): ${exprId}`);
+  }
+}
+for (const undId of [...new Set([...understandingHtml.matchAll(/data-understanding-tab="([a-z0-9-]+)"/g)].map(m => m[1]))]) {
+  if (!coveredUndTabs.has(undId)) {
+    errors.push(`Uncovered understanding sub-tab (no search entry routes to it): ${undId}`);
+  }
+}
+for (const mTab of ["fn", "voice", "image", "search", "pricing", "quota", "laya"]) {
+  if (!coveredModelsTabs.has(mTab)) errors.push(`Uncovered models sub-tab: ${mTab}`);
+}
+for (const dSub of ["storage", "tuning", "backup", "migration", "port"]) {
+  if (!coveredDataSubtabs.has(dSub)) errors.push(`Uncovered data sub-tab: ${dSub}`);
+}
+for (const gPane of ["profile", "relationship", "questionnaire", "knowledge"]) {
+  if (!coveredGovPanes.has(gPane)) errors.push(`Uncovered governance pane: ${gPane}`);
+}
+for (const cView of ["dial", "purposes", "morning", "budgets", "gates", "sources", "materials"]) {
+  if (!coveredContactViews.has(cView)) errors.push(`Uncovered contact workbench view: ${cView}`);
+}
+
+/* 6. Fuzzy / Synonym / Pinyin (including ü→u) / Alias / Restored-section / Redesigned-surface recall verification */
 const probes = [
   { q: "陪伴通用模型", expectField: "model.provider_id" },
   { q: "共享启动模型", expectField: "model.provider_id" },
@@ -551,6 +629,29 @@ const probes = [
   { q: "zhenglicelue", expectPage: "整理策略" },
   { q: "布置房间", expectPage: "布置房间" },
   { q: "家具摆放", expectField: "room_house_style" },
+  /* Redesigned & high-frequency Companion surfaces */
+  { q: "QQ 空间", expectPage: "行动" },
+  { q: "能力开关", expectField: "qzone_capability_switches" },
+  { q: "频控与主题策略", expectField: "qzone_rate_topic_policy" },
+  { q: "强度档位", expectField: "proactive_intensity_preset" },
+  { q: "qddw", expectField: "proactive_intensity_preset" },
+  { q: "感知仪表盘", expectPage: "感知" },
+  { q: "gzybp", expectPage: "感知" },
+  { q: "外部资讯", expectPage: "外部资讯" },
+  { q: "日期与历法", expectPage: "日期与历法" },
+  { q: "语音模型", expectPage: "语音模型" },
+  { q: "订阅余量", expectField: "model_quota_dashboard" },
+  { q: "订阅窗口", expectField: "model_quota_dashboard" },
+  { q: "事实治理", expectPage: "事实治理" },
+  { q: "sszl", expectPage: "事实治理" },
+  { q: "日程细化", expectField: "planning_refine_minutes" },
+  { q: "rcxh", expectField: "planning_refine_minutes" },
+  { q: "连续接话置信阈值", expectField: "laya_followup_threshold" },
+  { q: "产出图库", expectPage: "产出图库" },
+  { q: "主动检视", expectPage: "主动检视" },
+  { q: "zdjs", expectPage: "主动检视" },
+  { q: "系统提示词", expectPage: "系统提示词" },
+  { q: "提示词预览", expectPage: "系统提示词" },
 ];
 for (const probe of probes) {
   const hits = rankedSearchResults(probe.q);
