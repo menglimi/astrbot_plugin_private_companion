@@ -360,7 +360,7 @@ window.CompanionStatePage = (() => {
     location:["位置","map-pin"],mood:["心情","smile"],planning:["日程与规划","calendar-days"],weather:["天气感知","cloud-sun"],
     datetime:["时间与日期","calendar-clock"],patrol:["每日巡视","scan-heart"],presentation:["QQ 状态","radio-tower"]};
   const featureEditors={energy:"intensity",health:"health",hunger:"hunger",cycle:"cycle",mood:"mood",
-    planning:"planning",datetime:"datetime",patrol:"patrol",presentation:"settings"};
+    planning:"planning",weather:"weather",datetime:"datetime",patrol:"patrol",presentation:"settings"};
   /* 头部副标题：与「当前情况」的 detail 同源，落到设计稿 5 段骨架第 1 段。 */
   const featureSubtitles={
     energy:"日常精力随休息、活动与互动自然演化，可单独设置表达强度。",
@@ -494,7 +494,10 @@ window.CompanionStatePage = (() => {
     if(!feature||!featureInfo[feature])return "";
     const [title,icon]=featureInfo[feature],values=status.state?.values||{},settings=status.settings||{};
     let body="";
-    if(feature==="energy")body=workspaceOverview(status,feature)+(editor?.markup({feature,related:relatedSettings([["生理期 · 周期精力偏移","六阶段的精力偏移在「生理期」子页面里单独设置。","calendar-heart",'data-state-open-feature="cycle"']])})||"");
+    if(feature==="energy"){
+      const cyclePhaseCopy=settings.cycle_mode==="basic"?"三阶段":settings.cycle_mode==="six_phase"?"六阶段":"各阶段";
+      body=workspaceOverview(status,feature)+(editor?.markup({feature,related:relatedSettings([["生理期 · 周期精力偏移",`${cyclePhaseCopy}的精力偏移在「生理期」子页面里单独设置。`,"calendar-heart",'data-state-open-feature="cycle"']])})||"");
+    }
     else if(feature==="sleep") {
       const plan=status.sleep_schedule||{},execution=status.body_sleep;
       const rhythmNames={awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",sleeping:"睡眠中",recovering:"醒来恢复"};
@@ -1047,6 +1050,7 @@ window.CompanionStatePage = (() => {
       if(editor&&!editor.discardIfPristine())return;
       section="state";activeFeature="weather";render();schedule();
       root?.querySelector("#state-feature-detail")?.scrollIntoView({behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth",block:"nearest"});
+      if(typeof CustomEvent==="function")window.dispatchEvent?.(new CustomEvent("companion:state-route"));
       return;
     }
     const close=event.target.closest("[data-state-feature-close]");

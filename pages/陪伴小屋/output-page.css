@@ -156,7 +156,17 @@
 .output-page #imageOutputWorkspace [data-wb-row="scene_presets_json"]{display:none!important}
 .output-page #imageOutputWorkspace [data-wb-group="scenes"]{display:none}
 .output-page #imageOutputWorkspace [data-wb-group="prompts"] textarea{min-height:35px;line-height:1.6}
-.output-page #imageOutputWorkspace [data-wb-group="prompts"] .wb-field{grid-column:auto}
+.output-page #imageOutputWorkspace [data-wb-group="prompts"] .wb-field:has(textarea){grid-column:auto}
+.output-page #imageOutputWorkspace [data-wb-group="prompts"] .wb-field:has(.wb-switch){grid-column:1/-1;padding:var(--sp-2) var(--sp-3);border:1px solid color-mix(in srgb,var(--t-accent) 26%,var(--t-line));border-radius:var(--r-xs);background:color-mix(in srgb,var(--t-accent-quiet) 32%,var(--t-surface-raised))}
+.output-page #imageOutputWorkspace [data-wb-group="prompts"] .wb-field:has(.wb-switch) .wb-field-main{display:grid;grid-template-columns:minmax(8em,1fr) auto;align-items:center;gap:var(--sp-1) var(--sp-3);min-height:32px}
+.output-page #imageOutputWorkspace [data-wb-group="prompts"] .wb-field:has(.wb-switch) .wb-field-main>.wb-label{grid-column:1;grid-row:1;display:inline-flex;align-items:center;gap:var(--sp-1);flex-wrap:wrap;color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:550;line-height:1.45}
+.output-page #imageOutputWorkspace [data-wb-group="prompts"] .wb-field:has(.wb-switch) .wb-field-main>.wb-help{grid-column:1;grid-row:2}
+.output-page #imageOutputWorkspace [data-wb-group="prompts"] .wb-field:has(.wb-switch) .wb-field-main>.wb-control{grid-column:2;grid-row:1 / span 2;width:auto;justify-self:end}
+@container (max-width:20rem){
+  .output-page #imageOutputWorkspace [data-wb-group="prompts"] .wb-field:has(.wb-switch) .wb-field-main{grid-template-columns:minmax(0,1fr)}
+  .output-page #imageOutputWorkspace [data-wb-group="prompts"] .wb-field:has(.wb-switch) .wb-field-main>.wb-control{grid-column:1;grid-row:2;justify-self:start}
+  .output-page #imageOutputWorkspace [data-wb-group="prompts"] .wb-field:has(.wb-switch) .wb-field-main>.wb-help{grid-column:1;grid-row:3}
+}
 .output-material-settings{display:grid!important;grid-template-columns:minmax(0,35fr) minmax(0,65fr);align-items:start;gap:var(--sp-4)!important}
 .output-material-settings .wb-card{background:var(--t-surface-raised)}
 .output-material-settings .wb-group-head{display:none}

@@ -98,7 +98,8 @@
 .mem-main{
   display:flex;flex-direction:column;gap:var(--sp-4);min-width:0;
   /* 预留底部安全呼吸空间，避免右下角常驻小屋浮窗遮挡详情底部动作与来源 */
-  padding-bottom:var(--sp-8);
+  padding-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--sp-5));
+  scroll-padding-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--sp-6));
 }
 
 /* ===== 概况与外部记忆联动 ===== */
@@ -396,11 +397,11 @@
 /* ===== 双栏主骨架（左流 + 右详情） ===== */
 .mem-split{
   display:grid;grid-template-columns:minmax(252px,.76fr) minmax(0,1.24fr);
-  align-items:stretch;min-width:0;
+  align-items:stretch;min-width:0;background:var(--t-surface-soft);
 }
 .mem-corpus{
   display:flex;flex-direction:column;gap:var(--sp-1);min-width:0;
-  padding:var(--sp-2);max-height:min(68vh,700px);overflow-y:auto;overscroll-behavior:contain;
+  padding:var(--sp-2);flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;
   scrollbar-width:thin;scrollbar-color:var(--t-line-firm) transparent;
 }
 .mem-corpus::-webkit-scrollbar{width:6px}
@@ -477,6 +478,14 @@
   min-width:0;padding:var(--sp-4) var(--sp-5) var(--sp-7);
   background:var(--t-surface);container-type:inline-size;
   transition:opacity var(--dur-fast) ease;
+}
+#homeShell[data-away="true"] .mem-detail{
+  /* 预留底部悬浮小屋避让空间：展开版本历史或编辑底部表单时可平滑滚离右下角画中画 */
+  padding-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--sp-7));
+  scroll-padding-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--sp-7));
+}
+#homeShell[data-away="true"] .mem-detail :is(.mem-edit-card,.mem-source-card,.mem-revisions-card,.mem-identifiers,input,textarea,button){
+  scroll-margin-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--sp-6));
 }
 .mem-detail.is-updating{opacity:.72}
 .mem-detail-empty{padding:var(--sp-7) var(--sp-5);text-align:center;color:var(--t-text-faint);font-size:var(--fs-body);line-height:1.8}
@@ -575,8 +584,11 @@
 .mem-meta-grid dd.is-mono,.mem-mono{
   font-family:var(--numeric-font);font-size:var(--fs-tiny);font-variant-numeric:tabular-nums;
 }
+.mem-meta-grid.is-fact-meta{grid-template-columns:repeat(3,minmax(0,1fr))}
+.mem-meta-grid.is-fact-meta>div:first-child{grid-column:1 / -1}
 @container (max-width:390px){
   .mem-meta-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .mem-meta-grid.is-fact-meta{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 
 /* 原地刷新变动微动效（受 reduced-motion / data-motion 约束） */
@@ -617,8 +629,13 @@
 }
 .mem-form textarea{resize:vertical;min-height:76px}
 .mem-form-actions{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
+#homeShell[data-away="true"] .mem-form-actions{padding-right:calc(var(--shell-pip-w,0px) + var(--sp-4))}
 
-/* ===== 修订时间轴 ===== */
+/* ===== 修订时间轴（紧贴动作条下方的结构化抽屉卡） ===== */
+.mem-revisions-card{
+  margin-top:var(--sp-3);padding:var(--sp-3) var(--sp-4);
+  background:var(--t-surface-soft);border:1px solid var(--t-line);border-radius:var(--r-md);
+}
 .mem-timeline{list-style:none;margin:var(--sp-3) 0 0;padding:0 0 0 var(--sp-4);position:relative}
 .mem-timeline::before{
   content:"";position:absolute;left:3px;top:6px;bottom:6px;width:1px;background:var(--t-line);
@@ -884,7 +901,14 @@
   .mem-detail-close{display:inline-flex!important;margin-right:auto}
   .mem-vitals-figure b{font-size:var(--fs-display)}
 }
-@media(min-width:881px){.mem-detail-close{display:none!important}}
+@media(min-width:881px){
+  .mem-detail-close{display:none!important}
+  .mem-list-pane{
+    position:sticky;top:var(--sp-3);align-self:start;
+    max-height:calc(100dvh - var(--sp-6));border-right:0;
+  }
+  .mem-detail{border-left:1px solid var(--t-line)}
+}
 @media(max-width:650px){
   .memory-route-tabs{display:flex;width:100%;margin-inline:0;padding:var(--sp-1)}
   .memory-route-tab{flex:1 1 auto;min-height:40px;padding:0 var(--sp-3)}
@@ -899,7 +923,7 @@
   .mem-overview-grid{grid-template-columns:repeat(2,minmax(0,1fr));padding:var(--sp-3)}
   .mem-linkage{margin:0 var(--sp-3) var(--sp-3);padding:var(--sp-3)}
   .mem-linkage-counts{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .mem-meta-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .mem-meta-grid,.mem-meta-grid.is-fact-meta{grid-template-columns:repeat(2,minmax(0,1fr))}
   .mem-detail-badges{margin-left:0}
 }
 

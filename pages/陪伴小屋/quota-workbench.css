@@ -59,6 +59,21 @@
   min-width: 0;
 }
 
+.qw-hero-core {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.qw-awareness-slot {
+  min-width: 0;
+}
+
+.qw-awareness-slot:empty {
+  display: none;
+}
+
 .qw-hero-head {
   display: flex;
   align-items: flex-start;

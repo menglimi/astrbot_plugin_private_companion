@@ -568,7 +568,7 @@ window.CompanionMemoryPage = (() => {
       <span class="mem-summary-label">${ICON.facts}当前表述</span>
       <p class="mem-summary-text">${e(value.representation || (value.unavailable_reason ? reason(value.unavailable_reason) : "来源不可读取，正文已隐藏。"))}</p>
     </section>
-    <dl class="mem-meta-grid">
+    <dl class="mem-meta-grid is-fact-meta">
       <div><dt>对象</dt><dd title="${e(value.object || "")}">${e(value.object || "—")}</dd></div>
       <div><dt>版本</dt><dd class="is-mono">v${e(value.revision)}</dd></div>
       <div><dt>归属</dt><dd${subjectTitle}>${e(subjectText)}</dd></div>
@@ -582,6 +582,17 @@ window.CompanionMemoryPage = (() => {
       ${active?button("memory-fact-forget","遗忘",data.busy||data.loading,"danger"):""}
       ${button("memory-revisions",data.revisions.length?`收起版本历史（${data.revisions.length}）`:"查看版本历史",data.busy||data.loading,"","mem-actions-end")}
     </div>
+    ${data.revisions.length?`<section class="mem-revisions-card" aria-label="版本历史">
+      <div class="mem-card-head">
+        <h4>版本历史</h4>
+        <small>最新在上 · 共 ${num(data.revisions.length)} 版</small>
+      </div>
+      <ul class="mem-timeline">${[...data.revisions].reverse().map(row=>`<li>
+        <time>第 ${e(row.revision)} 版</time>
+        <p><span class="mem-timeline-op">${e(LIFECYCLE.find(entry=>entry.key===row.state)?.label || "历史版本")}</span>${e(row.representation || (row.unavailable_reason?reason(row.unavailable_reason):"该版本正文已按遗忘规则清除。"))}</p>
+        ${row.object?`<p class="mem-timeline-obj">对象：${e(row.object)}</p>`:""}
+      </li>`).join("")}</ul>
+    </section>`:""}
     ${active?`<form id="memory-correction-form" class="mem-form mem-edit-card">
       <div class="mem-card-head">
         <h4>编辑并保存为新版本</h4>
@@ -597,13 +608,7 @@ window.CompanionMemoryPage = (() => {
         ${sourceCount?`<small>关联 ${num(sourceCount)} 份</small>`:""}
       </div>
       ${sourceButtons(data.factDetail.sources, data.factDetail.session_id)}
-    </section>
-    ${data.revisions.length?`<h4 class="mem-sub">版本历史<small>最新在上</small></h4>
-      <ul class="mem-timeline">${[...data.revisions].reverse().map(row=>`<li>
-        <time>第 ${e(row.revision)} 版</time>
-        <p><span class="mem-timeline-op">${e(LIFECYCLE.find(entry=>entry.key===row.state)?.label || "历史版本")}</span>${e(row.representation || (row.unavailable_reason?reason(row.unavailable_reason):"该版本正文已按遗忘规则清除。"))}</p>
-        ${row.object?`<p class="mem-timeline-obj">对象：${e(row.object)}</p>`:""}
-      </li>`).join("")}</ul>`:""}`;
+    </section>`;
   }
 
   function addFormMarkup() {

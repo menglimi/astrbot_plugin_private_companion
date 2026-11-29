@@ -1059,7 +1059,7 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
 @media (max-width: 650px) {
   .pw-context-bar { padding: var(--sp-2); }
   .foot-actions { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); }
-  .foot-actions .button { width: 100%; min-height: 40px; white-space: normal; }
+  .foot-actions .button { width: 100%; min-height: 44px; white-space: normal; }
   .compare-quickbar .button { flex: 1 1 auto; }
   .save-guide-head .button { margin-left: 0; width: 100%; }
   .clues-collapse > summary { padding: var(--sp-3); }
