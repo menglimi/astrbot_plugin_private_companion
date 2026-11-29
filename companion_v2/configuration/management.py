@@ -61,7 +61,9 @@ from ..role_profile.configuration import (FIELD_LIMITS as ROLE_PROFILE_FIELD_LIM
 from ..system_prompts.configuration import (GROUP as SYSTEM_PROMPT_GROUP,
     MAX_PROMPT_CHARS, OWNER as SYSTEM_PROMPT_OWNER)
 from ..system_prompts.catalog import ENTRY_BY_KEY as SYSTEM_PROMPT_ENTRIES
-from ..system_prompts.preview import build_preview as build_system_prompt_preview
+from ..system_prompts.preview import build_role_preview as build_system_prompt_preview
+from ..conversation.perception_settings import GROUP as PERCEPTION_GROUP
+from ..role_work.state.configuration import GROUP as STATE_GROUP
 from ..relationships.profile import (FIELD_LIMITS as RELATIONSHIP_PROFILE_FIELD_LIMITS,
     GROUP as RELATIONSHIP_PROFILE_GROUP, OWNER as RELATIONSHIP_PROFILE_OWNER,
     configuration_fields as relationship_profile_fields,
@@ -783,9 +785,39 @@ class SystemPromptManagement(GroupEditor):
             field.update(maximum_chars=MAX_PROMPT_CHARS, prompt=entry)
         return contract
 
+    def _role_group_values(self, group_id):
+        try:
+            fields = self.app.configuration.registry.group(group_id)
+            if not fields:
+                return None
+            owner = self.app.configuration.owners.get(fields[0].owner_id)
+            if owner is None:
+                return None
+            target = ConfigTarget(
+                self.context.scope.installation_id,
+                ConfigLayer.ROLE,
+                self.context.role_binding.role,
+                bot_id=self.context.scope.bot_id,
+            )
+            snapshot = owner.read(target, fields)
+            prefix = group_id + "."
+            return {
+                field.field_id.removeprefix(prefix): snapshot.fields[field.field_id].value
+                for field in fields
+            }
+        except Exception:
+            return None
+
     @outcome
     def status(self, operator):
-        return {**require(super().status(operator)), "prompt_preview": build_system_prompt_preview()}
+        base = require(super().status(operator))
+        preview = build_system_prompt_preview(
+            base.get("settings"),
+            perception_values=self._role_group_values(PERCEPTION_GROUP),
+            proactive_values=self._role_group_values(CONTACT_GROUP),
+            state_values=self._role_group_values(STATE_GROUP),
+        )
+        return {**base, "prompt_preview": preview}
 
 
 class RelationshipProfileManagement(GroupEditor):

@@ -108,6 +108,7 @@ class CoreReplyPrompt:
     context_instruction: str = ""
     context_blocks: tuple[dict, ...] = ()
     perception_style: str | None = None
+    perception_policy: str | None = None
     native_contact_parts: tuple[tuple[str, int], ...] = ()
 
 
@@ -777,5 +778,6 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         context_instruction=context_instruction,
         context_blocks=tuple(context_blocks),
         perception_style=prompt_overrides.get("reply_style"),
+        perception_policy=prompt_overrides.get("reply_policy"),
         native_contact_parts=tuple(native_contact_parts),
     )

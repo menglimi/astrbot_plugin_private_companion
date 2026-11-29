@@ -1892,7 +1892,8 @@ class ProactiveContacts:
                      self._role_state_summary(context, at), data["purpose"])}
         if data["purpose"] == "invitation" and not data.get("administrator_test"):
             entry["invitation_schedule"] = self._invitation_schedule(context, at, preferences.values["quiet_timezone"])
-        completion = await self.gateway.generate(run, judge_request(entry))
+        prompt_overrides = self.system_prompts.overrides(context)
+        completion = await self.gateway.generate(run, judge_request(entry, prompt_overrides=prompt_overrides))
         if completion.draft is None:
             raise ValueError("persona judgement requires a final decision")
         try:
