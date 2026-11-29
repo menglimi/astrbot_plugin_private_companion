@@ -1347,6 +1347,10 @@ class PrivateCompanionV2StagingPlugin(Star):
         forward_policy = (resolve_forward_intake_policy(self.staging)
                           if event_has_forward else None)
         target_key = getattr(target, "target_id", None) if channel == "private" else None
+        if channel == "private" and not is_calendar_command and event_will_enter_astrbot_llm(event):
+            observe_input = getattr(self.staging, "observe_private_window_input", None)
+            if callable(observe_input):
+                observe_input(event, target)
         if (plain_text is not None and isinstance(target_key, str) and target_key
                 and self._private_reply_followups().active_for(target_key) is not None):
             if event_has_forward:
@@ -2385,6 +2389,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         restore_core_voice_authoring(event)
         await complete_generated_image_delivery(event, response, runner=active_core_runner(event, run_context))
         await close_core_reply_turn(event, response, release=True)
+        from .astrbot_host.core_reply import keep_confirmed_interrupted_reply
+        keep_confirmed_interrupted_reply(event, run_context, response)
         close_core_reply_tool_guard(event, run_context)
         restore_core_tool_dispatch(event, run_context)
         observe_core_agent_done(event, run_context, response)

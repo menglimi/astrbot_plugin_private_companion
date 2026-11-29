@@ -189,6 +189,9 @@ class ReferenceOffer:
                 "sha256": self.sha256, "role": self.role}
 
 
+DAILY_OUTFIT_CALL_ID = "daily-outfit"
+
+
 @dataclass(frozen=True, slots=True)
 class ImageInvocation:
     scope_key: str
@@ -242,6 +245,11 @@ class ImageInvocation:
         object.__setattr__(self, "parameters", MappingProxyType(params))
         object.__setattr__(self, "reference_ids", references)
         object.__setattr__(self, "envelope", MappingProxyType(json.loads(document(dict(self.envelope)))))
+
+    def outfit_prompt_receipt(self, positive: str, negative: str) -> dict:
+        if self.envelope.get("tool_call_id") != DAILY_OUTFIT_CALL_ID:
+            return {}
+        return {"generation_prompt": {"positive": positive, "negative": negative}}
 
     def document(self, references: tuple[ReferenceImage, ...], offers: tuple[ReferenceOffer, ...] = ()) -> dict:
         if references and offers:

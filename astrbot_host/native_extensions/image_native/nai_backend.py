@@ -188,7 +188,8 @@ class NAIImageBackend:
         image = await asyncio.to_thread(path.read_bytes)
         inspect_image(image)
         return BackendResult(images=(image,), receipt={"backend": "nai", "plugin": PLUGIN_NAME,
-                                                       "response_received": True})
+                                                       "response_received": True,
+                                                       **invocation.outfit_prompt_receipt(prompt, negative)})
 
     @staticmethod
     def _sanitize_note(note):

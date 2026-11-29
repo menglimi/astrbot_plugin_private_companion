@@ -10,6 +10,7 @@ import inspect
 import json
 import logging
 import re
+import sqlite3
 import traceback
 from types import MappingProxyType
 from typing import Callable, Mapping
@@ -23,12 +24,13 @@ from companion_v2.conversation.external_tools import ExternalToolInvocation, Ext
 from companion_v2.execution.models import TaskError, digest, encode, encode_prompt, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import SourceRef, VersionRef
+from companion_v2.references.daily_outfit import parse_daily_outfit_image_id
 from companion_v2.sources.models import GovernanceState, SourceRecord
 
 logger = logging.getLogger(__name__)
 
 from .discovery import discover
-from .image_native.types import NativeImageError
+from .image_native.types import DAILY_OUTFIT_CALL_ID, NativeImageError
 from .images import IMAGE_ACTIONS, ImageReferenceLease, image_result_handler
 from .image_settings import read_image_settings
 from .content import ACTIONS as CONTENT_ACTIONS, ContentConsumer
@@ -663,13 +665,29 @@ class NativeExtensionRegistry(AstrBotToolPort):
 
     async def generate_outfit_image(self, run, prompt, identity):
         return await self.generate_role_image(
-            run, prompt, identity, invocation_id=run.task.spec.request_ref, call_id="daily-outfit")
+            run, prompt, identity, invocation_id=run.task.spec.request_ref, call_id=DAILY_OUTFIT_CALL_ID)
+
+    def outfit_generation_prompt(self, spec, result, content_hash):
+        context = spec.context
+        document = json.loads(encode(context))
+        for declaration, lease in self._entries.values():
+            if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
+                continue
+            read = getattr(lease.port, "read_outfit_prompt", None)
+            if callable(read):
+                try:
+                    return read(document, origin_key=context.key, task_id=spec.task_id,
+                                invocation_id=spec.request_ref, operation_id=result.operation_id,
+                                receipt_ref=result.receipt_ref, content_hash=content_hash)
+                except (NativeImageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError, IndexError):
+                    continue
+        return None
 
     async def generate_role_image(self, run, prompt, identity, *, invocation_id, call_id, on_dispatch=None):
         context = run.task.spec.context
         declaration = self.role_image_route(context, identity)
         if declaration is None:
-            code = "daily_outfit_image_unavailable" if call_id == "daily-outfit" else "proactive_image_route_unavailable"
+            code = "daily_outfit_image_unavailable" if call_id == DAILY_OUTFIT_CALL_ID else "proactive_image_route_unavailable"
             raise TaskError(code, "the role has no active Image route")
         arguments = {"prompt": prompt}
         if declaration.descriptor.tool.action == "image.edit":
@@ -730,12 +748,18 @@ class NativeExtensionRegistry(AstrBotToolPort):
             intent = resolve_image_subject_intent(
                 request["arguments"], action, preferences, reference_roles=effective_roles,
             )
+            image_arguments = request["arguments"]
+            if (action == "image.edit" and "outfit" in effective_roles
+                    and any(parse_daily_outfit_image_id(value) for value in image_arguments.get("reference_ids", ()))):
+                image_arguments = {**image_arguments, "prompt": image_arguments["prompt"] + (
+                    "\nUse today's outfit reference to preserve the character's clothing, colors, layers and accessories, "
+                    "following any requested wardrobe changes. Follow the requested framing, pose and setting.")}
             prompts = apply_prompts(
-                request["arguments"], action, preferences, reference_roles=effective_roles,
+                image_arguments, action, preferences, reference_roles=effective_roles,
             )
             request["image_prompt"] = {"positive": prompts["prompt"], "negative": prompts["negative_prompt"]}
             nai_prompts = apply_prompts(
-                request["arguments"], action,
+                image_arguments, action,
                 {**preferences, "style": "custom", "style_prompt": ""},
                 reference_roles=effective_roles,
             )

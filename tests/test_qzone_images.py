@@ -166,6 +166,73 @@ class ImageServiceTests(QzoneServiceFixture):
         return asyncio.run(self.service.publish(self.context, text=text, images=images or (picture(),),
                                                operation_key=key, **PUBLISH))
 
+    def test_automatic_post_skips_if_upload_crosses_cutoff_without_counting_it(self):
+        self.install_transport()
+        self.settings.values["life_publish_enabled"] = True
+        self.service.now = self.clock.now
+        self.clock.advance(timedelta(hours=10, minutes=59))  # 22:59 Beijing time
+        send = self.transport.send
+
+        async def finish_upload_at_cutoff(request, *, timeout):
+            result = await send(request, timeout=timeout)
+            if request.description == "image.upload":
+                self.clock.advance(timedelta(minutes=1))
+            return result
+
+        arguments = dict(text="带图测试", images=(picture(),), operation_key="closing-window",
+                         automatic_life=True, **PUBLISH)
+        with patch.object(self.transport, "send", side_effect=finish_upload_at_cutoff):
+            result = asyncio.run(self.service.publish(self.context, **arguments))
+        self.assertEqual((result["status"], result["reason"]), ("skipped", "out_of_window"))
+        self.assertEqual([request.description for request in self.transport.sent], ["image.upload"])
+        self.assertEqual(self.service.state(self.context).publish_count, 0)
+        self.clock.advance(timedelta(hours=10))  # the next opening
+        self.assertEqual(asyncio.run(self.service.publish(self.context, **arguments)), result)
+        self.assertEqual(len(self.transport.sent), 1)
+
+    def test_automatic_post_checks_quota_again_if_upload_crosses_midnight(self):
+        self.settings.values.update(life_publish_enabled=True, life_publish_active_hours="22-6",
+                                    life_publish_max_daily=1, publish_max_daily=3)
+        self.service.now = self.clock.now
+        self.clock.advance(timedelta(hours=11, minutes=59))
+        for other_posts, status in ((0, "done"), (1, "skipped")):
+            with self.subTest(other_posts=other_posts):
+                self.install_transport()
+                start = self.clock.now()
+                self.service.store.write(owner_key(self.context), Y.QzoneRuntimeState(), at=start)
+                send = self.transport.send
+
+                async def finish_upload_after_midnight(request, *, timeout):
+                    result = await send(request, timeout=timeout)
+                    if request.description == "image.upload":
+                        self.clock.advance(timedelta(minutes=1))
+                        now = self.clock.now()
+                        if other_posts:
+                            self.service.store.write(owner_key(self.context),
+                                Y.QzoneRuntimeState(publish_day=Y.local_day(now), publish_count=other_posts),
+                                at=now)
+                    return result
+
+                with patch.object(self.transport, "send", side_effect=finish_upload_after_midnight):
+                    result = asyncio.run(self.service.publish(self.context, text="带图测试", images=(picture(),),
+                        operation_key=f"cross-midnight-{other_posts}", automatic_life=True, **PUBLISH))
+                self.assertEqual(result["status"], status)
+                if other_posts:
+                    self.assertEqual(result["reason"], "daily_limit")
+                requests = [request.description for request in self.transport.sent]
+                self.assertEqual(requests.count("post.publish"), 1 - other_posts)
+                published = self.service.state(self.context)
+                today = Y.local_day(self.clock.now())
+                self.assertNotEqual(today, Y.local_day(start))
+                self.assertEqual((published.publish_day, published.publish_count), (today, 1))
+                self.clock.advance(timedelta(hours=23, minutes=59))
+
+    def test_manual_post_is_available_outside_the_automatic_window(self):
+        self.install_transport()
+        self.service.now = self.clock.now
+        self.clock.advance(timedelta(hours=12))  # 00:00 the next day
+        self.assertTrue(self.publish()["verified"])
+
     def test_two_uploads_are_attached_and_verified_against_the_returned_post(self):
         self.install_transport(photos=2, psc=True)
         result = self.publish(images=(picture(), picture("red")))

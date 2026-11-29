@@ -19,7 +19,7 @@ DEDUP_PURPOSE_POLICY = {
     "affection": "semantic", "care": "semantic", "play": "semantic", "repair": "semantic",
     "chat": "semantic", "greeting": "daily_slot", "life": "life_event",
     "creation": "content_fingerprint", "news": "content_fingerprint",
-    "followup": "conversation_anchor", "invitation": "event_anchor", "reminder": "event_anchor",
+    "followup": "conversation_anchor", "invitation": "semantic", "reminder": "event_anchor",
     "environment": "event_revision", "meal": "daily_slot", "screen": "semantic",
 }
 DEDUP_EVENT_POLICY = (

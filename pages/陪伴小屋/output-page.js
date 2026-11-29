@@ -514,6 +514,7 @@ window.CompanionOutputPage=(()=>{
           local_date:data.local_date||item.local_date||"",
           weather:data.weather||item.weather||null,
           activities:Array.isArray(data.activities)?data.activities:(Array.isArray(item.activities)?item.activities:[]),
+          generation_prompt:data.generation_prompt||item.generation_prompt,
           url:viewer.url,
           isBlobUrl:viewer.isBlobUrl,
           dataUrl:data.data_url,
@@ -627,6 +628,7 @@ window.CompanionOutputPage=(()=>{
     const fullError=albumFullError.get(item.image_id)||"";
     const meta=fullEntry||item;
     const isOutfit=meta.action==="wardrobe.outfit";
+    const generationPrompt=meta.generation_prompt||item.generation_prompt;
     const filename=meta.filename||item.filename||fallbackAlbumFilename(item);
     const imageSrc=fullEntry?.url||item.thumbnail;
     const weatherText=formatWeather(meta.weather||item.weather);
@@ -686,6 +688,11 @@ window.CompanionOutputPage=(()=>{
             </div>
             <small class="output-album-specs">${esc(specs||albumActionLabel(meta.action))}</small>
             ${activities.length?`<small class="output-album-outfit-context">当日安排：${esc(activities.join("、"))}</small>`:""}
+            ${isOutfit&&generationPrompt?.positive?`<details class="output-album-prompt">
+              <summary>生图提示词</summary>
+              <pre>${esc(generationPrompt.positive)}</pre>
+              ${generationPrompt.negative?`<p>负向提示词</p><pre>${esc(generationPrompt.negative)}</pre>`:""}
+            </details>`:""}
           </div>
           <div class="output-album-lightbox-foot-actions">${downloadControl}</div>
         </footer>

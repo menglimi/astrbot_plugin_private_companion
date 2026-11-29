@@ -282,13 +282,17 @@ class NativeTransportBackend:
             if self.backend == "sd_webui":
                 submitted = True
                 images, receipt = await client.generate_sd(plan, prompt, reference_bytes)
-                return BackendResult(tuple(images), receipt=receipt)
+                return BackendResult(tuple(images), receipt={
+                    **receipt, **invocation.outfit_prompt_receipt(prompt["positive"], prompt["negative"])})
             workflow = await client.prepare_comfy(plan, prompt, reference_bytes, lambda: None, lambda _: None)
             output_node = plan["mapping"]["output_node"]
             submitted = True
             task_id = await client.submit_comfy(workflow, output_node)
             locator = {"backend": self.backend, "revision": self.revision, "task_id": task_id, "output_node": output_node}
-            return BackendResult(locator=locator, receipt={"backend": self.backend, "task_id": task_id, "submission_confirmed": True})
+            negative = prompt["negative"] if "negative_prompt" in plan["mapping"]["fields"] else ""
+            return BackendResult(locator=locator, receipt={
+                "backend": self.backend, "task_id": task_id, "submission_confirmed": True,
+                **invocation.outfit_prompt_receipt(prompt["positive"], negative)})
         except NativeRejected:
             code = "comfyui_rejected" if self.backend == "comfyui" else "sd_webui_rejected"
             raise NativeImageError(code, unconfirmed=False) from None

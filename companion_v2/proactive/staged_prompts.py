@@ -69,7 +69,19 @@ def _compact_materials(base, *, history_count):
     materials = base.context.materials
     history = [item for item in materials if item.purpose in HISTORY_PURPOSES]
     other = [item for item in materials if item.purpose not in HISTORY_PURPOSES]
-    return tuple((*other, *(history[-history_count:] if history_count else ())))
+    if not history_count:
+        return tuple(other)
+    selected = history[-history_count:]
+    # Keep the latest user exchange if newer assistant sends fill the budget.
+    for item in reversed(history):
+        if item.purpose != "recent_private_dialogue":
+            continue
+        dialogue = json.loads(item.payload)
+        if any(message.get("role") == "user" for message in dialogue.get("messages", (dialogue,))):
+            if item not in selected:
+                selected = [item, *selected[1:]]
+            break
+    return (*other, *selected)
 
 
 def plan_request_for(base, job, records, *, prompt_overrides=None, history_count=3):

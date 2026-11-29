@@ -409,7 +409,8 @@ class CompanionApplication:
         # it is constructed here rather than with the other settings readers above.
         self.references = ReferenceAssetService(runtime, self.tasks, settings=self.reference_settings,
                                                 wardrobe=self.wardrobe_settings,
-                                                require_running=self.require_running)
+                                                require_running=self.require_running,
+                                                daily_outfit=self.daily_outfit)
         self.role_state = RoleStateService(self.tasks, self.configuration, self.role_life)
         self.calendar = CalendarService(self.tasks, self.agenda, self.role_state)
         self.outbound.attach(self.tasks)
@@ -545,6 +546,7 @@ class CompanionApplication:
         self.proactive.attach_memory(self.memory)
         self.proactive.role_state = self.role_state
         self.proactive.life_context = self.life_context
+        self.proactive.calendar = self.calendar
         self.proactive.expression_context = self.expression_style_context
         self.proactive.expression_review = self.expression_draft_review
         self.contact_schedule = ContactSchedule(self.proactive, self.messages, role_life=self.role_life,

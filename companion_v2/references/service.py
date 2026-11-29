@@ -18,8 +18,10 @@ from datetime import datetime
 from companion_v2.execution.models import TaskContext, TaskError, require
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind, normalize_utc
+from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.storage.runtime import StorageRuntime
 
+from .daily_outfit import DAILY_OUTFIT_IMAGE_PREFIX, load_daily_outfit_record
 from .models import (ContentDigest, ReferenceAsset, ReferenceKind, ReferenceRole,
                      ReferenceSource, ReferenceState, WardrobeItem)
 from .repositories import ReferenceAssetRepository
@@ -44,13 +46,14 @@ def owner_key(context):
 
 class ReferenceAssetService:
     def __init__(self, runtime: StorageRuntime, tasks, *, settings=None, wardrobe=None,
-                 authorize=None, require_running=None):
+                 authorize=None, require_running=None, daily_outfit=None):
         if runtime is not tasks.runtime:
             raise ValueError("reference material must share its original task runtime")
         self.runtime, self.tasks = runtime, tasks
         self.assets = ReferenceAssetRepository(runtime)
         self.settings = settings
         self.wardrobe = wardrobe
+        self.daily_outfit = daily_outfit
         self._authorize = authorize
         self.require_running = require_running
 
@@ -189,10 +192,30 @@ class ReferenceAssetService:
                             "the reference material changed since it was registered")
         return asset
 
+    def _outfit_photo(self, context, at, options):
+        if (self.daily_outfit is None or context.scope.kind is not ScopeKind.PRIVATE
+                or not options["enabled"] or not options["daily_outfit_enabled"]):
+            return None
+        return self.daily_outfit.share_photo(context, at)
+
     def read_asset(self, context, asset_id):
         """Read one active role-owned picture and its explicitly declared roles."""
-        self._admit(context, USE_ACTION)
+        now, options = self._admit(context, USE_ACTION)
         owner = self.owner(context)
+        if isinstance(asset_id, str) and asset_id.startswith(DAILY_OUTFIT_IMAGE_PREFIX):
+            photo = self._outfit_photo(context, now, options)
+            if photo is None or photo["image_id"] != asset_id:
+                raise TaskError("reference_asset_missing", "the current daily outfit photo has changed")
+            record = load_daily_outfit_record(self.runtime, owner, asset_id)
+            if record is None:
+                raise TaskError("reference_media_unavailable", "the current daily outfit image is unavailable")
+            asset = ReferenceAsset(
+                asset_id=asset_id, kind=ReferenceKind.REFERENCE_IMAGE, role=ReferenceRole.OUTFIT,
+                content_hash=ContentDigest(record["content_hash"]), size_bytes=record["size_bytes"],
+                mime_type=record["mime_type"], media_ref=asset_id, source=ReferenceSource.PROVIDER,
+                label="今日穿搭图",
+            )
+            return asset, record["content"], asset.roles
         asset = self.assets.get(owner, asset_id)
         if asset is None:
             raise TaskError("reference_asset_missing", "the reference material is not registered")
@@ -309,11 +332,22 @@ class ReferenceAssetService:
                 roles = self.assets.roles_of(self.owner(context), asset.asset_id)
                 references.append({"id": asset.asset_id, "label": asset.label, "roles": roles,
                                    "usage": self.assets.usage_of(self.owner(context), asset.asset_id)})
+        material = {"references": tuple(references), "wardrobe": None, "daily_outfit": None}
         if context.scope.kind is ScopeKind.GROUP:
-            return {"references": tuple(references), "wardrobe": None, "daily_outfit": None}
-        wardrobe_options = self.wardrobe_options(context)
+            return material
+        photo = self._outfit_photo(context, now, reference_options)
+        if photo is not None:
+            reference = {"id": photo["image_id"], "label": "今日穿搭图", "roles": (ReferenceRole.OUTFIT,)}
+            material["references"] = (reference, *references)
+            material["daily_outfit_photo"] = {"id": photo["image_id"], "local_date": photo["local_date"]}
+        try:
+            wardrobe_options = self.wardrobe_options(context)
+        except TaskError as error:
+            if error.code not in REVOCABLE_ABSENCE_CODES:
+                raise
+            return material
         if not wardrobe_options["enabled"] or not wardrobe_options["prompt_enabled"]:
-            return {"references": tuple(references), "wardrobe": None, "daily_outfit": None}
+            return material
         items = self.assets.list_items(self.owner(context), limit=wardrobe_options["prompt_max_items"])
         wardrobe = {"tendency": wardrobe_options["tendency"],
                     "image_prompt": wardrobe_options["image_prompt"],
@@ -334,7 +368,7 @@ class ReferenceAssetService:
                          "item_id": selected.item_id, "name": selected.name,
                          "description": selected.description, "tags": selected.tags,
                          "asset_id": outfit_asset_id}
-        return {"references": tuple(references), "wardrobe": wardrobe, "daily_outfit": daily}
+        return {**material, "wardrobe": wardrobe, "daily_outfit": daily}
 
     def outfit_image_budget(self, context):
         """How many pictures one outfit request may take in."""

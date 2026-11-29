@@ -25,7 +25,7 @@ import json
 
 from companion_v2.execution.models import digest, normalize_utc
 
-from .service import local_day
+from .policy import life_publish_daily_limit_reached, life_publish_pause_reason, local_day
 from .topics import QzoneScene, QzoneTopic
 
 
@@ -80,18 +80,9 @@ def decide(settings, state, *, now, day=None):
     """Whether this check should try one post. Pure: no clock, no network, no model."""
     at = normalize_utc(now, field="qzone life publish clock")
     day = day or local_day(at)
-    if not settings.get("enabled"):
-        return Decision(False, "qzone_disabled", day)
-    if not settings.get("publish_enabled"):
-        return Decision(False, "publish_disabled", day)
-    if not settings.get("life_publish_enabled"):
-        return Decision(False, "life_publish_disabled", day)
-    try:
-        cap = max(1, int(settings.get("life_publish_max_daily") or 1))
-    except (TypeError, ValueError):
-        cap = 1
-    if (settings.get("daily_limits_enabled", True) and state.publish_day == day
-            and state.publish_count >= cap):
+    if reason := life_publish_pause_reason(settings, at):
+        return Decision(False, reason, day)
+    if life_publish_daily_limit_reached(state, settings, day=day):
         return Decision(False, "daily_limit", day)
     # A failed draft/publish gets a short, explicit retry window instead of
     # occupying the full publishing interval.  Unknown publish results use a

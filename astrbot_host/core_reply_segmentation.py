@@ -530,6 +530,8 @@ def _group_under_concurrent_pressure(event):
 
 
 async def _send_part(event, state, part, args=(), kwargs=None):
+    from .core_reply import private_reply_interrupted
+
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if state["stopped"] or core.get("silent_suppressed") or core.get("group_participation", {}).get("mode") == "skip":
         if core.get("silent_suppressed"):
@@ -540,7 +542,17 @@ async def _send_part(event, state, part, args=(), kwargs=None):
             gap = part_gap_seconds(state["settings"], sent_core_text(part),
                                    (core["prepared"].get("event_id"), state["sent"]))
             if gap:
-                await asyncio.sleep(gap)
+                signal = core.get("_private_input_signal")
+                if signal is None:
+                    await asyncio.sleep(gap)
+                else:
+                    try:
+                        await asyncio.wait_for(signal.wait(), timeout=gap)
+                    except TimeoutError:
+                        pass
+        if private_reply_interrupted(core):
+            state["stopped"] = True
+            return None
         attempts = core["send_attempts"]
         sent_before = state["sent"]
         result = await state["send"](part, *args, **(kwargs or {}))
@@ -551,7 +563,7 @@ async def _send_part(event, state, part, args=(), kwargs=None):
         from .core_reply import finish_core_reply_presence
         finish_core_reply_presence(event, force=True)
         raise
-    if core.get("silent_suppressed"):
+    if core.get("silent_suppressed") or core.get("reply_interrupted"):
         state["stopped"] = True
         return None
     if core["send_attempts"] > attempts:
