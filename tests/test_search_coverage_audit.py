@@ -39,13 +39,28 @@ class SearchCatalogUnitTests(unittest.TestCase):
         catalog = build_search_catalog(fake_controller)
         self.assertEqual(catalog["version"], 1)
         self.assertGreaterEqual(len(catalog["model_tasks"]), 25)
-        self.assertEqual(len(catalog["plugin_config"]), 107)
+        self.assertEqual(len(catalog["plugin_config"]), 113)
 
         by_path = {item["path"]: item for item in catalog["plugin_config"]}
         self.assertIs(by_path["performance.enabled"]["current_value"], True)
         self.assertIs(by_path["storage.auto_backup_enabled"]["current_value"], True)
         self.assertIs(by_path["model.fallback_on_refusal"]["current_value"], True)
         self.assertIs(by_path["model.streaming"]["current_value"], False)
+
+        # Container-level invisible internal/legacy sections must NEVER leak.
+        for leaked_prefix in ("staging.", "target.", "multi_host.", "poke."):
+            leaked = [p for p in by_path if p.startswith(leaked_prefix)]
+            self.assertEqual(leaked, [], f"Hidden container section leaked: {leaked}")
+        self.assertNotIn("multi_host.installation_id", by_path)
+
+        # Cottage-managed sections (service_balance, weather, storage) must be exposed
+        # without ever leaking live secret strings.
+        sb_paths = [p for p in by_path if p.startswith("service_balance.")]
+        weather_paths = [p for p in by_path if p.startswith("weather.")]
+        storage_paths = [p for p in by_path if p.startswith("storage.")]
+        self.assertEqual(len(sb_paths), 13)
+        self.assertEqual(len(weather_paths), 8)
+        self.assertEqual(len(storage_paths), 6)
 
         # Non-boolean config entries must NEVER expose live string/secret values.
         serialized = json.dumps(catalog, ensure_ascii=False)
@@ -57,15 +72,15 @@ class SearchCatalogUnitTests(unittest.TestCase):
                 self.assertNotIn("current_value", item)
 
         ext_counts = {ext["id"]: ext["field_count"] for ext in catalog["native_extensions"]}
-        self.assertEqual(ext_counts, {"game": 61, "live": 157, "reality": 50, "together": 41})
+        self.assertEqual(ext_counts, {"game": 28, "live": 157, "reality": 50, "together": 42})
 
     def test_automated_search_coverage_audit_gate_passes(self):
         result = run_audit()
         self.assertTrue(result["ok"], f"Search coverage audit failed: {result['errors']}")
         self.assertEqual(result["errors"], [])
-        self.assertEqual(result["conf_schema_visible_count"], 107)
+        self.assertEqual(result["conf_schema_visible_count"], 113)
         self.assertEqual(result["models_page_task_count"], 25)
-        self.assertEqual(result["frontend"]["native_extension_fields"], 309)
+        self.assertEqual(result["frontend"]["native_extension_fields"], 277)
         self.assertEqual(result["frontend"]["learning_subtabs_count"], 8)
 
 
@@ -108,7 +123,7 @@ class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ok["status"], "ok")
         data = ok["data"]
         self.assertEqual(data["version"], 1)
-        self.assertEqual(len(data["plugin_config"]), 107)
+        self.assertEqual(len(data["plugin_config"]), 113)
         self.assertEqual(len(data["native_extensions"]), 4)
         self.assertGreaterEqual(len(data["model_tasks"]), 25)
 

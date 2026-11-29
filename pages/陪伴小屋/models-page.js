@@ -4120,10 +4120,10 @@ window.CompanionModelsPage = (() => {
     }
     return true;
   }
-  function focusQuota(section = "awareness") {
+  function focusQuota(section = "awareness", field = "") {
     if (!state || !root?.isConnected) return false;
     selectTab("quota", { notify: false });
-    if (section === "awareness") quotaWorkbench()?.openAwareness?.(quotaCtx(state));
+    if (section === "awareness") quotaWorkbench()?.openAwareness?.(quotaCtx(state), field);
     return true;
   }
   function handlePointerDown(event) {

@@ -2748,13 +2748,17 @@ window.CompanionQuotaWorkbench = (() => {
       q.loading = false;
       bindUnitSyncListener(ctx);
       syncAwarenessDraft(q);
-      if (q.pendingFocus === "awareness") {
+      const pending = q.pendingFocus;
+      let pendingAwarenessField = "";
+      if (pending === "awareness" || (pending && typeof pending === "object" && pending.section === "awareness")) {
         q.awarenessOpen = true;
+        pendingAwarenessField = typeof pending === "object" ? String(pending.field || "") : "";
         q.pendingFocus = "";
       }
       scheduleAutoRefresh(ctx);
       if (data?.background_refresh_scheduled) scheduleBgSync(ctx);
       syncMainDom(ctx, { includeAwareness: true });
+      if (pending) focusAwarenessTarget(ctx, pendingAwarenessField);
       void hydrateLogos(ctx);
     } catch (err) {
       if (!ctx.isCurrent(ticket)) return;
@@ -2851,23 +2855,50 @@ window.CompanionQuotaWorkbench = (() => {
     }
   }
 
-  function openAwareness(ctx) {
+  function focusAwarenessTarget(ctx, focusField = "") {
+    const q = ctx.q;
+    const run = () => {
+      const container = getLiveDom(ctx)?.heroSlot || ctx.root();
+      const draftMode = q.awarenessDraft?.mode || "primary";
+      const wantsPrimary = focusField === "primary_station_id";
+      let target = null;
+      if (focusField) {
+        const safe = globalThis.CSS?.escape?.(focusField) || String(focusField).replace(/["\\]/g, "\\$&");
+        target = container?.querySelector?.(`[data-qw-aw-field="${safe}"]`) || null;
+      }
+      if (!target && wantsPrimary && draftMode !== "primary") {
+        target = container?.querySelector?.('[data-qw-aw-field="mode"]') || container?.querySelector?.(".qw-awareness-panel");
+        const modeLabel = draftMode === "aggregate_sum" ? "按汇率折算汇总" : draftMode === "any_low" ? "任一站点偏低提醒" : draftMode;
+        const hint = `当前余额感知模式为「${modeLabel}」；请先切换为「指定单个主站点」后即可选择指定主站。`;
+        if (typeof window.CompanionToast === "function") window.CompanionToast(hint);
+        else {
+          q.notice = hint;
+          q.noticeTone = "";
+          patchNoticeDom(ctx);
+        }
+      }
+      if (!target) {
+        target = container?.querySelector?.('[data-qw-aw-field="primary_station_id"]') || container?.querySelector?.(".qw-awareness-panel");
+      }
+      if (!target) return;
+      target.scrollIntoView?.({ behavior: isReducedMotion() ? "auto" : "smooth", block: "center" });
+      if (typeof target.focus === "function") target.focus({ preventScroll: true });
+      window.CompanionSearchHighlight?.(target.closest?.(".qw-field, .qw-awareness-panel") || target);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    else run();
+  }
+
+  function openAwareness(ctx, focusField = "") {
     const q = ctx.q;
     if (!q.data) {
-      q.pendingFocus = "awareness";
+      q.pendingFocus = focusField ? { section: "awareness", field: focusField } : "awareness";
       return;
     }
     q.awarenessOpen = true;
     syncAwarenessDraft(q);
     patchAwarenessDom(ctx);
-    const run = () => {
-      const container = getLiveDom(ctx)?.heroSlot || ctx.root();
-      const target = container?.querySelector?.('[data-qw-aw-field="primary_station_id"]') || container?.querySelector?.(".qw-awareness-panel");
-      target?.scrollIntoView?.({ behavior: isReducedMotion() ? "auto" : "smooth", block: "center" });
-      if (target && typeof target.focus === "function") target.focus();
-    };
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
-    else run();
+    focusAwarenessTarget(ctx, focusField);
   }
 
   async function setPrimaryStation(ctx, stationId) {

@@ -831,7 +831,63 @@
     return () => registryListeners.delete(listener);
   }
 
-  /* Map backend _conf_schema.json section prefixes to their best in-cottage target. */
+  const STORAGE_FIELD_SELECTORS = {
+    path: 'input[name="path"]',
+    backup_path: 'input[name="backup_path"]',
+    auto_backup_enabled: "[data-storage-auto-toggle]",
+    auto_backup_interval_minutes: 'input[name="auto_backup_interval_minutes"]',
+    retention_count: 'input[name="retention_count"]',
+    retention_days: 'input[name="retention_days"]',
+  };
+
+  const HOST_OPTION_VOICE_FIELDS = new Set([
+    "enabled", "singsing_enabled", "probability", "private_probability", "group_probability",
+  ]);
+  const HOST_ONLY_VOICE_COOLDOWN_FIELDS = new Set([
+    "private_cooldown_seconds", "group_cooldown_seconds",
+  ]);
+
+  /* Resolve the canonical in-cottage entry that already edits a given `_conf_schema.json`
+   * key, so global search merges schema aliases onto the real workspace entry instead of
+   * emitting duplicate rows or polling 4s for a dotted data-wb-field. */
+  function pluginConfigCanonicalOwner(itemOrPath) {
+    const path = typeof itemOrPath === "string" ? itemOrPath : String(itemOrPath?.path || itemOrPath?.field || "");
+    if (!path || !path.includes(".")) return null;
+    const dot = path.indexOf(".");
+    const section = path.slice(0, dot);
+    const field = path.slice(dot + 1);
+    if (path === "model.provider_id" || path === "model.fallback_provider_id") {
+      return { group: "host.workspace", field: path };
+    }
+    if (path === "model.streaming") {
+      return { group: "conversation.presentation", field: "streaming" };
+    }
+    if (section === "segmentation") {
+      return { group: "conversation.presentation", field };
+    }
+    if (section === "voice_reply") {
+      if (HOST_OPTION_VOICE_FIELDS.has(field)) return { group: "voice_reply", field };
+      if (!HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)) {
+        return { group: "conversation.presentation", field: `voice_${field}` };
+      }
+      return null;
+    }
+    if (section === "poke") {
+      return { group: "poke", field };
+    }
+    if (path === "runtime.enable_daily_token_soft_limit" || path === "runtime.daily_token_soft_limit") {
+      return { group: "budget", field };
+    }
+    if (path === "runtime.background_slots") {
+      return { group: "tuning.page", field: "background_slots" };
+    }
+    if (section === "runtime" && field.startsWith("forward_")) {
+      return { group: "forward_intake", field: field.slice("forward_".length) };
+    }
+    return null;
+  }
+
+  /* Map backend _conf_schema.json section prefixes to their exact in-cottage target. */
   function pluginConfigLocation(item) {
     const path = String(item.path || "");
     const section = String(item.section || "");
@@ -842,36 +898,108 @@
     if (path === "model.fallback_provider_id") {
       return { next: "manage", tab: "host", workspaceFocus: { workspace: "host", selector: "#shared-model-fallback" } };
     }
+    if (path === "model.streaming") {
+      return { next: "manage", tab: "expression", subtab: "segment", expressionModule: "expression-text", root: "#replyWorkspace", targetField: "streaming", selector: '[data-wb-field="streaming"]' };
+    }
     if (section === "model") {
-      if (field.includes("microusd")) return { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace" };
-      return { next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace" };
+      if (field.includes("microusd")) {
+        return {
+          next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace",
+          selector: "[data-pw-card], [data-pricing-currency], .pw-toolbar, #modelWorkspace",
+          hostConfigHint: "插件全局默认费率在 AstrBot 后台「插件配置 → 模型」修改；此处可按模型配置单价与汇率。",
+        };
+      }
+      if (field === "fallback_on_refusal" || field === "replacement_rules") {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "pol", root: "#modelWorkspace",
+          selector: '[data-model-sub="pol"], .model-pol-card, [data-rule-card], .model-tabs',
+        };
+      }
+      if (field === "max_output_tokens" || field === "task_prompt") {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace",
+          selector: '[data-model-open="conversation.reply"], .model-rrow, .model-tabs',
+        };
+      }
+      return {
+        next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace",
+        selector: ".model-tabs, #modelWorkspace",
+        hostConfigHint: "全局默认输入估算上限与输出限制参数为插件全局配置，请在 AstrBot 后台「插件配置 → 模型」中修改。",
+      };
     }
     if (section === "segmentation") {
-      return { next: "manage", tab: "expression", subtab: "segment", expressionModule: "expression-text", root: "#replyWorkspace" };
+      return { next: "manage", tab: "expression", subtab: "segment", expressionModule: "expression-text", root: "#replyWorkspace", targetField: field };
     }
     if (section === "voice_reply") {
-      if (field.endsWith("_provider_id") || field === "provider_id") {
-        return { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace" };
+      if (HOST_OPTION_VOICE_FIELDS.has(field)) {
+        return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#voiceReplyPolicyWorkspace", targetField: field };
       }
-      return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#voiceReplyPolicyWorkspace" };
+      if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)) {
+        return {
+          next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#replyWorkspace",
+          selector: '[data-wb-field="voice_cooldown_seconds"], #voiceReplyPolicyWorkspace',
+          hostConfigHint: "私聊/群聊独立语音冷却覆盖在 AstrBot 后台「插件配置 → 回复｜语音强化」中修改；此处可编辑会话基础冷却秒数。",
+        };
+      }
+      return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#replyWorkspace", targetField: `voice_${field}` };
     }
     if (section === "poke") {
-      return { next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform", root: "#pokePolicyWorkspace" };
+      return { next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform", root: "#pokePolicyWorkspace", targetField: field };
+    }
+    if (section === "qq_pre_reply_reaction") {
+      return {
+        next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform",
+        root: "#expression-panel-expression-platform",
+        selector: "#expressionPlatformReplyHost, #pokePolicyWorkspace, #expression-panel-expression-platform",
+        hostConfigHint: "「QQ 回复前表情」为插件全局配置，请在 AstrBot 后台「插件配置 → QQ 回复前表情」中修改。",
+      };
+    }
+    if (section === "qzone_credential_watch") {
+      return {
+        next: "manage", tab: "action", root: "#qzoneConfigWorkspace",
+        selector: "#qzoneConfigWorkspace",
+        hostConfigHint: "「QQ 空间凭据自动恢复」为插件全局配置，请在 AstrBot 后台「插件配置 → QQ 空间凭据自动恢复」中修改。",
+      };
+    }
+    if (section === "private_debounce_semantic") {
+      return {
+        next: "manage", tab: "decision", decisionView: "tempo", root: "#decisionReplyWorkspace",
+        targetField: "private_debounce_semantic_mode",
+        selector: '[data-wb-field="private_debounce_semantic_mode"], #decisionReplyWorkspace',
+        hostConfigHint: "私聊语义防抖本地 ONNX 目录、阈值与超时在 AstrBot 后台「插件配置 → 私聊语义防抖」中修改；此处可切换语义补话判断模式。",
+      };
     }
     if (section === "runtime") {
-      if (field.includes("budget") || field.includes("soft_limit") || field.includes("soft_deferred")) {
-        return { next: "manage", tab: "models", modelsTab: "fn", root: "#budgetConfigWorkspace" };
+      if (field === "enable_daily_token_soft_limit" || field === "daily_token_soft_limit") {
+        return { next: "manage", tab: "models", modelsTab: "fn", root: "#budgetConfigWorkspace", targetField: field };
+      }
+      if (field === "background_slots") {
+        return {
+          next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace",
+          tuningField: "background_slots", selector: '[data-tuning-field="background_slots"]',
+        };
+      }
+      if (field.includes("budget") || field.includes("hard_limit") || field.includes("soft_deferred")) {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", root: "#budgetConfigWorkspace",
+          selector: "#budgetConfigWorkspace",
+          hostConfigHint: "插件每日硬预算与软限额延后任务清单为插件全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+        };
       }
       if (field.startsWith("forward_")) {
-        return { next: "manage", tab: "understanding", understandingTab: "forwards", root: "#forwardIntakeWorkspace" };
+        return { next: "manage", tab: "understanding", understandingTab: "forwards", root: "#forwardIntakeWorkspace", targetField: field.slice("forward_".length) };
       }
-      return { next: "manage", tab: "maintenance" };
+      return {
+        next: "manage", tab: "maintenance", root: "#maintenanceWorkspace",
+        selector: "#maintenanceWorkspace",
+        hostConfigHint: "运行期等待超时与任务槽位上限为插件全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+      };
     }
     if (section === "storage") {
-      if (field.includes("backup") || field.includes("retention")) {
-        return { next: "manage", tab: "data", subtab: "backup", root: "#backupWorkspace" };
-      }
-      return { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace" };
+      return {
+        next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace",
+        selector: STORAGE_FIELD_SELECTORS[field] || "[data-storage-form]",
+      };
     }
     if (section === "performance") {
       return { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", selector: "[data-tuning-lite-card]" };
@@ -880,21 +1008,53 @@
       return { next: "manage", tab: "host", workspaceFocus: { workspace: "host", selector: "#binding-editor-heading" } };
     }
     if (section === "weather") {
-      return { next: "manage", tab: "perception", perceptionTab: "config-environment:perception-detail-place", root: "#perceptionWeatherSourceWorkspace" };
+      return {
+        next: "manage", tab: "perception", perceptionTab: "config-environment:perception-detail-place",
+        root: "#perceptionWeatherSourceWorkspace",
+        selector: `[name="${field}"]`,
+        weatherAuthMode: field === "credential" ? "credential" : field.startsWith("jwt_") ? "signed_jwt" : "",
+      };
     }
     if (section === "service_balance") {
-      return { next: "manage", tab: "perception", perceptionTab: "config-balance:perception-detail-balance-source", root: "#perceptionBalanceSourceWorkspace" };
+      const isAdvancedChild = field.startsWith("advanced_") && field !== "advanced_enabled";
+      return {
+        next: "manage", tab: "perception", perceptionTab: "config-balance:perception-detail-balance-source",
+        root: "#perceptionBalanceSourceWorkspace",
+        fieldAttr: "data-balance-field",
+        targetField: field,
+        selector: isAdvancedChild
+          ? `[data-balance-field="${field}"], [data-balance-field="advanced_enabled"]`
+          : `[data-balance-field="${field}"]`,
+        conditionalParentHint: isAdvancedChild ? "此项属于高级余额配置；请先勾选「启用高级设置」后再编辑。" : "",
+      };
     }
     if (section === "news") {
-      return { next: "manage", tab: "perception", perceptionTab: "config-news:perception-detail-external", root: "#nativeModelWorkspace" };
+      return {
+        next: "manage", tab: "perception", perceptionTab: "config-news:perception-detail-external",
+        root: "#nativeNewsWorkspace",
+        selector: ".native-news-feed, .native-perception-meta, #nativeNewsWorkspace",
+        hostConfigHint: "宿主级默认 AI 资讯来源在 AstrBot 后台「插件配置 → AI 资讯来源」修改；下方可直接配置当前角色的外部资讯源。",
+      };
     }
     if (section === "solar_terms") {
-      return { next: "manage", tab: "perception", perceptionTab: "config-environment:perception-detail-calendar", root: "#nativeCalendarWorkspace" };
+      return {
+        next: "manage", tab: "perception", perceptionTab: "config-environment:perception-detail-calendar",
+        root: "#nativeCalendarWorkspace",
+        selector: '[data-native-field="automatic_solar_terms_enabled"], #nativeCalendarWorkspace',
+        hostConfigHint: "节气表年份边界在 AstrBot 后台「插件配置 → 节气表年份范围」修改；此处可开关节气日期感知。",
+      };
     }
     if (section === "legacy") {
-      return { next: "manage", tab: "data", subtab: "migration", root: "#legacyMigrationWorkspace" };
+      return {
+        next: "manage", tab: "data", subtab: "migration", root: "#legacyMigrationWorkspace",
+        selector: '[data-setup-legacy="root"], #legacyMigrationWorkspace',
+      };
     }
-    return { next: "manage", tab: "host" };
+    return {
+      next: "manage", tab: "maintenance", root: "#maintenanceWorkspace",
+      selector: "#maintenanceWorkspace",
+      hostConfigHint: "此项为插件全局配置，请在 AstrBot 后台「插件配置」中修改。",
+    };
   }
 
   /* Built-in canonical entries covering all 7 previously unindexed UI surfaces:
@@ -1129,8 +1289,9 @@
           tab: "models",
           modelsTab: "quota",
           quotaFocus: "awareness",
+          quotaField: "primary_station_id",
           root: "#modelWorkspace",
-          selector: '[data-qw-aw-field="primary_station_id"]',
+          selector: '[data-qw-aw-field="primary_station_id"], [data-qw-aw-field="mode"], .qw-awareness-panel',
         },
       },
 
@@ -1198,10 +1359,10 @@
         section: "storage",
         sectionTitle: "插件存储管理",
         field: "storage_auto_cleanup",
-        label: "开启定期自动清理旧记录与临时文件",
-        help: "按保留天数与容量上限定期清理旧日志和临时附件。",
-        aliases: ["自动清理开关", "定时清理"],
-        location: { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace", selector: "[data-storage-auto-toggle]" },
+        label: "快照保留与定期自动清理策略",
+        help: "按保留份数与保留天数自动清理旧快照与临时缓存。",
+        aliases: ["自动清理开关", "定时清理", "快照清理策略"],
+        location: { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace", selector: ".storage-policy, [data-storage-clean-review]" },
       },
       {
         group: "tuning.page",
@@ -1448,6 +1609,7 @@
     getCatalog: () => backendCatalog,
     collectSettings,
     pluginConfigLocation,
+    pluginConfigCanonicalOwner,
     BUILTIN_MODEL_TASKS,
   };
 

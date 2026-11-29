@@ -83,12 +83,8 @@ window.CompanionStateMaintenance = (() => {
     typing_refresh_seconds:{label:"输入提示刷新间隔（秒）",type:"number",min:1,max:10},
     presence_enabled:{label:"启用 QQ 自定义短状态",type:"boolean"},
     ...Object.fromEntries(Object.entries(phases).map(([key,label])=>["cycle_"+key+"_days",{label:label+"天数",type:"number",max:30}])),
-    /* 六阶段的能量与提示词。能量是 -50–30 的偏移量（负值表示该阶段精力偏低），
-       提示词是角色在该阶段实际读到的表达引导，上限 512 字。
-       六个 _mood 氛围词刻意不接控件：默认「疲惫/轻快/敏感」这类词已够用，
-       接上只是多六个低价值输入框。但它们仍要声明**正确的上限 80**——
-       闭包检查会读它们，页面若按默认 2048 放行，值到后端才被拒，
-       整个周期设置会连带存不进去。*/
+    /* 六阶段的能量、氛围词与提示词。能量是 -50–30 的偏移量（负值表示该阶段精力偏低），
+       氛围词上限 80 字，提示词上限 512 字，三者均在「生理期参数 → 阶段表达」视图中渲染。*/
     ...Object.fromEntries(Object.entries(phases).flatMap(([key,label])=>[
       ["cycle_"+key+"_energy",{label:label+"精力偏移",type:"number",min:-50,max:30}],
       ["cycle_"+key+"_prompt",{label:label+"表达引导",type:"textarea",maxLength:512,
@@ -727,16 +723,34 @@ window.CompanionStateMaintenance = (() => {
     ["online_status_enabled","启用 QQ 在线状态","按角色的模拟状态同步 QQ 在线／隐身（不自动切换离开或忙碌）。"],
     ["presence_priority","QQ 状态展示优先策略","选择角色模拟时段自定义短状态与在线状态的优先顺序，默认自定义短状态优先。"],
   ];
+  /* 全局搜索按专用分区优先去重：health_enabled / hunger_enabled / cycle_enabled / mood_enabled
+     同时出现在 home（及旧 maintenance 别名）与各自专题卡，planning_timezone 同时出现在 datetime
+     与 planning。优先落到专题卡，避免搜索结果出现 2–3 条同名重复开关。 */
+  const CANONICAL_SEARCH_KINDS=[
+    "health","hunger","cycle","mood","datetime","planning","weather","intensity","patrol","home",
+  ];
+  const SEARCH_FIELD_ALIASES={
+    planning_timezone:["规划时区","日程时区","小屋时区"],
+  };
   function searchEntries() {
-    const kinds=Object.keys(titles).filter(kind=>groups[kind]);
-    const entries=kinds.flatMap(kind=>(groups[kind]||[]).filter(name=>definitions[name]).map(field=>({
-      group:"role.state",groupTitle:"角色状态",field,
-      label:definitions[field].label||field,help:definitions[field].help||"",
-      section:kind,sectionTitle:titles[kind],sectionCount:kinds.length,
-    })));
+    const kinds=CANONICAL_SEARCH_KINDS.filter(kind=>titles[kind]&&groups[kind]);
+    const seen=new Set();
+    const entries=[];
+    for(const kind of kinds) {
+      for(const field of (groups[kind]||[])) {
+        if(!definitions[field]||seen.has(field))continue;
+        seen.add(field);
+        entries.push({
+          group:"role.state",groupTitle:"角色状态",field,
+          label:definitions[field].label||field,help:definitions[field].help||"",
+          aliases:SEARCH_FIELD_ALIASES[field]||[],
+          section:kind,sectionTitle:titles[kind],sectionCount:kinds.length+1,
+        });
+      }
+    }
     return entries.concat(presentationFields.map(([field,label,help])=>({
       group:"role.state",groupTitle:"角色状态",field,label,help,
-      section:"settings",sectionTitle:titles.settings,sectionCount:kinds.length,
+      section:"settings",sectionTitle:titles.settings,sectionCount:kinds.length+1,
     })));
   }
   return {fields,label,validField,normalized,weatherLocationParts,weatherLocationValue,toggleChecklist,applyAnnualInput,annualAction,snapshot,canAlign,alignment,form,summary,planningSummary,titles,homeFeatures,pendingText,phases,actionSummary,syncDurationPreview,selectPhase,selectCycleView,resetPhase,searchEntries};
