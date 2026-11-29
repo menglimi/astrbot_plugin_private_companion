@@ -553,6 +553,12 @@ class StorageRuntime:
         ),
         (
             "execution_tasks",
+            "idx_execution_tasks_kind_state_created",
+            "CREATE INDEX IF NOT EXISTS idx_execution_tasks_kind_state_created "
+            "ON execution_tasks(kind, state, created_at DESC, task_id DESC)",
+        ),
+        (
+            "execution_tasks",
             "idx_execution_qzone_image_recent",
             "CREATE INDEX IF NOT EXISTS idx_execution_qzone_image_recent "
             "ON execution_tasks(created_at DESC, task_id DESC) "
@@ -576,17 +582,6 @@ class StorageRuntime:
             "idx_core_reply_role_watermark",
             "CREATE INDEX IF NOT EXISTS idx_core_reply_role_watermark "
             "ON astrbot_core_reply_observations(role_key, received_at, revision, observed_at)",
-        ),
-        (
-            "astrbot_core_reply_observations",
-            "idx_core_reply_scope_lookup",
-            "CREATE INDEX IF NOT EXISTS idx_core_reply_scope_lookup "
-            "ON astrbot_core_reply_observations("
-            "role_key, scope_kind, "
-            "json_extract(context_json, '$.role_binding.scope.native_scope_id'), "
-            "json_extract(context_json, '$.role_binding.scope.session_id'), "
-            "json_extract(context_json, '$.role_binding.scope.conversation_id'), "
-            "received_at DESC, turn_id DESC)",
         ),
     )
 
@@ -2479,6 +2474,12 @@ class StorageRuntime:
         if "astrbot_core_reply_observations" in tables:
             from .core_reply_telemetry_schema import ensure_core_reply_telemetry_migrations
             if ensure_core_reply_telemetry_migrations(connection):
+                changed = True
+        if "conversation_contexts" in tables:
+            from .native_dedup import drop_dead_native_indexes, ensure_dedup_tables
+            if ensure_dedup_tables(connection):
+                changed = True
+            if drop_dead_native_indexes(connection):
                 changed = True
         return changed
 

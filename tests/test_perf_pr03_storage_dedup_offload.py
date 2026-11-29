@@ -385,19 +385,15 @@ class NativeDedupTests(unittest.TestCase):
                         (rk, ctx.scope.kind.value, "h1"),
                     )
                 ]
-                eqp_legacy = [
+                eqp_ctx = [
                     row["detail"]
                     for row in runtime.read_all(
                         """EXPLAIN QUERY PLAN
-                           SELECT turn_id, received_at FROM astrbot_core_reply_observations
-                           WHERE role_key = ? AND scope_kind = ?
-                             AND json_extract(context_json, '$.role_binding.scope.native_scope_id') = ?
+                           SELECT context_hash FROM conversation_contexts
+                           WHERE json_extract(context_json, '$.role_binding.scope.native_scope_id') = ?
                              AND json_extract(context_json, '$.role_binding.scope.session_id') = ?
-                             AND json_extract(context_json, '$.role_binding.scope.conversation_id') = ?
-                           ORDER BY received_at DESC, turn_id DESC LIMIT 5""",
+                             AND json_extract(context_json, '$.role_binding.scope.conversation_id') = ?""",
                         (
-                            rk,
-                            ctx.scope.kind.value,
                             ctx.scope.native_scope_id,
                             ctx.scope.session_id,
                             ctx.scope.conversation_id,
@@ -409,10 +405,11 @@ class NativeDedupTests(unittest.TestCase):
                     eqp_dedup,
                 )
                 self.assertTrue(
-                    any("COVERING INDEX idx_core_reply_scope_lookup" in line for line in eqp_legacy),
-                    eqp_legacy,
+                    any("COVERING INDEX idx_conversation_contexts_role_scope" in line for line in eqp_ctx),
+                    eqp_ctx,
                 )
-                self.assertFalse(any("SCAN astrbot_core_reply_observations" in line for line in eqp_dedup + eqp_legacy))
+                self.assertFalse(any("SCAN astrbot_core_reply_observations" in line for line in eqp_dedup))
+                self.assertFalse(any("SCAN conversation_contexts" in line for line in eqp_ctx))
 
                 # Verify exact merged DESC ordering and limit enforcement across mixed rows.
                 top3 = native_recent(runtime, ctx.scope, ctx.role_binding.role, limit=3)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from companion_v2.storage.native_dedup import (
     DEDUP_INDEX_STATEMENTS,
     DEDUP_TABLE_STATEMENTS,
+    drop_dead_native_indexes,
     ensure_dedup_tables,
 )
 
@@ -50,24 +51,14 @@ TABLE_STATEMENTS = (
 INDEX_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS conversation_native_owner_idx ON conversation_native_observations(memory_owner, observed_at, observation_id)",
     "CREATE INDEX IF NOT EXISTS conversation_native_input_context_idx ON conversation_native_observations(context_key, observed_at DESC, observation_id) WHERE kind = 'input' AND delivery_state = 'input_observed'",
-    "CREATE INDEX IF NOT EXISTS conversation_native_input_role_idx ON conversation_native_observations(json_extract(context_json, '$.role_binding'), observed_at DESC, observation_id) WHERE kind = 'input' AND delivery_state = 'input_observed'",
     # Retained for compatibility with queries ordering by observed_at directly.
     "CREATE INDEX IF NOT EXISTS conversation_native_obs_context_delivery_idx "
     "ON conversation_native_observations(context_key, observed_at) "
     "WHERE delivery_state IN ('input_observed', 'send_returned')",
-    # ``private_scope.private_people`` / ``role_private_contexts`` scan recent
-    # inputs for one role/bot/installation ordered by observed_at DESC, rowid DESC.
-    "CREATE INDEX IF NOT EXISTS conversation_native_obs_role_input_recent_idx "
-    "ON conversation_native_observations("
-    "json_extract(context_json, '$.role_binding.role.subject_id'), "
-    "json_extract(context_json, '$.role_binding.scope.bot_id'), "
-    "json_extract(context_json, '$.role_binding.scope.installation_id'), "
-    "observed_at) WHERE kind = 'input'",
     "CREATE INDEX IF NOT EXISTS conversation_native_source_idx ON conversation_native_observations(json_extract(source_json, '$.source_id'))",
     # ``recalls.accept`` looks up native input observations by platform event_id.
     "CREATE INDEX IF NOT EXISTS idx_native_obs_event_input "
     "ON conversation_native_observations(event_id) WHERE kind = 'input'",
-    "CREATE INDEX IF NOT EXISTS conversation_native_turn_context_idx ON conversation_native_turns(context_key, observed_at DESC, turn_id)",
     # Ascending (context_key, observed_at) has implicit trailing rowid ASC, so
     # backwards scans satisfy ORDER BY observed_at DESC, rowid DESC with no temp
     # B-tree and power both loose-index-scan latest-per-context reads and O(log N)
@@ -88,27 +79,12 @@ INDEX_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS conversation_native_open_turn_idx ON conversation_native_turns("
     "scope_kind, context_key, observed_at) "
     "WHERE generation_state IN ('prepared', 'running')",
-    # ``latest_scope`` probes seven scope fields and then orders by observed_at.
-    # Without this index the probe is a full table scan per call, and presence
-    # calls it once per active window on every pass.
-    "CREATE INDEX IF NOT EXISTS conversation_native_scope_idx ON conversation_native_turns("
-    "json_extract(context_json, '$.audience.scope.installation_id'), "
-    "json_extract(context_json, '$.audience.scope.platform'), "
-    "json_extract(context_json, '$.audience.scope.kind'), "
-    "json_extract(context_json, '$.audience.scope.native_scope_id'), "
-    "json_extract(context_json, '$.audience.scope.bot_id'), "
-    "json_extract(context_json, '$.audience.scope.account_id'), "
-    "json_extract(context_json, '$.audience.scope.session_id'), observed_at DESC)",
-    *(
-        f"""CREATE INDEX IF NOT EXISTS {table}_private_participant_idx ON {table}(
-            json_extract(context_json, '$.role_binding.role.subject_id'),
-            json_extract(context_json, '$.role_binding.scope.bot_id'),
-            json_extract(context_json, '$.role_binding.scope.installation_id'),
-            json_extract(context_json, '$.audience.scope.kind'),
-            json_extract(context_json, '$.actor.subject.subject_id'))"""
-        for table in ("conversation_batches", "conversation_native_turns",
-                      "conversation_native_observations")
-    ),
+    """CREATE INDEX IF NOT EXISTS conversation_batches_private_participant_idx ON conversation_batches(
+        json_extract(context_json, '$.role_binding.role.subject_id'),
+        json_extract(context_json, '$.role_binding.scope.bot_id'),
+        json_extract(context_json, '$.role_binding.scope.installation_id'),
+        json_extract(context_json, '$.audience.scope.kind'),
+        json_extract(context_json, '$.actor.subject.subject_id'))""",
     # ``private_scope.private_people`` / ``role_private_contexts`` query
     # conversation_batches by (role, bot, installation) ORDER BY rowid DESC.
     """CREATE INDEX IF NOT EXISTS conversation_batches_role_recent_idx ON conversation_batches(
@@ -119,17 +95,15 @@ INDEX_STATEMENTS = (
     "ON conversation_batches(json_extract(context_json, '$.role_binding')) "
     "WHERE json_extract(context_json, '$.audience.scope.kind') = 'group'",
     # ``scope_family._windows`` resolves both group and private scope families
-    # across conversation_native_turns and conversation_batches ORDER BY rowid DESC.
-    *(
-        f"""CREATE INDEX IF NOT EXISTS {table}_scope_family_idx ON {table}(
-            json_extract(context_json, '$.role_binding.scope.installation_id'),
-            json_extract(context_json, '$.role_binding.scope.platform'),
-            json_extract(context_json, '$.role_binding.scope.bot_id'),
-            json_extract(context_json, '$.role_binding.scope.account_id'),
-            json_extract(context_json, '$.role_binding.scope.native_scope_id'),
-            json_extract(context_json, '$.audience.scope.kind'))"""
-        for table in ("conversation_native_turns", "conversation_batches")
-    ),
+    # across conversation_batches ORDER BY rowid DESC (native turns resolve via
+    # ``conversation_contexts`` covering indexes + ``idx_native_turns_context_hash``).
+    """CREATE INDEX IF NOT EXISTS conversation_batches_scope_family_idx ON conversation_batches(
+        json_extract(context_json, '$.role_binding.scope.installation_id'),
+        json_extract(context_json, '$.role_binding.scope.platform'),
+        json_extract(context_json, '$.role_binding.scope.bot_id'),
+        json_extract(context_json, '$.role_binding.scope.account_id'),
+        json_extract(context_json, '$.role_binding.scope.native_scope_id'),
+        json_extract(context_json, '$.audience.scope.kind'))""",
 )
 
 MATERIALIZED_INDEX_STATEMENTS = (
@@ -369,7 +343,10 @@ def ensure_native_conversation_migrations(connection) -> bool:
     if "conversation_native_turns" in tables or "conversation_native_observations" in tables:
         if "role_instruction_blobs" not in tables or "conversation_contexts" not in tables:
             changed = True
-        ensure_dedup_tables(connection)
+        if ensure_dedup_tables(connection):
+            changed = True
+        if drop_dead_native_indexes(connection):
+            changed = True
 
     if "conversation_native_turns" in tables:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(conversation_native_turns)")}
