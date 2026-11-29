@@ -590,6 +590,12 @@ test("quota-workbench.css uses 100% semantic design tokens with container querie
   assert.ok(detailsBlock, ".qw-details rule must exist");
   assert.match(detailsBlock[1], /flex-shrink:\s*0/);
   assert.doesNotMatch(detailsBlock[1], /overflow\s*:\s*hidden/i, ".qw-details must not use overflow:hidden that clips expanded fields");
+  // Item 10 & Item 11 layout + exhausted bar + reduced-motion contracts
+  assert.match(stripped, /\.qw-field-grid\s*\{[^}]*align-items:\s*start/);
+  assert.match(stripped, /\.qw-field-grid\s*>\s*\.qw-field:only-child\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+  assert.match(stripped, /\.qw-sub-bar-fill\.is-exhausted\s*\{[^}]*repeating-linear-gradient[^}]*var\(--t-risk\)/);
+  assert.match(stripped, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.qw-conv-segment button/);
+  assert.match(stripped, /:root\[data-motion="off"\]\s+\.qw-conv-segment button/);
 });
 
 test("OpenRouter unlimited key (ok=true, remaining=null), legacy projection card, advancedOpen persistence, sanitized SVG + brand emblem fallback, and unsafe URI defense", async () => {
@@ -2027,4 +2033,567 @@ test("Compact subscription strip degrades gracefully for uncapped/no-expiry plan
   assert.doesNotMatch(card, /qw-subs-dot/, "Single metadata fragment must never emit a dangling separator dot");
 
   h.page.unmount();
+});
+
+test("Dual-bar subscription cards render rolling windows prominently, highlight exhausted windows with reset countdown + collapsed alert badge, and sync currency toggle", async () => {
+  const h = quotaHarness();
+  const in38h = new Date(Date.now() + 38 * 3600 * 1000).toISOString();
+  const in4d = new Date(Date.now() + 4 * 86400 * 1000).toISOString();
+  const in14d = new Date(Date.now() + 14 * 86400 * 1000).toISOString();
+  const in25d = new Date(Date.now() + 25 * 86400 * 1000).toISOString();
+
+  const payload = sampleQuotaPayload({
+    stations: [
+      {
+        id: "st-cookie-win",
+        name: "饼干周期站",
+        adapter_id: "newapi_user_id",
+        source_mode: "manual",
+        astrbot_provider_id: "",
+        base_url: "https://cookie-win.example.test",
+        enabled: true,
+        participate_in_awareness: false,
+        has_token: true,
+        has_proxy: false,
+        display_unit_mode: "native",
+      },
+      {
+        id: "st-star-win",
+        name: "月度会员站",
+        adapter_id: "newapi_user_id",
+        source_mode: "manual",
+        astrbot_provider_id: "",
+        base_url: "https://star-win.example.test",
+        enabled: true,
+        participate_in_awareness: false,
+        has_token: true,
+        has_proxy: false,
+        display_unit_mode: "native",
+      },
+      {
+        id: "st-total-empty",
+        name: "总包耗尽站",
+        adapter_id: "newapi",
+        source_mode: "manual",
+        astrbot_provider_id: "",
+        base_url: "https://empty-plan.example.test",
+        enabled: true,
+        participate_in_awareness: false,
+        has_token: true,
+        has_proxy: false,
+        display_unit_mode: "native",
+      },
+    ],
+    snapshots: {
+      "st-cookie-win": {
+        station_id: "st-cookie-win",
+        ok: true,
+        remaining: 500,
+        used: 200,
+        quota_model: "wallet",
+        display_type: "CREDIT",
+        symbol: "🍪",
+        custom_exchange_rate: 10,
+        site_recharge_price: 1.0,
+        inferred_fiat_currency: "CNY",
+        fiat_remaining: 50.0,
+        fiat_used: 20.0,
+        subscriptions: [
+          {
+            name: "Pro",
+            remaining: 1200,
+            used: 1200,
+            total: 2400,
+            remaining_percent: 50.0,
+            display_type: "CREDIT",
+            symbol: "🍪",
+            fiat_currency: "CNY",
+            fiat_remaining: 120.0,
+            fiat_total: 240.0,
+            expires_at: in25d,
+            status: "active",
+            window_exhausted: false,
+            windows: [
+              {
+                label: "每7天额度",
+                used: 150,
+                total: 600,
+                remaining: 450,
+                percent: 75.0,
+                remaining_percent: 75.0,
+                used_percent: 25.0,
+                reset_at: in4d,
+                exhausted: false,
+                fiat_used: 15.0,
+                fiat_total: 60.0,
+                fiat_remaining: 45.0,
+              },
+            ],
+          },
+          {
+            name: "Max",
+            remaining: 800,
+            used: 2200,
+            total: 3000,
+            remaining_percent: 26.7,
+            display_type: "CREDIT",
+            symbol: "🍪",
+            fiat_currency: "CNY",
+            fiat_remaining: 80.0,
+            fiat_total: 300.0,
+            expires_at: in25d,
+            status: "window_exhausted",
+            window_exhausted: true,
+            windows: [
+              {
+                label: "每7天额度",
+                used: 605,
+                total: 600,
+                remaining: 0,
+                percent: 0.0,
+                remaining_percent: 0.0,
+                used_percent: 100.0,
+                reset_at: in38h,
+                exhausted: true,
+                fiat_used: 60.5,
+                fiat_total: 60.0,
+                fiat_remaining: 0.0,
+              },
+            ],
+          },
+        ],
+        checked_at: "2026-11-30T03:00:00+08:00",
+      },
+      "st-star-win": {
+        station_id: "st-star-win",
+        ok: true,
+        remaining: 18.0,
+        used: 12.0,
+        quota_model: "wallet",
+        display_type: "CREDIT",
+        symbol: "◆",
+        custom_exchange_rate: 1,
+        site_recharge_price: 1.0,
+        inferred_fiat_currency: "CNY",
+        fiat_remaining: 18.0,
+        fiat_used: 12.0,
+        subscriptions_stale: true,
+        subscriptions_error: "订阅接口请求超时，已沿用上次缓存",
+        subscriptions: [
+          {
+            name: "会员·星耀",
+            remaining: 25.0,
+            used: 5.0,
+            total: 30.0,
+            remaining_percent: 83.3,
+            display_type: "CREDIT",
+            symbol: "◆",
+            fiat_currency: "CNY",
+            fiat_remaining: 25.0,
+            fiat_total: 30.0,
+            expires_at: in25d,
+            status: "active",
+            window_exhausted: false,
+            windows: [
+              {
+                label: "月额度",
+                used: 5.0,
+                total: 20.0,
+                remaining: 15.0,
+                percent: 75.0,
+                remaining_percent: 75.0,
+                used_percent: 25.0,
+                reset_at: in14d,
+                exhausted: false,
+                fiat_used: 5.0,
+                fiat_total: 20.0,
+                fiat_remaining: 15.0,
+              },
+            ],
+          },
+        ],
+        checked_at: "2026-11-30T03:00:00+08:00",
+      },
+      "st-total-empty": {
+        station_id: "st-total-empty",
+        ok: true,
+        remaining: 12.0,
+        quota_model: "wallet",
+        display_type: "CNY",
+        symbol: "¥",
+        subscriptions: [
+          {
+            name: "体验包",
+            remaining: 0,
+            used: 100,
+            total: 100,
+            remaining_percent: 0,
+            display_type: "CNY",
+            symbol: "¥",
+            expires_at: in14d,
+            status: "exhausted",
+          },
+        ],
+        checked_at: "2026-11-30T03:00:00+08:00",
+      },
+    },
+    summary: {
+      ...sampleQuotaPayload().summary,
+      total_stations: 3,
+      ok_count: 3,
+      low_count: 0,
+      critical_count: 0,
+      error_count: 0,
+      health_by_id: { "st-cookie-win": "normal", "st-star-win": "normal", "st-total-empty": "normal" },
+      quota_model_by_id: { "st-cookie-win": "wallet", "st-star-win": "wallet", "st-total-empty": "wallet" },
+    },
+  });
+
+  h.page.mount(h.root, { initialTab: "quota" });
+  await flush();
+  h.requests.find(r => r.route === "model/quota").resolve(payload);
+  await flush();
+
+  // 1) Multi-plan rolling window card: collapsed header shows alert badge + reset countdown
+  const cookieCardCollapsed = h.root.innerHTML.split('data-qw-card="st-cookie-win"')[1].split('data-qw-card="st-star-win"')[0];
+  assert.match(cookieCardCollapsed, /qw-sub-strip qw-subs-panel has-window-alert/);
+  assert.match(cookieCardCollapsed, /data-qw-subs-alert>1 项周期已用尽</);
+  assert.match(cookieCardCollapsed, /Max 每7天额度 .*重置/);
+
+  // Expand drawer -> rolling windows render prominently BEFORE total section, with exhausted pill & striped bar
+  h.root.click("[data-qw-subs-toggle]", { qwSubsToggle: "st-cookie-win" });
+  const cookieCardExpanded = h.root.innerHTML.split('data-qw-card="st-cookie-win"')[1].split('data-qw-card="st-star-win"')[0];
+  assert.match(cookieCardExpanded, /qw-sub-item has-windows is-alert/);
+  assert.match(cookieCardExpanded, /暂不可用/);
+  assert.match(cookieCardExpanded, /data-qw-sub-exhausted>已用尽</);
+  assert.match(cookieCardExpanded, /已用 100%/);
+  assert.match(cookieCardExpanded, /qw-sub-bar-track is-exhausted/);
+  assert.match(cookieCardExpanded, /qw-sub-bar-fill is-exhausted/);
+  assert.match(cookieCardExpanded, /等待周期重置/);
+  assert.match(cookieCardExpanded, /⏱ .*重置/);
+  assert.match(cookieCardExpanded, /每7天额度/);
+  assert.match(cookieCardExpanded, /剩余 450 🍪 \/ 600 🍪/);
+  assert.match(cookieCardExpanded, /总额度/);
+  assert.match(cookieCardExpanded, /剩余 800 🍪 \/ 3,000 🍪/);
+  // Verify dual-bar hierarchy: rolling window section renders strictly above total section
+  const firstWindowIdx = cookieCardExpanded.indexOf("data-qw-sub-windows");
+  const firstTotalIdx = cookieCardExpanded.indexOf("data-qw-sub-total");
+  assert.ok(firstWindowIdx > 0 && firstTotalIdx > firstWindowIdx, "Periodic rolling window must render prominently above total quota");
+
+  // Switching station currency toggle 🍪 -> ¥ updates BOTH window metrics and total metrics in sync!
+  h.root.click("[data-qw-set-unit]", { qwSetUnit: "st-cookie-win", qwUnit: "cny" });
+  await flush();
+  const unitReq = h.requests.find(r => r.method === "POST" && r.route === "model/quota/stations/st-cookie-win/display-unit");
+  assert.ok(unitReq);
+  unitReq.resolve({ saved: true, station_id: "st-cookie-win", display_unit_mode: "cny", edit_token: "tok-win-2" });
+  await flush();
+  const cookieCardCny = h.root.innerHTML.split('data-qw-card="st-cookie-win"')[1].split('data-qw-card="st-star-win"')[0];
+  assert.match(cookieCardCny, /剩余 ¥45\.00 \/ ¥60\.00/, "Rolling window remaining/total should switch to ¥");
+  assert.match(cookieCardCny, /已用 ¥60\.50 \/ ¥60\.00/, "Exhausted window overshoot should switch to ¥");
+  assert.match(cookieCardCny, /剩余 ¥80\.00 \/ ¥300\.00/, "Secondary total section should switch to ¥");
+
+  // 2) Single monthly membership card shows real plan name, monthly window summary, and non-destructive stale cache hint
+  const starCard = h.root.innerHTML.split('data-qw-card="st-star-win"')[1].split('data-qw-card="st-total-empty"')[0];
+  assert.match(starCard, /class="qw-sub-count-pill">会员·星耀</);
+  assert.doesNotMatch(starCard, /data-qw-subs-alert/);
+  assert.match(starCard, /月额度 剩 15 ◆ \/ 20 ◆/);
+  assert.match(starCard, /class="is-warn" data-qw-subs-stale>沿用上次缓存（订阅暂未刷新）</);
+  assert.match(starCard, /订阅接口请求超时，已沿用上次缓存/);
+
+  // 3) Unexpired total-exhausted plan without windows renders alert badge + exhausted bar cleanly
+  const emptyCard = h.root.innerHTML.split('data-qw-card="st-total-empty"')[1];
+  assert.match(emptyCard, /data-qw-subs-alert>1 项套餐已用尽</);
+  assert.match(emptyCard, /qw-sub-bar-track is-exhausted/);
+  assert.match(emptyCard, /data-qw-sub-exhausted>已用尽</);
+
+  h.page.unmount();
+});
+
+test("Live DOM: Edit modal 3-part newcomer-friendly conversion card replaces jargon, updates preview in place with zero focus loss, and collapses protocol overrides", async () => {
+  const { document } = createMiniDom();
+  const localStore = makeStorage();
+  const sessionStore = makeStorage();
+  const requests = [];
+  const window = {
+    document,
+    location: { href: "http://127.0.0.1:6185/" },
+    addEventListener() {},
+    removeEventListener() {},
+    CompanionProduct: {
+      hosted: () => true,
+      role: () => ({ model_api: "/astrbot_plugin_private_companion/model" }),
+      identity: () => ({ installation_id: "inst", operator_id: "operator" }),
+      bridgeNow: () => window.AstrBotPluginPage,
+      bridgeFor: () => ({ then: resolve => resolve(window.AstrBotPluginPage) }),
+    },
+    AstrBotPluginPage: {
+      apiGet: (route, params) => new Promise((resolve, reject) => requests.push({ method: "GET", route, params, resolve, reject })),
+      apiPost: (route, values) => new Promise((resolve, reject) => requests.push({ method: "POST", route, values, resolve, reject })),
+    },
+    localStorage: localStore,
+    sessionStorage: sessionStore,
+    crypto: { randomUUID: () => "op-" + requests.length },
+    lucide: { createIcons() {} },
+    matchMedia: () => ({ matches: false }),
+  };
+  const baseGlobals = {
+    window, document, localStorage: localStore, sessionStorage: sessionStore,
+    Intl, Date, Math, Number, String, Array, Object, Map, Set, JSON, Promise, URL,
+    setTimeout: () => 1, clearTimeout: () => {},
+    setInterval: () => 1, clearInterval: () => {},
+    requestAnimationFrame: cb => cb(),
+    matchMedia: window.matchMedia,
+    crypto: window.crypto, AbortController,
+  };
+  vm.runInNewContext(workbenchSource, { ...baseGlobals });
+  vm.runInNewContext(pricingSource, { ...baseGlobals });
+  vm.runInNewContext(currencySource, { ...baseGlobals });
+  vm.runInNewContext(quotaSource, { ...baseGlobals });
+  vm.runInNewContext(modelsSource, { ...baseGlobals });
+
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+
+  const customAdapters = [
+    {
+      id: "newapi",
+      name: "NewAPI / OneAPI 兼容站",
+      short_name: "NewAPI / OneAPI",
+      summary: "支持自动识别站内币种与订阅套餐",
+      auth_guide: "填写系统访问令牌即可。",
+      capabilities: { supports_one_time_login: true, supports_provider_reuse: false, requires_user_id: false, is_script: false },
+      fields: [
+        { name: "auth_token", label: "系统访问令牌", kind: "secret", required: true, group: "primary", placeholder: "输入令牌", hint: "" },
+        {
+          name: "display_type",
+          label: "强制指定站内币种（一般留空）",
+          kind: "select",
+          required: false,
+          group: "advanced",
+          default: "",
+          options: [
+            { value: "", label: "自动识别（推荐）" },
+            { value: "USD", label: "美元 ($)" },
+            { value: "CNY", label: "人民币 (¥)" },
+            { value: "CREDIT", label: "自定义单位 / 积分" },
+          ],
+          hint: "仅当站点未返回 /api/status 时使用",
+        },
+        {
+          name: "quota_per_unit",
+          label: "原始 quota 除数覆写（一般留空）",
+          kind: "number",
+          required: false,
+          group: "advanced",
+          default: "",
+          placeholder: "500000",
+          hint: "默认由站点 /api/status 自动读取",
+        },
+      ],
+    },
+  ];
+
+  const payload = sampleQuotaPayload({
+    adapters: customAdapters,
+    stations: [
+      {
+        id: "st-star-custom",
+        name: "钻石积分站",
+        adapter_id: "newapi",
+        source_mode: "manual",
+        astrbot_provider_id: "",
+        base_url: "https://star.example.test",
+        enabled: true,
+        participate_in_awareness: false,
+        has_token: true,
+        has_proxy: false,
+        display_type: "",
+        quota_per_unit: 0,
+        fiat_currency: "",
+        fiat_per_base_unit: null,
+        interval_sec: 300,
+      },
+      {
+        id: "st-cny-pure",
+        name: "人民币直充站",
+        adapter_id: "newapi",
+        source_mode: "manual",
+        astrbot_provider_id: "",
+        base_url: "https://cny.example.test",
+        enabled: true,
+        participate_in_awareness: false,
+        has_token: true,
+        has_proxy: false,
+        display_type: "",
+        quota_per_unit: 0,
+        fiat_currency: "",
+        fiat_per_base_unit: null,
+        interval_sec: 300,
+      },
+      {
+        id: "st-cookie-saved",
+        name: "八折饼干站",
+        adapter_id: "newapi",
+        source_mode: "manual",
+        astrbot_provider_id: "",
+        base_url: "https://cookie-disc.example.test",
+        enabled: true,
+        participate_in_awareness: false,
+        has_token: true,
+        has_proxy: false,
+        display_type: "",
+        quota_per_unit: 0,
+        fiat_currency: "CNY",
+        fiat_per_base_unit: 0.8,
+        interval_sec: 300,
+      },
+    ],
+    snapshots: {
+      "st-star-custom": {
+        station_id: "st-star-custom",
+        ok: true,
+        remaining: 32.5,
+        used: 10.0,
+        quota_model: "wallet",
+        display_type: "CREDIT",
+        symbol: "◆",
+        quota_per_unit: 500000,
+        custom_exchange_rate: 1,
+        site_recharge_price: 1.0,
+        inferred_fiat_currency: "CNY",
+        fiat_remaining: 32.5,
+        checked_at: "2026-11-30T03:00:00+08:00",
+      },
+      "st-cny-pure": {
+        station_id: "st-cny-pure",
+        ok: true,
+        remaining: 88.0,
+        used: 12.0,
+        quota_model: "wallet",
+        display_type: "CNY",
+        symbol: "¥",
+        quota_per_unit: 500000,
+        checked_at: "2026-11-30T03:00:00+08:00",
+      },
+      "st-cookie-saved": {
+        station_id: "st-cookie-saved",
+        ok: true,
+        remaining: 100.0,
+        used: 50.0,
+        quota_model: "wallet",
+        display_type: "CREDIT",
+        symbol: "🍪",
+        quota_per_unit: 500000,
+        custom_exchange_rate: 10,
+        site_recharge_price: 1.0,
+        inferred_fiat_currency: "CNY",
+        fiat_remaining: 8.0,
+        checked_at: "2026-11-30T03:00:00+08:00",
+      },
+    },
+    summary: {
+      ...sampleQuotaPayload().summary,
+      usd_cny_rate: 7.2,
+      total_stations: 3,
+      ok_count: 3,
+      low_count: 0,
+      critical_count: 0,
+      error_count: 0,
+      health_by_id: { "st-star-custom": "normal", "st-cny-pure": "normal", "st-cookie-saved": "normal" },
+      quota_model_by_id: { "st-star-custom": "wallet", "st-cny-pure": "wallet", "st-cookie-saved": "wallet" },
+    },
+  });
+
+  window.CompanionModelsPage.mount(root, { initialTab: "quota" });
+  await flush();
+  requests.find(r => r.method === "GET" && r.route === "model/quota").resolve(payload);
+  await flush();
+
+  const modalHost = root.querySelector("[data-qw-modal-host]");
+
+  // 1) Open edit modal for CUSTOM (CREDIT) station: check 3-part layout, zero jargon, collapsed protocol override
+  root.querySelector('[data-qw-edit="st-star-custom"]').dispatch("click");
+  const modalRef = modalHost.querySelector(".qw-modal");
+  assert.ok(modalRef);
+  const modalHtml = modalRef.querySelector("[data-qw-step-content]").innerHTML;
+  assertNoNestedLabels(modalHtml, "Item 11 edit modal");
+  assert.doesNotMatch(modalHtml, /每单位额度换算|每 1 基准单位折合法币|自定义币种折算法币/, "Confusing legacy conversion jargon must be completely removed");
+  assert.match(modalHtml, /已自动识别：站内单位 ◆ · 默认 1 ◆ = ¥1/);
+  assert.match(modalHtml, /1 元人民币 = 多少站内单位（◆）/);
+  assert.match(modalHtml, /充值折扣（可选）/);
+  assert.match(modalHtml, /站内 100 ◆ → 折合 <strong>¥100\.00<\/strong>/);
+  assert.match(modalHtml, /当前余额 32\.5 ◆ → 卡片将显示 <strong>¥32\.50<\/strong>/);
+
+  // Nested protocol override <details> must be collapsed by default and house display_type & quota_per_unit
+  const protoDetails = modalRef.querySelector("[data-qw-protocol-override-details]");
+  assert.ok(protoDetails, "Nested protocol override disclosure must exist");
+  assert.equal(protoDetails.getAttribute("open"), null, "Protocol override must be collapsed by default");
+  assert.equal(protoDetails.open, false, "Protocol override open flag must be false by default");
+  assert.ok(protoDetails.querySelector('[data-qw-field="display_type"]'));
+  assert.ok(protoDetails.querySelector('[data-qw-field="quota_per_unit"]'));
+
+  // Typing in conv_units_per_fiat & conv_discount updates preview IN PLACE with ZERO modal rebuild & ZERO focus loss
+  const unitsInput = modalRef.querySelector('[data-qw-conv-input="conv_units_per_fiat"]');
+  const discInput = modalRef.querySelector('[data-qw-conv-input="conv_discount"]');
+  assert.ok(unitsInput && discInput);
+  unitsInput.focus();
+  unitsInput.value = "10";
+  unitsInput.dispatch("input");
+  assert.equal(modalHost.querySelector(".qw-modal"), modalRef, "Modal must not rebuild on conversion input");
+  assert.equal(modalRef.querySelector('[data-qw-conv-input="conv_units_per_fiat"]'), unitsInput, "Input node must persist");
+  assert.equal(document.activeElement, unitsInput, "Focus must remain on units input while live preview updates");
+  assert.match(modalRef.querySelector("[data-qw-conv-preview]").innerHTML, /站内 100 ◆ → 折合 <strong>¥10\.00<\/strong>/);
+  assert.match(modalRef.querySelector("[data-qw-conv-preview]").innerHTML, /卡片将显示 <strong>¥3\.25<\/strong>/);
+
+  discInput.focus();
+  discInput.value = "0.8";
+  discInput.dispatch("input");
+  assert.equal(document.activeElement, discInput);
+  assert.match(modalRef.querySelector("[data-qw-conv-preview]").innerHTML, /站内 100 ◆ → 折合 <strong>¥8\.00<\/strong>.*已按 8 折 计/);
+
+  // Save verifies exact computed fiat_per_base_unit = (1 / 10) * 0.8 = 0.08
+  modalRef.querySelector("[data-qw-save-station]").dispatch("click");
+  await flush();
+  const saveStarReq = requests.filter(r => r.method === "POST" && r.route === "model/quota/stations").pop();
+  assert.ok(saveStarReq);
+  assert.equal(saveStarReq.values.station.fiat_per_base_unit, 0.08);
+  saveStarReq.resolve(payload);
+  await flush();
+
+  // 2) Switch fiat currency to USD without units: never falsely applies RMB site_price rate as USD; reset button restores auto
+  root.querySelector('[data-qw-edit="st-star-custom"]').dispatch("click");
+  const modalRef2 = modalHost.querySelector(".qw-modal");
+  modalRef2.querySelector('[data-qw-fiat-cur="USD"]').dispatch("click");
+  assert.match(modalRef2.querySelector("[data-qw-conv-units-label]").textContent, /1 美元 = 多少站内单位（◆）/);
+  assert.match(modalRef2.querySelector("[data-qw-conv-preview]").innerHTML, /已选美元 \(\$\) 结算.*1 美元 = 多少站内单位/);
+  assert.doesNotMatch(modalRef2.querySelector("[data-qw-conv-preview]").innerHTML, /\$100\.00/, "Must not misapply RMB rate to USD");
+  modalRef2.querySelector("[data-qw-conv-reset]").dispatch("click");
+  assert.match(modalRef2.querySelector("[data-qw-conv-preview]").innerHTML, /站内 100 ◆ → 折合 <strong>¥100\.00<\/strong>/);
+  modalRef2.querySelector("[data-qw-close-wizard]").dispatch("click");
+
+  // 3) Pure CNY station hides redundant conversion inputs and pairs interval_sec + proxy_url cleanly in 2-col grid
+  root.querySelector('[data-qw-edit="st-cny-pure"]').dispatch("click");
+  const modalCny = modalHost.querySelector(".qw-modal");
+  assert.match(modalCny.querySelector("[data-qw-step-content]").innerHTML, /已自动识别：站内直接以 人民币 \(¥\) 计价 · 默认无需换算/);
+  assert.equal(modalCny.querySelector("[data-qw-conv-controls]"), null, "Pure CNY site should hide redundant conversion inputs");
+  const advDetails = modalCny.querySelector("[data-qw-advanced-details]");
+  const pairedGrid = advDetails.querySelector(".qw-field-grid");
+  assert.ok(pairedGrid.querySelector('[data-qw-field="interval_sec"]'));
+  assert.ok(pairedGrid.querySelector('[data-qw-field="proxy_url"]'), "Wallet advanced grid should pair interval_sec and proxy_url with no orphan cell");
+  modalCny.querySelector("[data-qw-close-wizard]").dispatch("click");
+
+  // 4) Pre-existing saved 8-折 discount (fiat_per_base_unit=0.8 on 10 🍪 = ¥1 site) initializes cleanly and round-trips losslessly
+  root.querySelector('[data-qw-edit="st-cookie-saved"]').dispatch("click");
+  const modalSaved = modalHost.querySelector(".qw-modal");
+  assert.equal(modalSaved.querySelector('[data-qw-conv-input="conv_discount"]').value, "0.8");
+  assert.match(modalSaved.querySelector("[data-qw-step-content]").innerHTML, /站内 100 🍪 → 折合 <strong>¥8\.00<\/strong>/);
+  modalSaved.querySelector("[data-qw-save-station]").dispatch("click");
+  await flush();
+  const saveCookieReq = requests.filter(r => r.method === "POST" && r.route === "model/quota/stations").pop();
+  assert.equal(saveCookieReq.values.station.fiat_per_base_unit, 0.8);
+  assert.equal(saveCookieReq.values.station.fiat_currency, "CNY");
+  saveCookieReq.resolve(payload);
+  await flush();
+
+  window.CompanionModelsPage.unmount();
 });

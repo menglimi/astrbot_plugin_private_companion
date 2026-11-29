@@ -1534,20 +1534,20 @@ def _common_newapi_advanced_fields() -> tuple[FieldSpec, ...]:
     return (
         FieldSpec(
             name="display_type",
-            label="显示币种（可选覆盖）",
+            label="底层币种类型覆写",
             kind="select",
             group="advanced",
             default="",
-            options=(("", "自动从站点读取"), ("CNY", "人民币 (CNY)"), ("USD", "美元 (USD)"), ("CREDIT", "积分 (CREDIT)"), ("TOKENS", "原始 Token")),
-            hint="留空自动读取 /api/status 返回的币种单位。",
+            options=(("", "自动从站点读取"), ("CNY", "人民币 (CNY)"), ("USD", "美元 (USD)"), ("CREDIT", "站内自定义单位 (CREDIT)"), ("TOKENS", "原始 Token")),
+            hint="正常站点请留空自动读取；强制覆盖币种类型会关闭自动汇率识别。",
         ),
         FieldSpec(
             name="quota_per_unit",
-            label="每单位额度换算（可选）",
+            label="底层额度除数（quota_per_unit）",
             kind="number",
             group="advanced",
             placeholder="留空自动读取（常见 500000）",
-            hint="为 0 或留空时自动取站点 quota_per_unit，取不到时默认 500000。",
+            hint="仅当站点 /api/status 返回的除数异常时手动覆写，正常留空即可。",
         ),
     )
 
