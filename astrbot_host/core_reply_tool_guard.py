@@ -19,8 +19,9 @@ This guard is the execution-time safety net for both shapes:
   name, a summary of what this request really declares, and the turn's identity;
 * the round always keeps a matching tool result, so the loop can continue on the
   host's normal "no such tool" path instead of dying on an unpaired call;
-* Local isolation refusals add an explicit execution status to the model's
-  tool result while keeping the host's original reason.
+* Local computer-tool isolation and permission refusals prepend an explicit
+  execution status and anti-fabrication warning before the host's original
+  reason.
 
 It never removes a call, never rewrites an argument and never answers on the
 user's behalf: the plugin cannot make an undeclared tool executable, only make
@@ -32,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
@@ -44,14 +46,20 @@ HANDLE_FUNCTION_TOOLS = "_handle_function_tools"
 COMPANION_TOOL_PREFIX = "companion_v2_"
 # Enough names to recognise the manifest in a log line, few enough to stay one line.
 SUMMARY_LIMIT = 12
-_LOCAL_EXECUTION_OPERATIONS = {
-    "astrbot_execute_shell": "Shell execution",
-    "astrbot_execute_python": "Python execution",
-    "astrbot_shell_session": "Shell session management",
-}
-_LOCAL_ISOLATION_FEEDBACK = (
-    "AstrBot 因本地隔离不可用拦截了本次工具调用，操作未执行。"
-    "请如实告诉用户本次操作失败及被拦截的原因。"
+_HOST_COMPUTER_TOOL_PREFIX = "astrbot_"
+_HOST_TOOL_BLOCKED_MARKER = "[TOOL_BLOCKED | 操作未执行]"
+_HOST_TOOL_BLOCKED_GUIDANCE = (
+    "实际未执行任何操作。请向用户如实说明本次操作失败及被拦截的原因，"
+    "禁止宣称操作已完成、已执行、已设置或“快好了”。"
+)
+_ADMIN_OR_ROLE_POLICY_RE = re.compile(
+    r"^error:\s*permission denied\.\s+.+?\s+"
+    r"(?:is only allowed for admin users|is disabled by the local permission policy)\b",
+    re.IGNORECASE,
+)
+_WINDOWS_WORKSPACE_ONLY_RE = re.compile(
+    r"^error:\s*windows local isolation supports\b",
+    re.IGNORECASE,
 )
 
 
@@ -248,29 +256,56 @@ def observe_round(event, state, request, response):
     return _RoundGap(event, state, requests, declared)
 
 
-def _clarify_local_isolation_block(blocks, request, response) -> None:
-    """Put the execution status where the model reads the host's result."""
+def _host_tool_refusal_reason(content: str) -> str | None:
+    """Return a concise Chinese reason for recognized AstrBot computer-tool refusals."""
+    stripped = content.lstrip()
+    lowered = stripped.lower()
+    if lowered.startswith("error: local isolation unavailable."):
+        return "AstrBot 因本地隔离不可用拦截了本次工具调用"
+    if lowered.startswith("error: permission denied. local computer tools are disabled"):
+        return "AstrBot 因当前用户角色未启用本地计算机工具拦截了本次工具调用"
+    match = _ADMIN_OR_ROLE_POLICY_RE.match(stripped)
+    if match:
+        if "only allowed for admin users" in match.group(0).lower():
+            return "AstrBot 因管理员权限限制拦截了本次工具调用"
+        return "AstrBot 因本地权限策略限制拦截了本次工具调用"
+    if _WINDOWS_WORKSPACE_ONLY_RE.match(stripped):
+        return "AstrBot 因 Windows 本地隔离仅支持工作区范围拦截了本次工具调用"
+    return None
+
+
+def _clarify_host_tool_refusal_block(blocks, request, response) -> None:
+    """Prepend an explicit execution status before AstrBot computer-tool refusals."""
     names = getattr(response, "tools_call_name", None) or ()
-    if not any(name in _LOCAL_EXECUTION_OPERATIONS for name in names):
-        return
     declared = declared_tool_names(request) or ()
     identifiers = getattr(response, "tools_call_ids", None) or ()
-    operations = {
-        call_id: _LOCAL_EXECUTION_OPERATIONS[name]
+    host_calls = {
+        call_id: name
         for name, call_id in zip(names, identifiers)
-        if name in _LOCAL_EXECUTION_OPERATIONS and name in declared and call_id
+        if isinstance(name, str)
+        and name.startswith(_HOST_COMPUTER_TOOL_PREFIX)
+        and name in declared
+        and call_id
     }
+    if not host_calls:
+        return
     for block in blocks or ():
-        operation = operations.get(block.tool_call_id)
+        if block.tool_call_id not in host_calls:
+            continue
         content = block.content
-        if (
-            operation and isinstance(content, str)
-            and content.startswith(
-                f"error: Local isolation unavailable. {operation} was blocked."
-            )
-            and not content.endswith(_LOCAL_ISOLATION_FEEDBACK)
-        ):
-            block.content = f"{content.rstrip()}\n\n{_LOCAL_ISOLATION_FEEDBACK}"
+        if not isinstance(content, str):
+            continue
+        stripped = content.lstrip()
+        if stripped.startswith(_HOST_TOOL_BLOCKED_MARKER):
+            continue
+        reason = _host_tool_refusal_reason(stripped)
+        if not reason:
+            continue
+        header = f"{_HOST_TOOL_BLOCKED_MARKER} {reason}，{_HOST_TOOL_BLOCKED_GUIDANCE}"
+        block.content = f"{header}\n\n{stripped.rstrip()}"
+
+
+_clarify_local_isolation_block = _clarify_host_tool_refusal_block
 
 
 def install_core_reply_tool_guard(event, run_context):
@@ -323,7 +358,7 @@ def install_core_reply_tool_guard(event, run_context):
                                 "[CompanionV2] 工具结果补齐失败 reason=shape_changed error_type=%s",
                                 type(error).__name__)
                         try:
-                            _clarify_local_isolation_block(
+                            _clarify_host_tool_refusal_block(
                                 item.tool_call_result_blocks, request, response,
                             )
                         except Exception as error:
