@@ -8,7 +8,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from inspect import isawaitable
 from pathlib import Path
 from urllib.parse import urlparse
@@ -672,6 +672,50 @@ def _host_history_keys(request):
     return keys
 
 
+def _host_contact_entry(item):
+    when = datetime.fromisoformat(item["at"]).isoformat(timespec="seconds")
+    return "assistant", f"【已送达主动消息 · {when}】\n{item['text'].strip()}"
+
+
+def _sync_native_contact_history(request, prepared, timeline):
+    """Append the verified tail before AstrBot saves its normal reply."""
+    eligible = set(prepared.get("native_contact_parts", ()))
+    if not eligible:
+        return
+    scope = prepared["context"].scope
+    conversation = getattr(request, "conversation", None)
+    cid = getattr(conversation, "cid", None)
+    contexts = getattr(request, "contexts", None)
+    if (scope.kind is not ScopeKind.PRIVATE or not isinstance(cid, str) or not cid
+            or scope.conversation_id != "astrbot-conversation:" + cid or not isinstance(contexts, list)):
+        return
+
+    before = timeline["before_input"]
+    host = _host_history_keys(request)
+    last = host[-1] if host else None
+    latest = -1
+    if last is not None:
+        latest = next((index for index in range(len(before) - 1, -1, -1)
+                       if (_host_contact_entry(before[index]) if "sent_ref" in before[index]
+                           else (before[index]["speaker"], before[index]["text"].strip())) == last), -1)
+    # A truncated history may have no common text with the native timeline.
+    # Its last update is sufficient to append receipts that are definitely newer.
+    updated_at = getattr(conversation, "updated_at", 0)
+    if last is not None and latest < 0 and (type(updated_at) not in (float, int) or updated_at <= 0):
+        return
+    cutoff = datetime.fromtimestamp(updated_at, timezone.utc) if last is not None and latest < 0 else None
+    seen = set(host)
+    for item in before[latest + 1:]:
+        if "sent_ref" not in item or (item["sent_ref"], item["part"]["sequence"]) not in eligible:
+            continue
+        if cutoff is not None and datetime.fromisoformat(item["at"]) <= cutoff:
+            continue
+        entry = _host_contact_entry(item)
+        if entry not in seen:
+            contexts.append({"role": entry[0], "content": entry[1]})
+            seen.add(entry)
+
+
 def _compact_private_reply_context(context, request):
     """Keep timing while omitting one-to-one matches in ordered host history."""
     if not isinstance(context, dict):
@@ -680,9 +724,9 @@ def _compact_private_reply_context(context, request):
     if not isinstance(before, list):
         return context
     host = _host_history_keys(request)
-    native = [(item.get("speaker"), item.get("text", "").strip())
-              if (isinstance(item, dict) and "sent_ref" not in item
-                  and isinstance(item.get("text"), str)) else (None, "")
+    native = [(_host_contact_entry(item) if "sent_ref" in item
+               else (item.get("speaker"), item["text"].strip()))
+              if isinstance(item, dict) and isinstance(item.get("text"), str) else (None, "")
               for item in before]
     native_counts, host_counts = Counter(native), Counter(host)
     matched, bound = set(), len(host)
@@ -876,6 +920,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 at=application.tasks.now(), merged_inputs=prepared.get("debounced_inputs", ()),
                 confirmed_contacts=contacts)
             if private_context is not None:
+                _sync_native_contact_history(request, prepared, private_context)
                 details["private_reply_context"] = _compact_private_reply_context(private_context, request)
         except Exception:
             # Optional chronological evidence must not block the ordinary reply.

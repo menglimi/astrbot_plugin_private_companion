@@ -134,6 +134,11 @@ class BackgroundHistory:
                     root["_history_round"] = "delivery:" + digest([request.owner, request.logical_key])
                     root["_history_part"] = {"sequence": request.sequence + 1,
                                              "part_count": request.part_count}
+                    if request.owner == "proactive.contact":
+                        router = getattr(self.delivery, "private_account_router", None)
+                        actual = router.actual_context(identifier) if router is not None else None
+                        if actual is None or actual.key == context.key:
+                            root["_history_same_window"] = True
                 root_request = request
         return root, root_request
 
@@ -259,17 +264,20 @@ class BackgroundHistory:
         with validation_batch(self.runtime, at), self.validation_scope():
             return self.read(self.capture(context, at), context, at)
 
-    def latest_observed_input(self, context, at, *, action="conversation.reply"):
-        """Read the most recent input time from the original authorized window."""
+    def latest_observed_input(self, context, at, *, action="conversation.reply", by_admission=False):
+        """Use event time for readback and admission order when fencing pending work."""
         self._authorize(context, action, at)
         reset = boundary(self.runtime, context.scope)
-        latest = self.runtime.read_one("""SELECT i.event_key, i.event_hash,
+        order = "i.rowid DESC" if by_admission else "received_at DESC, i.rowid DESC"
+        latest = self.runtime.read_one(f"""SELECT i.event_key, i.event_hash, b.created_at,
             json_extract(i.event_json, '$.received_at') AS received_at FROM conversation_inputs i
             JOIN conversation_batches b ON b.batch_id = i.batch_id WHERE b.origin_key = ? AND i.withdrawn = 0
             AND b.rowid > ? AND json_extract(i.event_json, '$.received_at') <= ?
-            ORDER BY received_at DESC, i.rowid DESC LIMIT 1""",
+            ORDER BY {order} LIMIT 1""",
             (context.key, reset["batch_sequence"] if reset is not None else 0, stamp(at)))
         last_at = latest["received_at"] if latest else None
+        if latest is not None and by_admission:
+            last_at = max(last_at, latest["created_at"])
         input_reference = {"event_key": latest["event_key"], "event_hash": latest["event_hash"]} if latest else None
         if self.messages is not None:
             from companion_v2.conversation.native_history import latest_input
@@ -293,7 +301,7 @@ class BackgroundHistory:
 
     def interaction(self, context, at, *, action="conversation.reply"):
         """Observable communication only; unanswered does not mean unread or unwilling."""
-        latest = self.latest_observed_input(context, at, action=action)
+        latest = self.latest_observed_input(context, at, action=action, by_admission=True)
         reset = boundary(self.runtime, context.scope)
         counts = self.runtime.read_one("""SELECT
             COUNT(DISTINCT CASE WHEN state = 'delivered' AND delivered_at > ? AND delivered_at <= ? AND rowid > ?

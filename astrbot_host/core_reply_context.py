@@ -106,6 +106,7 @@ class CoreReplyPrompt:
     context_instruction: str = ""
     context_blocks: tuple[dict, ...] = ()
     perception_style: str | None = None
+    native_contact_parts: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -320,7 +321,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                             official_knowledge_hits=None, include_official_knowledge=None):
     """Build optional background independently; no failed section blocks reply."""
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
-    sent_rounds, sent_round_refs = {}, {}
+    sent_rounds, sent_round_refs, native_contact_parts = {}, {}, []
     measured, started = [], time.monotonic()
     messages = application.messages
     runtime = getattr(application, "runtime", None)
@@ -587,6 +588,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     visible["ref"] = ref
                     if isinstance(item.get("_history_part"), dict):
                         visible["part"] = item["_history_part"]
+                        if item.get("_history_same_window"):
+                            native_contact_parts.append((ref, visible["part"]["sequence"]))
                     sent_rounds.setdefault(round_key, []).append(visible)
                 materials.append(ContextContribution("core-sent-" + digest(item), "delivery.history",
                     "confirmed_background_message", ContributionState.READY, encode(visible)))
@@ -772,4 +775,5 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         context_instruction=context_instruction,
         context_blocks=tuple(context_blocks),
         perception_style=prompt_overrides.get("reply_style"),
+        native_contact_parts=tuple(native_contact_parts),
     )

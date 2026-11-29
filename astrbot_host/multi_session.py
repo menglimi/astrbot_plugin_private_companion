@@ -1451,6 +1451,7 @@ class MultiHostSession:
                 perception_options = None
                 perception_context, perception_instructions, perception_guidance = "", (), ""
                 perception_style = None
+                native_contact_parts = ()
                 context_materials, preparation_steps = (), ()
                 try:
                     from .core_reply_context import build_core_reply_prompt
@@ -1497,6 +1498,7 @@ class MultiHostSession:
                         perception_instructions = getattr(prompt, "perception_instructions", ())
                         perception_guidance = getattr(prompt, "perception_guidance", "")
                         perception_style = getattr(prompt, "perception_style", None)
+                        native_contact_parts = getattr(prompt, "native_contact_parts", ())
                         preparation_steps = ({"name": "context_build", "state": "returned",
                             "started_at": stamp(build_started_at), "finished_at": stamp(self.now()),
                             "elapsed_ms": getattr(prompt, "build_ms", None)},)
@@ -1578,6 +1580,7 @@ class MultiHostSession:
                     "prompt_instruction": prompt_instruction,
                     "prompt_context_instruction": prompt_context_instruction,
                     "prompt_context_blocks": prompt_context_blocks,
+                    "native_contact_parts": native_contact_parts,
                     "stable_prompt_instruction": stable_prompt_instruction,
                     "target_id": target.target_id,
                     "channel": channel,

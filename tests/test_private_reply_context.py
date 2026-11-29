@@ -10,13 +10,14 @@ from tests.multi_host_support import MultiFixture
 from astrbot.core.agent.message import Message, dump_messages_with_checkpoints
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_perception import (
-    _compact_private_reply_context, inject_core_reply_perception_context,
+    _compact_private_reply_context, _sync_native_contact_history, inject_core_reply_perception_context,
     inject_core_reply_perception_policy,
 )
 from companion_v2.conversation.private_reply_context import (
     capture_private_reply_context, merged_input_sequence,
 )
 from companion_v2.execution.models import TaskError, stamp
+from companion_v2.foundation.refs import ScopeKind
 
 
 class PrivateReplyContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
@@ -171,6 +172,34 @@ class PrivateReplyContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         for material in payload["companion_background"]["sections"][0]["materials"]:
             self.assertTrue(material["content"]["text_in_private_reply_context"])
             self.assertNotIn("text", material["content"])
+
+    def test_confirmed_contact_history_only_copies_the_new_tail_to_its_native_conversation(self):
+        current = {"native_contact_parts": (("sent_1", 1), ("sent_2", 1)),
+                   "context": NS(scope=NS(kind=ScopeKind.PRIVATE, conversation_id="astrbot-conversation:current"))}
+        before = [
+            {"speaker": "assistant", "text": "旧主动消息", "at": "2026-09-21T01:00:00+00:00",
+             "sent_ref": "sent_1", "part": {"sequence": 1}},
+            {"speaker": "assistant", "text": "普通回复", "at": "2026-09-21T02:00:00+00:00"},
+            {"speaker": "assistant", "text": "刚才分享", "at": "2026-09-21T03:00:00+00:00",
+             "sent_ref": "sent_2", "part": {"sequence": 1}},
+            {"speaker": "assistant", "text": "实际送到另一窗口", "at": "2026-09-21T04:00:00+00:00",
+             "sent_ref": "sent_3", "part": {"sequence": 1}},
+        ]
+        timeline = {"before_input": before}
+        request = NS(conversation=NS(cid="other"), contexts=[{"role": "assistant", "content": "普通回复"}])
+        _sync_native_contact_history(request, current, timeline)
+        self.assertEqual(len(request.contexts), 1)
+
+        request.conversation.cid = "current"
+        _sync_native_contact_history(request, current, timeline)
+        _sync_native_contact_history(request, current, timeline)
+        records = dump_messages_with_checkpoints([Message.model_validate(item) for item in request.contexts])
+        self.assertEqual(records, [{"role": "assistant", "content": "普通回复"},
+            {"role": "assistant", "content": "【已送达主动消息 · 2026-09-21T03:00:00+00:00】\n刚才分享"}])
+        compact = _compact_private_reply_context(timeline, request)["before_input"]
+        self.assertTrue(compact[2]["text_in_host_history"])
+        self.assertNotIn("text", compact[2])
+        self.assertEqual(compact[3]["text"], "实际送到另一窗口")
 
     async def test_other_window_and_unauthorized_history_are_not_injected(self):
         _, other = await self.prepare("另一个窗口的请求", "other-window", target="second")
