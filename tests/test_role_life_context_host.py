@@ -3,6 +3,7 @@
 import asyncio
 import json
 import unittest
+from unittest.mock import patch
 
 from companion_v2.conversation.flow import ConversationPolicy
 from companion_v2.role_work.journal.models import JournalDraft
@@ -42,7 +43,9 @@ class LifeContextHostTests(LifeFixture, unittest.IsolatedAsyncioTestCase):
         await self.settle()
         (await self.command("diary")).unwrap()
         (await self.command("sleep", minutes=1)).unwrap()
-        first = await self.chat("during-sleep")
+        # Exercise active sleep material before an incoming chat interrupts the sleep receipt.
+        with patch.object(self.app, "rest_deferral", return_value=0.0):
+            first = await self.chat("during-sleep")
         by_kind = {p["kind"]: p for p in payloads(first)}
         self.assertEqual(by_kind["sleep"]["state"], "active")
         self.assertEqual(by_kind["reading"]["reading"]["reflection"], "这篇资料让我想到一个还未想明白的问题。")

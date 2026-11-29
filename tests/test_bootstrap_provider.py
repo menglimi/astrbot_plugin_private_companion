@@ -53,7 +53,9 @@ class BootstrapProviderTests(unittest.TestCase):
 
     def test_catalog_exposes_provider_names(self):
         context = Context([Provider("a", "友好模型")])
-        self.assertEqual(text_provider_catalog(context, Provider), [{"id": "a", "name": "友好模型"}])
+        self.assertEqual(text_provider_catalog(context, Provider), [{
+            "id": "a", "name": "友好模型", "model": "", "capabilities": ["text", "tools", "image", "audio"],
+        }])
 
     def test_unavailable_when_no_supported_provider_exists(self):
         result = resolve_bootstrap_provider(Context([]), Provider, "")
