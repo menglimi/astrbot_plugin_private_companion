@@ -217,6 +217,24 @@ class NativeImageProvider:
         code = operation.get("error") if isinstance(operation, dict) else None
         return code if isinstance(code, str) and code else None
 
+    def read_background_original(self, context, *, origin_key, task_id, invocation_id, call_id,
+                                 operation_id, receipt_ref, load_content=True):
+        """Read the first original only when the host's settled receipt matches."""
+        scope = scope_key(context)
+        operation = self.owner.store.get(scope, operation_id)
+        request, receipt = operation["request"], operation["receipt"]
+        envelope = request["envelope"]
+        if (operation["state"] != "succeeded" or request["operation"] not in {"generate", "edit"}
+                or envelope["binding"]["provider"] != PROVIDER_ID
+                or (operation["request_id"], request["invocation_id"], request["origin_key"],
+                    envelope["parent_task_id"], envelope["tool_call_id"], receipt.get("receipt_id"))
+                != (invocation_id, invocation_id, origin_key, task_id, call_id, receipt_ref)):
+            raise NativeImageError("native_original_invocation_mismatch")
+        artifact = receipt["artifacts"][0]
+        if artifact["ordinal"] != 0 or artifact["operation_id"] != operation_id:
+            raise NativeImageError("native_artifact_binding_mismatch")
+        return self.owner.store.artifact(scope, artifact["artifact_id"], load_content=load_content)
+
     @staticmethod
     def _same_request(request: dict, operation: dict):
         original = operation["request"]["envelope"]

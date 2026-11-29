@@ -25384,6 +25384,20 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
 .maint-prompt-group-label { margin:var(--sp-2) var(--sp-1) 2px; color:var(--t-text-faint); font-size:var(--fs-micro); font-weight:650; letter-spacing:.04em; }
 .maint-prompt-group-label:first-child { margin-top:0; }
 .maint-prompt-groups .maint-prompt-task { min-height:60px; }
+.maint-system-preview { margin-top:var(--sp-4); min-width:0; }
+.maint-system-preview select {
+  width:100%;
+  min-height:36px;
+  padding:0 var(--sp-2);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-xs);
+  background:var(--t-surface);
+  color:var(--t-text);
+  font:inherit;
+}
+.maint-system-preview summary { overflow-wrap:anywhere; }
+.maint-system-preview summary small { display:block; color:var(--t-text-faint); }
+.maint-system-preview pre { white-space:pre-wrap; overflow-wrap:anywhere; }
 @media (max-width:900px) {
   .maint-prompt-workspace { grid-template-columns:minmax(0,1fr); }
   .maint-prompt-catalog { position:static; }

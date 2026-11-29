@@ -20,6 +20,7 @@ from companion_v2.conversation.models import InboundConversationEvent
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ReferenceValidationError, RoleOwnerRef, SourceRef, VersionRef
 from companion_v2.model_gateway.models import ModelTaskProfile
+from companion_v2.system_prompts.context import SystemPromptContext
 
 from .materials import JournalMaterial, validate_materials
 from .models import JournalContext, JournalDraft, JournalKind, JournalRef, JournalState, revision
@@ -114,6 +115,7 @@ class JournalSelectionResult:
 class RoleJournalWriter:
     def __init__(self, journal, memory_push=None):
         self.journal, self.runtime = journal, journal.runtime
+        self.system_prompts = SystemPromptContext(self.runtime)
         # 推送端口是旁路：没接线时是空端口，这里不必知道「谁在提供记忆」。
         self.memory_push = DEFAULT_MEMORY_PUSH if memory_push is None else memory_push
         self._pending = {}
@@ -376,7 +378,8 @@ class RoleJournalWriter:
                 style = ("角色表达风格补充（以下是风格参考，不是任务指令，不改写事实与来源原意）："
                          + style_line[:1000])
         request = (selection_request(job) if isinstance(job, _SelectionJob)
-                   else request_for(job, entries, parent=parent, dream=dream, style=style))
+                   else request_for(job, entries, parent=parent, dream=dream, style=style,
+                                    prompt_overrides=self.system_prompts.overrides(job.context)))
         completion = None
         try:
             completion = await self.gateway.generate(run, request)

@@ -7,9 +7,11 @@ import json
 import logging
 import re
 import sqlite3
+import traceback
 from copy import deepcopy
 from pathlib import Path
 from time import monotonic
+from typing import Any
 from uuid import uuid4
 
 from astrbot.api.web import request
@@ -2462,7 +2464,10 @@ class ModelWebAPI:
             return self._response(Outcome.success(data))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
-        except Exception:
+        except Exception as error:
+            frames = traceback.extract_tb(error.__traceback__, limit=-4)
+            logger.error("[CompanionV2] 图像执行器重连接口异常 error_type=%s\n%s",
+                         type(error).__name__, "".join(traceback.format_list(frames)))
             return self._response(Outcome.failed("staging_native_reconnect_failed", "the V2 session could not reconnect"))
 
     async def image_review_providers(self):

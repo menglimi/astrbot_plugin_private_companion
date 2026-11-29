@@ -43,6 +43,7 @@ from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.state import humanized
 from companion_v2.sources.repositories import SourceRepository
 from companion_v2.storage.models import OperationState
+from companion_v2.system_prompts.context import SystemPromptContext
 from companion_v2.storage.repositories import OperationRepository
 
 from .configuration import GROUP
@@ -144,6 +145,7 @@ def _segmentation_policy(settings):
 class ProactiveContacts:
     def __init__(self, configuration, memory_push=None):
         self.configuration, self.runtime = configuration, configuration.runtime
+        self.system_prompts = SystemPromptContext(self.runtime)
         # 推送端口是旁路：它记录角色说过的话，但不参与「说不说、说什么」的决定。
         self.memory_push = DEFAULT_MEMORY_PUSH if memory_push is None else memory_push
         self.sources, self.operations = SourceRepository(self.runtime), OperationRepository(self.runtime)
@@ -970,13 +972,15 @@ class ProactiveContacts:
         at = self.tasks.now()
         preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
                                    administrator_test=job.administrator_test)
+        prompt_overrides = self.system_prompts.overrides(job.context)
+        history_count = preferences.values["planning_history_material_limit"]
         records = self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
         history = (self.history.read(job.history, job.context, at, action=GROUP, round_metadata=True)
                    if job.history is not None else ())
         dialogue = ()
         if not job.administrator_test and self.history is not None:
             snapshot = self.history.conversation.capture(job.context, at,
-                limit=min(4, preferences.values["generation_history_limit"]),
+                limit=min(max(4, history_count), preferences.values["generation_history_limit"]),
                 max_chars=min(2048, preferences.values["history_max_chars"]))
             dialogue = self.history.conversation.read(snapshot, job.context, at, round_metadata=True)
         last_reply = None
@@ -990,14 +994,16 @@ class ProactiveContacts:
             role_state=None if job.administrator_test else role_state_for_prompt(
                 self._role_state_summary(job.context, at), job.intent.purpose),
             annual_calendars=self._annual_calendars(job.context))
-        request = plan_request_for(base, job, records)
+        request = plan_request_for(base, job, records, prompt_overrides=prompt_overrides,
+                                   history_count=history_count)
         fits, detail = self._contact_request_fits(run, request)
         if not fits:
             if detail["limit_code"] == "host_model_limit_output":
                 self._contact_profile_failure(run, detail)
             base = request_for(job, records, preferences, (), last_reply=None, dialogue=(), memory=(),
                                annual_calendars=self._annual_calendars(job.context))
-            request = plan_request_for(base, job, records)
+            request = plan_request_for(base, job, records, prompt_overrides=prompt_overrides,
+                                       history_count=history_count)
             fits, detail = self._contact_request_fits(run, request)
             if not fits:
                 self._contact_profile_failure(run, detail)
@@ -1024,6 +1030,7 @@ class ProactiveContacts:
         at = self.tasks.now()
         preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
                                    administrator_test=job.administrator_test)
+        prompt_overrides = self.system_prompts.overrides(job.context)
         records = self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
         source_origin = job.automatic_origin or job.diagnostic_origin
         outfit_event = (source_origin or {}).get("outfit_event")
@@ -1131,7 +1138,7 @@ class ProactiveContacts:
                 voice_available=voice_available, poke_available=poke_available,
                 memory=memory_materials, expression=expression_materials,
                 rhythm_snapshot=rhythm_snapshot, role_state=role_state, recent_life=recent_life,
-                annual_calendars=self._annual_calendars(job.context))
+                annual_calendars=self._annual_calendars(job.context), prompt_overrides=prompt_overrides)
             stable_extra = "\n".join(text for text in
                 (segmentation.instruction, presentation.instruction) if text)
             variable_extra = (news_presentation_instruction(segmentation)
@@ -1147,7 +1154,7 @@ class ProactiveContacts:
                     reactions_available=reactions_available, voice_available=voice_available,
                     generated_images_available=generated_images_available,
                     poke_available=poke_available, extra_instruction=stable_extra,
-                    variable_extra_instruction=variable_extra)
+                    variable_extra_instruction=variable_extra, prompt_overrides=prompt_overrides)
             fits, detail = self._contact_request_fits(run, request) if (
                 job.plan is None or job.plan["decision"] == "send") else (True, None)
             if not fits:
@@ -1162,7 +1169,7 @@ class ProactiveContacts:
                     generated_images_available=generated_images_available,
                     voice_available=voice_available, poke_available=poke_available,
                     memory=(), expression=(), rhythm_snapshot=None,
-                    role_state=None, recent_life=None)
+                    role_state=None, recent_life=None, prompt_overrides=prompt_overrides)
                 if stable_extra:
                     compact = replace(compact, instruction=compact.instruction + "\n" + stable_extra)
                 if variable_extra:
@@ -1173,7 +1180,7 @@ class ProactiveContacts:
                         reactions_available=reactions_available, voice_available=voice_available,
                         generated_images_available=generated_images_available,
                         poke_available=poke_available, extra_instruction=stable_extra,
-                        variable_extra_instruction=variable_extra)
+                        variable_extra_instruction=variable_extra, prompt_overrides=prompt_overrides)
                 fits, detail = self._contact_request_fits(run, compact)
                 if not fits:
                     self._contact_profile_failure(run, detail)

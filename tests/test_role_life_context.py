@@ -283,6 +283,18 @@ class LifeContextTests(LifeContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.materials()), 2)
         self.assertEqual(next(p for p in self.payloads() if p["kind"] == "diary")["body"], entry.draft.body)
 
+    def test_excerpt_mode_pins_only_a_short_quote_and_on_demand_hides_automatic_injection(self):
+        diary = self.diary(body="今天读到了很喜欢的情节。" * 60)
+        owner = self.messages.life_context
+        snapshot = owner.capture(self.context, NOW, diary_mode="excerpt")
+        diary_material = next(item for item in owner.contributions(snapshot, self.context, NOW)
+                              if item.purpose == "role_life_diary")
+        document = json.loads(diary_material.payload)
+        self.assertEqual(document["content_form"], "excerpt")
+        self.assertEqual(document["body"], diary.draft.body[:400])
+        self.assertEqual(owner.capture(self.context, NOW, diary_mode="on_demand")["references"], [])
+        self.assertEqual(owner.capture(self.context, NOW, diary_max_chars=1)["references"], [])
+
     async def test_persona_switch_does_not_claim_previous_life(self):
         self.activity()
         self.diary()

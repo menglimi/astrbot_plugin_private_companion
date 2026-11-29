@@ -30,7 +30,7 @@
 | 显示名 | 我会永远陪着你 |
 | 当前版本 | `7.3.5`（7.x 架构线，内部领域标识 `private_companion.v2`） |
 | AstrBot 版本 | `>= 4.27.2` |
-| 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊文本） |
+| 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊） |
 | 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持低配设备开启「性能模式」切换为轻量状态页） |
 | 数据存储 | 独立 SQLite 运行库（覆盖升级自动隔离于 `companion-7` 子目录，支持备份快照与跨盘迁移） |
 | 内置原生扩展 | `Content`、`Image`、`Screen`、`Reality`、`Together`、`Game`、`Live` 七项能力随包内置 |
@@ -172,7 +172,7 @@ https://github.com/menglimi/astrbot_plugin_private_companion
 7. **第 7 步 · 群聊配置**：按需勾选允许接入的具体群聊，或为当前 Bot 账号勾选「该账号下所有群（通配）」以自动接入新群。
 8. **第 8 步 · 主动消息测试**：执行一次主动联系测试，在「运行统计」中核对正文、表情图、TTS 语音及戳一戳的实际封装与投递结果。
 
-使用 Telegram 私聊文本时，在 AstrBot 启用官方 `telegram` 适配器。插件私聊目标的 `platform_id` 和 `account_id` 均填写适配器的实例 ID，`participant_id` 填写 Telegram 数字用户 ID。启用 AstrBot 会话白名单时，在 `id_whitelist` 中填入对应会话标识，例如 `telegram-main:FriendMessage:123456789`。
+使用 Telegram 私聊时，在 AstrBot 启用官方 `telegram` 适配器。插件私聊目标的 `platform_id` 和 `account_id` 均填写适配器的实例 ID，`participant_id` 填写 Telegram 数字用户 ID。启用 AstrBot 会话白名单时，在 `id_whitelist` 中填入对应会话标识，例如 `telegram-main:FriendMessage:123456789`。私聊可收发图片、语音、视频和文件。安装带 Opus 编码器的 FFmpeg 后，机器人朗读可显示为 Telegram 语音消息。
 
 > **建议节奏**：不要在第一次就打开所有高阶开关。先确认普通私聊回复、角色状态与基础主动消息正常，再按需启用语音、生图、识屏、手机连接或智能家居能力。
 

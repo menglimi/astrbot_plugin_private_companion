@@ -18,14 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-import time
 
-from companion_v2.execution.models import TaskError
-from companion_v2.foundation.refs import ScopeKind, ScopeRef
+from companion_v2.capabilities.privacy import is_core
+from companion_v2.foundation.refs import ScopeKind
 from companion_v2.qzone.credential import CredentialWatch, disconnect_message, recovered_message
 
 from .private_notice import send_text_notice
+from .qzone_life_publish import QzoneLifePublisher
 from .recalls import NativeNoticeRoute
 
 
@@ -38,33 +37,39 @@ SUCCESS_CHECK_SECONDS = 300.0
 IDLE_SECONDS = 60.0
 REASON_LIMIT = 160
 
-# 失败原因会被写进给管理员的私聊：任何疑似 cookie 的键值对先抹掉再说。
-_COOKIE_PAIR = re.compile(r"(?i)\b(p_skey|pskey|skey2|skey|p_uin|uin|qzonetoken|pt4_token"
-                          r"|pt_key|clientkey|superkey)\s*=\s*[^\s;,]+")
-
-
 def _short_reason(error) -> str:
-    """One bounded line: the error code plus a redacted message."""
-    code = str(getattr(error, "code", "") or "").strip()
-    text = _COOKIE_PAIR.sub(r"\1=***", str(error or "").strip())
-    text = re.sub(r"\s+", " ", text)[:REASON_LIMIT]
-    if code and text.startswith(code):
-        text = text[len(code):].strip(" :：")
-    return f"{code}: {text}" if code and text else (text or code)
+    return {
+        "qzone_credential_missing": "平台未返回可用凭据",
+        "qzone_credential_invalid": "当前凭据缺少必要信息",
+    }.get(getattr(error, "code", ""), "凭据暂不可用")
 
 
 class QzoneCredentialWatch:
     """One background loop per plugin instance; safe to start before a session exists."""
 
-    def __init__(self, controller, *, sleep=asyncio.sleep, clock=time.monotonic):
+    def __init__(self, controller, *, notify_admin=True, sleep=asyncio.sleep):
         self.controller = controller
         self._sleep = sleep
-        self._clock = clock
+        self._notify_admin = notify_admin
         self._watch = CredentialWatch()
         self._stopped = False
-        self._settings_warned = False
+        self._task = None
+        self._active_service = None
+        self._destination = None
 
     # -- lifecycle -------------------------------------------------------------------
+
+    def start(self):
+        if self._task is None and not self._stopped:
+            self._task = asyncio.create_task(self.run(), name="companion:qzone-credentials")
+        return self
+
+    async def close(self):
+        self.stop()
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     def stop(self) -> None:
         """Ask the loop to finish after the current cycle."""
@@ -100,13 +105,24 @@ class QzoneCredentialWatch:
         transport = getattr(service, "transport", None)
         if transport is None or not hasattr(transport, "credential"):
             return IDLE_SECONDS
+        at = self.controller.now()
+        enabled, destination = await asyncio.to_thread(self._policy, session, transport, at)
+        if self.controller.session is not session:
+            return IDLE_SECONDS
+        if self._active_service is not service or not enabled:
+            self._watch = CredentialWatch()
+            self._active_service = service if enabled else None
+        self._destination = (session, destination) if destination is not None else None
+        if not enabled:
+            return IDLE_SECONDS
         try:
-            # refresh=True：明确要求重取，绕开运输层自己那圈短期退避。
             await transport.credential(refresh=True)
-        except TaskError as error:
-            return await self._failed(transport, error)
-        except Exception as error:  # noqa: BLE001 - 未知异常也按一次失败处理
-            return await self._failed(transport, error)
+        except Exception as error:
+            if self.controller.session is session:
+                return await self._failed(transport, error)
+            return IDLE_SECONDS
+        if self.controller.session is not session:
+            return IDLE_SECONDS
         return await self._recovered()
 
     async def _failed(self, transport, error) -> float:
@@ -134,119 +150,61 @@ class QzoneCredentialWatch:
     # -- telling the administrator ---------------------------------------------------
 
     async def _notify(self, transport, error, delay) -> bool:
-        if not self._notice_enabled():
+        if self._destination is None:
             return False
         state = getattr(transport, "last_credential_state", None) or {}
-        masked = str(state.get("uin_masked") or "") if isinstance(state, dict) else ""
+        masked = state.get("uin_masked", "") if isinstance(state, dict) else ""
+        masked = masked if isinstance(masked, str) and "*" in masked else ""
         text = disconnect_message(watch=self._watch, reason=_short_reason(error),
                                   uin_masked=masked, delay_seconds=delay)
         return await self._send(text)
 
-    def _notice_enabled(self) -> bool:
-        """The role's switch; unreadable settings keep the documented default (on).
-
-        多目标模式的 session 没有单一 ``profile``，读不到角色设置时按默认开启处理，
-        并且只提醒一次——每 5 分钟刷一条同样的 INFO 会把日志淹掉。
-        """
-        try:
-            settings = self._settings()
-        except Exception as error:  # noqa: BLE001 - 读不到设置不该让循环停下来
-            if not self._settings_warned:
-                self._settings_warned = True
-                logger.info("V2 qzone credential.watch: status=settings_unreadable error_type=%s detail=%s",
-                            type(error).__name__, _short_reason(error))
-            return True
-        self._settings_warned = False
-        return settings.get("credential_admin_notice", True) is not False
-
-    def _settings(self) -> dict:
-        session = getattr(self.controller, "session", None)
-        reader = getattr(getattr(session, "application", None), "qzone_settings", None)
-        if reader is None:
-            return {}
-        values = reader.read(session.profile.target, self.controller.now())
-        return values if isinstance(values, dict) else {}
+    def _policy(self, session, transport, at):
+        application = session.application
+        read = application.qzone_settings.read
+        enabled = False
+        for context in QzoneLifePublisher._target_contexts(session, at):
+            try:
+                if read(context, at).get("enabled") is not True:
+                    continue
+                enabled = True
+                if self._notify_admin and self._route(session, context, transport) is not None:
+                    return True, context
+            except (AttributeError, ValueError, OSError, RuntimeError):
+                continue
+        return enabled, None
 
     @staticmethod
-    def _is_private(scope) -> bool:
-        """Compare by value: a reloaded enum instance must not fail an ``is`` check."""
-        return str(getattr(scope, "kind", "") or "").lower().endswith("private")
-
-    def _private_scope(self):
-        """The private window to notify, or ``None``.
-
-        活动目标可能是群（同一个宿主同时服务私聊与群聊），这时不能拿它当收件人；
-        从已配置的私聊目标里挑第一个重新组一个 ``ScopeRef``——字段顺序与
-        ``companion_v2/foundation/refs.py`` 的 ``ScopeRef`` 一致，且四个路由字段
-        必须同时给，否则构造时会被判非法。
-        """
-        session = getattr(self.controller, "session", None)
-        scope = getattr(getattr(getattr(session, "profile", None), "target", None), "scope", None)
-        if self._is_private(scope):
-            return scope
-        bridge = getattr(session, "bridge", None)
-        targets = tuple(getattr(getattr(bridge, "settings", None), "targets", ()) or ())
-        # 设置里可能留着占位行（participant_id 是掩码 ``*``）：那不是能收消息的号，
-        # 挑第一个"纯数字的 QQ 号"当收件人，一个都没有就不发。
-        usable = [item for item in targets
-                  if str(getattr(item, "participant_id", "") or "").isdigit()]
-        if not usable:
+    def _route(session, context, transport):
+        scope = context.scope
+        if (scope.kind is not ScopeKind.PRIVATE or not scope.native_scope_id.isdigit()
+                or not is_core(session.application.runtime, context.actor.subject)):
             return None
-        base = scope
-        # 单目标模式下安装 id 在 scope 上；多目标模式下 session 没有 profile，
-        # 但 bridge 自己记着这一个安装的 id。
-        installation = (str(getattr(base, "installation_id", "") or "")
-                        or str(getattr(bridge, "installation_id", "") or ""))
-        if not installation:
+        connection = getattr(transport, "_connection", None)
+        if not callable(connection):
             return None
-        item = usable[0]
-        peer = str(item.participant_id)
-        return ScopeRef(installation_id=installation, platform=str(item.platform_id),
-                        kind=ScopeKind.PRIVATE, native_scope_id=peer,
-                        bot_id=str(item.bot_id), account_id=str(item.account_id),
-                        conversation_id=peer, session_id=peer)
-
-    def _route(self):
-        """The pinned private window as a native route, or ``None`` when unusable."""
-        session = getattr(self.controller, "session", None)
-        bridge = getattr(session, "bridge", None)
-        if bridge is None or not callable(getattr(bridge, "client", None)):
-            logger.info("V2 qzone credential.watch: status=route_unavailable reason=no_bridge")
+        client = session.bridge.client(scope)
+        if client is None or client is not connection():
             return None
-        scope = self._private_scope()
-        if scope is None:
-            logger.info("V2 qzone credential.watch: status=route_unavailable reason=no_private_target")
-            return None
-        try:
-            client = bridge.client(scope)
-        except TaskError as error:
-            logger.info("V2 qzone credential.watch: status=route_unavailable code=%s",
-                        getattr(error, "code", "unknown"))
-            return None
-        except Exception as error:  # noqa: BLE001 - 路由判定失败不该带走循环
-            logger.info("V2 qzone credential.watch: status=route_unavailable error_type=%s",
-                        type(error).__name__)
-            return None
-        peer = str(scope.native_scope_id)
-        return NativeNoticeRoute(kind=ScopeKind.PRIVATE, platform_id=str(scope.platform),
-                                 bot_id=str(getattr(scope, "bot_id", "") or ""),
-                                 login=str(getattr(scope, "account_id", "") or ""),
-                                 sender=peer, peer=peer, session_id=peer, client=client)
+        peer = scope.native_scope_id
+        return NativeNoticeRoute(platform_id=scope.platform, bot_id=scope.bot_id, login=scope.account_id,
+                                 kind=ScopeKind.PRIVATE, sender=peer, peer=peer,
+                                 session_id=scope.session_id, client=client)
 
     async def _send(self, text) -> bool:
-        route = self._route()
-        if route is None:
+        if self._destination is None:
+            return False
+        session, context = self._destination
+        if self.controller.session is not session:
             return False
         try:
+            route = await asyncio.to_thread(self._route, session, context, session.application.qzone.transport)
+            if route is None or self.controller.session is not session:
+                return False
             receipt = await send_text_notice(self.controller, route, text=text)
-        except Exception as error:  # noqa: BLE001 - 发失败不重放，只记一条
-            # 只写形状，不写号码：peer 是几位、是不是纯数字、走哪个平台。
-            logger.warning(
-                "V2 qzone credential.watch: status=notice_failed error_type=%s detail=%s "
-                "peer_len=%s peer_digits=%s login_len=%s platform=%s",
-                type(error).__name__, _short_reason(error),
-                len(str(route.peer or "")), str(route.peer or "").isdigit(),
-                len(str(route.login or "")), route.platform_id)
+        except Exception as error:
+            logger.warning("V2 qzone credential.watch: status=notice_failed error_type=%s",
+                           type(error).__name__)
             return False
         delivered = isinstance(receipt, dict) and receipt.get("state") == "delivered"
         if not delivered:

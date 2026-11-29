@@ -18,13 +18,13 @@ from companion_v2.model_gateway.response_diagnostics import ResponseDiagnostics
 from companion_v2.model_gateway.task_failure_summary import read_task_failure_summary
 from companion_v2.role_work.state import cycle
 from companion_v2.role_work.state.cycle_prompts import (
-    INSTRUCTION as CYCLE_INSTRUCTION,
     MAINTENANCE as CYCLE_MAINTENANCE,
     PHASE_HINTS,
     maintenance_instruction as cycle_maintenance_instruction,
 )
 from companion_v2.role_work.state.maintenance import _maintenance_settings
 from companion_v2.role_work.state.ownership import role_schedule_key
+from companion_v2.system_prompts.background_rules import STATE_CYCLE_GUIDANCE
 from tests.test_management_access import NOW
 from tests.test_role_cycle import assertion
 from tests.test_role_state import StateFixture, state_data
@@ -37,7 +37,7 @@ class CyclePromptPruningTests(unittest.TestCase):
         self.assertEqual(disabled, "cycle 使用 null，conditions 不添加 cycle 项。")
 
         luteal = cycle_maintenance_instruction({"applicability": "applicable", "phase": "luteal"}, enabled=True)
-        self.assertIn(CYCLE_INSTRUCTION, luteal)
+        self.assertIn(STATE_CYCLE_GUIDANCE, luteal)
         self.assertIn(CYCLE_MAINTENANCE, luteal)
         self.assertIn(PHASE_HINTS["luteal"], luteal)
         for other_phase, text in PHASE_HINTS.items():
@@ -45,10 +45,15 @@ class CyclePromptPruningTests(unittest.TestCase):
                 self.assertNotIn(text, luteal)
 
         not_applicable = cycle_maintenance_instruction({"applicability": "not_applicable"}, enabled=True)
-        self.assertIn(CYCLE_INSTRUCTION, not_applicable)
+        self.assertNotIn(STATE_CYCLE_GUIDANCE, not_applicable)
         self.assertIn(CYCLE_MAINTENANCE, not_applicable)
         for text in PHASE_HINTS.values():
             self.assertNotIn(text, not_applicable)
+
+        timeline = {"applicability": "applicable", "phase": "luteal"}
+        self.assertEqual(cycle_maintenance_instruction(timeline, enabled=True, guidance=""), CYCLE_MAINTENANCE)
+        customized = cycle_maintenance_instruction(timeline, enabled=True, guidance="写下现在的感受")
+        self.assertEqual(customized, CYCLE_MAINTENANCE + "\n写下现在的感受")
 
         unknown = cycle_maintenance_instruction({"applicability": "unknown"}, enabled=True)
         self.assertIn("当前阶段未知，不自行补日期。", unknown)
@@ -107,6 +112,7 @@ class StateBoardAndOffloadTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         basis = json.loads(next(m.payload for m in envelope.context.materials if m.purpose == "maintenance_basis"))
         self.assertEqual(basis["cycle_timeline"]["phase"], "follicular")
         self.assertIn("phase_expression", basis["cycle_timeline"])
+        self.assertNotIn("phase_expression", basis["previous_simulation"]["cycle_timeline"])
         self.assertEqual(basis["settings"]["cycle_expression_prompt"], "保持安静陪伴")
         for phase in cycle.PHASES:
             for suffix in ("energy", "mood", "prompt"):

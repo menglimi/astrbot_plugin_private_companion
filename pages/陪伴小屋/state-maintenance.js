@@ -37,6 +37,7 @@ window.CompanionStateMaintenance = (() => {
     humanized_state_intensity:{label:"状态表达强度",type:"number",min:0,max:100},
     schedule_simulation_mode:{label:"日程模式",type:"select",choices:scheduleModes},
     planning_enabled:{label:"启用自动规划",type:"boolean"},
+    planning_outfit_prompt_enabled:{label:"当日规划生成穿搭提示词",type:"boolean"},
     planning_timezone:{label:"规划时区",type:"text"},
     planning_horizon_days:{label:"长期规划范围（天）",type:"number",max:366},
     planning_refine_minutes:{label:"提前细化时间（分钟）",type:"number",max:1440},
@@ -105,7 +106,7 @@ window.CompanionStateMaintenance = (() => {
     hunger:["hunger_enabled","hunger_expression_prompt"],
     weather:["planning_weather_enabled","planning_weather_location","planning_weather_max_age_minutes"],
     datetime:["planning_timezone"],
-    planning:["calendar_enabled","schedule_simulation_mode","planning_enabled","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items","planning_annual_calendars","planning_prompt"],
+    planning:["calendar_enabled","schedule_simulation_mode","planning_enabled","planning_outfit_prompt_enabled","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items","planning_annual_calendars","planning_prompt"],
     cycle:["cycle_enabled","cycle_mode","cycle_timezone","cycle_initialization","cycle_variation_enabled","cycle_discomfort_enabled",
       ...Object.keys(phases).map(key=>"cycle_"+key+"_days"),"cycle_expression_prompt","cycle_link_intensity","cycle_discomfort_chance","cycle_discomfort_types",
       ...Object.keys(phases).flatMap(key=>["cycle_"+key+"_energy","cycle_"+key+"_prompt","cycle_"+key+"_mood"])],
@@ -543,7 +544,8 @@ window.CompanionStateMaintenance = (() => {
         ${configGroup(1,"角色日程","先决定角色是否在私聊中使用日程，再选择一种运行方式。",
           `${configField("calendar_enabled",values,e,{help:"对同一角色的所有私聊生效；每个私聊的安排仍相互隔离。"})}
           <fieldset class="state-planning-mode-options"><legend>选择一种模式</legend>${modeChoices}</fieldset>
-          ${configField("planning_enabled",values,e,{help:"仅在「日程编排」模式下自动生成计划。"})}`)}
+          ${configField("planning_enabled",values,e,{help:"仅在「日程编排」模式下自动生成计划。"})}
+          ${configField("planning_outfit_prompt_enabled",values,e,{help:"结合日程与天气，为本窗的聊天和自拍生成可复用的当天穿搭。"})}`)}
         ${configGroup(2,"编排范围","这些参数决定计划覆盖的时间跨度与细化节奏。",`<div class="state-config-grid">${["planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items"].map(name=>configField(name,values,e,{tile:true})).join("")}</div>`)}
         ${configGroup(3,"年度日历","按年份填写节假日、调休与节气；不填写时沿用默认日历。",annualCalendarFields(values,e))}
         ${configGroup(4,"生活偏好","为规划提供方向，角色仍可结合当下对话自行调整。",configField("planning_prompt",values,e,{help:"最多 4096 字，留空使用默认规划。自动规划需先启用角色日程并选择「日程编排」。"}))}

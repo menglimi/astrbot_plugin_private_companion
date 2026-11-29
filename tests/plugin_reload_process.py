@@ -30,6 +30,7 @@ class FixtureManager(PluginManager):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fail_next_controller_init = False
+        self.drop_next_registry_entry = False
 
     async def _import_plugin_with_dependency_recovery(self, path, module_str, **_):
         # Use the host's exact import semantics, with synthetic native ports and
@@ -50,6 +51,9 @@ class FixtureManager(PluginManager):
             else:
                 entry.AstrBotMultiController = controller
             entry._reload_fixture = True
+        if self.drop_next_registry_entry:
+            self.drop_next_registry_entry = False
+            star_registry.remove(star_map[path])
         return entry
 
 
@@ -172,6 +176,7 @@ async def run():
                 success, error = await manager.load(specified_module_path=entry_name)
                 assert not success, error
                 check_failed_initialization_cleanup()
+                manager.drop_next_registry_entry = True
                 success, error = await manager.load(specified_module_path=entry_name)
                 assert success, error
                 await asyncio.sleep(0.05)

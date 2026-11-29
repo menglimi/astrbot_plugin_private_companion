@@ -999,8 +999,8 @@ class MultiHostSession:
         happened before the savepoint was visible, the whole message was
         rejected as ``role_binding_missing``.  V1's early observer avoided
         this coupling.  Materialize the same authenticated group binding here
-        and commit it before the reply path starts.  No source, model call or
-        platform send happens in this preflight.
+        and commit it before the reply path starts.  Only an enabled semantic
+        review can call a model during reply-candidate preflight.
         """
         if not isinstance(target, GroupTarget):
             return Outcome.failed("host_scene_unsupported", "group preflight requires a configured group target")
@@ -1087,6 +1087,45 @@ class MultiHostSession:
                         persona_name=projection.persona_id if projection is not None else "", event_id=captured.event_id,
                         continuation=continuation, merged_event_ids=merged_event_ids, **facts)
                     from companion_v2.conversation import group_high_intensity
+                    from companion_v2.conversation.reply_settings import group_wakeup_settings
+                    wakeup = group_wakeup_settings(settings)
+                    semantic_review = None
+                    question = None
+                    if (wakeup["group_wakeup_semantic_review_enabled"] and wakeup["group_wakeup_enabled"]
+                            and reason in ("", "question") and not continuation["limit_reached"]
+                            and not any(facts.get(name) for name in ("mentioned", "native_wakeup", "mentions_others", "has_image"))):
+                        threshold = wakeup["group_wakeup_question_threshold"]
+                        if wakeup["group_wakeup_question_enabled"]:
+                            question = participation.admission.question_reference(
+                                context, text=captured.text, instruction=captured.instruction, at=captured.at,
+                                settings=settings, event_id=captured.event_id, merged_event_ids=merged_event_ids)
+                        score = question["score"] if question else 0
+                        near_threshold = max(1, threshold - 20) <= score <= threshold
+                        interest = not reason and any(word.casefold() in captured.text.casefold()
+                                                       for word in wakeup["group_wakeup_interest_keywords"])
+                        if near_threshold or interest:
+                            from companion_v2.decision.conversation import decision_advice
+                            from .core_reply_decision import review_group_candidate
+                            candidate_reason = "question" if near_threshold else "interest"
+                            semantic_review = await review_group_candidate(event, {
+                                "channel": "group", "context": context, "native_input": captured,
+                                "instruction": captured.instruction,
+                                "group_trigger": facts, "group_admission": {
+                                    "reason": candidate_reason, "question_reference": question,
+                                    "continuation": continuation,
+                                    "participation_policy": {
+                                        "question_enabled": wakeup["group_wakeup_question_enabled"],
+                                        "question_threshold": threshold,
+                                        "interjection_enabled": values["enable_group_interjection"],
+                                        "gray_zone_review": True,
+                                    },
+                                },
+                            }, application=self.application, at=captured.at)
+                            active, _ = decision_advice(semantic_review)
+                            if active.get("action") in ("wait", "silent"):
+                                reason = ""
+                            elif active.get("action") in ("reply", "clarify"):
+                                reason = candidate_reason
                     closeout = participation.high_intensity_state(
                         context, captured.instruction, at=captured.at, settings=settings)
                     # Issue #836: mention/wakeup candidates are direct addresses;
@@ -1124,9 +1163,8 @@ class MultiHostSession:
                         except Exception as error:
                             logger.warning("[CompanionV2] 群表情后台收录调度降级 error_type=%s",
                                            type(error).__name__)
-                    from companion_v2.conversation.reply_settings import group_wakeup_settings
-                    wakeup = group_wakeup_settings(settings)
                     return Outcome.success({"admitted": bool(reason), "reason": reason,
+                        **({"semantic_review": semantic_review} if semantic_review is not None else {}),
                         "continuation": continuation,
                         "trigger_facts": facts,
                         "mentioned": facts["mentioned"], "context_key": context.key, "event_id": captured.event_id,
@@ -1139,10 +1177,10 @@ class MultiHostSession:
                             **({"mention_force_reply_enabled": True}
                                if values["mention_force_reply_enabled"] else {}),
                         },
-                        "question_reference": participation.admission.question_reference(context,
+                        "question_reference": (question or participation.admission.question_reference(context,
                             text=captured.text, instruction=captured.instruction, at=captured.at,
                             settings=settings, event_id=captured.event_id,
-                            merged_event_ids=merged_event_ids) if reason == "question" else None})
+                            merged_event_ids=merged_event_ids)) if reason == "question" else None})
                 return Outcome.success(context)
             except TaskError as error:
                 return Outcome.failed(error.code, str(error))

@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+from heapq import merge
 from io import BytesIO
 import json
 import logging
@@ -337,49 +338,41 @@ def allowed_origin_keys(runtime, context) -> tuple[str, ...]:
     return tuple(keys)
 
 
-def _iter_metadata_rows(runtime, origin_keys: tuple[str, ...]):
-    read_all = getattr(runtime, "read_all", None)
-    if not callable(read_all):
-        return []
-    records = []
-    for origin_key in origin_keys:
-        if not isinstance(origin_key, str) or not origin_key or ":" in origin_key:
-            continue
-        prefix = f"{EXTERNAL_ALBUM_PREFIX}{origin_key}:"
-        prefix_end = f"{EXTERNAL_ALBUM_PREFIX}{origin_key};"
+def _origin_metadata_rows(read_all, origin_key, before):
+    prefix = f"{EXTERNAL_ALBUM_PREFIX}{origin_key}:"
+    upper = f"{prefix}{before['created_at']};" if before is not None else f"{EXTERNAL_ALBUM_PREFIX}{origin_key};"
+    while True:
         rows = read_all(
-            "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ? ORDER BY key DESC",
-            (prefix, prefix_end),
+            "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT 64",
+            (prefix, upper),
         )
         for row in rows:
             try:
                 doc = json.loads(row["value"])
-            except (TypeError, ValueError, json.JSONDecodeError):
+            except (TypeError, ValueError):
                 continue
-            if not isinstance(doc, dict):
+            if not isinstance(doc, dict) or doc.get("origin_key") != origin_key:
                 continue
-            if doc.get("origin_key") != origin_key:
-                continue
-            content_hash = doc.get("content_hash")
-            marker = doc.get("marker")
-            created_at = doc.get("created_at")
-            if (
-                type(content_hash) is not str
-                or _HEX64_RE.fullmatch(content_hash.lower()) is None
-                or type(marker) is not str
-                or not marker
-                or type(created_at) is not str
-                or not created_at.strip()
-            ):
+            content_hash, marker, created_at = doc.get("content_hash"), doc.get("marker"), doc.get("created_at")
+            if (type(content_hash) is not str or _HEX64_RE.fullmatch(content_hash.lower()) is None
+                    or type(marker) is not str or not marker or type(created_at) is not str
+                    or row["key"] != f"{prefix}{created_at}:{content_hash[:12].lower()}"):
                 continue
             normalized_hash = content_hash.lower()
-            image_id = external_image_id(origin_key, normalized_hash)
-            records.append((row["key"], image_id, normalized_hash, doc))
-    records.sort(
-        key=lambda entry: (entry[3]["created_at"], external_cursor_tiebreaker(entry[1]), 0),
-        reverse=True,
-    )
-    return records
+            yield row["key"], external_image_id(origin_key, normalized_hash), normalized_hash, doc
+        if len(rows) < 64:
+            return
+        upper = rows[-1]["key"]
+
+
+def _iter_metadata_rows(runtime, origin_keys: tuple[str, ...], *, before=None):
+    read_all = getattr(runtime, "read_all", None)
+    if not callable(read_all):
+        return iter(())
+    origins = (_origin_metadata_rows(read_all, key, before)
+               for key in origin_keys if isinstance(key, str) and key and ":" not in key)
+    return merge(*origins, key=lambda entry: (entry[3]["created_at"], external_cursor_tiebreaker(entry[1])),
+                 reverse=True)
 
 
 def has_duplicate_sha256(runtime, origin_keys: tuple[str, ...], sha256_hex: str) -> str | None:
@@ -655,7 +648,7 @@ def page(owner, context, at, *, before=None, limit=24):
     """Project external-tool generated images into ``GeneratedImages.album_page``."""
     del at
     keys = allowed_origin_keys(owner.runtime, context)
-    records = _iter_metadata_rows(owner.runtime, keys)
+    records = _iter_metadata_rows(owner.runtime, keys, before=before)
     items = []
     seen_ids = set()
     for _meta_key, image_id, content_hash, doc in records:

@@ -110,7 +110,7 @@ class _Controller:
         application = type("App", (), {})()
         application.state = "running"
         application.qzone = service
-        application.qzone_settings = _Settings(settings if settings is not None else {})
+        application.qzone_settings = _Settings({"enabled": True, **(settings or {})})
         profile = type("Profile", (), {})()
         profile.target = object()
         session = type("Session", (), {})()
@@ -128,7 +128,8 @@ class WatchLoopTests(unittest.TestCase):
         return type("Service", (), {"transport": transport})()
 
     def _watch(self, transport, *, settings=None, with_session=True):
-        return QzoneCredentialWatch(_Controller(self._service(transport), settings, with_session))
+        return QzoneCredentialWatch(_Controller(self._service(transport), settings, with_session),
+                                    notify_admin=False)
 
     def test_failures_walk_the_ladder_and_do_not_repeat_a_rung(self):
         transport = _Transport([TaskError("qzone_credential_missing", "no session")] * 3)

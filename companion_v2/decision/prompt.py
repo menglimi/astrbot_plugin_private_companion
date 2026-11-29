@@ -223,6 +223,11 @@ def decision_questions(facts, enabled_fields):
         "clarify": "澄清：用户向机器人提出请求但没说清关键对象。",
     }
     policy = facts.get("group_participation_policy") or {}
+    if policy.get("gray_zone_review"):
+        action["instructions"] += (
+            "这是接近规则阈值的候选。用本群最近谁对谁说过什么来理解指代；"
+            "问号、兴趣词和评分本身都不表示在叫你。成员互相问候或泛问在线时，通常旁听。"
+        )
     if policy.get("question_enabled") is False:
         action["instructions"] += "本群已关闭答疑。"
         action["criteria"]["reply"] = "回复：已向机器人提问，或确在补充双方任务，机器人现在应回答。"

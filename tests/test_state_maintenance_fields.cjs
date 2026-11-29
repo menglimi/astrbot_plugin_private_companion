@@ -188,6 +188,7 @@ test("日程设置明确提供连续 HDSI 与日程编排两种模式",()=>{
   assert.equal(m.validField("schedule_simulation_mode","orchestrated"),true);
   assert.equal(m.validField("schedule_simulation_mode","unsupported"),false);
   assert.ok(m.fields("planning").includes("planning_annual_calendars"));
+  assert.ok(m.fields("planning").includes("planning_outfit_prompt_enabled"));
   assert.deepEqual([...m.fields("weather")],["planning_weather_enabled","planning_weather_location","planning_weather_max_age_minutes"]);
   assert.equal(m.fields("planning").some(name=>name.startsWith("planning_weather_")),false);
   assert.equal(m.validField("planning_weather_location", ""), true);
@@ -202,7 +203,7 @@ test("日程设置明确提供连续 HDSI 与日程编排两种模式",()=>{
   assert.equal(m.validField("planning_weather_max_age_minutes",5),true);
   assert.equal(m.validField("planning_weather_max_age_minutes",121),false);
   const settings={schedule_simulation_mode:"orchestrated",planning_timezone:"Asia/Shanghai",planning_horizon_days:90,planning_refine_minutes:15,
-    planning_max_items:12,planning_prompt:"",planning_annual_calendars:"",planning_weather_enabled:false,
+    planning_max_items:12,planning_outfit_prompt_enabled:false,planning_prompt:"",planning_annual_calendars:"",planning_weather_enabled:false,
     planning_weather_location:JSON.stringify({name:"杭州"}),planning_weather_max_age_minutes:120,planning_enabled:true,calendar_enabled:true};
   const continuous=m.planningSummary({settings:{...settings,schedule_simulation_mode:"continuous"}},String);
   assert.match(continuous,/连续日程（HDSI）/);

@@ -1198,7 +1198,49 @@ window.CompanionMaintenancePage = (() => {
   const SYSTEM_PROMPT_OPERATION = "maintenance-system-prompt";
 
   function systemPromptEntry(key) {
-    return SYSTEM_PROMPT_ENTRIES.find(entry => entry.key === key) || SYSTEM_PROMPT_ENTRIES[0];
+    return systemPromptEntries().find(entry => entry.key === key) || SYSTEM_PROMPT_ENTRIES[0];
+  }
+
+  function systemPromptEntries() {
+    const section = systemPromptSection();
+    const entries = Object.entries(section?.fields || {});
+    return entries.map(([key, field]) => {
+      const entry = field.prompt;
+      return entry ? {...entry, key, optional: entry.can_disable === true}
+        : SYSTEM_PROMPT_ENTRIES.find(item => item.key === key);
+    }).filter(Boolean);
+  }
+
+  function systemPromptPreviewText(key, field, value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    return text || (systemPromptEntry(key).optional ? "" : String(field?.default || ""));
+  }
+
+  function systemPromptPreview(section) {
+    const scenes = section.prompt_preview;
+    if (!Array.isArray(scenes) || !scenes.length) return "";
+    const current = scenes.find(scene => scene.key === state.systemPromptScene) || scenes[0];
+    return '<section class="maint-prompt-preview maint-system-preview" aria-label="按场景预览">' +
+      '<label class="maint-prompt-field"><span><strong>按场景预览</strong><small>显示当前角色的有效规则与材料占位符</small></span>' +
+      '<select data-system-prompt-scene>' + scenes.map(scene => '<option value="' + escapeHtml(scene.key) + '"' +
+        (scene === current ? ' selected' : '') + '>' + escapeHtml(scene.label) + '</option>').join('') + '</select></label>' +
+      current.blocks.map(block => {
+        const field = block.key ? section.fields[block.key] : null;
+        if (block.key && !field) return "";
+        const editing = block.key === state.systemPromptKey;
+        const value = editing ? state.systemPromptDraft : section.settings[block.key];
+        const text = field ? systemPromptPreviewText(block.key, field, value) : block.fixed || block.placeholder;
+        const source = field ? (editing && systemPromptDirty() ? "编辑中的替换文本"
+          : !text ? "已停用" : text === field.default ? "内置默认" : "角色替换") : block.fixed ? "程序协议" : "材料占位";
+        const heading = field ? '<button type="button" class="maint-text-action" data-system-prompt="' +
+          escapeHtml(block.key) + '">' + escapeHtml(block.label) + '</button>' : '<strong>' + escapeHtml(block.label) + '</strong>';
+        return '<details class="maint-prompt-default"' + (editing ? ' open' : '') + '><summary>' +
+          heading + '<small>' + escapeHtml(block.condition || "") + '</small></summary>' +
+          '<div class="maint-prompt-subhead"><span' + (editing ? ' data-system-preview-source' : '') + '>' +
+          escapeHtml(source) + '</span><span' + (editing ? ' data-system-preview-count' : '') + '>' + number(text.length) +
+          ' 字</span></div><pre' + (editing ? ' data-system-preview-draft' : '') + '>' + escapeHtml(text || "此段已停用") +
+          '</pre></details>';
+      }).join('') + '</section>';
   }
 
   function configEndpoint() {
@@ -1283,7 +1325,7 @@ window.CompanionMaintenancePage = (() => {
       }
       current.systemPrompts = data;
       const key = current.systemPromptKey && section.fields[current.systemPromptKey]
-        ? current.systemPromptKey : SYSTEM_PROMPT_ENTRIES[0].key;
+        ? current.systemPromptKey : systemPromptEntries()[0]?.key;
       loadSystemPromptDraft(key);
     } catch (error) {
       if (ticket !== generation || state !== current) return;
@@ -1337,7 +1379,7 @@ window.CompanionMaintenancePage = (() => {
       current.systemPrompts = null;
       await loadSystemPrompts();
       if (ticket !== generation || state !== current) return;
-      current.systemPromptMessage = effectiveReset ? "已恢复内置默认；只影响当前角色。" : "系统提示词已保存；下一轮回复生效。";
+      current.systemPromptMessage = effectiveReset ? "已恢复当前角色的内置默认。" : "系统提示词已保存，将在对应场景生效。";
       current.systemPromptMessageKind = "ok";
     } catch (error) {
       if (ticket !== generation || state !== current) return;
@@ -1373,9 +1415,9 @@ window.CompanionMaintenancePage = (() => {
     const dirty = systemPromptDirty();
     const overLimit = state.systemPromptDraft.length > SYSTEM_PROMPT_LIMIT;
     const disabled = entry.optional && typeof value === "string" && !value.trim();
-    const message = state.systemPromptMessage || (dirty ? "有未保存更改" : disabled ? "此段已停用" : customized ? "已修改，下一轮回复使用新规则" : "使用内置默认");
+    const message = state.systemPromptMessage || (dirty ? "有未保存更改" : disabled ? "此段已停用" : customized ? "当前角色使用自定义规则" : "使用内置默认");
     const messageKind = state.systemPromptMessageKind || (dirty ? "dirty" : customized ? "custom" : "ok");
-    const available = SYSTEM_PROMPT_ENTRIES.filter(item => Object.hasOwn(section.fields, item.key));
+    const available = systemPromptEntries();
     const groups = [...new Set(available.map(item => item.group))];
     const catalog = groups.map(group => {
       const items = available.filter(item => item.group === group);
@@ -1398,11 +1440,11 @@ window.CompanionMaintenancePage = (() => {
     const canSave = dirty && !state.systemPromptSaving && !overLimit && Boolean(state.systemPromptToken);
     const canReset = !state.systemPromptSaving && (customized || dirty) && Boolean(state.systemPromptToken);
     return '<section class="maint-prompt-section" aria-labelledby="maint-system-prompt-heading">' +
-      '<div class="maint-panel-heading"><div><span class="maint-eyebrow">核心提示词</span><h3 id="maint-system-prompt-heading">固定规则与默认值</h3>' +
-      '<p class="maint-scope-note"><i data-lucide="shield-check"></i>当前角色 · 仅影响下一轮核心回复</p></div>' +
-      '<div class="maint-prompt-summary"><span><strong>' + available.length + '</strong> 项固定规则</span><button type="button" class="maint-text-action" data-system-prompt-reload>重新读取</button></div></div>' +
+      '<div class="maint-panel-heading"><div><h3 id="maint-system-prompt-heading">固定规则与默认值</h3>' +
+      '<p class="maint-scope-note"><i data-lucide="shield-check"></i>当前角色</p></div>' +
+      '<div class="maint-prompt-summary"><button type="button" class="maint-text-action" data-system-prompt-reload>重新读取</button></div></div>' +
       '<div class="maint-system-risk" role="note"><i data-lucide="triangle-alert"></i><div><strong>修改风险</strong>' +
-      '<p>' + escapeHtml(entry.risk) + '</p><p>这些文本会直接进入核心回复的系统提示词，不是任务提示词；改错会影响所有私聊/群聊回复。建议只改措辞，不删除身份、权限和资料边界。保存后可在下一轮对话生效；随时可以恢复内置默认。</p></div></div>' +
+      '<p>' + escapeHtml(entry.risk) + '</p></div></div>' +
       '<div class="maint-prompt-workspace"><aside class="maint-prompt-catalog" aria-label="系统提示词目录">' +
       '<nav class="maint-prompt-groups" aria-label="系统提示词分组">' + catalog + '</nav></aside>' +
       '<section class="maint-prompt-editor" aria-label="系统提示词编辑器">' +
@@ -1425,7 +1467,7 @@ window.CompanionMaintenancePage = (() => {
       (state.systemPromptSaving ? '正在保存' : '保存提示词') + '</span></button></div></div>' +
       '<details class="maint-prompt-default"><summary>查看内置默认文本</summary><section class="maint-prompt-preview" aria-label="系统提示词内置默认">' +
       '<div class="maint-prompt-subhead"><strong>内置默认</strong><span>代码内置 · 恢复默认时使用</span></div><pre>' + escapeHtml(defaultText) + '</pre></section></details>' +
-      '</section></div></section>';
+      systemPromptPreview(section) + '</section></div></section>';
   }
 
   function selectedDay(data) {    return state.period === "date" ? state.selectedDate || localDay(data.generated_at) : localDay(data.generated_at);
@@ -4190,7 +4232,7 @@ window.CompanionMaintenancePage = (() => {
     const boardTitles = {overview: "Token 管理", diagnostics: "运行排障", cache: "缓存诊断", efficiency: "近期回复效率",
       recent: "最近调用", prompts: "任务提示词", "system-prompts": "系统提示词", logs: "最近日志"};
     const boardDescriptions = {efficiency: "近 7 日 · 核心发送耗时与历史投递耗时",
-      "system-prompts": "核心回复固定规则 · 修改前请阅读风险说明",
+      "system-prompts": "按角色配置普通聊天与后台任务的提示词",
       logs: "当前插件进程的最近日志 · 排障时可搜索、按级别筛选"};
     const boardTitle = boardTitles[state.activeMaintenanceNav] || "运行态势";
     const syncErrorBanner = state.error
@@ -5169,6 +5211,12 @@ window.CompanionMaintenancePage = (() => {
   function change(event) {
     const target = event.target;
     if (!state) return;
+    if (target.matches("[data-system-prompt-scene]")) {
+      state.systemPromptScene = target.value;
+      render();
+      root?.querySelector?.("[data-system-prompt-scene]")?.focus();
+      return;
+    }
     if (target.matches("[data-log-level]")) {
       state.logLevel = target.value;
       state.logsLoaded = false;
@@ -5254,6 +5302,17 @@ window.CompanionMaintenancePage = (() => {
       const dirty = systemPromptDirty();
       const save = root?.querySelector?.("[data-system-prompt-save]");
       if (save) save.disabled = !dirty || state.systemPromptDraft.length > SYSTEM_PROMPT_LIMIT;
+      const preview = root?.querySelector?.("[data-system-preview-draft]");
+      if (preview) {
+        const field = systemPromptSection()?.fields?.[state.systemPromptKey];
+        const text = systemPromptPreviewText(state.systemPromptKey, field, target.value);
+        preview.textContent = text || "此段已停用";
+        const source = root.querySelector("[data-system-preview-source]");
+        const usage = root.querySelector("[data-system-preview-count]");
+        if (source) source.textContent = dirty ? "编辑中的替换文本"
+          : !text ? "已停用" : text === field?.default ? "内置默认" : "角色替换";
+        if (usage) usage.textContent = number(text.length) + " 字";
+      }
       return;
     }
     if (!target.matches("[data-call-search]")) return;
@@ -5363,7 +5422,7 @@ window.CompanionMaintenancePage = (() => {
       promptSaving: false, promptReloading: false, promptStale: false, promptMessage: "", promptMessageKind: "",
       promptOperationKey: "", promptOperationKind: "",
       systemPrompts: null, systemPromptsLoading: false, systemPromptsError: "",
-      systemPromptKey: "voice_rules", systemPromptDraft: "", systemPromptInitial: "", systemPromptToken: "",
+      systemPromptKey: "voice_rules", systemPromptScene: "reply", systemPromptDraft: "", systemPromptInitial: "", systemPromptToken: "",
       systemPromptMessage: "", systemPromptMessageKind: "", systemPromptSaving: false,
       systemPromptOperationKey: "", systemPromptOperationKind: "",
       logs: null, logsLoaded: false, logsLoading: false, logsError: "", logLevel: "", logQuery: ""};

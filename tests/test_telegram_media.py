@@ -273,6 +273,7 @@ class TelegramPrivateMediaTests(TelegramMediaFixture, unittest.IsolatedAsyncioTe
         bot.base_file_url = f"https://gateway.example/download?file_base=bot{bot.token}"
         self.assertEqual(_file_endpoint(event), (None, True))
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX FIFOs")
     async def test_local_read_refuses_a_fifo_without_blocking(self):
         from astrbot_host.media import fetch_attachment, trusted_endpoint
         from companion_v2.execution.models import TaskError

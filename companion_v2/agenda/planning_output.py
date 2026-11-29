@@ -100,7 +100,7 @@ def _normalize_presence(raw) -> str:
     return compact[:8]
 
 
-def parse_output(text, job):
+def parse_output(text, job, *, outfit=None):
     try:
         data = decode(text)
     except TaskError:
@@ -115,8 +115,14 @@ def parse_output(text, job):
         if type(data) is not dict or set(data) != {"detail"} or type(data["detail"]) is not str or not data["detail"].strip() or len(data["detail"]) > 4096:
             raise TaskError("planning_output_invalid", "refinement requires its intended detail")
         return data["detail"], ()
-    if type(data) is not dict or set(data) != {"items"} or type(data["items"]) is not list or len(data["items"]) > job["settings"]["planning_max_items"]:
+    allowed = {"items", "outfit_prompt"} if outfit is not None else {"items"}
+    if (type(data) is not dict or set(data) - allowed or type(data.get("items")) is not list
+            or len(data["items"]) > job["settings"]["planning_max_items"]):
         raise TaskError("planning_output_invalid", "planning output exceeds the declared item budget")
+    if outfit is not None and isinstance(data.get("outfit_prompt"), str):
+        prompt = " ".join(data["outfit_prompt"].split())
+        if prompt:
+            outfit["prompt"] = prompt[:500]
     accepted, rejected, seen = [], [], set()
     for index, item in enumerate(data["items"]):
         try:

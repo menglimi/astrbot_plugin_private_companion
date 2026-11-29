@@ -80,6 +80,7 @@ class _GeneratedPromptImage(PromptImage):
 class GeneratedImages:
     def __init__(self, messages):
         self.messages, self.runtime = messages, messages.runtime
+        self.read_qzone_life_image = None
 
     @staticmethod
     def reference(row, context):
@@ -239,6 +240,8 @@ class GeneratedImages:
                 break
         items.extend(native_items)
         items.extend(external_items)
+        from . import qzone_generated_album
+        items.extend(qzone_generated_album.page(self, context, before=before, limit=limit))
         items.sort(key=lambda item: (item.created_at, self._album_tiebreaker(item), item.descriptor.position),
                     reverse=True)
         more = len(items) > limit or len(rows) == sql_limit or native_more or external_more
@@ -291,7 +294,8 @@ class GeneratedImages:
         seen_ids.update(native_ids)
         _, external_ids = external_count(self, context, hidden_ids=hidden)
         seen_ids.update(external_ids)
-        return len(seen_ids)
+        from . import qzone_generated_album
+        return len(seen_ids) + qzone_generated_album.count(self, context, hidden_ids=hidden)
 
     def observability_page(self, context, at, *, limit=20):
         """Read safe image invocation outcomes for the exact selected private route."""
@@ -352,6 +356,10 @@ class GeneratedImages:
         if (not invocation_id or len(invocation_id) > 128 or not 0 <= position < MAX_TURN_IMAGES):
             raise TaskError("generated_image_missing", "the selected album image is unavailable")
         self.messages.authorize(context, at)
+        if self.read_qzone_life_image is not None:
+            from .qzone_generated_album import INVOCATION_PREFIX, image as qzone_image
+            if invocation_id.startswith(INVOCATION_PREFIX):
+                return qzone_image(self, context, invocation_id, position)
         row = self.runtime.read_one(
             """SELECT i.invocation_id, i.batch_id, i.action, i.created_at
                FROM extension_tool_invocations i JOIN conversation_batches b ON b.batch_id=i.batch_id

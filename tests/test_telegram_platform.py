@@ -6,6 +6,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import asyncio
+import shutil
 import wave
 import time
 import json
@@ -533,6 +534,7 @@ class TelegramDeliveryTests(TelegramFixture, unittest.IsolatedAsyncioTestCase):
         self.platform.client.send_voice.assert_awaited_once()
         self.platform.client.send_message.assert_awaited_once()
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "the real Opus encoder needs ffmpeg")
     async def test_background_voice_is_sent_as_an_opus_voice_message(self):
         audio = self.root / "synthetic.wav"
         with wave.open(str(audio), "wb") as stream:
@@ -557,6 +559,7 @@ class TelegramFaceTests(TelegramFixture, unittest.IsolatedAsyncioTestCase):
         sent = [call.kwargs["text"] for call in self.platform.client.send_message.await_args_list]
         self.assertEqual(sent, ["晚安", "\\[QQ表情 14\\]"])
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "the real Opus encoder needs ffmpeg")
     async def test_reply_voice_is_sent_as_an_opus_voice_message(self):
         audio = self.root / "reply.wav"
         with wave.open(str(audio), "wb") as stream:

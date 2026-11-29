@@ -1,5 +1,6 @@
 """Role perception defaults with private-window overrides, fixed at input sealing."""
 
+from datetime import timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget, ConfigurationError
@@ -7,10 +8,14 @@ from companion_v2.configuration.role_settings import RoleSharedSettingsOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.execution.models import require
 
+from .life_context import (DEFAULT_JOURNAL_LIMIT, JOURNAL_MODES, MAX_ACTIVITIES,
+                           MAX_JOURNALS, MAX_JOURNALS_PER_KIND, MAX_PAYLOAD_CHARS)
+
 
 GROUP = "conversation.perception"
 OWNER = GROUP
 DEFAULTS = {
+    "current_time_enabled": True,
     "calendar_enabled": True,
     "calendar_timezone": "Asia/Shanghai",
     "health_enabled": False,
@@ -25,7 +30,38 @@ DEFAULTS = {
     "model_route_enabled": True,
     "configured_modalities_enabled": True,
     "guidance": "",
+    "sent_history_round_limit": 8,
+    "sent_history_max_chars": 3200,
+    "sent_history_lookback_hours": 0,
+    "life_activity_limit": MAX_ACTIVITIES,
+    "life_diary_limit": MAX_JOURNALS_PER_KIND,
+    "life_dream_limit": MAX_JOURNALS_PER_KIND,
+    "life_journal_limit": DEFAULT_JOURNAL_LIMIT,
+    "life_diary_mode": "auto",
+    "life_dream_mode": "auto",
+    "life_max_chars": MAX_PAYLOAD_CHARS,
+    **{f"life_{kind}_max_chars": MAX_PAYLOAD_CHARS for kind in ("activity", "diary", "dream")},
+    **{f"life_{kind}_lookback_days": 0 for kind in ("activity", "diary", "dream")},
 }
+CONTEXT_LIMITS = {
+    "sent_history_round_limit": 64, "sent_history_max_chars": 8192,
+    "sent_history_lookback_hours": 720,
+    "life_activity_limit": MAX_ACTIVITIES, "life_diary_limit": MAX_JOURNALS_PER_KIND,
+    "life_dream_limit": MAX_JOURNALS_PER_KIND, "life_journal_limit": MAX_JOURNALS,
+    "life_max_chars": MAX_PAYLOAD_CHARS,
+    **{f"life_{kind}_max_chars": MAX_PAYLOAD_CHARS for kind in ("activity", "diary", "dream")},
+    **{f"life_{kind}_lookback_days": 365 for kind in ("activity", "diary", "dream")},
+}
+
+
+def life_context_options(values):
+    return {name.removeprefix("life_"): value for name, value in values.items() if name.startswith("life_")}
+
+
+def sent_history_options(values, at):
+    hours = values["sent_history_lookback_hours"]
+    return {"limit": values["sent_history_round_limit"], "max_chars": values["sent_history_max_chars"],
+            **({"since": at - timedelta(hours=hours)} if hours else {})}
 
 
 def target_for(context):
@@ -42,11 +78,17 @@ def validate(values):
     if type(values) is not dict or set(values) != set(DEFAULTS):
         raise ConfigurationError("perception_configuration_invalid", "provide the declared perception settings")
     if any(type(values[name]) is not bool for name in (
-            "calendar_enabled", "health_enabled", "health_proactive_enabled", "screen_context_enabled",
+            "current_time_enabled", "calendar_enabled", "health_enabled", "health_proactive_enabled", "screen_context_enabled",
             "holiday_enabled", "lunar_enabled",
             "automatic_solar_terms_enabled", "almanac_enabled",
             "platform_enabled", "model_route_enabled", "configured_modalities_enabled")):
         raise ConfigurationError("perception_configuration_invalid", "perception switches must be boolean")
+    for name, maximum in CONTEXT_LIMITS.items():
+        if type(values[name]) is not int or not 0 <= values[name] <= maximum:
+            raise ConfigurationError("perception_configuration_invalid",
+                                     f"{name} must be an integer from 0 to {maximum}")
+    if any(values[name] not in JOURNAL_MODES for name in ("life_diary_mode", "life_dream_mode")):
+        raise ConfigurationError("perception_configuration_invalid", "choose a supported journal context mode")
     if values["holiday_country"] not in ("CN", "WEEKEND_ONLY"):
         raise ConfigurationError("perception_holiday_country_invalid", "choose China holidays or weekend-only recognition")
     if (type(values["calendar_timezone"]) is not str or len(values["calendar_timezone"]) > 128
@@ -72,8 +114,9 @@ def validate_snapshot(values):
 
 def configuration_fields():
     return tuple(FieldDefinition(GROUP + "." + name, GROUP, GROUP,
-        ValueKind.BOOLEAN if type(value) is bool else ValueKind.TEXT, value,
-        layers=(ConfigLayer.ROLE, ConfigLayer.WINDOW), owner_id=OWNER)
+        ValueKind.BOOLEAN if type(value) is bool else ValueKind.INTEGER if name in CONTEXT_LIMITS else ValueKind.TEXT,
+        value, layers=(ConfigLayer.ROLE, ConfigLayer.WINDOW), owner_id=OWNER,
+        **({"minimum": 0, "maximum": CONTEXT_LIMITS[name]} if name in CONTEXT_LIMITS else {}))
         for name, value in DEFAULTS.items())
 
 

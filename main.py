@@ -314,6 +314,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._startup_failure_at = 0.0
             self._session_settings_warm_task = None
             self._qzone_life_publisher = None
+            self._qzone_credential_watch = None
             self.config = config if config is not None else {}
             default_data_root = resolve_data_root(Path(StarTools.get_data_dir(PLUGIN_NAME)).resolve())
             data_root = prepare_storage_root(default_data_root, self.config)
@@ -746,6 +747,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         return lock
 
     async def initialize(self) -> None:
+        from .astrbot_host.astrbot_compat import ensure_dashboard_registration
+
+        ensure_dashboard_registration(self)
         self._private_debounce_manager()
         if self._session_settings_warm_task is None or self._session_settings_warm_task.done():
             self._session_settings_warm_task = asyncio.create_task(
@@ -757,6 +761,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         if self._qzone_life_publisher is None:
             from .astrbot_host.qzone_life_publish import QzoneLifePublisher
             self._qzone_life_publisher = QzoneLifePublisher(self.staging).start()
+        watch = getattr(self, "config", {}).get("qzone_credential_watch", {})
+        if isinstance(watch, dict) and watch.get("enabled") is True and getattr(self, "_qzone_credential_watch", None) is None:
+            from .astrbot_host.qzone_credential_watch import QzoneCredentialWatch
+
+            self._qzone_credential_watch = QzoneCredentialWatch(
+                self.staging, notify_admin=watch.get("notify_admin", True) is True,
+            ).start()
         if self.staging.settings is None or not self.staging.settings.enabled:
             logger.info("[CompanionV2] 共享宿主已加载，等待账号与人格配置")
             return
@@ -1929,7 +1940,11 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_waiting_llm_request(priority=-1000000)
     async def observe_companion_core_waiting_llm_request(self, event: AstrMessageEvent):
+        from .astrbot_host.qq_pre_reply_reaction import apply_pre_reply_reaction
+
         observe_core_waiting_llm_request(event, now=self.staging.now)
+        await apply_pre_reply_reaction(event, config=getattr(self, "config", {}),
+                                       core_extra_key=CORE_REPLY_CONTEXT_EXTRA)
         try:
             await self._route_core_video_to_image_provider(event)
         except Exception as error:
@@ -2481,6 +2496,9 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
+        from .astrbot_host.qq_pre_reply_reaction import clear_pre_reply_reaction
+
+        await clear_pre_reply_reaction(event)
         followup_guard = getattr(self, "_core_followup_guard", None)
         if followup_guard is not None:
             followup_guard.finish_turn(event)
@@ -2647,6 +2665,9 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.info("[CompanionV2] 窗口临时上下文已清理")
 
     async def terminate(self) -> None:
+        from .astrbot_host.qq_pre_reply_reaction import cancel_all_pre_reply_reactions
+
+        await cancel_all_pre_reply_reactions()
         extension_api = getattr(self, "extension_api", None)
         close_memory = getattr(extension_api, "close_memory_providers", None)
         if callable(close_memory):
@@ -2677,6 +2698,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 await settings_task
             except asyncio.CancelledError:
                 pass
+        credential_watch = getattr(self, "_qzone_credential_watch", None)
+        self._qzone_credential_watch = None
+        if credential_watch is not None:
+            await credential_watch.close()
         qzone_publisher = getattr(self, "_qzone_life_publisher", None)
         self._qzone_life_publisher = None
         if qzone_publisher is not None:

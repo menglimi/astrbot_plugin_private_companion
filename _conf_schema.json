@@ -33,6 +33,31 @@
       }
     }
   },
+  "qq_pre_reply_reaction": {
+    "description": "QQ 回复前表情",
+    "hint": "NapCat / OneBot v11 确认进入模型回复后，在原消息上贴表情。回复后自动撤销。",
+    "type": "object",
+    "items": {
+      "enabled": {"description": "启用回复前表情", "type": "bool", "default": false},
+      "emoji_id": {"description": "QQ 表情编号", "type": "int", "default": 212},
+      "scope": {
+        "description": "适用回复范围",
+        "type": "string",
+        "options": ["all", "companion"],
+        "default": "all"
+      },
+      "clear_after_reply": {"description": "回复后撤销表情", "type": "bool", "default": true}
+    }
+  },
+  "qzone_credential_watch": {
+    "description": "QQ 空间凭据自动恢复",
+    "hint": "空间已启用时在后台尝试恢复凭据，按连接状态退避。可向同一 QQ 账号下的核心管理员私聊报告状态。",
+    "type": "object",
+    "items": {
+      "enabled": {"description": "启用凭据自动恢复", "type": "bool", "default": false},
+      "notify_admin": {"description": "向核心管理员发送凭据状态", "type": "bool", "default": true}
+    }
+  },
   "storage": {
     "description": "资料存储与清理",
     "hint": "存储位置变更会在重启插件时迁移 V2 资料；清理策略只管理已完成的备份快照。",

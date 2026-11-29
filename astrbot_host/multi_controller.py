@@ -1537,10 +1537,33 @@ class AstrBotMultiController:
         return receipt
 
     async def start(self, *, automatic=False):
+        return await self._start(automatic=automatic)
+
+    async def reconnect_native(self):
+        result = await self._start(reconnect_native=True)
+        if result.failure is not None:
+            return result
+        report = result.unwrap()
+        return Outcome.success({"reconnected": True, "state": report["state"], "report": report})
+
+    async def _start(self, *, automatic=False, reconnect_native=False):
         async with self._lifecycle_lock:
             try:
+                if self._terminated:
+                    raise TaskError("host_terminated", "the shared host is stopping or terminated")
                 if automatic and self._stopped_by_user:
                     return Outcome.failed("host_manually_stopped", "the operator stopped this host")
+                if reconnect_native:
+                    previous = self.session or self.last_session
+                    if previous is None:
+                        raise TaskError("staging_not_initialized", "load the V2 profile before reconnecting")
+                    self._accepting = False
+                    if previous.application.state != "stopped":
+                        report = await previous.close(grace_seconds=0.5)
+                        if report.state != "stopped":
+                            raise TaskError("host_must_stop", "wait for the previous V2 session to stop")
+                    async with self._control_lock:
+                        self.last_session, self.session = previous, None
                 self._stopped_by_user = False
                 if self.session is not None and self.session.application.state == "running":
                     if self._can_hot_refresh_running_session(self.session):
@@ -1618,7 +1641,10 @@ class AstrBotMultiController:
                 return await self._start_initialized_session(session)
             except Exception as error:
                 self._accepting = False
-                return self._failure(error, operation="start")
+                operation = "reconnect_native" if reconnect_native else "start"
+                if reconnect_native and isinstance(error, (TaskError, HostControlError)):
+                    logger.warning("[CompanionV2] V2 执行器重连失败 code=%s", error.code)
+                return self._failure(error, operation=operation)
 
     async def _start_initialized_session(self, session):
         task, model = await asyncio.to_thread(self._startup_generations)
@@ -1626,6 +1652,8 @@ class AstrBotMultiController:
                                      expected_model_generation=model["generation"] if model else 0)
         require(result)
         async with self._control_lock:
+            if self._terminated:
+                raise TaskError("host_terminated", "the shared host is stopping or terminated")
             self._settings()
             if self.session is not session:
                 raise TaskError("host_session_changed", "the initialized host changed before it could resume")
@@ -2048,6 +2076,7 @@ class AstrBotMultiController:
         self._stopped_by_user = True
         self._accepting = False
         async with self._lifecycle_lock:
+            self._stopped_by_user = True
             self._accepting = False
             try:
                 async with self._control_lock:

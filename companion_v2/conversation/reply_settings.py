@@ -57,6 +57,7 @@ GROUP_WAKEUP_LEGACY_FIELDS = frozenset(("group_wakeup_enabled", "group_wakeup_di
 GROUP_WAKEUP_DEFAULTS = {"group_wakeup_enabled": True, "group_wakeup_direct_words": "[]",
                          "group_wakeup_context_words": "[]",
                          "group_wakeup_interest_keywords": "[]", "group_wakeup_question_enabled": False,
+                         "group_wakeup_semantic_review_enabled": False,
                          "group_wakeup_bot_name": "", "group_wakeup_primary_member_ids": "[]",
                          "group_wakeup_owner_direct_words": "[]",
                          "group_wakeup_interest_probability": 0.18, "group_wakeup_question_threshold": 65,
@@ -75,7 +76,8 @@ GROUP_WAKEUP_ADDED_FIELDS = frozenset(("group_wakeup_bot_name_enabled",
     "group_wakeup_generated_keyword_limit", "group_wakeup_topic_interest_max_boost",
     "group_wakeup_debounce_pending_penalty"))
 GROUP_WAKEUP_TIMING_FIELDS = frozenset(("group_wakeup_short_text_wait_ms", "group_wakeup_log_limit"))
-GROUP_WAKEUP_PROMPT_FIELDS = frozenset(GROUP_WAKEUP_DEFAULTS) - GROUP_WAKEUP_TIMING_FIELDS
+GROUP_WAKEUP_REVIEW_FIELD = "group_wakeup_semantic_review_enabled"
+GROUP_WAKEUP_PROMPT_FIELDS = frozenset(GROUP_WAKEUP_DEFAULTS) - GROUP_WAKEUP_TIMING_FIELDS - {GROUP_WAKEUP_REVIEW_FIELD}
 GROUP_WAKEUP_PREVIOUS_FIELDS = GROUP_WAKEUP_PROMPT_FIELDS - GROUP_WAKEUP_ADDED_FIELDS
 GROUP_WAKEUP_WORD_FIELDS = ("group_wakeup_direct_words", "group_wakeup_context_words",
                             "group_wakeup_interest_keywords", "group_wakeup_owner_direct_words")
@@ -306,6 +308,7 @@ def private_debounce_settings(values):
 def group_wakeup_settings(values):
     settings = {key: values.get(key, default) for key, default in GROUP_WAKEUP_DEFAULTS.items()}
     if any(type(settings[key]) is not bool for key in ("group_wakeup_enabled", "group_wakeup_question_enabled",
+                                                    "group_wakeup_semantic_review_enabled",
                                                     "group_wakeup_cold_group_enabled", "group_wakeup_bot_name_enabled",
                                                     "group_wakeup_image_enabled",
                                                     "group_wakeup_image_default_guidance_enabled")):
@@ -403,6 +406,7 @@ def validate(values):
     tool = set(GROUP_TOOL_DEFAULTS) | set(PRIVATE_TOOL_DEFAULTS)
     optional = set(values) - expected - {"image_position"}
     provided = set(values)
+    wakeup_fields = (optional & wakeup) - {GROUP_WAKEUP_REVIEW_FIELD}
     if (not legacy_required <= provided
             or optional - voice - air - continuation - private_closing - private_debounce - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration - understanding - spacing - diagnostics - t2i - tool
             or (optional & voice and not (voice - {"voice_conversion_scope"}) <= optional)
@@ -410,8 +414,8 @@ def validate(values):
                    (air, continuation, private_closing, private_debounce_timing, presentation))
             or optional & spacing not in (set(), spacing)
             or optional & forward not in (set(), forward)
-            or optional & wakeup not in (set(), set(GROUP_WAKEUP_LEGACY_FIELDS),
-                                        set(GROUP_WAKEUP_PREVIOUS_FIELDS), set(GROUP_WAKEUP_PROMPT_FIELDS), wakeup)):
+            or wakeup_fields not in (set(), GROUP_WAKEUP_LEGACY_FIELDS, GROUP_WAKEUP_PREVIOUS_FIELDS,
+                                     GROUP_WAKEUP_PROMPT_FIELDS, wakeup - {GROUP_WAKEUP_REVIEW_FIELD})):
         raise ConfigurationError("reply_configuration_invalid", "provide the declared reply settings")
     try:
         if values.get("group_tool_profile", "full") not in GROUP_TOOL_PROFILES:

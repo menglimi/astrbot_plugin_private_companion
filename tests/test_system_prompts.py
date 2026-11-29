@@ -12,7 +12,11 @@ from companion_v2.system_prompts.context import SystemPromptContext
 def test_catalog_has_bounded_defaults_for_every_editable_block():
     keys = {entry.key for entry in catalog.ENTRIES}
     assert keys == {"voice_rules", "voice_drama", "voice_indextts", "background",
-                    "relationship", "knowledge", "memory", "reply_style", "reply_time_style"}
+                    "relationship", "knowledge", "memory", "reply_style", "reply_time_style",
+                    "contact_compose", "contact_continuity", "contact_plan", "contact_write",
+                    "contact_greeting", "contact_night_greeting", "state_maintenance", "state_expression",
+                    "state_cycle", "state_mood",
+                    "journal_common", "journal_diary", "journal_dream", "journal_derivatives"}
     assert set(catalog.FIELD_DEFAULTS) == keys
     assert all(isinstance(value, str) and value.strip() for value in catalog.FIELD_DEFAULTS.values())
     assert "<pc_tts>" in catalog.VOICE_RULES

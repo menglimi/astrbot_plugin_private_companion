@@ -110,8 +110,8 @@ def _outfit_album_image(application, context, at, image_id):
 def _external_album_image(application, context, at, generated, image_id):
     require(application.tasks.identity.authorize(
         context.actor, scope=context.scope, capability=PUBLISH_ACTION, observed_at=at))
-    if generated is None:
-        raise TaskError("qzone_image_invalid", "相册图片服务不可用")
+    if generated is None or image_id in hidden_album_ids(application.runtime, context):
+        raise TaskError("qzone_image_invalid", "相册图片不可用")
     item = generated.album_image(context, at, image_id)
     image = PublishImage.read(item.content, mime_type=item.descriptor.mime_type,
                               source_id=item.image_id)
@@ -190,6 +190,7 @@ def _outfit_summary(record):
 
 def list_album_candidates(application, context, at, *, limit=12):
     """Return bounded, metadata-only visible role album entries for post selection."""
+    from .life_images import KIND as LIFE_IMAGE_KIND
     try:
         bound = max(1, min(int(limit or 12), 24))
     except (TypeError, ValueError):
@@ -212,7 +213,8 @@ def list_album_candidates(application, context, at, *, limit=12):
                 page = generated.album_page(context, at, limit=bound, cursor=cursor)
                 for item in page.get("items") or ():
                     image_id = getattr(item, "image_id", "")
-                    if not image_id or image_id in hidden or image_id in seen:
+                    if (not image_id or image_id in hidden or image_id in seen
+                            or getattr(item, "action", "") == LIFE_IMAGE_KIND):
                         continue
                     seen.add(image_id)
                     descriptor = getattr(item, "descriptor", None)

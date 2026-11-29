@@ -55,8 +55,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 _ACTION_TIMEOUT_SECONDS = 2.0
 _APPLY_WAIT_SECONDS = 2.0
 
-# 插件重载时用来取消还没结束的兜底任务；key 是 id(event)
-_PENDING: dict[int, asyncio.Task] = {}
+# Keep the event until the reaction is cleared or the plugin shuts down.
+_PENDING: dict[int, Any] = {}
 
 
 def read_settings(config: Any) -> dict[str, Any]:
@@ -209,7 +209,7 @@ async def apply_pre_reply_reaction(
         entry["apply_task"] = loop.create_task(_send_action(bot, params))
         entry["timeout_task"] = loop.create_task(
             _timeout_clear(event, settings["timeout_seconds"]))
-        _PENDING[id(event)] = entry["timeout_task"]
+        _PENDING[id(event)] = event
         logger.info("[CompanionV2] QQ 表情预回应已贴 event_message_id=%s emoji_id=%s",
                     message_id, settings["emoji_id"])
         return True
@@ -272,10 +272,9 @@ async def clear_pre_reply_reaction(event: Any, *, reason: str = "reply_sent") ->
 
 
 async def cancel_all_pre_reply_reactions() -> int:
-    """插件重载/卸载时取消全部兜底任务，不留孤儿协程。"""
-    tasks = list(_PENDING.values())
-    _PENDING.clear()
-    for task in tasks:
-        if not task.done():
-            task.cancel()
-    return len(tasks)
+    """Clear outstanding reactions when the plugin unloads."""
+    events = tuple(_PENDING.values())
+    if events:
+        await asyncio.gather(*(clear_pre_reply_reaction(event, reason="plugin_shutdown")
+                               for event in events))
+    return len(events)

@@ -292,8 +292,8 @@ class NativeTransportBackend:
         except NativeRejected:
             code = "comfyui_rejected" if self.backend == "comfyui" else "sd_webui_rejected"
             raise NativeImageError(code, unconfirmed=False) from None
-        except WorkflowError:
-            raise NativeImageError("native_workflow_mapping_invalid", unconfirmed=False) from None
+        except WorkflowError as error:
+            raise NativeImageError("native_workflow_mapping_invalid", unconfirmed=False) from error
         except PreparationError as exc:
             raw_code = getattr(exc, "code", "")
             code = raw_code if isinstance(raw_code, str) and _ERROR_CODE_RE.fullmatch(raw_code) else "backend_result_unconfirmed"

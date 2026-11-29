@@ -211,6 +211,18 @@ class LegacyStagingReceiptTests(unittest.TestCase):
 
 
 class MultiHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_image_executor_reconnect_rebuilds_the_native_session(self):
+        await self.start_host()
+        session, registry = self.controller.session, self.controller.native_extensions
+        result = await self.controller.reconnect_native()
+        self.assertTrue(result.is_success, result.failure)
+        self.assertTrue(result.unwrap()["reconnected"])
+        self.assertEqual(result.unwrap()["state"], "running")
+        self.assertEqual(session.application.state, "stopped")
+        self.assertIsNot(self.controller.session, session)
+        self.assertIsNot(self.controller.native_extensions, registry)
+        self.assertTrue(self.controller.status()["accepting"])
+
     async def test_enabled_private_context_grants_are_repaired_without_reissuing_revoked_grants(self):
         from companion_v2.role_work.life.configuration import LifeConfigurationOwner, configuration_fields, target_for
 
@@ -515,6 +527,7 @@ class MultiHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("trigger_mode", saved[-1]["voice_reply"])
 
     async def test_reviewed_persona_mapping_uses_astrbot_current_provider_when_blank(self):
+        self.native.get_all_providers = lambda: [self.native.provider]
         candidate = multi_config()
         candidate["model"]["provider_id"] = ""
         unconfigured = deepcopy(candidate)

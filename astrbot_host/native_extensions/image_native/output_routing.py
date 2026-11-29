@@ -960,11 +960,15 @@ class OutputRoutingBackend:
                 # A pre-fence, endpoint-local failure never reached the provider;
                 # it may fall through, but it is still recorded so that the final
                 # code cannot claim "no backend is configured".
+                config = _backend_config(backend)
+                detail = exc.code if isinstance(exc, NativeImageError) else type(exc).__name__
+                reason = "endpoint_unavailable"
                 if isinstance(exc, NativeImageError) and isinstance(backend, NativeTransportBackend) and exc.code:
                     pre_fence_local_codes.append(exc.code)
-                diagnostics.append(_diagnostic(_backend_config(backend), 0, "endpoint_unavailable",
-                                               _flatten(exc.code if isinstance(exc, NativeImageError)
-                                                        else type(exc).__name__)))
+                    if exc.code == "native_workflow_mapping_invalid" and exc.__cause__ is not None:
+                        reason = exc.code
+                        detail = _redact(str(exc.__cause__), _secrets(config, invocation.prompt, invocation.negative_prompt))
+                diagnostics.append(_diagnostic(config, 0, reason, _flatten(detail)[:280]))
                 rejected = True
         if request_invalid:
             raise NativeImageError("backend_request_invalid", diagnostics=diagnostics,

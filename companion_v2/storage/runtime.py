@@ -427,6 +427,13 @@ class StorageRuntime:
             "ON execution_tasks(origin_key, kind, task_id)",
         ),
         (
+            "execution_tasks",
+            "idx_execution_qzone_image_recent",
+            "CREATE INDEX IF NOT EXISTS idx_execution_qzone_image_recent "
+            "ON execution_tasks(created_at DESC, task_id DESC) "
+            "WHERE kind = 'qzone.life_image' AND state = 'succeeded'",
+        ),
+        (
             "conversation_batches",
             "idx_conversation_batches_group_role",
             "CREATE INDEX IF NOT EXISTS idx_conversation_batches_group_role "

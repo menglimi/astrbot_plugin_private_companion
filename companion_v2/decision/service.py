@@ -447,19 +447,21 @@ class LayaDecisionService:
                 "default_model": values["remote_model"] or MODE_MODELS[values["mode"]],
                 "decision": decision}
 
-    async def decide(self, facts: dict) -> dict:
+    async def decide(self, facts: dict, *, action_only=False) -> dict:
         values = self.store.raw()
         if not values["enabled"]:
             self._record(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
-        if not any(values["decision_fields"].values()):
+        fields = {name: enabled and (not action_only or name == "action")
+                  for name, enabled in values["decision_fields"].items()}
+        if not any(fields.values()):
             self._record(values, "skipped", 0, reason_code="laya_no_decision_fields")
             return {"status": "skipped", "reason": "laya_no_decision_fields"}
         started = perf_counter()
         client = None
         try:
             client = self._client(values)
-            result = await client.decide(facts, enabled_fields=values["decision_fields"])
+            result = await client.decide(facts, enabled_fields=fields)
         except LayaClientError as error:
             if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
                 self._record(values, "skipped", round((perf_counter() - started) * 1000),
@@ -493,7 +495,7 @@ class LayaDecisionService:
             trace["processing"]["effective_decision"] = decision_document
         self._record(values, "ok", elapsed_ms, decision=decision_document, trace=trace)
         response = {"status": "ok", "decision": decision_document, "mode": values["mode"],
-                    "elapsed_ms": elapsed_ms, "enabled_fields": dict(values["decision_fields"]),
+                    "elapsed_ms": elapsed_ms, "enabled_fields": fields,
                     "action_confidence": result.action_confidence}
         if confidence_gate is not None:
             response["confidence_gate"] = confidence_gate

@@ -20,6 +20,9 @@ from companion_v2.conversation.life_context import LIFE_INSTRUCTION, PUBLIC_READ
 from companion_v2.conversation.location_context import LOCATION_CONTEXT_INSTRUCTION
 from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITEMS_INSTRUCTION
 from companion_v2.conversation.phone_context import PHONE_CONTEXT_INSTRUCTION
+from companion_v2.conversation.perception_settings import (
+    DEFAULTS as PERCEPTION_DEFAULTS, life_context_options, sent_history_options,
+)
 from companion_v2.conversation.relationship_context import RELATIONSHIP_INSTRUCTION
 from companion_v2.conversation.screen_context import SCREEN_CONTEXT_INSTRUCTION
 from companion_v2.conversation.self_review_context import SELF_REVIEW_INSTRUCTION
@@ -175,10 +178,10 @@ def _linked_inspiration_material(material, sent_rounds):
     return replace(material, payload=encode({**payload, "items": visible}))
 
 
-def _capture_materials(owner, context, at, *, runtime=None):
+def _capture_materials(owner, context, at, *, runtime=None, **options):
     if owner is None:
         return ()
-    snapshot = owner.capture(context, at)
+    snapshot = owner.capture(context, at, **options)
     if isinstance(snapshot, dict) and snapshot.get("state") == "unavailable":
         raise TaskError(snapshot.get("reason") or "core_reply_context_unavailable",
                         "optional background is unavailable")
@@ -334,7 +337,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     def perception_settings():
         if "settings" not in perception_snapshot:
-            perception_snapshot["settings"] = application.perception_settings.capture(context, at)["settings"]
+            captured = application.perception_settings.capture(context, at)["settings"]
+            perception_snapshot["settings"] = {**PERCEPTION_DEFAULTS, **captured}
         return perception_snapshot["settings"]
 
     def optional(name, load, *, include_in_background=True, stable=False):
@@ -449,11 +453,13 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         )
 
         settings = perception_settings()
-        clock = project_local_date(at, settings["calendar_timezone"], holiday_enabled=False,
-            lunar_enabled=False, automatic_solar_terms_enabled=False, almanac_enabled=False)
-        perception_data = {"current_local_time": clock}
-        time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
-        instructions = ["\n".join(filter(None, (CURRENT_TIME_MEANING, time_style)))]
+        perception_data, instructions = {}, []
+        if settings["current_time_enabled"]:
+            perception_data["current_local_time"] = project_local_date(at, settings["calendar_timezone"],
+                holiday_enabled=False, lunar_enabled=False, automatic_solar_terms_enabled=False,
+                almanac_enabled=False)
+            time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
+            instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
         if settings["calendar_enabled"]:
             annual_calendars = None
             owner = getattr(messages, "role_state_context", None)
@@ -489,6 +495,14 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         # activity switch, and this window must already be authorized for
         # reality.snapshot.read.  It stays private-only, like health material.
         if context.scope.kind is ScopeKind.PRIVATE:
+            try:
+                planner = getattr(application, "calendar_planning", None)
+                outfit = planner.today_outfit(context, at) if planner is not None else None
+                if outfit:
+                    perception_data["today_outfit"] = outfit
+                    instructions.append("today_outfit 是角色当地当天的穿搭计划，可在谈到穿搭或生成自拍时沿用。")
+            except (TaskError, ValueError, OSError, AttributeError):
+                logger.debug("[CompanionV2] 当日穿搭提示暂不可用")
             phone = phone_scene_snapshot(application, context, at)
             if phone:
                 perception_data["phone_context"] = phone
@@ -558,9 +572,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             owner = getattr(application, "background_history", None)
             if owner is None:
                 return ""
-            received_at = _input_received_at(native_input, at)
-            snapshot = owner.capture(context, min(received_at, at), action="conversation.reply",
-                                     limit=8, max_chars=3200)
+            settings = perception_settings()
+            cutoff = min(_input_received_at(native_input, at), at)
+            snapshot = owner.capture(context, cutoff, action="conversation.reply",
+                                     **sent_history_options(settings, cutoff))
             with validation_batch(runtime, at):
                 items = owner.read(snapshot, context, at, action="conversation.reply", round_metadata=True)
             materials = []
@@ -606,29 +621,37 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         captured("relationship", "相处背景", system_text("relationship", RELATIONSHIP_INSTRUCTION),
                  getattr(messages, "relationship_context", None))
 
-        has_local_reading = False
+        life_materials = ()
 
         def private_life():
-            nonlocal has_local_reading
+            nonlocal life_materials
             owner = getattr(messages, "life_context", None)
-            materials = _capture_materials(owner, context, at, runtime=runtime)
-            has_local_reading = any(
-                getattr(item, "purpose", None) == "role_life_activity"
-                and '"kind":"reading"' in (getattr(item, "payload", "") or "")
-                for item in _ready(materials)
-            )
-            return _material_section("角色生活", LIFE_INSTRUCTION, materials)
+            settings = perception_settings()
+            life_materials = _capture_materials(owner, context, at, runtime=runtime, **life_context_options(settings))
+            return _material_section("角色生活", LIFE_INSTRUCTION, life_materials)
 
         def private_public_reading():
-            if has_local_reading:
+            settings = perception_settings()
+            ready = tuple(_ready(life_materials))
+            activities = [item for item in ready if item.purpose == "role_life_activity"]
+            if any('"kind":"reading"' in (item.payload or "") for item in activities):
                 return ""
+            slots = min(4, settings["life_activity_limit"] - len(activities))
+            budget = min(settings["life_max_chars"] - sum(len(item.payload or "") for item in ready),
+                         settings["life_activity_max_chars"] - sum(len(item.payload or "") for item in activities))
             owner = getattr(messages, "life_context", None)
-            if owner is None or not hasattr(owner, "public_reading_contributions"):
+            if slots <= 0 or budget <= 0 or not hasattr(owner, "public_reading_contributions"):
                 return ""
-            public_items = owner.public_reading_contributions(context, at)
-            if not public_items:
-                return ""
-            return _material_section("角色近期阅读书目", PUBLIC_READING_INSTRUCTION, public_items)
+            days = settings["life_activity_lookback_days"]
+            recent = owner.public_reading_contributions(
+                context, at, max_books=slots, **({"since": at - timedelta(days=days)} if days else {}))
+            selected = []
+            for item in recent:
+                size = len(item.payload or "")
+                if size <= budget:
+                    selected.append(item)
+                    budget -= size
+            return _material_section("角色近期阅读书目", PUBLIC_READING_INSTRUCTION, selected)
 
         optional("life", private_life)
         optional("public_reading", private_public_reading)

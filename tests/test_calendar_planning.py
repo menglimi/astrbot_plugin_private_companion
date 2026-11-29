@@ -245,6 +245,26 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.model_behavior = lambda envelope: self.response(envelope)
         return app, context, manager
 
+    async def test_daily_planning_reuses_the_optional_outfit_for_the_local_day(self):
+        app, context, manager = await self.ready()
+        planner = app.calendar_planning
+        self.assertIsNone(planner.today_outfit(context, self.clock.now()))
+        self.configure(manager, planning_outfit_prompt_enabled=True)
+
+        async def with_outfit(_envelope):
+            return answered(json.dumps({"items": [output(self.clock.now())],
+                                        "outfit_prompt": " 米白针织衫\n深蓝长裤 "}, ensure_ascii=False))
+
+        self.model_behavior = with_outfit
+        report = await self.plan(app, context, manual=True)
+        self.assertEqual((report["state"], report.get("saved")), ("succeeded", 1), report)
+        day = self.clock.now().astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        self.assertEqual(planner.today_outfit(context, self.clock.now()),
+                         {"local_date": day, "prompt": "米白针织衫 深蓝长裤"})
+        self.assertIsNone(planner.today_outfit(context, self.clock.now() + timedelta(days=1)))
+        self.configure(manager, planning_outfit_prompt_enabled=False)
+        self.assertIsNone(planner.today_outfit(context, self.clock.now()))
+
     async def test_new_private_input_fences_a_stale_calendar_intervention_before_dispatch(self):
         app, context, _ = await self.ready()
         self.identity.issue_grant(grant_id="calendar-intervention-window", subject=context.actor.subject,
