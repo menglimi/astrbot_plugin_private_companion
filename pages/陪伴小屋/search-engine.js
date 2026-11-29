@@ -45,9 +45,6 @@
     "着": ["zhe", "zhao"],
     "得": ["de", "dei"],
     "地": ["di", "de"],
-    "应": ["ying", "ying"],
-    "当": ["dang", "dang"],
-    "间": ["jian", "jian"],
     "度": ["du", "duo"],
   };
 
@@ -114,18 +111,22 @@
     return grams;
   }
 
-  /* Convert text to syllable-aligned full pinyin & initials (with polyphone alternates). */
+  function normalizeUmlautSyllable(syl) {
+    if (syl === "lv" || syl === "lve" || syl === "nv" || syl === "nve") {
+      return syl.replace("v", "u");
+    }
+    return syl;
+  }
+
+  /* Convert text to syllable-aligned full pinyin & initials (with ü→u and per-char polyphone variants). */
   function toPinyin(text) {
     const map = getCharMap();
     const norm = normalize(text);
-    const syllables = [];
-    const altSyllables = [];
-    let hasAlt = false;
+    const tokenReadings = [];
     let asciiBuf = "";
     const flushAscii = () => {
       if (!asciiBuf) return;
-      syllables.push(asciiBuf);
-      altSyllables.push(asciiBuf);
+      tokenReadings.push([asciiBuf]);
       asciiBuf = "";
     };
     for (let i = 0; i < norm.length; i += 1) {
@@ -138,14 +139,18 @@
       if (IS_CJK_CHAR(ch)) {
         const primary = map[ch];
         if (primary) {
-          syllables.push(primary);
+          const list = [primary];
+          const uPrimary = normalizeUmlautSyllable(primary);
+          if (uPrimary !== primary) list.push(uPrimary);
           const poly = POLYPHONES[ch];
-          if (poly && poly.length > 1 && poly[1] !== primary) {
-            altSyllables.push(poly[1]);
-            hasAlt = true;
-          } else {
-            altSyllables.push(primary);
+          if (poly && poly.length > 1) {
+            for (const reading of poly) {
+              if (reading && !list.includes(reading)) list.push(reading);
+              const uReading = normalizeUmlautSyllable(reading);
+              if (uReading && !list.includes(uReading)) list.push(uReading);
+            }
           }
+          tokenReadings.push(list);
         }
       }
     }
@@ -161,9 +166,45 @@
       }
       return { syllables: list, joined: list.join(""), initials, starts };
     };
-    const primary = buildMeta(syllables);
-    const alt = hasAlt ? buildMeta(altSyllables) : null;
-    return { ...primary, alt };
+    const primaryList = tokenReadings.map(r => r[0]);
+    const variants = [];
+    const seenJoined = new Set();
+    const pushVariant = list => {
+      const joined = list.join("");
+      if (seenJoined.has(joined)) return;
+      seenJoined.add(joined);
+      variants.push(buildMeta(list));
+    };
+    pushVariant(primaryList);
+
+    /* Always include full ü→u variant (e.g. celue / zhenglicelue / guolu / beilu / nuxing). */
+    const uList = primaryList.map(normalizeUmlautSyllable);
+    pushVariant(uList);
+
+    /* Include full secondary-polyphone variant plus per-character combinations (capped at 8). */
+    const polyPositions = [];
+    for (let i = 0; i < tokenReadings.length; i += 1) {
+      if (tokenReadings[i].length > 1) polyPositions.push(i);
+    }
+    if (polyPositions.length) {
+      const allAlt = tokenReadings.map(r => r[r.length > 1 ? 1 : 0]);
+      pushVariant(allAlt);
+      pushVariant(allAlt.map(normalizeUmlautSyllable));
+      for (const pos of polyPositions) {
+        if (variants.length >= 8) break;
+        for (let ri = 1; ri < tokenReadings[pos].length && variants.length < 8; ri += 1) {
+          const singleAlt = primaryList.slice();
+          singleAlt[pos] = tokenReadings[pos][ri];
+          pushVariant(singleAlt);
+          const singleAltU = uList.slice();
+          singleAltU[pos] = normalizeUmlautSyllable(tokenReadings[pos][ri]);
+          pushVariant(singleAltU);
+        }
+      }
+    }
+    const primary = variants[0];
+    const alt = variants.length > 1 ? variants[1] : null;
+    return { ...primary, alt, variants };
   }
 
   /* Match pure-ASCII pinyin query against a compiled pinyin metadata object.
@@ -217,8 +258,15 @@
       }
       return 0;
     };
-    let best = scoreSingle(meta);
-    if (meta.alt) best = Math.max(best, scoreSingle(meta.alt));
+    const candidates = Array.isArray(meta.variants) && meta.variants.length
+      ? meta.variants
+      : (meta.alt ? [meta, meta.alt] : [meta]);
+    let best = 0;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const sc = scoreSingle(candidates[i]);
+      if (sc > best) best = sc;
+      if (best >= 1.0) break;
+    }
     return best;
   }
 
@@ -255,7 +303,7 @@
     ["一起房间", "共处电话", "一起看", "一起读", "小说", "together"],
     ["现实触及", "叫醒", "闹钟", "reality"],
     ["群聊", "插话", "复读", "接话", "旁听", "话题线", "interjection"],
-    ["性能模式", "低配", "低配机", "省内存", "精简模式", "轻量模式", "性能调优", "性能档位", "兼容稳妥", "机械硬盘", "hdd", "nas", "卡顿", "防卡顿", "流畅", "performance", "tuning"],
+    ["性能模式", "极简", "极简模式", "极简网页", "极简网页模式", "低配", "低配机", "低配设备", "省内存", "精简模式", "轻量模式", "性能调优", "性能档位", "兼容稳妥", "机械硬盘", "hdd", "nas", "卡顿", "防卡顿", "流畅", "performance", "tuning"],
     ["分段", "拆句", "多条发送", "segmentation", "segment"],
     ["表情", "表情包", "贴纸", "reaction", "emoji"],
     ["联网", "搜索服务", "网页搜索", "deepseek"],
@@ -729,9 +777,10 @@
     const matchedTerms = [];
     const kindPriority = { exact: 5, direct: 4, alias: 3, synonym: 3, pinyin: 2, ngram: 2, fuzzy: 1 };
 
+    let failedTerm = false;
     for (const termInfo of parsedQuery.expandedByTerm) {
       const res = scoreOneTerm(entry, termInfo);
-      if (res.score <= 0) return { score: -1, matchKind: "", reason: "", matchedTerms: [] };
+      if (res.score <= 0) { failedTerm = true; break; }
       total += res.score;
       for (const mt of res.matchedTerms) {
         if (mt && !matchedTerms.includes(mt)) matchedTerms.push(mt);
@@ -741,6 +790,39 @@
         if (res.reason) { primaryKind = res.matchKind; primaryReason = res.reason; }
         else if (!primaryKind) { primaryKind = res.matchKind; }
       }
+    }
+
+    if (failedTerm) {
+      if (!Array.isArray(parsedQuery.wholeSynonyms) || !parsedQuery.wholeSynonyms.length) {
+        return { score: -1, matchKind: "", reason: "", matchedTerms: [] };
+      }
+      let wholeBest = 0;
+      let wholeReason = "";
+      let wholeTerm = "";
+      for (const syn of parsedQuery.wholeSynonyms) {
+        if (!entry.combined.includes(syn.phrase)) continue;
+        const scT = directScore(entry.title, syn.phrase, [104, 82, 64]) * 0.88;
+        const scK = directScore(entry.key, syn.phrase, [76, 60, 46]) * 0.88;
+        const scG = directScore(entry.group, syn.phrase, [54, 42, 30]) * 0.88;
+        const scD = directScore(entry.desc, syn.phrase, [22, 18, 13]) * 0.88;
+        let scA = 0;
+        let aliasLabel = syn.label;
+        for (const al of entry.aliases) {
+          const sa = directScore(al.norm, syn.phrase, [84, 66, 48]) * 0.88;
+          if (sa > scA) { scA = sa; aliasLabel = al.raw; }
+        }
+        const cand = Math.round(Math.max(scT, scK, scG, scD, scA));
+        if (cand > wholeBest) {
+          wholeBest = cand;
+          wholeReason = `别名：${aliasLabel}`;
+          wholeTerm = syn.phrase;
+        }
+      }
+      if (wholeBest <= 0) return { score: -1, matchKind: "", reason: "", matchedTerms: [] };
+      total = wholeBest;
+      primaryKind = "synonym";
+      primaryReason = wholeReason;
+      if (wholeTerm && !matchedTerms.includes(wholeTerm)) matchedTerms.push(wholeTerm);
     }
 
     /* Exact full-title bonus & current-tab contextual boost */
@@ -1218,7 +1300,29 @@
         label: "TTS 语音服务管理、发音人音色与连接试听",
         help: "配置在线/本地 TTS 语音提供方（Fish Audio / IndexTTS2 / GPT-SoVITS 等）、音色与测试合成。",
         aliases: ["TTS", "语音服务", "发音人", "音色", "Fish Audio", "IndexTTS2", "试听"],
-        location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace" },
+        location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", selector: "[data-tts-pick], [data-tts-create-toggle], #modelWorkspace" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "voice",
+        sectionTitle: "语音模型（TTS）",
+        field: "tts_create_provider",
+        label: "新增或克隆 TTS 语音服务与音色模板",
+        help: "从内置模板创建新的 TTS 语音服务、编辑音色参数并测试合成。",
+        aliases: ["新增 TTS", "添加语音服务", "克隆语音服务", "新建发音人"],
+        location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", selector: "[data-tts-create-toggle], [data-tts-clone], [data-tts-pick]" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "voice",
+        sectionTitle: "语音模型（TTS）",
+        field: "tts_service_enable",
+        label: "启用当前 TTS 语音服务与语音试听",
+        help: "启停所选 TTS 语音提供方，调整语速/音色字段并发起试听测试。",
+        aliases: ["启用语音服务", "TTS 开关", "语音试听", "测试语音"],
+        location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", selector: "[data-tts-enable], [data-tts-test], [data-tts-pick]" },
       },
       {
         group: "models.tab",
@@ -1229,7 +1333,18 @@
         label: "生图模型连接（在线模型 / ComfyUI / SD WebUI）",
         help: "配置文生图与参考图生图服务、工作流模板、优先级与开关。",
         aliases: ["生图模型", "ComfyUI", "SD WebUI", "在线生图", "文生图", "改图", "画图模型"],
-        location: { next: "manage", tab: "models", modelsTab: "image", root: "#modelWorkspace" },
+        location: { next: "manage", tab: "models", modelsTab: "image", root: "#modelWorkspace", selector: "[data-img-route-card], [data-img-config-field], #modelWorkspace" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "image",
+        sectionTitle: "生图模型",
+        field: "image_gen_endpoints",
+        label: "生图接口路线、API 地址、模型 ID 与尺寸参数",
+        help: "配置在线生图或本地 ComfyUI/SD WebUI 端点、协议、分辨率、比例与工作流参数。",
+        aliases: ["生图端点", "生图参数", "生图工作流", "生图 API", "ComfyUI 工作流"],
+        location: { next: "manage", tab: "models", modelsTab: "image", root: "#modelWorkspace", selector: "[data-img-config-field], [data-img-route-card], #modelWorkspace" },
       },
       {
         group: "models.tab",
@@ -1251,7 +1366,40 @@
         label: "Laya 决策接口、本地检查点与运行日志",
         help: "配置本地或远程 Laya 决策分类模型接入方式、地址、超时与分类开关。",
         aliases: ["Laya", "外置决策", "决策分类模型", "SystemOne"],
-        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace" },
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="enabled"], #modelWorkspace' },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "laya",
+        sectionTitle: "Laya 决策模型",
+        field: "laya_connection_mode",
+        label: "Laya 接入方式、服务端点与调用超时",
+        help: "切换本地 Python 包 / 远程 HTTP / OpenAI 兼容网关 / Cloudflare Workers AI 并配置超时与代理。",
+        aliases: ["Laya 地址", "Laya 超时", "Laya 接入方式", "TypeSafe Jev", "Workers AI"],
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="mode"], [data-laya-field="timeout_seconds"]' },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "laya",
+        sectionTitle: "Laya 决策模型",
+        field: "laya_followup_threshold",
+        label: "Laya 连续接话置信阈值",
+        help: "约束非点名续接时 Laya 行动概率的门槛，低于此值时改为旁听。",
+        aliases: ["连续接话阈值", "Laya 置信度", "followup_confidence_threshold"],
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="followup_confidence_threshold"]' },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "laya",
+        sectionTitle: "Laya 决策模型",
+        field: "laya_decision_fields",
+        label: "Laya 决策分类开关（是否说完 / 行为 / 意图 / 风格 / 分段）",
+        help: "按分类启用或关闭 Laya 语义判断维度，关闭的分类沿用宿主配置。",
+        aliases: ["决策分类", "Laya 分类开关", "判断是否说完", "判断对话行为"],
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: "[data-laya-decision], .model-laya-decision-grid" },
       },
       {
         group: "models.tab",
@@ -1262,7 +1410,40 @@
         label: "模型单价、缓存费率、币种显示与实时汇率",
         help: "配置各模型输入/缓存/输出百万 Token 单价、展示币种（CNY/USD）与汇率换算。",
         aliases: ["模型单价", "汇率", "计价", "费用统计", "费率", "Token 价格"],
-        location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace" },
+        location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace", selector: "[data-pricing-currency], [data-pw-card], #modelWorkspace" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "pricing",
+        sectionTitle: "计价与汇率",
+        field: "pricing_display_currency",
+        label: "计价展示币种（人民币 / 美元）与汇率模式",
+        help: "切换费用统计展示币种（CNY/USD），选择自动同步汇率或手动固定汇率。",
+        aliases: ["展示币种", "汇率模式", "自动汇率", "手动汇率", "人民币美元"],
+        location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace", selector: "[data-pricing-currency], [data-pricing-rate-mode]" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "pricing",
+        sectionTitle: "计价与汇率",
+        field: "pricing_catalog_sync",
+        label: "模型价格目录自动同步与内置单价预设",
+        help: "开启每日自动同步主流模型最新单价，或启用/查看内置模型单价预设。",
+        aliases: ["同步模型单价", "自动同步价格", "内置单价预设", "价格目录"],
+        location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace", selector: "[data-pricing-auto-daily], [data-pricing-sync-catalog], [data-pricing-builtin-presets]" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "pricing",
+        sectionTitle: "计价与汇率",
+        field: "pricing_period_schedule",
+        label: "模型分时段单价与峰谷优惠费率",
+        help: "为指定供应商配置闲时/峰谷分时段折扣单价与生效星期。",
+        aliases: ["分时段单价", "闲时优惠", "峰谷费率", "时段价格"],
+        location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace", selector: "[data-pricing-sched-name], [data-pw-card]" },
       },
       {
         group: "models.tab",
@@ -1273,7 +1454,37 @@
         label: "多站点额度看板、自动识别接入与余额感知联动",
         help: "统一监控多个中转站与官方 API 剩余余额，支持自动识别站点协议、汇率汇总、双单位切换与订阅余量查看。",
         aliases: ["额度看板", "多站点余额", "中转站余额", "NewAPI 额度", "神人站", "quota", "余额监控", "余额看板", "账户余额", "双单位", "订阅余量"],
-        location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace" },
+        location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: "[data-qw-hero-core], #modelWorkspace" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "quota",
+        sectionTitle: "额度看板",
+        field: "quota_add_station",
+        label: "额度看板 · 添加监测站点与自动协议识别",
+        help: "通过 AstrBot 供应商或手动地址接入新中转站/官方站，自动探测协议与余额接口。",
+        aliases: ["添加站点", "新增额度站点", "接入中转站", "自动识别协议"],
+        location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: "[data-qw-open-wizard], [data-qw-add-station], [data-qw-hero-core]" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "quota",
+        sectionTitle: "额度看板 · 余额感知",
+        field: "quota_awareness_mode",
+        label: "额度看板 · 余额感知聚合模式（主站 / 多站汇总 / 任一偏低）",
+        help: "配置多站点余额如何汇总反馈给陪伴低余额提醒与账户余额询问。",
+        aliases: ["聚合模式", "多站折算汇总", "任一站点偏低", "余额感知聚合"],
+        location: {
+          next: "manage",
+          tab: "models",
+          modelsTab: "quota",
+          quotaFocus: "awareness",
+          quotaField: "mode",
+          root: "#modelWorkspace",
+          selector: '[data-qw-aw-field="mode"], .qw-awareness-panel',
+        },
       },
       {
         group: "models.tab",
@@ -1346,23 +1557,26 @@
         group: "storage.page",
         groupTitle: "资料与维护",
         section: "storage",
-        sectionTitle: "数据库体检与瘦身",
-        field: "storage_database_health_compaction",
-        label: "数据库体检与一键瘦身",
-        help: "扫描主库与副库体积、重复上下文、冷遥测明细和空闲页碎片，支持在线常规无损瘦身与全量深度重组（VACUUM）。",
-        aliases: ["数据库瘦身", "数据库体检", "一键瘦身", "瘦身", "体检", "压缩", "释放空间", "清理空闲页", "VACUUM", "SQLite 瘦身", "重复上下文去重", "冷遥测归档"],
-        location: { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace", selector: "[data-db-health-card]" },
-      },
-      {
-        group: "storage.page",
-        groupTitle: "资料与维护",
-        section: "storage",
         sectionTitle: "插件存储管理",
         field: "storage_auto_cleanup",
         label: "快照保留与定期自动清理策略",
         help: "按保留份数与保留天数自动清理旧快照与临时缓存。",
         aliases: ["自动清理开关", "定时清理", "快照清理策略"],
         location: { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace", selector: ".storage-policy, [data-storage-clean-review]" },
+      },
+      /* Static offline fallback for performance tuning (superseded dynamically when
+       * backend catalog.performance_tuning is loaded to prevent schema drift). */
+      ...(Array.isArray(backendCatalog?.performance_tuning) && backendCatalog.performance_tuning.length ? [] : [
+      {
+        group: "storage.page",
+        groupTitle: "资料与维护",
+        section: "storage",
+        sectionTitle: "数据库体检与瘦身",
+        field: "storage_database_health_compaction",
+        label: "数据库体检与一键瘦身",
+        help: "扫描主库与副库体积、重复上下文、冷遥测明细和空闲页碎片，支持在线常规无损瘦身与全量深度重组（VACUUM）。",
+        aliases: ["数据库瘦身", "数据库体检", "一键瘦身", "瘦身", "体检", "压缩", "释放空间", "清理空闲页", "VACUUM", "SQLite 瘦身", "重复上下文去重", "冷遥测归档"],
+        location: { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace", selector: "[data-db-health-card]" },
       },
       {
         group: "tuning.page",
@@ -1372,7 +1586,7 @@
         field: "performance_tuning_profile",
         label: "性能调优档位（自动 / 省内存 / 平衡 / 高性能 / 兼容稳妥）",
         help: "自动识别本机内存（含容器限额）与 CPU 核心数并推荐档位，支持五档一键切换、机械硬盘兼容稳妥模式与防爆内存保护。",
-        aliases: ["性能调优", "性能档位", "自动推荐", "省内存轻量化", "省内存", "低配机", "平衡推荐", "高性能流畅", "高性能", "兼容稳妥", "机械硬盘", "HDD", "NAS", "卡顿", "防卡顿", "auto", "eco", "balanced", "turbo", "compat"],
+        aliases: ["性能调优", "性能档位", "极简", "极简网页模式", "自动推荐", "省内存轻量化", "省内存", "低配机", "平衡推荐", "高性能流畅", "高性能", "兼容稳妥", "机械硬盘", "HDD", "NAS", "卡顿", "防卡顿", "auto", "eco", "balanced", "turbo", "compat"],
         location: { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", selector: "[data-tuning-profiles]" },
       },
       ...[
@@ -1398,6 +1612,7 @@
         aliases,
         location: { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", tuningField: field, selector: `[data-tuning-field="${field}"]` },
       })),
+      ]),
       /* 4c. backup-page.js */
       {
         group: "backup.page",
@@ -1420,7 +1635,52 @@
         label: "华为运动健康账号登录与健康数据同步",
         help: "配置华为运动健康账号/Cookie、自动信任登录与步数/心率/睡眠数据感知。",
         aliases: ["华为健康", "运动健康", "心率", "步数", "睡眠数据", "健康感知"],
-        location: { next: "manage", tab: "perception", perceptionTab: "config-screen:perception-detail-health", root: "#huaweiHealthWorkspace", selector: "[data-hw-account], [data-hw-action]" },
+        location: { next: "manage", tab: "perception", perceptionTab: "config-health:perception-detail-health", root: "#huaweiHealthWorkspace", selector: "[data-hw-account], [data-hw-action]" },
+      },
+      {
+        group: "huawei.health",
+        groupTitle: "感知",
+        section: "health",
+        sectionTitle: "华为运动健康",
+        field: "health_enabled",
+        label: "允许角色在聊天中感知华为健康数据",
+        help: "开启后允许角色在对话中读取已同步的步数、心率与睡眠健康摘要。",
+        aliases: ["华为健康开关", "健康数据感知开关", "健康摘要感知"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-health:perception-detail-health", root: "#huaweiHealthWorkspace", fieldAttr: "data-hw-perception-field", selector: '[data-hw-perception-field="health_enabled"]' },
+      },
+      {
+        group: "huawei.health",
+        groupTitle: "感知",
+        section: "health",
+        sectionTitle: "华为运动健康",
+        field: "health_proactive_enabled",
+        label: "允许华为健康状态触发主动关心",
+        help: "开启后角色可结合近期睡眠或心率变化自然发起健康关心。",
+        aliases: ["健康主动关心", "睡眠关心", "华为健康主动联系"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-health:perception-detail-health", root: "#huaweiHealthWorkspace", fieldAttr: "data-hw-perception-field", selector: '[data-hw-perception-field="health_proactive_enabled"]' },
+      },
+      /* 4e. room-editor.js */
+      {
+        group: "room.editor",
+        groupTitle: "首页与小屋",
+        section: "room",
+        sectionTitle: "布置房间",
+        field: "room_scene_theme",
+        label: "小屋场景主题（庭院 / 森林 / 海岸 / 山巅 / 天台 / 和室）",
+        help: "打开房间布置工具，切换小屋整体场景氛围与配色风格。",
+        aliases: ["场景主题", "房间主题", "小屋主题", "庭院", "森林木屋", "海岸白屋", "竹林和室"],
+        location: { next: "life", tab: "home", roomEditor: true, root: "#roomEditor", selector: "[data-room-theme], #roomEditor" },
+      },
+      {
+        group: "room.editor",
+        groupTitle: "首页与小屋",
+        section: "room",
+        sectionTitle: "布置房间",
+        field: "room_house_style",
+        label: "小屋房屋样式与家具摆放布置",
+        help: "打开房间布置工具，调整房屋建筑样式、地面材质与家具陈设位置。",
+        aliases: ["布置房间", "房间布置", "家具摆放", "房屋样式", "装修小屋", "小屋布局"],
+        location: { next: "life", tab: "home", roomEditor: true, root: "#roomEditor", selector: "[data-room-house], #roomEditor" },
       },
       /* 4e. weather-source-page.js */
       {
@@ -1497,14 +1757,26 @@
       }
     }
 
-    /* 2. _conf_schema.json visible global plugin settings (all 107 visible keys;
+    /* 2. _conf_schema.json visible global plugin settings (all visible keys;
      *    model.provider_id & model.fallback_provider_id are already registered
      *    under host.workspace with identical field keys to avoid duplicate top rows). */
+    const PLUGIN_CONFIG_EXTRA_ALIASES = {
+      "performance.enabled": ["极简", "极简模式", "极简网页", "极简网页模式", "低配设备", "低配模式"],
+      "service_balance.url": ["NewAPI 地址", "余额接口地址", "余额服务地址", "NewAPI"],
+      "service_balance.api_key": ["余额令牌", "余额管理令牌", "NewAPI 令牌", "NewAPI API Key"],
+      "service_balance.advanced_enabled": ["高级余额模式", "余额高级模式", "自定义余额脚本模式"],
+      "service_balance.advanced_script": ["余额脚本", "高级余额脚本", "余额提取脚本", "高级脚本", "自定义余额脚本"],
+      "storage.retention_days": ["备份保留天数", "保留天数", "备份天数"],
+      "storage.retention_count": ["备份保留份数", "保留份数", "备份数量"],
+      "weather.api_key": ["和风天气 API Key", "天气 API Key", "天气密钥"],
+      "weather.jwt_private_key": ["和风天气私钥", "和风 JWT 私钥", "天气私钥"],
+    };
     if (Array.isArray(catalog.plugin_config)) {
       for (const item of catalog.plugin_config) {
         if (!item?.path) continue;
         if (item.path === "model.provider_id" || item.path === "model.fallback_provider_id") continue;
-        const aliases = [item.path, item.field, item.description].filter(Boolean);
+        const extraAliases = PLUGIN_CONFIG_EXTRA_ALIASES[item.path] || [];
+        const aliases = [item.path, item.field, item.description, ...extraAliases].filter(Boolean);
         entries.push({
           group: `plugin_config.${item.section || "global"}`,
           groupTitle: "插件全局配置",
@@ -1515,6 +1787,35 @@
           help: item.hint || item.section_hint || "插件全局配置项（AstrBot 插件配置 / 陪伴小屋联动）",
           aliases,
           location: pluginConfigLocation(item),
+        });
+      }
+    }
+
+    /* 2b. Backend performance_tuning catalog (single source of truth when connected). */
+    if (Array.isArray(catalog.performance_tuning)) {
+      for (const item of catalog.performance_tuning) {
+        if (!item?.key) continue;
+        const isStorage = item.target === "storage";
+        const isProfile = item.key === "performance_tuning_profile";
+        const aliases = [
+          ...(Array.isArray(item.aliases) ? item.aliases : []),
+          ...(isProfile ? ["极简", "极简网页模式", "极简模式"] : []),
+          item.key,
+        ].filter(Boolean);
+        entries.push({
+          group: isStorage ? "storage.page" : "tuning.page",
+          groupTitle: isStorage ? "资料与维护" : "性能调优",
+          section: isStorage ? "storage" : "tuning",
+          sectionTitle: isStorage ? "数据库体检与瘦身" : (isProfile ? "性能调优" : "性能高级微调"),
+          field: item.key,
+          label: item.label || item.key,
+          help: item.hint || "",
+          aliases,
+          location: isStorage
+            ? { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace", selector: "[data-db-health-card]" }
+            : isProfile
+              ? { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", selector: "[data-tuning-profiles]" }
+              : { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", tuningField: item.key, selector: `[data-tuning-field="${item.key}"]` },
         });
       }
     }

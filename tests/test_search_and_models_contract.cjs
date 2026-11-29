@@ -1334,3 +1334,38 @@ test("PR-19: iframe focus-scroll, models focusTask, native conditional fallback 
   preventedHome = Boolean(h.window.__preventedHome);
   assert.equal(preventedHome, false, "Plain Home with non-empty search input must not hijack cursor");
 });
+
+test("PR-20: room.editor search/openRoomEditor dispatch and expanded SEARCH_EXTENDED_FIELD_SELECTOR", async () => {
+  const h = createNavAndSearchContext();
+  let roomOpened = 0;
+  h.run(`openRoomEditor = () => { window.__roomOpened = (window.__roomOpened || 0) + 1; };`);
+
+  /* 1. Opening real 布置房间 entry from searchIndex invokes openRoomEditor() */
+  const roomPageEntry = h.run(`searchIndex.find(item => item[0] === "布置房间")`);
+  assert.ok(roomPageEntry, "searchIndex must contain 布置房间 entry");
+  await h.run(`openSearchPage(searchIndex.find(item => item[0] === "布置房间"))`);
+  roomOpened = h.window.__roomOpened;
+  assert.equal(roomOpened, 1, "openSearchPage with 布置房间 entry must invoke openRoomEditor()");
+
+  /* 2. Opening room_house_style setting entry navigates to life/home and opens room editor */
+  await h.run(`openSearchSetting({ entry: { group: "room.editor", section: "layout", field: "room_house_style" }, location: { next: "life", tab: "home", roomEditor: true, root: "#roomEditor", selector: "#roomEditor" } })`);
+  roomOpened = h.window.__roomOpened;
+  assert.equal(roomOpened, 2, "openSearchSetting with roomEditor:true must invoke openRoomEditor()");
+
+  /* 3. SEARCH_EXTENDED_FIELD_SELECTOR includes all newly expanded standalone data-*-field attributes */
+  const selectorStr = h.run("SEARCH_EXTENDED_FIELD_SELECTOR");
+  for (const attr of [
+    "data-balance-field",
+    "data-hw-perception-field",
+    "data-laya-field",
+    "data-laya-decision",
+    "data-qw-field",
+    "data-qw-aw-field",
+    "data-tuning-field",
+    "data-tts-field",
+    "data-img-config-field",
+    "data-output-native-field",
+  ]) {
+    assert.ok(selectorStr.includes(`[${attr}]`), `SEARCH_EXTENDED_FIELD_SELECTOR missing [${attr}]`);
+  }
+});

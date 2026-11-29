@@ -82,6 +82,9 @@ class SearchCatalogUnitTests(unittest.TestCase):
         self.assertEqual(result["models_page_task_count"], 25)
         self.assertEqual(result["frontend"]["native_extension_fields"], 277)
         self.assertEqual(result["frontend"]["learning_subtabs_count"], 8)
+        self.assertGreaterEqual(result["frontend"]["performance_tuning_count"], 13)
+        self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 57)
+        self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1250)
 
 
 class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):

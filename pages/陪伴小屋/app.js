@@ -5562,18 +5562,26 @@ async function saveAllFeatures(){
 function allFeatureRowIsOn(row){
   return row.editable===false?Boolean(row.value):Boolean(allFeaturesState.draft?.[row.name]?.[row.field]);
 }
+let allFeaturePreparedCache=null;
+let allFeatureFilterTimer=0;
 function allFeatureFuzzyFilter(rows,rawQuery){
   const query=String(rawQuery??'').trim();
   if(!query)return rows.map(row=>({row,reason:'',matchedTerms:[]}));
   const engine=window.CompanionSearchEngine;
   if(engine&&typeof engine.prepare==='function'&&typeof engine.search==='function'){
-    const prepared=engine.prepare(rows,{
-      getTitle:r=>r.label,
-      getDesc:r=>r.help,
-      getKey:r=>`${r.field} ${r.key}`,
-      getAliases:r=>[r.groupTitle,r.domain,r.scopeLabel,r.sourceTag].filter(Boolean),
-      getGroup:r=>r.domain||r.groupTitle||'',
-    });
+    const sig=rows.map(r=>`${r.key}\u0001${r.label}`).join('\u0000');
+    let prepared=allFeaturePreparedCache&&allFeaturePreparedCache.engine===engine&&allFeaturePreparedCache.sig===sig
+      ?allFeaturePreparedCache.prepared:null;
+    if(!prepared){
+      prepared=engine.prepare(rows,{
+        getTitle:r=>r.label,
+        getDesc:r=>r.help,
+        getKey:r=>`${r.field} ${r.key}`,
+        getAliases:r=>[r.groupTitle,r.domain,r.scopeLabel,r.sourceTag].filter(Boolean),
+        getGroup:r=>r.domain||r.groupTitle||'',
+      });
+      allFeaturePreparedCache={engine,sig,prepared};
+    }
     return engine.search(prepared,query).map(hit=>({
       row:hit.item,
       reason:hit.reason||'',
@@ -5597,19 +5605,29 @@ function allFeatureHighlight(text,matchedTerms){
   const pattern=new RegExp(`(${terms.map(escRe).join('|')})`,'gi');
   return raw.split(pattern).map((part,idx)=>idx%2?`<mark>${escapeHTML(part)}</mark>`:escapeHTML(part)).join('');
 }
+let allFeatureExtPreparedCache={engine:null,prepared:null};
 function renderAllFeatureExtensionsStrip(rawQuery=''){
   const norm=s=>typeof normalizeSearchText==='function'?normalizeSearchText(s):String(s??'').normalize('NFKC').toLocaleLowerCase();
   const extMeta=new Map((allFeaturesState.extensionsMeta||[]).map(item=>[item.id,item]));
   const query=norm(rawQuery).trim();
+  const engine=window.CompanionSearchEngine;
+  let fuzzyMatchedExtIds=null;
+  if(query&&engine&&typeof engine.prepare==='function'&&typeof engine.search==='function'){
+    if(allFeatureExtPreparedCache.engine!==engine||!allFeatureExtPreparedCache.prepared){
+      allFeatureExtPreparedCache={
+        engine,
+        prepared:engine.prepare(ALL_FEATURE_NATIVE_EXTENSIONS,{getTitle:x=>x.name,getDesc:x=>x.desc,getKey:x=>x.id}),
+      };
+    }
+    fuzzyMatchedExtIds=new Set(engine.search(allFeatureExtPreparedCache.prepared,rawQuery,{limit:ALL_FEATURE_NATIVE_EXTENSIONS.length}).map(h=>h.item.id));
+  }
   const cards=ALL_FEATURE_NATIVE_EXTENSIONS.map(ext=>{
     const meta=extMeta.get(ext.id);
     const boolCount=meta?.bool_count||ext.defaultBoolCount;
     const runtimeExt=window.CompanionProduct?.extension?.(ext.id);
     const statusText=runtimeExt?.state?window.CompanionProduct?.statusLabel?.(runtimeExt.state)||'可配置':'专属面板';
     const matchesQuery=!query||norm(`${ext.name} ${ext.id} ${ext.desc}`).includes(query)
-      ||(window.CompanionSearchEngine?.search?.(
-        window.CompanionSearchEngine.prepare([ext],{getTitle:x=>x.name,getDesc:x=>x.desc,getKey:x=>x.id}),
-        rawQuery).length>0);
+      ||Boolean(fuzzyMatchedExtIds?.has(ext.id));
     if(query&&!matchesQuery)return '';
     return `<button type="button" class="all-feature-ext-card" data-detail="${escapeHTML(ext.detail)}">
       <span class="all-feature-ext-icon" aria-hidden="true">${I(ext.icon)}</span>
@@ -5777,7 +5795,15 @@ function openAllFeatureDetail(group, field=''){
   }
 }
 
+function scheduleAllFeatureFilter(value){
+  if(typeof clearTimeout==='function')clearTimeout(allFeatureFilterTimer);
+  if(typeof setTimeout!=='function'){filterAllFeatures(value);return;}
+  allFeatureFilterTimer=setTimeout(()=>{allFeatureFilterTimer=0;filterAllFeatures(value);},90);
+  allFeatureFilterTimer?.unref?.();
+}
 function filterAllFeatures(value){
+  if(typeof clearTimeout==='function')clearTimeout(allFeatureFilterTimer);
+  allFeatureFilterTimer=0;
   allFeaturesState.query=String(value??'');
   const board=allFeatureBoardGroups();
   const domainNames=[...new Set(board.map(group=>group.domain))];
@@ -6422,6 +6448,7 @@ function openDetailDialog(title,body){
 
 const searchIndex=[
   ['首页与小屋','生活总览、观察与家具能力','house','life','home',{aliases:['首页','小屋','总览']}],
+  ['布置房间','切换小屋场景主题、房屋样式与家具摆放','sofa','life','home',{roomEditor:true,aliases:['房间布置','家具摆放','场景主题','房屋样式','装修小屋','小屋布局']}],
   ['状态与日程','身体与心情状态、生理期、睡眠与日程规划','activity','life','state',{aliases:['角色状态','日程','生理期','能量','健康','心情']}],
   ['日记与生活','日记、睡眠、阅读与作息配置','notebook-pen','life','diary',{aliases:['日记','睡眠','阅读','作息','梦境']}],
   ['生活观察','日记、梦境、生活轨迹、状态与交互影响','scan-eye','home-section','observation',{aliases:['轨迹','观察']}],
@@ -6467,7 +6494,7 @@ const searchIndex=[
   ['每日巡视','每日状态巡视时刻、记录与保留时长','scan-heart','manage','maintenance',{subtab:'patrol',aliases:['巡视','状态巡视']}],
   ['回复诊断','当前会话最近回复的组成、耗时与诊断详情','stethoscope','manage','maintenance',{subtab:'reply-diagnostics',aliases:['消息诊断','回复排障']}],
   ['资料与维护','插件存储空间占用、数据库体检与一键瘦身','database','manage','data',{subtab:'storage',aliases:['存储管理','插件存储','数据清理','数据库瘦身','数据库体检','一键瘦身','VACUUM']}],
-  ['性能调优','五档性能预设（自动/省内存/平衡/高性能/兼容稳妥）与高级微调','gauge','manage','data',{subtab:'tuning',aliases:['性能档位','省内存','低配机','平衡推荐','高性能','兼容稳妥','机械硬盘','HDD','卡顿','防卡顿']}],
+  ['性能调优','五档性能预设（自动/省内存/平衡/高性能/兼容稳妥）与高级微调','gauge','manage','data',{subtab:'tuning',aliases:['性能档位','极简','极简模式','极简网页模式','省内存','低配机','平衡推荐','高性能','兼容稳妥','机械硬盘','HDD','卡顿','防卡顿']}],
   ['备份与还原','创建、校验与还原插件数据备份','archive','manage','data',{subtab:'backup',aliases:['备份','还原','恢复']}],
   ['旧版资料迁入','从旧版数据目录迁入角色与历史资料','folder-input','manage','data',{subtab:'migration',aliases:['迁移','旧版数据']}],
   ['配置导入导出','导出脱敏配置快照或从文件导入','arrow-up-down','manage','data',{subtab:'port',aliases:['导出配置','导入配置']}],
@@ -7006,8 +7033,8 @@ function focusTokenTaskElement(element,{highlight=false}={}){
   if(highlight)applySearchHighlight(element);
   return true;
 }
-const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field]';
-const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','nativeField','perceptionField','field','stateField','guardField','balanceField'];
+const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field],[data-hw-perception-field],[data-output-native-field],[data-output-scene-field],[data-native-wake-field],[data-qw-field],[data-qw-aw-field],[data-tuning-field],[data-model-field],[data-tts-field],[data-img-config-field],[data-laya-field],[data-laya-decision],[data-calendar-field],[data-profile-field]';
+const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','nativeField','perceptionField','field','stateField','guardField','balanceField','hwPerceptionField','outputNativeField','outputSceneField','nativeWakeField','qwField','qwAwField','tuningField','modelField','ttsField','imgConfigField','layaField','layaDecision','calendarField','profileField'];
 function matchSearchField(host,fieldName,fieldAttr=''){
   if(!host||!fieldName)return null;
   const safe=globalThis.CSS?.escape?.(fieldName)||String(fieldName).replace(/["\\]/g,'\\$&');
@@ -7119,6 +7146,7 @@ async function openSearchPage(data){
         document.querySelector(`#contactWorkspace [data-view="${opts.contactView}"]`)?.click();
       }
     }
+    if(opts.roomEditor&&typeof openRoomEditor==='function')openRoomEditor();
   });
   return true;
 }
@@ -7167,6 +7195,13 @@ async function openSearchSetting(result){
     /* 嵌入工作区 iframe（如账号与会话中的陪伴通用模型 / 备用模型）：发消息滚动高亮。 */
     if(location.workspaceFocus){
       product?.focusWorkspace?.(location.workspaceFocus.workspace,location.workspaceFocus.selector,{highlight:true});
+      return;
+    }
+    if(location.roomEditor){
+      if(typeof openRoomEditor==='function')openRoomEditor();
+      if(location.selector){
+        waitAndFocusTarget({root:location.root||'#roomEditor',selector:location.selector,highlight:true},jump);
+      }
       return;
     }
     /* 开始使用快速配置分区（如快速配置 → 模型）。 */
@@ -7733,7 +7768,7 @@ document.addEventListener('paste',event=>{
 });
 document.addEventListener('input',event=>{
   const el=event.target;
-  if(el.dataset.allFeatureFilter!==undefined){if(!event.isComposing)filterAllFeatures(el.value);return;}
+  if(el.dataset.allFeatureFilter!==undefined){if(!event.isComposing)scheduleAllFeatureFilter(el.value);return;}
   /* QQ 空间的草稿只在这里同步进状态：动作结束后整块重画，正文才不会丢。 */
   if(el.dataset.qzoneDraft==='publish'){qzoneState.publishDraft=el.value;qzoneCounts();}
   if(el.dataset.qzoneDraft==='reply'){qzoneState.replyDraft=el.value;qzoneState.replyDraftFor=Number(el.dataset.qzonePost);qzoneCounts();}
