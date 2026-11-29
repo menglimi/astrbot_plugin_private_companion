@@ -35,6 +35,33 @@ MAX_FAMILY_WINDOWS = 512
 _WINDOW_TABLES = ("conversation_native_turns", "conversation_batches")
 
 
+def same_stable_group_scope(left: ScopeRef, right: ScopeRef, *,
+                            left_role=None, right_role=None) -> bool:
+    """Whether two group scopes share the same stable group identity across ``/new`` rotations.
+
+    Mirrors ``ReplyConfigurationOwner._stable_group_target()``: installation,
+    platform, group kind, native group id, bot, account, and stable session id
+    (plus role when supplied) must match; only the ephemeral ``conversation_id``
+    rotated by ``/new`` is ignored.
+    """
+    if (left is None or right is None
+            or left.kind is not ScopeKind.GROUP or right.kind is not ScopeKind.GROUP):
+        return False
+    if (left.installation_id != right.installation_id
+            or left.platform != right.platform
+            or left.native_scope_id != right.native_scope_id
+            or left.bot_id != right.bot_id
+            or left.account_id != right.account_id):
+        return False
+    left_session = left.session_id or left.native_scope_id
+    right_session = right.session_id or right.native_scope_id
+    if left_session != right_session:
+        return False
+    if (left_role is not None or right_role is not None) and left_role != right_role:
+        return False
+    return True
+
+
 def group_identity_scope(scope):
     """The synthetic scope the V1 group expression import wrote under.
 
@@ -84,13 +111,10 @@ def group_scope_keys(runtime, scope, role):
     parameters = (scope.installation_id, scope.platform, scope.bot_id, scope.account_id,
                   scope.native_scope_id, role.subject_id)
     for candidate in _windows(runtime, filter_sql, parameters):
-        if (candidate.scope.kind is not ScopeKind.GROUP
-                or candidate.scope.installation_id != scope.installation_id
-                or candidate.scope.platform != scope.platform
-                or candidate.scope.bot_id != scope.bot_id
-                or candidate.scope.account_id != scope.account_id
-                or candidate.scope.native_scope_id != scope.native_scope_id
-                or candidate.role_binding.role != role):
+        if not same_stable_group_scope(
+            candidate.scope, scope,
+            left_role=candidate.role_binding.role, right_role=role,
+        ):
             continue
         key = digest(candidate.scope)
         if key not in keys:

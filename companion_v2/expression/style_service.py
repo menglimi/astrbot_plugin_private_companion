@@ -652,10 +652,10 @@ class ExpressionStyleService:
     def _active_signal_count(self, context, family_keys=None):
         """Rules this window can inject among the family its owner already holds.
 
-        The family supplies the budget's scope, but only rules this exact window
-        can inject may spend it: a group dialogue rule from a rotated window, or
-        one whose sample approval was withdrawn, is listed by the review page yet
-        can never be injected here.
+        The family supplies the budget's scope, and only rules this conversation
+        can inject may spend it: a rule outside the group's stable scope family,
+        or one whose sample approval was withdrawn, is listed by the review page
+        yet can never be injected here.
         """
         keys = tuple(self._family_keys(context) if family_keys is None else family_keys)
         return active_rule_count(self.runtime, context,
@@ -1214,7 +1214,7 @@ class ExpressionStyleService:
         forms_by_id = rule_details.read_many(self.runtime, [row["signal_id"] for row in all_prior_rows])
         existing_rows = []
         for row in all_prior_rows[:RULE_READ_LIMIT]:
-            if row_usable(context, row, samples=self.samples, at=at):
+            if row_usable(context, row, samples=self.samples, at=at, family_keys=family_keys):
                 existing_rows.append(row)
         existing_rows.sort(key=lambda row: (row["created_at"], row["signal_id"]), reverse=True)
         existing_rules = tuple(
@@ -1714,7 +1714,8 @@ class ExpressionStyleService:
                 existing_rows = []
                 for row in raw_existing_rows:
                     if row["state"] in ("pending", "adopted"):
-                        if row_usable(context, row, samples=self.samples, at=now_commit):
+                        if row_usable(context, row, samples=self.samples, at=now_commit,
+                                      family_keys=family_keys):
                             existing_rows.append(row)
                     else:
                         # Keep rejected/retired rules as suppression priors even if their
