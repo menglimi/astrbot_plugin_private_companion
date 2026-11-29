@@ -7,6 +7,7 @@ from companion_v2.execution.models import TaskError, digest, encode, require, st
 from companion_v2.foundation.refs import ScopeKind, SubjectKind
 from companion_v2.role_work.journal import codec as journal_codec
 from companion_v2.role_work.growth.models import GrowthState
+from companion_v2.sources.dependencies import validation_batch
 from companion_v2.storage.models import OperationState
 
 from .pagination import KINDS, TimelineCursors, terms
@@ -170,8 +171,8 @@ class RoleTimeline:
 
     def validate(self, context, result):
         """Reread the sealed selection, never substitute newer states or new bodies."""
-        with self.runtime.read_snapshot():
-            at = self.tasks.now()
+        at = self.tasks.now()
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
             self.authorize(context, result["included_kinds"], at)
             sources = set()
             for item in result["items"]:

@@ -20,6 +20,7 @@ from companion_v2.identity_policy.models import ResolvedIdentity
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.identity_policy.personas import PersonaDirectory
 from companion_v2.relationships.ledger import PersistentRelationshipMemoryLedger
+from companion_v2.sources.dependencies import validation_batch
 from companion_v2.sources.repositories import SourceRepository
 from companion_v2.storage.runtime import StorageRuntime
 
@@ -209,7 +210,7 @@ class RelationshipMemoryService:
         observed_at: datetime | None = None,
     ) -> Outcome[tuple[RelationshipMemory, ...]]:
         at = self._time(observed_at)
-        with self.runtime.read_snapshot():
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
             authorization = self._authorize(actor, scope=scope,
                 action="relationship.memory.read", observed_at=at)
             if not authorization.is_success:
