@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 import inspect
 import json
 import logging
+import re
 
 from astrbot.api.web import request
 from companion_v2.adapters.astrbot.native import configured_default_persona_id, persona_instruction
@@ -32,7 +33,13 @@ from companion_v2.storage.runtime import StorageOpenError
 from companion_v2.knowledge.catalog import KnowledgeCatalog
 from companion_v2.knowledge.configuration import read_settings as read_knowledge_settings
 from companion_v2.knowledge.retrieval import KnowledgeCandidate, KnowledgeRetriever, query_for_context
-from companion_v2.persona_craft import PersonaSnapshot, PersonaWorkshop
+from companion_v2.persona_craft import (
+    MAX_DRAFT_CHARS,
+    MAX_NOTE_CHARS,
+    MAX_PERSONA_SOURCE_CHARS,
+    PersonaSnapshot,
+    PersonaWorkshop,
+)
 from companion_v2.legacy.data_migration import persona_profile_settings
 from companion_v2.role_profile.configuration import (CONTROL_FIELDS,
     FIELD_LIMITS as ROLE_PROFILE_FIELD_LIMITS, GROUP as ROLE_PROFILE_GROUP,
@@ -63,8 +70,163 @@ from .persona_catalog import available_personas, persona_choices
 
 logger = logging.getLogger(__name__)
 DRAFT_TEXT_TIMEOUT_SECONDS = 180
-MAX_WORKSHOP_BODY_BYTES = 256 * 1024
+MAX_WORKSHOP_BODY_BYTES = 1024 * 1024
 DEFAULT_FALLBACK_MAX_TOKENS = 4096
+MAX_STANDARD_SECTION_CHARS = 10000
+WORLD_KNOWLEDGE_QUERY_MAX_CHARS = 9000
+
+_WK_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+.+|<(?:[A-Za-z_][\w-]*)(?:\s[^>]*)?>|\*\*[^*\n]{1,60}\*\*\s*[:：]?.*)\s*$"
+)
+_WK_PRIORITY_RE = re.compile(
+    r"世界|设定|背景|时代|地点|场景|组织|阵营|法则|规则|能力|魔法|科技|经历|身份|关系|人物|历史|信仰|种族|职业|外貌|习惯|禁忌|边界|lore|world|setting|faction|location|rule|history|identity",
+    re.IGNORECASE,
+)
+_WK_CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+
+
+def _looks_like_dense_tag_dump(text: str) -> bool:
+    """Detect machine-oriented tag lists (e.g. NAI/SD outfit prompt dumps) that add retrieval noise."""
+    stripped = text.strip()
+    if len(stripped) < 120:
+        return False
+    comma_count = stripped.count(",") + stripped.count("，")
+    if comma_count < 8:
+        return False
+    ascii_chars = sum(1 for ch in stripped if ord(ch) < 128)
+    cjk_chars = sum(1 for ch in stripped if "\u3400" <= ch <= "\u9fff")
+    return ascii_chars >= len(stripped) * 0.65 and comma_count / max(1, len(stripped) / 40) >= 1.2 and cjk_chars < len(stripped) * 0.25
+
+
+def _slice_head_tail(text: str, budget: int) -> str:
+    if budget <= 0 or not text:
+        return ""
+    if len(text) <= budget:
+        return text
+    if budget < 40:
+        return text[:budget]
+    head = int(budget * 0.65)
+    tail = budget - head - 3
+    if tail <= 10:
+        return text[:budget]
+    return text[:head].rstrip() + "\n…\n" + text[-tail:].lstrip()
+
+
+def extract_world_knowledge_query_excerpt(
+    persona_text: object,
+    *,
+    max_chars: int = WORLD_KNOWLEDGE_QUERY_MAX_CHARS,
+) -> str:
+    """Build a full-document section-aware query excerpt for long personas instead of raw prefix slicing."""
+    text = str(persona_text or "")
+    if len(text) <= max_chars or max_chars <= 0:
+        return text[:max(0, max_chars)]
+
+    # Strip fenced code blocks from retrieval query noise while preserving prose around them.
+    cleaned = _WK_CODE_FENCE_RE.sub("\n", text)
+    lines = cleaned.splitlines()
+    blocks: list[tuple[str, str]] = []
+    current_heading = ""
+    current_lines: list[str] = []
+
+    def flush_block() -> None:
+        body = "\n".join(line.strip() for line in current_lines if line.strip()).strip()
+        if current_heading or body:
+            blocks.append((current_heading, body))
+
+    for line in lines:
+        if _WK_HEADING_RE.match(line):
+            flush_block()
+            current_heading = line.strip()
+            current_lines = []
+        else:
+            current_lines.append(line)
+    flush_block()
+
+    # If the persona has no explicit headings, split by blank-line paragraphs or uniform windows.
+    if len(blocks) <= 1:
+        paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", cleaned) if part.strip()]
+        if len(paragraphs) > 1:
+            blocks = [("", para) for para in paragraphs]
+        else:
+            step = max(400, len(cleaned) // 12)
+            blocks = [("", cleaned[pos:pos + step].strip()) for pos in range(0, len(cleaned), step) if cleaned[pos:pos + step].strip()]
+
+    parts: list[str] = []
+    used = 0
+
+    def append_part(chunk: str) -> None:
+        nonlocal used
+        chunk = chunk.strip()
+        if not chunk:
+            return
+        sep = 1 if parts else 0
+        remaining = max_chars - used - sep
+        if remaining <= 0:
+            return
+        if len(chunk) > remaining:
+            chunk = chunk[:remaining].rstrip()
+        if chunk:
+            parts.append(chunk)
+            used += sep + len(chunk)
+
+    # 1. Include an outline of every heading across the entire persona so late topics always match.
+    headings = list(dict.fromkeys(h for h, _ in blocks if h))
+    if headings:
+        outline_budget = min(1200, max_chars // 6)
+        outline = " ".join(headings)
+        append_part(outline[:outline_budget])
+
+    # 2. Classify blocks by world-knowledge relevance vs dense machine-tag noise.
+    hi_blocks: list[str] = []
+    mid_blocks: list[str] = []
+    low_blocks: list[str] = []
+    for heading, body in blocks:
+        combined = f"{heading}\n{body}".strip() if heading and body else (heading or body)
+        if not combined:
+            continue
+        if _looks_like_dense_tag_dump(body or combined):
+            low_blocks.append(combined)
+        elif _WK_PRIORITY_RE.search(heading) or _WK_PRIORITY_RE.search(body[:240]):
+            hi_blocks.append(combined)
+        else:
+            mid_blocks.append(combined)
+
+    def sample_tier(tier_blocks: list[str], tier_budget: int) -> None:
+        if not tier_blocks or tier_budget <= 0:
+            return
+        # If there are very many blocks (e.g. dozens of short paragraphs), stride evenly so head+mid+tail are covered.
+        max_blocks = max(1, min(len(tier_blocks), tier_budget // 120))
+        if len(tier_blocks) > max_blocks:
+            indices = sorted({round(i * (len(tier_blocks) - 1) / max(1, max_blocks - 1)) for i in range(max_blocks)})
+            chosen = [tier_blocks[idx] for idx in indices]
+        else:
+            chosen = tier_blocks
+        remaining_budget = tier_budget
+        for idx, block in enumerate(chosen):
+            left_count = len(chosen) - idx
+            share = max(80, remaining_budget // left_count)
+            snippet = _slice_head_tail(block, share)
+            before = used
+            append_part(snippet)
+            remaining_budget = max(0, remaining_budget - (used - before))
+            if used >= max_chars or remaining_budget <= 0:
+                break
+
+    remaining_after_outline = max(0, max_chars - used)
+    if hi_blocks and mid_blocks:
+        hi_budget = int(remaining_after_outline * 0.58)
+        sample_tier(hi_blocks, hi_budget)
+        sample_tier(mid_blocks, max(0, max_chars - used))
+    elif hi_blocks:
+        sample_tier(hi_blocks, remaining_after_outline)
+    elif mid_blocks:
+        sample_tier(mid_blocks, remaining_after_outline)
+
+    if used < max_chars and low_blocks:
+        sample_tier(low_blocks, max_chars - used)
+
+    return "\n".join(parts)[:max_chars]
 
 
 def _is_max_tokens_rejection(error: Exception) -> bool:
@@ -272,7 +434,8 @@ def role_profile_world_knowledge(runtime, session, *, persona_id, persona_text, 
         return []
     query = query_for_context(
         "角色身份 外貌 性格 口吻 习惯 价值观 目标 世界观 时代 法则 能力 地点 组织 "
-        + str(persona_text or "")[:9000] + "\n" + str(supplement or "")[:MAX_SUPPLEMENT_CHARS],
+        + extract_world_knowledge_query_excerpt(persona_text, max_chars=WORLD_KNOWLEDGE_QUERY_MAX_CHARS)
+        + "\n" + str(supplement or "")[:MAX_SUPPLEMENT_CHARS],
         scope=target.scope, role_id=role_id, persona_id=persona_id,
         max_hits=MAX_KNOWLEDGE_ITEMS, max_chars=MAX_KNOWLEDGE_CHARS, max_per_document=3,
     )
@@ -603,6 +766,15 @@ class PersonaWorkshopWebAPI:
                 providers = []
             state["providers"] = providers
             state["default_provider_id"] = default_provider_id
+            state["limits"] = {
+                "source_chars": MAX_PERSONA_SOURCE_CHARS,
+                "draft_chars": MAX_DRAFT_CHARS,
+                "note_chars": MAX_NOTE_CHARS,
+                "section_chars": MAX_STANDARD_SECTION_CHARS,
+                "answer_chars": 4000,
+                "reference_chars": 4000,
+                "body_bytes": MAX_WORKSHOP_BODY_BYTES,
+            }
             return outcome_response(Outcome.success(state))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -636,7 +808,7 @@ class PersonaWorkshopWebAPI:
                 persona_id = persona_id.strip() or None
             original_text = data.get("original_text")
             if original_text is not None and (action != "save" or type(original_text) is not str
-                                              or len(original_text) > 30000):
+                                              or len(original_text) > MAX_PERSONA_SOURCE_CHARS):
                 raise ValueError("invalid source snapshot")
             async with self.controller._control_lock:
                 controller = self.controller
@@ -1224,7 +1396,7 @@ class PersonaWorkshopWebAPI:
                 raise ValueError("invalid persona selection")
             persona_id = raw_persona_id.strip()
             if strength not in {"light", "medium", "deep"} or source_mode not in {"current", "paste"} \
-                    or type(source_text) is not str or len(source_text) > 30000 \
+                    or type(source_text) is not str or len(source_text) > MAX_PERSONA_SOURCE_CHARS \
                     or type(reference_material) is not str or len(reference_material) > 4000 \
                     or (source_mode == "current" and (not persona_id or source_text.strip())) \
                     or (source_mode == "paste" and not source_text.strip()):
@@ -1247,8 +1419,11 @@ class PersonaWorkshopWebAPI:
                     working_source = snapshot.text
                 if not working_source.strip():
                     raise TaskError("host_persona_invalid", "the selected AstrBot persona has no usable prompt")
-                if len(working_source) > 30000:
-                    raise TaskError("persona_standardization_source_too_large", "the selected persona is too large")
+                if len(working_source) > MAX_PERSONA_SOURCE_CHARS:
+                    raise TaskError(
+                        "persona_standardization_source_too_large",
+                        f"the selected persona exceeds {MAX_PERSONA_SOURCE_CHARS} characters",
+                    )
                 owner = getattr(controller, "controller", controller)
                 model_session = owner.session or owner.last_session
                 provider, application = self._text_provider(
@@ -1323,7 +1498,7 @@ class PersonaWorkshopWebAPI:
             if set(data) - {"persona_id", "draft_text", "variation", "provider_id"} \
                     or "draft_text" not in data \
                     or type(data["draft_text"]) is not str or not data["draft_text"].strip() \
-                    or len(data["draft_text"]) > 65536:
+                    or len(data["draft_text"]) > MAX_DRAFT_CHARS:
                 raise ValueError("provide the selected persona and a reviewed draft")
             raw_persona_id = data.get("persona_id", "")
             if raw_persona_id is None:
@@ -1408,7 +1583,7 @@ class PersonaWorkshopWebAPI:
                        "constraint_preference", "selections", "provider_id"}
             if set(data) - allowed or not {"draft_text", "selections"}.issubset(data) \
                     or type(data["draft_text"]) is not str or not data["draft_text"].strip() \
-                    or len(data["draft_text"]) > 65536 or type(data["selections"]) is not list \
+                    or len(data["draft_text"]) > MAX_DRAFT_CHARS or type(data["selections"]) is not list \
                     or len(data["selections"]) > len(PERSONA_TRYOUT_SCENARIOS):
                 raise ValueError("provide the reviewed draft and selected scenario replies")
             raw_persona_id = data.get("persona_id", "")
@@ -1724,7 +1899,7 @@ def parse_persona_standardization_draft(raw_text):
             raise ValueError("standardized sections have an invalid shape")
         mapped_sections = {}
         for raw_key, value in sections.items():
-            if type(raw_key) is not str or type(value) is not str or len(value) > 10000:
+            if type(raw_key) is not str or type(value) is not str or len(value) > MAX_STANDARD_SECTION_CHARS:
                 raise ValueError("standardized sections have an invalid shape")
             canonical_key = raw_key if raw_key in PERSONA_STANDARD_SECTIONS else _SECTION_TITLE_TO_KEY.get(raw_key.strip())
             if canonical_key is None:
@@ -1741,7 +1916,7 @@ def parse_persona_standardization_draft(raw_text):
         if extracted is not None:
             normalized_sections = extracted["sections"]
     if type(text) is not str or not text.strip() \
-            or len(text) > 65536 or type(result.get("notes", [])) is not list \
+            or len(text) > MAX_DRAFT_CHARS or type(result.get("notes", [])) is not list \
             or any(type(note) is not str or len(note) > 1000 for note in result.get("notes", [])):
         raise ValueError("standardized persona draft has an invalid shape")
     draft = {"text": text, "notes": result.get("notes", [])[:30]}

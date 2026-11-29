@@ -22,8 +22,9 @@ import tempfile
 import unittest
 
 from companion_v2.execution.models import TaskError
-from companion_v2.persona_craft import (MAX_NOTE_CHARS, PersonaSnapshot, PersonaWorkshop,
-                                        clean_note, owner_key, version_id)
+from companion_v2.persona_craft import (MAX_DRAFT_CHARS, MAX_NOTE_CHARS, MAX_PERSONA_SAFE_CAP_CHARS,
+                                        MAX_PERSONA_SOURCE_CHARS, PersonaSnapshot, PersonaWorkshop,
+                                        clean_note, clean_source, owner_key, version_id)
 from companion_v2.storage.runtime import StorageRuntime
 
 
@@ -236,6 +237,25 @@ class PayloadTests(PersonaCraftFixture):
         self.assertEqual(owner_key(INSTALLATION, ROLE, "a"), owner_key(INSTALLATION, ROLE, "a"))
         with self.assertRaises(ValueError):
             owner_key("", ROLE, "a")
+
+    def test_unified_persona_source_limit_saves_long_snapshots_without_truncation(self):
+        self.assertEqual(MAX_PERSONA_SOURCE_CHARS, MAX_DRAFT_CHARS)
+        self.assertEqual(MAX_PERSONA_SOURCE_CHARS, 65536)
+        self.assertEqual(MAX_PERSONA_SAFE_CAP_CHARS, 131072)
+        long_original = "和" * 50000 + "  \n"
+        long_draft = "纱" * 55000 + "\t\n"
+        saved = self.workshop.save(
+            snapshot(long_original),
+            text=long_draft,
+            note="长人设保存验证",
+            expected_current="",
+        )["version"]
+        self.assertEqual(saved.original_text, long_original)
+        self.assertEqual(saved.draft_text, long_draft)
+        self.assertEqual(clean_source("甲" * MAX_PERSONA_SOURCE_CHARS), "甲" * MAX_PERSONA_SOURCE_CHARS)
+        with self.assertRaises(TaskError) as caught:
+            clean_source("甲" * (MAX_PERSONA_SOURCE_CHARS + 1))
+        self.assertEqual(caught.exception.code, "persona_draft_invalid")
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 
 from companion_v2.execution.models import TaskError
 from companion_v2.persona_craft.models import (DRAFT_KIND, RESTORE_KIND, PersonaSnapshot,
-                                               clean_expected_current, owner_key)
+                                               clean_expected_current, clean_source, owner_key)
 from companion_v2.persona_craft.repositories import PersonaDraftRepository
 
 
@@ -61,9 +61,7 @@ class PersonaWorkshop:
 
     def save(self, snapshot: PersonaSnapshot, *, text, note, expected_current, original_text=None) -> dict:
         """Append the proposed persona as a new version."""
-        source = snapshot.text if original_text is None else original_text
-        if type(source) is not str or len(source) > 30000:
-            raise TaskError("persona_draft_invalid", "the source snapshot must be text under 30000 characters")
+        source = clean_source(snapshot.text if original_text is None else original_text)
         return self._append(snapshot, text=text, note=note, expected_current=expected_current,
                             kind=DRAFT_KIND, restored_from=None, original_text=source)
 

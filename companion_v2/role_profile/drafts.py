@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 
+from companion_v2.persona_craft.models import MAX_PERSONA_SOURCE_CHARS
+
 from .configuration import CONTROL_FIELDS, FIELD_LIMITS
 
 
-MAX_SOURCE_CHARS = 30000
+MAX_SOURCE_CHARS = MAX_PERSONA_SOURCE_CHARS
 MAX_SUPPLEMENT_CHARS = 4000
 MAX_RESULT_CHARS = 100000
 MAX_FIELD_RESULT_CHARS = 12000

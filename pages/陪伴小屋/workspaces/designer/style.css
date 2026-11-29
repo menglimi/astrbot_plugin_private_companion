@@ -136,6 +136,10 @@ dialog{width:min(540px,calc(100% - 32px));max-height:calc(100% - 32px);overflow:
 .draft-foot{position:sticky;bottom:-1px;z-index:2;margin-top:10px;padding-top:10px;border-top:1px solid var(--line);background:var(--surface)}
 .draft-foot .actions{gap:6px;flex-wrap:wrap;justify-content:flex-end}
 .draft-foot .actions .button.primary{min-width:96px}
+.is-near-limit{color:var(--warn)!important;font-weight:600}
+.is-over-limit{color:var(--danger)!important;font-weight:650}
+.field-limit-hint{margin-top:6px;padding:6px 10px;border:1px solid color-mix(in srgb,var(--danger) 42%,transparent);border-radius:var(--r-sm);background:color-mix(in srgb,var(--danger) 10%,var(--surface));color:var(--danger);font-size:.82em;line-height:1.5}
+textarea[aria-invalid="true"]{border-color:var(--danger);box-shadow:0 0 0 2px color-mix(in srgb,var(--danger) 18%,transparent)}
 
 @media(max-width:1020px){.autosave-sub{display:none}}
 @media(max-width:850px){.workbench{grid-template-columns:minmax(0,1fr)}.messages.has-chat{height:300px}.manuscript textarea{min-height:280px}.stages button{flex:0 0 auto}.stages{justify-content:space-between}.comparison{grid-template-columns:minmax(0,1fr)}.toolbar-left{flex:1 1 100%}.toolbar-actions{width:100%;justify-content:flex-start}}
