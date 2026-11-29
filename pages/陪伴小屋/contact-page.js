@@ -342,7 +342,7 @@ window.CompanionContactPage = (() => {
     enabled:"center", automatic_enabled:"center",
     proactive_intensity_preset:"tier",
   };
-  let root = null, bridge = null, version = 0, data = null, pendingFocus = null;
+  let root = null, bridge = null, version = 0, data = null, pendingFocus = null, pendingView = "";
   /* 联系设置有不少页面内筛选与未保存草稿。路由切换会卸载本页，按安装
      和管理账号在内存保留这些普通字段；令牌不进入缓存，回来后由真实接口
      重新读取。 */
@@ -2822,8 +2822,29 @@ window.CompanionContactPage = (() => {
     requestAnimationFrame(() => locate());
     return true;
   }
+  function selectView(viewId) {
+    if (!viewId || !VIEWS.some(([id]) => id === viewId)) return false;
+    if (!root || !data) {
+      pendingView = viewId;
+      return true;
+    }
+    pendingView = "";
+    if (data.view !== viewId) {
+      switchView(viewId);
+      render();
+      if (viewId === "materials") void loadMaterials();
+      if (viewId === "tests") void loadRecipients();
+    } else {
+      const gateSettingsArea = document.getElementById("contact-gate-settings-area");
+      if (gateSettingsArea) gateSettingsArea.hidden = data.view !== "gates";
+    }
+    return true;
+  }
   function openGateSettingsView() {
-    if (!root || !data) return false;
+    if (!root || !data) {
+      pendingView = "gates";
+      return false;
+    }
     if (data.view !== "gates") { switchView("gates"); render(); }
     return focusGateSettings();
   }
@@ -3240,6 +3261,10 @@ window.CompanionContactPage = (() => {
     }
     /* 页面切换只缓存草稿和筛选，不把旧的网络错误带回新的读取周期。 */
     if (data.error) { data.notice = ""; data.error = false; }
+    if (pendingView && VIEWS.some(([id]) => id === pendingView)) {
+      data.view = pendingView;
+      pendingView = "";
+    }
     const ticket = ++version;
     root.addEventListener("click", clicked);
     root.addEventListener("change", changed);
@@ -3296,7 +3321,7 @@ window.CompanionContactPage = (() => {
   }
   /* `state` 只为测试驱动而暴露：这一页的 data 是模块私有的，
      测试要断言环的几何与阈值时没有别的入口。 */
-  return {mount, unmount, openGateSettingsView, focusField, viewForField,
+  return {mount, unmount, selectView, openGateSettingsView, focusField, viewForField,
     get state() { return {data}; },
     _internals:{minutes, hm, angle, point, curveOf, curveText, tierOf, arc, quietSpan}};
 })();

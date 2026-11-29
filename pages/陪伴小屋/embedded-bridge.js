@@ -86,6 +86,16 @@
         const reduced=window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
           ||["low","off"].includes(document.documentElement?.dataset?.motion);
         node.scrollIntoView?.({behavior:reduced?"instant":"smooth",block:"center"});
+        const rect=(target||node).getBoundingClientRect?.();
+        if(rect&&Number.isFinite(rect.top)){
+          const scrollY=Number.isFinite(window.scrollY)?window.scrollY:0;
+          send({
+            kind:"focus-scroll",
+            top:rect.top+scrollY,
+            height:Number.isFinite(rect.height)?rect.height:0,
+            reduced:Boolean(reduced),
+          });
+        }
         if(node.matches?.("button,input,select,textarea,a"))node.focus?.({preventScroll:true});
         else if(typeof node.focus==="function"){
           if(!node.hasAttribute?.("tabindex"))node.tabIndex=-1;

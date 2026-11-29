@@ -1400,6 +1400,44 @@ window.CompanionProduct = (() => {
     workspaceFrames.set(owner,context);
     startWorkspace(owner,context);
   });
+  function findWorkspaceScrollContainer(el) {
+    for (let parent = el?.parentElement; parent; parent = parent.parentElement) {
+      if (parent === document.body || parent === document.documentElement) break;
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(parent) : null;
+      const overflowY = style?.overflowY || "";
+      if ((overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay")
+          && (parent.scrollHeight || 0) > (parent.clientHeight || 0) + 2) {
+        return parent;
+      }
+    }
+    return null;
+  }
+  function scrollWorkspaceOffsetIntoView(owner, offsetTop, targetHeight, reduced) {
+    if (!owner || !Number.isFinite(offsetTop)) return false;
+    const frameRect = owner.getBoundingClientRect?.();
+    if (!frameRect || !Number.isFinite(frameRect.top)) return false;
+    const h = Number.isFinite(targetHeight) ? Math.max(0, targetHeight) : 0;
+    const behavior = reduced ? "instant" : "smooth";
+    const container = findWorkspaceScrollContainer(owner);
+    if (container && typeof container.getBoundingClientRect === "function") {
+      const containerRect = container.getBoundingClientRect();
+      const desiredTop = Math.max(
+        0,
+        (container.scrollTop || 0) + (frameRect.top - containerRect.top) + offsetTop - Math.max(0, (containerRect.height - h) / 2),
+      );
+      if (typeof container.scrollTo === "function") container.scrollTo({top: desiredTop, behavior});
+      else container.scrollTop = desiredTop;
+      return true;
+    }
+    const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 800;
+    const pageScrollY = Number.isFinite(window.scrollY) ? window.scrollY : (document.documentElement?.scrollTop || 0);
+    const desiredY = Math.max(0, pageScrollY + frameRect.top + offsetTop - Math.max(0, (viewportHeight - h) / 2));
+    if (typeof window.scrollTo === "function") {
+      window.scrollTo({top: desiredY, behavior});
+      return true;
+    }
+    return false;
+  }
   window.addEventListener("message",async event=>{
     const message=event.data;
     if(message?.channel!=="companion-workspace")return;
@@ -1435,6 +1473,16 @@ window.CompanionProduct = (() => {
       return;
     }
     if(message.kind==="resize"){if(Number.isFinite(message.height)&&message.height>0)owner.style.height=Math.max(420,Math.min(16000,Math.ceil(message.height)+16))+"px";return;}
+    if(message.kind==="focus-scroll"){
+      const reduced=Boolean(
+        message.reduced
+        || document.body?.classList?.contains?.("reduce-motion")
+        || ["low","off"].includes(document.documentElement?.dataset?.motion)
+        || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+      );
+      scrollWorkspaceOffsetIntoView(owner,Number(message.top),Number(message.height),reduced);
+      return;
+    }
     /* 工作区是 opaque origin 的 sandbox iframe，开不出能盖住插件视口的模态层；
        确认由宿主这一层代开，工作区只等结论。没有 CompanionConfirm 时回
        unavailable，工作区据此退回自己的内联确认框。 */

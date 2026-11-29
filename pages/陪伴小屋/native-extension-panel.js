@@ -128,11 +128,22 @@ window.CompanionNativeExtensionPanel = (() => {
       this.mobileTokenNotice = "";
       this.mobileOpen = new Set(["gateway", "pairing"]);
       this.group = ""; this.query = ""; this.record = null; this.fields = [];
+      this.composing = false; this.searchTimer = null; this.preparedSearch = null;
       /* 只挂一组时（手机连接页复用现实触及的 mobile 分组），不显示分组栏，
          否则同一份设置会出现两条导航。 */
       this.onlyGroup = typeof options?.onlyGroup === "string" ? options.onlyGroup : "";
       this.click = event => this.onClick(event);
       this.input = event => this.onInput(event);
+      this.keydown = event => this.onKeydown(event);
+      this.compositionStart = event => {
+        if (event.target?.hasAttribute?.("data-native-search")) this.composing = true;
+      };
+      this.compositionEnd = event => {
+        if (!event.target?.hasAttribute?.("data-native-search")) return;
+        this.composing = false;
+        this.query = event.target.value;
+        this.flushSearchFilter();
+      };
       this.toggle = event => {
         const section = event.target.closest?.("[data-mobile-config-section]");
         if (!section) return;
@@ -143,6 +154,9 @@ window.CompanionNativeExtensionPanel = (() => {
       root.addEventListener("click", this.click);
       root.addEventListener("input", this.input);
       root.addEventListener("change", this.input);
+      root.addEventListener("keydown", this.keydown);
+      root.addEventListener("compositionstart", this.compositionStart);
+      root.addEventListener("compositionend", this.compositionEnd);
       root.addEventListener("toggle", this.toggle, true);
       root.addEventListener("submit", this.submit);
       this.load();
@@ -152,9 +166,13 @@ window.CompanionNativeExtensionPanel = (() => {
       this.alive = false; this.ticket++;
       this.management?.stop();
       clearTimeout(this.statusTimer); this.statusTimer = null;
+      clearTimeout(this.searchTimer); this.searchTimer = null;
       this.root.removeEventListener("click", this.click);
       this.root.removeEventListener("input", this.input);
       this.root.removeEventListener("change", this.input);
+      this.root.removeEventListener("keydown", this.keydown);
+      this.root.removeEventListener("compositionstart", this.compositionStart);
+      this.root.removeEventListener("compositionend", this.compositionEnd);
       this.root.removeEventListener("toggle", this.toggle, true);
       this.root.removeEventListener("submit", this.submit);
     }
@@ -215,7 +233,7 @@ window.CompanionNativeExtensionPanel = (() => {
     }
     render() {
       this.management?.stop();
-      this.fields = []; this.instance = ++instance;
+      this.fields = []; this.preparedSearch = null; this.instance = ++instance;
       this.groups = groupsFor(this.name, this.record.schema);
       if (this.onlyGroup) this.groups = this.groups.filter(group => group.id === this.onlyGroup);
       else if (this.name === "reality") this.groups = this.groups.filter(group => group.id !== "mobile");
@@ -280,11 +298,51 @@ window.CompanionNativeExtensionPanel = (() => {
         this.applyFieldFocus(targetField);
       }
     }
-    applyFieldFocus(fieldPath) {
-      if (!fieldPath || !this.root) return false;
-      const safe = globalThis.CSS?.escape?.(fieldPath) || String(fieldPath).replace(/["\\]/g, "\\$&");
-      const row = this.root.querySelector(`[data-field="${safe}"]`);
-      if (!row) return false;
+    resolveConditionalParent(fieldPath) {
+      const schema = this.record?.schema;
+      if (!schema || typeof schema !== "object" || !fieldPath) return null;
+      const parts = String(fieldPath).split(".").filter(Boolean);
+      if (!parts.length) return null;
+      let schemaCursor = schema;
+      let valueCursor = this.draft || this.record?.settings || {};
+      const prefix = [];
+      let firstBlocker = null;
+      let targetNode = null;
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
+        const node = schemaCursor?.[part];
+        if (!node || typeof node !== "object") break;
+        if (i === parts.length - 1) targetNode = node;
+        if (!firstBlocker && node.condition && !conditionMet(node.condition, valueCursor)) {
+          for (const [condKey, expected] of Object.entries(node.condition)) {
+            if (valueCursor?.[condKey] !== expected) {
+              const condNode = schemaCursor?.[condKey];
+              firstBlocker = {
+                parentPath: [...prefix, condKey].join("."),
+                parentLabel: condNode ? label(condNode, condKey) : condKey,
+                expected,
+              };
+              break;
+            }
+          }
+        }
+        if (node.type === "object" && node.items && typeof node.items === "object") {
+          prefix.push(part);
+          schemaCursor = node.items;
+          valueCursor = valueCursor?.[part] || {};
+        } else {
+          break;
+        }
+      }
+      if (!firstBlocker) return null;
+      const leafKey = parts[parts.length - 1];
+      return {
+        ...firstBlocker,
+        targetLabel: targetNode ? label(targetNode, leafKey) : leafKey,
+      };
+    }
+    focusRowElement(row) {
+      if (!row || !this.root) return false;
       const groupPanel = row.closest?.("[data-native-group-panel]");
       if (groupPanel?.dataset?.nativeGroupPanel) {
         this.group = groupPanel.dataset.nativeGroupPanel;
@@ -305,12 +363,56 @@ window.CompanionNativeExtensionPanel = (() => {
       const focusable = row.querySelector?.("input, select, textarea, button");
       const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
         || ["low", "off"].includes(document.documentElement?.dataset?.motion);
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         row.scrollIntoView?.({behavior: reduced ? "instant" : "smooth", block: "center"});
         focusable?.focus?.({preventScroll: true});
         window.CompanionSearchHighlight?.(row);
       }, 40);
+      timer?.unref?.();
       return true;
+    }
+    applyFieldFocus(fieldPath) {
+      if (!fieldPath || !this.root) return false;
+      if (this.query) {
+        clearTimeout(this.searchTimer);
+        this.searchTimer = null;
+        this.query = "";
+        const searchInput = this.root.querySelector("[data-native-search]");
+        if (searchInput) searchInput.value = "";
+        this.filter();
+      }
+      const queryRow = pathStr => {
+        const safe = globalThis.CSS?.escape?.(pathStr) || String(pathStr).replace(/["\\]/g, "\\$&");
+        return this.root.querySelector(`[data-field="${safe}"]`);
+      };
+      const row = queryRow(fieldPath);
+      if (row) return this.focusRowElement(row);
+      /* 条件字段在父开关关闭时未渲染：回溯条件链，定位到依赖开关并给出明确引导提示。 */
+      let cursor = fieldPath;
+      let targetLabel = "";
+      let blocker = null;
+      for (let depth = 0; depth < 6; depth += 1) {
+        const resolved = this.resolveConditionalParent(cursor);
+        if (!resolved?.parentPath || resolved.parentPath === cursor) break;
+        if (!targetLabel) targetLabel = resolved.targetLabel;
+        blocker = resolved;
+        const parentRow = queryRow(resolved.parentPath);
+        if (parentRow) {
+          this.focusRowElement(parentRow);
+          const hint = `请先开启「${resolved.parentLabel}」后即可编辑「${targetLabel || fieldPath}」。`;
+          this.notice(hint);
+          window.CompanionToast?.(hint);
+          return true;
+        }
+        cursor = resolved.parentPath;
+      }
+      if (blocker) {
+        const hint = `请先开启「${blocker.parentLabel}」后即可编辑「${targetLabel || fieldPath}」。`;
+        this.notice(hint);
+        window.CompanionToast?.(hint);
+        return true;
+      }
+      return false;
     }
     mobileConfiguration(key, field, value, parent) {
       const groups = mobileSettingGroups(field);
@@ -742,8 +844,41 @@ window.CompanionNativeExtensionPanel = (() => {
         if (notice) notice.textContent = "令牌已选中，请复制后粘贴到 Android 配对页面。";
       }
     }
+    onKeydown(event) {
+      if (!event.target?.hasAttribute?.("data-native-search")) return;
+      if (event.isComposing || event.keyCode === 229 || this.composing) return;
+      if (event.key === "Enter") {
+        event.preventDefault();
+        this.query = event.target.value;
+        this.flushSearchFilter();
+      } else if (event.key === "Escape" && event.target.value) {
+        event.preventDefault();
+        event.stopPropagation?.();
+        event.target.value = "";
+        this.query = "";
+        this.flushSearchFilter();
+      }
+    }
+    scheduleSearchFilter() {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = setTimeout(() => {
+        this.searchTimer = null;
+        this.filter();
+      }, 120);
+      this.searchTimer?.unref?.();
+    }
+    flushSearchFilter() {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = null;
+      this.filter();
+    }
     onInput(event) {
-      if (event.target.hasAttribute?.("data-native-search")) { this.query = event.target.value; this.filter(); return; }
+      if (event.target.hasAttribute?.("data-native-search")) {
+        this.query = event.target.value;
+        if (event.isComposing || this.composing) return;
+        this.scheduleSearchFilter();
+        return;
+      }
       if (event.target.hasAttribute?.("data-native-field")) {
         const item = this.fields[Number(event.target.dataset.nativeField)];
         if (item?.field?.type === "bool" && this.onlyGroup === "mobile") {
@@ -773,21 +908,59 @@ window.CompanionNativeExtensionPanel = (() => {
         this.notice(this.dirty ? "修改尚未保存。" : "");
       }
     }
+    ensurePreparedSearch() {
+      if (this.preparedSearch) return this.preparedSearch;
+      const engine = window.CompanionSearchEngine;
+      if (!engine || typeof engine.prepare !== "function" || typeof engine.search !== "function") return null;
+      const records = [];
+      for (const panel of this.root.querySelectorAll("[data-native-group-panel]")) {
+        const groupId = panel.dataset.nativeGroupPanel || "";
+        const groupTitle = this.groups.find(item => item.id === groupId)?.title || groupId;
+        for (const row of panel.querySelectorAll("[data-native-field-label]")) {
+          const section = row.closest?.("[data-mobile-config-section]");
+          const sectionTitle = section?.querySelector?.("summary")?.textContent?.trim?.() || "";
+          records.push({
+            row,
+            title: row.dataset?.nativeFieldLabel || "",
+            key: row.dataset?.field || "",
+            group: `${groupTitle} ${sectionTitle}`.trim(),
+            desc: row.textContent || "",
+          });
+        }
+      }
+      this.preparedSearch = engine.prepare(records, {
+        getTitle: r => r.title,
+        getKey: r => r.key,
+        getGroup: r => r.group,
+        getDesc: r => r.desc,
+      });
+      return this.preparedSearch;
+    }
     filter() {
       const clearButton = this.root.querySelector("[data-mobile-search-clear]");
       if (clearButton) clearButton.hidden = !this.query.trim();
-      const query = this.query.trim().toLocaleLowerCase(), matched = [];
+      const rawQuery = this.query.trim();
+      const query = rawQuery.toLocaleLowerCase(), matched = [];
+      const engine = window.CompanionSearchEngine;
+      let engineMatchedRows = null;
+      if (rawQuery && engine && typeof engine.search === "function") {
+        const prepared = this.ensurePreparedSearch();
+        if (prepared) {
+          engineMatchedRows = new Set(engine.search(prepared, rawQuery).map(hit => hit.item.row));
+        }
+      }
       for (const panel of this.root.querySelectorAll("[data-native-group-panel]")) {
         const group = this.groups.find(item => item.id === panel.dataset.nativeGroupPanel);
-        const groupMatch = group.title.toLocaleLowerCase().includes(query);
+        const groupMatch = Boolean(group && group.title.toLocaleLowerCase().includes(query));
         const sections = [...panel.querySelectorAll("[data-mobile-config-section]")];
         let count = 0;
         for (const row of panel.querySelectorAll("[data-native-field-label]")) {
-          const section = row.closest("[data-mobile-config-section]");
+          const section = row.closest?.("[data-mobile-config-section]");
           const sectionMatch = Boolean(query && section
-            && section.querySelector("summary")?.textContent.toLocaleLowerCase().includes(query));
-          const match = !query || groupMatch || sectionMatch
-            || row.textContent.toLocaleLowerCase().includes(query);
+            && section.querySelector?.("summary")?.textContent.toLocaleLowerCase().includes(query));
+          const keyMatch = Boolean(query && (row.dataset?.field || "").toLocaleLowerCase().includes(query));
+          const match = !query || groupMatch || sectionMatch || keyMatch
+            || (engineMatchedRows ? engineMatchedRows.has(row) : row.textContent.toLocaleLowerCase().includes(query));
           row.hidden = !match;
           if (match) {
             count++;

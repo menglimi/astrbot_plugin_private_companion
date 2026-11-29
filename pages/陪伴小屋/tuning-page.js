@@ -25,9 +25,38 @@ window.CompanionTuningPage = (() => {
     };
   }
 
+  let highlightTimer = null;
+  function clearHighlightTimer() {
+    if (highlightTimer) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
+  }
+  function prefersReducedMotion() {
+    return Boolean(
+      document.body?.classList?.contains?.("reduce-motion")
+      || ["low", "off"].includes(document.documentElement?.dataset?.motion)
+      || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+    );
+  }
+  function scheduleHighlightCleanup(validKey) {
+    clearHighlightTimer();
+    highlightTimer = setTimeout(() => {
+      highlightTimer = null;
+      if (state.highlightField === validKey) state.highlightField = "";
+      if (typeof root?.querySelectorAll === "function") {
+        for (const el of root.querySelectorAll("[data-tuning-field].is-highlighted")) {
+          el.classList?.remove?.("is-highlighted");
+        }
+      }
+    }, 2400);
+    highlightTimer?.unref?.();
+  }
+
   function live(ticket) { return ticket === version && root?.isConnected; }
   function stop() {
     version += 1;
+    clearHighlightTimer();
     if (listenerAbort) {
       try { listenerAbort.abort(); } catch {}
       listenerAbort = null;
@@ -499,8 +528,9 @@ window.CompanionTuningPage = (() => {
     if (!validKey || !root?.querySelector) return;
     const target = root.querySelector(`[data-tuning-field="${validKey}"]`);
     if (target) {
-      target.scrollIntoView?.({behavior: "smooth", block: "center"});
+      target.scrollIntoView?.({behavior: prefersReducedMotion() ? "instant" : "smooth", block: "center"});
       target.querySelector?.("input, button")?.focus?.({preventScroll: true});
+      scheduleHighlightCleanup(validKey);
     }
   }
 
