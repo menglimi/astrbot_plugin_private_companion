@@ -43,6 +43,9 @@ class SearchIndex:
     """
 
     FORMAT = 3  # Disposable cache layout; unrelated to the authoritative schema.
+    # Short bounded busy timeout absorbs transient WAL commit overlaps without
+    # ever stalling the synchronous host loop for seconds.
+    BUSY_TIMEOUT_SECONDS = 0.1
 
     def __init__(self, data_root, *, profile=None):
         self.path = data_root / "memory-search.sqlite3"
@@ -113,13 +116,13 @@ class SearchIndex:
             db.execute(f"PRAGMA user_version = {self.FORMAT}")
 
     def _connect(self):
-        # This cache is optional recall. Waiting here would hold the synchronous
-        # host loop (and the caller's authoritative transaction) for seconds.
+        # This cache is optional recall. A short busy timeout rides out brief
+        # WAL write overlaps while never holding the host loop for seconds.
         target = str(self.path)
         if target == ":memory:":
-            db = sqlite3.connect(target, timeout=0)
+            db = sqlite3.connect(target, timeout=self.BUSY_TIMEOUT_SECONDS)
         else:
-            db = sqlite3.connect(file_uri(self.path), timeout=0, uri=True)
+            db = sqlite3.connect(file_uri(self.path), timeout=self.BUSY_TIMEOUT_SECONDS, uri=True)
         db.row_factory = sqlite3.Row
         apply_sidecar_pragmas(
             db,
