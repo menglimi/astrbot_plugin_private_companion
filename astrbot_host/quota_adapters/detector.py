@@ -55,6 +55,8 @@ class DetectionResult:
     display_type: str = ""
     symbol: str = ""
     quota_per_unit: float = 0.0
+    custom_exchange_rate: float | None = None
+    site_price: float | None = None
     requires_user_id: bool = False
     user_id_header: str = "New-Api-User"
     turnstile_enabled: bool = False
@@ -73,6 +75,8 @@ class DetectionResult:
             "display_type": self.display_type,
             "symbol": self.symbol,
             "quota_per_unit": self.quota_per_unit,
+            "custom_exchange_rate": self.custom_exchange_rate,
+            "site_price": self.site_price,
             "requires_user_id": self.requires_user_id,
             "user_id_header": self.user_id_header,
             "turnstile_enabled": self.turnstile_enabled,
@@ -207,6 +211,8 @@ async def detect_station(
                     display_type=display_type,
                     symbol=symbol,
                     quota_per_unit=per_unit,
+                    custom_exchange_rate=params.custom_rate if display_type == "CREDIT" else None,
+                    site_price=params.site_price,
                     requires_user_id=requires_uid,
                     user_id_header=uid_header or "New-Api-User",
                     turnstile_enabled=turnstile,
