@@ -10,16 +10,27 @@
 .perception-config-nav button:focus-visible{outline:2px solid var(--t-accent);outline-offset:2px}
 .perception-config-page{min-width:0;scroll-margin-top:72px}
 .perception-config-page[hidden]{display:none}
-.perception-config-page-heading{display:flex;align-items:baseline;gap:var(--sp-2);margin:0 0 var(--sp-3);padding:0 0 var(--sp-3);border-bottom:1px solid var(--t-line)}
+.perception-config-page-heading{display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--sp-2);margin:0 0 var(--sp-3);padding:0 0 var(--sp-3);border-bottom:1px solid var(--t-line)}
 .perception-config-page-heading span{color:var(--t-accent);font-size:var(--fs-body);font-weight:700;font-variant-numeric:tabular-nums}
 .perception-config-page-heading h2{margin:0;color:var(--t-text-strong);font-size:var(--fs-title);line-height:1.35}
+.perception-jump-pills{display:inline-flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1);margin-left:auto}
+.perception-jump-pill{display:inline-flex;align-items:center;min-height:30px;padding:var(--sp-1) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface-soft);color:var(--t-text-soft);font:inherit;font-size:var(--fs-micro);font-weight:550;white-space:nowrap;cursor:pointer;transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease,color var(--dur-fast) ease}
+.perception-jump-pill:hover{border-color:var(--t-accent);background:var(--t-accent-quiet);color:var(--t-accent-ink)}
+.perception-jump-pill:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
+.perception-config-workspace.is-single-item .perception-jump-pills{display:none}
+.perception-config-workspace.is-single-item .perception-config-page-heading{display:none}
+.perception-config-workspace.is-single-item .perception-subpanel>summary{background:color-mix(in srgb,var(--t-surface-soft) 78%,var(--t-surface));border-bottom:1px solid var(--t-line)}
+.perception-config-workspace.is-single-item .perception-settings-heading{padding-bottom:var(--sp-3);margin-bottom:var(--sp-3);border-bottom:1px solid var(--t-line)}
+.perception-config-workspace.is-single-item .perception-settings-heading h4{color:var(--t-text-faint);font-size:var(--fs-tiny);font-weight:600;letter-spacing:.03em}
 .perception-config-workspace.is-single-item .perception-config-grid{grid-template-columns:minmax(0,1fr)}
+.perception-config-workspace.is-single-item .perception-config-col:not(:has(> .perception-subpanel:not([hidden]), > .perception-config-zone:not([hidden]) > .perception-subpanel:not([hidden]))){display:none}
 .perception-config-workspace.is-single-item .perception-config-grid .perception-subpanel{grid-column:1/-1!important;grid-row:auto!important}
 .perception-config-workspace.is-single-item .perception-config-page{width:100%}
 .perception-config-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:var(--sp-3);min-width:0}
+.perception-config-col{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
 .perception-config-zone{display:contents}
 .perception-config-zone[hidden]{display:none}
-.perception-subpanel{min-width:0;margin:0;overflow:clip;border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface);box-shadow:var(--t-shadow)}
+.perception-subpanel{min-width:0;margin:0;overflow:clip;border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface);box-shadow:var(--t-shadow);scroll-margin-top:calc(var(--sp-8) + var(--sp-4))}
 .perception-subpanel[hidden]{display:none}
 .perception-subpanel>summary{grid-template-columns:minmax(0,1fr) 18px;min-height:48px;padding:var(--sp-3) var(--sp-4);color:var(--t-text-strong)}
 .perception-subpanel>summary>svg:last-child{color:var(--t-text-faint)}
@@ -28,19 +39,15 @@
 .perception-subpanel>summary small{display:none}
 .perception-subpanel[open]>summary{background:var(--t-surface-soft)}
 .perception-subpanel-body{padding:var(--sp-3) var(--sp-4) var(--sp-4);animation:none}
-.perception-config-grid-environment #perception-detail-place{grid-column:1;grid-row:1 / span 2}
-.perception-config-grid-environment #perception-detail-calendar{grid-column:2;grid-row:1}
-.perception-config-grid-environment #perception-detail-important-days{grid-column:2;grid-row:2}
-.perception-config-grid-models #perception-detail-context{grid-column:1;grid-row:1}
-.perception-config-grid-models #perception-detail-model-route{grid-column:2;grid-row:1}
-.perception-config-grid-models #perception-detail-injection{grid-column:1 / -1;grid-row:2}
+/* 02 模型能力采用全宽纵向大卡，彻底消除高卡与短卡并列造成的底部空白洞；内部参数 2 列均衡分布 */
+.perception-config-grid-models{grid-template-columns:minmax(0,1fr)}
+.perception-config-grid-models #perception-detail-context,
+.perception-config-grid-models #perception-detail-model-route,
+.perception-config-grid-models #perception-detail-injection{grid-column:1 / -1;grid-row:auto}
+.perception-config-grid-models #nativeModelWorkspace .perception-setting:has(textarea){grid-column:1 / -1}
 .perception-config-grid .perception-config-zone-wide>.perception-subpanel,.perception-config-grid #perception-detail-health{grid-column:1 / -1}
 .perception-config-grid-reality #perception-detail-device-access{grid-column:1;grid-row:1}
 .perception-config-grid-reality #perception-detail-providers{grid-column:2;grid-row:1}
-.perception-config-grid-external #perception-detail-external{grid-column:1;grid-row:1}
-.perception-config-grid-external #perception-detail-balance-source{grid-column:2;grid-row:1}
-.perception-config-grid-external #perception-detail-balance{grid-column:2;grid-row:2}
-.perception-config-grid-external #perception-detail-recalls{grid-column:1;grid-row:2 / span 2}
 .perception-config-grid .perception-scope{margin-top:var(--sp-2)}
 .perception-config-grid .perception-settings-heading{margin-bottom:var(--sp-2)}
 .perception-config-grid .perception-settings-disclosure{margin:0;border:0;border-radius:0;background:transparent}
@@ -61,34 +68,14 @@
 @container perception-workspace (max-width:780px){
   .perception-config-nav{grid-template-columns:repeat(auto-fit,minmax(min(130px,100%),1fr))}
   .perception-config-grid{grid-template-columns:minmax(0,1fr)}
-  .perception-config-grid-environment #perception-detail-place,
-  .perception-config-grid-environment #perception-detail-calendar,
-  .perception-config-grid-environment #perception-detail-important-days,
-  .perception-config-grid-models #perception-detail-context,
-  .perception-config-grid-models #perception-detail-model-route,
-  .perception-config-grid-models #perception-detail-injection,
   .perception-config-grid-reality #perception-detail-device-access,
   .perception-config-grid-reality #perception-detail-providers,
-  .perception-config-grid-external #perception-detail-external,
-  .perception-config-grid-external #perception-detail-balance-source,
-  .perception-config-grid-external #perception-detail-balance,
-  .perception-config-grid-external #perception-detail-recalls,
   .perception-config-grid #perception-detail-health{grid-column:1;grid-row:auto}
 }
 @media(max-width:850px){
   .perception-config-grid{grid-template-columns:minmax(0,1fr)}
-  .perception-config-grid-environment #perception-detail-place,
-  .perception-config-grid-environment #perception-detail-calendar,
-  .perception-config-grid-environment #perception-detail-important-days,
-  .perception-config-grid-models #perception-detail-context,
-  .perception-config-grid-models #perception-detail-model-route,
-  .perception-config-grid-models #perception-detail-injection,
   .perception-config-grid-reality #perception-detail-device-access,
   .perception-config-grid-reality #perception-detail-providers,
-  .perception-config-grid-external #perception-detail-external,
-  .perception-config-grid-external #perception-detail-balance-source,
-  .perception-config-grid-external #perception-detail-balance,
-  .perception-config-grid-external #perception-detail-recalls,
   .perception-config-grid #perception-detail-health{grid-column:1;grid-row:auto}
 }
 @media(max-width:560px){
@@ -98,11 +85,12 @@
   .perception-config-grid .button.small{min-height:44px}
   .perception-config-page-heading{margin-bottom:var(--sp-2);padding-bottom:var(--sp-2)}
   .perception-config-page-heading h2{font-size:var(--fs-lead)}
+  .perception-jump-pills{margin-left:0;width:100%}
   .perception-subpanel>summary{padding-inline:var(--sp-3)}
   .perception-subpanel-body{padding-inline:var(--sp-3)}
 }
-@media(prefers-reduced-motion:reduce){.perception-config-nav button{transition:none}}
-:root[data-motion="off"] .perception-config-nav button{transition:none}
+@media(prefers-reduced-motion:reduce){.perception-config-nav button,.perception-jump-pill{transition:none}}
+:root[data-motion="off"] .perception-config-nav button,:root[data-motion="off"] .perception-jump-pill{transition:none}
 
 /* 现实触及：竖列分组导航 + 单列内容。
    这一页原来把授权、屏幕解读、设备与米家全部叠在两条折叠块里，越往下越难找；
@@ -115,8 +103,8 @@
 .reality-config-rail button.active{background:var(--t-accent-quiet);color:var(--t-accent-ink);font-weight:650}
 .reality-config-rail button:focus-visible{outline:2px solid var(--t-accent);outline-offset:2px}
 .reality-config-panes{display:grid;gap:var(--sp-3);min-width:0}
-.reality-config-pane{min-width:0}
-.reality-config-pane[hidden]{display:none}
+.reality-config-pane{display:grid;gap:var(--sp-3);align-content:start;min-width:0}
+.reality-config-pane[hidden]{display:none!important}
 @container perception-workspace (max-width:960px){
   .reality-config-shell{grid-template-columns:minmax(0,1fr)}
   .reality-config-rail{position:static;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);overflow-x:auto}
@@ -159,7 +147,7 @@
 .hw-health-summary{border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);padding:var(--sp-3);display:grid;gap:var(--sp-2)}
 .hw-health-summary-head{display:flex;justify-content:space-between;gap:var(--sp-3);align-items:baseline;color:var(--t-text-strong)}
 .hw-health-summary-head span{font-size:var(--fs-micro);color:var(--t-text-faint)}
-.hw-health-summary pre{margin:0;max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-word;border-radius:var(--r-xs);border:1px solid var(--t-line);background:var(--t-surface);color:var(--t-text);padding:var(--sp-3);font-family:var(--numeric-font);font-size:var(--fs-micro);line-height:1.65}
+.hw-health-summary pre{margin:0;max-height:clamp(360px,50vh,560px);overflow:auto;overscroll-behavior:auto;white-space:pre-wrap;word-break:break-word;border-radius:var(--r-xs);border:1px solid var(--t-line);background:var(--t-surface);color:var(--t-text);padding:var(--sp-3);font-family:var(--numeric-font);font-size:var(--fs-micro);line-height:1.65}
 .hw-health-note{font-size:var(--fs-tiny);color:var(--t-text-soft);line-height:1.65}
 .hw-health-switches{display:flex;flex-wrap:wrap;gap:var(--sp-3) var(--sp-4);align-items:center;padding:var(--sp-3) var(--sp-4);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft)}
 .hw-health-switches>div{flex:1 1 280px;min-width:0}

@@ -357,6 +357,9 @@
 .image-materials-record.is-withdrawn{opacity:.55}
 .image-materials-record.is-daily{border-color:var(--t-ok);background:var(--t-ok-quiet)}
 .image-materials-record-action .danger,.image-materials-gallery-actions .danger{color:var(--t-risk-ink)}
+@container output-page (min-width:961px){
+  .output-page[data-output-tab-active="visual"] .output-showcase{position:sticky;top:var(--sp-3)}
+}
 @container output-page (max-width:960px){
   .output-overview{grid-template-columns:minmax(0,1fr)}
   .output-showcase{max-width:100%}

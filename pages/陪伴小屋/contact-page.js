@@ -2343,6 +2343,7 @@ window.CompanionContactPage = (() => {
     return typeof item.trace_window_id === "string" && item.trace_window_id
       ? item.trace_window_id : "legacy:" + JSON.stringify([item.trace_target || "", item.trace_role || ""]);
   }
+  const expandedMaterialCards = new Set();
   function materialCard(item) {
     const records = Array.isArray(item.usage?.records) ? item.usage.records : [];
     const search = [item.category, item.purpose, item.title, item.detail, item.note, item.source, item.url,
@@ -2386,18 +2387,34 @@ window.CompanionContactPage = (() => {
       ${usageHistory.length ? `<ol>${usageHistory.map(record => `<li><time datetime="${e(record.delivered_at || "")}">
         第 ${e(Number.isInteger(record.sequence) ? record.sequence + 1 : "-")} 段 · ${e(materialTime(record.delivered_at))}</time><span>${e(record.text || "")}</span></li>`).join("")}</ol>` : ""}
     </div>` : "";
+    const rawDetail = String(item.detail || "").trim();
+    const rawFull = String(item.full_text || item.body || "").trim();
+    const hasRicherFull = Boolean(rawFull && (rawFull.length > rawDetail.length || rawFull.includes("\n")));
+    const fullBody = hasRicherFull ? rawFull : rawDetail;
+    const canExpand = Boolean(fullBody && (hasRicherFull || rawDetail.length > 220));
+    const cardKey = String(item.id || item.url || item.title || "");
+    const expanded = canExpand && expandedMaterialCards.has(cardKey);
+    const collapsedDetail = rawDetail.length > 220 ? `${rawDetail.slice(0, 220).trimEnd()}…` : rawDetail;
+    const detailMarkup = !fullBody ? ""
+      : expanded
+        ? `<div class="ct-material-fulltext">${e(fullBody)}</div>`
+        : `<p class="ct-material-detail">${e(collapsedDetail)}</p>`;
+    const expandButton = canExpand
+      ? `<button type="button" class="ct-material-expand" data-material-expand="${e(cardKey)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起 ▴" : "展开全文 ▾"}</button>`
+      : "";
     return `<article class="ct-material-card" data-material-card data-scope="${e(item.scope || "role")}"
       data-window-id="${e(item.scope === "window" ? materialWindowKey(item) : "")}"
       data-category="${e(item.category || "")}" data-search="${e(search)}">
       <header class="ct-material-card-head"><span class="ct-material-category">${e(item.category || "素材")}</span>
         <span class="ct-material-purpose">${e(item.purpose || "")}</span></header>
       <h3>${e(item.title || "主动念头")}</h3>
-      ${item.detail ? `<p class="ct-material-detail">${e(item.detail)}</p>` : ""}
+      ${detailMarkup}
       ${contextMarkup}
       ${usageMarkup}
       ${note ? `<p class="ct-material-note">${e(note)}</p>` : ""}
       <footer><span>${e(source)}</span><span>${usage ? "生成于 " : "采集于 "}${e(materialTime(item.captured_at))}</span>
         <span>${usage ? "发送轨迹" : item.expires_at ? "有效至 " + e(materialTime(item.expires_at)) : "有效期未设"}</span>
+        ${expandButton}
         ${href ? `<a class="ct-material-source-link" href="${e(href)}" target="_blank" rel="noopener noreferrer">查看来源</a>` : ""}</footer>
     </article>`;
   }
@@ -2430,8 +2447,11 @@ window.CompanionContactPage = (() => {
       content = `<div class="ct-material-empty${data.materialsState === "failed" ? " is-error" : ""}">${ICON.source}<strong>${e(message)}</strong>
         ${data.materialsError ? `<p>${e(data.materialsError)}</p>` : ""}</div>`;
     } else {
+      const emptyFilterMsg = data.materialKind === "window" && traceCount === 0
+        ? `当天（${e(data.materialDay)}）暂无主动记录，可切换上方「主动记录日期」查看前几日记录`
+        : "当前筛选没有匹配记录";
       content = `<div class="ct-material-grid">${items.map(materialCard).join("")}</div>
-        <p class="ct-material-filter-empty" hidden>当前筛选没有匹配记录</p>`;
+        <p class="ct-material-filter-empty" hidden>${emptyFilterMsg}</p>`;
     }
     const refreshed = data.materialsCheckedAt ? `最近巡视 ${e(materialTime(data.materialsCheckedAt))}` : "";
     const stale = data.materialsState === "stale" ? "最近一次资讯巡视未成功，仍显示已采集的有效外部素材"
@@ -2841,6 +2861,15 @@ window.CompanionContactPage = (() => {
     if (view) {
       switchView(view.dataset.view); render();
       if (view.dataset.view === "materials") void loadMaterials();
+      return;
+    }
+    const expandKey = event.target?.closest?.("[data-material-expand]")?.dataset?.materialExpand || "";
+    if (expandKey) {
+      if (expandedMaterialCards.has(expandKey)) expandedMaterialCards.delete(expandKey);
+      else expandedMaterialCards.add(expandKey);
+      render();
+      const safeKey = expandKey.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      root?.querySelector?.(`[data-material-expand="${safeKey}"]`)?.focus?.({preventScroll:true});
       return;
     }
     const materialKind = event.target.closest("[data-material-kind-filter]")?.dataset.materialKindFilter;
@@ -3270,6 +3299,7 @@ window.CompanionContactPage = (() => {
   function unmount() {
     window.CompanionScreenObservation?.unmount();
     ++version;
+    expandedMaterialCards.clear();
     pendingFocus = null;
     clearTimeout(testDialogCloseTimer);
     testDialogCloseTimer = null;

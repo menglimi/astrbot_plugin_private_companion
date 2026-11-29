@@ -1,14 +1,11 @@
-/* 感知仪表板的窄屏布局。
-
-   现场（2026-11-05，390px）：卡片文字竖成一列一个字。两个原因叠在一起：
-   1. `.perception-board` 在语义样式里被重新声明成两列，位置排在前面那条
-      `@media(max-width:900px)` 单列规则**之后**——同权重下源码顺序更晚者胜，
-      手机上于是仍是两列，每张卡只剩 ~180px；
-   2. 卡片内部的英雄/小卡把「状态徽标」放在文字右边，`36px 图标 + auto 徽标 +
-      14px 箭头` 把 `minmax(0,1fr)` 的文字列压到 0 宽。
-   这条测试不跑浏览器，只锁住两件事：单列规则必须排在双列声明之后；徽标必须
-   落在第二行（grid-template-areas），而不是和文字抢第一行。
-*/
+/* 感知仪表板编辑风平铺分组清单与窄屏折排契约（兼容 v7.3.10 与 Issue #944）。
+ *
+ * 锁住三项核心视觉不变量：
+ *   1. 窄屏 ≤900px 单列规则必须排在两列声明之后，不被源码顺序覆盖；
+ *   2. 仪表盘采用「零嵌套平铺分组清单」（.perception-board.perception-settings-list + .perception-settings-group + .perception-setting-row），
+ *      组头精确作用域于 .perception-settings-group>.perception-settings-heading（绝不污染表单标题），行间以细分割线分隔；
+ *   3. 窄屏（≤540px）自动切换为两行排布（标题+徽标占第一行，读数整宽落第二行），并预留右下角悬浮画中画留白。
+ */
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -26,19 +23,26 @@ test("窄屏单列规则排在两列声明之后，否则会被源码顺序盖�
   assert.ok(Math.max(...positions) > twoColumn, "单列规则必须放在最后的双列声明之后");
 });
 
-test("英雄卡与小卡的徽标落到第二行，文字列不再被挤零", () => {
-  for (const selector of [".perception-hero{", ".perception-mini{"]) {
-    const start = CSS.indexOf(selector);
-    assert.ok(start >= 0, `找不到 ${selector}`);
-    const block = CSS.slice(start, CSS.indexOf("}", start));
-    assert.match(block, /grid-template-areas:"icon copy chevron" "\. badge \."/,
-      `${selector} 应把徽标放到第二行`);
-    assert.match(block, /grid-template-columns:\d+px minmax\(0,1fr\) \d+px/,
-      `${selector} 的文字列应是 minmax(0,1fr)，而不是被 auto 列吃掉`);
-  }
-});
-
-test("小卡网格按最小列宽换行，而不是继续三等分", () => {
-  assert.match(CSS, /\.perception-mini-grid\.is-three\{grid-template-columns:repeat\(auto-fit,minmax\(min\(170px,100%\),1fr\)\)\}/);
-  assert.match(CSS, /\.perception-mini-grid\.is-two\{grid-template-columns:repeat\(auto-fit,minmax\(min\(180px,100%\),1fr\)\)\}/);
+test("感知仪表盘采用 v7.3.10 平铺设置清单 + 精确作用域组头 + 窄屏两行折回 + 画中画底部避让", () => {
+  assert.match(CSS, /\.perception-board\.perception-settings-list\{display:block\}/);
+  assert.match(
+    CSS,
+    /\.perception-settings-group>\.perception-settings-heading\{[^}]*border-bottom:1px solid var\(--t-line-firm\)/,
+    "感知总览分组头必须限定在 .perception-settings-group>.perception-settings-heading 内，避免串扰下方配置表单头",
+  );
+  assert.match(
+    CSS,
+    /\.perception-setting-row\{[^}]*display:grid;[^}]*border:0;[^}]*background:transparent/,
+    "桌面端平铺行项应无内层子卡边框，保持单行对齐",
+  );
+  assert.match(
+    CSS,
+    /@media\(max-width:540px\)\{[\s\S]*?\.perception-setting-value\{grid-column:2\/4;grid-row:2\}/,
+    "窄屏下行项应将读数折到第二整行，确保标题与徽标不被挤扁",
+  );
+  assert.match(
+    CSS,
+    /\.perception-page\{[^}]*padding-bottom:calc\(var\(--shell-pip-h,calc\(var\(--sp-8\) \* 2\)\) \+ var\(--sp-5\)\)/,
+    "感知页底部必须为右下角悬浮迷你小屋预留安全留白",
+  );
 });

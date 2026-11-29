@@ -2328,6 +2328,8 @@ function closePerceptionSingle(){
   const head=document.getElementById('perceptionSingleItemHead');
   restorePerceptionSingleDetails();
   if(head)head.hidden=true;
+  const statusChip=document.getElementById('perceptionSingleItemStatus');
+  if(statusChip){statusChip.hidden=true;statusChip.innerHTML='';}
   if(workspace){workspace.classList?.toggle?.('is-single-item',false);workspace.hidden=true;delete workspace.dataset.perceptionSection;}
   window.CompanionRealityAccess?.focus?.('');
   window.CompanionPerceptionOverviewPage?.preview?.('');
@@ -2341,7 +2343,7 @@ function closePerceptionSingle(){
     ||['low','off'].includes(document.documentElement.dataset.motion);
   overview?.scrollIntoView?.({behavior:reduced?'instant':'smooth',block:'start'});
 }
-function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab='',single=false,itemId='',itemTitle=''}={}){
+function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab='',single=false,itemId='',itemTitle='',itemGroup=''}={}){
   const [id,subpanelId='']=String(destination).split(':',2);
   const tabs=$$('.perception-config-nav [data-perception-tab]');
   const panel=document.getElementById(id);
@@ -2380,6 +2382,14 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
     const head=document.getElementById('perceptionSingleItemHead');
     if(head){
       head.hidden=false;
+      const groupEl=document.getElementById('perceptionSingleItemGroup');
+      if(groupEl){
+        const groupIndex=page.querySelector?.('.perception-config-page-heading span')?.textContent?.trim()||'';
+        const groupName=page.querySelector?.('.perception-config-page-heading h2')?.textContent?.trim()||'';
+        const fallbackGroup=itemId==='env-calendar'||itemId==='env-time'?'01 时空 · 环境'
+          :(groupName?`${groupIndex?`${groupIndex} `:''}${groupName}`:'单项配置');
+        groupEl.textContent=itemGroup||fallbackGroup;
+      }
       const title=document.getElementById('perceptionSingleItemTitle');
       if(title)title.textContent=itemTitle||selectedSubpanel?.querySelector?.('summary strong')?.textContent||'单项配置';
     }
@@ -2394,6 +2404,8 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
   }else{
     const head=document.getElementById('perceptionSingleItemHead');
     if(head)head.hidden=true;
+  const statusChip=document.getElementById('perceptionSingleItemStatus');
+  if(statusChip){statusChip.hidden=true;statusChip.innerHTML='';}
     window.CompanionRealityAccess?.focus?.('');
     const previewHost=document.getElementById('perceptionSingleItemPreview');
     if(previewHost){previewHost.hidden=true;previewHost.innerHTML='';}
@@ -2465,8 +2477,13 @@ function renderPerceptionOriginal(){
         <button id="perception-tab-external" type="button" role="tab" aria-selected="false" aria-controls="perception-page-external" data-perception-tab="config-news">${I('layers-3')}外部与记录</button>
       </nav>
       <div id="perceptionSingleItemHead" class="perception-single-item-head" hidden>
-        <button type="button" class="perception-single-back" onclick="window.CompanionPerceptionTabs?.closeSingle?.()">${I('arrow-left')}返回功能板</button>
-        <div><small>单项配置</small><strong id="perceptionSingleItemTitle"></strong></div>
+        <button type="button" class="perception-single-back" onclick="window.CompanionPerceptionTabs?.closeSingle?.()">${I('arrow-left')}<span>返回感知总览</span></button>
+        <div class="perception-single-crumb" aria-label="当前位置">
+          <span id="perceptionSingleItemGroup" class="perception-single-group">单项配置</span>
+          <span class="perception-single-sep" aria-hidden="true">/</span>
+          <strong id="perceptionSingleItemTitle"></strong>
+        </div>
+        <span id="perceptionSingleItemStatus" class="perception-single-status" hidden></span>
       </div>
       <div id="perceptionSingleItemPreview" class="perception-single-preview" hidden></div>
     <div class="perception-config-panels">
@@ -2474,28 +2491,39 @@ function renderPerceptionOriginal(){
         <header class="perception-config-page-heading"><span>01</span><h2>时空与环境</h2></header>
         <div class="perception-config-grid perception-config-grid-environment">
           <section class="perception-config-zone" id="config-environment" tabindex="0">
-            <details class="perception-subpanel" id="perception-detail-place" open>
-              <summary><span><strong>所在地、天气与预警</strong></span>${I('chevron-down')}</summary>
-              <div class="perception-subpanel-body">
-                <div id="perceptionWeatherSourceWorkspace" class="perception-scope">${consoleLoading('正在读取天气数据源…')}</div>
-                <div id="nativeEnvironmentWorkspace" class="perception-scope">${consoleLoading('正在读取角色环境…')}</div>
-                <div id="perceptionRoleWeatherWorkspace" class="perception-scope">${consoleLoading('正在读取角色天气设置…')}</div>
-                <div id="perceptionWeatherConfigWorkspace" class="perception-scope">${consoleLoading('正在读取天气提醒设置…')}</div>
-              </div>
-            </details>
-            <details class="perception-subpanel" id="perception-detail-calendar" open>
-              <summary><span><strong>日期与历法</strong></span>${I('chevron-down')}</summary>
-              <div class="perception-subpanel-body"><div id="nativeCalendarWorkspace" class="perception-scope">${consoleLoading('正在读取日期与历法设置…')}</div></div>
-            </details>
-            <details class="perception-subpanel" id="perception-detail-important-days" open>
-              <summary><span><strong>重要日子与饭点</strong></span>${I('chevron-down')}</summary>
-              <div class="perception-subpanel-body"><div id="perceptionDatesWorkspace" class="perception-scope">${consoleLoading('正在读取重要日子设置…')}</div></div>
-            </details>
+            <div class="perception-config-col perception-config-col-primary">
+              <details class="perception-subpanel" id="perception-detail-place" open>
+                <summary><span><strong>所在地、天气与预警</strong></span>${I('chevron-down')}</summary>
+                <div class="perception-subpanel-body">
+                  <div id="perceptionWeatherSourceWorkspace" class="perception-scope">${consoleLoading('正在读取天气数据源…')}</div>
+                  <div id="nativeEnvironmentWorkspace" class="perception-scope">${consoleLoading('正在读取角色环境…')}</div>
+                  <div id="perceptionRoleWeatherWorkspace" class="perception-scope">${consoleLoading('正在读取角色天气设置…')}</div>
+                  <div id="perceptionWeatherConfigWorkspace" class="perception-scope">${consoleLoading('正在读取天气提醒设置…')}</div>
+                </div>
+              </details>
+            </div>
+            <div class="perception-config-col perception-config-col-secondary">
+              <details class="perception-subpanel" id="perception-detail-calendar" open>
+                <summary><span><strong>日期与历法</strong></span>${I('chevron-down')}</summary>
+                <div class="perception-subpanel-body"><div id="nativeCalendarWorkspace" class="perception-scope">${consoleLoading('正在读取日期与历法设置…')}</div></div>
+              </details>
+              <details class="perception-subpanel" id="perception-detail-important-days" open>
+                <summary><span><strong>重要日子与饭点</strong></span>${I('chevron-down')}</summary>
+                <div class="perception-subpanel-body"><div id="perceptionDatesWorkspace" class="perception-scope">${consoleLoading('正在读取重要日子设置…')}</div></div>
+              </details>
+            </div>
           </section>
         </div>
       </section>
       <section class="perception-config-page" id="perception-page-models" role="tabpanel" aria-labelledby="perception-tab-models" data-perception-page="config-models" hidden>
-        <header class="perception-config-page-heading"><span>02</span><h2>模型能力</h2></header>
+        <header class="perception-config-page-heading">
+          <span>02</span><h2>模型能力</h2>
+          <nav class="perception-jump-pills" aria-label="模型能力分区跳转">
+            <button type="button" class="perception-jump-pill" data-perception-section="detail-context">对话感知与表达</button>
+            <button type="button" class="perception-jump-pill" data-perception-section="detail-model-route">模型能力与路由</button>
+            <button type="button" class="perception-jump-pill" data-perception-section="detail-injection">本轮上下文材料</button>
+          </nav>
+        </header>
         <div class="perception-config-grid perception-config-grid-models">
           <section class="perception-config-zone" id="config-models" tabindex="0">
             <details class="perception-subpanel" id="perception-detail-context" open>
@@ -2580,28 +2608,32 @@ function renderPerceptionOriginal(){
       <section class="perception-config-page" id="perception-page-external" role="tabpanel" aria-labelledby="perception-tab-external" data-perception-page="config-news" hidden>
         <header class="perception-config-page-heading"><span>05</span><h2>外部与记录</h2></header>
         <div class="perception-config-grid perception-config-grid-external">
-          <section class="perception-config-zone" id="config-news" tabindex="0">
-            <details class="perception-subpanel" id="perception-detail-external" open>
-              <summary><span><strong>资讯来源与网络探索</strong></span>${I('chevron-down')}</summary>
-              <div class="perception-subpanel-body"><div id="nativeNewsWorkspace" class="perception-scope">${consoleLoading('正在读取资讯配置…')}</div><div id="perceptionOnlineQueryWorkspace" class="perception-scope">${consoleLoading('正在读取网络探索配置…')}</div></div>
-            </details>
-          </section>
-          <section class="perception-config-zone" id="config-balance" tabindex="0">
-            <details class="perception-subpanel" id="perception-detail-balance-source" open>
-              <summary><span><strong>余额数据源</strong></span>${I('chevron-down')}</summary>
-              <div class="perception-subpanel-body"><div id="perceptionBalanceSourceWorkspace" class="perception-scope">${consoleLoading('正在读取余额数据源…')}</div></div>
-            </details>
-            <details class="perception-subpanel" id="perception-detail-balance" open>
-              <summary><span><strong>余额联系条件</strong></span>${I('chevron-down')}</summary>
-              <div class="perception-subpanel-body"><div id="perceptionBalanceConfigWorkspace" class="perception-scope">${consoleLoading('正在读取余额感知设置…')}</div></div>
-            </details>
-          </section>
-          <section class="perception-config-zone" id="config-recall" tabindex="0">
-            <details class="perception-subpanel" id="perception-detail-recalls" open>
-              <summary><span><strong>最近撤回记录</strong></span>${I('chevron-down')}</summary>
-              <div class="perception-subpanel-body"><div id="perceptionRecallWorkspace" class="perception-recall-workspace" aria-live="polite"></div>${configEditors('recallConfigWorkspace',['recall'],'撤回消息转录')}</div>
-            </details>
-          </section>
+          <div class="perception-config-col perception-config-col-primary">
+            <section class="perception-config-zone" id="config-news" tabindex="0">
+              <details class="perception-subpanel" id="perception-detail-external" open>
+                <summary><span><strong>资讯来源与网络探索</strong></span>${I('chevron-down')}</summary>
+                <div class="perception-subpanel-body"><div id="nativeNewsWorkspace" class="perception-scope">${consoleLoading('正在读取资讯配置…')}</div><div id="perceptionOnlineQueryWorkspace" class="perception-scope">${consoleLoading('正在读取网络探索配置…')}</div></div>
+              </details>
+            </section>
+            <section class="perception-config-zone" id="config-recall" tabindex="0">
+              <details class="perception-subpanel" id="perception-detail-recalls" open>
+                <summary><span><strong>最近撤回记录</strong></span>${I('chevron-down')}</summary>
+                <div class="perception-subpanel-body"><div id="perceptionRecallWorkspace" class="perception-recall-workspace" aria-live="polite"></div>${configEditors('recallConfigWorkspace',['recall'],'撤回消息转录')}</div>
+              </details>
+            </section>
+          </div>
+          <div class="perception-config-col perception-config-col-secondary">
+            <section class="perception-config-zone" id="config-balance" tabindex="0">
+              <details class="perception-subpanel" id="perception-detail-balance-source" open>
+                <summary><span><strong>余额数据源</strong></span>${I('chevron-down')}</summary>
+                <div class="perception-subpanel-body"><div id="perceptionBalanceSourceWorkspace" class="perception-scope">${consoleLoading('正在读取余额数据源…')}</div></div>
+              </details>
+              <details class="perception-subpanel" id="perception-detail-balance" open>
+                <summary><span><strong>余额联系条件</strong></span>${I('chevron-down')}</summary>
+                <div class="perception-subpanel-body"><div id="perceptionBalanceConfigWorkspace" class="perception-scope">${consoleLoading('正在读取余额感知设置…')}</div></div>
+              </details>
+            </section>
+          </div>
         </div>
       </section>
     </div>
@@ -7287,8 +7319,100 @@ function openSearch(initialQuery=''){
   }
   void ensureSearchCatalog();
 }
+function isPopupSandboxed(){
+  if(typeof window==='undefined'||window.self===window.top)return false;
+  try{
+    if(window.location?.origin==='null'||window.origin==='null')return true;
+    const sandbox=window.frameElement?.getAttribute?.('sandbox');
+    if(typeof sandbox==='string'&&!sandbox.split(/\s+/).includes('allow-popups'))return true;
+  }catch{return true;}
+  return false;
+}
+function copyExternalUrl(url){
+  let copied=false;
+  try{
+    if(typeof document!=='undefined'&&document.body&&typeof document.createElement==='function'){
+      const area=document.createElement('textarea');
+      area.value=url;
+      area.setAttribute('readonly','');
+      area.style.cssText='position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none';
+      document.body.appendChild(area);
+      area.focus();
+      area.select();
+      copied=Boolean(document.execCommand&&document.execCommand('copy'));
+      area.remove();
+    }
+  }catch{}
+  if(copied)return Promise.resolve(true);
+  if(typeof navigator!=='undefined'&&navigator.clipboard&&typeof navigator.clipboard.writeText==='function'){
+    return navigator.clipboard.writeText(url).then(()=>true,()=>false);
+  }
+  return Promise.resolve(false);
+}
+function showExternalUrlFallback(url){
+  if(typeof document==='undefined'||!document.body)return;
+  const existing=document.getElementById('externalUrlDialog');
+  const dialog=existing||document.createElement('dialog');
+  if(!existing){
+    dialog.id='externalUrlDialog';
+    dialog.className='external-url-dialog';
+    dialog.addEventListener('click',ev=>{if(ev.target===dialog)dialog.close();});
+    document.body.appendChild(dialog);
+  }
+  dialog.innerHTML=`<div class="external-url-dialog-card">
+    <header><strong>外部原文链接</strong><button type="button" class="button small" data-ext-close aria-label="关闭">关闭</button></header>
+    <p>当前宿主安全沙箱限制直接弹出新标签页，请复制下方链接在浏览器地址栏打开：</p>
+    <input type="text" readonly value="${escapeHTML(url)}" aria-label="外部链接地址">
+    <div class="external-url-dialog-actions"><button type="button" class="button primary small" data-ext-copy>复制链接</button></div>
+  </div>`;
+  dialog.querySelector('[data-ext-close]')?.addEventListener('click',()=>dialog.close());
+  dialog.querySelector('[data-ext-copy]')?.addEventListener('click',async()=>{
+    const ok=await copyExternalUrl(url);
+    toast(ok?'已复制原文链接，粘贴到地址栏即可打开':'请全选上方链接按 Ctrl+C 复制');
+    if(ok)dialog.close();
+  });
+  if(!dialog.open&&typeof dialog.showModal==='function')dialog.showModal();
+  const input=dialog.querySelector('input');
+  input?.focus?.();input?.select?.();
+}
+function openExternalUrl(url,triggerEl){
+  const safe=typeof url==='string'&&/^https?:\/\//i.test(url.trim())?url.trim():'';
+  if(!safe)return false;
+  if(!isPopupSandboxed()){
+    window.open?.(safe,'_blank','noopener,noreferrer');
+    return true;
+  }
+  void copyExternalUrl(safe).then(copied=>{
+    if(copied){
+      toast('当前宿主沙箱限制直接弹出新标签页，已自动复制原文链接，粘贴到浏览器地址栏即可打开');
+      if(triggerEl&&triggerEl.isConnected&&!triggerEl.querySelector?.('img,strong')){
+        if(!triggerEl.dataset.extOrigLabel)triggerEl.dataset.extOrigLabel=triggerEl.textContent||'';
+        triggerEl.textContent='已复制链接 ✓';
+        clearTimeout(triggerEl._extCopyTimer);
+        triggerEl._extCopyTimer=setTimeout(()=>{
+          if(triggerEl.isConnected&&triggerEl.dataset.extOrigLabel){
+            triggerEl.textContent=triggerEl.dataset.extOrigLabel;
+          }
+        },2200);
+      }
+    }else{
+      showExternalUrlFallback(safe);
+    }
+  });
+  return true;
+}
+window.CompanionExternalLink={open:openExternalUrl,isPopupSandboxed};
 document.addEventListener('click',event=>{
   const el=event.target.closest('button,a');if(!el)return;
+  if(el.matches?.('a[target="_blank"][href]')&&!event.defaultPrevented&&event.button===0
+      &&!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey){
+    const href=el.getAttribute('href')||'';
+    if(/^https?:\/\//i.test(href.trim())&&isPopupSandboxed()){
+      event.preventDefault();
+      openExternalUrl(href.trim(),el);
+      return;
+    }
+  }
   if(el.dataset.mcHintAction&&window.CompanionMemoryCompanionHint?.handleAction){
     if(!el.closest('#memoryWorkspace')&&!el.closest('.setup-shell')){
       event.preventDefault();
@@ -7412,7 +7536,15 @@ document.addEventListener('click',event=>{
     return;
   }
   if(el.dataset.configSection){document.getElementById('config-'+el.dataset.configSection)?.scrollIntoView({behavior:state.reduceMotion?'instant':'smooth',block:'start'});return;}
-  if(el.dataset.perceptionSection){document.getElementById('perception-'+el.dataset.perceptionSection)?.scrollIntoView({behavior:state.reduceMotion?'instant':'smooth',block:'start'});return;}
+  if(el.dataset.perceptionSection){
+    const target=document.getElementById('perception-'+el.dataset.perceptionSection);
+    if(target){
+      if(target.tagName==='DETAILS')target.open=true;
+      const reduced=state.reduceMotion||window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches||['low','off'].includes(document.documentElement.dataset.motion);
+      target.scrollIntoView({behavior:reduced?'instant':'smooth',block:'start'});
+    }
+    return;
+  }
   if(el.dataset.realityTab){selectRealitySection(el.dataset.realityTab);return;}
   if(el.dataset.perceptionFocus || el.dataset.perceptionTab){
     const id=el.dataset.perceptionFocus||el.dataset.perceptionTab;
