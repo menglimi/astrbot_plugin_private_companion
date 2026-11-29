@@ -10,8 +10,8 @@ import unittest
 from astrbot.core.message.components import At, Image, Plain, Reply
 from astrbot.core.message.message_event_result import MessageChain, MessageEventResult
 from astrbot_host.core_reply import (CORE_REPLY_CONTEXT_EXTRA, activate_core_reply_delivery_guard,
-                                    inject_core_reply_prompt, keep_confirmed_interrupted_reply,
-                                    prepare_core_reply_event)
+                                    inject_core_reply_prompt, prepare_core_reply_event,
+                                    track_private_reply_history)
 from astrbot_host.core_reply_segmentation import (
     prepare_core_reply_segmentation, prepare_core_reply_streaming_boundary, split_message,
 )
@@ -138,6 +138,12 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
 
         core["_original_send"] = send
         activate_core_reply_delivery_guard(event)
+        # AstrBot appends the draft and runs on_agent_done before RespondStage starts.
+        response = NS(role="assistant", completion_text=FIRST + SECOND)
+        message = Message(role="assistant", content=[TextPart(text=response.completion_text)])
+        earlier = Message(role="assistant", content=[TextPart(text="旧的回复")])
+        track_private_reply_history(event, NS(messages=[earlier, message]), response)
+        self.assertEqual(response.completion_text, FIRST + SECOND)
         sending = asyncio.create_task(event.send(MessageChain(chain=[Plain(FIRST + SECOND)])))
         self.addCleanup(sending.cancel)
         await asyncio.wait_for(first_sent.wait(), 1)
@@ -149,11 +155,9 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(sending, 1)
         self.assertEqual([args[0].get_plain_text() for args, _ in event.sent], [FIRST])
         self.assertEqual((core["send_attempts"], core["send_returns"]), (1, 1))
-        response = NS(role="assistant", completion_text=FIRST + SECOND)
-        message = Message(role="assistant", content=[TextPart(text=response.completion_text)])
-        keep_confirmed_interrupted_reply(event, NS(messages=[message]), response)
         self.assertEqual(response.completion_text, FIRST)
         self.assertEqual(message.content[0].text, FIRST)
+        self.assertEqual(earlier.content[0].text, "旧的回复")
 
     async def test_private_streaming_and_voice_messages_keep_host_delivery(self):
         streamed = self.prepare(channel="private", result_type="STREAMING_RESULT")

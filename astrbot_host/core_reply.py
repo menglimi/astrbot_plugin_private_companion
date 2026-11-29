@@ -214,21 +214,36 @@ def private_reply_interrupted(state):
         state["reply_interrupted"] = True
         logger.info("[CompanionV2] 新私聊消息中断未发送的回复分段 event_ref=%s confirmed=%s",
                     state["prepared"].get("event_ref"), state["send_returns"])
+        _keep_confirmed_reply_history(state)
     return True
 
 
-def keep_confirmed_interrupted_reply(event, run_context, response):
-    """Keep the assistant history consistent with its confirmed partial reply."""
+def track_private_reply_history(event, run_context, response):
+    """Remember the exact final assistant message before AstrBot sends it."""
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    prepared = state.get("prepared") if isinstance(state, dict) else None
     original = getattr(response, "completion_text", None)
     messages = getattr(run_context, "messages", None)
-    if not (isinstance(state, dict) and state.get("reply_interrupted")
+    if not (isinstance(prepared, Mapping) and prepared.get("channel") == "private"
             and original and messages and getattr(response, "role", None) == "assistant"):
         return
     message = messages[-1]
     if getattr(message, "role", None) != "assistant" or getattr(message, "tool_calls", None):
         return
-    confirmed = "\n".join(state.get("_confirmed_reply_texts") or ())
+    confirmed = state.get("_confirmed_reply_texts") or ()
+    already_interrupted = state.get("reply_interrupted")
+    start_index = 0 if already_interrupted else len(confirmed)
+    state["_private_reply_history"] = message, response, original, start_index
+    if already_interrupted:
+        _keep_confirmed_reply_history(state)
+
+
+def _keep_confirmed_reply_history(state):
+    record = state.pop("_private_reply_history", None)
+    if record is None:
+        return
+    message, response, original, start_index = record
+    confirmed = "\n".join((state.get("_confirmed_reply_texts") or ())[start_index:])
     body = message.content
     if body == original:
         message.content = confirmed
@@ -242,7 +257,8 @@ def keep_confirmed_interrupted_reply(event, run_context, response):
             message.content.append(TextPart(text=confirmed))
     else:
         return
-    response.completion_text = confirmed
+    if response.completion_text == original:
+        response.completion_text = confirmed
 
 
 def prepare_core_reply_event(
@@ -651,6 +667,7 @@ def prepare_core_reply_event(
     state.pop("_deferred_t2i", None)
     state.pop("_private_input_signal", None)
     state.pop("_confirmed_reply_texts", None)
+    state.pop("_private_reply_history", None)
     state.pop("reply_interrupted", None)
     old_task, old_callback = state.pop("_presence_owner_task", None), state.pop("_presence_task_done", None)
     if old_task is not None and old_callback is not None:
@@ -817,6 +834,7 @@ def restore_core_reply_event(event: Any) -> None:
     state["delivery_guard_active"] = False
     state.pop("_prepared_decoration", None)
     state.pop("_deferred_t2i", None)
+    state.pop("_private_reply_history", None)
     event.send = state["_original_send"]
     original_streaming = state.get("_original_send_streaming")
     if callable(original_streaming):

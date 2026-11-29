@@ -2389,8 +2389,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         restore_core_voice_authoring(event)
         await complete_generated_image_delivery(event, response, runner=active_core_runner(event, run_context))
         await close_core_reply_turn(event, response, release=True)
-        from .astrbot_host.core_reply import keep_confirmed_interrupted_reply
-        keep_confirmed_interrupted_reply(event, run_context, response)
+        from .astrbot_host.core_reply import track_private_reply_history
+        track_private_reply_history(event, run_context, response)
         close_core_reply_tool_guard(event, run_context)
         restore_core_tool_dispatch(event, run_context)
         observe_core_agent_done(event, run_context, response)
