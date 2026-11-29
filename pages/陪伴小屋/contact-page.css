@@ -43,6 +43,18 @@
   scroll-padding-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--sp-6));
   container-type:inline-size;container-name:ct-main;
 }
+/* 离开小屋首页时右下角悬浮迷你小屋（176×104 + 贴边间距 --shell-pad）：
+   为底端卡片（尤其「问候窗口 · 内圈」底部的「允许深夜一条」）追加清晰底部缓冲，
+   折叠或停靠迷你小屋后自动收回到常规底距，并兼容移动端底部安全区。 */
+#homeShell[data-away="true"] .ct-main{
+  padding-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--shell-pad,var(--sp-6)) + var(--sp-6) + env(safe-area-inset-bottom,0px));
+  scroll-padding-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--shell-pad,var(--sp-6)) + var(--sp-7) + env(safe-area-inset-bottom,0px));
+}
+#homeShell[data-away="true"][data-pip-collapsed="true"] .ct-main,
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) .ct-main{
+  padding-bottom:calc(var(--sp-7) + env(safe-area-inset-bottom,0px));
+  scroll-padding-bottom:calc(var(--sp-7) + env(safe-area-inset-bottom,0px));
+}
 /* 换页容器。页头、提示、正文一起进出：它们是一屏的三段，
    只滑正文会出现「标题先换、内容后到」的两拍。 */
 .ct-view{display:flex;flex-direction:column;gap:var(--ct-v-section);min-width:0}
@@ -343,8 +355,9 @@
 .ct-global-summary dt{font-size:var(--fs-micro);color:var(--t-text-faint);white-space:nowrap}
 .ct-global-summary dd{margin:0;font-size:var(--fs-tiny);font-weight:650;color:var(--t-text-strong);text-align:right;white-space:nowrap}
 /* .ct-rest 与 .ct-dial-wrap 是 .ct-main 的两个相邻子项，间距已由那里的
-   flex gap 给出，这里不再加 margin——两处都加会得到双倍行距。 */
-.ct-rest{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--ct-v-block);align-items:start}
+   flex gap 给出，这里不再加 margin——两处都加会得到双倍行距。
+   双列卡片统一等高拉伸，使「强度档位 · 三圈」与「问候窗口 · 内圈」等成对卡片视觉节奏齐整。 */
+.ct-rest{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--ct-v-block);align-items:stretch}
 .ct-rest > .is-wide{grid-column:1 / -1}
 
 /* 钟面本体。四圈同心，半径在 JS 里固定：
@@ -609,7 +622,7 @@
 /* 文本 / 数字 / 时间字段 */
 .ct-field{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
 .ct-field-label{
-  display:flex;align-items:baseline;gap:var(--sp-1);
+  display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-1);
   font-size:var(--fs-tiny);font-weight:600;color:var(--t-text-soft);
 }
 .ct-field-label small{font-weight:400;color:var(--t-text-faint);font-variant-numeric:tabular-nums}
@@ -629,43 +642,168 @@
 .ct-field-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-3);padding:2px 0;min-width:0}
 .ct-field-pair>*{min-width:0}
 .ct-field-pair .ct-field-help{grid-column:1 / -1}
-.ct-input-unit{display:flex;align-items:center;gap:var(--sp-1)}
-.ct-input-unit i{font-style:normal;font-size:var(--fs-tiny);color:var(--t-text-faint);flex:none}
-
-/* ===== 强度档位 =====
-   五档并排，各带一条按 (1 − interval_factor) 变长的底条：
-   档位的差别是「更快 / 更多」，这句话只有并排画出来才成立。 */
-.ct-tiers{display:flex;gap:var(--sp-1);flex-wrap:wrap}
-.ct-tier{
-  position:relative;flex:1 1 0;min-width:74px;
-  display:flex;flex-direction:column;align-items:center;gap:2px;
-  padding:var(--sp-3) var(--sp-2) var(--sp-3);overflow:hidden;
-  border:1px solid var(--t-line);border-radius:var(--r-sm);
-  background:var(--t-surface-sunken);color:var(--t-text-soft);
-  font:inherit;cursor:pointer;
-  transition:border-color .18s ease,background .18s ease,color .18s ease,transform .16s ease;
+.ct-input-unit{
+  display:flex;align-items:stretch;width:100%;min-width:0;box-sizing:border-box;
+  border:1px solid var(--t-line-firm);border-radius:var(--r-sm);
+  background:var(--t-surface-raised);overflow:hidden;
+  transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease,box-shadow var(--dur-fast) ease;
 }
-.ct-tier:hover{border-color:var(--t-line-firm);color:var(--t-text);transform:translateY(-1px)}
+.ct-input-unit:hover{border-color:var(--t-text-faint)}
+.ct-input-unit:focus-within{
+  border-color:var(--t-accent);background:var(--t-surface);
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--t-focus) 22%,transparent);
+}
+.ct-field .ct-input-unit input{
+  flex:1 1 auto;min-width:0;width:auto;border:0;border-radius:0;background:transparent;
+  font-family:var(--numeric-font);font-variant-numeric:tabular-nums;letter-spacing:var(--numeric-spacing);
+}
+.ct-field .ct-input-unit input:focus{
+  outline:none;border-color:transparent;background:transparent;box-shadow:none;
+}
+.ct-input-unit i{
+  flex:none;display:inline-flex;align-items:center;justify-content:center;
+  padding:0 var(--sp-3);border-left:1px solid var(--t-line);
+  background:var(--t-surface-soft);color:var(--t-text-faint);
+  font-style:normal;font-size:var(--fs-tiny);font-weight:500;white-space:nowrap;
+}
+
+/* ===== 强度档位 · 3×2 均衡预设网格 =====
+   六档按 3×2（窄容器与移动端 2×3）对称排布，彻底消除任何断点下的孤立尾行与留白。
+   每张档位卡包含顶栏名称与选中指示点、倍率、实际换算预览，以及按 (1 − interval_factor)
+   变长的底缘刻度条，「更快 / 更多」的差别一目了然。 */
+.ct-tiers{
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:var(--sp-2);align-items:stretch;min-width:0;
+}
+.ct-tier{
+  position:relative;display:flex;flex-direction:column;align-items:flex-start;
+  justify-content:flex-start;gap:var(--sp-1);
+  width:100%;min-width:0;min-height:84px;box-sizing:border-box;
+  padding:var(--sp-3) var(--sp-3) var(--sp-4);
+  overflow:hidden;text-align:left;
+  border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface-soft);color:var(--t-text-soft);
+  font:inherit;cursor:pointer;
+  transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease,color var(--dur-fast) ease,box-shadow var(--dur-fast) ease,transform var(--dur-fast) ease;
+}
+.ct-tier:hover{
+  border-color:var(--t-line-firm);background:var(--t-surface-raised);
+  color:var(--t-text);transform:translateY(-1px);
+}
+.ct-tier:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
+.ct-tier.is-off{
+  background:color-mix(in srgb,var(--t-surface-sunken) 68%,var(--t-surface-soft));
+}
 .ct-tier.is-on{
-  border-color:var(--t-accent);background:var(--t-surface);color:var(--t-text-strong);
+  border-color:var(--t-accent);
+  background:color-mix(in srgb,var(--t-accent-quiet) 68%,var(--t-surface));
+  color:var(--t-text-strong);
+  box-shadow:0 0 0 1px color-mix(in srgb,var(--t-accent) 24%,transparent),var(--t-shadow);
+}
+.ct-tier.is-on:hover{
+  border-color:var(--t-accent);
+  background:color-mix(in srgb,var(--t-accent-quiet) 76%,var(--t-surface));
+}
+.ct-tier.is-dirty{box-shadow:inset 3px 0 0 var(--t-caution)}
+.ct-tier.is-on.is-dirty{
+  box-shadow:inset 3px 0 0 var(--t-caution),0 0 0 1px color-mix(in srgb,var(--t-accent) 24%,transparent),var(--t-shadow);
 }
 .ct-tier-bar{
   position:absolute;left:0;bottom:0;height:3px;width:var(--fill);
-  background:var(--t-warn);opacity:.5;
-  transition:width .42s cubic-bezier(.16,1,.3,1),opacity .2s ease;
+  background:var(--t-warn);opacity:.48;
+  transition:width var(--dur-slow) cubic-bezier(.16,1,.3,1),opacity var(--dur) ease;
 }
-.ct-tier.is-on .ct-tier-bar{opacity:1}
-.ct-tier-label{font-size:var(--fs-body);font-weight:600}
-.ct-tier-meta{font-size:var(--fs-micro);color:var(--t-text-faint);font-variant-numeric:tabular-nums}
-.ct-tier-effective{display:block;font-size:var(--fs-micro);line-height:1.35;color:var(--t-text);font-variant-numeric:tabular-nums;white-space:normal}
+.ct-tier.is-on .ct-tier-bar{opacity:1;background:var(--t-accent)}
+.ct-tier-head{
+  display:flex;align-items:center;justify-content:space-between;
+  gap:var(--sp-2);width:100%;min-width:0;
+}
+.ct-tier-label{
+  min-width:0;font-size:var(--fs-body);font-weight:650;line-height:1.3;
+  color:var(--t-text-strong);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.ct-tier.is-on .ct-tier-label{color:var(--t-accent-ink)}
+.ct-tier-indicator{
+  flex:none;display:inline-flex;align-items:center;justify-content:center;
+  width:16px;height:16px;border-radius:50%;
+  border:1px solid var(--t-line-firm);background:var(--t-surface);color:transparent;
+  transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease,color var(--dur-fast) ease;
+}
+.ct-tier-indicator svg{width:10px;height:10px}
+.ct-tier.is-on .ct-tier-indicator{
+  border-color:transparent;background:var(--t-accent-solid);color:var(--t-on-solid);
+}
+.ct-tier-meta{
+  font-size:var(--fs-micro);font-weight:550;line-height:1.35;
+  color:var(--t-text-faint);font-variant-numeric:tabular-nums;
+}
+.ct-tier.is-on .ct-tier-meta{color:var(--t-accent-ink)}
+.ct-tier-effective{
+  display:block;width:100%;min-width:0;margin-top:auto;
+  font-size:var(--fs-micro);line-height:1.4;color:var(--t-text-soft);
+  font-variant-numeric:tabular-nums;white-space:normal;overflow-wrap:anywhere;
+}
 .ct-tier.is-on .ct-tier-effective{color:var(--t-text)}
-.ct-tier-effective[role="status"]{display:grid;grid-template-columns:auto auto auto auto;align-items:baseline;gap:.25rem .55rem;margin:.35rem 0 .65rem;padding:.55rem .7rem;border-left:2px solid var(--t-warn);background:color-mix(in srgb,var(--t-warn) 8%,transparent);font-variant-numeric:tabular-nums}
-.ct-tier-effective[role="status"] span{grid-column:1 / -1;font-size:var(--fs-micro);color:var(--t-text-faint)}
-.ct-tier-effective[role="status"] strong{font-size:var(--fs-body);font-weight:650}
-.ct-tier-effective[role="status"] small{font-size:var(--fs-micro);color:var(--t-text-faint)}
-@container ct-block (max-width:420px){.ct-tier-effective[role="status"]{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media (max-width:680px){.ct-tier-effective[role="status"]{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
-.ct-tier.is-dirty{box-shadow:inset 2px 0 0 var(--t-caution)}
+
+/* 当前生效换算条：眉标 + 档位胶囊 + 等宽双指标带 */
+.ct-tier-effective[role="status"]{
+  display:flex;flex-direction:column;gap:var(--sp-2);margin:0;
+  padding:var(--sp-3);
+  border:1px solid color-mix(in srgb,var(--t-warn) 26%,var(--t-line));
+  border-left:3px solid var(--t-warn);border-radius:var(--r-sm);
+  background:color-mix(in srgb,var(--t-warn-quiet) 65%,var(--t-surface-soft));
+  font-variant-numeric:tabular-nums;
+}
+.ct-tier-status-head{
+  display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);min-width:0;
+}
+.ct-tier-status-kicker{
+  font-size:var(--fs-micro);font-weight:600;color:var(--t-text-faint);letter-spacing:.02em;
+}
+.ct-tier-status-badge{
+  display:inline-flex;align-items:center;padding:1px var(--sp-2);
+  border:1px solid color-mix(in srgb,var(--t-warn) 32%,var(--t-line));
+  border-radius:var(--r-pill);background:var(--t-surface);color:var(--t-warn-ink);
+  font-style:normal;font-size:var(--fs-micro);font-weight:650;line-height:1.4;white-space:nowrap;
+}
+.ct-tier-metrics{
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:var(--sp-2) var(--sp-4);min-width:0;
+}
+.ct-tier-metric{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ct-tier-metric + .ct-tier-metric{
+  padding-left:var(--sp-4);border-left:1px solid var(--t-line);
+}
+.ct-tier-effective[role="status"] strong{
+  font-family:var(--numeric-font);font-size:var(--fs-title);font-weight:700;line-height:1.25;
+  color:var(--t-text-strong);letter-spacing:var(--numeric-spacing);
+}
+.ct-tier-effective[role="status"] small{
+  font-size:var(--fs-micro);line-height:1.4;color:var(--t-text-faint);
+}
+
+/* 强度档位底栏：基础值双列（窄容器折为单列），与相邻「问候窗口 · 内圈」底栏对齐 */
+.ct-tier-inputs{
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:var(--sp-3);align-items:start;min-width:0;
+  margin-top:auto;padding-top:var(--sp-3);border-top:1px solid var(--t-line);
+}
+.ct-tier-inputs .ct-field{gap:var(--sp-1)}
+
+/* 问候窗口 · 内圈：柔和分组槽 + 等宽时刻输入 + 底部深夜开关收尾带 */
+.ct-greet-windows{
+  display:flex;flex-direction:column;gap:var(--sp-3);min-width:0;
+  padding:var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface-soft);
+}
+.ct-greet-windows .ct-field{gap:var(--sp-1)}
+.ct-greet-windows .ct-field input[type="text"]{
+  font-family:var(--numeric-font);font-variant-numeric:tabular-nums;
+  letter-spacing:var(--numeric-spacing);
+}
+.ct-greet-night{
+  margin-top:auto;padding-top:var(--sp-3);border-top:1px solid var(--t-line);
+}
 
 /* ===== 24 小时曲线编辑器 =====
    可直接拖涂：按住横拖过若干小时就改成那个高度。
@@ -984,6 +1122,7 @@
 .ct-budget-sub.is-branch-off > .ct-budget-sub-grid:hover,
 .ct-budget-sub.is-branch-off > .ct-budget-sub-grid:focus-within{opacity:1}
 /* 数字输入框不再吃满整列：数值只有两三位，定宽 + 单位紧跟，读「45 秒」是同一眼的事。 */
+.ct-budgets .ct-field .ct-input-unit{max-width:196px}
 .ct-budgets .ct-field input[type="number"]{max-width:150px}
 /* 一条额度 = 标题行 + 滑轨 + 两端刻度，三样是同一件东西，所以行内只给 8px；
    真正要拉开的是**条与条**之间，由父级的 gap 给。
@@ -1347,6 +1486,18 @@
 @container ct-block (max-width:520px){
   .ct-budget-switches,.ct-budget-sliders,.ct-budget-sub-grid{grid-template-columns:minmax(0,1fr)}
 }
+@container ct-block (max-width:440px){
+  .ct-tier-inputs{grid-template-columns:minmax(0,1fr)}
+}
+@container ct-block (max-width:360px){
+  .ct-tiers{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ct-tier{min-height:80px;padding:var(--sp-2) var(--sp-3) var(--sp-4)}
+}
+@container ct-block (max-width:340px){
+  .ct-tier-metrics{grid-template-columns:minmax(0,1fr);gap:var(--sp-2)}
+  .ct-tier-metric{flex-direction:row;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2)}
+  .ct-tier-metric + .ct-tier-metric{padding-left:0;padding-top:var(--sp-2);border-left:0;border-top:1px solid var(--t-line)}
+}
 @container ct-main (min-width:700px) and (max-width:1059px){
   .ct-gates > .ct-gate:last-of-type:nth-of-type(odd){grid-column:1 / -1}
 }
@@ -1400,10 +1551,6 @@
   .ct-center-title{font-size:var(--fs-body)}
   .ct-center-detail{font-size:var(--fs-micro)}
   .ct-rest{grid-template-columns:minmax(0,1fr)}
-  .ct-tiers{gap:var(--sp-1)}
-  .ct-tier{min-width:58px;padding:var(--sp-2) var(--sp-1) var(--sp-2)}
-  .ct-tier-label{font-size:var(--fs-tiny)}
-  .ct-tier-meta{font-size:var(--fs-micro)}
   .ct-purpose{
     grid-template-columns:minmax(0,1fr) minmax(100px,1fr);
     row-gap:var(--sp-1);
@@ -1453,7 +1600,16 @@
   .ct-weight input[type="range"]{height:36px}
   .ct-quota input[type="range"]{--ct-thumb:18px;height:36px}
 }
+@media (max-width:640px){
+  .ct-tiers{grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2)}
+  .ct-tier{min-height:80px}
+  .ct-tier-inputs{grid-template-columns:minmax(0,1fr)}
+}
 @media (max-width:520px){
+  .ct-tier-metrics{grid-template-columns:minmax(0,1fr);gap:var(--sp-2)}
+  .ct-tier-metric{flex-direction:row;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2)}
+  .ct-tier-metric + .ct-tier-metric{padding-left:0;padding-top:var(--sp-2);border-left:0;border-top:1px solid var(--t-line)}
+  .ct-greet-windows{padding:var(--sp-2)}
   .ct-purpose{grid-template-columns:minmax(0,1fr);row-gap:var(--sp-2)}
   .ct-purpose-state{grid-column:auto;justify-content:flex-start}
   .ct-purposes-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -1528,7 +1684,7 @@
 .ct-block.is-wake > .ct-field > .ct-input-unit,
 .ct-block.is-wake > .ct-field > input{grid-area:control;width:100%}
 .ct-block.is-wake > .ct-field > .ct-input-unit input{min-width:0}
-.ct-block.is-wake .ct-input-unit i{min-width:2.2em}
+.ct-block.is-wake .ct-input-unit i{min-width:2.6em;padding:0 var(--sp-2)}
 
 @container ct-block (max-width:520px){
   .ct-block.is-wake > .ct-switch{
@@ -1591,7 +1747,8 @@
     animation-iteration-count:1 !important;
   }
   .ct-verdict.is-open .ct-dot,.ct-center.is-open::before{opacity:1;transform:none}
-  .ct-bar,.ct-quiet path,.ct-tier,.ct-tier-bar,.ct-btn,.ct-rail button,.ct-rail-icon,
+  .ct-bar,.ct-quiet path,.ct-tier,.ct-tier-bar,.ct-tier-indicator,.ct-input-unit,
+  .ct-btn,.ct-rail button,.ct-rail-icon,
   .ct-switch-track,.ct-switch-track i,.ct-check-box,.ct-weight-fill,.ct-curve-col i,
   .ct-src-group,.ct-src-section,.ct-src-section-fields,.ct-src-row,
   .ct-source-guide-link,.ct-material-card,.ct-budget-sliders,.ct-budget-sub-grid,

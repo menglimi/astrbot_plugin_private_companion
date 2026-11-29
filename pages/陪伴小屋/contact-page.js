@@ -1184,22 +1184,37 @@ window.CompanionContactPage = (() => {
       ${fieldBlock("强度档位 · 三圈", [
         tierPicker(tier),
         `<div class="ct-tier-effective" role="status" aria-live="polite">
-          <span>当前生效</span>
-          <strong>${effectiveInterval === null ? "—" : e(fmtDuration(effectiveInterval))}</strong>
-          <small>两次联系至少间隔</small>
-          <strong>${effectiveIdle === null ? "—" : e(fmtDuration(effectiveIdle))}</strong>
-          <small>对话结束后至少等候</small>
+          <div class="ct-tier-status-head">
+            <span class="ct-tier-status-kicker">当前生效</span>
+            <em class="ct-tier-status-badge">${e(tier.label)}</em>
+          </div>
+          <div class="ct-tier-metrics">
+            <div class="ct-tier-metric">
+              <strong>${effectiveInterval === null ? "—" : e(fmtDuration(effectiveInterval))}</strong>
+              <small>两次联系至少间隔</small>
+            </div>
+            <div class="ct-tier-metric">
+              <strong>${effectiveIdle === null ? "—" : e(fmtDuration(effectiveIdle))}</strong>
+              <small>对话结束后至少等候</small>
+            </div>
+          </div>
         </div>`,
-        numberRow("interval_seconds", "两次联系至少间隔（基础值）", "秒", 60, 604800,
-          interval ? "当前档位实际约 " + fmtDuration(effectiveInterval) : ""),
-        numberRow("idle_seconds", "对话结束后至少等候（基础值）", "秒", 0, 86400,
-          idle !== undefined && Number.isFinite(idle) ? "当前档位实际约 " + fmtDuration(effectiveIdle) : ""),
+        `<div class="ct-tier-inputs">
+          ${numberRow("interval_seconds", "两次联系至少间隔（基础值）", "秒", 60, 604800,
+            interval ? "当前档位实际约 " + fmtDuration(effectiveInterval) : "")}
+          ${numberRow("idle_seconds", "对话结束后至少等候（基础值）", "秒", 0, 86400,
+            idle !== undefined && Number.isFinite(idle) ? "当前档位实际约 " + fmtDuration(effectiveIdle) : "")}
+        </div>`,
       ], "is-ring-tier")}
       ${fieldBlock("问候窗口 · 内圈", [
         toggle("enable_daily_greetings", "启用每日问候", "三个窗口必须当天内结束，不能跨午夜。"),
-        ...ANCHORS.map(([name, , from, to]) => textRow("greeting_" + name + "_window",
-          {morning:"早间", noon:"午间", evening:"晚间"}[name], from + "-" + to, "形如 " + from + "-" + to, {muted: !greetingsOn})),
-        toggle("allow_insomnia_night_message", "允许深夜一条", "深夜窗口显式有界，并按日限额。"),
+        `<div class="ct-greet-windows">
+          ${ANCHORS.map(([name, , from, to]) => textRow("greeting_" + name + "_window",
+            {morning:"早间", noon:"午间", evening:"晚间"}[name], from + "-" + to, "形如 " + from + "-" + to, {muted: !greetingsOn})).join("")}
+        </div>`,
+        `<div class="ct-greet-night">
+          ${toggle("allow_insomnia_night_message", "允许深夜一条", "深夜窗口显式有界，并按日限额。")}
+        </div>`,
       ], "is-ring-greet")}
     </div>`;
   }
@@ -1455,8 +1470,8 @@ window.CompanionContactPage = (() => {
         min="${min}" max="${max}" step="${step}" inputmode="decimal">
       ${help ? `<small class="ct-field-help">${e(help)}</small>` : ""}</label>`;
   }
-  /* 强度档位是一个**控件**，不是下拉：五档的差别是「更快 / 更多」，而这句话
-     只有并排画出来才成立。选中的档位给一条随档位变长的底条。 */
+  /* 强度档位是一个**控件**，不是下拉：六档按 3×2（窄屏 2×3）均衡排布，
+     各带倍率、换算预览与按 (1 − interval_factor) 变长的底条，「更快 / 更多」一目了然。 */
   function tierPicker(tier) {
     const interval = Number(value("interval_seconds"));
     const idle = Number(value("idle_seconds"));
@@ -1469,11 +1484,15 @@ window.CompanionContactPage = (() => {
         const effectiveIdle = Number.isFinite(idle)
           ? fmtDuration(Math.max(0, Math.round(idle * t.idle))) : "—";
         return `<button type="button" role="radio" aria-checked="${on}" data-tier="${t.key}"
-          class="ct-tier${on ? " is-on" : ""}${dirty("proactive_intensity_preset") ? " is-dirty" : ""}"
+          class="ct-tier${on ? " is-on" : ""}${off ? " is-off" : ""}${dirty("proactive_intensity_preset") ? " is-dirty" : ""}"
           title="${off ? "关闭自动联系" : `间隔 ×${t.interval}　等候 ×${t.idle}`}">
           <span class="ct-tier-bar" style="--fill:${(1 - t.interval) * 100}%"></span>
-          <span class="ct-tier-label">${e(t.label)}</span>
-          ${off ? `<span class="ct-tier-meta">停发自动消息</span>` :
+          <span class="ct-tier-head">
+            <span class="ct-tier-label">${e(t.label)}</span>
+            <span class="ct-tier-indicator" aria-hidden="true">${on ? ICON.check : ""}</span>
+          </span>
+          ${off ? `<span class="ct-tier-meta">停发自动消息</span>
+             <span class="ct-tier-effective">仅保留被动回应</span>` :
             `<span class="ct-tier-meta">间隔 ×${t.interval}</span>
              <span class="ct-tier-effective">约 ${e(effectiveInterval)} · 等候 ${e(effectiveIdle)}</span>`}
         </button>`;
