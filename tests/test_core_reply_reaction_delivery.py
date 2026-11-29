@@ -11,6 +11,8 @@ from types import SimpleNamespace as NS
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, activate_core_reply_delivery_guard, prepare_core_reply_event
 from astrbot_host.core_reply_reaction_delivery import (
+    REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS,
+    _reaction_retrieval_timeout_seconds,
     capture_core_reaction_intent, observe_core_reaction_response, prepare_core_reaction_message,
 )
 from astrbot_host.core_reply_tools import inject_core_reply_tools
@@ -39,6 +41,44 @@ class ReplyIntentTests(unittest.TestCase):
     def test_reaction_metadata_tolerates_case_spacing_and_typo_variants(self):
         text = '晚安。<PC-reaction-expression>{"intent":"温柔道晚安"}</pcc reaction_expression>'
         self.assertEqual(extract_reply_intent(text), ("晚安。", "温柔道晚安"))
+
+    def test_outer_retrieval_timeout_accounts_for_vision_review_and_fallback_budgets(self):
+        # Regression: timeout_seconds=5 with vision_review_timeout_seconds=15 previously
+        # hit outer wait_for(timeout=15s) before _review() could time out and fail open.
+        prod_settings = {
+            "timeout_seconds": 5,
+            "vision_review": True,
+            "vision_review_timeout_seconds": 15,
+            "vision_review_provider": "",
+            "analysis_provider": "primary-vision",
+            "vision_review_fallback_provider": "",
+        }
+        budget = _reaction_retrieval_timeout_seconds(
+            prod_settings,
+            reaction_settings=NS(vision_verify_mode="embedding", candidate_limit=6),
+        )
+        self.assertEqual(budget, 5 * 2 + 15 * 3 + REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS)
+
+        with_fallback = {**prod_settings, "vision_review_fallback_provider": "backup-vision"}
+        fallback_budget = _reaction_retrieval_timeout_seconds(
+            with_fallback,
+            reaction_settings=NS(vision_verify_mode="always", candidate_limit=6),
+        )
+        self.assertEqual(fallback_budget, 5 * 2 + 15 * 2 * 3 + REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS)
+
+        single_candidate = _reaction_retrieval_timeout_seconds(
+            prod_settings,
+            reaction_settings=NS(vision_verify_mode="embedding", candidate_limit=1),
+        )
+        self.assertEqual(single_candidate, 5 * 2 + 15 + REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS)
+
+        disabled_store = _reaction_retrieval_timeout_seconds({**prod_settings, "vision_review": False})
+        self.assertEqual(disabled_store, 15.0)
+        disabled_mode = _reaction_retrieval_timeout_seconds(
+            prod_settings,
+            reaction_settings=NS(vision_verify_mode="off", candidate_limit=6),
+        )
+        self.assertEqual(disabled_mode, 15.0)
 
 
 class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
@@ -260,3 +300,41 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
             await event.send(message)
         self.assertEqual(event.sent, [])
         self.assertEqual(self.queued, [])
+
+    async def test_outer_timeout_allows_inner_vision_review_fail_open_to_deliver(self):
+        import asyncio
+        from unittest.mock import patch
+
+        event, message = await self.prepare(mode="separate_after")
+        orig_settings = self.semantic.store.settings()
+        # With timeout_seconds=0.10, the legacy timeout_seconds * 3 = 0.30s ceiling
+        # would cancel search (0.08s) + vision review timeout (0.25s) = 0.33s before
+        # _review() could fail open; the new budget includes vision_review_timeout_seconds.
+        fast_settings = {
+            **orig_settings,
+            "timeout_seconds": 0.10,
+            "vision_review": True,
+            "vision_review_timeout_seconds": 0.25,
+            "vision_review_provider": "slow-vision",
+            "vision_review_fallback_provider": "",
+        }
+        orig_embed = self.semantic.gateway.port.embed
+
+        async def delayed_embed(*args, **kwargs):
+            await asyncio.sleep(0.08)
+            return await orig_embed(*args, **kwargs)
+
+        async def hanging_analyze(provider_id, prompt, urls):
+            await asyncio.sleep(1.0)
+            return {"fit": True, "reason": "late"}
+
+        self.semantic.gateway.port.embed = delayed_embed
+        self.semantic.gateway.port.analyze = hanging_analyze
+        with patch.object(self.semantic.store, "settings", return_value=fast_settings):
+            await event.send(message)
+
+        self.assertEqual(len(event.sent), 2)
+        reaction = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_reaction_reply"]
+        self.assertEqual(reaction["reason"], "prepared")
+        self.assertEqual(reaction["payload"]["items"][0]["review"]["state"], "unavailable")
+        self.assertEqual(reaction["payload"]["items"][0]["review"]["code"], "TimeoutError")

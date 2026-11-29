@@ -118,11 +118,18 @@ class StyleLearningOutputTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.parse(self.signal(confidence=value))
 
-    def test_rejects_extra_fields(self):
+    def test_ignores_harmless_extra_signal_fields_while_rejecting_top_level_extra_fields(self):
         payload = self.signal()
         payload["signals"][0]["note"] = "x"
+        payload["signals"][0]["severity"] = "low"
+        parsed = self.parse(payload)
+        self.assertEqual(len(parsed.signals), 1)
+        self.assertEqual(parsed.signals[0].dimension, "punctuation")
+
+        bad_top = self.signal()
+        bad_top["extra"] = "x"
         with self.assertRaises(ValueError):
-            self.parse(payload)
+            self.parse(bad_top)
 
     def test_bounds_candidate_count_and_text(self):
         payload = self.signal()

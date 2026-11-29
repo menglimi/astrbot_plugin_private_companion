@@ -68,6 +68,7 @@ _IID_ISHELL_WINDOWS = "{85CB6900-4D95-11CF-960C-0080C7F4EE85}"
 _IID_IWEBBROWSER_APP = "{0002DF05-0000-0000-C000-000000000046}"
 
 _EXPLORER_WINDOW_CLASSES = frozenset({"CabinetWClass", "ExploreWClass"})
+_NON_INTERACTIVE_DESKTOPS = frozenset({"winlogon", "disconnect", "screen-saver"})
 _FOREGROUND_WAIT_SECONDS = 1.4
 _FOREGROUND_POLL_INTERVAL = 0.08
 _POSIX_IMMEDIATE_CHECK_SECONDS = 0.05
@@ -332,11 +333,23 @@ def _windows_interactive_desktop_status(api) -> tuple[bool, str]:
         return True, "unknown"
 
     detail = f"winsta={winsta or '?'} thread_desktop={thread_desktop or '?'} input_desktop={input_desktop or '?'}"
-    if winsta and winsta.casefold() != "winsta0":
+    winsta_norm = winsta.casefold() if winsta else ""
+    thread_norm = thread_desktop.casefold() if thread_desktop else ""
+    input_norm = input_desktop.casefold() if input_desktop else ""
+
+    if winsta_norm and winsta_norm != "winsta0":
         return False, detail
-    if thread_desktop and thread_desktop.casefold() != "default":
+    if input_norm in _NON_INTERACTIVE_DESKTOPS or thread_norm in _NON_INTERACTIVE_DESKTOPS:
         return False, detail
-    if input_desktop and thread_desktop and input_desktop.casefold() != thread_desktop.casefold():
+    # Processes running under interactive WinSta0 inside an isolated/sandboxed
+    # thread desktop (such as ``exebox-*``) still belong to the active desktop
+    # session when the visible input desktop is ``Default``; ShellExecuteW and
+    # explorer.exe delegate cleanly to the interactive shell.
+    if winsta_norm == "winsta0" and input_norm == "default":
+        return True, detail
+    if thread_norm and thread_norm != "default":
+        return False, detail
+    if input_norm and thread_norm and input_norm != thread_norm:
         return False, detail
     return True, detail
 
