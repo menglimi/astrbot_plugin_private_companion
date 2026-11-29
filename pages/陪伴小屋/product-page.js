@@ -516,7 +516,7 @@ window.CompanionProduct = (() => {
     // role defaults, and group config routes expose role-owned system prompts.
     if (!target() && ownerTarget.scope_kind === "group")
       return {...owner, reply_api:null, group_memory_api:null};
-    if (target()?.scope_kind !== "group" || owner === current) return owner;
+    if (target()?.scope_kind !== "group" || target()?.group_id === "*" || owner === current) return owner;
     return {...owner, reply_api:current?.reply_api || null, model_api:current?.model_api || null,
       role_config_api:current?.role_config_api || null, group_memory_api:current?.group_memory_api || null};
   };
@@ -1027,8 +1027,13 @@ window.CompanionProduct = (() => {
     return scoped() || hosted() && !catalog && Boolean(loading || notice);
   }
   function targetLabel(item) {
-    const kind = item.scope_kind === "group" || item.group_id ? "群聊" : "私聊";
-    const id = nativeId(item.group_id || item.participant_id);
+    const isGroup = item.scope_kind === "group" || Boolean(item.group_id);
+    const rawId = isGroup ? item.group_id : item.participant_id;
+    if (rawId === "*") {
+      return isGroup ? "全部群聊（通配路由）" : "全部私聊（通配路由）";
+    }
+    const kind = isGroup ? "群聊" : "私聊";
+    const id = nativeId(rawId);
     return `${kind} ${item.display_name ? item.display_name + (id ? `（${id}）` : "") : id || "当前对象"}`;
   }
   const nativeId = value => /^\d+$/.test(String(value || "")) ? String(value) : "";

@@ -166,3 +166,42 @@
 .hw-health-switches h5{margin:0 0 3px;font-size:var(--fs-body);color:var(--t-text-strong)}
 .hw-health-switches p{margin:0;color:var(--t-text-soft);font-size:var(--fs-tiny);line-height:1.6}
 .hw-health-switches .hw-health-check{margin:0;white-space:nowrap}
+.native-setting-head{display:inline-flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
+.native-prov-badge{
+  display:inline-flex;align-items:center;
+  padding:1px var(--sp-2);border-radius:var(--r-pill);
+  font-size:var(--fs-micro);font-weight:500;line-height:1.45;white-space:nowrap;
+  border:1px solid var(--t-line);background:var(--t-surface);color:var(--t-text-faint);
+}
+.native-prov-badge.is-override{
+  border-color:color-mix(in srgb,var(--t-accent) 40%,var(--t-line));
+  background:var(--t-accent-quiet);color:var(--t-accent-ink);
+}
+.native-prov-badge.is-inherit{
+  border-color:var(--t-line);background:var(--t-surface-sunken);color:var(--t-text-faint);
+}
+.native-prov-badge.is-shadowed{
+  border-color:color-mix(in srgb,var(--t-warn) 42%,var(--t-line));
+  background:var(--t-warn-quiet);color:var(--t-warn-ink);
+}
+.native-reset-btn{
+  padding:2px var(--sp-2);border-radius:var(--r-pill);
+  border:1px solid color-mix(in srgb,var(--t-accent) 36%,var(--t-line));
+  background:var(--t-surface);color:var(--t-accent-ink);
+  font:inherit;font-size:var(--fs-micro);font-weight:500;cursor:pointer;
+}
+.native-reset-btn:hover:not(:disabled){background:var(--t-accent-quiet)}
+.native-layer-banner{
+  display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);flex-wrap:wrap;
+  margin:0 0 var(--sp-3);padding:var(--sp-2) var(--sp-3);
+  border-radius:var(--r-sm);border:1px solid var(--t-line);
+  font-size:var(--fs-tiny);line-height:1.5;
+}
+.native-layer-banner.is-shadowed{
+  border-color:color-mix(in srgb,var(--t-warn) 42%,var(--t-line));
+  background:var(--t-warn-quiet);color:var(--t-warn-ink);
+}
+.native-layer-banner.is-window{
+  border-color:color-mix(in srgb,var(--t-accent) 34%,var(--t-line));
+  background:var(--t-accent-quiet);color:var(--t-accent-ink);
+}

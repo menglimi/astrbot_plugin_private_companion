@@ -179,6 +179,20 @@ body.room-editing .product-scope{display:none}
 
 .role-context-badge{padding-block:var(--sp-1);background:transparent;border-bottom:0}
 .role-context-badge span{border:1px solid var(--t-line);border-radius:var(--r-pill);padding:2px var(--sp-2)}
+.role-context .role-context-scope{
+  display:inline-flex;align-items:center;gap:var(--sp-1);
+  padding:2px var(--sp-2);border-radius:var(--r-pill);
+  border:1px solid var(--t-line);background:var(--t-surface-soft);
+  color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.45;
+}
+.role-context .role-context-scope.is-role{
+  border-color:color-mix(in srgb,var(--t-accent) 28%,var(--t-line));
+  background:var(--t-accent-quiet);color:var(--t-accent-ink);
+}
+.role-context .role-context-scope.is-window{
+  border-color:color-mix(in srgb,var(--t-warn) 36%,var(--t-line));
+  background:var(--t-warn-quiet);color:var(--t-warn-ink);
+}
 
 @media(prefers-reduced-motion:reduce){
   .furniture-brief-tile{transition:none}

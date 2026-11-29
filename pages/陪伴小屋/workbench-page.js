@@ -1177,19 +1177,84 @@ window.CompanionWorkbench = (() => {
     return {spans, gridMode: ""};
   }
 
+  function provenanceBadgeMarkup(state, name, item, provenance, container) {
+    if (container.presentation === "journal") return "";
+    const entry = provenance?.[name];
+    const writeLayer = item.writeLayer || container.writeLayer;
+    if (writeLayer === "window" && container.layers.length > 1 && entry) {
+      if (entry.explicit === true && entry.layer === "window") {
+        return `<span class="wb-prov-badge is-override" data-wb-provenance="override">本会话覆盖</span>`;
+      }
+      if (entry.explicit === false && entry.layer === "role") {
+        return `<span class="wb-prov-badge is-inherit" data-wb-provenance="role">跟随角色</span>`;
+      }
+    }
+    if (writeLayer === "role" && Array.isArray(state.status?.shadowed_window_fields)
+        && state.status.shadowed_window_fields.includes(name)) {
+      return `<span class="wb-prov-badge is-shadowed" data-wb-provenance="shadowed"`
+        + ` title="已有具体会话单独覆盖了此项，角色默认值在该会话不生效">已被会话覆盖</span>`;
+    }
+    return "";
+  }
+
+  function layerBannerMarkup(state, container) {
+    if (!state.status || container.presentation === "journal") return "";
+    if (container.writeLayer === "role") {
+      const shadowed = Array.isArray(state.status.shadowed_window_fields)
+        ? state.status.shadowed_window_fields : [];
+      if (!shadowed.length) return "";
+      const windows = Array.isArray(state.status.shadowed_windows) ? state.status.shadowed_windows : [];
+      const preview = shadowed.slice(0, 3)
+        .map(name => container.fields[name]?.label || name).join("、");
+      const more = shadowed.length > 3 ? ` 等 ${shadowed.length} 项` : "";
+      const winLabel = windows.length ? `有 ${windows.length} 个具体会话` : "有具体会话";
+      const canResetCurrent = Boolean(container.resetWindowPath)
+        && windows.some(item => item && item.is_current_window);
+      return `<div class="wb-layer-banner is-shadowed" role="status" data-wb-layer-banner="shadowed">`
+        + `${icon("layers")}<span>${e(winLabel)}覆盖了 ${e(preview)}${e(more)}；这些会话运行时会优先使用会话覆盖值。</span>`
+        + (canResetCurrent
+          ? `<button type="button" class="button small" data-wb-action="reset-window-all"${state.locked() ? " disabled" : ""}>清除当前会话覆盖</button>`
+          : "")
+        + `</div>`;
+    }
+    if (container.writeLayer === "window" && container.resetWindowPath) {
+      const overrides = Array.isArray(state.status.window_override_fields)
+        ? state.status.window_override_fields
+        : Object.entries(state.status.provenance || {})
+            .filter(([, prov]) => prov?.explicit === true && prov.layer === "window")
+            .map(([name]) => name);
+      if (!overrides.length) return "";
+      return `<div class="wb-layer-banner is-window" role="status" data-wb-layer-banner="window">`
+        + `${icon("layers")}<span>当前会话已单独覆盖 ${overrides.length} 项设置，其余项跟随角色通用默认。</span>`
+        + `<button type="button" class="button small" data-wb-action="reset-window-all"${state.locked() ? " disabled" : ""}>全部恢复跟随角色</button>`
+        + `</div>`;
+    }
+    return "";
+  }
+
   function fieldMarkup(state, container, name, spanClass = "") {
     const item = container.fields[name];
     if (!item) return "";
     const value = state.draft[name];
     const provenance = state.status?.provenance?.[name] || {};
     const inherited = provenance.explicit === false && provenance.layer !== null;
-    const layerEditable = !item.editable.length || item.editable.includes(item.writeLayer || container.writeLayer);
+    const writeLayer = item.writeLayer || container.writeLayer;
+    const windowOverridden = provenance.explicit === true && provenance.layer === "window"
+      && writeLayer === "window" && container.layers.length > 1;
+    const layerEditable = !item.editable.length || item.editable.includes(writeLayer);
     const locked = state.locked() || !layerEditable;
     const label = e(item.label || name);
-    const reset = inherited && !locked
-      ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复继承</button>` : "";
+    const provBadge = provenanceBadgeMarkup(state, name, item, state.status?.provenance, container);
+    const reset = windowOverridden && !locked && container.resetWindowPath
+      ? `<button type="button" class="wb-reset wb-reset-window" data-wb-reset-window="${e(name)}"`
+        + ` title="清除本会话覆盖，立即恢复跟随角色默认">${icon("undo-2")}恢复跟随角色</button>`
+      : windowOverridden && !locked && container.resettable
+        ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复跟随角色</button>`
+        : inherited && !locked
+          ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复继承</button>` : "";
     const dirty = state.base && value !== state.base[name] ? " is-dirty" : "";
     const inheritClass = inherited ? " is-inherited" : "";
+    const overrideClass = windowOverridden ? " is-window-override" : "";
     const visible = !item.visibleWhen || Object.entries(item.visibleWhen)
       .every(([field, expected]) => state.draft?.[field] === expected);
     /* 说明与错误各自有个 id：控件的 aria-describedby 在 paint() 之后统一挂
@@ -1202,22 +1267,21 @@ window.CompanionWorkbench = (() => {
       return `<div class="wb-field-note" data-wb-field-note="${e(item.name)}">${html}</div>`;
     };
     if (container.presentation === "policy") {
-      const writeLayer = item.writeLayer || container.writeLayer;
       const overridden = provenance.explicit === true && provenance.layer === writeLayer
         && container.layers.length > 1;
       const pendingReset = Array.isArray(state.resetFields) && state.resetFields.includes(name);
       const policyReset = !locked && (overridden || pendingReset)
         ? `<button type="button" class="wb-reset wb-policy-reset${pendingReset ? " is-pending" : ""}" data-wb-reset="${e(name)}">${icon("undo-2")}<span>${pendingReset ? "已标记恢复继承" : "恢复继承"}</span></button>` : "";
       return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
-        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>${policyReset}</div>`
+        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>${policyReset}</div>`
         + (item.help ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
         + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
         + fieldNoteMarkup(item, value, state)
         + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div></div>`;
     }
-    return `<div class="wb-field${dirty}${inheritClass}${layerEditable ? "" : " is-layer-locked"}${spanClass}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
+    return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${spanClass}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
       + (container.presentation === "journal" ? "" : railMarkup(state, name, item, state.status?.provenance, container))
-      + `<div class="wb-field-main"><span class="wb-label">${label}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>`
+      + `<div class="wb-field-main"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>`
       + (item.help && container.presentation !== "journal" ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
       + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
       + fieldNoteMarkup(item, value, state)
@@ -1365,6 +1429,7 @@ window.CompanionWorkbench = (() => {
            + `<button type="button" class="button small" data-wb-action="abandon"${s.busy ? " disabled" : ""}`
            + ` title="不再核对这次请求，读取服务端当前值；草稿会保留">放弃核对并重新读取</button>`
            + `</div></div>` : "")
+      + layerBannerMarkup(s, container)
       + legend + body
       + `<div class="wb-actions${actionsDirty ? " is-dirty" : ""}">`
       + `<span class="wb-save-context"><button type="button" class="wb-save${s.busy ? " is-busy" : ""}${s.savedState || ""}"`
@@ -1414,6 +1479,7 @@ window.CompanionWorkbench = (() => {
          否则多带一个字段会被严格校验的分区直接拒掉。 */
       valuesKey = "settings", savePath = "/configure", requestSection = null,
       tokenKey = "edit_token", sendTokenKey = null, resetKey = null,
+      resetWindowPath = "", saveLayer = null,
       /* 字段名在读取侧与写入侧可以不同：记忆分区读短名 `enabled`、
          写长名 `memory.enabled`（后端 `_normalize_patch` 按 field_id 查表，
          而它自己的测试就断言长名）。声明的函数把草稿名翻成网线上的名字。 */
@@ -1608,6 +1674,7 @@ window.CompanionWorkbench = (() => {
         /* 只有声明了 resetKey 的分区才提供「全部恢复继承」：
            没有这条协议的分区点了会写出错误请求。 */
         resettable: Boolean(resetKey),
+        resetWindowPath: resetWindowPath || "",
         drawRails: state.drawRails,
       };
     }
@@ -2285,6 +2352,8 @@ window.CompanionWorkbench = (() => {
         updateOrder(orderNatural.dataset.wbOrderNatural, [], "已恢复自然顺序。", null);
         return;
       }
+      const resetWindow = event.target.closest("[data-wb-reset-window]");
+      if (resetWindow) { void resetWindowOverrides([resetWindow.dataset.wbResetWindow]); return; }
       const reset = event.target.closest("[data-wb-reset]");
       if (reset) { revertField(reset.dataset.wbReset); return; }
       const action = event.target.closest("[data-wb-action]")?.dataset.wbAction;
@@ -2292,6 +2361,7 @@ window.CompanionWorkbench = (() => {
       if (action === "save") { void save(false); return; }
       if (action === "retry") { void save(true); return; }
       if (action === "abandon") { void abandonPending(); return; }
+      if (action === "reset-window-all") { void resetWindowOverrides(null); return; }
       if (action === "pick-window") {
         const picker = document.querySelector("[data-role-window]");
         if (picker) {
@@ -3000,6 +3070,7 @@ window.CompanionWorkbench = (() => {
           [writeTokenKey]: request.edit_token,
           changes: request.changes,
           ...(resetKey ? {[resetKey]: request.reset_to_inherit || []} : {}),
+          ...(saveLayer ? {layer: saveLayer} : {}),
         };
         /* /config/configure multiplexes groups and requires `section`; the
            reply/expression/memory routes identify their group in the path and
@@ -3256,8 +3327,65 @@ window.CompanionWorkbench = (() => {
       return true;
     }
 
+    async function resetWindowOverrides(fields = null) {
+      if (!resetWindowPath || state.busy || state.loading || state.denied || state.pending || !state.status) return;
+      const targetFields = Array.isArray(fields) && fields.length ? fields : null;
+      const ticket = state.ticket;
+      state.busy = true;
+      state.bad = false;
+      state.ok = false;
+      state.notice = targetFields ? "正在恢复跟随角色默认…" : "正在清除当前会话覆盖…";
+      paint();
+      try {
+        const body = {
+          operation_key: crypto.randomUUID(),
+          ...(targetFields ? {fields: targetFields.map(wireName)} : {}),
+          ...(saveLayer ? {layer: saveLayer} : {}),
+        };
+        const result = await api("POST", endpoint + resetWindowPath, body);
+        if (ticket !== state.ticket) return;
+        const fresh = result.status?.sections ? result.status.sections[group] : result.status;
+        const freshValues = fresh && fresh[valuesKey];
+        if (freshValues && typeof freshValues === "object") {
+          if (valuesKey !== "settings") fresh.settings = freshValues;
+          if (tokenKey !== "edit_token" && typeof fresh[tokenKey] === "string") {
+            fresh.edit_token = fresh[tokenKey];
+          }
+          const nextContainer = buildContainer(fresh);
+          normalizeWordLists(fresh.settings, nextContainer.fields);
+          state.status = fresh;
+          state.container = nextContainer;
+          state.base = {...fresh.settings};
+          state.draft = draftFrom(fresh.settings, fresh);
+          state.conflicts = {};
+          state.stale = false;
+          resets_ = targetFields ? resets_.filter(name => !targetFields.includes(name)) : [];
+          if (onStatus) onStatus(fresh);
+        }
+        state.busy = false;
+        state.ok = true;
+        const resetCount = Array.isArray(result.reset_fields) ? result.reset_fields.length : 0;
+        if (targetFields && targetFields.length === 1) {
+          const fieldLabel = labels[targetFields[0]] || targetFields[0];
+          state.notice = `「${fieldLabel}」已恢复跟随角色默认。`;
+        } else {
+          state.notice = resetCount
+            ? `已清除 ${resetCount} 项会话覆盖并恢复跟随角色默认。`
+            : "当前会话已与角色通用默认一致。";
+        }
+        paint();
+        if (!freshValues) void refresh({quiet: true, force: true});
+      } catch (problem) {
+        if (ticket !== state.ticket) return;
+        state.busy = false;
+        state.bad = true;
+        state.notice = localized(problem, "恢复跟随角色失败，请刷新核对后重试。");
+        paint();
+      }
+    }
+
     /* 句柄不能叫 api：同一作用域里已有一个 async function api（桥调用）。 */
-    const handle = {group, title, mount, attach, unmount, refresh, state, save, saveField, stop,
+    const handle = {group, title, mount, attach, unmount, refresh, state, save, saveField, resetWindowOverrides, stop,
       start: schedule, selectSection, setVisibleGroups, dirty, changedFields, saveBeforeLeave, discard,
       connected: () => { const root = mountPoint(); return !!root && root.isConnected !== false; }};
     return handle;
