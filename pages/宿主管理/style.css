@@ -412,6 +412,7 @@ dialog::backdrop { background: var(--backdrop); }
 .binding-editor-heading, .binding-footer, .editor-column-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .binding-editor-heading h3 { margin: 0; }
 .binding-editor-heading p { margin: 4px 0 0; color: var(--muted); }
+.binding-shared-hint { margin: 8px 0 0; padding: 7px 10px; border-left: 2.5px solid var(--accent); border-radius: 0 7px 7px 0; background: var(--accent-soft); color: var(--ink); font-size: var(--fs-micro); line-height: 1.55; }
 .binding-options { display: flex; gap: 12px; flex-wrap: wrap; margin: 14px 0; }
 .binding-options label { display: grid; gap: 5px; font-size: var(--fs-micro); color: var(--muted); }
 .binding-options select, .binding-row input, .binding-row select, .session-persona-field select { min-height: 34px; min-width: 0; max-width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; background: var(--surface); color: var(--ink); font: inherit; }
@@ -433,6 +434,9 @@ dialog::backdrop { background: var(--backdrop); }
 .role-binding-card { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-muted); }
 .role-binding-heading { display: flex; min-width: 0; align-items: center; gap: 8px; }
 .role-binding-heading input { min-width: 0; min-height: 34px; flex: 1; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; }
+.role-reuse-select { flex: 0 1 176px; min-width: 0; max-width: 100%; min-height: 34px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; font-size: var(--fs-micro); cursor: pointer; }
+.role-reuse-select[hidden] { display: none; }
+.role-reuse-select:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; }
 .role-persona-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr)); gap: 5px 10px; margin-top: 9px; }
 .role-persona-choice { display: flex; min-width: 0; align-items: flex-start; gap: 7px; padding: 6px 2px; color: var(--ink-soft); font-size: var(--fs-micro); line-height: 1.4; overflow-wrap: anywhere; }
 .role-persona-choice[hidden], .role-persona-empty[hidden] { display: none; }
@@ -529,6 +533,7 @@ dialog::backdrop { background: var(--backdrop); }
   .account-binding-heading small { grid-column: 1 / -1; grid-row: 2; }
   .role-binding-heading { flex-wrap: wrap; }
   .role-binding-heading input { flex-basis: 140px; }
+  .role-reuse-select { flex: 1 1 140px; }
   .role-persona-choices { grid-template-columns: minmax(0, 1fr); }
   .session-group-interaction { align-items: flex-start; flex-direction: column; gap: 2px; }
   .group-target-panel .panel-heading { flex-direction: column; }
