@@ -65,6 +65,19 @@ def voice_prompt_instruction(policy, provider_instruction="", rules_override="",
                                       singing_instruction) if part)
 
 
+def _cleanup_voice_policy(prepared):
+    """Return active voice policy, or configured model-tag policy for non-voice turn cleanup."""
+    if not isinstance(prepared, Mapping):
+        return None
+    active = prepared.get("voice_reply_policy")
+    if isinstance(active, VoiceReplyPolicy):
+        return active
+    configured = prepared.get("configured_voice_reply_policy")
+    if isinstance(configured, VoiceReplyPolicy) and configured.uses_model_tags:
+        return configured
+    return None
+
+
 def observe_core_voice_response(event, response, *, final=True):
     """Capture speech before native regex segmentation can break its wrappers."""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -77,19 +90,24 @@ def observe_core_voice_response(event, response, *, final=True):
     core["_voice_observed_response"] = response
     prepared = core.get("prepared")
     policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
-    singsing = bool(isinstance(prepared, Mapping) and prepared.get("voice_singsing_enabled"))
+    cleanup_policy = _cleanup_voice_policy(prepared)
+    singsing = bool(isinstance(prepared, Mapping) and (
+        prepared.get("voice_singsing_enabled") or prepared.get("configured_voice_singsing_enabled")
+    ))
     result_chain = getattr(response, "result_chain", None)
     chain = getattr(result_chain, "chain", None)
     if isinstance(chain, list):
         text = _plain_text(result_chain)
-        visible, spans, cleaned = _clean_plain_runs(result_chain, policy, unwrap_calls=False, singsing=singsing)
+        visible, spans, cleaned = _clean_plain_runs(result_chain, cleanup_policy, unwrap_calls=False, singsing=singsing)
         if visible != text:
             chain[:] = cleaned.chain
     else:
         text = getattr(response, "completion_text", "") or ""
-        visible, spans = separate_spoken(text, policy, singsing=singsing)
+        visible, spans = separate_spoken(text, cleanup_policy, singsing=singsing)
         if visible != text:
             response.completion_text = visible
+    if not isinstance(policy, VoiceReplyPolicy):
+        spans = ()
     core["_voice_checked_code_reply"] = visible if any(is_code for is_code, _ in markdown_code_runs(visible)) else ""
     repaired = core.pop("_voice_repaired_response", None)
     if repaired is not None and repaired["response"] is response:
@@ -109,16 +127,59 @@ def observe_core_voice_response(event, response, *, final=True):
                     core["_voice_response_diagnostics"]["reason"])
 
 
+def clean_core_voice_response_text(event, response):
+    """Run post-voice exact-dedup safety net while keeping authored voice span offsets aligned."""
+    if (response is None or getattr(response, "role", None) != "assistant"
+            or getattr(response, "is_chunk", False)):
+        return 0
+    from .core_reply_cleanup import clean_reply_text
+
+    text = getattr(response, "completion_text", "") or ""
+    cleaned, removed = clean_reply_text(text)
+    if not removed:
+        return 0
+    response.completion_text = cleaned
+    for part in getattr(getattr(response, "result_chain", None), "chain", ()) or ():
+        if type(getattr(part, "text", None)) is str:
+            part.text, _ = clean_reply_text(part.text)
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    authored = core.get("_voice_authored") if isinstance(core, dict) else None
+    if isinstance(authored, dict) and authored.get("visible") == text:
+        old_len = len(text)
+        new_len = len(cleaned)
+        remapped, seen = [], set()
+        for offset, speech in authored.get("spans", ()):
+            if new_len <= 0:
+                continue
+            if offset >= new_len:
+                delta = old_len - new_len
+                mapped = offset - delta if delta > 0 and offset >= delta else 0
+                mapped = max(0, min(mapped, new_len - 1))
+            else:
+                mapped = offset
+            key = (mapped, speech)
+            if key not in seen:
+                seen.add(key)
+                remapped.append((mapped, speech))
+        authored["visible"] = cleaned
+        authored["spans"] = tuple(remapped)
+    return removed
+
+
 def capture_core_voice_message(event, message):
     """Consume native tool speech before text cleanup or segmentation."""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     prepared = core.get("prepared") if isinstance(core, dict) else None
     policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
+    cleanup_policy = _cleanup_voice_policy(prepared)
     source = _plain_text(message)
-    if not isinstance(policy, VoiceReplyPolicy) or _already_checked_code(core, source):
+    if not isinstance(cleanup_policy, VoiceReplyPolicy) or _already_checked_code(core, source):
         return message
-    visible, spans, cleaned = _clean_plain_runs(message, policy, singsing=bool(prepared.get("voice_singsing_enabled")))
-    if spans:
+    singsing = bool(isinstance(prepared, Mapping) and (
+        prepared.get("voice_singsing_enabled") or prepared.get("configured_voice_singsing_enabled")
+    ))
+    visible, spans, cleaned = _clean_plain_runs(message, cleanup_policy, singsing=singsing)
+    if spans and isinstance(policy, VoiceReplyPolicy):
         core["_voice_authored"] = {"visible": visible, "spans": spans, "cursor": 0, "used": set()}
         return cleaned
     if visible == source:
