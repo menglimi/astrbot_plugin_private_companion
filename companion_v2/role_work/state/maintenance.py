@@ -729,7 +729,8 @@ class StateMaintenance:
             return None
         return "idle_no_change"
 
-    def prepare(self, context, instruction, request_id, *, intervention=False, expected_input_epoch=None):
+    def prepare(self, context, instruction, request_id, *, intervention=False, expected_input_epoch=None,
+                combined_calendar_job=None):
         self.app.require_running()
         if intervention:
             self._check_intervention(context, self.tasks.now())
@@ -794,7 +795,8 @@ class StateMaintenance:
             "intervention_dialogue_fingerprint": intervention_dialogue_fingerprint,
             "input_epoch": (expected_input_epoch if expected_input_epoch is not None
                             else self._input_epochs.get(context.key, 0)),
-            "input_fingerprint": input_fingerprint}
+            "input_fingerprint": input_fingerprint,
+            **({"combined_calendar_job": combined_calendar_job} if combined_calendar_job is not None else {})}
 
     @outcome
     def validate(self, spec, at):
@@ -812,6 +814,10 @@ class StateMaintenance:
             raise TaskError("state_binding_changed", "original persona is no longer bound")
         if job.get("intervention"):
             self._check_intervention(spec.context, at)
+        if job.get("combined_calendar_job") is not None:
+            from companion_v2.role_work.combined_intervention import validate_combined_calendar_job
+            validate_combined_calendar_job(self.app, job["combined_calendar_job"], at,
+                                           committed=spec.task_id in self.committed)
         if spec.task_id not in self.committed:
             events = self._events(spec.context, since=job["previous"].get("updated_at"))
             fingerprint = digest([(event.scoped_key, encode(event.source)) for event in events])
@@ -844,7 +850,8 @@ class StateMaintenance:
                 raise TaskError("state_material_changed", "the role's skills changed during maintenance")
         return True
 
-    async def run(self, context, instruction, request_id, *, intervention=False, expected_input_epoch=None):
+    async def run(self, context, instruction, request_id, *, intervention=False, expected_input_epoch=None,
+                  combined_calendar_job=None):
         key = "state-task-" + digest([context.key, request_id])
         if self.closed:
             raise TaskError("state_closed", "maintenance is closed")
@@ -864,7 +871,8 @@ class StateMaintenance:
         if binding[2] is not None:
             await binding[2](context.scope, context.role_binding, instruction)
         job = self.prepare(context, instruction, request_id, intervention=intervention,
-                           expected_input_epoch=expected_input_epoch)
+                           expected_input_epoch=expected_input_epoch,
+                           combined_calendar_job=combined_calendar_job)
         self.pending[key] = job
         try:
             require(self.tasks.submit(TaskSpec(key, context, KIND, digest(job), request_id,
@@ -966,6 +974,19 @@ class StateMaintenance:
         if isinstance(previous_cycle, dict):
             previous = {**previous, "cycle_timeline": {
                 key: value for key, value in previous_cycle.items() if key != "phase_expression"}}
+        combined_cal = job.get("combined_calendar_job")
+        combined_extra_materials = ()
+        combined_extra_instruction = ""
+        if combined_cal is not None:
+            from companion_v2.role_work.combined_intervention import (
+                COMBINED_INTERVENTION_INSTRUCTION,
+                apply_combined_calendar_changes,
+                combined_calendar_material,
+                parse_combined_intervention_output,
+                record_combined_calendar_result,
+            )
+            combined_extra_materials = (combined_calendar_material(combined_cal),)
+            combined_extra_instruction = COMBINED_INTERVENTION_INSTRUCTION
         materials = (PromptMaterial("role.state", "maintenance_basis", encode({
             "at": job["at"], "today": job.get("today"),
             "previous_simulation": previous, "settings": _maintenance_settings(job["settings"]),
@@ -983,7 +1004,7 @@ class StateMaintenance:
                             "basis": "validated_private_native_dialogue",
                             "assistant_reply_returned": any(
                                 item["speaker"] == "assistant" for item in job["intervention_dialogue"])})),)
-                if job.get("intervention") and job.get("intervention_dialogue") else ()) + job["materials"]
+                if job.get("intervention") and job.get("intervention_dialogue") else ()) + combined_extra_materials + job["materials"]
         overrides = self.system_prompts.overrides(context)
         request = PromptRequest(BackgroundPromptTrigger(job["request_id"], context.actor.principal, context.scope, job["at"]),
             job["instruction"], SealedForegroundContext(materials, (), ()),
@@ -999,7 +1020,8 @@ class StateMaintenance:
                 band=job["settings"]["mood_neutral_band"], cross_window=job["settings"]["mood_cross_window"],
                 guidance=overrides.get("state_mood", STATE_MOOD_GUIDANCE))
             + _skills_instruction(refs=job["growth_refs"], partial=job["skills_partial"])
-            + (STATE_INTERVENTION_INSTRUCTION if job.get("intervention") else ""),
+            + (STATE_INTERVENTION_INSTRUCTION if job.get("intervention") else "")
+            + combined_extra_instruction,
             context.role_binding, output_format="role_state", response_format="json_object")
         logger.debug("[CompanionV2][开发者追踪] 状态维护提示词 task=%s instruction=%r role_instruction=%r materials=%r",
                      run.task.task_id, request.instruction, request.role_instruction,
@@ -1008,7 +1030,15 @@ class StateMaintenance:
         logger.debug("[CompanionV2][开发者追踪] 状态维护模型正文 task=%s body=%r",
                      run.task.task_id, result.draft.text if result.draft is not None else None)
         try:
-            data = json.loads(result.draft.text)
+            calendar_items, calendar_rejected = (), ()
+            if combined_cal is not None:
+                if result.draft is None:
+                    raise TaskError("combined_intervention_output_invalid",
+                                    "combined intervention needs a complete response")
+                data, calendar_items, calendar_rejected = parse_combined_intervention_output(
+                    result.draft.text, calendar_job=combined_cal)
+            else:
+                data = json.loads(result.draft.text)
             logger.debug("[CompanionV2][开发者追踪] 状态维护正文解析 task=%s data=%r",
                          run.task.task_id, data)
             mood_error = None
@@ -1036,8 +1066,15 @@ class StateMaintenance:
                     committed_revision = job["revision"] + 1
                 self._save_idle_fingerprint(connection, context, revision=committed_revision,
                                             settled_at=job["at"], fingerprint=idle_fp)
+                if combined_cal is not None:
+                    apply_combined_calendar_changes(
+                        self.app, context, combined_cal, calendar_items, task_id=run.task.task_id)
                 self.committed.add(run.task.task_id)
                 run.record_operation(receipt["operation_id"])
+            if combined_cal is not None:
+                record_combined_calendar_result(
+                    self.app, context, task_id=run.task.task_id,
+                    saved=len(calendar_items), rejected=calendar_rejected)
             if mood_error is not None:
                 logger.warning("[CompanionV2] 状态维护心情字段未通过校验，已沿用上一有效心情并保存其余状态 "
                                "task=%s detail=%s", run.task.task_id, str(mood_error))
@@ -1049,7 +1086,8 @@ class StateMaintenance:
                                run.task.task_id, str(error))
             logger.debug("[CompanionV2][开发者追踪] 状态维护处理失败 task=%s error_type=%s",
                          run.task.task_id, type(error).__name__, exc_info=True)
-            self.gateway.ledger.discard(result.call_id)
+            if run.task.task_id not in self.committed:
+                self.gateway.ledger.discard(result.call_id)
             raise
 
     def collect_reaped_workers(self):

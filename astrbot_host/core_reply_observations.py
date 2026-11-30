@@ -270,14 +270,20 @@ class CoreReplyObservations:
         if not selected:
             return
 
-        jobs = []
-        if "state" in selected:
-            jobs.append(app.state_maintenance.run(context, binding[1], request_id + ":state",
-                intervention=True, expected_input_epoch=input_epoch))
-        if "calendar" in selected:
-            jobs.append(app.calendar_planning.run_intervention(context, binding[1], request_id + ":calendar",
-                expected_input_epoch=input_epoch))
-        outcomes = await asyncio.gather(*jobs, return_exceptions=True)
+        if selected == {"state", "calendar"}:
+            from companion_v2.role_work.combined_intervention import execute_both_interventions
+            outcomes = await execute_both_interventions(
+                app, context, binding[1], request_id, expected_input_epoch=input_epoch,
+            )
+        else:
+            jobs = []
+            if "state" in selected:
+                jobs.append(app.state_maintenance.run(context, binding[1], request_id + ":state",
+                    intervention=True, expected_input_epoch=input_epoch))
+            if "calendar" in selected:
+                jobs.append(app.calendar_planning.run_intervention(context, binding[1], request_id + ":calendar",
+                    expected_input_epoch=input_epoch))
+            outcomes = await asyncio.gather(*jobs, return_exceptions=True)
         for outcome in outcomes:
             if isinstance(outcome, BaseException):
                 logger.info("[CompanionV2] 获授权的角色内容更新未完成 error_type=%s",
