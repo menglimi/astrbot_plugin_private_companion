@@ -7,6 +7,7 @@ from companion_v2.execution.service import outcome
 from companion_v2.configuration.contract import contract_of, layers_of, provenance_of
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+from companion_v2.configuration.role_settings import shadowed_window_report
 from companion_v2.delivery.components import build_component_plan
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
@@ -28,22 +29,28 @@ class ReplyManagement:
     def __init__(self, app, context=None, *, target=None, layer=ConfigLayer.WINDOW):
         if (context is None) == (target is None):
             raise ValueError("select one private context or group configuration target")
+        if layer not in (ConfigLayer.ROLE, ConfigLayer.WINDOW):
+            raise ValueError("reply configuration supports role defaults or one conversation window")
         if target is not None and (type(target) is not ConfigTarget or target.layer is not ConfigLayer.WINDOW
                                    or target.scope is None or target.scope.kind not in
                                    (ScopeKind.PRIVATE, ScopeKind.GROUP)):
             raise ValueError("object reply configuration requires an exact private or group window")
-        if target is None and layer not in (ConfigLayer.ROLE, ConfigLayer.WINDOW):
-            raise ValueError("reply configuration supports role defaults or one private window")
         self.app, self.context = app, context
-        self.target = target if target is not None else target_for(context, layer)
-        self.scope = self.target.scope if self.target.scope is not None else context.scope
+        if target is not None:
+            self.window_target = target
+            self.target = (ConfigTarget(target.installation_id, ConfigLayer.ROLE, target.role, bot_id=target.bot_id)
+                           if layer is ConfigLayer.ROLE else target)
+        else:
+            self.window_target = target_for(context, ConfigLayer.WINDOW)
+            self.target = target_for(context, layer)
+        self.scope = self.window_target.scope
         self.access = RoleLifeManagement(app, context) if context is not None else ObjectAccessPolicy(app.runtime)
 
     def _snapshot(self, operator):
         if self.context is not None:
             self.access.authorize(operator)
         else:
-            require(self.access.scope_access(operator, scope=self.target.scope,
+            require(self.access.scope_access(operator, scope=self.scope,
                 action="configuration.read", observed_at=self.app.now(), core_only=True))
         return require(self.app.configuration.read(operator, target=self.target, group_id=GROUP,
                                                    observed_at=self.app.now()))
@@ -154,6 +161,15 @@ class ReplyManagement:
                 else:
                     fields[name]["editable_layers"] = []
                     fields[name]["write_layer"] = None
+            shadowed_fields, shadowed_windows = (
+                shadowed_window_report(self.app.configuration, self.target, GROUP, current_scope=self.scope)
+                if self.target.layer is ConfigLayer.ROLE else ([], [])
+            )
+            window_overrides = (
+                sorted(field_id.removeprefix(GROUP + ".") for field_id, eff in snapshot.fields.items()
+                       if eff.source is not None and eff.source.layer is ConfigLayer.WINDOW)
+                if self.target.layer is ConfigLayer.WINDOW else []
+            )
             return {"settings": settings, "edit_token": snapshot.edit_token, "revision": snapshot.revision,
                 "configuration_token": snapshot.resolution_token, "apply_mode": "next_sealed_reply",
                 "host_state": self.app.state, "recent": recent, "recent_limit": recent_limit, "marker": LLM_SEGMENT_MARKER,
@@ -162,8 +178,13 @@ class ReplyManagement:
                 # workbench can draw its layer rail without a page-local copy of
                 # GROUP limits. Role defaults are inherited into the exact private
                 # or group window that owns this reply editor.
-                "scope": self.target.layer.value, "layers": layers_of(self.target),
+                "scope": self.target.layer.value,
+                "configuration_layer": self.target.layer.value,
+                "layers": layers_of(self.target),
                 "provenance": provenance_of(snapshot, GROUP),
+                "shadowed_window_fields": shadowed_fields,
+                "shadowed_windows": shadowed_windows,
+                "window_override_fields": window_overrides,
                 "fields": fields, **participation}
 
     @outcome
@@ -309,3 +330,68 @@ class ReplyManagement:
                 reset_to_inherit=tuple(GROUP + "." + name for name in resets),
                 observed_at=self.app.now()))
             return {"replayed": receipt.replayed, "operation_id": op_id, "status": require(self.status(operator))}
+
+    @outcome
+    def reset_window_overrides(self, operator, data):
+        """Reset explicit window-layer overrides for this window back to inherit role defaults."""
+        if (type(data) is not dict or "operation_key" not in data
+                or set(data) - {"operation_key", "fields", "edit_token"}):
+            raise TaskError("reply_configuration_invalid", "provide a valid window reset request")
+        key = data["operation_key"]
+        if type(key) is not str or not key.strip() or len(key) > 128:
+            raise TaskError("reply_configuration_invalid", "provide a stable operation key")
+        expected_token = data.get("edit_token")
+        if expected_token is not None and (type(expected_token) is not str or len(expected_token) != 64):
+            raise TaskError("reply_configuration_invalid", "provide a valid edit token")
+        registered = {field.field_id.removeprefix(GROUP + ".")
+                      for field in self.app.configuration.registry.group(GROUP)}
+        requested_fields = data.get("fields")
+        if requested_fields is not None:
+            if (type(requested_fields) is not list or not requested_fields
+                    or any(type(name) is not str for name in requested_fields)
+                    or len(set(requested_fields)) != len(requested_fields)
+                    or set(requested_fields) - registered):
+                raise TaskError("reply_configuration_invalid", "provide valid reply fields to reset")
+        with self.app.runtime.transaction():
+            now = self.app.now()
+            if self.context is not None:
+                self.access.authorize(operator)
+            else:
+                require(self.access.scope_access(operator, scope=self.scope,
+                    action="configuration.write", observed_at=now, core_only=True))
+            window_snapshot = require(self.app.configuration.read(
+                operator, target=self.window_target, group_id=GROUP, observed_at=now))
+            op_id = "reply-window-reset:" + digest([operator.subject, self.window_target.key, key])
+            if expected_token is None:
+                existing = self.app.configuration.store.read_one(
+                    "SELECT result_json FROM configuration_changes WHERE operation_id = ?", (op_id,))
+                if existing is not None:
+                    saved = json.loads(existing["result_json"])
+                    saved_fields = [field_id.removeprefix(GROUP + ".")
+                                    for field_id in saved.get("changed_fields", ())]
+                    if requested_fields is None or set(saved_fields) <= set(requested_fields):
+                        return {"replayed": True, "operation_id": op_id, "reset_fields": saved_fields,
+                                "status": require(self.status(operator))}
+            explicit_window = sorted(
+                field_id.removeprefix(GROUP + ".")
+                for field_id, eff in window_snapshot.fields.items()
+                if eff.source is not None and eff.source.layer is ConfigLayer.WINDOW
+            )
+            if requested_fields is None:
+                if not explicit_window:
+                    return {"replayed": False, "operation_id": op_id, "reset_fields": [],
+                            "status": require(self.status(operator))}
+                to_reset = tuple(explicit_window)
+            else:
+                to_reset = tuple(requested_fields)
+            receipt = require(self.app.configuration.patch(
+                operator, target=self.window_target, group_id=GROUP,
+                operation=OperationRef(op_id, OWNER, self.window_target.authorization_scope, VersionRef(op_id, 1), op_id),
+                expected_edit_token=expected_token or window_snapshot.edit_token,
+                changes={},
+                reset_to_inherit=tuple(GROUP + "." + name for name in to_reset),
+                observed_at=now,
+            ))
+            return {"replayed": receipt.replayed, "operation_id": op_id,
+                    "reset_fields": [field_id.removeprefix(GROUP + ".") for field_id in receipt.changed_fields],
+                    "status": require(self.status(operator))}
