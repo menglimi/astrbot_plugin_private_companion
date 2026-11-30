@@ -1813,6 +1813,504 @@ class QuotaAdaptersAndDetectorTests(unittest.TestCase):
 
             asyncio.run(run_probe())
 
+    def test_subscription_windows_exhausted_retention_and_plan_name_resolution(self):
+        from companion_v2.model_gateway.quota import (
+            format_subscription_window_label,
+            normalize_subscription_item,
+            normalize_subscription_window,
+        )
+
+        # 1) Pure domain window label & normalization (overshoot clamp + sorting + legacy compat)
+        self.assertEqual(format_subscription_window_label(period_seconds=604800), "每7天额度")
+        self.assertEqual(format_subscription_window_label(period_seconds=86400), "每日额度")
+        self.assertEqual(format_subscription_window_label(period_key="monthly"), "月额度")
+        self.assertEqual(format_subscription_window_label(period_seconds=14 * 86400), "每14天额度")
+        self.assertEqual(format_subscription_window_label(period_seconds=6 * 3600), "每6小时额度")
+
+        win_over = normalize_subscription_window({
+            "period_seconds": 604800,
+            "total": 100.0,
+            "used": 100.5,
+            "fiat_total": 10.0,
+            "fiat_used": 10.05,
+            "reset_at": "2026-12-01T00:00:00+00:00",
+        })
+        self.assertIsNotNone(win_over)
+        self.assertEqual(win_over["label"], "每7天额度")
+        self.assertEqual(win_over["period_days"], 7)
+        self.assertTrue(win_over["exhausted"])
+        self.assertEqual(win_over["remaining"], 0.0)
+        self.assertEqual(win_over["percent"], 0.0)
+        self.assertEqual(win_over["remaining_percent"], 0.0)
+        self.assertEqual(win_over["used_percent"], 100.0)
+        self.assertAlmostEqual(win_over["used"], 100.5)
+        self.assertEqual(win_over["fiat_remaining"], 0.0)
+
+        # Legacy subscription item without windows remains 100% backwards-compatible
+        legacy_sub = normalize_subscription_item({"name": "旧套餐", "remaining": 8.0, "total": 10.0, "display_type": "USD"})
+        self.assertEqual(legacy_sub["windows"], [])
+        self.assertFalse(legacy_sub["window_exhausted"])
+        self.assertEqual(legacy_sub["status"], "active")
+
+        async def run():
+            reg = default_registry()
+            adapter = reg.get("newapi")
+            now_dt = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+            now_ts = int(now_dt.timestamp())
+
+            # 2) Multi-window rolling relay: quota_limits[] + /api/subscription/plans lookup + exhausted retention
+            f_rolling, rolling_calls = _mock_factory({
+                ("GET", "https://rolling.example.test/api/status"): _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "system_name": "Rolling Relay",
+                            "quota_display_type": "CUSTOM",
+                            "quota_per_unit": 500000,
+                            "custom_currency_exchange_rate": 10,
+                            "custom_currency_symbol": "🍪",
+                            "price": 1,
+                        },
+                    },
+                ),
+                ("GET", "https://rolling.example.test/api/user/self"): _FakeResponse(
+                    200,
+                    {"success": True, "data": {"quota": 25_000_000, "used_quota": 50_000_000, "group": "default"}},
+                ),
+                ("GET", "https://rolling.example.test/api/log/self?p=1&page_size=1&type=2"): _FakeResponse(
+                    200, {"success": True, "data": {"items": []}}
+                ),
+                ("GET", "https://rolling.example.test/api/user/topup/info"): _FakeResponse(
+                    200, {"success": True, "data": {"price": 1, "pay_methods": [{"type": "alipay", "name": "支付宝"}]}}
+                ),
+                ("GET", "https://rolling.example.test/api/subscription/self"): _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "billing_preference": "subscription_first",
+                            "subscriptions": [
+                                {
+                                    "subscription": {
+                                        "plan_id": 2,
+                                        "status": "active",
+                                        "amount_total": 50_000_000,
+                                        "amount_used": 20_000_000,
+                                        "end_time": now_ts + 86400 * 20,
+                                        "quota_limits": [
+                                            {
+                                                "period_seconds": 604800,
+                                                "amount_total": 15_000_000,
+                                                "amount_used": 9_000_000,
+                                                "last_reset_time": now_ts - 86400 * 2,
+                                            }
+                                        ],
+                                        "next_quota_reset_time": now_ts + 86400 * 5,
+                                    }
+                                },
+                                {
+                                    "subscription": {
+                                        "plan_id": 3,
+                                        "status": "active",
+                                        "amount_total": 100_000_000,
+                                        "amount_used": 50_000_000,
+                                        "end_time": now_ts + 86400 * 15,
+                                        "quota_limits": [
+                                            {
+                                                "period_seconds": 604800,
+                                                "amount_total": 25_000_000,
+                                                "amount_used": 25_050_000,  # in-flight overshoot
+                                                "last_reset_time": now_ts - 86400 * 6,
+                                            }
+                                        ],
+                                        "next_quota_reset_time": now_ts + 86400,
+                                    }
+                                },
+                                {
+                                    # Unexpired plan with total remaining == 0 MUST be retained as status="exhausted"
+                                    "subscription": {
+                                        "plan_id": 1,
+                                        "status": "active",
+                                        "amount_total": 10_000_000,
+                                        "amount_used": 10_000_000,
+                                        "end_time": now_ts + 86400 * 5,
+                                    }
+                                },
+                                {
+                                    # Expired plan MUST still be filtered out
+                                    "subscription": {
+                                        "plan_id": 1,
+                                        "status": "expired",
+                                        "amount_total": 10_000_000,
+                                        "amount_used": 2_000_000,
+                                        "end_time": now_ts - 3600,
+                                    }
+                                },
+                            ],
+                        },
+                    },
+                ),
+                ("GET", "https://rolling.example.test/api/subscription/plans"): _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": [
+                            {"plan": {"id": 1, "title": "Plus"}},
+                            {"plan": {"id": 2, "title": "Pro"}},
+                            {"plan": {"id": 3, "title": "Max"}},
+                        ],
+                    },
+                ),
+            })
+
+            spec_r = QuotaStationSpec(id="rolling", name="Rolling Relay", adapter_id="newapi", base_url="https://rolling.example.test")
+            snap_r = await adapter.probe(
+                spec_r,
+                AdapterProbeContext(base_url=spec_r.base_url, auth_token="tok-r", now=lambda: now_dt, session_factory=f_rolling),
+            )
+            self.assertTrue(snap_r.ok)
+            self.assertEqual([s["name"] for s in snap_r.subscriptions], ["Pro", "Max", "Plus"])
+
+            # Pro: active, 7-day rolling window 40% remaining (120 / 300 🍪, ¥12 / ¥30)
+            sub_pro = snap_r.subscriptions[0]
+            self.assertEqual(sub_pro["status"], "active")
+            self.assertFalse(sub_pro["window_exhausted"])
+            self.assertEqual(len(sub_pro["windows"]), 1)
+            w_pro = sub_pro["windows"][0]
+            self.assertEqual(w_pro["label"], "每7天额度")
+            self.assertEqual(w_pro["period_days"], 7)
+            self.assertAlmostEqual(w_pro["total"], 300.0, places=2)
+            self.assertAlmostEqual(w_pro["used"], 180.0, places=2)
+            self.assertAlmostEqual(w_pro["remaining"], 120.0, places=2)
+            self.assertAlmostEqual(w_pro["percent"], 40.0, places=2)
+            self.assertAlmostEqual(w_pro["fiat_remaining"], 12.0, places=2)
+            self.assertFalse(w_pro["exhausted"])
+            self.assertEqual(w_pro["reset_at"], (now_dt + timedelta(days=5)).isoformat())
+
+            # Max: total 50% remaining, but 7-day rolling window overshot & exhausted -> status="window_exhausted"
+            sub_max = snap_r.subscriptions[1]
+            self.assertEqual(sub_max["status"], "window_exhausted")
+            self.assertTrue(sub_max["window_exhausted"])
+            self.assertAlmostEqual(sub_max["remaining_percent"], 50.0, places=2)
+            w_max = sub_max["windows"][0]
+            self.assertTrue(w_max["exhausted"])
+            self.assertEqual(w_max["remaining"], 0.0)
+            self.assertEqual(w_max["percent"], 0.0)
+            self.assertEqual(w_max["used_percent"], 100.0)
+            self.assertAlmostEqual(w_max["used"], 501.0, places=2)
+            self.assertAlmostEqual(w_max["total"], 500.0, places=2)
+            self.assertEqual(w_max["reset_at"], (now_dt + timedelta(days=1)).isoformat())
+
+            # Plus: unexpired total remaining == 0 retained as status="exhausted"
+            sub_plus = snap_r.subscriptions[2]
+            self.assertEqual(sub_plus["status"], "exhausted")
+            self.assertEqual(sub_plus["remaining"], 0.0)
+            self.assertEqual(sub_plus["remaining_percent"], 0.0)
+
+            # Disk persistence roundtrip preserves windows[] and window_exhausted + deep-copy immutability
+            with tempfile.TemporaryDirectory() as tmp:
+                scache = QuotaSnapshotCache(Path(tmp))
+                scache.put(snap_r)
+                reloaded = QuotaSnapshotCache(Path(tmp)).get("rolling")
+                self.assertIsNotNone(reloaded)
+                self.assertEqual(reloaded.subscriptions[1]["name"], "Max")
+                self.assertEqual(reloaded.subscriptions[1]["status"], "window_exhausted")
+                self.assertTrue(reloaded.subscriptions[1]["window_exhausted"])
+                self.assertEqual(reloaded.subscriptions[1]["windows"][0]["label"], "每7天额度")
+                self.assertTrue(reloaded.subscriptions[1]["windows"][0]["exhausted"])
+                dumped = reloaded.to_dict()
+                dumped["subscriptions"][1]["windows"][0]["label"] = "mutated"
+                self.assertEqual(reloaded.subscriptions[1]["windows"][0]["label"], "每7天额度")
+
+            # 3) Membership + monthly period relay: membership_tier_name + period_amount
+            #    MUST ignore stub quota_reset_custom_seconds=86400 when quota_reset_period="monthly"
+            #    and skip unnecessary /api/subscription/plans call!
+            f_member, member_calls = _mock_factory({
+                ("GET", "https://member.example.test/api/status"): _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "system_name": "Member Relay",
+                            "quota_display_type": "CUSTOM",
+                            "quota_per_unit": 500000,
+                            "usd_exchange_rate": 10,
+                            "custom_currency_exchange_rate": 1,
+                            "custom_currency_symbol": "◆",
+                            "price": 1,
+                        },
+                    },
+                ),
+                ("GET", "https://member.example.test/api/user/self"): _FakeResponse(
+                    200, {"success": True, "data": {"quota": 40_000_000, "used_quota": 5_000_000}}
+                ),
+                ("GET", "https://member.example.test/api/log/self?p=1&page_size=1&type=2"): _FakeResponse(
+                    200, {"success": True, "data": {"items": []}}
+                ),
+                ("GET", "https://member.example.test/api/user/topup/info"): _FakeResponse(
+                    200, {"success": True, "data": {"price": 1, "pay_methods": [{"type": "alipay", "name": "支付宝"}]}}
+                ),
+                ("GET", "https://member.example.test/api/subscription/self"): _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "subscriptions": [
+                                {
+                                    "subscription": {
+                                        "plan_id": 0,
+                                        "source": "membership",
+                                        "membership_tier_name": "星耀",
+                                        "status": "active",
+                                        "amount_total": 15_000_000,
+                                        "amount_used": 0,
+                                        "period_amount": 10_000_000,
+                                        "period_used": 2_500_000,
+                                        "quota_reset_period": "monthly",
+                                        "quota_reset_custom_seconds": 86400,
+                                        "next_reset_time": now_ts + 3600 * 18,
+                                        "end_time": now_ts + 86400 * 12,
+                                    }
+                                }
+                            ]
+                        },
+                    },
+                ),
+            })
+
+            spec_m = QuotaStationSpec(id="member", name="会员示例", adapter_id="newapi", base_url="https://member.example.test")
+            snap_m = await adapter.probe(
+                spec_m,
+                AdapterProbeContext(base_url=spec_m.base_url, auth_token="tok-m", now=lambda: now_dt, session_factory=f_member),
+            )
+            self.assertTrue(snap_m.ok)
+            self.assertFalse(
+                any(u.endswith("/api/subscription/plans") for _m, u, _kw in member_calls),
+                "Membership subscription with inline tier name must not trigger unnecessary /plans fetch",
+            )
+            self.assertEqual(len(snap_m.subscriptions), 1)
+            sub_m = snap_m.subscriptions[0]
+            self.assertEqual(sub_m["name"], "会员·星耀")
+            self.assertAlmostEqual(sub_m["total"], 30.0, places=2)
+            self.assertAlmostEqual(sub_m["remaining"], 30.0, places=2)
+            self.assertEqual(len(sub_m["windows"]), 1)
+            w_m = sub_m["windows"][0]
+            self.assertEqual(w_m["label"], "月额度")
+            self.assertEqual(w_m["period_days"], 30)
+            self.assertAlmostEqual(w_m["total"], 20.0, places=2)
+            self.assertAlmostEqual(w_m["used"], 5.0, places=2)
+            self.assertAlmostEqual(w_m["remaining"], 15.0, places=2)
+            self.assertAlmostEqual(w_m["percent"], 75.0, places=2)
+            self.assertAlmostEqual(w_m["fiat_remaining"], 15.0, places=2)
+            self.assertFalse(w_m["exhausted"])
+            self.assertEqual(w_m["reset_at"], (now_dt + timedelta(hours=18)).isoformat())
+
+            # 4) detect_station exposes custom_exchange_rate & site_price for Step 2 conversion summary
+            det_m = await detect_station("https://member.example.test", session_factory=f_member)
+            self.assertTrue(det_m.ok)
+            self.assertEqual(det_m.display_type, "CREDIT")
+            self.assertEqual(det_m.symbol, "◆")
+            self.assertEqual(det_m.custom_exchange_rate, 1.0)
+            self.assertEqual(det_m.site_price, 1.0)
+
+            # 5) Graceful fallback when /api/subscription/plans returns 404
+            f_404, _ = _mock_factory({
+                ("GET", "https://fallback.example.test/api/status"): _FakeResponse(
+                    200, {"success": True, "data": {"quota_display_type": "CNY", "quota_per_unit": 500000}}
+                ),
+                ("GET", "https://fallback.example.test/api/user/self"): _FakeResponse(
+                    200, {"success": True, "data": {"quota": 5_000_000, "used_quota": 0}}
+                ),
+                ("GET", "https://fallback.example.test/api/log/self?p=1&page_size=1&type=2"): _FakeResponse(
+                    200, {"success": True, "data": {"items": []}}
+                ),
+                ("GET", "https://fallback.example.test/api/subscription/self"): _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": [
+                            {
+                                "subscription": {
+                                    "plan_id": 99,
+                                    "status": "active",
+                                    "amount_total": 5_000_000,
+                                    "amount_used": 1_000_000,
+                                    "upgrade_group": "vip_plan",
+                                    "end_time": now_ts + 86400 * 7,
+                                }
+                            }
+                        ],
+                    },
+                ),
+                ("GET", "https://fallback.example.test/api/subscription/plans"): _FakeResponse(404, {"success": False}),
+            })
+            spec_fb = QuotaStationSpec(id="fb", name="回退站", adapter_id="newapi", base_url="https://fallback.example.test")
+            snap_fb = await adapter.probe(
+                spec_fb,
+                AdapterProbeContext(base_url=spec_fb.base_url, auth_token="tok-fb", now=lambda: now_dt, session_factory=f_404),
+            )
+            self.assertTrue(snap_fb.ok)
+            self.assertEqual(snap_fb.subscriptions[0]["name"], "vip_plan")
+
+        asyncio.run(run())
+
+    def test_transient_subscription_errors_retry_and_mark_stale_while_confirmed_empty_stays_clean(self):
+        from astrbot_host.quota_adapters import fetch_newapi_subscriptions_detailed
+
+        async def run():
+            reg = default_registry()
+            adapter = reg.get("newapi")
+            now_dt = datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc)
+            now_ts = int(now_dt.timestamp())
+
+            # 1) Attempt 1 times out, attempt 2 succeeds -> recovers cleanly inside single probe!
+            sub_attempts = [0]
+
+            def retry_router(method, url, _kw):
+                if url.endswith("/api/status"):
+                    return _FakeResponse(
+                        200,
+                        {"success": True, "data": {"quota_display_type": "CNY", "quota_per_unit": 500000}},
+                    )
+                if url.endswith("/api/user/self"):
+                    return _FakeResponse(200, {"success": True, "data": {"quota": 10_000_000, "used_quota": 500_000}})
+                if "/api/log/self" in url:
+                    return _FakeResponse(200, {"success": True, "data": {"items": []}})
+                if url.endswith("/api/subscription/self"):
+                    sub_attempts[0] += 1
+                    if sub_attempts[0] == 1:
+                        raise asyncio.TimeoutError()
+                    return _FakeResponse(
+                        200,
+                        {
+                            "success": True,
+                            "data": [
+                                {
+                                    "plan": {"title": "主力包"},
+                                    "subscription": {
+                                        "status": "active",
+                                        "amount_total": 10_000_000,
+                                        "amount_used": 2_000_000,
+                                        "end_time": now_ts + 86400 * 10,
+                                    },
+                                }
+                            ],
+                        },
+                    )
+                return _FakeResponse(404, b"")
+
+            spec = QuotaStationSpec(id="retry-sub", name="重试测试站", adapter_id="newapi", base_url="https://retry-sub.example.test")
+            snap_recovered = await adapter.probe(
+                spec,
+                AdapterProbeContext(
+                    base_url=spec.base_url,
+                    auth_token="tok-retry",
+                    now=lambda: now_dt,
+                    session_factory=_mock_factory(retry_router)[0],
+                ),
+            )
+            self.assertTrue(snap_recovered.ok)
+            self.assertEqual(sub_attempts[0], 2, "Transient subscription timeout should trigger 1 bounded retry")
+            self.assertFalse(snap_recovered.subscriptions_stale)
+            self.assertEqual(snap_recovered.subscriptions_error, "")
+            self.assertEqual(len(snap_recovered.subscriptions), 1)
+            self.assertEqual(snap_recovered.subscriptions[0]["name"], "主力包")
+
+            # 2) Persistent timeout (both attempts fail) -> ok=True balance kept, subscriptions_stale=True
+            timeout_hits = [0]
+
+            def always_timeout_router(method, url, _kw):
+                if url.endswith("/api/subscription/self"):
+                    timeout_hits[0] += 1
+                    raise asyncio.TimeoutError()
+                return retry_router(method, url, _kw)
+
+            snap_timeout = await adapter.probe(
+                spec,
+                AdapterProbeContext(
+                    base_url=spec.base_url,
+                    auth_token="tok-retry",
+                    now=lambda: now_dt,
+                    session_factory=_mock_factory(always_timeout_router)[0],
+                ),
+            )
+            self.assertTrue(snap_timeout.ok)
+            self.assertEqual(timeout_hits[0], 2)
+            self.assertEqual(snap_timeout.subscriptions, ())
+            self.assertTrue(snap_timeout.subscriptions_stale)
+            self.assertIn("超时", snap_timeout.subscriptions_error)
+
+            # 3) HTTP 503 / 429 / network OSError -> transient_error; HTTP 200 empty & 404 -> non-stale
+            res_503 = await fetch_newapi_subscriptions_detailed(
+                "https://err.example.test",
+                token="tok-err",
+                session_factory=_mock_factory(lambda _m, _u, _kw: _FakeResponse(503, b"gateway down"))[0],
+            )
+            self.assertEqual(res_503.status, "transient_error")
+            self.assertIn("503", res_503.error)
+
+            res_429 = await fetch_newapi_subscriptions_detailed(
+                "https://err.example.test",
+                token="tok-err",
+                session_factory=_mock_factory(lambda _m, _u, _kw: _FakeResponse(429, b"rate limited"))[0],
+            )
+            self.assertEqual(res_429.status, "transient_error")
+            self.assertIn("429", res_429.error)
+
+            def net_err(_m, _u, _kw):
+                raise OSError("connection reset by peer")
+
+            res_net = await fetch_newapi_subscriptions_detailed(
+                "https://err.example.test",
+                token="tok-err",
+                session_factory=_mock_factory(net_err)[0],
+            )
+            self.assertEqual(res_net.status, "transient_error")
+            self.assertIn("网络", res_net.error)
+
+            empty_hits = [0]
+
+            def confirmed_empty(_m, _u, _kw):
+                empty_hits[0] += 1
+                return _FakeResponse(200, {"success": True, "data": {"subscriptions": []}})
+
+            res_empty = await fetch_newapi_subscriptions_detailed(
+                "https://empty.example.test",
+                token="tok-empty",
+                session_factory=_mock_factory(confirmed_empty)[0],
+            )
+            self.assertEqual(res_empty.status, "ok")
+            self.assertEqual(res_empty.items, ())
+            self.assertEqual(res_empty.error, "")
+            self.assertEqual(empty_hits[0], 1, "Confirmed HTTP 200 empty must not trigger retries")
+
+            res_404 = await fetch_newapi_subscriptions_detailed(
+                "https://old.example.test",
+                token="tok-old",
+                session_factory=_mock_factory(lambda _m, _u, _kw: _FakeResponse(404, b"not found"))[0],
+            )
+            self.assertEqual(res_404.status, "unsupported")
+            self.assertEqual(res_404.error, "")
+
+            # 4) QuotaSnapshot persistence roundtrip & legacy JSON compatibility
+            with tempfile.TemporaryDirectory() as tmp:
+                cache = QuotaSnapshotCache(Path(tmp))
+                cache.put(snap_timeout)
+                reloaded = QuotaSnapshotCache(Path(tmp)).get("retry-sub")
+                self.assertIsNotNone(reloaded)
+                self.assertTrue(reloaded.subscriptions_stale)
+                self.assertIn("超时", reloaded.subscriptions_error)
+
+                legacy_dict = reloaded.to_dict()
+                legacy_dict.pop("subscriptions_stale", None)
+                legacy_dict.pop("subscriptions_error", None)
+                restored_legacy = QuotaSnapshot.from_dict(legacy_dict)
+                self.assertFalse(restored_legacy.subscriptions_stale)
+                self.assertEqual(restored_legacy.subscriptions_error, "")
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
