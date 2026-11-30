@@ -639,6 +639,7 @@ class ProactivePreComposeGateTests(ContactFixture, unittest.IsolatedAsyncioTestC
             )
             self.assertTrue(res_admin.is_success, res_admin.failure)
             self.assertEqual(len(self.called), PRE_COMPOSE_SKIP_REPEAT_THRESHOLD + 1)
+            await self.delivery_state(app, res_admin.unwrap().task.task_id, "delivered")
 
             # Right after administrator_test send, automatic voluntary chat MUST STILL be in cooldown!
             self.clock.advance(timedelta(minutes=2))

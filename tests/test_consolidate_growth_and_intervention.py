@@ -356,8 +356,14 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
         )
 
     async def _setup_both_domains(self, *, grant_calendar=True):
-        host = await self.start()
+        host = self.host()
         app = host.application
+        # Exercise intervention ordering without the initial periodic refresh
+        # taking the same role's state revision between the two fallback steps.
+        scanner = patch.object(app.state_maintenance, "advance")
+        scanner.start()
+        self.addCleanup(scanner.stop)
+        await self.start(host)
         context = TaskContext(
             self.important,
             self.identity.resolve_role(SCOPE, observed_at=NOW).unwrap(),
