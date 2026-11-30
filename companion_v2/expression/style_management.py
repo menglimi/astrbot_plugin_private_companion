@@ -40,7 +40,7 @@ from .learning import (
 )
 from .sharing import MAX_IMPORT_SIGNALS, build_pack, normalize_pack
 from .style_evidence import evidence_snapshot
-from .window_scope import active_rule_count, row_usable, rule_reason, rule_scope_counts
+from .window_scope import active_rule_count, handles_allowed, row_usable, rule_reason, rule_scope_counts
 
 
 SHARE_PACK_SOURCE = "shared_pack"
@@ -266,9 +266,15 @@ class ExpressionStyleManagement:
         _, window, handles = self._run(row, owner, context)
         snapshot = evidence_snapshot(window, handles)
         if snapshot is not None:
-            if (window.get("source_kind") == "conversation_input"
-                    and not self.samples.reviews.allows_handles(context, handles)):
-                raise TaskError("expression_sample_changed", "sample approval was revoked")
+            if window.get("source_kind") == "conversation_input":
+                sample_context = None
+                if window.get("context_key"):
+                    try:
+                        sample_context = self._evidence_context(window, context)
+                    except TaskError:
+                        sample_context = None
+                if not handles_allowed(self.samples, context, handles, source=sample_context):
+                    raise TaskError("expression_sample_changed", "sample approval was revoked")
             return list(snapshot)
         opened_at, closed_at = self._window(window, at)
         if window.get("source_kind") == SHARE_PACK_SOURCE:
@@ -276,10 +282,11 @@ class ExpressionStyleManagement:
         if window.get("source_kind") == "legacy_expression":
             from .legacy_import import evidence
             return evidence(window, handles)
-        if window.get("source_kind") == "conversation_input" and not self.samples.reviews.allows_handles(context, handles):
-            raise TaskError("expression_sample_changed", "sample approval was revoked")
         try:
             sample_context = self._evidence_context(window, context)
+            if (window.get("source_kind") == "conversation_input"
+                    and not handles_allowed(self.samples, context, handles, source=sample_context)):
+                raise TaskError("expression_sample_changed", "sample approval was revoked")
             # The rule's own evidence is durable: a later /reset dates it but
             # never revokes it, so adopting, restoring or editing still works.
             return self.samples.describe_handles(handles, opened_at, closed_at, sample_context, at,
@@ -449,7 +456,7 @@ class ExpressionStyleManagement:
                         # sample approval are the same preconditions
                         # injection applies.
                         unavailable = rule_reason(context, row["scope_key"], window, handles,
-                                                  samples=self.samples, at=at)
+                                                  samples=self.samples, at=at, family_keys=keys)
                         injectable = unavailable is None and row["state"] in ("pending", "adopted")
                         if unavailable is None and snapshot is not None:
                             # The run owns a bounded excerpt of the evidence it
@@ -481,7 +488,7 @@ class ExpressionStyleManagement:
                                     extra_window, extra_handles = extra["window"], extra["handles"]
                                     extra_start, extra_end = self._window(extra_window, at)
                                     extra_context = self._evidence_context(extra_window, context)
-                                    if self.samples.reviews.allows_handles(extra_context, extra_handles):
+                                    if handles_allowed(self.samples, context, extra_handles, source=extra_context):
                                         evidence.extend(describe_once(extra_handles,
                                             extra_start, extra_end, extra_context,
                                             "conversation_input"))
@@ -614,7 +621,7 @@ class ExpressionStyleManagement:
             rot_injections, last_injected = usage_map.get(row["signal_id"], (0, None))
             legacy_use = rule_details.legacy_counts(detail).get("use_count", 0)
             total_injections = rot_injections + legacy_use
-            injectable = (row_usable(context, row, samples=self.samples, at=at)
+            injectable = (row_usable(context, row, samples=self.samples, at=at, family_keys=keys)
                           if state in ("adopted", "pending") else False)
             entries_by_state[state].append({
                 "row": row,
@@ -845,7 +852,7 @@ class ExpressionStyleManagement:
                 try:
                     _, window, handles = self._run(row, owner, context)
                     if rule_reason(context, row["scope_key"], window, handles,
-                                   samples=self.samples, at=at) is None:
+                                   samples=self.samples, at=at, family_keys=keys) is None:
                         continue
                 except TaskError:
                     pass
@@ -927,7 +934,7 @@ class ExpressionStyleManagement:
             FROM expression_style_signals s JOIN expression_style_runs r ON r.run_id = s.run_id
             WHERE s.owner_key = ? AND s.scope_key IN ({placeholders})
               AND s.state IN ('pending', 'adopted')""", (owner_key, *keys))
-            if row_usable(context, row, samples=self.samples, at=at)]
+            if row_usable(context, row, samples=self.samples, at=at, family_keys=keys)]
         existing, known_forms = set(), set()
         for row in rows:
             applicability = normalize_applicability(json.loads(row["applicability_json"]))

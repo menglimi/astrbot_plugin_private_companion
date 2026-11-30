@@ -293,6 +293,67 @@ class ExpressionDurableEvidenceTests(GroupFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(item["expression"]["pattern"], "一句话说完")
         self.assertEqual(item["evidence"], [])
 
+    async def test_group_new_rotation_with_reset_preserves_native_adopted_and_pending_rules(self):
+        """End-to-end native-observation path: /new rotates conversation_id + resets window."""
+        first, _event, handle, _reference, closed_at = await self.adopted_rule()
+        pending_id = SIGNAL_ID + ":pending"
+        at = stamp(self.app.tasks.now())
+        with self.app.runtime.transaction() as connection:
+            connection.execute("""INSERT INTO expression_style_signals
+                (signal_id, run_id, owner_key, scope_key, dimension, observation, proposal,
+                 applicability_json, confidence, evidence_json, state, created_at, decided_at,
+                 decided_by, decision_key, ordinal)
+                VALUES (?, ?, ?, ?, 'punctuation', ?, ?, ?, 0.8, ?, 'pending', ?, NULL,
+                        NULL, NULL, 1)""",
+                (pending_id, RUN_ID, self.owner_key(first), digest(first.scope),
+                 OBSERVATION, "待审的群聊表达规则", encode(APPLICABILITY), encode([handle]), at))
+        rule_details.write(self.app.runtime, pending_id, {**FORM, "pattern": "先说结论"},
+                           at=self.app.tasks.now(), actor="tester", operation_key="durable-pending-form")
+
+        # Simulate /new: reset durable boundary AND rotate conversation_id to a new UUID.
+        self.clock.advance(timedelta(seconds=1))
+        self.reset(first)
+        moment = durable_reset_at(self.app.runtime, first.scope)
+        self.native.conversations["qq-main:GroupMessage:300"] = "conversation-after-group-new"
+        second = await self.observed(text="新窗口的一句普通群消息")
+        self.assertNotEqual(digest(first.scope), digest(second.scope))
+
+        # 1. Existing adopted rule continues injecting and stays readable with reset label.
+        adopted_page = self.page(second, state="adopted")
+        self.assertTrue(adopted_page.is_success, adopted_page.failure)
+        adopted_item = adopted_page.unwrap()["items"][0]
+        self.assertEqual(adopted_item["signal_id"], SIGNAL_ID)
+        self.assertIsNone(adopted_item["unavailable_reason"])
+        self.assertEqual(adopted_item["evidence"], [SAMPLE])
+        self.assertEqual(adopted_item["evidence_reset_at"], moment)
+        self.assertIs(adopted_item["injectable"], True)
+
+        now = self.app.tasks.now()
+        snapshot = self.app.expression_style_context.capture(second, now)
+        self.assertEqual([item["signal_id"] for item in snapshot["references"]], [SIGNAL_ID])
+        materials = [item for item in self.app.expression_style_context.contributions(
+            snapshot, second, now, batch_id="durable-post-new")
+            if item.purpose == "expression_style_rule"]
+        self.assertEqual(len(materials), 1)
+        self.assertEqual(json.loads(materials[0].payload)["signal_id"], SIGNAL_ID)
+
+        # 2. Existing pending rule remains readable and adoptable from the new window.
+        pending_page = self.page(second, state="pending")
+        self.assertTrue(pending_page.is_success, pending_page.failure)
+        pending_item = pending_page.unwrap()["items"][0]
+        self.assertEqual(pending_item["signal_id"], pending_id)
+        self.assertIsNone(pending_item["unavailable_reason"])
+        self.assertEqual(pending_item["evidence"], [SAMPLE])
+        self.assertEqual(pending_item["actions"], ["adopt", "reject"])
+
+        manager = ExpressionStyleManagement(self.app)
+        adopted = manager.command(
+            operator=dashboard_operator(self.app.runtime, "tester", at=now),
+            context=second, signal_id=pending_id, action="adopt",
+            view_token=pending_item["view_token"], operation_key="adopt-after-group-new")
+        self.assertTrue(adopted.is_success, adopted.failure)
+        self.assertEqual(adopted.unwrap()["state"], "adopted")
+
 
 if __name__ == "__main__":
     unittest.main()
