@@ -1,15 +1,18 @@
 """Small model-facing reflection format and independent candidate validation."""
 
+from dataclasses import replace
+from datetime import timedelta
 import json
 import re
 from itertools import count
 
-from companion_v2.execution.models import TaskError, digest, encode
+from companion_v2.execution.models import TaskError, digest, encode, stamp
 from companion_v2.relationships import anniversaries
 from companion_v2.sources.privacy import redact_fields, redact_text
 
 from . import codec
-from .models import text
+from .models import (DISCOURSE_BASES, MAX_SUPERSEDES_TARGETS, MIN_DURABLE_CONFIDENCE,
+                     NON_DURABLE_DISCOURSE_BASES, PREDICATE_DOMAINS, TEMPORARY_STATE_TTL_DAYS, text)
 from .tools import PROPOSAL_PROPERTIES, decode_proposal
 
 MAX_REFLECTION_PROPOSALS = 16
@@ -17,7 +20,8 @@ MAX_REFLECTION_PROPOSALS = 16
 
 DETAIL_FIELDS = tuple(k for k in PROPOSAL_PROPERTIES if k not in (
     "operation", "evidence_handles", "predicate", "object", "representation",
-    "target_atom_id", "expected_revision", "namespace", "visibility", "purpose", "defer_until_boundary",
+    "target_atom_id", "expected_revision", "namespace", "visibility", "purpose",
+    "defer_until_boundary", "supersedes_targets",
 ))
 
 
@@ -37,6 +41,10 @@ REFLECTION_SCHEMA = object_schema({
         "object": {"type": ["string", "null"]},
         "representation": {"type": ["string", "null"]},
         "target": {"type": ["string", "null"]},
+        "discourse_basis": {"anyOf": [{"type": "string", "enum": list(DISCOURSE_BASES)}, {"type": "null"}]},
+        "confidence": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "null"}]},
+        "predicate_domain": {"anyOf": [{"type": "string", "enum": list(PREDICATE_DOMAINS)}, {"type": "null"}]},
+        "supersedes_targets": {"type": "array", "maxItems": MAX_SUPERSEDES_TARGETS, "items": {"type": "string"}},
         "details": {"type": "array", "items": object_schema({
             "field": {"type": "string", "enum": list(DETAIL_FIELDS)},
             "value": {"anyOf": [{"type": "string"}, {"type": "boolean"}, {"type": "number"}, {"type": "null"},
@@ -170,6 +178,27 @@ _ATTRIBUTIONS = {"user": "user", "self": "user", "用户": "user", "自述": "us
                  "third_party": "third_party", "third-party": "third_party", "转述": "third_party", "他人转述": "third_party",
                  "bot": "bot", "角色": "bot", "角色自述": "bot",
                  "unknown": "unknown", "不确定": "unknown"}
+_DISCOURSE_BASES = {
+    "direct_fact": "direct_fact", "fact": "direct_fact", "事实": "direct_fact", "直接事实": "direct_fact",
+    "stable_preference": "stable_preference", "preference": "stable_preference", "稳定偏好": "stable_preference", "偏好": "stable_preference",
+    "explicit_plan": "explicit_plan", "plan": "explicit_plan", "明确计划": "explicit_plan", "计划": "explicit_plan",
+    "temporary_state": "temporary_state", "temporary": "temporary_state", "临时状态": "temporary_state", "暂时状态": "temporary_state",
+    "joke_or_banter": "joke_or_banter", "joke": "joke_or_banter", "banter": "joke_or_banter", "玩笑": "joke_or_banter", "调侃": "joke_or_banter", "自嘲": "joke_or_banter",
+    "roleplay_or_fiction": "roleplay_or_fiction", "roleplay": "roleplay_or_fiction", "fiction": "roleplay_or_fiction", "角色扮演": "roleplay_or_fiction", "作品情节": "roleplay_or_fiction",
+    "hypothetical": "hypothetical", "假设": "hypothetical", "假设推演": "hypothetical",
+    "venting": "venting", "vent": "venting", "气话": "venting", "发泄": "venting", "情绪发泄": "venting",
+}
+_PREDICATE_DOMAINS = {
+    "identity": "identity", "身份": "identity",
+    "preference": "preference", "偏好": "preference",
+    "habit": "habit", "习惯": "habit",
+    "relationship": "relationship", "关系": "relationship",
+    "work_study": "work_study", "work": "work_study", "study": "work_study", "工作": "work_study", "学习": "work_study", "工作学习": "work_study",
+    "health": "health", "健康": "health",
+    "schedule": "schedule", "日程": "schedule",
+    "boundary": "boundary", "边界": "boundary",
+    "other": "other", "其他": "other",
+}
 
 
 def _coerce_soft_details(data):
@@ -210,6 +239,20 @@ def _coerce_soft_details(data):
             data.pop("attribution", None)
         else:
             data["attribution"] = mapped
+    value = data.get("discourse_basis")
+    if value is not None:
+        mapped = _DISCOURSE_BASES.get(str(value).strip().lower()) if isinstance(value, str) else None
+        if mapped is None:
+            data.pop("discourse_basis", None)
+        else:
+            data["discourse_basis"] = mapped
+    value = data.get("predicate_domain")
+    if value is not None:
+        mapped = _PREDICATE_DOMAINS.get(str(value).strip().lower()) if isinstance(value, str) else None
+        if mapped is None:
+            data.pop("predicate_domain", None)
+        else:
+            data["predicate_domain"] = mapped
     value = data.get("single_value")
     if value is not None and type(value) is not bool:
         folded = {"true": True, "false": False, "是": True, "否": False}.get(str(value).strip().lower())
@@ -240,15 +283,24 @@ def normalize_proposal(raw, manifest):
     if type(raw) is not dict:
         raise OutputProblem("invalid_proposal")
     data = dict(raw)
+    for optional_key in ("discourse_basis", "confidence", "predicate_domain"):
+        if optional_key in data and data[optional_key] is None:
+            data.pop(optional_key)
     if "details" in data:
         details = data.pop("details")
         if type(details) is not list or len(details) > len(DETAIL_FIELDS):
             raise OutputProblem("invalid_details", "details")
+        seen_details = set()
         for detail in details:
             if type(detail) is not dict or set(detail) != {"field", "value"}:
                 raise OutputProblem("invalid_details", "details")
             field = detail["field"]
-            if type(field) is not str or field not in DETAIL_FIELDS or field in data:
+            if type(field) is not str or field not in DETAIL_FIELDS or field in seen_details:
+                raise OutputProblem("invalid_details", "details")
+            seen_details.add(field)
+            if field in data:
+                if field in ("confidence", "discourse_basis", "predicate_domain"):
+                    continue
                 raise OutputProblem("invalid_details", "details")
             value = detail["value"]
             if field == "qualifiers":
@@ -272,6 +324,33 @@ def normalize_proposal(raw, manifest):
                 raise OutputProblem("ambiguous_target", "target")
             reference = manifest["fact_handles"][alias]
             data.update(target_atom_id=reference["atom_id"], expected_revision=reference["revision"])
+    if "supersedes_targets" in data:
+        raw_supersedes = data.pop("supersedes_targets")
+        if raw_supersedes is not None and data.get("operation") in ("add", "correct"):
+            if not isinstance(raw_supersedes, list) or len(raw_supersedes) > MAX_SUPERSEDES_TARGETS:
+                raise OutputProblem("invalid_proposal", "supersedes_targets")
+            resolved_supersedes = []
+            seen_targets = set()
+            if data.get("target_atom_id") is not None and data.get("expected_revision") is not None:
+                seen_targets.add((data["target_atom_id"], data["expected_revision"]))
+            fact_handles = manifest.get("fact_handles", {})
+            for entry in raw_supersedes:
+                if type(entry) is str:
+                    if entry not in fact_handles:
+                        raise OutputProblem("unknown_target", "supersedes_targets")
+                    ref = fact_handles[entry]
+                    pair = (ref["atom_id"], ref["revision"])
+                elif (type(entry) is dict and set(entry) == {"atom_id", "revision"}
+                      and type(entry["atom_id"]) is str and type(entry["revision"]) is int):
+                    ref = {"atom_id": entry["atom_id"], "revision": entry["revision"]}
+                    pair = (ref["atom_id"], ref["revision"])
+                else:
+                    raise OutputProblem("invalid_proposal", "supersedes_targets")
+                if pair not in seen_targets:
+                    seen_targets.add(pair)
+                    resolved_supersedes.append({"atom_id": ref["atom_id"], "revision": ref["revision"]})
+            if resolved_supersedes:
+                data["supersedes_targets"] = resolved_supersedes
     for key in ("predicate", "object", "representation"):
         if data.get(key, "") is None:
             data.pop(key)
@@ -282,11 +361,17 @@ def _groups(data, manifest):
     groups = set()
     if type(data) is not dict or "details" in data or "target" in data:
         return groups
+    target_ids = []
     target = data.get("target_atom_id")
     if isinstance(target, str):
-        groups.add("target:" + target)
+        target_ids.append(target)
+    for ref in data.get("supersedes_targets") or ():
+        if isinstance(ref, dict) and isinstance(ref.get("atom_id"), str):
+            target_ids.append(ref["atom_id"])
+    for atom_id in target_ids:
+        groups.add("target:" + atom_id)
         for fact in manifest.get("fact_records", {}).values():
-            if fact["atom_id"] == target:
+            if fact["atom_id"] == atom_id:
                 groups.add("fact:" + fact["fact_key"])
     if isinstance(data.get("predicate"), str) and data["predicate"]:
         groups.add("fact:" + digest([data.get("namespace", "personal"), data.get("subject", "self"),
@@ -294,6 +379,39 @@ def _groups(data, manifest):
     if data.get("operation") == "no_op":
         groups.add("no_op")
     return groups
+
+
+def _apply_epistemic_guardrail(proposal, *, now):
+    """Enforce deterministic epistemic rules on reflection proposals.
+
+    Returns ``(proposal, skipped_reason)``. Non-durable discourse bases and
+    low-confidence durable proposals are cleanly skipped (audited without
+    triggering format-repair retry storms); temporary states are deterministically
+    downgraded to bounded ``short`` retention.
+    """
+    if proposal.operation not in ("add", "correct"):
+        return proposal, None
+    if (proposal.discourse_basis in NON_DURABLE_DISCOURSE_BASES
+            and proposal.retention in ("durable", "protected")):
+        return proposal, "epistemic_non_durable"
+    if (proposal.retention in ("durable", "protected")
+            and proposal.confidence < MIN_DURABLE_CONFIDENCE):
+        return proposal, "epistemic_low_confidence"
+    if proposal.discourse_basis == "temporary_state":
+        if proposal.retention == "protected":
+            return proposal, "epistemic_temporary_cannot_protect"
+        if proposal.retention in ("durable", "short"):
+            max_expiry = now + timedelta(days=TEMPORARY_STATE_TTL_DAYS)
+            valid_to = proposal.valid_to
+            if valid_to is not None and valid_to <= now:
+                return proposal, "epistemic_temporary_expired"
+            if valid_to is None or valid_to > max_expiry:
+                valid_to = max_expiry
+            if proposal.valid_from is not None and valid_to <= proposal.valid_from:
+                valid_to = proposal.valid_from + timedelta(days=TEMPORARY_STATE_TTL_DAYS)
+            if proposal.retention != "short" or proposal.valid_to != valid_to:
+                proposal = replace(proposal, retention="short", valid_to=valid_to)
+    return proposal, None
 
 
 def proposal_for_repair(proposal, manifest):
@@ -309,9 +427,10 @@ def validate_output(reflection, context, manifest, output):
     candidates, identifiers = [], {}
     resolver = ManifestResolver(reflection, manifest)
     allowed = manifest.get("repair_item_ids")
+    now = reflection.tasks.now()
     for index, entry in enumerate(output["proposals"]):
         identifier, raw, normalized = "item-" + str(index + 1).zfill(4), entry, entry
-        problem, proposal = None, None
+        problem, proposal, skipped_reason = None, None, None
         try:
             if type(entry) is not dict:
                 raise OutputProblem("invalid_proposal")
@@ -328,13 +447,19 @@ def validate_output(reflection, context, manifest, output):
             if allowed is not None and identifier not in allowed:
                 raise OutputProblem("unexpected_repair_item")
             normalized = normalize_proposal(raw, manifest)
+            if (normalized.get("discourse_basis") == "temporary_state"
+                    and normalized.get("retention") == "short"
+                    and normalized.get("valid_to") is None):
+                normalized["valid_to"] = stamp(now + timedelta(days=TEMPORARY_STATE_TTL_DAYS))
             proposal = decode_proposal(resolver, context, "", normalized)
             proposal = reflection.memory.writer.prepare_proposal(proposal)
-            action = {"correct": "memory.correct", "retract": "memory.retract"}.get(proposal.operation, "memory.propose")
-            reflection.memory.writer._validate_proposal(context, proposal, action)
-            if proposal.target:
-                # Validate the exact version before deciding independent groups.
-                reflection.memory.writer._head(context, proposal.target)
+            proposal, skipped_reason = _apply_epistemic_guardrail(proposal, now=now)
+            if skipped_reason is None:
+                action = {"correct": "memory.correct", "retract": "memory.retract"}.get(proposal.operation, "memory.propose")
+                reflection.memory.writer._validate_proposal(context, proposal, action)
+                if proposal.target:
+                    # Validate the exact version before deciding independent groups.
+                    reflection.memory.writer._head(context, proposal.target)
         except OutputProblem as error:
             problem = {"code": error.code, "path": error.path}
         except TaskError as error:
@@ -344,8 +469,9 @@ def validate_output(reflection, context, manifest, output):
         if (type(identifier) is not str or not identifier.strip() or len(identifier) > 128
                 or problem and problem["code"] == "invalid_item_id"):
             identifier = "item-" + str(index + 1).zfill(4)
-        candidate = {"item_id": identifier, "raw": raw, "groups": _groups(normalized, manifest),
-                     "proposal": json.loads(encode(proposal)) if proposal else None, "problem": problem, "kind": "proposal"}
+        candidate = {"item_id": identifier, "raw": raw, "groups": set() if skipped_reason else _groups(normalized, manifest),
+                     "proposal": json.loads(encode(proposal)) if proposal else None, "problem": problem,
+                     "skipped_reason": skipped_reason, "kind": "proposal"}
         candidates.append(candidate)
         identifiers.setdefault(identifier, []).append(candidate)
     rejected = []
@@ -430,10 +556,21 @@ def validate_output(reflection, context, manifest, output):
                 candidate["problem"] = {"code": "related_item_unresolved", "path": "proposal"}
                 blocked.update(candidate["groups"])
                 changed = True
-    proposals, decisions = [], []
+    proposals, decisions, skipped = [], [], []
     for candidate in candidates:
         if candidate["problem"]:
             rejected.append({k: candidate[k] for k in ("item_id", "raw", "kind", "problem")})
+        elif candidate["kind"] == "proposal" and candidate.get("skipped_reason"):
+            saved = candidate["proposal"] or {}
+            skipped.append({
+                "item_id": candidate["item_id"],
+                "reason": candidate["skipped_reason"],
+                "operation": saved.get("operation"),
+                "predicate": saved.get("predicate"),
+                "discourse_basis": saved.get("discourse_basis", ""),
+                "confidence": saved.get("confidence"),
+                "retention": saved.get("retention"),
+            })
         elif candidate["kind"] == "proposal":
             proposals.append({"item_id": candidate["item_id"], "proposal": candidate["proposal"]})
         else:
@@ -445,4 +582,4 @@ def validate_output(reflection, context, manifest, output):
                              "problem": {"code": "missing_repair_item", "path": "proposals"}})
     return {"summary": redact_text(output["summary"]), "proposals": proposals,
             "pending_decisions": decisions, "anniversaries": anniversary_candidates,
-            "rejected": rejected}
+            "skipped": skipped, "rejected": rejected}

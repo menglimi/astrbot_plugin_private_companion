@@ -213,11 +213,28 @@ class MemoryReflection:
             recovery.current_schedule(self, context, schedule)
         if self.memory.settings and manifest.get("settings_token") != self.memory.settings.read(context)[1]:
             raise TaskError("memory_settings_changed", "memory settings changed after the reflection was prepared")
-        for raw in manifest["evidence"]:
-            self.memory.writer.access.evidence(context, codec.evidence(raw), action="memory.reflect")
         receipts = json.loads(row["receipts_json"])
         if self._sequence(context) != receipts["sequence"]:
             raise TaskError("memory_reflection_stale", "new memory changes require a fresh reflection before applying old analysis")
+        batch_persisted = (
+            row["state"] == "modelled"
+            and any(isinstance(item, dict) and item.get("state") == "persisted"
+                    for item in receipts.get("items", {}).values())
+        )
+        for raw in manifest["evidence"]:
+            evidence = codec.evidence(raw)
+            try:
+                self.memory.writer.access.evidence(context, evidence, action="memory.reflect")
+            except TaskError as error:
+                # A confirmed bot reply's historical memory_context may point to
+                # a fact revision that an earlier proposal in this very batch
+                # just corrected, retracted or superseded.  Each proposal still
+                # validates its own evidence strictly inside MemoryWriter.
+                if (batch_persisted
+                        and evidence.source.owner == "conversation.confirmed_reply"
+                        and error.code == "memory_revision_conflict"):
+                    continue
+                raise
         if row["state"] in ("prepared", "running", "received"):
             for ref in manifest["facts"]:
                 require(self.memory.writer.read(context, AtomRef(**ref)))
@@ -523,6 +540,21 @@ class MemoryReflection:
                 receipts["sequence"] = self._sequence(context)
                 connection.execute("UPDATE memory_reflections SET receipts_json = ?, result_json = ? WHERE batch_id = ?",
                                    (encode(receipts), encode(output), batch_id))
+        for entry in output.get("skipped", []):
+            with self.runtime.transaction() as connection:
+                row = self._row(context, batch_id)
+                self._validate_inputs(context, row)
+                receipts = json.loads(row["receipts_json"])
+                if entry["item_id"] in receipts["items"]:
+                    continue
+                receipts["items"][entry["item_id"]] = {
+                    "state": "skipped",
+                    "reason": entry["reason"],
+                    "discourse_basis": entry.get("discourse_basis", ""),
+                    "confidence": entry.get("confidence"),
+                }
+                connection.execute("UPDATE memory_reflections SET receipts_json = ?, updated_at = ? WHERE batch_id = ?",
+                                   (encode(receipts), stamp(self.tasks.now()), batch_id))
         for entry in output["proposals"]:
             with self.runtime.transaction() as connection:
                 row = self._row(context, batch_id)
@@ -536,9 +568,13 @@ class MemoryReflection:
                         and proposal.operation == "correct"):
                     # The model naturally treats "this fact changed" as a correction
                     # even when its predicate/qualifiers differ from the target.  A
-                    # separate fact preserves the new information instead of burning
-                    # the whole item on a wording mismatch.
-                    fallback = replace(proposal, operation="add", target=None)
+                    # separate fact preserves the new information and supersedes the
+                    # mismatched old target atomically so contradictory facts do not coexist.
+                    fallback_supersedes = proposal.supersedes_targets
+                    if proposal.target is not None and proposal.target not in fallback_supersedes:
+                        fallback_supersedes = (proposal.target, *fallback_supersedes)
+                    fallback = replace(proposal, operation="add", target=None,
+                                       supersedes_targets=fallback_supersedes)
                     retry = self.memory.writer.submit(context, fallback,
                         operation_key=batch_id + ":" + entry["item_id"] + ":add")
                     if retry.is_success:
