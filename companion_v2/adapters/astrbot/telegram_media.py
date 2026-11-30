@@ -67,14 +67,16 @@ def freeze_attachment(event, locator):
     value = locator.locator
     if token and token in getattr(locator, "name", ""):
         locator = replace(locator, name=locator.name.replace(token, "[redacted]"))
-    if not token or token not in value:
+    if not token or not isinstance(value, str):
         return locator
     base = getattr(client, "base_file_url", "")
     prefix = base + "/"
-    path = value.removeprefix(prefix)
-    if path == value and self_hosted(client) and _local_path(value):
-        # A local-mode server hands files over on a shared disk, under a directory named by the token.
+    if not value.startswith(prefix) and self_hosted(client) and _local_path(value):
+        # A local-mode server hands files over on a shared disk, by the path its getFile returned.
         return replace(locator, locator=TelegramFile(value, client, local=True))
+    if token not in value:
+        return locator
+    path = value.removeprefix(prefix)
     try:
         # The SDK appends the token to the file path; an unusual base (e.g. in a query) gets no trust.
         token_in_path = token in URL(base).path

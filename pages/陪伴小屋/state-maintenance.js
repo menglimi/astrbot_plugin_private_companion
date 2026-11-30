@@ -739,7 +739,7 @@ window.CompanionStateMaintenance = (() => {
       label:definitions[field].label||field,help:definitions[field].help||"",
       section:kind,sectionTitle:titles[kind],sectionCount:kinds.length,
     })));
-    const hidden=offeredOnly&&qqStatusUnavailable()?["presence_enabled","online_status_enabled"]:[];
+    const hidden=offeredOnly&&qqStatusUnavailable()?["presence_enabled","online_status_enabled","presence_priority"]:[];
     return entries.concat(presentationFields.filter(([field])=>!hidden.includes(field)).map(([field,label,help])=>({
       group:"role.state",groupTitle:"角色状态",field,label,help,
       section:"settings",sectionTitle:titles.settings,sectionCount:kinds.length,

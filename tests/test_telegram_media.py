@@ -722,14 +722,16 @@ class TelegramFileEndpointTests(TelegramHostFixture, unittest.IsolatedAsyncioTes
         configs = {"file endpoint": (f"http://127.0.0.1:8081/file/bot{self.token}", public_api),
                    "api endpoint": (self.official, f"http://127.0.0.1:8081/bot{self.token}")}
         with TemporaryDirectory() as shared:
-            folder = Path(shared, self.token)
-            folder.mkdir()
-            for name, body in self.bodies().items():
-                Path(folder, name).write_bytes(body)
-            for config, (base, api) in configs.items():
+            # telegram-bot-api keeps files under a directory named by the token; a path without it also works.
+            for folder in (Path(shared, self.token), Path(shared, "files")):
+                folder.mkdir()
+                for name, body in self.bodies().items():
+                    Path(folder, name).write_bytes(body)
+            for (config, (base, api)), folder in ((item, folder) for item in configs.items()
+                                                  for folder in (Path(shared, self.token), Path(shared, "files"))):
                 self.bot.base_file_url, self.bot.base_url = base, api
                 for kind, fields in self.kinds():
-                    with self.subTest(config=config, kind=kind):
+                    with self.subTest(config=config, folder=folder.name == "files", kind=kind):
                         await self.convert(lambda file_id: str(Path(folder, file_id)), **fields, caption="look")
                         server = _FileServer({})
                         self.check(kind, await self.capture(server))

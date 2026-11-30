@@ -1383,6 +1383,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         is_calendar_command = (channel == "private" and not forwarded
                                and parse_calendar_command(str(getattr(event, "message_str", "") or "")))
         target_key = getattr(target, "target_id", None) if channel == "private" else None
+        if (channel == "private" and not forwarded and not is_calendar_command
+                and event_will_enter_astrbot_llm(event)):
+            # A forwarded Telegram update joins its burst; it is not a new word that
+            # should cut off the reply already being sent in this window.
+            observe_input = getattr(self.staging, "observe_private_window_input", None)
+            if callable(observe_input):
+                observe_input(event, target)
         if target_key and not is_calendar_command:
             await wait_for_quoted_forward(event, target, self._private_debounce_manager(),
                                           getattr(self.staging, "prepare_core_reply_context", None),
@@ -1395,13 +1402,6 @@ class PrivateCompanionV2StagingPlugin(Star):
                              else event_has_top_level_forwards(event))
         forward_policy = (resolve_forward_intake_policy(self.staging)
                           if event_has_forward else None)
-        if (channel == "private" and not forwarded and not is_calendar_command
-                and event_will_enter_astrbot_llm(event)):
-            # A forwarded Telegram update joins its burst; it is not a new word that
-            # should cut off the reply already being sent in this window.
-            observe_input = getattr(self.staging, "observe_private_window_input", None)
-            if callable(observe_input):
-                observe_input(event, target)
         followups = self._private_reply_followups() if plain_text is not None and target_key else None
         earlier_reply = followups.active_for(target_key) if followups is not None else None
         # Telegram can send the requester's comment before the forwarded updates.

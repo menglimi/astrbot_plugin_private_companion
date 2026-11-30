@@ -943,12 +943,13 @@ test("Telegram 窗口和角色不提供 QQ 短状态入口与搜索项", () => {
     const ctx = createNavAndSearchContext({product});
     const fields = ctx.run("searchableConfigEntries().map(item => item.entry.field)");
     return [ctx.run("renderExpressionOriginal()").includes("QQ 自定义短状态"),
-      fields.includes("presence_enabled"), fields.includes("online_status_enabled"), fields.includes("typing_enabled")];
+      fields.includes("presence_enabled"), fields.includes("online_status_enabled"), fields.includes("presence_priority"),
+      fields.includes("typing_enabled")];
   };
   const row = platform_name => ({target_id: "t1", scope_kind: "private", platform_name});
-  const hidden = [false, false, false, true];
+  const hidden = [false, false, false, false, true];
   assert.deepEqual(offered({target: () => row("telegram")}), hidden);
   assert.deepEqual(offered({target: () => undefined, roleTarget: () => row("telegram")}), hidden);
   assert.deepEqual(offered({target: () => row("unknown")}), hidden);
-  assert.deepEqual(offered({target: () => row("aiocqhttp")}), [true, true, true, true]);
+  assert.deepEqual(offered({target: () => row("aiocqhttp")}), [true, true, true, true, true]);
 });

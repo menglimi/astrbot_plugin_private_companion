@@ -108,7 +108,7 @@ def trusted_endpoint(prefix, *, local_files=False):
     API server: AstrBot's proxy setting applies, private addresses are allowed,
     and redirects must stay under the prefix. With ``local_files``, an absolute
     path is read from disk, as a local-mode Bot API server hands files over on a
-    shared disk. Byte limits and the meter apply throughout.
+    shared disk. Byte limits apply throughout.
     """
     value = (prefix if isinstance(prefix, str) and prefix else None, bool(local_files))
     token = _trusted_endpoint.set(value)
@@ -125,7 +125,8 @@ def telegram_endpoint(locator):
     if not isinstance(value, TelegramFile):
         yield
         return
-    with trusted_endpoint(value.client.base_file_url, local_files=value.local):
+    # A local-mode file is a disk path; no URL is trusted for it.
+    with trusted_endpoint(None if value.local else value.client.base_file_url, local_files=value.local):
         yield
 
 
