@@ -12,7 +12,7 @@ _IN_CHUNK_SIZE = 400
 def recent(runtime, scope, role, *, limit):
     if limit <= 0 or not available(runtime):
         return []
-    from companion_v2.storage.native_dedup import matching_context_hashes
+    from companion_v2.storage.native_dedup import has_unhashed_context_rows, matching_context_hashes
 
     rk = digest([scope.installation_id, scope.platform, scope.bot_id, scope.account_id, role])
     scope_kind = scope.kind.value
@@ -40,16 +40,17 @@ def recent(runtime, scope, role, *, limit):
                     (rk, scope_kind, *chunk, limit),
                 ):
                     candidates[row["turn_id"]] = row["received_at"]
-        for row in runtime.read_all(
-            """SELECT turn_id, received_at FROM astrbot_core_reply_observations
-               WHERE role_key = ? AND scope_kind = ?
-                 AND json_extract(context_json, '$.role_binding.scope.native_scope_id') = ?
-                 AND json_extract(context_json, '$.role_binding.scope.session_id') = ?
-                 AND json_extract(context_json, '$.role_binding.scope.conversation_id') = ?
-               ORDER BY received_at DESC, turn_id DESC LIMIT ?""",
-            (rk, scope_kind, *scope_params, limit),
-        ):
-            candidates[row["turn_id"]] = row["received_at"]
+        if has_unhashed_context_rows(runtime, "astrbot_core_reply_observations"):
+            for row in runtime.read_all(
+                """SELECT turn_id, received_at FROM astrbot_core_reply_observations
+                   WHERE role_key = ? AND scope_kind = ?
+                     AND json_extract(context_json, '$.role_binding.scope.native_scope_id') = ?
+                     AND json_extract(context_json, '$.role_binding.scope.session_id') = ?
+                     AND json_extract(context_json, '$.role_binding.scope.conversation_id') = ?
+                   ORDER BY received_at DESC, turn_id DESC LIMIT ?""",
+                (rk, scope_kind, *scope_params, limit),
+            ):
+                candidates[row["turn_id"]] = row["received_at"]
         if not candidates:
             return []
         ordered_ids = [
