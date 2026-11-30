@@ -1143,17 +1143,17 @@ function panelScope(){
   const section=window.CompanionShell?.section;
   if(section==='host')return {kind:'accounts',label:'全部账号'};
   if(section==='maintenance'&&maintenancePane==='reply-diagnostics')return {kind:'window',requiresWindow:true,concreteOnly:true};
-  if(section==='data'&&dataPane==='port')return {kind:'window'};
+  if(section==='data'&&dataPane==='port')return {kind:'window',concreteOnly:true};
   if(section==='data'&&['storage','tuning','backup'].includes(dataPane)||section==='mobile'
     ||section==='learning'&&learningTab==='semantic')return {kind:'global',label:'全局'};
   if((section==='memory'||route==='memories')&&memoryWorkspaceRoute==='records')
-    return {kind:'window',requiresWindow:true};
-  if(window.CompanionShell?.view==='diary')return {kind:'window',privateOnly:true};
+    return {kind:'window',requiresWindow:true,concreteOnly:true};
+  if(window.CompanionShell?.view==='diary')return {kind:'window',privateOnly:true,concreteOnly:true};
   if(['decision','models','identity-feelings','perception','contact','understanding'].includes(section)
     ||section==='expression'&&['expression-text','expression-voice','expression-platform'].includes(expressionModule)
-    ||window.CompanionShell?.view==='state')return {kind:'window'};
-  if(section==='learning'&&learningTab==='chain')return {kind:'window',privateOnly:true,requiresWindow:true};
-  if(section==='learning'&&learningTab==='expression')return {kind:'window'};
+    ||window.CompanionShell?.view==='state')return {kind:'window',concreteOnly:true};
+  if(section==='learning'&&learningTab==='chain')return {kind:'window',privateOnly:true,requiresWindow:true,concreteOnly:true};
+  if(section==='learning'&&learningTab==='expression')return {kind:'window',concreteOnly:true};
   return null;
 }
 function roleContextMarkup(){
@@ -1168,8 +1168,15 @@ function roleContextMarkup(){
     &&(!scope.privateOnly||target.scope_kind==='private')
     &&(!scope.concreteOnly||(target.participant_id!=='*'&&target.group_id!=='*')));
   const selectedHere=windows.some(target=>target.target_id===selected.target_id);
+  const windowOptions=windows.map(target=>`<option value="${escapeHTML(target.target_id)}"${selected.target_id===target.target_id?' selected':''}>${escapeHTML(product.targetLabel(target))}</option>`).join('');
+  const groupedOptions=!scope.requiresWindow&&windowOptions
+    ?`<optgroup label="针对具体会话的专属覆盖">${windowOptions}</optgroup>`:windowOptions;
+  const scopePill=scope.requiresWindow?'':selectedHere
+    ?'<span class="role-context-scope is-window" data-role-context-layer="window">针对当前会话的专属覆盖 · 优先于角色通用默认</span>'
+    :'<span class="role-context-scope is-role" data-role-context-layer="role">角色通用默认 · 对所有未单独覆盖的会话生效</span>';
   return `<section class="role-context" aria-label="会话范围">
-    <label>会话<select data-role-window aria-label="当前角色的会话窗口"><option value=""${!selectedHere?' selected':''}>${scope.requiresWindow?'请选择会话窗口':'默认设置'}</option>${windows.map(target=>`<option value="${escapeHTML(target.target_id)}"${selected.target_id===target.target_id?' selected':''}>${escapeHTML(product.targetLabel(target))}</option>`).join('')}</select></label>
+    <label>配置范围<select data-role-window aria-label="当前角色的会话窗口"><option value=""${!selectedHere?' selected':''}>${scope.requiresWindow?'请选择会话窗口':'角色通用默认'}</option>${groupedOptions}</select></label>
+    ${scopePill}
     ${scope.privateOnly&&selected.target_id&&!selectedHere?'<span>成长链路仅支持私聊，请选择私聊会话。</span>':''}
     ${product.selectionNotice?.()?`<p role="status">${escapeHTML(product.selectionNotice())}</p>`:''}
   </section>`;
