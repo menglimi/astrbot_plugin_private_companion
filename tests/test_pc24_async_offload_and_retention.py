@@ -25,6 +25,7 @@ from companion_v2.storage.core_reply_telemetry_schema import ensure_core_reply_t
 from companion_v2.storage.runtime import StorageRuntime
 from companion_v2.storage.telemetry_archive import (
     TelemetryArchiveStore,
+    archive_cold_telemetry,
     prune_expired_runtime_metadata,
 )
 from tests.proactive_support import ContactFixture
@@ -117,6 +118,30 @@ def _make_core_record(
 
 
 class Pc24RetentionAndMetadataTtlTests(unittest.TestCase):
+    def test_archive_uses_the_latest_observation_revision_after_an_interrupted_transfer(self):
+        with TemporaryDirectory() as folder:
+            runtime = StorageRuntime.open(data_root=Path(folder), installation_id="pc24-inst")
+            try:
+                context = _make_context(1)
+                old_at = NOW - timedelta(days=20)
+                archive = TelemetryArchiveStore(runtime.data_root)
+                record_observation(runtime, context, _make_core_record("turn-revised", old_at))
+                row = dict(runtime.read_one(
+                    "SELECT * FROM astrbot_core_reply_observations WHERE turn_id = ?", ("turn-revised",)))
+                archive.archive_core_rows([row], archived_at=stamp(NOW))
+                new = _make_core_record("turn-revised", old_at, input_tokens=1200)
+                record_observation(runtime, context, {**new, "revision": 3})
+
+                result = archive_cold_telemetry(runtime, now=NOW)
+
+                self.assertEqual(result["core_rows_archived"], 1)
+                saved = archive.core_observation("turn-revised")
+                self.assertEqual(saved["revision"], 3)
+                self.assertEqual(json.loads(saved["record_json"])["requests"][0]["usage"]["input_tokens"], 1200)
+                self.assertEqual(archive_cold_telemetry(runtime, now=NOW)["core_rows_archived"], 0)
+            finally:
+                runtime.close()
+
     def test_prune_expired_runtime_metadata_prunes_ephemeral_and_preserves_permanent_keys(self):
         now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
         old_20d = stamp(now - timedelta(days=20))

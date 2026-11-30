@@ -66,10 +66,10 @@ test("事实治理页：左侧列表取消 68vh 硬截断、预留 PiP 底部空
     "版本历史卡片必须紧贴动作条下方、位于编辑表单之前");
 });
 
-test("主动联系五档强度按钮使用等分五列网格，窄屏不产生孤立满宽尾行", () => {
+test("主动联系强度按钮使用等分三列网格", () => {
   const css = stripComments(readPage("contact-page.css"));
-  assert.match(css, /\.ct-tiers\{[^}]*display:grid;grid-template-columns:repeat\(5,minmax\(0,1fr\)\)/);
-  assert.match(css, /\.ct-tier-label\{[^}]*white-space:nowrap/);
+  assert.match(css, /\.ct-tiers\{[^}]*display:grid;grid-template-columns:repeat\(3,minmax\(0,1fr\)\)/);
+  assert.match(css, /\.ct-tier-label\{[^}]*text-overflow:ellipsis;white-space:nowrap/);
 });
 
 test("状态编辑器受阻时给出可见诊断提示与按钮 title，且天气与周期文案完整联动", () => {

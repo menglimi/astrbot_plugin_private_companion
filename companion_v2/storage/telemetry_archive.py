@@ -143,18 +143,22 @@ class TelemetryArchiveStore:
             connection.close()
 
     def archive_core_rows(self, rows: list[dict[str, Any]], *, archived_at: str) -> set[str]:
-        """Durably persist *rows* into the archive and return the set of newly inserted turn_ids."""
+        """Durably persist the newest revision and return the turn IDs written."""
         if not rows:
             return set()
         self.ensure_initialized()
-        newly_inserted: set[str] = set()
+        written_turns: set[str] = set()
         with self.db() as db:
             for row in rows:
                 cursor = db.execute(
-                    """INSERT OR IGNORE INTO archived_core_reply_observations
+                    """INSERT INTO archived_core_reply_observations
                        (turn_id, revision, role_key, context_key, scope_kind,
                         context_json, received_at, observed_at, record_json, archived_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(turn_id) DO UPDATE SET revision=excluded.revision,
+                           observed_at=excluded.observed_at, record_json=excluded.record_json,
+                           archived_at=excluded.archived_at
+                       WHERE excluded.revision > archived_core_reply_observations.revision""",
                     (
                         row["turn_id"],
                         row["revision"],
@@ -169,8 +173,8 @@ class TelemetryArchiveStore:
                     ),
                 )
                 if cursor.rowcount > 0:
-                    newly_inserted.add(row["turn_id"])
-        return newly_inserted
+                    written_turns.add(row["turn_id"])
+        return written_turns
 
     def archive_laya_payloads(self, rows: list[dict[str, Any]], *, archived_at: str) -> int:
         if not rows:
@@ -657,8 +661,6 @@ def archive_cold_telemetry(
                     + len(str(row["context_json"] or "").encode("utf-8")),
                 })
 
-            archive_store.archive_core_rows(resolved_rows, archived_at=archived_at)
-
             turn_ids = [item["turn_id"] for item in resolved_rows]
             marks = ",".join("?" for _ in turn_ids)
 
@@ -675,9 +677,11 @@ def archive_cold_telemetry(
                         tuple(turn_ids),
                     ).fetchall()
                 }
-                live_items = [item for item in resolved_rows if item["turn_id"] in live_revisions]
+                live_items = [item for item in resolved_rows
+                              if live_revisions.get(item["turn_id"]) == item["revision"]]
                 if not live_items:
                     continue
+                archive_store.archive_core_rows(live_items, archived_at=archived_at)
 
                 by_role_day: dict[tuple[str, str], list[dict[str, Any]]] = {}
                 max_rowid_by_role_day: dict[tuple[str, str], int] = {}
