@@ -2167,6 +2167,54 @@ test('system prompt workspace edits one rule, shows risk and restores the built-
   h.page.unmount();
 });
 
+test('system prompt scene preview shows live char/token breakdown, active-only filter, and click-to-edit jump', async () => {
+  const fields = {
+    reply_style: {kind: 'text', default: '默认表达', prompt: {key: 'reply_style', label: '自然表达', group: '普通聊天', description: '表达规则', risk: '影响风格', can_disable: true}},
+    reply_policy: {kind: 'text', default: '默认感知边界', prompt: {key: 'reply_policy', label: '感知与媒体边界', group: '普通聊天', description: '边界规则', risk: '影响边界', can_disable: true}},
+    reply_time_style: {kind: 'text', default: '默认时间表达', prompt: {key: 'reply_time_style', label: '时间表达', group: '普通聊天', description: '时间规则', risk: '影响时间', can_disable: true}},
+  };
+  const section = {
+    settings: {reply_style: '', reply_policy: '自定义感知边界内容', reply_time_style: '默认时间表达'},
+    fields,
+    edit_token: 'preview-token',
+    prompt_preview: [{
+      key: 'reply',
+      label: '普通聊天',
+      blocks: [
+        {key: 'reply_style', label: '自然表达', condition: '', feature_active: true, edit_target: 'system.prompts.reply_style'},
+        {key: 'reply_policy', label: '感知与媒体边界', condition: '', feature_active: true, edit_target: 'system.prompts.reply_policy'},
+        {key: 'reply_time_style', label: '时间表达', condition: '感知中启用了当前时间', feature_active: false, inactive_reason: '感知设置中已关闭当前时间', edit_target: 'system.prompts.reply_time_style'},
+      ],
+    }],
+  };
+  const h = harness({
+    maintenance: {generated_at: localStamp(), summary: {}, totals: {}, daily: [], history: [], recent: [], budget: {}},
+    systemPrompts: {sections: {'system.prompts': section}},
+  });
+  h.page.mount(h.root, {activeView: 'system-prompts'});
+  await flush();
+  assert.match(h.root.innerHTML, /按场景预览（角色实况）/);
+  assert.match(h.root.innerHTML, /data-system-preview-total-chars/);
+  assert.match(h.root.innerHTML, /data-system-preview-total-tokens/);
+  assert.match(h.root.innerHTML, /仅看生效段落/);
+  assert.match(h.root.innerHTML, /去编辑 <code>system\.prompts\.reply_policy<\/code>/);
+  assert.match(h.root.innerHTML, /感知设置中已关闭当前时间/);
+
+  // Clicking a preview block jumps directly to that prompt in the editor.
+  h.root.click('[data-system-prompt]', {systemPrompt: 'reply_policy', systemPreviewJump: 'reply_policy'});
+  await flush();
+  assert.match(h.root.innerHTML, /自定义感知边界内容/);
+
+  // Toggling active-only hides inactive/disabled blocks from the scene preview.
+  h.root.change('[data-system-preview-active-only]', true);
+  await flush();
+  const previewHtml = h.root.innerHTML.split('aria-label="按场景预览"')[1] || '';
+  assert.match(previewHtml, /data-system-preview-jump="reply_policy"/);
+  assert.doesNotMatch(previewHtml, /data-system-preview-jump="reply_time_style"/);
+  assert.doesNotMatch(previewHtml, /data-system-preview-jump="reply_style"/);
+  h.page.unmount();
+});
+
 test('the token total splits conversation, plugin and extension into one proportion bar', async () => {
   const today = localDay();
   const bucket = (tokens, extra = {}) => daily(today, {tokens, calls: 1, ...extra});

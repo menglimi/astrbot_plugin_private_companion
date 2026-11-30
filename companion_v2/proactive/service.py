@@ -2241,7 +2241,8 @@ class ProactiveContacts:
             entry["expression_rules"] = expression_review_rules
             if combined_protected:
                 entry["protected_statements"] = combined_protected
-        completion = await self.gateway.generate(run, judge_request(entry))
+        prompt_overrides = self.system_prompts.overrides(context)
+        completion = await self.gateway.generate(run, judge_request(entry, prompt_overrides=prompt_overrides))
         if completion.draft is None:
             raise ValueError("persona judgement requires a final decision")
         try:

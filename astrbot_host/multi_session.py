@@ -1501,6 +1501,7 @@ class MultiHostSession:
                 perception_options = None
                 perception_context, perception_instructions, perception_guidance = "", (), ""
                 perception_style = None
+                perception_policy = None
                 native_contact_parts = ()
                 context_materials, preparation_steps = (), ()
                 try:
@@ -1548,6 +1549,7 @@ class MultiHostSession:
                         perception_instructions = getattr(prompt, "perception_instructions", ())
                         perception_guidance = getattr(prompt, "perception_guidance", "")
                         perception_style = getattr(prompt, "perception_style", None)
+                        perception_policy = getattr(prompt, "perception_policy", None)
                         native_contact_parts = getattr(prompt, "native_contact_parts", ())
                         preparation_steps = ({"name": "context_build", "state": "returned",
                             "started_at": stamp(build_started_at), "finished_at": stamp(self.now()),
@@ -1642,6 +1644,7 @@ class MultiHostSession:
                     "perception_instructions": perception_instructions,
                     "perception_guidance": perception_guidance,
                     "perception_style": perception_style,
+                    "perception_policy": perception_policy,
                     "context_materials": context_materials,
                     "preparation_steps": preparation_steps,
                     "expression_signal_ids": expression_signal_ids,
