@@ -438,17 +438,19 @@ test("persona questionnaire reads the selected source and relays standardization
 test("persona questionnaire relays all model steps only within its selected role", async () => {
   const h = await harness();
   h.product.mountWorkspace();
-  for (const operation of ["standardize", "tryouts", "style-rules"]) {
-    await h.request(h.persona, "POST", "persona/" + operation, "questionnaire-" + operation, 180000);
+  for (const operation of ["standardize", "tryouts", "style-rules", "cancel"]) {
+    await h.request(h.persona, "POST", "persona/" + operation, "questionnaire-" + operation, 195000);
     assert.equal(h.persona.messages.at(-1).ok, true, operation);
     assert.equal(h.calls.at(-1).endpoint, "targets/first/roles/synthetic-role/persona/" + operation);
   }
   const before = h.calls.length;
   for (const [frame, method, path] of [
     [h.persona, "GET", "persona/tryouts"],
+    [h.persona, "GET", "persona/cancel"],
     [h.persona, "POST", "persona/apply"],
     [h.persona, "POST", "persona/style-rules/extra"],
     [h.relationships, "POST", "persona/tryouts"],
+    [h.relationships, "POST", "persona/cancel"],
   ]) {
     await h.request(frame, method, path);
     assert.equal(frame.messages.at(-1).ok, false, path);

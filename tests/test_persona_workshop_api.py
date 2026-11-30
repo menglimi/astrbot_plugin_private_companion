@@ -257,7 +257,7 @@ class ReadOriginalTests(PersonaWorkshopFixture):
     async def test_role_profile_migration_has_a_separate_review_and_apply_pair(self):
         await self.initialize()
         paths = sorted(path for path in self.routes if path == PREFIX or path.startswith(PREFIX + "/"))
-        self.assertEqual(paths, [PREFIX, PREFIX + "/command", PREFIX + "/profile-draft",
+        self.assertEqual(paths, [PREFIX, PREFIX + "/cancel", PREFIX + "/command", PREFIX + "/profile-draft",
                                  PREFIX + "/profile-export", PREFIX + "/profile-import/apply",
                                  PREFIX + "/profile-import/preview",
                                  PREFIX + "/profile-migration-apply", PREFIX + "/profile-migration-plan",
@@ -1104,6 +1104,105 @@ class WorkshopBackendBugfixTests(PersonaWorkshopFixture):
         )
         self.assertTrue(hits)
         self.assertEqual(hits[0]["title"], "苍穹音乐学院秘史")
+
+    async def test_cancel_endpoint_aborts_in_flight_generation_and_enforces_operator_isolation(self):
+        import asyncio
+        from astrbot_host.persona_workshop_api import (
+            DRAFT_TEXT_TIMEOUT_SECONDS,
+            LONG_PERSONA_THRESHOLD_CHARS,
+            LONG_STANDARDIZE_TIMEOUT_SECONDS,
+        )
+
+        await self.initialize()
+        status = await self.state()
+        self.assertEqual(status["limits"]["section_chars"], 32000)
+        self.assertEqual(status["limits"]["chunk_threshold_chars"], LONG_PERSONA_THRESHOLD_CHARS)
+        self.assertEqual(status["limits"]["timeout_seconds"], DRAFT_TEXT_TIMEOUT_SECONDS)
+        self.assertEqual(status["limits"]["long_timeout_seconds"], LONG_STANDARDIZE_TIMEOUT_SECONDS)
+
+        started = asyncio.Event()
+        provider = self.controller.session.model.native
+
+        async def slow_chat(**_kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        req_id = "a1b2c3d4" * 4
+        with patch.object(provider, "text_chat", AsyncMock(side_effect=slow_chat)):
+            std_task = asyncio.create_task(self.post_standardize({
+                "persona_id": "original",
+                "answers": {},
+                "request_id": req_id,
+            }))
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+
+            # A different admin cannot cancel admin's job (isolation check)
+            other_cancel = await self.post_path(
+                PREFIX + "/cancel", {"request_id": req_id}, username="other_admin",
+            )
+            # Depending on policy tier, other_admin either gets core_access_required or cancelled=False
+            if other_cancel["status"] == "ok":
+                self.assertFalse(other_cancel["data"]["cancelled"])
+            self.assertFalse(std_task.done())
+
+            # Same operator cancels the in-flight job cleanly
+            cancel_res = await self.post_path(PREFIX + "/cancel", {"request_id": req_id}, username="admin")
+            self.assertEqual(cancel_res["status"], "ok", cancel_res)
+            self.assertTrue(cancel_res["data"]["cancelled"])
+
+            std_res = await asyncio.wait_for(std_task, timeout=2.0)
+            self.assertEqual(std_res["status"], "error")
+            self.assertEqual(std_res["data"]["code"], "persona_generation_cancelled")
+
+            # Repeating cancel after completion returns cancelled=False cleanly
+            again = await self.post_path(PREFIX + "/cancel", {"request_id": req_id}, username="admin")
+            self.assertEqual(again["status"], "ok", again)
+            self.assertFalse(again["data"]["cancelled"])
+
+        # Invalid request_id is rejected before touching jobs
+        bad_cancel = await self.post_path(PREFIX + "/cancel", {"request_id": "not-hex"}, username="admin")
+        self.assertEqual(bad_cancel["data"]["code"], "persona_workshop_request_invalid")
+
+    async def test_long_persona_standardize_route_triggers_chunked_pipeline_and_preserves_tags(self):
+        await self.initialize()
+        nai_tags = "## NAI 穿搭标签表\n" + ",\n".join(
+            f"outfit_{i:02d}: 1girl, long black hair, concert dress, soft lighting, piano_{i:02d}"
+            for i in range(18)
+        )
+        long_source = (
+            "## 基本信息\n" + ("冬马和纱，旅欧钢琴家。" * 550) + "\n\n"
+            + nai_tags + "\n\n"
+            + "## 性格特质\n" + ("外冷内热，执着音乐，对亲近之人笨拙温柔。" * 550)
+        )
+        self.assertGreater(len(long_source), 16000)
+
+        provider = self.controller.session.model.native
+        call_responses = [
+            NS(completion_text=json.dumps({
+                "sections": {"identity": "冬马和纱，旅欧钢琴家。", "appearance": "[[PASSTHROUGH_BLOCK_1]]"},
+                "notes": ["第一批整理完成"],
+            }, ensure_ascii=False)),
+            NS(completion_text=json.dumps({
+                "sections": {"personality": "外冷内热，执着音乐。", "boundaries": "不透漏私人住址。"},
+                "notes": ["第二批整理完成"],
+            }, ensure_ascii=False)),
+        ]
+        with patch.object(provider, "text_chat", AsyncMock(side_effect=call_responses)) as mock_chat:
+            res = await self.post_standardize({
+                "source_mode": "paste",
+                "source_text": long_source,
+                "answers": {},
+                "strength": "light",
+                "request_id": "f0e1d2c3" * 4,
+            })
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(mock_chat.await_count, 2)
+        draft = res["data"]["draft"]
+        self.assertEqual(draft["chunking"]["mode"], "chunked")
+        self.assertEqual(draft["chunking"]["passes"], 2)
+        self.assertEqual(draft["chunking"]["passthrough_blocks"], 1)
+        self.assertIn(nai_tags, draft["text"])
+        self.assertNotIn("[[PASSTHROUGH_BLOCK_1]]", draft["text"])
 
 
 if __name__ == "__main__":

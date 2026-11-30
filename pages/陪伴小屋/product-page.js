@@ -1603,7 +1603,7 @@ window.CompanionProduct = (() => {
       } else {
         const name=context.kind;
         const personaModelCall=name==="persona"&&method==="POST"
-          &&["persona/standardize","persona/tryouts","persona/style-rules"].includes(path);
+          &&["persona/standardize","persona/tryouts","persona/style-rules","persona/cancel"].includes(path);
         if(!personaModelCall&&((path!==name&&path!==name+"/command")||(method==="GET")!==(path===name)))
           throw fail("invalid_response");
         mapped=relative(roleApi)+(personaModelCall?path.slice(name.length):path===name?"":"/command");
