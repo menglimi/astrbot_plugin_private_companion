@@ -3347,6 +3347,59 @@ function qzoneBlockedMarkup(){
   return `<p class="action-qzone-alert" role="alert">${I('triangle-alert')}`
     +`<span><strong>QQ 空间已自动暂停</strong>${escapeHTML(blocked)}</span></p>`;
 }
+const QZONE_TOPIC_SECTION_IDS=new Set([
+  'life_documentary','emotion_reflection','interest_hobby','opinion_hot',
+  'help_interaction','ritual_memory','meaningless_status',
+]);
+/* 顶部状态摘要卡上的开关、策略与频控芯片点击后，直接定位到下方「QQ 空间设置」里的精确模块与字段：
+ * 若配置工作台已挂载并画出分区标签，立刻切到目标标签、平滑滚动、聚焦控件并触发一次高亮脉冲；
+ * 若工作台仍在异步加载，退回 waitAndFocusTarget 轮询等待就绪后再定位。 */
+function qzoneJumpToSetting({section='',field='',fallbackSection=''}={}){
+  const root=document.getElementById('qzoneConfigWorkspace');
+  if(!root)return false;
+  const jump=++tokenTaskSettingsJump;
+  const scopeHost=root.querySelector?.('[data-config-host="qzone"]')||root;
+  const tabs=[...(scopeHost.querySelectorAll?.('[data-wb-section]')||[])];
+  const groups=[...(scopeHost.querySelectorAll?.('[data-wb-group]')||[])];
+  const findTab=id=>id?tabs.find(item=>item?.dataset?.wbSection===id)||null:null;
+  const findGroup=id=>id?groups.find(item=>item?.dataset?.wbGroup===id)||null:null;
+  const hasRendered=tabs.length>0||groups.length>0;
+  if(hasRendered){
+    let resolvedSection=section;
+    let resolvedField=field;
+    if(resolvedSection&&!findTab(resolvedSection)&&!findGroup(resolvedSection)&&fallbackSection){
+      resolvedSection=fallbackSection;
+      if(resolvedField&&!matchSearchField(scopeHost,resolvedField))resolvedField='';
+    }
+    const tab=findTab(resolvedSection);
+    if(tab&&tab.getAttribute?.('aria-selected')!=='true')tab.click();
+    let target=resolvedField?matchSearchField(scopeHost,resolvedField):null;
+    const hiddenRow=target?.closest?.('.wb-field')?.hidden===true;
+    if(hiddenRow){
+      target=resolvedField==='publish_max_daily'
+        ? (matchSearchField(scopeHost,'daily_limits_enabled')||null)
+        : null;
+    }
+    if(!target&&resolvedSection){
+      const safeSec=globalThis.CSS?.escape?.(resolvedSection)||String(resolvedSection).replace(/["\\]/g,'\\$&');
+      target=scopeHost.querySelector?.(`[data-wb-section-panel="${safeSec}"] .wb-group`)
+        ||findGroup(resolvedSection)||tab||scopeHost;
+    }
+    return focusTokenTaskElement(target||scopeHost,{highlight:true});
+  }
+  const waitSection=section||fallbackSection;
+  const safeWait=waitSection?(globalThis.CSS?.escape?.(waitSection)||String(waitSection).replace(/["\\]/g,'\\$&')):'';
+  waitAndFocusTarget({
+    root:'#qzoneConfigWorkspace',
+    group:'qzone',
+    section:waitSection,
+    field,
+    selector:!field&&safeWait?`[data-wb-group="${safeWait}"]`:'',
+    highlight:true,
+    maxAttempts:30,
+  },jump);
+  return true;
+}
 function qzoneCredentialMarkup(credential){
   const row=credential&&typeof credential==='object'?credential:{};
   const state=typeof row.state==='string'?row.state:'unknown';
@@ -3362,8 +3415,10 @@ function qzoneCredentialMarkup(credential){
   if(masked)facts.push(`账号 <b class="action-qzone-num">${escapeHTML(masked)}</b>`);
   if(state==='unknown'&&!facts.length)facts.push('尚未执行首次凭据读取');
   const note=state==='unknown'
-    ? '<p class="action-qzone-tile-foot">刷新凭据或读一次空间即可确认。</p>'
-    : '';
+    ? `<div class="action-qzone-tile-foot action-qzone-tile-foot--action"><span>刷新凭据或读一次空间即可确认。</span><button type="button" class="action-qzone-inline-link" data-qzone-action="refresh-credentials" ${qzoneState.busy?'disabled':''}><span>${qzoneActing('credentials')?'正在刷新…':'立即刷新'}</span>${I('arrow-up-right')}</button></div>`
+    : (failed
+      ? `<div class="action-qzone-tile-foot action-qzone-tile-foot--action"><span>可尝试重新拉取当前 Bot 登录态。</span><button type="button" class="action-qzone-inline-link" data-qzone-action="refresh-credentials" ${qzoneState.busy?'disabled':''}><span>${qzoneActing('credentials')?'正在刷新…':'重新刷新'}</span>${I('arrow-up-right')}</button></div>`
+      : '');
   return `<article class="action-qzone-tile" data-qzone-tile="credential">
     <header class="action-qzone-tile-head">
       <span class="action-qzone-tile-title">${I('key-round')}<span>凭据状态</span></span>
@@ -3382,6 +3437,10 @@ function qzoneConsentMarkup(status){
     ['角色已启用',status.role_enabled===true],['身份授权',status.invoke_granted===true]];
   const allGranted=granted.length===QZONE_CAPABILITIES.length;
   const tone=allGranted?'is-ok':granted.length?'is-warn':'is-off';
+  const canAuthorize=!allGranted&&qzoneUsable(status);
+  const footText=granted.length
+    ? `已授权：${escapeHTML(granted.map(([,name])=>name).join(' · '))}`
+    : '尚未授权任何能力。';
   return `<article class="action-qzone-tile" data-qzone-tile="consent">
     <header class="action-qzone-tile-head">
       <span class="action-qzone-tile-title">${I('shield-check')}<span>授权与能力</span></span>
@@ -3390,9 +3449,9 @@ function qzoneConsentMarkup(status){
     <div class="action-qzone-tile-body">
       <ul class="action-qzone-checks">${flags.map(([label,on])=>
         `<li class="${on?'is-ok':'is-off'}"><i aria-hidden="true"></i><span>${label}</span></li>`).join('')}</ul>
-      <p class="action-qzone-tile-foot">${granted.length
-        ? `已授权：${escapeHTML(granted.map(([,name])=>name).join(' · '))}`
-        : '尚未授权任何能力。'}</p>
+      ${canAuthorize
+        ? `<div class="action-qzone-tile-foot action-qzone-tile-foot--action"><span>${footText}</span><button type="button" class="action-qzone-inline-link" data-qzone-action="authorize" ${qzoneState.busy?'disabled':''}><span>${qzoneActing('authorize')?'正在授权…':'去授权'}</span>${I('arrow-up-right')}</button></div>`
+        : `<p class="action-qzone-tile-foot">${footText}</p>`}
     </div>
   </article>`;
 }
@@ -3400,7 +3459,12 @@ function qzoneSwitchMarkup(settings){
   /* 设置读不出来时（宿主还没给运行设置）这一张卡整块不渲染：
      一个只有标题、没有内容的空卡比没有这张卡更像坏了。 */
   if(!Object.keys(settings).length)return '';
-  const rows=[['总开关','enabled'],['点赞','like_enabled'],['回复','comment_enabled'],['发说说','publish_enabled']];
+  const rows=[
+    ['总开关','enabled','启用 QQ 空间'],
+    ['点赞','like_enabled','允许给空间动态点赞'],
+    ['回复','comment_enabled','允许回复空间评论'],
+    ['发说说','publish_enabled','允许在空间发说说'],
+  ];
   const onCount=rows.filter(([,key])=>settings[key]===true).length;
   const masterOn=settings.enabled===true;
   const badgeText=masterOn?`${onCount} / ${rows.length} 开启`:'总开关已关';
@@ -3408,28 +3472,32 @@ function qzoneSwitchMarkup(settings){
   return `<article class="action-qzone-tile" data-qzone-tile="switches">
     <header class="action-qzone-tile-head">
       <span class="action-qzone-tile-title">${I('sliders-horizontal')}<span>能力开关</span></span>
-      <span class="action-qzone-tile-metric ${badgeTone}">${badgeText}</span>
+      <button type="button" class="action-qzone-tile-metric is-interactive ${badgeTone}" data-qzone-jump-section="switches" data-qzone-jump-field="enabled" title="点击定位到下方「状态与动作」设置" aria-label="${escapeHTML(badgeText)}，点击定位到下方「状态与动作」设置"><span>${badgeText}</span>${I('arrow-up-right')}</button>
     </header>
     <div class="action-qzone-tile-body">
-      <div class="action-qzone-switch-grid">${rows.map(([label,key])=>{
+      <div class="action-qzone-switch-grid" role="group" aria-label="能力开关快捷定位">${rows.map(([label,key,settingName])=>{
         const on=settings[key]===true;
-        return `<div class="action-qzone-switch-item ${on?'is-ok':'is-off'}"><span>${label}</span><strong><i aria-hidden="true"></i>${on?'开':'关'}</strong></div>`;
+        return `<button type="button" class="action-qzone-switch-item is-interactive ${on?'is-ok':'is-off'}" data-qzone-jump-section="switches" data-qzone-jump-field="${key}" title="点击定位到下方「${settingName}」设置" aria-label="${label}：当前${on?'开启':'关闭'}，点击定位到下方「${settingName}」设置"><span class="action-qzone-switch-name">${label}</span><span class="action-qzone-switch-state"><strong><i aria-hidden="true"></i>${on?'开':'关'}</strong><span class="action-qzone-jump-cue" aria-hidden="true">${I('chevron-right')}</span></span></button>`;
       }).join('')}</div>
     </div>
   </article>`;
 }
 function qzoneLimitsMarkup(settings){
-  const parts=[['每次读取动态',settings.feed_recent_posts,'条'],
-    ['同类动作最短间隔',settings.action_min_interval_minutes,'分钟'],
-    ['每轮最多动作',settings.max_actions_per_tick,'个']].filter(([,value])=>Number.isFinite(value));
+  const parts=[
+    ['每次读取动态',settings.feed_recent_posts,'条','switches','feed_recent_posts','每次刷空间读取条数'],
+    ['同类动作最短间隔',settings.action_min_interval_minutes,'分钟','throttle','action_min_interval_minutes','两次同类公开动作最短间隔（分钟）'],
+    ['每轮最多动作',settings.max_actions_per_tick,'个','throttle','max_actions_per_tick','单轮公开动作上限'],
+  ].filter(([,value])=>Number.isFinite(value));
   if(settings.daily_limits_enabled===false){
-    parts.push(['每日说说次数','无限','']);
+    parts.push(['每日说说次数','无限','','throttle','daily_limits_enabled','启用每日次数限制']);
   }else if(Number.isFinite(settings.publish_max_daily)){
-    parts.push(['每日最多说说',settings.publish_max_daily,'条']);
+    parts.push(['每日最多说说',settings.publish_max_daily,'条','throttle','publish_max_daily','每日说说上限']);
   }
   if(!parts.length)return '';
-  return `<p class="action-qzone-limits">${I('clock-3')}<span>`
-    +`${parts.map(([label,value,unit])=>`${label} ${escapeHTML(String(value))}${unit?' '+unit:''}`).join(' · ')}</span></p>`;
+  return `<div class="action-qzone-limits" role="group" aria-label="频控策略快捷定位">${I('clock-3')}<div class="action-qzone-limit-chips">${parts.map(([label,value,unit,section,field,settingName])=>{
+    const text=`${label} ${escapeHTML(String(value))}${unit?' '+unit:''}`;
+    return `<button type="button" class="action-qzone-limit-chip" data-qzone-jump-section="${section}" data-qzone-jump-field="${field}" title="点击定位到下方「${settingName}」设置" aria-label="${text}，点击定位到下方「${settingName}」设置"><span>${text}</span></button>`;
+  }).join('')}</div></div>`;
 }
 /* 主题策略与频控：说清「谁在决定主题」、目录里有几个主题是开着的，以及动作节流。
  * 措辞不能暗示「已经在自动发布」——自动发布要同时满足两项设置，光看
@@ -3444,17 +3512,20 @@ function qzoneTopicPolicyMarkup(settings){
   /* 目录没读到时不编「0 个已开启」：那是把「没读到」说成了「一个都没开」。 */
   const badge=topics.length?`已启用主题 ${topics.length} 个`:'目录未读取';
   const badgeTitle=topics.length
-    ? `目录里当前可用的主题共 ${topics.length} 个`
-    : '主题目录还没有读到';
+    ? `目录里当前可用的主题共 ${topics.length} 个，点击定位到下方主题设置`
+    : '主题目录还没有读到，点击查看下方主题判定设置';
+  const firstTopicId=topics.find(item=>QZONE_TOPIC_SECTION_IDS.has(item.id))?.id||'';
+  const topicJumpSection=firstTopicId||'topics';
+  const topicJumpField=firstTopicId?`${firstTopicId}_enabled`:'topic_auto_enabled';
   return `<article class="action-qzone-tile" data-qzone-tile="policy">
     <header class="action-qzone-tile-head">
       <span class="action-qzone-tile-title">${I('sparkles')}<span>频控与主题策略</span></span>
-      ${hasSettings?`<span class="action-qzone-tile-metric ${topics.length?'is-ok':'is-off'}" title="${escapeHTML(badgeTitle)}">${escapeHTML(badge)}</span>`:''}
+      ${hasSettings?`<button type="button" class="action-qzone-tile-metric is-interactive ${topics.length?'is-ok':'is-off'}" data-qzone-jump-section="${escapeHTML(topicJumpSection)}" data-qzone-jump-fallback="topics" data-qzone-jump-field="${escapeHTML(topicJumpField)}" title="${escapeHTML(badgeTitle)}" aria-label="${escapeHTML(badge)}，点击定位到下方主题设置"><span>${escapeHTML(badge)}</span>${I('arrow-up-right')}</button>`:''}
     </header>
     <div class="action-qzone-tile-body">
-      ${hasSettings?`<div class="action-qzone-policy-list">
-        <div class="action-qzone-policy-item"><span>模型自行发布</span><span class="action-qzone-indicator ${auto?'is-warn':'is-off'}"><i aria-hidden="true"></i>${auto?'开':'关'}<em>（默认关）</em></span></div>
-        <div class="action-qzone-policy-item"><span>主题人工确认</span><span class="action-qzone-indicator ${confirm?'is-ok':'is-warn'}"><i aria-hidden="true"></i>${confirm?'开':'关'}<em>（默认开）</em></span></div>
+      ${hasSettings?`<div class="action-qzone-policy-list" role="group" aria-label="主题策略快捷定位">
+        <button type="button" class="action-qzone-policy-item is-interactive" data-qzone-jump-section="topics" data-qzone-jump-field="topic_auto_enabled" title="点击定位到下方「允许模型自行发布」设置" aria-label="模型自行发布：当前${auto?'开启':'关闭'}（默认关），点击定位到下方设置"><span class="action-qzone-policy-label">模型自行发布</span><span class="action-qzone-policy-val"><span class="action-qzone-indicator ${auto?'is-warn':'is-off'}"><i aria-hidden="true"></i>${auto?'开':'关'}<em>（默认关）</em></span><span class="action-qzone-jump-cue" aria-hidden="true">${I('chevron-right')}</span></span></button>
+        <button type="button" class="action-qzone-policy-item is-interactive" data-qzone-jump-section="topics" data-qzone-jump-field="topic_require_confirmation" title="点击定位到下方「主题必须人工确认」设置" aria-label="主题人工确认：当前${confirm?'开启':'关闭'}（默认开），点击定位到下方设置"><span class="action-qzone-policy-label">主题人工确认</span><span class="action-qzone-policy-val"><span class="action-qzone-indicator ${confirm?'is-ok':'is-warn'}"><i aria-hidden="true"></i>${confirm?'开':'关'}<em>（默认开）</em></span><span class="action-qzone-jump-cue" aria-hidden="true">${I('chevron-right')}</span></span></button>
       </div>${topics.length?'':'<p class="action-qzone-tile-note">主题目录还没有读到</p>'}`:''}
       ${limits}
     </div>
@@ -3544,9 +3615,10 @@ function qzoneAuthorizationMarkup(status){
     </div>
   </div>`;
 }
-/* 配置分区只有「已安装」时才出现；未安装时上面那句已经说了安装后可调。 */
+/* 配置分区只有「已安装」时才出现；未安装时上面那句已经说了安装后可调。
+ * 工作台内部已有独立的分组白卡，这里不再套一层带边框的 .action-qzone-block 外壳，避免多层套娃。 */
 function qzoneConfigMarkup(){
-  return `<div class="action-qzone-block">${configEditors('qzoneConfigWorkspace',['qzone'],'QQ 空间设置')}</div>`;
+  return `<div class="action-qzone-config">${configEditors('qzoneConfigWorkspace',['qzone'],'QQ 空间设置')}</div>`;
 }
 /* 一条待确认的日程建议：意图、日程项、预期版本、创建时间，加一句说清「还没有
  * 改日程」的说明，以及两个就地操作。
@@ -3879,7 +3951,9 @@ function renderQzoneSection(){
 function mountQzoneConfigEditor(){
   const host=document.getElementById('qzoneConfigWorkspace');
   if(!host||host.companionConfigEditor)return;
-  const mount=mountConfigEditor('qzoneConfigWorkspace',['qzone']);
+  const sections=window.CompanionConfigEditors?.spec?.qzone?.sections;
+  const navigationLimit=Array.isArray(sections)&&sections.length?sections.length:16;
+  const mount=mountConfigEditor('qzoneConfigWorkspace',['qzone'],{qzone:{navigationLimit}});
   if(mount)configEditorMounts.push(mount);else qzoneConfigUnavailable(host);
 }
 /* 只重画这一块：动作结果不该重建行动页的其他内容或丢失当前焦点。 */
@@ -7560,8 +7634,16 @@ document.addEventListener('click',event=>{
   if(el.dataset.outputMode){activateOutputPreview(el.dataset.outputMode);return;}
   if(el.dataset.outputTab){activateOutputTab(el.dataset.outputTab);return;}
   if(el.dataset.outputOpen){activateOutputTab(el.dataset.outputOpen,{focus:true,scroll:true});return;}
-  /* QQ 空间拓展区块。它有自己的在途与重画逻辑（见 qzoneRun），
-     所以这里只做转发，不在这里判断状态。 */
+  /* QQ 空间拓展区块。快捷定位是纯前端只读跳转，不阻塞在途动作；
+     其余动作各有自己的在途与重画逻辑（见 qzoneRun），这里只做转发。 */
+  if(el.dataset.qzoneJumpSection||el.dataset.qzoneJumpField){
+    qzoneJumpToSetting({
+      section:el.dataset.qzoneJumpSection||'',
+      field:el.dataset.qzoneJumpField||'',
+      fallbackSection:el.dataset.qzoneJumpFallback||'',
+    });
+    return;
+  }
   if(el.dataset.qzoneAction){qzoneClick(el);return;}
   if(el.dataset.manageJump){closeDetail();navigate('manage',el.dataset.manageJump);return;}
   if(el.dataset.expressionLifeTab){
