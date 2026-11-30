@@ -7,6 +7,7 @@ current persona; interrupted model work is never silently replayed.
 import asyncio
 from dataclasses import asdict, replace
 from datetime import datetime, time, timedelta, timezone
+from difflib import SequenceMatcher
 import json
 import logging
 import re
@@ -80,7 +81,60 @@ _SEGMENTATION_KEYS = frozenset(_SEGMENTATION_DEFAULTS)
 _SEGMENTATION_SETTINGS_KEYS = _SEGMENTATION_KEYS | frozenset((
     "part_gap_ms", "part_gap_mode", "part_gap_min_ms", "part_gap_max_ms", "part_gap_log_base",
     "state_pacing_factor", "role_energy", "role_sleepy"))
+_DEDUP_PUNCT_RE = re.compile(r"[\s。！？!?…~～、，,.;；:：\"'“”‘’（）()【】\[\]·—\-]+")
+NEAR_DEDUP_MIN_CHARS = 18
+NEAR_DEDUP_LENGTH_RATIO = 0.65
+NEAR_DEDUP_SEQUENCE_RATIO = 0.78
+NEAR_DEDUP_BIGRAM_JACCARD = 0.72
+NEAR_DEDUP_COMBINED_JACCARD = 0.65
+NEAR_DEDUP_COMBINED_SEQUENCE = 0.62
 logger = logging.getLogger(__name__)
+
+
+def _normalize_dedup_text(text):
+    if not isinstance(text, str):
+        return ""
+    return _DEDUP_PUNCT_RE.sub("", text).lower()
+
+
+def _char_bigrams(text):
+    if len(text) < 2:
+        return frozenset((text,)) if text else frozenset()
+    return frozenset(text[index:index + 2] for index in range(len(text) - 1))
+
+
+def _duplicate_match_reason(candidate, existing, *, allow_approximate=True):
+    """Return ``exact_repeat``, ``near_repeat``, or ``None`` for two proactive bodies."""
+    if not isinstance(candidate, str) or not isinstance(existing, str):
+        return None
+    if " ".join(candidate.split()) == " ".join(existing.split()):
+        return "exact_repeat"
+    if not allow_approximate:
+        return None
+    first = _normalize_dedup_text(candidate)
+    second = _normalize_dedup_text(existing)
+    if not first or not second:
+        return None
+    if first == second:
+        return "near_repeat"
+    if len(first) < NEAR_DEDUP_MIN_CHARS or len(second) < NEAR_DEDUP_MIN_CHARS:
+        return None
+    shorter, longer = (len(first), len(second)) if len(first) <= len(second) else (len(second), len(first))
+    if shorter / longer < NEAR_DEDUP_LENGTH_RATIO:
+        return None
+    seq_ratio = SequenceMatcher(None, first, second).ratio()
+    if seq_ratio >= NEAR_DEDUP_SEQUENCE_RATIO:
+        return "near_repeat"
+    first_bg, second_bg = _char_bigrams(first), _char_bigrams(second)
+    union = len(first_bg | second_bg)
+    if not union:
+        return None
+    jaccard = len(first_bg & second_bg) / union
+    if jaccard >= NEAR_DEDUP_BIGRAM_JACCARD or (
+        jaccard >= NEAR_DEDUP_COMBINED_JACCARD and seq_ratio >= NEAR_DEDUP_COMBINED_SEQUENCE
+    ):
+        return "near_repeat"
+    return None
 
 
 def role_state_for_prompt(summary, purpose):
@@ -584,14 +638,13 @@ class ProactiveContacts:
                 return True
         return False
 
-    def _duplicate(self, context, body, preferences, at, *, purpose, contact_id="", origin=None,
-                   administrator_test=False):
+    def _duplicate_reason(self, context, body, preferences, at, *, purpose, contact_id="", origin=None,
+                          administrator_test=False):
         if not body or (not administrator_test and not preferences.dedup_applies(purpose, origin)) or self.history is None:
-            return False
+            return None
         weather = origin is not None and any(key in origin for key in
             ("weather_event", "weather_change_event", "official_alert_event"))
         minutes = preferences.values["dedup_weather_window_minutes" if weather else "dedup_sent_window_minutes"]
-        normalized = " ".join(body.split())
         cutoff = stamp(at - timedelta(minutes=minutes)) if minutes else ""
         current = self.runtime.read_one("SELECT created_at FROM proactive_contacts WHERE contact_id = ?", (contact_id,))
         rows = self.runtime.read_all("""SELECT c.contact_id, c.body, c.created_at, d.*
@@ -602,13 +655,15 @@ class ProactiveContacts:
               OR (d.state IN ('pending', 'dispatched', 'accepted', 'unknown') AND c.created_at >= ?))
             ORDER BY c.created_at DESC, c.contact_id DESC""",
             (context.key, contact_id, GROUP, cutoff, stamp(at), cutoff))
+        allow_approximate = not administrator_test
         for row in rows:
-            if " ".join(row["body"].split()) != normalized:
+            match_reason = _duplicate_match_reason(body, row["body"], allow_approximate=allow_approximate)
+            if match_reason is None:
                 continue
             if row["state"] != "delivered":
                 # A test may repeat confirmed delivery, but never an unresolved wire effect.
                 if current is None or (row["created_at"], row["contact_id"]) < (current["created_at"], contact_id):
-                    return True
+                    return match_reason
                 continue
             if administrator_test:
                 continue
@@ -616,16 +671,24 @@ class ProactiveContacts:
                         "references": [self.history.reference(row)]}
             try:
                 if self.history.read(snapshot, context, at, action=GROUP)[0]["text"] == row["body"]:
-                    return True
+                    return match_reason
             except TaskError:
                 continue
         if administrator_test:
-            return False
+            return None
         if preferences.values["dedup_last_message_enabled"]:
             last = self.history.latest_reply(context, at,
                 within_minutes=preferences.values["dedup_last_message_window_minutes"], action=GROUP)
-            return last is not None and " ".join(last["text"].split()) == normalized
-        return False
+            if last is not None:
+                return _duplicate_match_reason(body, last["text"], allow_approximate=True)
+        return None
+
+    def _duplicate(self, context, body, preferences, at, *, purpose, contact_id="", origin=None,
+                   administrator_test=False):
+        return self._duplicate_reason(
+            context, body, preferences, at, purpose=purpose, contact_id=contact_id,
+            origin=origin, administrator_test=administrator_test,
+        ) is not None
 
     async def contact(self, context, opportunity, intents, *, role_instruction, selection_seed,
                       automatic_origin=None, administrator_test=False, diagnostic_source_backed=False,
@@ -1334,12 +1397,16 @@ class ProactiveContacts:
                 segments = ()
                 dangling_reason = "continuation_after_silence"
             dedup_reason = None
-            if body is not None and self._duplicate(job.context, body, preferences, self.tasks.now(),
+            if body is not None:
+                matched_dedup = self._duplicate_reason(
+                    job.context, body, preferences, self.tasks.now(),
                     purpose=job.intent.purpose, origin=source_origin,
-                    administrator_test=job.administrator_test):
-                body, reaction_intent = None, None
-                segments = ()
-                dedup_reason = "exact_repeat"
+                    administrator_test=job.administrator_test,
+                )
+                if matched_dedup is not None:
+                    body, reaction_intent = None, None
+                    segments = ()
+                    dedup_reason = matched_dedup
             judge, judge_task = None, None
             if body is not None:
                 judge, judge_task = self._judge_plan(job, body, preferences, self.tasks.now())
@@ -1387,7 +1454,11 @@ class ProactiveContacts:
                 elif confidence_skip:
                     skip_reason = "low_confidence"
                 elif presentation_reason == "persona_judge":
-                    skip_reason = "persona_review"
+                    skip_reason = (
+                        "duplicate"
+                        if judge is not None and judge.decision == "send" and judge.category == "duplicate"
+                        else "persona_review"
+                    )
                 elif presentation_reason:
                     skip_reason = presentation_reason
                 elif decision_data["decision"] == "skip":
@@ -1475,15 +1546,22 @@ class ProactiveContacts:
                 document["request_hash"] = job.request_hash
             with self.runtime.transaction() as connection:
                 run.validate()
-                if body is not None and self._duplicate(job.context, body, preferences, self.tasks.now(),
+                if body is not None:
+                    matched_dedup = self._duplicate_reason(
+                        job.context, body, preferences, self.tasks.now(),
                         purpose=job.intent.purpose, origin=source_origin,
-                        administrator_test=job.administrator_test):
-                    body, offered = None, None
-                    segments = ()
-                    document["decision"] = "skip"
-                    document["dedup_reason"] = "exact_repeat"
-                    document["skip_reason"] = "duplicate"
-                    generated = None
+                        administrator_test=job.administrator_test,
+                    )
+                    if matched_dedup is not None:
+                        body, offered = None, None
+                        segments = ()
+                        judge_task = None
+                        if judge is not None and judge.pending:
+                            document["judge"] = None
+                        document["decision"] = "skip"
+                        document["dedup_reason"] = matched_dedup
+                        document["skip_reason"] = "duplicate"
+                        generated = None
                 reaction = None
                 if offered is not None:
                     try:
@@ -1901,11 +1979,17 @@ class ProactiveContacts:
             self.gateway.ledger.discard(completion.call_id)
             raise
         threshold = preferences.values["proactive_persona_judge_threshold"]
-        judge_allowed = decision in ("send", "rewrite") and score >= threshold
+        judge_allowed = (
+            decision in ("send", "rewrite")
+            and score >= threshold
+            and category != "duplicate"
+        )
         allowed = judge_allowed
         reviewed_final = None
         review_failure = None
-        post_review_skip_reason = None
+        post_review_skip_reason = (
+            "duplicate" if (decision in ("send", "rewrite") and category == "duplicate") else None
+        )
         post_review_dedup_reason = None
         if allowed and revision is not None:
             guard = data.get("judge_rewrite_guard") or {}
@@ -1962,15 +2046,17 @@ class ProactiveContacts:
             if self._dangling_after_own_reply(review_job, reviewed_segments):
                 allowed = False
                 post_review_skip_reason = "continuation_after_silence"
-            elif self._duplicate(
-                context, reviewed_body, preferences, self.tasks.now(),
-                purpose=data.get("purpose"), contact_id=contact_id,
-                origin=origin or diagnostic_origin,
-                administrator_test=data.get("administrator_test") is True,
-            ):
-                allowed = False
-                post_review_skip_reason = "duplicate"
-                post_review_dedup_reason = "exact_repeat"
+            else:
+                matched_dedup = self._duplicate_reason(
+                    context, reviewed_body, preferences, self.tasks.now(),
+                    purpose=data.get("purpose"), contact_id=contact_id,
+                    origin=origin or diagnostic_origin,
+                    administrator_test=data.get("administrator_test") is True,
+                )
+                if matched_dedup is not None:
+                    allowed = False
+                    post_review_skip_reason = "duplicate"
+                    post_review_dedup_reason = matched_dedup
         pending_reaction_intent = data.get("pending_reaction_intent") if isinstance(data.get("pending_reaction_intent"), str) else None
         diagnostic_image = data.get("diagnostic_image") is True
         offered = None
@@ -2029,15 +2115,16 @@ class ProactiveContacts:
             payload_hash = current["payload_hash"]
             if allowed and reviewed_final is not None:
                 body_text, reviewed_segments = reviewed_final
-                if self._duplicate(
+                matched_dedup = self._duplicate_reason(
                     context, body_text, preferences, self.tasks.now(),
                     purpose=document.get("purpose"), contact_id=contact_id,
                     origin=origin or diagnostic_origin,
                     administrator_test=document.get("administrator_test") is True,
-                ):
+                )
+                if matched_dedup is not None:
                     allowed = False
                     post_review_skip_reason = "duplicate"
-                    post_review_dedup_reason = "exact_repeat"
+                    post_review_dedup_reason = matched_dedup
                     reaction = None
                 else:
                     document["parts"] = [{"text": text, "payload_hash": manifest_hash(text, ())}
@@ -2050,6 +2137,18 @@ class ProactiveContacts:
                             document["voice"] = {**document["voice"], "speech": speech}
                         else:
                             document.pop("voice", None)
+            elif allowed and body_text:
+                matched_dedup = self._duplicate_reason(
+                    context, body_text, preferences, self.tasks.now(),
+                    purpose=document.get("purpose"), contact_id=contact_id,
+                    origin=origin or diagnostic_origin,
+                    administrator_test=document.get("administrator_test") is True,
+                )
+                if matched_dedup is not None:
+                    allowed = False
+                    post_review_skip_reason = "duplicate"
+                    post_review_dedup_reason = matched_dedup
+                    reaction = None
             if not allowed and post_review_skip_reason is not None:
                 send = False
                 body_text = ""

@@ -163,7 +163,8 @@ class PersonaJudge:
                 or previous.get("decision") not in ("send", "drop") or type(previous.get("score")) is not int):
             return None
         return JudgeVerdict(previous["decision"], previous["score"], previous.get("reason", ""), signature,
-                            previous["decision"] == "send" and previous["score"] >= threshold, cached=True,
+                            previous["decision"] == "send" and previous["score"] >= threshold
+                            and previous.get("category") != "duplicate", cached=True,
                             category=previous.get("category"))
 
     @staticmethod
@@ -191,6 +192,7 @@ class PersonaJudge:
             if data.get("decision") != "judge_pending":
                 return False
             data["decision"] = "skip"
+            data["skip_reason"] = data.get("skip_reason") or "persona_review"
             data["judge"] = {**(data.get("judge") or {}), "state": "resolved", "decision": "drop",
                              "score": 0, "allowed": False, "reason": reason, "failure": failure,
                              "cached": False}
