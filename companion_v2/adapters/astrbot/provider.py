@@ -21,7 +21,7 @@ from companion_v2.model_gateway.models import Amount, CapturedModelOutput, Local
 from companion_v2.model_gateway.pricing import UsageTariff
 from companion_v2.model_gateway.response_diagnostics import ResponseDiagnostics, ResponseTextSummary
 
-from .model_wire import build_wire, decode_response, decode_text_response
+from .model_wire import build_wire, decode_response, decode_text_response, estimate_wire_tokens
 from .native import check_version, native_id
 from .memory_output import capture, explicit_refusal, response_format, responses_text_format
 from .streaming import StreamTranscript
@@ -614,7 +614,7 @@ class AstrBotTextProvider:
         estimated = wire.input_estimate()
         structured = response_format(envelope.original)
         if structured is not None:
-            estimated += len(encode(structured).encode("utf-8"))
+            estimated += estimate_wire_tokens(encode(structured))
         # 输入越界与输出预算越界是两种不同的处置动作（调输入上限 / 调输出上限），
         # 因此分成两个 code；reason 只带配置数值，不带提示词正文。
         if estimated > self.maximum_input_estimate:

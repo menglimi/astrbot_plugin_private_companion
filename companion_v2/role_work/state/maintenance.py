@@ -11,12 +11,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from companion_v2.foundation.refs import ScopeKind, normalize_utc
 
 from companion_v2.system_prompts.background_rules import (
-    STATE_EVIDENCE, STATE_EXPRESSION_GUIDANCE, STATE_MAINTENANCE_GUIDANCE, STATE_MAINTENANCE_FORMAT,
-    STATE_MOOD_GUIDANCE,
+    STATE_CYCLE_GUIDANCE, STATE_EVIDENCE, STATE_EXPRESSION_GUIDANCE, STATE_MAINTENANCE_GUIDANCE,
+    STATE_MAINTENANCE_FORMAT, STATE_MOOD_GUIDANCE,
 )
 from companion_v2.system_prompts.context import SystemPromptContext
 from companion_v2.conversation.foreground import BackgroundPromptTrigger, PromptMaterial, PromptRequest, SealedForegroundContext
 from companion_v2.conversation.messages import event_from_document
+from companion_v2.conversation.reset import boundary as reset_boundary
 from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDefinition,
     TaskError, TaskRegistration, TaskResult, TaskSpec, digest, encode, require, stamp)
 from companion_v2.execution.runner import ExactTaskRunner
@@ -35,7 +36,11 @@ from .configuration import FEATURE_SWITCHES
 from .ownership import role_owner, role_schedule_key
 from . import humanized
 from . import mood
-from .cycle_prompts import maintenance_instruction as cycle_maintenance_instruction
+from .cycle_prompts import (
+    MAINTENANCE as CYCLE_MAINTENANCE,
+    PHASE_HINTS as CYCLE_PHASE_HINTS,
+    maintenance_instruction as cycle_maintenance_instruction,
+)
 
 
 logger = getLogger(__name__)
@@ -58,7 +63,7 @@ INTERVENTION_DIALOGUE_WINDOW = timedelta(minutes=3)
 IDLE_FINGERPRINT_PREFIX = "role.state.idle-fingerprint.v1:"
 IDLE_REFRESH_MAX_MINUTES = 240
 DIALOGUE_STALE_PREFIX = "role.state.dialogue-stale.v1:"
-DIALOGUE_REFRESH_DEBOUNCE_SECONDS = 60
+DIALOGUE_REFRESH_DEBOUNCE_SECONDS = 240
 DIALOGUE_STALE_FALLBACK_MINUTES = 15
 STATE_TRANSITION_RE = re.compile(
     r"(?:起床|醒来|刚醒|刚起|出门|到家|回来|回屋|回家|吃完|吃好|喝完|洗完|洗好|"
@@ -210,21 +215,150 @@ _CYCLE_PHASE_PREFERENCE_KEYS = frozenset(
     for phase in cycle.PHASES
     for field in ("energy", "mood", "prompt")
 )
+_MAINTENANCE_SETTINGS_EXCLUDED_PREFIXES = (
+    "home_",
+    "typing_",
+    "planning_",
+    "daily_state_patrol_",
+)
+_MAINTENANCE_SETTINGS_EXCLUDED_KEYS = frozenset({
+    "maintenance_grant_scope",
+    "maintenance_minutes",
+    "online_status_enabled",
+    "presence_priority",
+    "mood_interest_window_minutes",
+    "mood_update_probability",
+    "mood_update_max_delta",
+    "mood_decay_half_life_minutes",
+    "mood_neutral_band",
+    "mood_cross_window",
+    "energy_expression_prompt",
+    "hunger_expression_prompt",
+    "health_expression_prompt",
+})
 
 
 def _maintenance_settings(settings):
-    """Strip redundant per-phase cycle preferences already projected in ``cycle_timeline``."""
+    """Strip internal/UI/scheduling noise and redundant per-phase cycle preferences."""
     if not isinstance(settings, dict):
         return settings
     cycle_enabled = bool(settings.get("cycle_enabled"))
     result = {}
     for key, value in settings.items():
-        if key in _CYCLE_PHASE_PREFERENCE_KEYS:
+        if key in _CYCLE_PHASE_PREFERENCE_KEYS or key in _MAINTENANCE_SETTINGS_EXCLUDED_KEYS:
+            continue
+        if any(key.startswith(prefix) for prefix in _MAINTENANCE_SETTINGS_EXCLUDED_PREFIXES):
             continue
         if not cycle_enabled and key.startswith("cycle_") and key != "cycle_enabled":
             continue
         result[key] = value
     return result
+
+
+def _dedupe_materials(materials, *, covered_source_ids=frozenset()):
+    """Deduplicate prompt materials by source_id while dropping dialogue already in maintenance_basis."""
+    deduped = []
+    seen = set()
+    for item in materials:
+        source_id = item.source.source_id if item.source is not None else None
+        if (item.purpose == "reported_conversation"
+                and source_id is not None
+                and source_id in covered_source_ids):
+            continue
+        key = (item.purpose, source_id) if source_id is not None else (item.owner, item.purpose, item.payload)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    return tuple(deduped)
+
+
+def _static_cycle_instruction(*, enabled, guidance=None):
+    """Invariant cycle contract kept in the system prefix; per-round phase hints move to user JSON."""
+    if not enabled:
+        return "cycle 使用 null，conditions 不添加 cycle 项。"
+    body = STATE_CYCLE_GUIDANCE if guidance is None else guidance
+    parts = [
+        CYCLE_MAINTENANCE,
+        body,
+        ("结合 maintenance_basis 中的 cycle_timeline、cycle_phase_hint 与 cycle_unknown_phase 理解本轮阶段；"
+         "applicability 为 not_applicable 时仅输出 applicability 且不展开阶段提示；阶段未知时不自行补日期。"),
+    ]
+    return "\n".join(part for part in parts if part)
+
+
+def _static_mood_instruction(*, enabled, guidance=STATE_MOOD_GUIDANCE):
+    """Invariant mood contract kept in the system prefix; per-round bounds move to user JSON."""
+    if not enabled:
+        return "心情模拟已关闭，mood 使用 null，conditions 不添加 mood 项。"
+    lead = (
+        "mood 必须使用结构对象：baseline、joy、anger、sorrow、fear 都必须是 1 到 10 的 JSON 整数，禁止小数；"
+        "intensity 为 mild、moderate、strong 或 null，description 为角色自己的简短主观感受或 null。"
+        "情绪随时间与无交互自然回归基线：一次夸奖不让你整日亢奋，一次不愉快不让你永久低落；"
+        "数值只是语气与浓度，不覆盖原人格、当前事实和你的判断，也不改变是否回应。"
+        "description 只写角色自己的主观感受，不诊断用户心情，也不将心情归咎于用户。"
+        "本轮按 maintenance_basis.mood_settlement 执行："
+        "axes_initialized 为 false 时本轮首次给出结构对象（上一轮只有文字时参考当时的感受及其记录时间）；"
+        "numbers_may_move 为 true 时以 reference 为回落参考，在 allowed 区间内选择整数（超出会被拒绝）；"
+        "numbers_may_move 为 false 时本轮不做情绪数值更新，保持上一轮各轴数值不变，只按当前材料更新 description。"
+    )
+    return lead + ("\n" + guidance if guidance else "")
+
+
+def _static_skills_instruction():
+    """Invariant skill-usage contract kept in the system prefix; per-round availability moves to user JSON."""
+    return (
+        "\n安排活动时参考 maintenance_basis.skills_context 与本轮提供的已确认角色技能和长期目标材料："
+        "当 skills_context.available 为 false 时，本轮没有可用的角色技能资料，只依据其他材料安排活动，"
+        "不要凭空假定角色擅长什么；当 skills_context.available 为 true 时，优先选择与当前技能相称、"
+        "或与活跃目标相关的活动，避免安排明显超出或完全用不上的活动。技能资料只是能力参考，不是本轮任务清单；"
+        "不要为了贴合技能而虚构练习成果，也不要把定性进展写成等级、分数或熟练度数值；"
+        "若 skills_context.partial 为 true，未列出的技能同样可能存在，不代表角色不会。"
+    )
+
+
+def _cycle_round_context(timeline, *, enabled):
+    """Extract volatile per-round cycle hint fields for user-side maintenance_basis."""
+    if not enabled:
+        return None, False
+    timeline = timeline or {}
+    if timeline.get("applicability") == "not_applicable":
+        return None, False
+    phase = timeline.get("phase") if timeline.get("applicability") == "applicable" else None
+    hint = CYCLE_PHASE_HINTS.get(phase)
+    return hint, hint is None
+
+
+def _round_user_instruction(job, mood_round, *, cycle_phase_hint, cycle_unknown_phase):
+    """Per-round dynamic notes placed in the user message so the system prefix stays KV-cacheable."""
+    parts = []
+    if job["settings"]["cycle_enabled"]:
+        if cycle_phase_hint:
+            parts.append(cycle_phase_hint)
+        elif cycle_unknown_phase:
+            parts.append("当前阶段未知，不自行补日期。")
+    if job["settings"]["mood_enabled"]:
+        if not mood_round["axes"]:
+            parts.append("mood 本轮首次给出结构对象。")
+        if mood_round["gate"] == "open":
+            parts.append(mood.prompts.maintenance(
+                reference=mood_round["reference"],
+                allowed=mood_round["allowed"],
+                baseline=mood_round["baseline"],
+                half_life_minutes=job["settings"]["mood_decay_half_life_minutes"],
+                interest_level=mood_round["interest"],
+                neutral_band=job["settings"]["mood_neutral_band"],
+                cross_window=job["settings"]["mood_cross_window"],
+            ))
+        else:
+            parts.append("本轮不做情绪数值更新：保持上一轮各轴数值不变，只按当前材料更新 description。")
+    if not job["growth_refs"]:
+        parts.append("本轮没有可用的角色技能资料：只依据其他材料安排活动，不要凭空假定角色擅长什么。")
+    elif job["skills_partial"]:
+        parts.append("本轮技能资料有条目上限，未列出的技能同样可能存在，不代表角色不会。")
+    if job.get("intervention"):
+        parts.append(STATE_INTERVENTION_INSTRUCTION.strip())
+    return "\n".join(part for part in parts if part)
 
 
 def _feature_instruction(settings):
@@ -251,6 +385,9 @@ class StateMaintenance:
         self._preflight_checks = {}
         self._input_epochs = {}
         self._last_noted_inputs = {}
+        self._last_input_at = {}
+        self._dispatched = set()
+        self._trailing_refresh_dirty = {}
         self.registrations = (TaskRegistration(TaskDefinition(KIND, "role.state", KIND, Lane.BACKGROUND,
             side_effect=SideEffect.LOCAL, binding=ProviderBinding("role.state", "local", "1", "state-1"),
             timeout_seconds=STATE_BUDGET_SECONDS, max_attempts=1, concurrency=1), self.validate),)
@@ -260,11 +397,60 @@ class StateMaintenance:
         self.runner = ExactTaskRunner(self.tasks, frozenset({KIND}), self.generate, waiting=app.background_waiting)
 
     def note_input(self, context, event_id):
-        """Fence an in-flight user-triggered state round as soon as a new message arrives."""
+        """Track fresh conversation input for intervention fencing and sliding quiet-window debounce."""
         if self._last_noted_inputs.get(context.key) == event_id:
             return
         self._last_noted_inputs[context.key] = event_id
         self._input_epochs[context.key] = self._input_epochs.get(context.key, 0) + 1
+        tasks = getattr(self, "tasks", None)
+        if tasks is not None:
+            now = tasks.now()
+            schedule_key = role_schedule_key(context)
+            self._last_input_at[schedule_key] = now
+            if any(
+                task_id in self._dispatched
+                and not job.get("intervention")
+                and role_schedule_key(job["context"]) == schedule_key
+                for task_id, job in tuple(self.pending.items())
+            ):
+                self._trailing_refresh_dirty[schedule_key] = now
+
+    @staticmethod
+    def _is_manual_queued(row):
+        raw = row["result_json"] if row is not None else None
+        if not raw:
+            return False
+        try:
+            saved = json.loads(raw)
+        except (TypeError, ValueError):
+            return False
+        return isinstance(saved, dict) and saved.get("state") == "queued"
+
+    def _dialogue_debounce_until(self, context, now):
+        """Defer automatic state refresh until the 240s sliding quiet window expires after recent input."""
+        last_at = self._last_input_at.get(role_schedule_key(context))
+        if last_at is None:
+            return None
+        quiet_at = last_at + timedelta(seconds=DIALOGUE_REFRESH_DEBOUNCE_SECONDS)
+        return quiet_at if quiet_at > now else None
+
+    def _schedule_trailing_refresh(self, context, dirty_at):
+        """Pull the schedule forward to a quiet-window follow-up after an in-flight call absorbed new input."""
+        schedule_key = role_schedule_key(context)
+        now = self.tasks.now()
+        target_at = stamp(max(now, dirty_at) + timedelta(seconds=DIALOGUE_REFRESH_DEBOUNCE_SECONDS))
+        with self.runtime.transaction() as connection:
+            row = connection.execute(
+                "SELECT next_at, result_json FROM role_state_schedules WHERE context_key = ? AND enabled = 1",
+                (schedule_key,),
+            ).fetchone()
+            if row is None or self._is_manual_queued(row):
+                return
+            if row["next_at"] > target_at:
+                connection.execute(
+                    "UPDATE role_state_schedules SET next_at = ? WHERE context_key = ? AND enabled = 1",
+                    (target_at, schedule_key),
+                )
 
     def _check_intervention(self, context, at):
         require_capability(self.tasks, context, STATE_INTERVENTION, at=at)
@@ -888,14 +1074,25 @@ class StateMaintenance:
         dialogue_start = maintenance_context.dialogue_start(self, context, now)
         recent_dialogue = (() if intervention else maintenance_context.recent_dialogue(
             self, context, now, start=dialogue_start, end=stamp(now)))
-        sources = tuple(dict.fromkeys((*sources, *maintenance_context.dialogue_sources(self, recent_dialogue))))
+        dialogue_source_refs = maintenance_context.dialogue_sources(self, recent_dialogue)
+        sources = tuple(dict.fromkeys((*sources, *dialogue_source_refs)))
         intervention_dialogue = (self._intervention_dialogue(context, now) if intervention else ())
+        intervention_source_refs = (
+            maintenance_context.dialogue_sources(self, intervention_dialogue)
+            if intervention_dialogue else ()
+        )
         intervention_dialogue_fingerprint = digest([
             (item["observation_id"], item["content_hash"], item["speaker"])
             for item in intervention_dialogue
         ]) if intervention_dialogue else None
         mood_round = self._mood(context, events, settings, record, now)
-        materials = materials + mood_round["materials"]
+        covered_dialogue_ids = frozenset(
+            source.source_id for source in (*dialogue_source_refs, *intervention_source_refs)
+        )
+        materials = _dedupe_materials(
+            materials + mood_round["materials"],
+            covered_source_ids=covered_dialogue_ids,
+        )
         # Skills steer which activities the role picks, so the confirmed records ride
         # along with the material the round is authored from.
         skill_materials, growth_refs, skills_partial = self._skills(context, now)
@@ -930,7 +1127,8 @@ class StateMaintenance:
             "intervention_dialogue_fingerprint": intervention_dialogue_fingerprint,
             "input_epoch": (expected_input_epoch if expected_input_epoch is not None
                             else self._input_epochs.get(context.key, 0)),
-            "input_fingerprint": input_fingerprint}
+            "input_fingerprint": input_fingerprint,
+            "reset_boundary": reset_boundary(self.runtime, context.scope)}
 
     @outcome
     def validate(self, spec, at):
@@ -949,10 +1147,20 @@ class StateMaintenance:
         if job.get("intervention"):
             self._check_intervention(spec.context, at)
         if spec.task_id not in self.committed:
+            if reset_boundary(self.runtime, spec.context.scope) != job.get("reset_boundary"):
+                raise TaskError("state_inputs_changed", "conversation reset superseded this state round")
+            non_intervention_dispatched = (
+                not job.get("intervention") and spec.task_id in self._dispatched
+            )
             events = self._events(spec.context, since=job["previous"].get("updated_at"))
             fingerprint = digest([(event.scoped_key, encode(event.source)) for event in events])
             if fingerprint != job["input_fingerprint"]:
-                raise TaskError("state_inputs_changed", "new conversation input superseded this state round")
+                if non_intervention_dispatched:
+                    # Do not cancel an already-paid non-intervention HTTP call on benign new chat;
+                    # let it settle up to job["at"] and schedule a trailing quiet-window refresh.
+                    self._trailing_refresh_dirty[role_schedule_key(spec.context)] = at
+                else:
+                    raise TaskError("state_inputs_changed", "new conversation input superseded this state round")
             if (job.get("intervention")
                     and self._input_epochs.get(spec.context.key, 0) != job["input_epoch"]):
                 raise TaskError("state_inputs_changed", "new conversation input superseded this intervention")
@@ -1021,6 +1229,7 @@ class StateMaintenance:
             return response
         finally:
             self.pending.pop(key, None)
+            self._dispatched.discard(key)
             self.committed.discard(key)
 
     _STATUS_LEVEL_ALIASES = {
@@ -1102,45 +1311,78 @@ class StateMaintenance:
         if isinstance(previous_cycle, dict):
             previous = {**previous, "cycle_timeline": {
                 key: value for key, value in previous_cycle.items() if key != "phase_expression"}}
-        materials = (PromptMaterial("role.state", "maintenance_basis", encode({
+        cycle_phase_hint, cycle_unknown_phase = _cycle_round_context(
+            job["cycle_timeline"], enabled=job["settings"]["cycle_enabled"],
+        )
+        basis_document = {
             "at": job["at"], "today": job.get("today"),
             "previous_simulation": previous, "settings": _maintenance_settings(job["settings"]),
             "cycle_timeline": job["cycle_timeline"], "calendar_plans": job["calendar"],
-            "mood_settlement": {"reference": mood_round["reference"], "baseline": mood_round["baseline"],
-                "interest_level": mood_round["interest"], "messages_since_last_round": mood_round["messages"],
-                "message_characters": mood_round["characters"], "numbers_may_move": mood_round["gate"] == "open"},
+            "mood_settlement": {
+                "axes_initialized": bool(mood_round["axes"]),
+                "gate": mood_round["gate"],
+                "numbers_may_move": mood_round["gate"] == "open",
+                "reference": mood_round["reference"],
+                "allowed": mood_round["allowed"],
+                "baseline": mood_round["baseline"],
+                "interest_level": mood_round["interest"],
+                "half_life_minutes": job["settings"]["mood_decay_half_life_minutes"],
+                "neutral_band": job["settings"]["mood_neutral_band"],
+                "cross_window": job["settings"]["mood_cross_window"],
+                "messages_since_last_round": mood_round["messages"],
+                "message_characters": mood_round["characters"],
+            },
+            "skills_context": {
+                "available": bool(job["growth_refs"]),
+                "partial": bool(job["skills_partial"]),
+            },
             "actual_activity_records": job["activities"], "sleep_execution": sleep_execution,
             "sleep_profile": job["sleep_profile"], "sleep_schedule": job.get("sleep_schedule"),
             "simulation_history": job["simulation_history"],
             "recent_dialogue": job["recent_dialogue"],
             **({"dialogue_refresh_reason": "stale_by_dialogue"} if job.get("dialogue_stale") else {}),
-            "intervention_dialogue": job.get("intervention_dialogue", ())})),) + (
-                (PromptMaterial("conversation.native", "intervention_dialogue",
-                    encode({"conversation": job["intervention_dialogue"],
-                            "basis": "validated_private_native_dialogue",
-                            "assistant_reply_returned": any(
-                                item["speaker"] == "assistant" for item in job["intervention_dialogue"])})),)
-                if job.get("intervention") and job.get("intervention_dialogue") else ()) + job["materials"]
+        }
+        if job["settings"]["cycle_enabled"]:
+            basis_document["cycle_phase_hint"] = cycle_phase_hint
+            basis_document["cycle_unknown_phase"] = cycle_unknown_phase
+        # Emit intervention_dialogue once (as its dedicated conversation material) instead of
+        # duplicating the entire array inside maintenance_basis.
+        materials = (PromptMaterial("role.state", "maintenance_basis", encode(basis_document)),) + (
+            (PromptMaterial("conversation.native", "intervention_dialogue",
+                encode({"conversation": job["intervention_dialogue"],
+                        "basis": "validated_private_native_dialogue",
+                        "assistant_reply_returned": any(
+                            item["speaker"] == "assistant" for item in job["intervention_dialogue"])})),)
+            if job.get("intervention") and job.get("intervention_dialogue") else ()) + job["materials"]
         overrides = self.system_prompts.overrides(context)
-        request = PromptRequest(BackgroundPromptTrigger(job["request_id"], context.actor.principal, context.scope, job["at"]),
-            job["instruction"], SealedForegroundContext(materials, (), ()),
-            "\n".join(filter(None, (overrides.get("state_maintenance", STATE_MAINTENANCE_GUIDANCE).strip(),
-                STATE_EVIDENCE, STATE_MAINTENANCE_FORMAT,
-                cycle_maintenance_instruction(job["cycle_timeline"], enabled=job["settings"]["cycle_enabled"],
-                                              guidance=overrides.get("state_cycle")))))
+        static_instruction = (
+            "\n".join(filter(None, (
+                overrides.get("state_maintenance", STATE_MAINTENANCE_GUIDANCE).strip(),
+                STATE_EVIDENCE,
+                STATE_MAINTENANCE_FORMAT,
+                _static_cycle_instruction(enabled=job["settings"]["cycle_enabled"],
+                                          guidance=overrides.get("state_cycle")),
+            )))
             + _expression_preferences(job["settings"], overrides.get("state_expression", STATE_EXPRESSION_GUIDANCE))
             + _feature_instruction(job["settings"])
-            + _mood_instruction(enabled=job["settings"]["mood_enabled"], axes=mood_round["axes"], gate=mood_round["gate"],
-                reference=mood_round["reference"], allowed=mood_round["allowed"], baseline=mood_round["baseline"],
-                interest=mood_round["interest"], half_life=job["settings"]["mood_decay_half_life_minutes"],
-                band=job["settings"]["mood_neutral_band"], cross_window=job["settings"]["mood_cross_window"],
-                guidance=overrides.get("state_mood", STATE_MOOD_GUIDANCE))
-            + _skills_instruction(refs=job["growth_refs"], partial=job["skills_partial"])
-            + (STATE_INTERVENTION_INSTRUCTION if job.get("intervention") else ""),
-            context.role_binding, output_format="role_state", response_format="json_object")
+            + _static_mood_instruction(enabled=job["settings"]["mood_enabled"],
+                                       guidance=overrides.get("state_mood", STATE_MOOD_GUIDANCE))
+            + _static_skills_instruction()
+        )
+        round_guidance = _round_user_instruction(
+            job, mood_round,
+            cycle_phase_hint=cycle_phase_hint,
+            cycle_unknown_phase=cycle_unknown_phase,
+        )
+        request = PromptRequest(BackgroundPromptTrigger(job["request_id"], context.actor.principal, context.scope, job["at"]),
+            job["instruction"], SealedForegroundContext(materials, (), ()),
+            static_instruction,
+            context.role_binding, output_format="role_state", response_format="json_object",
+            user_instruction=round_guidance)
         logger.debug("[CompanionV2][开发者追踪] 状态维护提示词 task=%s instruction=%r role_instruction=%r materials=%r",
                      run.task.task_id, request.instruction, request.role_instruction,
                      tuple(material.payload for material in request.context.materials))
+        self._dispatched.add(run.task.task_id)
         result = await self.gateway.generate(run, request)
         logger.debug("[CompanionV2][开发者追踪] 状态维护模型正文 task=%s body=%r",
                      run.task.task_id, result.draft.text if result.draft is not None else None)
@@ -1179,6 +1421,10 @@ class StateMaintenance:
             if mood_error is not None:
                 logger.warning("[CompanionV2] 状态维护心情字段未通过校验，已沿用上一有效心情并保存其余状态 "
                                "task=%s detail=%s", run.task.task_id, str(mood_error))
+            if not job.get("intervention"):
+                dirty_at = self._trailing_refresh_dirty.pop(role_schedule_key(context), None)
+                if dirty_at is not None and dirty_at > job["at"]:
+                    self._schedule_trailing_refresh(context, dirty_at)
             return TaskResult("succeeded", effect="committed", result_ref=digest(receipt),
                 receipt_ref=receipt["operation_id"], operation_id=receipt["operation_id"])
         except BaseException as error:
@@ -1351,6 +1597,14 @@ class StateMaintenance:
                             WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
                             (stamp(deferred_until), row["context_key"], row["next_at"], row["revision"]))
                     continue
+                if not self._is_manual_queued(row):
+                    quiet_until = self._dialogue_debounce_until(context, now)
+                    if quiet_until is not None:
+                        with self.runtime.transaction() as connection:
+                            connection.execute("""UPDATE role_state_schedules SET next_at = ?
+                                WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
+                                (stamp(quiet_until), row["context_key"], row["next_at"], row["revision"]))
+                        continue
                 context, instruction, guard = self._conversation_anchor((context, instruction, guard), now)
                 self._clear_preflight(context)
                 idle_reason = self._idle_skip_reason(context, settings, token, now)

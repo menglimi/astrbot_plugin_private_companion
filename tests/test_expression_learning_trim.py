@@ -17,7 +17,7 @@ import json
 import unittest
 
 from companion_v2.adapters.astrbot.memory_output import response_format
-from companion_v2.adapters.astrbot.model_wire import build_wire
+from companion_v2.adapters.astrbot.model_wire import build_wire, estimate_wire_tokens
 from companion_v2.execution.models import ProviderBinding, TaskError, digest, encode, stamp
 from companion_v2.expression.style_management import ExpressionStyleManagement
 from companion_v2.expression.style_service import MIN_EXISTING_RULES, RULE_READ_LIMIT, trim_reference_rules
@@ -100,7 +100,7 @@ class ExpressionLearningTrimTests(ExpressionFixture, HostFixture, unittest.Isola
         """
         estimate = build_wire(envelope, model_name="synthetic").input_estimate()
         structured = response_format(envelope.original)
-        return estimate if structured is None else estimate + len(encode(structured).encode("utf-8"))
+        return estimate if structured is None else estimate + estimate_wire_tokens(encode(structured))
 
     def seed_rules(self, app, context, count=RULE_COUNT, state_for=None):
         """Store ``count`` rules whose newest-first order is the reverse of creation.
@@ -258,7 +258,7 @@ class ExpressionLearningTrimTests(ExpressionFixture, HostFixture, unittest.Isola
         # With compact deduplication priors and bounded RULE_READ_LIMIT, a 128-rule
         # production window fits well under DEFAULT_INPUT_CEILING without trimming,
         # and still trims cleanly when a tighter provider wire ceiling applies.
-        app, context = await self.prepare(ceiling=22000, reserve=self.reserve_wire_budget, budget=WIRE_BUDGET)
+        app, context = await self.prepare(ceiling=5500, reserve=self.reserve_wire_budget, budget=WIRE_BUDGET)
         rows = self.seed_rules(app, context, 128)
 
         last = await self.learn(app, context)
@@ -288,7 +288,7 @@ class ExpressionLearningTrimTests(ExpressionFixture, HostFixture, unittest.Isola
         # The preflight must judge the request the gateway dispatches, not the one
         # the conversation captured.
         persona = "很长的宿主人格提示。" * 800
-        app, context = await self.prepare(ceiling=36000, reserve=self.reserve_wire_budget, budget=WIRE_BUDGET,
+        app, context = await self.prepare(ceiling=9500, reserve=self.reserve_wire_budget, budget=WIRE_BUDGET,
                                           persona=persona, self_page={"name": "阿灯"})
         rows = self.seed_rules(app, context, RULE_READ_LIMIT)
 
@@ -314,7 +314,7 @@ class ExpressionLearningTrimTests(ExpressionFixture, HostFixture, unittest.Isola
         self_page = {"personality": "很长的角色自述。" * 300, "identity": "很长的角色自述。" * 250,
                      "voice_examples": "很长的角色自述。" * 225, "motivations": "很长的角色自述。" * 225,
                      "appearance": "很长的角色自述。" * 225}
-        app, context = await self.prepare(ceiling=50000, reserve=self.reserve_wire_budget, budget=WIRE_BUDGET,
+        app, context = await self.prepare(ceiling=12500, reserve=self.reserve_wire_budget, budget=WIRE_BUDGET,
                                           self_page=self_page)
         rows = self.seed_rules(app, context, RULE_READ_LIMIT)
 

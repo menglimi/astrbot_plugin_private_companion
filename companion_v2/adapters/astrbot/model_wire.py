@@ -3,12 +3,14 @@
 from dataclasses import dataclass, field
 import base64
 import json
+import math
 import re
 from types import MappingProxyType
 
 from companion_v2.conversation.foreground import ClaimKind, DraftClaim, ModelDraft
 from companion_v2.device.prompt_image import PhonePromptImage
 from companion_v2.execution.models import digest, encode, encode_prompt
+from companion_v2.model_gateway.cache_diagnostics import estimated_text_tokens
 from companion_v2.model_gateway.media_budget import (
     ImageHistoryBudgetPolicy,
     estimate_inline_image_weight,
@@ -97,6 +99,23 @@ def tool_alias(action):
     return "v2_" + digest(action)[:32]
 
 
+WIRE_TOKEN_SAFETY_MARGIN = 1.2
+WIRE_PROTOCOL_BASE_OVERHEAD = 512
+WIRE_PER_MESSAGE_OVERHEAD = 32
+
+
+def estimate_wire_tokens(text: str, *, safety_margin: float = WIRE_TOKEN_SAFETY_MARGIN) -> int:
+    """Conservative CJK-aware token estimate (~1.2x margin) for preflight budgeting.
+
+    Reuses the gateway's CJK/ASCII text token heuristic instead of raw UTF-8 byte
+    length (which over-estimated CJK prompts by ~4-5x and caused false input-limit
+    rejections and over-trimming).
+    """
+    if not text:
+        return 0
+    return max(1, math.ceil(estimated_text_tokens(text) * safety_margin))
+
+
 @dataclass(frozen=True)
 class ModelWire:
     messages: list
@@ -113,7 +132,7 @@ class ModelWire:
     image_budget_policy: ImageHistoryBudgetPolicy | None = field(default=None, compare=False, repr=False)
 
     def input_estimate(self):
-        # Conservative byte estimate plus protocol overhead, NOT reported model usage.
+        # Conservative CJK-aware token estimate plus protocol overhead, NOT reported model usage.
         messages = []
         for message in self.messages:
             content = message.get("content")
@@ -123,7 +142,8 @@ class ModelWire:
             messages.append(message)
         # Media reservations combine per-image/per-second baselines with actual
         # inline image byte weight so oversized PNGs fail fast before I/O.
-        return (len(encode_prompt([messages, self.tools]).encode("utf-8")) + 1024 + 64 * len(messages)
+        return (estimate_wire_tokens(encode_prompt([messages, self.tools]))
+                + WIRE_PROTOCOL_BASE_OVERHEAD + WIRE_PER_MESSAGE_OVERHEAD * len(messages)
                 + estimate_inline_image_weight(self.image_count, self.image_bytes, self.image_budget_policy)
                 + 256 * ((self.audio_duration_ms + 999) // 1000))
 
