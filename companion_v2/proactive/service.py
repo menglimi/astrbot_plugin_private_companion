@@ -552,35 +552,38 @@ class ProactiveContacts:
             raise TaskError("contact_source_changed", "contact evidence changed after selection")
         return tuple(records)
 
-    @staticmethod
-    def _dangling_after_own_reply(job, segments):
-        """True when a proactive turn only continues the role's own last reply.
+    _UNAMBIGUOUS_DANGLING = re.compile(
+        r"^(?:(?:嗯|哦|噢|那|所以)[，,、\s]*)?"
+        r"(?:照这么|这么说来|这么说的话|接着刚才|按你刚才|按刚才|顺着刚才|那照这样)"
+        r"|^(?:所以呢|然后呢|接着说|继续说|照这么说|这么说|是嘛)$"
+    )
 
-        ``contacts_since_last_input`` counts proactive contacts, not passive
-        replies.  After the role spoke last and the user stayed silent, a new
-        slot can therefore open immediately; starting it with ``哦？/那/照这么``
-        reads as the role answering itself instead of opening a new turn.
-        Such a message is skipped rather than sent as a dangling half-dialogue.
-        """
-        if not segments:
-            return False
-        last = job.last_reply or {}
-        interaction = job.interaction or {}
+    @classmethod
+    def _awaiting_user_reply(cls, last_reply, interaction):
+        last = last_reply or {}
+        interaction = interaction or {}
         try:
             replied_at = datetime.fromisoformat(last["observed_at"])
             input_at = datetime.fromisoformat(interaction["last_input_at"])
         except (KeyError, TypeError, ValueError):
             return False
-        if replied_at <= input_at:
+        return replied_at > input_at
+
+    @classmethod
+    def _dangling_after_own_reply(cls, job, segments):
+        """True when a proactive turn unambiguously continues the role's own last reply.
+
+        Natural standalone openers such as "对了，刚看到一只橘猫" or "啊！外面下太阳雨了"
+        are left to proactive.judge (category="dangling"); this deterministic fallback
+        only blocks strictly unambiguous self-continuation phrases.
+        """
+        if not segments or not cls._awaiting_user_reply(job.last_reply, job.interaction):
             return False
-        openers = ("哦", "噢", "嗯", "啊", "唉", "那", "所以", "照这么", "这么说",
-                   "然后", "不过", "可是", "而且", "说到", "接着", "对", "是嘛",
-                   "真的", "确实", "也是", "还有")
         for part in segments[:2]:
             text = part.strip().strip("。，！？!?…~～、,.;:： ")
-            if not text or len(text) > 12:
+            if not text or len(text) > 16:
                 continue
-            if any(text == opener or text.startswith(opener) for opener in openers):
+            if cls._UNAMBIGUOUS_DANGLING.search(text):
                 return True
         return False
 
@@ -1887,6 +1890,7 @@ class ProactiveContacts:
                                              self._annual_calendars(context)),
                  "records": records, "thought": data.get("thought_summary"),
                  "cause_id": run.task.task_id, "history": history, "dialogue": dialogue, "last_reply": last_reply,
+                 "awaiting_user_reply": self._awaiting_user_reply(last_reply, data.get("interaction")),
                  "dedup_instruction": dedup_instruction, "dedup_cutoff": dedup_cutoff,
                  "role_state": role_state_for_prompt(
                      self._role_state_summary(context, at), data["purpose"])}
