@@ -438,6 +438,14 @@ class AstrBotTextProvider:
             raise ValueError("provider needs the verified native provider class")
         self.context, self.bridge, self.binding, self.provider_id = context, bridge, binding, provider_id
         self.native = context.get_provider_by_id(provider_id)
+        if self.native is None:
+            # Name the missing provider instead of reporting a generic type
+            # failure: the usual cause is that the provider was deleted or
+            # renamed in AstrBot after this binding was saved.
+            raise ValueError(
+                f"provider '{provider_id}' was not found; "
+                "it may have been deleted or renamed in AstrBot"
+            )
         self.verified_type = isinstance(self.native, classes)
         self.compat = (not self.verified_type
                        and not looks_like_text_provider(self.native)
@@ -571,12 +579,19 @@ class AstrBotTextProvider:
     def _current(self):
         current = self.context.get_provider_by_id(self.provider_id)
         if current is None:
-            raise TaskError("host_provider_changed", "original host provider is unavailable")
+            raise TaskError(
+                "host_provider_changed",
+                f"original host provider '{self.provider_id}' is unavailable; "
+                "it may have been deleted or renamed in AstrBot",
+            )
         if not self._provider_class_matches(current) and not (
                 looks_like_text_provider(current) and self._same_provider_kind(current)
                 or self.compat and callable(getattr(current, "text_chat", None))
                 and self._same_provider_kind(current)):
-            raise TaskError("host_provider_changed", "original host provider is unavailable")
+            raise TaskError(
+                "host_provider_changed",
+                f"original host provider '{self.provider_id}' is unavailable",
+            )
         # AstrBot may rebuild provider instances when its provider registry is
         # refreshed. That is not a provider change if the model, configuration
         # and accepted parameters are still the same. Rebind the live instance
