@@ -574,6 +574,47 @@ class Pc24AsyncOffloadAndPeriodicRetentionTests(HostFixture, unittest.IsolatedAs
 
 
 class Pc24ProactiveOffloadTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_cancelling_admission_retires_the_task_after_the_worker_finishes(self):
+        app = await self.enabled()
+        opportunity = self.opportunity("cancel-contact-admission")
+        context = self.contact_context()
+        task_id = app.proactive.task_id(context, opportunity)
+        entered, submitted = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        original_capture = app.proactive._capture_expression
+        original_submit = app.tasks.submit
+
+        def capture(*args):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return original_capture(*args)
+
+        def submit(spec):
+            try:
+                return original_submit(spec)
+            finally:
+                if spec.task_id == task_id:
+                    loop.call_soon_threadsafe(submitted.set)
+
+        with (patch.object(app.proactive, "_capture_expression", side_effect=capture),
+              patch.object(app.tasks, "submit", side_effect=submit)):
+            invocation = asyncio.create_task(self.contact(app, opportunity))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                invocation.cancel()
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await invocation
+            await asyncio.wait_for(submitted.wait(), timeout=5)
+            await self.until(lambda: app.tasks.read(context, task_id).is_success)
+
+        self.assertEqual(app.tasks.read(context, task_id).unwrap().state, "cancelled")
+        self.assertNotIn(task_id, app.proactive._pending)
+        self.assertEqual(self.called, [])
+
     async def test_proactive_contact_admission_and_commit_transactions_run_off_event_loop(self):
         loop_tid = threading.get_ident()
         proactive_tx_threads: list[int] = []

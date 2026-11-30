@@ -773,7 +773,6 @@ class ProactiveContacts:
             if two_stage and PLAN_KIND not in self.gateway.router.profiles:
                 raise TaskError("model_task_unregistered", "two-stage contact requires its planning model profile")
             invocation = asyncio.current_task()
-            registered = False
             admitted_pending_key = None
 
             def _admit_contact_sync():
@@ -887,20 +886,12 @@ class ProactiveContacts:
                         admitted_pending_key = None
                     raise
 
+            self._invocations.add(invocation)
             try:
-                status, existing_outcome, task_deadline = await asyncio.to_thread(_admit_contact_sync)
+                status, existing_outcome, task_deadline = await self._admit_off_loop(
+                    _admit_contact_sync, plan_task_id or task_id)
                 if status == "existing":
                     return existing_outcome
-                self._invocations.add(invocation)
-                registered = True
-            except BaseException:
-                if registered or admitted_pending_key is not None:
-                    self._pending.pop(task_id, None)
-                    if plan_task_id is not None:
-                        self._pending.pop(plan_task_id, None)
-                    self._invocations.discard(invocation)
-                raise
-            try:
                 if plan_task_id is not None:
                     planning = await self._run_exact(self.plan_runner, context, plan_task_id, task_deadline,
                         wait_seconds=CONTACT_SLOT_WAIT_SECONDS if administrator_test else 0.0)
@@ -927,8 +918,9 @@ class ProactiveContacts:
                                 self._pending[task_id] = planned_job
                                 require(self.tasks.submit(TaskSpec(task_id, context, CONTACT_KIND, request_hash, task_id,
                                     opportunity.opened_at, task_deadline)))
+                        return ("admitted", None, task_deadline)
 
-                    await asyncio.to_thread(_admit_planned_contact_sync)
+                    await self._admit_off_loop(_admit_planned_contact_sync, task_id)
                 result = await self._run_exact(self.runner, context, task_id, task_deadline,
                     wait_seconds=CONTACT_SLOT_WAIT_SECONDS if administrator_test else 0.0)
                 if result.failure is not None:
@@ -941,13 +933,30 @@ class ProactiveContacts:
                     return Outcome.success(RunResult(task))
                 return result
             finally:
-                self._pending.pop(task_id, None)
-                if plan_task_id is not None:
-                    self._pending.pop(plan_task_id, None)
-                    self._plan_results.pop(plan_task_id, None)
+                if admitted_pending_key is not None:
+                    self._pending.pop(task_id, None)
+                    if plan_task_id is not None:
+                        self._pending.pop(plan_task_id, None)
+                        self._plan_results.pop(plan_task_id, None)
                 self._invocations.discard(invocation)
         except (TaskError, ConfigurationError) as error:
             return Outcome.failed(error.code, str(error))
+
+    async def _admit_off_loop(self, admit, task_id):
+        worker = asyncio.create_task(asyncio.to_thread(admit))
+
+        async def retire_after_admission():
+            result, = await asyncio.gather(worker, return_exceptions=True)
+            if isinstance(result, tuple) and result[0] == "admitted":
+                self._pending.pop(task_id, None)
+                await asyncio.to_thread(self.tasks.discard_queued, task_id, reason="owner_unavailable")
+
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # The thread can still commit after its caller is cancelled.
+            await asyncio.shield(retire_after_admission())
+            raise
 
     async def _run_exact(self, runner, context, task_id, deadline, *, wait_seconds):
         """Run one exact task, waiting for a free shared background slot.
