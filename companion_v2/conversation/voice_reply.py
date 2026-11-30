@@ -13,10 +13,21 @@ from companion_v2.execution.models import digest, stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.system_prompts.catalog import VOICE_RULES
 from .voice_markup import (
-    VOICE_PROTOCOL_GT, VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN, canonical_voice_tag,
-    slice_speech, strip_coverage_cues, strip_performance_controls, strip_singing_provider_cue,
-    visible_speech,
+    VOICE_LANGUAGES, VOICE_PROTOCOL_GT, VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN,
+    canonical_voice_tag, extract_voice_language, slice_speech, strip_coverage_cues,
+    strip_performance_controls, strip_singing_provider_cue, visible_speech,
 )
+
+
+class AuthoredSpeech(str):
+    """A model-authored spoken span that optionally carries an explicit lang='ja|en|zh' hint."""
+
+    __slots__ = ("lang",)
+
+    def __new__(cls, text, *, lang=""):
+        obj = super().__new__(cls, text)
+        obj.lang = lang if lang in VOICE_LANGUAGES else ""
+        return obj
 
 
 _TAG = re.compile(
@@ -109,7 +120,10 @@ _LATIN = re.compile(r"[A-Za-z]")
 
 
 def detected_speech_language(text):
-    """Language of what will be spoken, from its script; '' when undetermined."""
+    """Language of what will be spoken: explicit tag lang if present, else script detection."""
+    explicit = getattr(text, "lang", "")
+    if isinstance(explicit, str) and explicit in VOICE_LANGUAGES:
+        return explicit
     if not isinstance(text, str) or not text.strip():
         return ""
     if _KANA.search(text):
@@ -119,6 +133,25 @@ def detected_speech_language(text):
     if len(_LATIN.findall(text)) >= 2:
         return "en"
     return ""
+
+
+def resolve_speech_language(text, explicit_lang=""):
+    """Prefer validated explicit lang attribute, falling back deterministically to script detection."""
+    if isinstance(explicit_lang, str):
+        cleaned = explicit_lang.strip().lower()
+        if cleaned in VOICE_LANGUAGES:
+            return cleaned
+    return detected_speech_language(text)
+
+
+def extract_voice_tag_languages(text):
+    """Return a tuple of validated lang hints declared on voice tags in ``text``."""
+    if type(text) is not str or not text:
+        return ()
+    return tuple(
+        lang for match in _voice_matches(mask_markdown_code(text))
+        if (lang := extract_voice_language(match.group("attrs")))
+    )
 
 
 # A mid-reply segment must not wait the full TTS timeout while later text is still
@@ -328,7 +361,8 @@ class VoiceReplyPolicy:
         default_label = {"zh": "中文", "ja": "日语", "en": "英语"}[self.language]
         prompt += (f"本轮默认朗读语种是{default_label}；如果用户在本轮明确要求换一种语种"
                    "（例如「用中文说」「用日语唱」），按用户要求的语种写语音标签，不要沿用默认语种；"
-                   "用户要求中文时标签内直接写中文，不再另附译文。")
+                   "用户要求中文时标签内直接写中文，不再另附译文。"
+                   "当语音标签内是纯汉字日语（如“大丈夫”“無理”）等易混淆语种短句时，可在标签上附可选属性 lang=\"ja\"/\"en\"/\"zh\"（如 <pc_tts lang=\"ja\">大丈夫</pc_tts>）帮助准确选声线。")
         # A claim is not a performance: the voice layer only reads what the model
         # wrote, so "已经给你唱完啦" with no lyrics produces a plain reading. Ask
         # for the lyrics (or an honest refusal) instead of a false claim.
@@ -850,7 +884,9 @@ def separate_spoken(text, policy, *, singsing=False):
                 body_before = body_before[:cut]
         visible.add(body_before)
         if speech:
-            spoken.append((visible.length, speech))
+            tag_lang = extract_voice_language(match.group("attrs"))
+            spoken_value = AuthoredSpeech(speech, lang=tag_lang) if tag_lang else speech
+            spoken.append((visible.length, spoken_value))
         if is_translated:
             visible.add(_body_text(following, singsing=singsing))
         else:
@@ -979,6 +1015,14 @@ def _part_offsets(visible, parts):
     return tuple(starts)
 
 
+def _join_authored(items):
+    joined = "\n".join(items)
+    if not joined:
+        return ""
+    langs = {getattr(item, "lang", "") for item in items if getattr(item, "lang", "")}
+    return AuthoredSpeech(joined, lang=next(iter(langs))) if len(langs) == 1 else joined
+
+
 def speech_candidates(visible, parts, spans, policy):
     """Map authored speech to the visible segments that carry it.
 
@@ -993,7 +1037,7 @@ def speech_candidates(visible, parts, spans, policy):
     for offset, speech in spans:
         index = max((i for i, start in enumerate(starts) if start <= offset), default=0)
         buckets[min(index, len(parts) - 1)].append(speech)
-    return tuple("\n".join(bucket) for bucket in buckets)
+    return tuple(_join_authored(bucket) for bucket in buckets)
 
 
 def speech_decisions(visible, parts, spans, policy, *, candidates=None):
@@ -1065,6 +1109,7 @@ def estimate_speech_seconds(text):
 
 def speech_chunks(text, maximum, *, max_estimated_seconds=None, _depth=0):
     """Split at spoken pauses while keeping performance directions intact."""
+    explicit_lang = getattr(text, "lang", "") if isinstance(text, str) else ""
     chunks = []
     source = text.strip()
     remaining = visible_speech(source)
@@ -1086,7 +1131,7 @@ def speech_chunks(text, maximum, *, max_estimated_seconds=None, _depth=0):
             remaining = tail.lstrip()
         if remaining:
             chunks.append(slice_speech(source, start, start + len(remaining)).strip())
-    chunks = [chunk for chunk in chunks if chunk]
+    chunks = [AuthoredSpeech(chunk, lang=explicit_lang) if explicit_lang else chunk for chunk in chunks if chunk]
     if max_estimated_seconds is None or max_estimated_seconds <= 0 or _depth >= 4:
         return tuple(chunks)
     bounded = []

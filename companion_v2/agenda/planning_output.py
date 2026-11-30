@@ -100,7 +100,7 @@ def _normalize_presence(raw) -> str:
     return compact[:8]
 
 
-def parse_output(text, job, *, outfit=None):
+def parse_output(text, job, *, outfit=None, exploration_queries=None):
     try:
         data = decode(text)
     except TaskError:
@@ -115,7 +115,9 @@ def parse_output(text, job, *, outfit=None):
         if type(data) is not dict or set(data) != {"detail"} or type(data["detail"]) is not str or not data["detail"].strip() or len(data["detail"]) > 4096:
             raise TaskError("planning_output_invalid", "refinement requires its intended detail")
         return data["detail"], ()
-    allowed = {"items", "outfit_prompt"} if outfit is not None else {"items"}
+    allowed = {"items", "exploration_queries"}
+    if outfit is not None:
+        allowed.add("outfit_prompt")
     if (type(data) is not dict or set(data) - allowed or type(data.get("items")) is not list
             or len(data["items"]) > job["settings"]["planning_max_items"]):
         raise TaskError("planning_output_invalid", "planning output exceeds the declared item budget")
@@ -123,6 +125,9 @@ def parse_output(text, job, *, outfit=None):
         prompt = " ".join(data["outfit_prompt"].split())
         if prompt:
             outfit["prompt"] = prompt[:500]
+    if exploration_queries is not None and isinstance(data.get("exploration_queries"), list):
+        from companion_v2.proactive.exploration import sanitize_exploration_queries
+        exploration_queries.extend(sanitize_exploration_queries(data["exploration_queries"]))
     accepted, rejected, seen = [], [], set()
     for index, item in enumerate(data["items"]):
         try:
