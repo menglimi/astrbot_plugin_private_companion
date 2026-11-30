@@ -90,6 +90,7 @@ from .astrbot_host.core_reply_native_send import inject_core_reply_send_tool
 from .astrbot_host.core_reply_perception import (
     inject_core_reply_perception_context, inject_core_reply_perception_policy,
 )
+from .astrbot_host.relationship_authority_bridge import attach_v2_relationship_authority_async
 from .astrbot_host.native_extensions.host_events import (
     prepare_native_host_request, observe_native_host_response, observe_native_host_result,
 )
@@ -2009,6 +2010,12 @@ class PrivateCompanionV2StagingPlugin(Star):
             inject_core_reply_forwards(event, req, prepared=prepared)
         mark_core_reply_inflight(event)
         application = getattr(getattr(self.staging, "session", None), "application", None)
+        try:
+            await attach_v2_relationship_authority_async(
+                event, req, prepared, application=application, now=self.staging.now, cache=state)
+        except Exception as error:
+            logger.warning("[CompanionV2] 关系权威桥接暂不可用，继续回复 error_type=%s",
+                           type(error).__name__)
         observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
         self._observe_core_phase(prepared, "running")
         classify_functional_command(event, channel=str(prepared.get("channel") or ""), own_module=__name__)
