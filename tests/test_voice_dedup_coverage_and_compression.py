@@ -480,6 +480,46 @@ class VoiceCompressionAndFaultIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["failed"], 0)
         self.assertEqual("".join(r.text for r in records), long_chunk)
 
+    def test_read_audio_unlinks_one_shot_fishaudio_temp_files_in_finally(self):
+        raw_wav = _synth_wav_bytes(0.2)
+        with TemporaryDirectory(prefix="companion-v2-temp-") as tmp, \
+                TemporaryDirectory(prefix="companion-v2-data-") as data_dir:
+            fish_ok = Path(tmp) / "fishaudio_tts_api_20261130_01.wav"
+            fish_ok.write_bytes(raw_wav)
+            fish_big = Path(tmp) / "fishaudio_tts_api_20261130_02.wav"
+            fish_big.write_bytes(raw_wav)
+            regular_temp = Path(tmp) / "audio.wav"
+            regular_temp.write_bytes(raw_wav)
+            data_file = Path(data_dir) / "fishaudio_tts_api_saved.wav"
+            data_file.write_bytes(raw_wav)
+
+            with patch("astrbot_host.voice.get_astrbot_temp_path", return_value=tmp), \
+                    patch("astrbot_host.voice.get_astrbot_data_path", return_value=data_dir):
+                # 1. Normal read unlinks disposable fishaudio_tts_api_* file in temp dir.
+                result = _read_audio(fish_ok)
+                self.assertEqual(result, raw_wav)
+                self.assertFalse(fish_ok.exists())
+
+                # 2. Oversize error still unlinks the disposable temp file via finally.
+                with patch("astrbot_host.voice.MAX_RAW_AUDIO_BYTES", 64), \
+                        self.assertLogs("astrbot_host.voice", level="WARNING"):
+                    with self.assertRaises(VoiceAudioTooLargeError):
+                        _read_audio(fish_big)
+                self.assertFalse(fish_big.exists())
+
+                # 3. Non-fishaudio temp files and files under data dir are never deleted.
+                self.assertEqual(_read_audio(regular_temp), raw_wav)
+                self.assertTrue(regular_temp.exists())
+                self.assertEqual(_read_audio(data_file, allow_data=True), raw_wav)
+                self.assertTrue(data_file.exists())
+
+                # 4. Transient unlink OSError does not fail an already-read voice payload.
+                fish_locked = Path(tmp) / "fishaudio_tts_api_locked.wav"
+                fish_locked.write_bytes(raw_wav)
+                with patch.object(Path, "unlink", side_effect=OSError("file in use")):
+                    self.assertEqual(_read_audio(fish_locked), raw_wav)
+                self.assertTrue(fish_locked.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

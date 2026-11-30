@@ -3,12 +3,14 @@
 import asyncio
 import base64
 import logging
+import math
 
 from astrbot.core.message.components import Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
 
 from companion_v2.execution.models import TaskError
 from companion_v2.conversation.voice_reply import separate_spoken
+from companion_v2.expression.reactions import MAX_REVIEW_ATTEMPTS
 from companion_v2.expression.reply_intent import (
     INSTRUCTION, TURN_INSTRUCTION, authored_reply_decision, extract_reply_intent, reply_context_intent,
 )
@@ -16,6 +18,46 @@ from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 
 
 logger = logging.getLogger(__name__)
+REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS = 5.0
+
+
+def _positive_seconds(value, fallback: float) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if math.isfinite(parsed) and parsed > 0 else fallback
+
+
+def _reaction_retrieval_timeout_seconds(settings, *, reaction_settings=None) -> float:
+    """Compute an outer ceiling strictly wider than inner search + visual review budgets.
+
+    ``ReactionLibrary._review()`` already bounds each visual review attempt with
+    ``vision_review_timeout_seconds`` and fails open on timeout. Keeping the outer
+    ``asyncio.wait_for`` budget above search + review + safety margin prevents
+    premature cancellation from dropping optional attachments before fail-open runs.
+    """
+    search_timeout = _positive_seconds(settings.get("timeout_seconds"), 8.0)
+    search_budget = search_timeout * 2.0
+    vision_enabled = bool(settings.get("vision_review", True))
+    if reaction_settings is not None and getattr(reaction_settings, "vision_verify_mode", None) == "off":
+        vision_enabled = False
+    if not vision_enabled:
+        return max(search_timeout * 3.0, search_budget + REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS)
+    vision_timeout = _positive_seconds(settings.get("vision_review_timeout_seconds"), search_timeout)
+    primary = str(settings.get("vision_review_provider") or settings.get("analysis_provider") or "").strip()
+    fallback = str(settings.get("vision_review_fallback_provider") or "").strip()
+    provider_slots = 2 if (fallback and fallback != primary) else 1
+    candidate_limit = getattr(reaction_settings, "candidate_limit", MAX_REVIEW_ATTEMPTS)
+    try:
+        review_attempts = max(1, min(MAX_REVIEW_ATTEMPTS, int(candidate_limit)))
+    except (TypeError, ValueError):
+        review_attempts = MAX_REVIEW_ATTEMPTS
+    review_budget = vision_timeout * provider_slots * review_attempts
+    return max(
+        search_timeout * 3.0,
+        search_budget + review_budget + REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS,
+    )
 
 
 def prepare_reaction_turn(semantic, context, original, turn_id):
@@ -126,12 +168,20 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
     semantic, context, turn_id = reaction["semantic"], reaction["context"], reaction["turn_id"]
     try:
         settings = semantic.store.settings()
+        reaction_cfg = None
+        get_reaction_settings = getattr(semantic, "reaction_settings", None)
+        if callable(get_reaction_settings):
+            try:
+                reaction_cfg, _ = get_reaction_settings(context)
+            except Exception:
+                reaction_cfg = None
         reaction["attempted"] = True
         await authorize()
         kwargs = {"review_reply": True} if reaction.get("review_reply") else {}
+        outer_timeout = _reaction_retrieval_timeout_seconds(settings, reaction_settings=reaction_cfg)
         payload = await asyncio.wait_for(semantic.reactions.search_native(
             context, turn_id, "reply-attachment", reaction["intent"], **kwargs),
-            timeout=settings["timeout_seconds"] * 3)
+            timeout=outer_timeout)
         await authorize()
         images = semantic.reactions.native_images(context, turn_id, "reply-attachment", payload)
         if not images:
