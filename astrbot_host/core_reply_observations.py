@@ -75,6 +75,13 @@ class CoreReplyObservations:
         def record():
             self.session.authorize(context)
             reference = self.owner.capture_input(context, native_input, turn_id=turn_id)
+            if context.scope.kind is ScopeKind.PRIVATE and native_input.text.strip():
+                mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
+                if callable(mark_stale):
+                    try:
+                        mark_stale(context, text=native_input.text, source="dialogue", at=native_input.at)
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 私聊输入状态刷新标记跳过 error_type=%s", type(error).__name__)
             if expression_signal_ids:
                 from companion_v2.execution.models import digest
                 from companion_v2.expression.feedback import stage_injection
@@ -289,8 +296,16 @@ class CoreReplyObservations:
 
         def record():
             self.session.authorize(context)
-            return self.owner.capture_output(context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
-                                            text=text, at=at, state=state)
+            reference = self.owner.capture_output(context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
+                                                  text=text, at=at, state=state)
+            if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE and isinstance(text, str) and text.strip():
+                mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
+                if callable(mark_stale):
+                    try:
+                        mark_stale(context, text=text, source="dialogue", at=at)
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 私聊回复状态刷新标记跳过 error_type=%s", type(error).__name__)
+            return reference
 
         pending = self._schedule(record, context_key=context.key, before=prepared.get("native_source_future"))
         if pending is not None:

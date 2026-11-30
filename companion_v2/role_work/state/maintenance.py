@@ -4,8 +4,11 @@ import asyncio
 from datetime import datetime, timedelta
 import json
 import random
+import re
 from logging import getLogger
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
 
 from companion_v2.system_prompts.background_rules import (
     STATE_EVIDENCE, STATE_EXPRESSION_GUIDANCE, STATE_MAINTENANCE_GUIDANCE, STATE_MAINTENANCE_FORMAT,
@@ -54,6 +57,13 @@ PATROL_CHECK_SECONDS = 60
 INTERVENTION_DIALOGUE_WINDOW = timedelta(minutes=3)
 IDLE_FINGERPRINT_PREFIX = "role.state.idle-fingerprint.v1:"
 IDLE_REFRESH_MAX_MINUTES = 240
+DIALOGUE_STALE_PREFIX = "role.state.dialogue-stale.v1:"
+DIALOGUE_REFRESH_DEBOUNCE_SECONDS = 60
+DIALOGUE_STALE_FALLBACK_MINUTES = 15
+STATE_TRANSITION_RE = re.compile(
+    r"(?:起床|醒来|刚醒|刚起|出门|到家|回来|回屋|回家|吃完|吃好|喝完|洗完|洗好|"
+    r"晾完|晒完|做完|写完|忙完|下班|放学|下课|散完步|睡下|去睡|躺下|准备睡|去洗澡|洗漱)"
+)
 PROMPT = STATE_MAINTENANCE_GUIDANCE + STATE_MAINTENANCE_FORMAT
 STATE_INTERVENTION_INSTRUCTION = (
     "\n本轮是获授权私聊引发的角色状态复核。将 intervention_dialogue 作为连续互动，结合角色设定、previous_simulation、近期状态和实际回执，判断是否存在合理的状态变化；不要求特定说法或角色复述。"
@@ -677,8 +687,129 @@ class StateMaintenance:
             (self._idle_fingerprint_key(context),
              encode({"revision": revision, "settled_at": stamp(settled_at), "fingerprint": fingerprint})))
 
+    def _dialogue_stale_key(self, context):
+        return DIALOGUE_STALE_PREFIX + role_schedule_key(context)
+
+    def _read_dialogue_stale(self, context):
+        row = self.runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (self._dialogue_stale_key(context),),
+        )
+        if row is None:
+            return None
+        try:
+            saved = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return None
+        return saved if isinstance(saved, dict) and saved.get("reason") == "stale_by_dialogue" else None
+
+    def _clear_dialogue_stale(self, connection, context, *, through):
+        key = self._dialogue_stale_key(context)
+        row = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return
+        try:
+            saved = json.loads(row["value"])
+            marked_at = saved.get("marked_at") if isinstance(saved, dict) else None
+        except (TypeError, ValueError):
+            marked_at = None
+        if not isinstance(marked_at, str) or marked_at <= stamp(through):
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (key,))
+
+    def mark_dialogue_stale(self, context, *, text="", source="dialogue", at=None, force=False):
+        """Mark role state stale after meaningful private dialogue or proactive updates.
+
+        Debounces the scheduled maintenance round to ``now + DIALOGUE_REFRESH_DEBOUNCE_SECONDS``
+        without pulling an already-earlier schedule backward or interrupting active sleep.
+        """
+        if (self.closed or self.app is None or self.tasks is None
+                or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE):
+            return False
+        now = normalize_utc(at, field="dialogue stale time") if at is not None else self.tasks.now()
+        schedule_key = role_schedule_key(context)
+        row = self.runtime.read_one(
+            "SELECT next_at, enabled FROM role_state_schedules WHERE context_key = ?",
+            (schedule_key,),
+        )
+        if row is None or not row["enabled"]:
+            return False
+        if self._sleep_wake_at(context, now) is not None:
+            return False
+        transition_hit = bool(isinstance(text, str) and STATE_TRANSITION_RE.search(text))
+        if not force and not transition_hit:
+            if source != "dialogue":
+                return False
+            record = self.service.records.get(context, "current")
+            updated_raw = record.get("updated_at") if isinstance(record, dict) else None
+            stale_elapsed = True
+            if isinstance(updated_raw, str) and updated_raw:
+                try:
+                    updated_at = datetime.fromisoformat(updated_raw)
+                    if updated_at.tzinfo is None and now.tzinfo is not None:
+                        updated_at = updated_at.replace(tzinfo=now.tzinfo)
+                    stale_elapsed = (now - updated_at) >= timedelta(minutes=DIALOGUE_STALE_FALLBACK_MINUTES)
+                except (TypeError, ValueError):
+                    stale_elapsed = True
+            if not stale_elapsed:
+                return False
+        due_at = stamp(now + timedelta(seconds=DIALOGUE_REFRESH_DEBOUNCE_SECONDS))
+        already_marked = self._read_dialogue_stale(context) is not None
+        pulled_earlier = row["next_at"] > due_at
+        marker = encode({
+            "reason": "stale_by_dialogue",
+            "source": str(source or "dialogue"),
+            "marked_at": stamp(now),
+            "transition": transition_hit,
+        })
+        with self.runtime.transaction() as connection:
+            connection.execute(
+                """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (self._dialogue_stale_key(context), marker),
+            )
+            connection.execute(
+                """UPDATE role_state_schedules
+                SET next_at = CASE WHEN next_at > ? THEN ? ELSE next_at END
+                WHERE context_key = ? AND enabled = 1""",
+                (due_at, due_at, schedule_key),
+            )
+        if pulled_earlier or not already_marked:
+            self._scan_after = None
+            logger.info(
+                "[CompanionV2] 对话进展标记角色状态待刷新 schedule=%s source=%s transition=%s next_at=%s",
+                schedule_key[:12], source, transition_hit, due_at,
+            )
+            self.app.notify()
+        return True
+
+    def mark_proactive_delivered(self, delivery_id):
+        """Trigger a debounced state refresh when a delivered proactive message shifts activity."""
+        if self.closed or self.app is None or self.tasks is None or not delivery_id:
+            return False
+        try:
+            row = self.runtime.read_one(
+                """SELECT d.request_json, c.body FROM background_deliveries d
+                LEFT JOIN proactive_contacts c
+                  ON c.contact_id = json_extract(d.request_json, '$.source_ref')
+                WHERE d.delivery_id = ? AND d.owner = 'proactive.contact'""",
+                (delivery_id,),
+            )
+            if row is None:
+                return False
+            from companion_v2.delivery.service import DeliveryRequest
+            context = DeliveryRequest.restore(row["request_json"]).context
+            return self.mark_dialogue_stale(context, text=row["body"] or "", source="proactive")
+        except Exception as error:
+            logger.debug(
+                "[CompanionV2] 主动投递状态刷新标记跳过 delivery=%s error_type=%s",
+                delivery_id, type(error).__name__,
+            )
+            return False
+
     def _idle_skip_reason(self, context, settings, token, now):
         """Return ``idle_no_change`` when no dialogue, schedule, condition or body signal moved."""
+        if self._read_dialogue_stale(context) is not None:
+            return None
         row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?",
                                     (self._idle_fingerprint_key(context),))
         if row is None:
@@ -727,6 +858,10 @@ class StateMaintenance:
         current_fp = self._idle_fingerprint(context, settings, token, now, calendar=calendar)
         if current_fp != saved.get("fingerprint"):
             return None
+        logger.info(
+            "[CompanionV2] 状态维护空闲跳过 schedule=%s reason=idle_no_change elapsed_min=%.1f revision=%s",
+            role_schedule_key(context)[:12], elapsed_minutes, record.get("revision"),
+        )
         return "idle_no_change"
 
     def prepare(self, context, instruction, request_id, *, intervention=False, expected_input_epoch=None):
@@ -788,6 +923,7 @@ class StateMaintenance:
             "sleep_schedule": sleep_schedule_summary(sleep_cfg),
             "simulation_history": maintenance_context.simulation_history(self.service, context, now),
             "recent_dialogue": recent_dialogue, "dialogue_start": dialogue_start,
+            "dialogue_stale": None if intervention else self._read_dialogue_stale(context),
             "growth_refs": growth_refs, "skills_partial": skills_partial,
             "intervention": bool(intervention),
             "intervention_dialogue": intervention_dialogue,
@@ -977,6 +1113,7 @@ class StateMaintenance:
             "sleep_profile": job["sleep_profile"], "sleep_schedule": job.get("sleep_schedule"),
             "simulation_history": job["simulation_history"],
             "recent_dialogue": job["recent_dialogue"],
+            **({"dialogue_refresh_reason": "stale_by_dialogue"} if job.get("dialogue_stale") else {}),
             "intervention_dialogue": job.get("intervention_dialogue", ())})),) + (
                 (PromptMaterial("conversation.native", "intervention_dialogue",
                     encode({"conversation": job["intervention_dialogue"],
@@ -1036,6 +1173,7 @@ class StateMaintenance:
                     committed_revision = job["revision"] + 1
                 self._save_idle_fingerprint(connection, context, revision=committed_revision,
                                             settled_at=job["at"], fingerprint=idle_fp)
+                self._clear_dialogue_stale(connection, context, through=job["at"])
                 self.committed.add(run.task.task_id)
                 run.record_operation(receipt["operation_id"])
             if mood_error is not None:

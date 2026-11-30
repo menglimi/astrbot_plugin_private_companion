@@ -918,6 +918,13 @@ class CompanionApplication:
                     self.semantics.errors.pop("reaction_usage", None)
             except Exception as exc:
                 self.semantics.errors["reaction_usage"] = getattr(exc, "code", type(exc).__name__)
+        mark_delivered = getattr(self.state_maintenance, "mark_proactive_delivered", None)
+        if callable(mark_delivered):
+            try:
+                mark_delivered(delivery_id)
+            except Exception as exc:
+                logger.debug("[CompanionV2] 主动投递状态刷新回调跳过 delivery=%s error_type=%s",
+                             delivery_id, type(exc).__name__)
         self.notify()
 
     def _record_contact_delivery_receipt(self, request, receipt):
