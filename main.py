@@ -2646,8 +2646,11 @@ class PrivateCompanionV2StagingPlugin(Star):
                 for part in getattr(getattr(response, "result_chain", None), "chain", ()) or ():
                     if type(getattr(part, "text", None)) is str:
                         part.text, _ = clean_reply_text(part.text)
-        from .astrbot_host.core_reply_voice import observe_core_voice_response
+        from .astrbot_host.core_reply_voice import clean_core_voice_response_text, observe_core_voice_response
         observe_core_voice_response(event, response)
+        post_removed = clean_core_voice_response_text(event, response)
+        if post_removed:
+            logger.info("[CompanionV2] 语音解析后回复自重复清理 removed=%s", post_removed)
         observe_native_host_response(self.staging, event, response)
         observe_core_llm_response(event, response)
         if response is not None and getattr(response, "role", None) == "assistant":

@@ -3,7 +3,7 @@
 import re
 
 
-VOICE_TAG_NAME_PATTERN = r"(?:p[\s._-]*c{1,2}[\s._-]*tts|tts)"
+VOICE_TAG_NAME_PATTERN = r"(?:p[\s._-]*c{1,2}[\s._-]*(?:tts|voice)|tts)"
 VOICE_PROTOCOL_LT = r"(?:<|＜|&lt;|&#0*60;|&#x0*3c;)"
 VOICE_PROTOCOL_GT = r"(?:>|＞|&gt;|&#0*62;|&#x0*3e;)"
 SINGING_PROVIDER_CUE = "[singsing]"
@@ -18,7 +18,7 @@ def strip_singing_provider_cue(text):
 def canonical_voice_tag(name):
     """Normalize common separator and doubled-letter slips in voice tags."""
     normalized = re.sub(r"[\s._-]+", "", str(name).casefold())
-    return "pc_tts" if normalized in {"pctts", "pcctts"} else normalized
+    return "pc_tts" if normalized in {"pctts", "pcctts", "pcvoice", "pccvoice"} else normalized
 
 
 _TAG_NAMES = ("whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful",

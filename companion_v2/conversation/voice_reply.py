@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from difflib import SequenceMatcher
 import json
 import math
 import re
@@ -11,7 +12,7 @@ from companion_v2.conversation.segment_control import control_token_ranges, cont
 from companion_v2.conversation.text_processing import markdown_code_runs, mask_markdown_code
 from companion_v2.execution.models import digest, stamp
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.system_prompts.catalog import VOICE_RULES
+from companion_v2.system_prompts.catalog import VOICE_RULES, VOICE_RULES_FOREIGN_TRANSLATION
 from .voice_markup import (
     VOICE_PROTOCOL_GT, VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN, canonical_voice_tag,
     slice_speech, strip_coverage_cues, strip_performance_controls, strip_singing_provider_cue,
@@ -190,7 +191,10 @@ def _stray_voice_tag_count(syntax, paired):
     return max(tokens - 2 * paired, 0)
 
 
-def _has_chinese_translation(text):
+_SINGLE_HAN_TRANSLATIONS = frozenset("嗯好行对是哦哈唔哎呀啦嘛呢吧啊嘿喂谢乖")
+
+
+def _has_chinese_translation(text, *, speech=""):
     visible = _strip_stray_voice_tags(text)
     visible = "".join(controlled_parts(visible)[0]).strip()
     if not visible or re.search(r"[\u3040-\u30ff\u31f0-\u31ff]", visible):
@@ -198,12 +202,28 @@ def _has_chinese_translation(text):
     han = re.findall(r"[\u4e00-\u9fff]", visible)
     if len(han) >= 4:
         return True
-    if len(han) < 2:
+    if not han:
         return False
-    markers = ("的", "了", "是", "我", "你", "这", "那", "不", "有", "吗", "呢", "吧",
-               "呀", "啊", "哦", "嘛", "想", "要", "可以", "知道", "今天", "明天", "喜欢", "辛苦")
-    short_phrases = ("你好", "您好", "再见", "谢谢", "晚安", "早安", "拜拜")
-    return any(marker in visible for marker in markers) or any(phrase in visible for phrase in short_phrases)
+    latin = re.findall(r"[A-Za-z]+", visible)
+    if len(han) >= 2:
+        markers = ("的", "了", "是", "我", "你", "这", "那", "不", "有", "吗", "呢", "吧",
+                   "呀", "啊", "哦", "嘛", "想", "要", "可以", "知道", "今天", "明天", "喜欢", "辛苦")
+        short_phrases = ("你好", "您好", "再见", "谢谢", "晚安", "早安", "拜拜")
+        if any(marker in visible for marker in markers) or any(phrase in visible for phrase in short_phrases):
+            return True
+        if not latin:
+            if not speech:
+                return True
+            spoken_visible = visible_speech(speech)
+            speech_is_foreign = bool(re.search(r"[\u3040-\u30ff\u31f0-\u31ffA-Za-z]", spoken_visible))
+            if speech_is_foreign or re.findall(r"[\u4e00-\u9fff]", spoken_visible) != han:
+                return True
+        return False
+    if latin:
+        return False
+    if speech and re.search(r"[\u3040-\u30ff\u31f0-\u31ffA-Za-z]", visible_speech(speech)):
+        return True
+    return han[0] in _SINGLE_HAN_TRANSLATIONS
 
 
 @dataclass(frozen=True)
@@ -292,7 +312,12 @@ class VoiceReplyPolicy:
     def instruction_with_rules(self, rules=""):
         if not self.uses_model_tags:
             return ""
-        prompt = rules.strip() if isinstance(rules, str) and rules.strip() else VOICE_RULES
+        if isinstance(rules, str) and rules.strip():
+            prompt = rules.strip()
+        elif self.language != "zh" and self.foreign_text_mode in {"translation", "bilingual"}:
+            prompt = VOICE_RULES_FOREIGN_TRANSLATION
+        else:
+            prompt = VOICE_RULES
         if self.conversion_scope == "partial":
             prompt = "按本轮语境选取适合口述的自然短句放进语音标签，其余内容保留为文字；无需让语音覆盖整条回复。" + prompt
         elif self.trigger_mode == "request":
@@ -310,14 +335,18 @@ class VoiceReplyPolicy:
             label = "日语" if self.language == "ja" else "英语"
             prompt += f"标签内用自然{label}完整表达该段意思，语气贴合当前对话。"
             if self.foreign_text_mode == "translation":
-                prompt += "每个语音标签后紧接与该段完整对应的自然中文译文，不加标题或省略关键信息；译文作为可见文字。"
+                prompt += ("每个语音标签后紧接与该段完整对应的自然中文译文，直接作为可见文字输出，"
+                           "不加括号、「翻译：」等标题或省略关键信息；严禁先写一遍中文正文再在后面附 <pc_tts> 和重复译文。")
                 if self.conversion_scope == "full" and self.trigger_mode in {"always", "request"}:
                     prompt += "中文聊天正文都对应相邻的朗读片段，不在译文后另加没有朗读的口语回应；代码和链接可单独保留。"
                 example = ("<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
                            if self.language == "ja" else "<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。")
-                prompt += "格式示例：" + example + " 示例仅说明格式，内容和语气按当前对话生成。"
+                anti_example = ("晚安，好好休息呀。<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
+                                if self.language == "ja" else "晚安，好好休息呀。<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。")
+                prompt += f"格式正例：{example} 反例（禁止）：{anti_example} 示例仅说明格式，内容和语气按当前对话生成。"
             elif self.foreign_text_mode == "bilingual":
-                prompt += "每个标签后附完整、自然的中文译文，不加标题；可见文字保留外语原文与译文。"
+                prompt += ("每个标签后紧接完整、自然的中文译文，不加括号或「翻译：」等标题；"
+                           "不要在标签前重复写一遍相同中文；可见文字保留外语原文与译文。")
             else:
                 prompt += "标签外保留自然显示文字即可，不必翻译；不要重复朗读原文。"
         else:
@@ -683,6 +712,146 @@ def _has_paired_mark(text):
     return bool(_paired_marks(text))
 
 
+_TRANSLATION_LABEL_RE = re.compile(
+    r"^(?:中文\s*)?(?:翻译|译文|中文|释义|translation|zh)\s*[:：]\s*",
+    re.IGNORECASE,
+)
+_WRAPPER_CLOSE = {"（": "）", "(": ")", "【": "】"}
+_TRANSLATION_PARTICLES = frozenset("的了着过吧呀啊呢嘛哦哈啦哇嗯哟喂呐呗哒咯")
+_NEGATION_CHARS = frozenset("不没别无非未莫勿")
+_QUESTION_CHARS = frozenset("?？吗")
+
+
+def _matching_wrapper_end(text, start):
+    """Return the index just past the closing bracket matching ``text[start]``, or ``-1``."""
+    if start >= len(text):
+        return -1
+    opener = text[start]
+    closer = _WRAPPER_CLOSE.get(opener)
+    if closer is None:
+        return -1
+    depth = 0
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+    return -1
+
+
+def _unwrap_translation_clause(text):
+    """Strip optional outer parens and explicit translation labels (e.g. ``翻译：``)."""
+    current = text.strip()
+    for _ in range(2):
+        before = current
+        if current and _matching_wrapper_end(current, 0) == len(current):
+            current = current[1:-1].strip()
+        current = _TRANSLATION_LABEL_RE.sub("", current, count=1).strip()
+        if current == before:
+            break
+    return current
+
+
+def _alnum_cjk(text):
+    return "".join(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", unicodedata.normalize("NFKC", text))).casefold()
+
+
+def _translations_match(left, right, *, allow_paraphrase=True):
+    """Score whether ``left`` and ``right`` express the same Chinese translation.
+
+    Returns ``2`` for exact normalized match, ``1`` for conservative high-similarity
+    paraphrase (guarded by length ratio, negation polarity, and question polarity),
+    and ``0`` otherwise.
+    """
+    u_left = _unwrap_translation_clause(left)
+    u_right = _unwrap_translation_clause(right)
+    if not u_left or not u_right:
+        return 0
+    w_left = _statement_words(_wording(u_left)[0])
+    w_right = _statement_words(_wording(u_right)[0])
+    if w_left and w_left == w_right:
+        return 2
+    na, nb = _alnum_cjk(u_left), _alnum_cjk(u_right)
+    if na and na == nb:
+        return 2
+    if not allow_paraphrase:
+        return 0
+    ca = "".join(c for c in na if c not in _TRANSLATION_PARTICLES)
+    cb = "".join(c for c in nb if c not in _TRANSLATION_PARTICLES)
+    min_len, max_len = min(len(ca), len(cb)), max(len(ca), len(cb))
+    if min_len < 5 or max_len > int(min_len * 1.65) + 2:
+        return 0
+    if any(c in _NEGATION_CHARS for c in na) != any(c in _NEGATION_CHARS for c in nb):
+        return 0
+    if any(c in _QUESTION_CHARS for c in u_left) != any(c in _QUESTION_CHARS for c in u_right):
+        return 0
+    sm = SequenceMatcher(None, ca, cb).ratio()
+    sa, sb = set(ca), set(cb)
+    ch_dice = (2 * len(sa & sb)) / (len(sa) + len(sb))
+    return 1 if sm >= 0.65 and ch_dice >= 0.68 else 0
+
+
+def _leading_translation_candidates(segment_lead):
+    """Return candidate end positions of the leading translation clause in ``segment_lead``."""
+    start = len(segment_lead) - len(segment_lead.lstrip())
+    if start >= len(segment_lead):
+        return ()
+    ends = []
+    wrap_end = _matching_wrapper_end(segment_lead, start)
+    if wrap_end > start:
+        ends.append(wrap_end)
+    idx = start
+    length = len(segment_lead)
+    while idx < length:
+        ch = segment_lead[idx]
+        if ch == "\n":
+            if idx > start:
+                ends.append(idx)
+            idx += 1
+        elif ch in _SENTENCE_END:
+            idx += 1
+            while idx < length and segment_lead[idx] in _SENTENCE_END:
+                idx += 1
+            ends.append(idx)
+        else:
+            idx += 1
+    trimmed_end = len(segment_lead.rstrip())
+    if trimmed_end > start:
+        ends.append(trimmed_end)
+    unique = []
+    for end in ends:
+        if end > start and end not in unique:
+            unique.append(end)
+    return tuple(unique)
+
+
+def _wrapped_restatement_length(speech, lead_clause):
+    """Match a parenthesized or label-prefixed restatement (e.g. ``（晚安。）``) in ``lead_clause``."""
+    start = len(lead_clause) - len(lead_clause.lstrip())
+    if start >= len(lead_clause):
+        return 0
+    trimmed = lead_clause[start:]
+    inside = _statement_words(_wording(speech)[0])
+    if not inside:
+        return 0
+    candidates = []
+    wrap_end = _matching_wrapper_end(lead_clause, start)
+    if wrap_end > start:
+        candidates.append(wrap_end)
+    elif _TRANSLATION_LABEL_RE.match(trimmed):
+        candidates.extend(_leading_translation_candidates(lead_clause))
+    else:
+        return 0
+    for end in candidates:
+        unwrapped = _unwrap_translation_clause(lead_clause[start:end])
+        if unwrapped and _statement_words(_wording(unwrapped)[0]) == inside:
+            return end
+    return 0
+
+
 def _restatement(speech, following, remaining):
     """Report the prefix of ``following`` that repeats the wrapper before it.
 
@@ -702,7 +871,9 @@ def _restatement(speech, following, remaining):
         return 0
     tokens = control_token_ranges(following)
     lead_clause = following[:tokens[0][0]].rstrip("\r\n") if tokens else following
-    return _copy_length(speech, lead_clause) or _opening_length(speech, following, remaining)
+    return (_copy_length(speech, lead_clause)
+            or _opening_length(speech, following, remaining)
+            or _wrapped_restatement_length(speech, lead_clause))
 
 
 def _is_boundary_only(text):
@@ -749,36 +920,225 @@ def _split_plain_segments(prefix, needed):
     return segments
 
 
-def _rebind_trailing_voice_appendix(text, matches, *, singsing=False):
+def _rebind_trailing_voice_appendix(text, matches, *, singsing=False, translate=False, full_scope=False):
     """Rebind trailing ``<pc_tts>`` copies onto the matching plain segments ahead of them."""
-    if not matches:
+    if not matches or (translate and len(matches) < 2):
         return None
     prefix = text[:matches[0].start()]
     if not prefix.strip() or any(is_code for is_code, _ in markdown_code_runs(prefix)):
         return None
-    for index, match in enumerate(matches):
-        gap_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        if not _is_boundary_only(text[match.end():gap_end]):
-            return None
     segments = _split_plain_segments(prefix, len(matches))
     if len(segments) < len(matches):
         return None
     target_segments = segments[-len(matches):]
-    for (seg_start, seg_end), match in zip(target_segments, matches):
+    if not translate:
+        for index, match in enumerate(matches):
+            gap_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+            if not _is_boundary_only(text[match.end():gap_end]):
+                return None
+        for (seg_start, seg_end), match in zip(target_segments, matches):
+            seg_text = prefix[seg_start:seg_end]
+            if _has_paired_mark(seg_text):
+                return None
+            speech = _voice_payload(text, match, singsing=singsing).strip()
+            inside = _statement_words(_wording(speech)[0])
+            seg_words = _statement_words(_wording(_body_text(seg_text, singsing=singsing))[0])
+            if not inside or seg_words != inside:
+                return None
+        rebuilt, cursor = [], 0
+        for (seg_start, seg_end), match in zip(target_segments, matches):
+            rebuilt.append(prefix[cursor:seg_start])
+            rebuilt.append(text[match.start():match.end()])
+            cursor = seg_end
+        return "".join(rebuilt)
+
+    # Foreign translation appendix (multi-segment): either every tag is followed by a
+    # Chinese copy of the matching preceding segment, or (in full scope) every tag is a
+    # bare foreign wrapper paired 1-to-1 with the Chinese segments ahead of it.
+    all_bare_foreign = full_scope
+    all_translated_copy = True
+    for index, ((seg_start, seg_end), match) in enumerate(zip(target_segments, matches)):
         seg_text = prefix[seg_start:seg_end]
-        if _has_paired_mark(seg_text):
+        if _has_paired_mark(seg_text) or has_non_spoken_structure(seg_text):
             return None
+        seg_clean = _body_text(seg_text, singsing=singsing)
         speech = _voice_payload(text, match, singsing=singsing).strip()
-        inside = _statement_words(_wording(speech)[0])
-        seg_words = _statement_words(_wording(_body_text(seg_text, singsing=singsing))[0])
-        if not inside or seg_words != inside:
+        if not speech:
             return None
+        gap_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        gap = text[match.end():gap_end]
+        if _is_boundary_only(gap):
+            all_translated_copy = False
+            if not (all_bare_foreign and detected_speech_language(speech) in {"ja", "en"}
+                    and _has_chinese_translation(seg_clean, speech=speech)):
+                all_bare_foreign = False
+        else:
+            all_bare_foreign = False
+            if any(is_code for is_code, _ in markdown_code_runs(gap)):
+                all_translated_copy = False
+                continue
+            gap_tokens = control_token_ranges(gap)
+            gap_lead = gap[:gap_tokens[0][0]] if gap_tokens else gap
+            gap_rest = gap[gap_tokens[0][0]:] if gap_tokens else ""
+            if not _is_boundary_only(gap_rest) or _has_paired_mark(gap_lead):
+                all_translated_copy = False
+                continue
+            gap_clean = _body_text(gap_lead, singsing=singsing)
+            score = _translations_match(seg_clean, gap_clean) if _has_chinese_translation(gap_clean, speech=speech) else 0
+            if score == 1:
+                seg_sents = _statement_words(_wording(_unwrap_translation_clause(seg_clean))[0])
+                gap_sents = _statement_words(_wording(_unwrap_translation_clause(gap_clean))[0])
+                if len(seg_sents) != len(gap_sents):
+                    score = 0
+            if not score:
+                all_translated_copy = False
+        if not all_translated_copy and not all_bare_foreign:
+            return None
+
     rebuilt, cursor = [], 0
     for (seg_start, seg_end), match in zip(target_segments, matches):
         rebuilt.append(prefix[cursor:seg_start])
         rebuilt.append(text[match.start():match.end()])
+        rebuilt.append(prefix[seg_start:seg_end])
         cursor = seg_end
     return "".join(rebuilt)
+
+
+def _after_last_code_run(text):
+    """Return the offset just after the last markdown code run in ``text``, or ``0``."""
+    pos, after_code = 0, 0
+    for is_code, run in markdown_code_runs(text):
+        pos += len(run)
+        if is_code:
+            after_code = pos
+    return after_code
+
+
+def _first_clause_end(text):
+    """Return where the first non-empty clause in ``text`` ends (including trailing ws)."""
+    start = len(text) - len(text.lstrip())
+    if start >= len(text):
+        return len(text)
+    idx = start
+    length = len(text)
+    while idx < length:
+        ch = text[idx]
+        if ch == "\n":
+            idx += 1
+            break
+        if ch in _SENTENCE_END:
+            idx += 1
+            while idx < length and text[idx] in _SENTENCE_END:
+                idx += 1
+            break
+        idx += 1
+    while idx < length and text[idx] in " \t\r\n":
+        idx += 1
+    return idx
+
+
+def _tail_clause_starts(tail, *, min_offset=0):
+    """Return candidate clause start offsets within ``tail[min_offset:]``."""
+    stripped = tail.rstrip()
+    if min_offset >= len(stripped):
+        return ()
+    first_non_ws = min_offset + (len(tail[min_offset:]) - len(tail[min_offset:].lstrip()))
+    if first_non_ws >= len(stripped):
+        return ()
+    candidates = [first_non_ws]
+    for index in range(first_non_ws, len(stripped)):
+        char = stripped[index]
+        if char == "\n" or char in _SENTENCE_END:
+            next_pos = index + 1
+            while next_pos < len(stripped) and stripped[next_pos] in " \t\r\n":
+                next_pos += 1
+            if next_pos < len(stripped) and next_pos not in candidates:
+                candidates.append(next_pos)
+    return tuple(candidates)
+
+
+def _match_preceding_and_following_translation(body_before, lead_prose, *, prev_was_following_translation=False):
+    """Match a preceding Chinese clause in ``body_before`` with the leading translation in ``lead_prose``.
+
+    Returns ``(body_cut, following_consumed, drop_token_at)`` or ``None``.
+    """
+    if not body_before or not lead_prose:
+        return None
+    lead_tokens = control_token_ranges(lead_prose)
+    segment_lead = lead_prose[:lead_tokens[0][0]] if lead_tokens else lead_prose
+    if not segment_lead.strip() or _has_paired_mark(segment_lead):
+        return None
+    pref_ends = _leading_translation_candidates(segment_lead)
+    if not pref_ends:
+        return None
+
+    code_floor = _after_last_code_run(body_before)
+    tokens = control_token_ranges(body_before)
+    regions = []
+    seg_start = max(code_floor, tokens[-1][1] if tokens else 0)
+    tail = body_before[seg_start:]
+    if tail.strip():
+        min_off = _first_clause_end(tail) if (prev_was_following_translation and not tokens and code_floor == 0) else 0
+        regions.append((seg_start, len(body_before), min_off, None))
+    elif tokens and tokens[-1][0] > code_floor:
+        # Handle ``中文。<pc_seg/><pc_tts>foreign</pc_tts>中文。`` where a lone
+        # segment marker sits right between the preceding copy and the tag.
+        prev_start = max(code_floor, tokens[-2][1] if len(tokens) >= 2 else 0)
+        prev_end = tokens[-1][0]
+        prev_tail = body_before[prev_start:prev_end]
+        if prev_tail.strip():
+            min_off = (_first_clause_end(prev_tail)
+                       if (prev_was_following_translation and len(tokens) == 1 and code_floor == 0) else 0)
+            regions.append((prev_start, prev_end, min_off, tokens[-1][0]))
+
+    best = None
+    for reg_start, reg_end, min_off, drop_token_at in regions:
+        region = body_before[reg_start:reg_end]
+        if _has_paired_mark(region):
+            continue
+        stripped = region.rstrip()
+        starts = _tail_clause_starts(region, min_offset=min_off)
+        for pos in reversed(starts):
+            clause = stripped[pos:]
+            if not _meaning_of(clause):
+                continue
+            for pref_end in pref_ends:
+                candidate = segment_lead[:pref_end]
+                score = _translations_match(clause, candidate)
+                if not score:
+                    continue
+                key = (score, len(_alnum_cjk(clause)), pref_end)
+                if best is None or key > best[0]:
+                    best = (key, reg_start + pos, pref_end, drop_token_at)
+    if best is None:
+        return None
+    _, body_cut, pref_end, drop_token_at = best
+    return body_cut, pref_end, drop_token_at
+
+
+def _preceding_chinese_anchor(body_before, speech, *, prev_was_following_translation=False):
+    """Locate the start offset of unclaimed Chinese prose in ``body_before`` for a bare foreign tag."""
+    if not body_before or detected_speech_language(speech) not in {"ja", "en"}:
+        return None
+    code_floor = _after_last_code_run(body_before)
+    tokens = control_token_ranges(body_before)
+    seg_start = max(code_floor, tokens[-1][1] if tokens else 0)
+    tail = body_before[seg_start:]
+    if not tail.strip() or _has_paired_mark(tail):
+        return None
+    min_off = 0
+    if prev_was_following_translation and not tokens and code_floor == 0:
+        newline = tail.find("\n")
+        if newline < 0:
+            return None
+        min_off = newline + 1
+    unclaimed = tail[min_off:]
+    if not unclaimed.strip() or has_non_spoken_structure(unclaimed):
+        return None
+    if not _has_chinese_translation(unclaimed, speech=speech):
+        return None
+    lead_ws = len(unclaimed) - len(unclaimed.lstrip())
+    return seg_start + min_off + lead_ws
 
 
 def _preceding_restatement_start(body_before, speech):
@@ -788,20 +1148,14 @@ def _preceding_restatement_start(body_before, speech):
     inside = _statement_words(_wording(speech)[0])
     if not inside:
         return None
+    code_floor = _after_last_code_run(body_before)
     tokens = control_token_ranges(body_before)
-    segment_start = tokens[-1][1] if tokens else 0
+    segment_start = max(code_floor, tokens[-1][1] if tokens else 0)
     tail = body_before[segment_start:]
     if not tail.strip() or _has_paired_mark(tail):
         return None
     stripped = tail.rstrip()
-    candidates = [0]
-    for index, char in enumerate(stripped):
-        if char == "\n" or char in _SENTENCE_END:
-            next_pos = index + 1
-            while next_pos < len(stripped) and stripped[next_pos] in " \t":
-                next_pos += 1
-            if next_pos < len(stripped):
-                candidates.append(next_pos)
+    candidates = _tail_clause_starts(tail)
     for pos in reversed(candidates):
         clause = stripped[pos:]
         if not _meaning_of(clause):
@@ -828,13 +1182,18 @@ def separate_spoken(text, policy, *, singsing=False):
     if policy is None or not policy.uses_model_tags:
         return strip_voice_markup(text, singsing=singsing), ()
     translate = policy.language != "zh" and policy.foreign_text_mode == "translation"
+    bilingual = policy.language != "zh" and policy.foreign_text_mode == "bilingual"
+    full_scope = policy.conversion_scope == "full"
     matches = _voice_matches(mask_markdown_code(text))
-    if matches and not translate:
-        rebound = _rebind_trailing_voice_appendix(text, matches, singsing=singsing)
+    if matches:
+        rebound = _rebind_trailing_voice_appendix(
+            text, matches, singsing=singsing, translate=translate, full_scope=full_scope,
+        )
         if rebound is not None:
             text = rebound
             matches = _voice_matches(mask_markdown_code(text))
     visible, spoken, cursor = _VisibleText(), [], 0
+    prev_was_following_translation = False
     for index, match in enumerate(matches):
         body_before = _body_text(text[cursor:match.start()], singsing=singsing)
         raw_speech = _voice_payload(text, match, singsing=singsing)
@@ -843,23 +1202,71 @@ def separate_spoken(text, policy, *, singsing=False):
         following = text[match.end():end]
         first_run = next(markdown_code_runs(following), (False, ""))
         lead_prose = first_run[1] if not first_run[0] else ""
-        is_translated = translate and _has_chinese_translation(lead_prose)
-        if speech and not is_translated:
-            cut = _preceding_restatement_start(body_before, speech)
-            if cut is not None:
-                body_before = body_before[:cut]
+        lead_tokens = control_token_ranges(lead_prose)
+        lead_segment = lead_prose[:lead_tokens[0][0]] if lead_tokens else lead_prose
+        is_translated = translate and _has_chinese_translation(lead_prose, speech=speech)
+        if is_translated:
+            dup = (_match_preceding_and_following_translation(
+                body_before, lead_prose, prev_was_following_translation=prev_was_following_translation,
+            ) if speech else None)
+            if dup is not None:
+                body_cut, consumed, drop_token_at = dup
+                if drop_token_at is not None:
+                    body_before = body_before[:drop_token_at]
+                remaining_after = following[consumed:]
+                if not remaining_after.strip() or remaining_after.startswith(("\n", "\r")):
+                    body_before = body_before.rstrip("\r\n")
+                visible_start = visible.length
+                visible.add(body_before)
+                if speech:
+                    spoken.append((visible_start + min(body_cut, max(len(body_before) - 1, 0)), speech))
+                cursor = match.end() + consumed
+                prev_was_following_translation = False
+                continue
+            visible.add(body_before)
+            if speech:
+                spoken.append((visible.length, speech))
+            cursor = match.end()
+            prev_was_following_translation = True
+            continue
+
+        if translate and full_scope and speech and _is_boundary_only(lead_segment):
+            anchor = _preceding_chinese_anchor(
+                body_before, speech, prev_was_following_translation=prev_was_following_translation,
+            )
+            if anchor is not None:
+                if not following.strip() or following.startswith(("\n", "\r")):
+                    body_before = body_before.rstrip("\r\n")
+                visible_start = visible.length
+                visible.add(body_before)
+                spoken.append((visible_start + min(anchor, max(len(body_before) - 1, 0)), speech))
+                cursor = match.end()
+                prev_was_following_translation = False
+                continue
+
+        if speech:
+            if bilingual and _has_chinese_translation(lead_prose, speech=speech):
+                dup = _match_preceding_and_following_translation(
+                    body_before, lead_prose, prev_was_following_translation=prev_was_following_translation,
+                )
+                if dup is not None:
+                    body_cut, _, _ = dup
+                    body_before = body_before[:body_cut]
+                    if not body_before.strip():
+                        body_before = ""
+            else:
+                cut = _preceding_restatement_start(body_before, speech)
+                if cut is not None:
+                    body_before = body_before[:cut]
         visible.add(body_before)
         if speech:
             spoken.append((visible.length, speech))
-        if is_translated:
-            visible.add(_body_text(following, singsing=singsing))
-        else:
-            visible.add(_visible_wrapped_speech(raw_speech))
-            # A statement said again right after its wrapper is shown once; the
-            # wrapper is the copy kept because it is the one being voiced.
-            repeated = _restatement(speech, lead_prose, text[match.end():]) if lead_prose else 0
-            visible.add(_body_text(following[repeated:], singsing=singsing))
-        cursor = end
+        visible.add(_visible_wrapped_speech(raw_speech))
+        # A statement said again right after its wrapper is shown once; the
+        # wrapper is the copy kept because it is the one being voiced.
+        repeated = _restatement(speech, lead_prose, text[match.end():]) if lead_prose else 0
+        cursor = match.end() + repeated
+        prev_was_following_translation = bool(bilingual and _has_chinese_translation(lead_prose, speech=speech))
     visible.add(_body_text(text[cursor:], singsing=singsing))
     return "".join(visible.parts), tuple(spoken)
 
