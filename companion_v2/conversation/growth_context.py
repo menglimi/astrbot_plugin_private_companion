@@ -21,9 +21,13 @@ class ConversationRoleGrowthContext:
     def __init__(self, reader):
         self.reader = reader
 
-    def capture(self, context, at):
+    def capture(self, context, at, *, limit=MAX_GROWTH_RECORDS, max_chars=MAX_PAYLOAD_CHARS):
         snapshot = {"version": SNAPSHOT_VERSION, "context_key": context.key, "captured_at": stamp(at),
                     "state": "ready", "references": [], "truncated": False, "skipped": 0, "reason": None}
+        item_limit = max(0, min(MAX_GROWTH_RECORDS, int(limit)))
+        char_limit = max(0, min(MAX_PAYLOAD_CHARS, int(max_chars)))
+        if item_limit == 0 or char_limit == 0:
+            return snapshot
         try:
             candidates = self.reader.candidates(context, at)
         except TaskError as error:
@@ -31,8 +35,8 @@ class ConversationRoleGrowthContext:
         snapshot.update(truncated=candidates.truncated, skipped=candidates.skipped)
         used = 0
         for item in candidates.items:
-            if (len(snapshot["references"]) >= MAX_GROWTH_RECORDS
-                    or used + len(item.payload) > MAX_PAYLOAD_CHARS):
+            if (len(snapshot["references"]) >= item_limit
+                    or used + len(item.payload) > char_limit):
                 snapshot["truncated"] = True
                 continue
             snapshot["references"].append(item.reference)

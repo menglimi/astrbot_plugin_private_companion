@@ -21,7 +21,15 @@ from companion_v2.conversation.location_context import LOCATION_CONTEXT_INSTRUCT
 from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITEMS_INSTRUCTION
 from companion_v2.conversation.phone_context import PHONE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.perception_settings import (
-    DEFAULTS as PERCEPTION_DEFAULTS, life_context_options, sent_history_options,
+    DEFAULTS as PERCEPTION_DEFAULTS,
+    awareness_context_options,
+    growth_context_options,
+    inspirations_context_options,
+    life_context_options,
+    open_items_context_options,
+    relationship_context_options,
+    self_review_context_options,
+    sent_history_options,
 )
 from companion_v2.conversation.relationship_context import RELATIONSHIP_INSTRUCTION
 from companion_v2.conversation.screen_context import SCREEN_CONTEXT_INSTRUCTION
@@ -304,11 +312,11 @@ def _legacy_memory_materials(memory, context, native_input, at, timezone_name):
     return tuple(materials)
 
 
-def _cross_window_section(messages, context, at, current_text="", *, input_at=None):
+def _cross_window_section(messages, context, at, current_text="", *, input_at=None, **options):
     owner = getattr(messages, "cross_window_context", None)
     if owner is None:
         return ""
-    material = owner.contribution(context, at, current_text=current_text, input_at=input_at)
+    material = owner.contribution(context, at, current_text=current_text, input_at=input_at, **options)
     if material is None:
         return ""
     return _material_section("跨窗口在场", CROSS_WINDOW_INSTRUCTION, (material,))
@@ -376,9 +384,18 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         optional(name, lambda: owner.instruction(owner.capture(context, at), context)
                  if owner is not None else "", stable=stable)
 
-    def captured(name, title, instruction, owner):
-        optional(name, lambda: _material_section(title, instruction,
-                                                 _capture_materials(owner, context, at, runtime=runtime)))
+    def captured(name, title, instruction, owner, options=None):
+        def load():
+            if callable(options):
+                try:
+                    extra = options()
+                except Exception:
+                    extra = {}
+            else:
+                extra = options or {}
+            return _material_section(title, instruction,
+                                     _capture_materials(owner, context, at, runtime=runtime, **extra))
+        optional(name, load)
 
     def role_state():
         owner = getattr(messages, "role_state_context", None)
@@ -440,8 +457,18 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                               before=_input_received_at(native_input, at))
 
     optional("account_links", account_link_context)
-    optional("cross_window", lambda: _cross_window_section(
-        messages, context, at, getattr(native_input, "text", ""), input_at=_input_received_at(native_input, at)))
+    def cross_window_context_section():
+        try:
+            settings = perception_settings() if context.scope.kind is ScopeKind.PRIVATE else PERCEPTION_DEFAULTS
+        except Exception:
+            settings = PERCEPTION_DEFAULTS
+        return _cross_window_section(
+            messages, context, at, getattr(native_input, "text", ""),
+            input_at=_input_received_at(native_input, at),
+            **awareness_context_options(settings, non_default_only=True),
+        )
+
+    optional("cross_window", cross_window_context_section)
     optional("knowledge_reference", lambda: _material_section("角色知识资料", system_text("knowledge", KNOWLEDGE_INSTRUCTION),
         _knowledge_materials(messages, context, native_input, at,
                              official_hits=official_knowledge_hits,
@@ -606,7 +633,12 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             owner = getattr(messages, "proactive_inspirations", None)
             if owner is None:
                 return ""
-            material = owner.capture_contribution(context, at)
+            try:
+                settings = perception_settings()
+            except Exception:
+                settings = PERCEPTION_DEFAULTS
+            material = owner.capture_contribution(
+                context, at, **inspirations_context_options(settings, non_default_only=True))
             if material is None:
                 return ""
             return _material_section("本窗口主动灵感清单", INSTRUCTION,
@@ -625,7 +657,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
                                      perception_settings()["calendar_timezone"])))
         captured("relationship", "相处背景", system_text("relationship", RELATIONSHIP_INSTRUCTION),
-                 getattr(messages, "relationship_context", None))
+                 getattr(messages, "relationship_context", None),
+                 options=lambda: relationship_context_options(perception_settings(), non_default_only=True))
 
         life_materials = ()
 
@@ -662,11 +695,14 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         optional("life", private_life)
         optional("public_reading", private_public_reading)
         captured("growth", "角色成长", ROLE_GROWTH_INSTRUCTION,
-                 getattr(messages, "role_growth_context", None))
+                 getattr(messages, "role_growth_context", None),
+                 options=lambda: growth_context_options(perception_settings(), non_default_only=True))
         captured("self_review", "角色自我提醒", SELF_REVIEW_INSTRUCTION,
-                 getattr(messages, "role_self_review_context", None))
+                 getattr(messages, "role_self_review_context", None),
+                 options=lambda: self_review_context_options(perception_settings(), non_default_only=True))
         captured("open_items", "当前未完成事项", OPEN_ITEMS_INSTRUCTION,
-                 getattr(messages, "open_items_context", None))
+                 getattr(messages, "open_items_context", None),
+                 options=lambda: open_items_context_options(perception_settings(), non_default_only=True))
 
         optional("role_state", role_state)
     elif context.scope.kind is ScopeKind.GROUP:

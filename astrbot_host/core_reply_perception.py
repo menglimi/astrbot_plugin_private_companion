@@ -911,14 +911,23 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     original = prepared.get("native_input")
     if application is not None:
         try:
+            from companion_v2.conversation.perception_settings import (
+                private_reply_context_options, read_perception_values,
+            )
             from companion_v2.conversation.private_reply_context import capture_private_reply_context
             contacts = tuple(contact for block in prepared.get("prompt_context_blocks", ())
                              for material in block.get("materials", ())
                              if (contact := _confirmed_contact(material)) is not None)
+            now = application.tasks.now()
+            turn_ctx = prepared.get("context")
+            reply_budget = private_reply_context_options(
+                read_perception_values(application, turn_ctx, now),
+                non_default_only=True,
+            )
             private_context = await asyncio.to_thread(
-                capture_private_reply_context, application.messages, prepared.get("context"), original,
-                at=application.tasks.now(), merged_inputs=prepared.get("debounced_inputs", ()),
-                confirmed_contacts=contacts)
+                capture_private_reply_context, application.messages, turn_ctx, original,
+                at=now, merged_inputs=prepared.get("debounced_inputs", ()),
+                confirmed_contacts=contacts, **reply_budget)
             if private_context is not None:
                 _sync_native_contact_history(request, prepared, private_context)
                 details["private_reply_context"] = _compact_private_reply_context(private_context, request)

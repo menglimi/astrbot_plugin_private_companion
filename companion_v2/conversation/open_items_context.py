@@ -83,9 +83,13 @@ class OpenItemsReader:
                                                limit=SCAN_LIMIT + 1, state="active", purpose="open_loop"))
         return page
 
-    def capture(self, context, at):
+    def capture(self, context, at, *, limit=MAX_ITEMS, max_chars=MAX_PAYLOAD_CHARS):
         snapshot = {"version": SNAPSHOT_VERSION, "context_key": context.key, "captured_at": stamp(at),
                     "state": "ready", "references": [], "truncated": False, "reason": None}
+        item_limit = max(0, min(MAX_ITEMS, int(limit)))
+        char_limit = max(0, min(MAX_PAYLOAD_CHARS, int(max_chars)))
+        if item_limit == 0 or char_limit == 0:
+            return snapshot
         try:
             memos = self._memos(context, at)
         except (AgendaError, TaskError) as error:
@@ -104,11 +108,11 @@ class OpenItemsReader:
                     continue
                 if memo.last_context_at is not None and at - memo.last_context_at < SURFACE_COOLDOWN:
                     continue
-            if len(snapshot["references"]) >= MAX_ITEMS:
+            if len(snapshot["references"]) >= item_limit:
                 snapshot["truncated"] = True
                 continue
             payload = _material(memo, at=at)
-            if used + len(payload) > MAX_PAYLOAD_CHARS:
+            if used + len(payload) > char_limit:
                 snapshot["truncated"] = True
                 continue
             snapshot["references"].append({"memo_id": memo.memo_id, "revision": memo.revision})
@@ -165,8 +169,8 @@ class ConversationOpenItems:
     def __init__(self, reader: OpenItemsReader):
         self.reader = reader
 
-    def capture(self, context, at):
-        return self.reader.capture(context, at)
+    def capture(self, context, at, *, limit=MAX_ITEMS, max_chars=MAX_PAYLOAD_CHARS):
+        return self.reader.capture(context, at, limit=limit, max_chars=max_chars)
 
     @staticmethod
     def validate_snapshot(snapshot, context):

@@ -691,10 +691,18 @@ class StateMaintenance:
             context = binding[0]
             if role_owner(context) != role_owner(fallback[0]) or not self._can_anchor_schedule(context):
                 continue
-            if not self.service.settings(context)[0]["enabled"]:
+            candidate_settings = self.service.settings(context)[0]
+            if not candidate_settings["enabled"]:
                 continue
-            start = maintenance_context.dialogue_start(self, context, at)
-            items = maintenance_context.recent_dialogue(self, context, at, start=start, end=stamp(at))
+            start = maintenance_context.dialogue_start(
+                self, context, at,
+                lookback_days=candidate_settings.get("maintenance_dialogue_lookback_days"),
+            )
+            items = maintenance_context.recent_dialogue(
+                self, context, at, start=start, end=stamp(at),
+                limit=candidate_settings.get("maintenance_dialogue_limit", maintenance_context.DEFAULT_DIALOGUE_LIMIT),
+                max_chars=candidate_settings.get("maintenance_dialogue_max_chars", maintenance_context.DEFAULT_DIALOGUE_MAX_CHARS),
+            )
             if items:
                 candidate = (start, -datetime.fromisoformat(items[-1]["at"]).timestamp(), context.key)
                 if priority is None or candidate < priority:
@@ -1035,8 +1043,15 @@ class StateMaintenance:
         for candidate in candidates:
             if self._events(candidate, since=since):
                 return None
-            start = maintenance_context.dialogue_start(self, candidate, now)
-            if maintenance_context.recent_dialogue(self, candidate, now, start=start, end=stamp(now)):
+            start = maintenance_context.dialogue_start(
+                self, candidate, now,
+                lookback_days=settings.get("maintenance_dialogue_lookback_days"),
+            )
+            if maintenance_context.recent_dialogue(
+                self, candidate, now, start=start, end=stamp(now),
+                limit=settings.get("maintenance_dialogue_limit", maintenance_context.DEFAULT_DIALOGUE_LIMIT),
+                max_chars=settings.get("maintenance_dialogue_max_chars", maintenance_context.DEFAULT_DIALOGUE_MAX_CHARS),
+            ):
                 return None
         calendar = self._calendar(context, now, start=settled_at)
         if _calendar_transition_crossed(calendar, since=settled_at, now=now):
@@ -1072,9 +1087,15 @@ class StateMaintenance:
         events = self._events(context, since=previous.get("updated_at"))
         input_fingerprint = digest([(event.scoped_key, encode(event.source)) for event in events])
         materials, sources = self._inputs(context, events)
-        dialogue_start = maintenance_context.dialogue_start(self, context, now)
+        dialogue_start = maintenance_context.dialogue_start(
+            self, context, now,
+            lookback_days=settings.get("maintenance_dialogue_lookback_days"),
+        )
         recent_dialogue = (() if intervention else maintenance_context.recent_dialogue(
-            self, context, now, start=dialogue_start, end=stamp(now)))
+            self, context, now, start=dialogue_start, end=stamp(now),
+            limit=settings.get("maintenance_dialogue_limit", maintenance_context.DEFAULT_DIALOGUE_LIMIT),
+            max_chars=settings.get("maintenance_dialogue_max_chars", maintenance_context.DEFAULT_DIALOGUE_MAX_CHARS),
+        ))
         dialogue_source_refs = maintenance_context.dialogue_sources(self, recent_dialogue)
         sources = tuple(dict.fromkeys((*sources, *dialogue_source_refs)))
         intervention_dialogue = (self._intervention_dialogue(context, now) if intervention else ())
@@ -1171,8 +1192,13 @@ class StateMaintenance:
                     and self._input_epochs.get(spec.context.key, 0) != job["input_epoch"]):
                 raise TaskError("state_inputs_changed", "new conversation input superseded this intervention")
             if not job.get("intervention"):
-                current_dialogue = maintenance_context.recent_dialogue(self, spec.context, at,
-                    start=job["dialogue_start"], end=stamp(job["at"]))
+                job_settings = job.get("settings") or settings
+                current_dialogue = maintenance_context.recent_dialogue(
+                    self, spec.context, at,
+                    start=job["dialogue_start"], end=stamp(job["at"]),
+                    limit=job_settings.get("maintenance_dialogue_limit", maintenance_context.DEFAULT_DIALOGUE_LIMIT),
+                    max_chars=job_settings.get("maintenance_dialogue_max_chars", maintenance_context.DEFAULT_DIALOGUE_MAX_CHARS),
+                )
                 if maintenance_context.fingerprint(current_dialogue) != maintenance_context.fingerprint(job["recent_dialogue"]):
                     raise TaskError("state_inputs_changed", "the maintenance dialogue changed")
             if job.get("intervention"):

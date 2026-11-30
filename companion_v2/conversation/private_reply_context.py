@@ -134,9 +134,15 @@ def merged_input_sequence(entries):
     return sorted(result, key=lambda item: item["received_at"])
 
 
-def capture_private_reply_context(messages, context, native_input, *, at, merged_inputs=(), confirmed_contacts=()):
+def capture_private_reply_context(messages, context, native_input, *, at, merged_inputs=(),
+                                  confirmed_contacts=(), before_turns=BEFORE_TURNS,
+                                  after_turns=AFTER_TURNS):
     """Merge authorized delivery material with input observations and native send callbacks."""
     if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+        return None
+    before_limit = max(0, min(BEFORE_TURNS, int(before_turns)))
+    after_limit = max(0, min(AFTER_TURNS, int(after_turns)))
+    if before_limit == 0 and after_limit == 0:
         return None
     received = _moment(getattr(native_input, "at", None))
     now = _moment(at)
@@ -155,12 +161,14 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
             inputs = [{"text": native_input.text, "received_at": stamp(received)}]
         else:
             received = _moment(inputs[0]["received_at"])
-    earlier = dialogue(messages, context, now, end=stamp(received),
-                       limit=BEFORE_TURNS * MAX_BUBBLES_PER_TURN, max_chars=3600,
-                       include_turns=True)
-    later = dialogue(messages, context, now, start=stamp(received), end=stamp(now),
-                     limit=AFTER_TURNS * MAX_BUBBLES_PER_TURN, max_chars=1800,
-                     include_turns=True)
+    earlier = (dialogue(messages, context, now, end=stamp(received),
+                        limit=before_limit * MAX_BUBBLES_PER_TURN, max_chars=3600,
+                        include_turns=True)
+               if before_limit > 0 else ())
+    later = (dialogue(messages, context, now, start=stamp(received), end=stamp(now),
+                      limit=after_limit * MAX_BUBBLES_PER_TURN, max_chars=1800,
+                      include_turns=True)
+             if after_limit > 0 else ())
 
     sent_before, sent_after = [], []
     for contact in confirmed_contacts:
@@ -213,8 +221,8 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
             previous_speaker = entry["speaker"]
         return _slice_recent_turns(result, limit)
 
-    before = project(earlier, limit=BEFORE_TURNS)
-    after = project(later, after_input=True, limit=AFTER_TURNS)
+    before = project(earlier, limit=before_limit)
+    after = project(later, after_input=True, limit=after_limit)
     suppressed_turns = _suppress_repeated_assistant_turns(before)
     if suppressed_turns:
         logger.warning(
