@@ -156,10 +156,12 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
     async def test_actual_media_request_presence_persists_without_prompt_bodies(self):
         from astrbot_host.core_reply_media_prompt import finalize_core_reply_media_prompt
         from companion_v2.conversation.voice_reply import VoiceReplyPolicy
+        from companion_v2.expression.reply_intent import TURN_INSTRUCTION
         event, prepared, req = await self.prepare("media-presence-observation")
         prepared["voice_reply_policy"] = VoiceReplyPolicy(generation_mode="model_tag", language="ja")
         event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_reaction_reply"] = {"enabled": True}
         runner = NativeRunnerFixture(event, req, [[response()]])
+        runner.run_context.messages.append({"role": "user", "content": TURN_INSTRUCTION})
         finalize_core_reply_media_prompt(event, runner.run_context)
         self.register(event, runner)
         async for _ in runner.step():

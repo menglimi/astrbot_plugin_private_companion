@@ -119,6 +119,40 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observe.call_args.kwargs["text"], "帮我看看")
         self.assertEqual(candidate.call_args.kwargs["merged_event_ids"], ("merged-first",))
 
+    async def test_gray_zone_review_is_opt_in_and_rule_fallback_is_preserved(self):
+        body = "你们刚才说的那个能不能继续？"
+        event = self.incoming("gray-disabled", body)
+        baseline = (await self.controller.group_reply_candidate(event)).unwrap()
+        self.assertFalse(baseline["admitted"])
+        self.assertEqual(self.calls, [])
+
+        context = (await self.controller.observe_group_early(event)).unwrap()
+        common = self.controller.settings.common
+        fields = configuration_fields(common.segmentation, common.streaming, common.policy.part_gap_seconds)
+        owner, target = ReplyConfigurationOwner(self.app.runtime), target_for(context)
+        owner.write(target, fields,
+            changes={"conversation.presentation.group_wakeup_semantic_review_enabled": True},
+            reset=(), expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
+
+        decide = AsyncMock(side_effect=[
+            {"status": "ok", "decision": {"action": "reply"}, "enabled_fields": {"action": True}},
+            TimeoutError(),
+        ])
+        self.app.attach_laya_decision(lambda _: NS(decide=decide))
+        admitted = (await self.controller.group_reply_candidate(self.incoming("gray-reply", body))).unwrap()
+        self.assertEqual(admitted["reason"], "question")
+        self.assertEqual(admitted["question_reference"]["score"], 54)
+        self.assertTrue(decide.await_args.kwargs["action_only"])
+
+        fallback = (await self.controller.group_reply_candidate(self.incoming("gray-fallback", body))).unwrap()
+        self.assertFalse(fallback["admitted"])
+        self.assertEqual(decide.await_count, 2)
+
+        addressed = self.incoming("gray-mention", body)
+        addressed.message_obj.message.insert(0, NS(type="At", qq="100"))
+        self.assertEqual((await self.controller.group_reply_candidate(addressed)).unwrap()["reason"], "mention")
+        self.assertEqual(decide.await_count, 2)
+
     async def test_silent_candidate_never_wakes_core_or_sends_and_logs_laya_source(self):
         self.prediction = laya_result({"action": "silent"})
         event = self.incoming("other-member-question", "dsh 有没有什么好玩的插件")

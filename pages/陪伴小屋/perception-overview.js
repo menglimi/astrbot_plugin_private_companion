@@ -11,7 +11,7 @@ window.CompanionPerceptionOverviewPage = (() => {
   let recallStatus = null, recallState = "loading", recallError = "", mihomeStatus = null, mihomeState = "loading";
   let huaweiHealth = null, huaweiHealthState = "loading", huaweiHealthError = "";
   let materialPool = null, materialPoolState = "loading", materialPoolError = "";
-  let itemPreviewMarkup = new Map(), activePreviewItemId = "";
+  let itemPreviewMarkup = new Map(), activePreviewItemId = "", activeSummaryState = "";
   let balanceConfig = null, balanceDraft = null, balanceExpanded = false, balanceConfigLoading = false;
   let balanceWorkspace = null, balanceMarkup = "", selectedDestination = "", selectedModelTab = "", selectedItemId = "";
   let balanceStatus = null, balanceStatusLoading = false, balanceStatusRefreshQueued = false, balanceStatusError = "";
@@ -310,6 +310,7 @@ window.CompanionPerceptionOverviewPage = (() => {
   function reasonLabel(code) {
     return ({capability_consent_missing:"等待此私聊授权", capability_consent_revoked:"此私聊已撤回授权",
       camera_consent_missing:"等待此私聊授权", camera_tool_unavailable:"摄像头工具暂不可用",
+      camera_disabled:"摄像头开关已关闭",
       capability_role_disabled:"此角色未启用手机读取", reality_provider_unavailable:"Reality 扩展未就绪",
       reality_tool_unavailable:"手机读取工具暂不可用", no_recent_snapshot:"授权已就绪，尚无最近快照",
       no_recent_observation:"摄像头授权已就绪，尚无最近单帧结果",
@@ -618,7 +619,6 @@ window.CompanionPerceptionOverviewPage = (() => {
     if (savedFocus) restoreBalanceFocus(savedFocus);
   }
   function syncSelection() {
-    for (const card of root?.querySelectorAll?.(".perception-board-card") || []) card.classList.remove("is-selected");
     for (const button of root?.querySelectorAll?.("[data-board-goto]") || []) {
       const active = selectedItemId
         ? button.dataset.perceptionItem === selectedItemId
@@ -626,7 +626,6 @@ window.CompanionPerceptionOverviewPage = (() => {
           && (!button.dataset.boardModelTab || button.dataset.boardModelTab === selectedModelTab);
       button.setAttribute("aria-expanded", String(active));
       button.classList.toggle("is-selected", active);
-      if (active) button.closest(".perception-board-card")?.classList.add("is-selected");
     }
   }
   function select(destination, {modelTab="", itemId=""} = {}) {
@@ -833,14 +832,17 @@ window.CompanionPerceptionOverviewPage = (() => {
         : runtimeState === "error" ? "手机状态读取失败"
           : realityResult.reason ? reasonLabel(realityResult.reason) : "暂无已授权的手机状态快照";
     const cameraObservation = cameraResult.observation || {};
-    const cameraValue = windowRequired ? "请选择私聊窗口" : cameraResult.state === "available"
-      ? cameraResult.answer_available
-        ? cameraObservation.summary || cameraObservation.scene_description || cameraObservation.purpose_answer || "最近单帧已识别"
-        : cameraObservation.uncertainty || cameraResult.message || "最近单帧结果不确定"
+    const cameraExplicitlyOff = cameraResult.enabled === false || cameraResult.state === "disabled";
+    const cameraValue = windowRequired ? "请选择私聊窗口"
       : runtimeState === "loading" ? "正在读取摄像头状态"
         : runtimeState === "error" ? "摄像头状态读取失败"
-          : cameraResult.reason ? reasonLabel(cameraResult.reason)
-        : cameraResult.state === "ready" ? "授权已就绪，暂无识别结果" : "暂无可用的摄像头结果";
+          : cameraExplicitlyOff ? "摄像头感知未开启"
+            : cameraResult.state === "available"
+              ? cameraResult.answer_available
+                ? cameraObservation.summary || cameraObservation.scene_description || cameraObservation.purpose_answer || "最近单帧已识别"
+                : cameraObservation.uncertainty || cameraResult.message || "最近单帧结果不确定"
+              : cameraResult.reason ? reasonLabel(cameraResult.reason)
+                : cameraResult.state === "ready" ? "授权已就绪，暂无识别结果" : "暂无可用的摄像头结果";
     const recalls = Array.isArray(recallStatus?.entries) ? recallStatus.entries : [];
     const recallValue = recallState === "loading" ? "正在读取撤回记录"
       : recallState === "error" ? "撤回记录暂不可读"
@@ -888,7 +890,7 @@ window.CompanionPerceptionOverviewPage = (() => {
     const coreDetail = modelInfo
       ? `Provider ${modelInfo.provider}${modelInfo.fallback ? ` · 备用 ${modelInfo.fallback}` : " · 无备用"} · AstrBot 配置：${hostRoute.config?.name || "AstrBot 默认配置"}`
       : detailForRoute(modelInfo);
-    channel("model-conversation", "models", {tab:tabModel, modelTab:"fn", icon:"cpu", title:"核心管理员对话",
+    channel("model-conversation", "models", {tab:tabModel, modelTab:"fn", icon:"cpu", title:"对话模型",
       value:coreValue, detail:coreDetail,
       state:modelInfo ? "ready" : "pending", tag:modelInfo ? "实际路由" : modelStateLabel});
     channel("model-tts", "models", {tab:tabModel, modelTab:"voice", icon:"audio-lines", title:"语音模型",
@@ -907,10 +909,11 @@ window.CompanionPerceptionOverviewPage = (() => {
         : imageRoute ? "已分配"
         : preferredImageModel ? preferredImage.enabled ? "首选模型" : "已停用"
         : generated?.state === "ready" ? "可调用" : generated?.state === "disabled" ? "已关闭" : "待检查"});
-    if (visionRoute || analysisProvider) channel("model-vision", "models", {tab:tabModel, modelTab:"fn", icon:"scan-eye", title:"视觉模型",
-      value:visionRoute?.model || analysisProvider,
-      detail:visionRoute ? detailForRoute(visionRoute) : "语义视觉分析 Provider",
-      state:"ready", tag:"已配置"});
+    channel("model-vision", "models", {tab:tabModel, modelTab:"fn", icon:"scan-eye", title:"视觉模型",
+      value:visionRoute?.model || analysisProvider || routeLabel(null, modelState === "loading"),
+      detail:visionRoute ? detailForRoute(visionRoute) : analysisProvider ? "语义视觉分析 Provider" : "",
+      state:visionRoute || analysisProvider ? "ready" : modelState === "ready" ? "off" : "pending",
+      tag:visionRoute || analysisProvider ? "已配置" : modelState === "ready" ? "未配置" : modelStateLabel});
 
     /* 日期与历法：服务端 project_local_date 的产出必须有出口。
        每一项都只在服务端真的给出时才显示——历法项各有一个总开关，没开就是没开。 */
@@ -936,8 +939,8 @@ window.CompanionPerceptionOverviewPage = (() => {
         detail: detail.length ? detail.join(" · ") : "农历、节气与黄历各有独立开关；没有明细时先检查这几项。",
       };
     })();
-    if (calendarView) channel("env-calendar", "environment", {tab:tabCalendar, icon:"calendar-days", title:"日期与历法",
-      value:calendarView.labels, detail:calendarView.detail, state:"ready", tag:"服务端日历"});
+    channel(calendarView ? "env-calendar" : "env-time", "environment", {tab:tabCalendar, icon:"calendar-days", title:"日期与历法",
+      value:clockZone(), detail:calendarView?.detail || "", state:"ready", tag:calendarView ? "服务端日历" : "本地时间"});
     channel("env-location", "environment", {tab:tabPlace, icon:"map-pin", title:"所在地",
       value:locationName || (!ready ? `角色地点${configurationState}` : "尚未设置角色地点"),
       /* 已配置时不再补一句「用角色配置的区域、不显示经纬度」：值本身已经写着区域，
@@ -955,14 +958,68 @@ window.CompanionPerceptionOverviewPage = (() => {
       value:alertList[0].title || alertList[0].event_name || "有官方预警",
       detail:`${({minor:"蓝色 · 一般",moderate:"黄色 · 较重",severe:"橙色 · 严重",extreme:"红色 · 特别严重"}[alertList[0].severity] || alertList[0].severity || "级别待核对")}${alertList[0].ends_at ? ` · 至 ${new Date(alertList[0].ends_at).toLocaleString("zh-CN")}` : ""}${alertList.length > 1 ? ` · 另有 ${alertList.length - 1} 条` : ""}`,
       state:"ready", tag:`${alertList.length} 条预警`});
+    else {
+      const failed = runtimeState === "error" || configurationFailed;
+      channel("env-alert", "environment", {tab:tabPlace, icon:"triangle-alert", title:"天气预警",
+        value:failed ? "预警读取失败" : environment.alertsReady ? "当前无预警" : "预警状态未配置",
+        state:failed ? "pending" : environment.alertsReady ? "ready" : "off",
+        tag:failed ? "读取失败" : environment.alertsReady ? "无预警" : "未配置"});
+    }
+    const daysText = days => days === 0 ? "今天" : days === 1 ? "明天" : `${days} 天后`;
+    const datesLookahead = Number.isInteger(snapshot?.contact?.lookahead_days)
+      ? snapshot.contact.lookahead_days
+      : Number.isInteger(snapshot?.contact?.lookaheadDays) ? snapshot.contact.lookaheadDays : 7;
+    const configuredDateItems = !windowRequired && Array.isArray(snapshot?.contact?.configured_items)
+      ? snapshot.contact.configured_items.filter(item => item && typeof item.label === "string")
+      : [];
+    const configuredDateCount = !windowRequired
+      ? (Number.isInteger(snapshot?.contact?.configured_count) ? snapshot.contact.configured_count : configuredDateItems.length)
+      : 0;
+    const nextUpcomingDate = !windowRequired
+      ? (snapshot?.contact?.next_upcoming && typeof snapshot.contact.next_upcoming === "object"
+          ? snapshot.contact.next_upcoming
+          : configuredDateItems.find(item => Number.isInteger(item?.days_until)) || null)
+      : null;
+    const datesState = windowRequired ? "pending"
+      : events.length ? "ready"
+        : configuredDateCount > 0 ? "standby" : "off";
+    const datesTag = windowRequired ? "未选择窗口"
+      : events.length ? `${events.length} 项`
+        : configuredDateCount > 0 ? `已配置 ${configuredDateCount} 项` : "未配置";
+    const datesValue = windowRequired
+      ? "请选择私聊窗口"
+      : events.length
+        ? events.map(event => `${event.label} · ${daysText(event.days)}`).join("；")
+        : configuredDateCount > 0
+          ? nextUpcomingDate && Number.isInteger(nextUpcomingDate.days_until)
+            ? `近 ${datesLookahead} 天无节日 · 下一项：${nextUpcomingDate.label}（${daysText(nextUpcomingDate.days_until)}）`
+            : `近 ${datesLookahead} 天无节日 · 已配置 ${configuredDateCount} 项`
+          : "暂无近期生日与纪念日";
+    const datesDetail = windowRequired
+      ? "选择私聊窗口后查看当前对象的生日与纪念日"
+      : events.length
+        ? (configuredDateCount > 0 ? `已配置 ${configuredDateCount} 项 · 提前 ${datesLookahead} 天留意` : "角色档案与私聊资料")
+        : configuredDateCount > 0
+          ? (nextUpcomingDate?.date_text
+              ? `${nextUpcomingDate.source || "重要日期"} · ${nextUpcomingDate.date_text} · 点击查看全部已配置日期`
+              : "点击查看全部已配置日期与倒计时")
+          : "可在角色档案、私聊资料或下方重要日期设置中添加";
+    channel("env-dates", "environment", {tab:"config-environment:perception-detail-important-days",
+      icon:"calendar-heart", title:"重要日期", value:datesValue, detail:datesDetail,
+      state:datesState, tag:datesTag});
     channel("ext-external", "external", {tab:"config-news:perception-detail-external", icon:"globe-2", title:"外部资讯",
       value:externalValue, detail:externalDetail + (news.failureCode ? ` · ${news.failureCode}` : ""),
       state:externalState,
       tag:!ready ? configurationFailed ? "读取失败" : "读取中" : externalWindowPending ? "未选择窗口" : externalState === "ready" ? "检查通过" : externalState === "off" ? "未启用" : news.networkStatus === "failed" ? "检查失败" : "待检查"});
     channel("ext-balance", "external", {tab:"config-balance:perception-detail-balance-source", icon:"wallet-cards", title:"余额感知",
-      value:balanceValue, detail:[balanceDetail, balanceObservation ? `${balanceResultIsDraft ? "草稿测试" : "最近查询"} ${formatBalanceAmount(balanceObservation.amount)} ${balanceObservation.currency_label || "额度"}` : "尚无余额查询结果"].join(" · "),
+      value:balanceObservation ? `${formatBalanceAmount(balanceObservation.amount)} ${balanceObservation.currency_label || "额度"}` : balanceValue,
+      detail:balanceObservation ? [balanceDetail, balanceObservation.provider_label || "NewAPI",
+        balanceObservation.observed_at ? ageLabel(balanceObservation.observed_at) : ""].filter(Boolean).join(" · ")
+        : [balanceDetail, balanceTestError || balanceError || balanceStatusError].filter(Boolean).join(" · "),
       state:balanceObservation ? "ready" : balanceWindowPending || balanceSourceConfigured || balanceSourceInvalid || balanceEnabled === true || !ready || balanceError || balanceTestError || balanceStatusError ? "pending" : "off",
-      tag:balanceTag});
+      tag:balanceEnabled === true && balanceAllowed === false ? balanceTag
+        : balanceObservation ? balanceObservationIsDraft ? "草稿测试" : "最近查询"
+          : balanceTestError || balanceError || balanceStatusError ? "读取失败" : balanceTag});
 
     const realityNeedsConsent = /capability_role_disabled|capability_consent_missing|consent/.test(realityResult.reason || "");
     channel("device-location", "devices", {tab:"config-screen:perception-detail-reality-access", icon:"smartphone", title:"当前定位",
@@ -975,9 +1032,16 @@ window.CompanionPerceptionOverviewPage = (() => {
     channel("device-screen", "devices", {tab:tabDevice, icon:"scan-eye", title:"识屏",
       value:screenValue,
       detail:screenResult.state === "available" ? `${screenResult.surface || "屏幕画面"} · 采集 ${ageLabel(screenResult.captured_at)} · 解读 ${ageLabel(screenResult.created_at)}`
-        : "只显示最近完成的授权解读；刷新不会触发采集。",
-      state:screenResult.state === "available" ? "ready" : "pending",
-      tag:screenResult.state === "available" ? "有结果" : runtimeState === "error" ? "读取失败" : runtimeState === "loading" ? "读取中" : screenResult.state === "blocked" ? "需授权" : "暂无结果"});
+        : screenResult.state === "empty" ? "授权与解读服务正常，暂无最近保存的屏幕解读；刷新不会触发采集。"
+          : "只显示最近完成的授权解读；刷新不会触发采集。",
+      state:screenResult.state === "available" ? "ready"
+        : runtimeState === "error" || runtimeState === "loading" ? "pending"
+          : screenResult.state === "empty" ? "standby" : "pending",
+      tag:screenResult.state === "available" ? "有结果"
+        : runtimeState === "error" ? "读取失败"
+          : runtimeState === "loading" ? "读取中"
+            : screenResult.state === "empty" ? "已就绪·暂无解读"
+              : screenResult.state === "blocked" ? "需授权" : "未就绪"});
     channel("device-phone", "devices", {tab:"config-screen:perception-detail-reality-access", icon:"smartphone", title:"手机状态",
       value:phoneValue,
       /* 不再复述卡面里已经有的电量/状态字段，只回答「多久以前、刷新会不会重新采集」。 */
@@ -1018,37 +1082,53 @@ window.CompanionPerceptionOverviewPage = (() => {
       value:healthTitleValue, detail:healthTitleDetail, state:healthState, tag:healthTag});
     channel("device-camera", "devices", {tab:"config-screen:perception-detail-reality-access", icon:"camera", title:"摄像头",
       value:cameraValue,
-      detail:cameraResult.state === "available" ? `最近读取 ${ageLabel(cameraResult.captured_at)} · ${cameraResult.purpose || "按本轮明确请求"}`
-        : realityNeedsConsent ? "摄像头单独授权，只在明确请求时读取单帧。" : "只显示已经完成的单帧识别；不会因刷新而拍摄。",
-      state:cameraResult.state === "available" && cameraResult.answer_available === true ? "ready" : "pending",
-      tag:cameraResult.state === "available" ? "已识别" : realityNeedsConsent ? "需摄像头授权" : cameraResult.state === "blocked" ? "需授权" : cameraResult.state === "ready" ? "待请求" : "未就绪"});
+      detail:cameraExplicitlyOff ? "开启现实触及里的摄像头开关后，才会在明确请求时读取单帧。"
+        : cameraResult.state === "available" ? `最近读取 ${ageLabel(cameraResult.captured_at)} · ${cameraResult.purpose || "按本轮明确请求"}`
+          : cameraResult.state === "ready" ? "摄像头已启用并就绪，等待本轮明确请求时读取单帧；不会因刷新而拍摄。"
+            : realityNeedsConsent ? "摄像头单独授权，只在明确请求时读取单帧。" : "只显示已经完成的单帧识别；不会因刷新而拍摄。",
+      state:runtimeState === "error" || runtimeState === "loading" ? "pending"
+        : cameraExplicitlyOff ? "off"
+          : cameraResult.state === "available" && cameraResult.answer_available === true ? "ready"
+            : cameraResult.state === "ready" || cameraResult.state === "available" ? "standby" : "pending",
+      tag:runtimeState === "error" ? "读取失败"
+        : runtimeState === "loading" ? "读取中"
+          : cameraExplicitlyOff ? "已关闭"
+            : cameraResult.state === "available" && cameraResult.answer_available === true ? "已识别"
+              : cameraResult.state === "available" ? "待确认"
+                : cameraResult.state === "ready" ? "已开启·待命"
+                  : realityNeedsConsent ? "需摄像头授权"
+                    : cameraResult.state === "blocked" ? "需授权" : "未就绪"});
     channel("device-recalls", "external", {tab:"config-recall:perception-detail-recalls", icon:"message-square-quote", title:"撤回记录",
       value:recallValue, detail:recallDetail,
-      state:recallState === "error" || recallState === "loading" ? "pending" : recalls.length ? "ready" : "off",
-      tag:recallState === "error" ? "读取失败" : recallState === "loading" ? "读取中" : recallStatus?.enabled === false ? "未启用" : recalls.length ? "只读记录" : "无记录"});
+      state:recallState === "error" || recallState === "loading" ? "pending"
+        : recallStatus?.enabled === false ? "off"
+          : recalls.length ? "ready" : "standby",
+      tag:recallState === "error" ? "读取失败"
+        : recallState === "loading" ? "读取中"
+          : recallStatus?.enabled === false ? "未启用"
+            : recalls.length ? "只读记录" : "已开启·暂无撤回"});
     if (mihomeEnabled) channel("device-mihome", "devices", {tab:"config-screen:perception-detail-mihome", icon:"plug-zap", title:"米家设备",
       value:mihomeSummary,
-      detail:configuredDevices.slice(0, 3).map(item => `${item.name || item.aliases?.[0] || "设备"} ${item.online === true ? "在线" : item.online === false ? "离线" : "状态未知"}`).join(" · ")
-        + (mihomeStatus?.snapshot_at ? ` · 同步 ${mihomeStatus.snapshot_at}` : ""),
-      state:offlineCount ? "pending" : "ready", tag:offlineCount ? `${offlineCount} 台离线` : "设备正常"});
+      detail:configuredDevices.length
+        ? configuredDevices.slice(0, 3).map(item => `${item.name || item.aliases?.[0] || "设备"} ${item.online === true ? "在线" : item.online === false ? "离线" : "状态未知"}`).join(" · ")
+          + (mihomeStatus?.snapshot_at ? ` · 同步 ${mihomeStatus.snapshot_at}` : "")
+        : "只读设备状态已开启，前往米家设备设置映射别名后即可查看实况"
+          + (mihomeStatus?.snapshot_at ? ` · 同步 ${mihomeStatus.snapshot_at}` : ""),
+      state:configuredDevices.length === 0 ? "standby" : offlineCount ? "pending" : "ready",
+      tag:configuredDevices.length === 0 ? "已开启·未映射设备" : offlineCount ? `${offlineCount} 台离线` : "设备正常"});
     if (injectionLabels.length) channel("ext-injection", "external", {tab:"config-injection:perception-detail-injection", icon:"layers-3", title:"其他注入",
       value:`${injectionLabels.length} 项进入本轮上下文`, detail:injectionLabels.join(" · "), state:"ready", tag:"本轮材料"});
 
     const activeCount = percepts.filter(item => item.state === "ready").length;
-    /* === 顶部态势板 ===
-       四张卡按能力簇分板，每块只用一个主视觉说话：环境卡给天气读数、模型卡给磁贴、
-       设备与外部卡突出定位与余额，状态行显示实际读数、时间及缺失原因。
-       卡头与通道直接选择仪表盘下方的真实配置页，不在卡内重复展开状态列表。 */
     const boardRows = id => percepts.filter(item => item.board === id);
     const boardSpecs = [
-      {id:"environment", tone:"environment", icon:"cloud-sun", title:"时空 · 环境", tab:tabPlace},
-      {id:"models", tone:"models", icon:"cpu", title:"模型能力", tab:tabModel, modelTab:"fn"},
-      {id:"devices", tone:"devices", icon:"radar", title:"现实感知功能", tab:tabDevice},
-      {id:"external", tone:"external", icon:"layers-2", title:"外部与记录", tab:"config-news:perception-detail-external"},
+      {id:"environment", title:"时空 · 环境", tab:tabPlace},
+      {id:"models", title:"模型能力", tab:tabModel, modelTab:"fn"},
+      {id:"devices", title:"现实感知功能", tab:tabDevice},
+      {id:"external", title:"外部与记录", tab:"config-news:perception-detail-external"},
     ];
     const destinationAttrs = (destination, modelTab="") => `data-board-goto="${esc(destination)}" aria-controls="${esc(destination.split(":")[0])}" aria-expanded="false"${modelTab ? ` data-board-model-tab="${esc(modelTab)}"` : ""}`;
     const singleAttrs = (destination, title, itemId="", modelTab="") => `${destinationAttrs(destination, modelTab)} data-board-single="true" data-perception-item="${esc(itemId)}" data-item-title="${esc(title)}"`;
-    const customAttrs = (destination, title, itemId, modelTab="") => `id="perception-channel-${esc(itemId)}" ${singleAttrs(destination, title, itemId, modelTab)} title="${esc(title)}" aria-label="${esc(`${title}。打开这一项的设置`)}"`;
     /* 标题与 aria 只拼接真正存在的读数：删掉一句说明后不该留下尾随的「 · 」。 */
     const channelAttrs = item => {
       const readout = [item.tag, item.value, item.detail].filter(Boolean).join(" · ");
@@ -1056,208 +1136,18 @@ window.CompanionPerceptionOverviewPage = (() => {
       return `id="perception-channel-${item.id}" ${singleAttrs(item.tab, item.title, item.id, item.modelTab)} title="${esc(readout)}" aria-label="${esc(`${item.title}：${spoken}。打开这一项的设置`)}"`;
     };
     const channelById = id => percepts.find(item => item.id === id);
-    const timeMarkup = (value, fallback="") => {
-      const date = typeof value === "number" ? new Date(value * 1000) : new Date(value || "");
-      return Number.isNaN(date.getTime()) ? fallback ? `<small class="perception-reading-age">${esc(fallback)}</small>` : ""
-        : `<time class="perception-reading-age" datetime="${esc(date.toISOString())}" title="${esc(date.toLocaleString("zh-CN", {timeZone:clockZone()}))}">${esc(ageLabel(value))}</time>`;
-    };
-    const badgeMarkup = (state, label) => `<span class="perception-reading-badge is-${state}"><i class="perception-dot" aria-hidden="true"></i>${esc(label)}</span>`;
-    const readingRow = (item, label, value, observedAt, fallback="") => `<button type="button" class="perception-reading-row is-${item.state}" ${channelAttrs(item)}>
-      <span class="perception-reading-icon">${icon(item.icon)}</span><strong>${esc(label)}</strong>
-      <span class="perception-reading-value">${esc(value)}</span>${timeMarkup(observedAt, fallback)}<i class="perception-dot" aria-hidden="true"></i>
-    </button>`;
-    const deviceCard = (() => {
-      const location = channelById("device-location"), screen = channelById("device-screen"), phone = channelById("device-phone");
-      const health = channelById("device-health"), camera = channelById("device-camera"), mihome = channelById("device-mihome");
-      const cameraAuthorized = cameraResult.state === "available" || cameraResult.state === "ready";
-      const cameraTag = windowRequired ? "未选择窗口" : cameraAuthorized ? "已授权" : runtimeState === "error" ? "读取失败" : runtimeState === "loading" ? "读取中" : /consent/.test(cameraResult.reason || "") ? "待授权" : "未就绪";
-      const mihomeLabel = mihome ? mihomeSummary : mihomeState === "disabled" ? "未启用" : mihomeState === "loading" ? "读取中" : "暂不可读";
-      return `<div class="perception-reading-card">
-        <button type="button" class="perception-feature is-location is-${location.state}" ${channelAttrs(location)}>
-          <span class="perception-feature-icon">${icon("map-pin")}</span>
-          <span class="perception-feature-copy"><small>当前定位</small><strong>${esc(mobileValue)}</strong><span>${mobile.location?.available ? "最近授权快照" : "点击配置定位与手机授权"}</span></span>
-          <span class="perception-feature-meta">${badgeMarkup(location.state, mobile.location?.available ? "最近一次定位" : location.tag)}${timeMarkup(mobile.location?.available ? mobile.location.captured_at : null)}</span>
-        </button>
-        ${readingRow(screen, "识屏", screenResult.state === "available" ? `上次识别 · ${screenResult.surface || "屏幕画面"}` : screenValue, screenResult.state === "available" ? screenResult.created_at || screenResult.captured_at : null)}
-        ${readingRow(phone, "手机状态", phoneValue, phoneAvailable ? device.last_report_at || activity.last_report_at || realityResult.captured_at : null)}
-        ${readingRow(health, "健康摘要", healthValue, healthAvailable ? health.captured_at : null)}
-        <div class="perception-board-footer"><span>设备授权</span><div class="perception-authorization-chips">
-          <button type="button" class="perception-authorization-chip is-${cameraAuthorized ? "ready" : camera.state}" ${channelAttrs(camera)}><i class="perception-dot" aria-hidden="true"></i>摄像头 · ${esc(cameraTag)}</button>
-          <button type="button" class="perception-authorization-chip is-${mihome?.state || (mihomeState === "disabled" ? "off" : "pending")}" ${mihome ? channelAttrs(mihome) : destinationAttrs(tabDevice)} title="${esc(mihome?.detail || mihomeLabel)}"><i class="perception-dot" aria-hidden="true"></i>米家 · ${esc(mihomeLabel)}</button>
-        </div></div>
-      </div>`;
-    })();
-    const externalCard = (() => {
-      const balance = channelById("ext-balance"), external = channelById("ext-external"), recall = channelById("device-recalls"), injection = channelById("ext-injection");
-      const balanceReadLabel = balanceObservation ? balanceObservationIsDraft ? "草稿测试结果" : "最近一次查询"
-        : balanceTesting || balanceStatusLoading ? "查询中" : balanceTestError || balanceError || balanceStatusError ? "读取失败"
-          : balanceStatus?.state === "not_configured" || balanceConfig ? "未配置" : balanceConfigLoading ? "读取中" : balanceSourceInvalid ? "配置无效" : "等待读取";
-      const balanceReadDetail = balanceTestError || balanceError || balanceStatusError || (balanceObservation ? balanceObservation.provider_label || "NewAPI"
-        : balanceSourceInvalid ? "请检查数据源配置" : balanceSourceConfigured ? "读取服务余额中" : "配置数据源后读取服务余额");
-      const newsSummary = !ready ? externalValue : networkSucceeded
-        ? `${Number.isInteger(news.itemCount) && news.itemCount >= 0 ? `最近检查 ${news.itemCount} 条` : "最近检查通过"} · ${news.label || "资讯来源"}`
-        : news.networkStatus === "failed" ? "上次检查失败 · 请检查来源" : externalValue;
-      return `<div class="perception-reading-card">
-        <button type="button" class="perception-feature is-balance is-${balance.state}" ${channelAttrs(balance)}>
-          <span class="perception-feature-icon">${icon("circle-dollar-sign")}</span>
-          <span class="perception-feature-copy"><small>余额感知</small><strong>${balanceObservation ? `<span class="perception-balance-unit">${esc(balanceObservation.currency_label || "额度")}</span> ${esc(formatBalanceAmount(balanceObservation.amount))}` : "尚无余额读数"}</strong><span>${esc(balanceReadDetail)}</span></span>
-          <span class="perception-feature-meta">${badgeMarkup(balance.state, balanceReadLabel)}${timeMarkup(balanceObservation?.observed_at)}</span>
-        </button>
-        ${readingRow(external, "外部资讯", newsSummary, news.lastAttemptAt || news.lastCheckedAt)}
-        ${readingRow(recall, "撤回记录", recallState === "ready" && recallStatus?.enabled !== false ? `当前窗口 ${recalls.length} 条可读记录` : recallValue, recalls[0]?.withdrawn_at, recalls[0]?.local_time)}
-        <div class="perception-board-footer">${injection ? `<button type="button" class="perception-injection-summary" ${channelAttrs(injection)}>${icon("layers-3")}<span>其他注入 · 本轮 ${injectionLabels.length} 项 · ${esc(injectionLabels.join("、"))}</span></button>` : '<span>本轮暂无其他注入</span>'}</div>
-      </div>`;
-    })();
-    const weatherIconName = condition => {
-      const text = String(condition || "");
-      if (/雨|雪|雷|雾|霾/.test(text)) return "cloud-rain";
-      if (/阴/.test(text)) return "cloud";
-      return "cloud-sun";
-    };
-    /* 环境卡：地点、时间、更新时刻、预警状态、温度读数全靠排版层级说话，不写标签行。 */
-    const weatherCard = (() => {
-      const item = percepts.find(entry => entry.id === "env-weather");
-      const available = weather.state === "available";
-      const place = weather.location || locationName || (!ready ? `角色地点${configurationState}` : "尚未设置角色地点");
-      const alertState = alertList.length ? "实时预警" : runtimeState === "error" ? "读取失败"
-        : runtimeState === "loading" ? "待读取" : weather.state === "disabled" || weather.state === "unconfigured" ? "未启用"
-          : !available || configurationFailed ? "暂不可读" : environment.alertsReady ? "当前无预警" : "未配置";
-      const metaBits = [weather.humidity_pct == null ? "" : `湿度 ${weather.humidity_pct}%`,
-        weather.wind_kph == null ? "" : `风 ${weather.wind_kph} km/h`].filter(Boolean);
-      return `<div class="perception-wx">
-        <div class="perception-wx-top">
-          <button type="button" class="perception-wx-place" ${destinationAttrs(tabPlace)} aria-label="所在地：${esc(place)}。打开所在地与天气配置">${icon("map-pin")}<b>${esc(place)}</b></button>
-          <button type="button" class="perception-wx-time" ${destinationAttrs(tabCalendar)} aria-label="打开日期与历法上下文配置" data-context-clock-time>--:--</button>
-        </div>
-        <div class="perception-wx-sub">
-          <button type="button" class="perception-wx-date" ${destinationAttrs(tabCalendar)} aria-label="日期与历法：${esc(calendarView?.detail || "服务端日历暂不可用")}。打开日期与历法上下文配置"><i data-context-clock-date>${runtimeState === "loading" ? "日期与历法待读取" : ""}</i><i data-context-clock-lunar></i><em data-context-clock-tag hidden></em></button>
-          <button type="button" class="perception-wx-chip is-${alertState === "实时预警" ? "alert" : alertState === "当前无预警" ? "ready" : "off"}" ${destinationAttrs(tabPlace)} title="${esc(alertList.map(item => item.title || item.event_name || "官方预警").join(" · "))}">${icon("triangle-alert")}<span>天气预警 · ${alertState}</span></button>
-        </div>
-        <button type="button" class="perception-wx-main" ${channelAttrs(item)}>
-          <span class="perception-wx-icon">${icon(available ? weatherIconName(weather.condition) : "cloud")}</span>
-          <span class="perception-wx-temp">${esc(available && weather.temperature_c != null ? String(weather.temperature_c) : "—")}<i>°C</i></span>
-          <span class="perception-wx-meta">
-            <strong>${esc(available ? weather.condition || "实况已读取" : item.value)}</strong>
-            <small>${esc(metaBits.length ? metaBits.join(" · ") : item.detail)}</small>
-          </span>
-        </button>
-        ${calendarView?.detail ? `<button type="button" class="perception-wx-calendar" ${destinationAttrs(tabCalendar)}>${esc(calendarView.detail)}</button>` : ""}
-        <button type="button" class="perception-wx-events" ${destinationAttrs("config-environment:perception-detail-important-days")}>${icon("calendar-heart")}<span>${windowRequired ? "请选择私聊窗口查看近期生日与纪念日" : events.length ? events.map(event => `${esc(event.label)} · ${event.days === 0 ? "今天" : event.days === 1 ? "明天" : `${event.days} 天后`}`).join("；") : "暂无近期生日与纪念日"}</span></button>
-      </div>`;
-    })();
     const boardBadgeMarkup = (state, label) => `<span class="perception-reading-badge is-${esc(state)}"><i class="perception-dot" aria-hidden="true"></i>${esc(label)}</span>`;
-    const heroMarkup = ({state="off", iconName="circle", title, value="", valueHtml="", detail="", detailHtml="", tag="", attrs="", tone="generic"}) =>
-      `<button type="button" class="perception-hero is-${esc(tone)} is-${esc(state)}" ${attrs}>
-        <span class="perception-hero-icon">${icon(iconName)}</span>
-        <span class="perception-hero-copy"><small>${esc(title)}</small><strong>${valueHtml || esc(value)}</strong>${detail || detailHtml ? `<span>${detailHtml || esc(detail)}</span>` : ""}</span>
-        ${boardBadgeMarkup(state, tag)}
-        <span class="perception-hero-chevron">${icon("chevron-right")}</span>
-      </button>`;
-    const miniMarkup = ({state="off", iconName="circle", title, value="", valueHtml="", detail="", detailHtml="", tag="", attrs=""}) =>
-      `<button type="button" class="perception-mini is-${esc(state)}" ${attrs}>
-        <span class="perception-mini-icon">${icon(iconName)}</span>
-        <span class="perception-mini-copy"><small>${esc(title)}</small><strong>${valueHtml || esc(value)}</strong>${detail || detailHtml ? `<span>${detailHtml || esc(detail)}</span>` : ""}</span>
-        ${boardBadgeMarkup(state, tag)}
-        <span class="perception-mini-chevron" aria-hidden="true">${icon("chevron-right")}</span>
-      </button>`;
-    const itemHero = (item, overrides={}) => heroMarkup({
-      state:item.state, iconName:item.icon, title:item.title, value:item.value,
-      detail:item.detail, tag:item.tag, attrs:channelAttrs(item), ...overrides,
-    });
-    const itemMini = (item, overrides={}) => miniMarkup({
-      state:item.state, iconName:item.icon, title:item.title, value:item.value,
-      detail:item.detail, tag:item.tag, attrs:channelAttrs(item), ...overrides,
-    });
-    const environmentBodyMarkup = () => {
-      const alert = channelById("env-alert");
-      const alertFailed = runtimeState === "error" || (!ready && configurationFailed);
-      const alertMini = alert ? itemMini(alert) : miniMarkup({
-        state: alertFailed ? "pending" : environment.alertsReady ? "ready" : "off",
-        iconName:"triangle-alert", title:"天气预警",
-        value: alertFailed ? "预警读取失败" : environment.alertsReady ? "当前无预警" : "预警状态未配置",
-        detail: weather.state === "available" ? `${weather.provider || "天气来源"} · 已检查` : "天气不可用时不会沿用旧预警",
-        tag: alertFailed ? "读取失败" : environment.alertsReady ? "无预警" : "未配置",
-        attrs:customAttrs(tabPlace, "天气预警", "env-alert"),
-      });
-      const eventSummary = windowRequired
-        ? "请选择私聊窗口"
-        : events.length
-          ? events.map(event => `${event.label} · ${event.days === 0 ? "今天" : event.days === 1 ? "明天" : `${event.days} 天后`}`).join("；")
-          : "暂无近期生日与纪念日";
-      const datesMini = miniMarkup({
-        state: windowRequired ? "pending" : events.length ? "ready" : "off", iconName:"calendar-heart", title:"重要日期",
-        value:eventSummary, detail:windowRequired ? "选择私聊窗口后查看当前对象的生日与纪念日" : "角色档案与私聊资料",
-        tag:windowRequired ? "未选择窗口" : events.length ? `${events.length} 项` : "暂无",
-        attrs:customAttrs("config-environment:perception-detail-important-days", "重要日期", "env-dates"),
-      });
-      const available = weather.state === "available";
-      const temp = available && weather.temperature_c != null ? `${weather.temperature_c}°C` : "—";
-      const weatherBits = [weather.condition || "天气待读取",
-        weather.humidity_pct == null ? "" : `湿度 ${weather.humidity_pct}%`,
-        weather.wind_kph == null ? "" : `风 ${weather.wind_kph} km/h`].filter(Boolean).join(" · ");
-      const weatherItem = channelById("env-weather");
-      const timeHero = heroMarkup({
-        state:"ready", iconName:"clock", title:"日期与历法", tone:"time", tag:calendarView ? "服务端日历" : "本地",
-        valueHtml:`<b data-context-clock-time>--:--:--</b><small class="perception-clock-zone" data-context-clock-zone>${esc(clockZone())}</small>`,
-        detailHtml:`<span data-context-clock-date>日期与历法待读取</span> <i data-context-clock-lunar></i> <em class="perception-clock-tag" data-context-clock-tag hidden></em>${calendarView?.detail ? `<span class="perception-hero-extra">${esc(calendarView.detail)}</span>` : ""}`,
-        attrs:customAttrs(tabCalendar, "日期与历法", calendarView ? "env-calendar" : "env-time"),
-      });
-      const weatherHero = weatherItem ? itemHero(weatherItem, {
-        iconName: available ? weatherIconName(weather.condition) : "cloud",
-        title:"天气实况", value: available ? weatherItem.value : temp, detail: available ? `${weatherBits}${weatherItem.detail ? ` · ${weatherItem.detail}` : ""}` : weatherItem.detail || weatherBits,
-        tone:"weather", tag: weatherItem.tag,
-      }) : "";
-      const location = channelById("env-location");
-      return `<div class="perception-hero-grid is-two">${timeHero}${weatherHero}</div>
-        <div class="perception-mini-grid is-three">${location ? itemMini(location) : ""}${alertMini}${datesMini}</div>`;
-    };
-    const modelBodyMarkup = () => {
-      const rows = boardRows("models");
-      const conversation = rows.find(item => item.id === "model-conversation");
-      const rest = rows.filter(item => item !== conversation);
-      const modelHero = conversation ? itemHero(conversation, {
-        title:"对话模型", tone:"model", value:conversation.value,
-        detail:conversation.detail, tag:conversation.tag,
-      }) : `<div class="perception-board-empty">模型路由暂不可读</div>`;
-      return `<div class="perception-hero-grid is-one">${modelHero}</div>
-        <div class="perception-mini-grid is-three">${rest.map(item => itemMini(item)).join("")}</div>`;
-    };
-    const realityBodyMarkup = () => {
-      const location = channelById("device-location");
-      const health = channelById("device-health");
-      const minis = ["device-screen", "device-phone", "device-camera", "device-mihome"]
-        .map(id => channelById(id)).filter(Boolean).map(item => itemMini(item)).join("");
-      return `<div class="perception-hero-grid is-two">
-        ${location ? itemHero(location, {title:"当前定位", tone:"location"}) : ""}
-        ${health ? heroMarkup({state:healthState, iconName:"heart-pulse", title:"运动健康", value:healthTitleValue,
-          detail:healthTitleDetail, tag:healthTag, attrs:channelAttrs(health), tone:"health"}) : ""}
-      </div><div class="perception-mini-grid is-two">${minis}</div>`;
-    };
-    const externalBodyMarkup = () => {
-      const balance = channelById("ext-balance");
-      const external = channelById("ext-external");
-      let balanceValue = balance?.value || "", balanceDetail = balance?.detail || "", balanceTag = balance?.tag || "";
-      if (balance && balanceObservation) {
-        balanceValue = `${formatBalanceAmount(balanceObservation.amount)} ${balanceObservation.currency_label || "额度"}`;
-        balanceDetail = `${balanceObservation.provider_label || "NewAPI"} · ${balanceObservationIsDraft ? "草稿测试" : "最近查询"}${balanceObservation.observed_at ? ` · ${ageLabel(balanceObservation.observed_at)}` : ""}`;
-        balanceTag = balanceObservationIsDraft ? "草稿测试" : "最近查询";
-      } else if (balance) {
-        const error = balanceTestError || balanceError || balanceStatusError;
-        if (error) { balanceDetail = error; balanceTag = "读取失败"; }
-      }
-      const minis = ["device-recalls", "ext-injection"]
-        .map(id => channelById(id)).filter(Boolean).map(item => itemMini(item)).join("");
-      return `<div class="perception-hero-grid is-two">
-        ${balance ? heroMarkup({state:balance.state, iconName:"wallet-cards", title:"余额感知", value:balanceValue,
-          detail:balanceDetail, tag:balanceTag, attrs:channelAttrs(balance), tone:"balance"}) : ""}
-        ${external ? itemHero(external, {title:"外部资讯", tone:"news"}) : ""}
-      </div><div class="perception-mini-grid is-two">${minis}</div>`;
-    };
-    const boardBodyMarkup = spec => {
-      if (spec.id === "environment") return environmentBodyMarkup();
-      if (spec.id === "models") return modelBodyMarkup();
-      if (spec.id === "devices") return realityBodyMarkup();
-      return externalBodyMarkup();
+    const settingsRow = item => {
+      const clock = item.id === "env-calendar" || item.id === "env-time";
+      const readout = clock
+        ? `<b data-context-clock-time>--:--:--</b> <small data-context-clock-zone>${esc(item.value)}</small><small class="perception-setting-date"><span data-context-clock-date>日期与历法待读取</span> <span data-context-clock-lunar></span> <span data-context-clock-tag hidden></span></small>`
+        : esc(item.value);
+      return `<li><button type="button" class="perception-setting-row is-${esc(item.state)}" ${channelAttrs(item)}>
+        <span class="perception-setting-icon" aria-hidden="true">${icon(item.icon)}</span>
+        <strong>${esc(item.title)}</strong><span class="perception-setting-value">${readout}</span>
+        ${boardBadgeMarkup(item.state, item.tag)}
+        <span class="perception-setting-chevron" aria-hidden="true">${icon("chevron-right")}</span>
+      </button></li>`;
     };
 
     const previewField = (label, value) => `<div class="perception-preview-field"><span>${esc(label)}</span><strong>${esc(value || "—")}</strong></div>`;
@@ -1319,12 +1209,34 @@ window.CompanionPerceptionOverviewPage = (() => {
       itemPreviewMarkup.set("env-alert", previewCard({title:"天气预警", state:alertList.length ? "pending" : "ready",
         tag:alertList.length ? `${alertList.length} 条` : "无预警",
         body:alertList.length ? `<ul class="perception-preview-material-list">${alertList.map(alert => `<li><strong>${esc(alert.title || alert.event_name || "天气预警")}</strong><span>${esc(alert.severity || "级别待核对")}${alert.ends_at ? ` · 至 ${esc(new Date(alert.ends_at).toLocaleString("zh-CN"))}` : ""}</span></li>`).join("")}</ul>` : `<p class="perception-preview-empty">当前无预警。</p>`}));
+      const datesItem = channelById("env-dates");
+      const datesPreviewList = configuredDateItems.length
+        ? `<ul class="perception-preview-material-list is-scroll">${configuredDateItems.map(item => {
+            const countdown = Number.isInteger(item.days_until) ? daysText(item.days_until) : "待换算";
+            const meta = [item.source || "重要日期", item.date_text || item.date || "", countdown].filter(Boolean).join(" · ");
+            return `<li><strong>${esc(item.label)}</strong><span>${esc(meta)}</span></li>`;
+          }).join("")}</ul>`
+        : events.length
+          ? `<ul class="perception-preview-material-list">${events.map(event => `<li><strong>${esc(event.label)}</strong><span>${daysText(event.days)}</span></li>`).join("")}</ul>`
+          : `<p class="perception-preview-empty">尚未配置生日或纪念日；可在角色档案、私聊资料或下方重要日期设置中添加。</p>`;
+      const extraInWindow = configuredDateItems.length && events.length
+        ? events.filter(event => !configuredDateItems.some(item => item.label === event.label && item.days_until === event.days))
+        : [];
+      const extraInWindowMarkup = extraInWindow.length
+        ? `<p class="perception-preview-note">近 ${datesLookahead} 天固定节日：${esc(extraInWindow.map(event => `${event.label}（${daysText(event.days)}）`).join("、"))}</p>`
+        : "";
       itemPreviewMarkup.set("env-dates", previewCard({title:"重要日期",
-        state:windowRequired ? "pending" : events.length ? "ready" : "off",
-        tag:windowRequired ? "未选择窗口" : events.length ? `${events.length} 项` : "暂无",
+        state:datesItem?.state || datesState,
+        tag:datesItem?.tag || datesTag,
         body:windowRequired
           ? `<p class="perception-preview-empty">请先选择当前角色的私聊窗口，再查看该对象的近期生日与纪念日。</p>`
-          : events.length ? `<ul class="perception-preview-material-list">${events.map(event => `<li><strong>${esc(event.label)}</strong><span>${event.days === 0 ? "今天" : event.days === 1 ? "明天" : `${event.days} 天后`}</span></li>`).join("")}</ul>` : `<p class="perception-preview-empty">近期没有生日或纪念日。</p>`}));
+          : previewFields([
+              ["已配置总数", `${configuredDateCount} 项`],
+              ["提前留意窗口", `近 ${datesLookahead} 天`],
+              ["全年下一项", nextUpcomingDate && Number.isInteger(nextUpcomingDate.days_until)
+                ? `${nextUpcomingDate.label}（${daysText(nextUpcomingDate.days_until)}）`
+                : events.length ? `${events[0].label}（${daysText(events[0].days)}）` : "—"],
+            ]) + datesPreviewList + extraInWindowMarkup}));
       if (calendarView) itemPreviewMarkup.set("env-calendar", previewCard({title:"日期与历法", state:"ready", tag:"服务端日历",
         body:previewFields([["今天", calendarView.labels], ["农历/节气/黄历", calendarView.detail],
           ["时区", clockZone()]])}));
@@ -1353,7 +1265,9 @@ window.CompanionPerceptionOverviewPage = (() => {
         note:"健康摘要只作为交流背景，不做医疗判断，也不逐项播报指标。"}));
       const camera = channelById("device-camera");
       if (camera) itemPreviewMarkup.set("device-camera", previewCard({title:"摄像头", state:camera.state, tag:camera.tag,
-        body:previewFields([["最近观察", cameraValue], ["用途", cameraResult.state === "available" ? cameraResult.purpose || "按本轮明确请求" : "只在明确请求时读取单帧"],
+        body:previewFields([["当前状态", cameraValue],
+          ["开关状态", cameraExplicitlyOff ? "已关闭" : "已开启"],
+          ["用途", cameraResult.state === "available" ? cameraResult.purpose || "按本轮明确请求" : "只在明确请求时读取单帧"],
           ["时间", cameraResult.state === "available" ? ageLabel(cameraResult.captured_at) : "暂无已保存结果"]])}));
       const mihome = channelById("device-mihome");
       if (mihome) itemPreviewMarkup.set("device-mihome", previewCard({title:"米家设备", state:mihome.state, tag:mihome.tag,
@@ -1398,42 +1312,60 @@ window.CompanionPerceptionOverviewPage = (() => {
     const syncState = readStates.includes("error") || configurationFailed ? {label:"读取未完成", tone:"warn", icon:"triangle-alert"}
       : readStates.includes("loading") || !ready ? {label:"正在读取实况", tone:"pending", icon:"loader-circle"}
         : ready ? {label:"真实状态已同步", tone:"ready", icon:"check"} : {label:"角色上下文待读取", tone:"pending", icon:"clock"};
+    const standbyCount = percepts.filter(item => item.state === "standby").length;
     const pendingCount = percepts.filter(item => item.state === "pending").length;
-    const offCount = percepts.filter(item => item.state !== "ready" && item.state !== "pending").length;
+    const offCount = percepts.filter(item => item.state === "off").length;
+    const summaryMeta = {
+      standby: {title:"已开待命", empty:"当前没有处于待命状态的感知通道。"},
+      pending: {title:"待处理", empty:"当前没有需要处理的异常或待授权通道。"},
+      off: {title:"未启用", empty:"当前没有已关闭或未绑定的感知通道。"},
+    };
+    const summaryPill = (stateKey, count, label) => `<button type="button" class="perception-summary-pill is-${stateKey}${activeSummaryState === stateKey ? " is-active" : ""}" data-summary-state="${stateKey}" aria-expanded="${activeSummaryState === stateKey ? "true" : "false"}" aria-controls="perception-summary-popover"><i class="perception-dot" aria-hidden="true"></i>${count} ${label}</button>`;
+    const summaryPopoverMarkup = (() => {
+      if (!activeSummaryState || !summaryMeta[activeSummaryState]) return "";
+      const meta = summaryMeta[activeSummaryState];
+      const matched = percepts.filter(item => item.state === activeSummaryState);
+      const listHtml = matched.length
+        ? `<div class="perception-summary-jump-list">${matched.map(item =>
+            `<button type="button" class="perception-summary-jump is-${esc(item.state)}" ${singleAttrs(item.tab, item.title, item.id, item.modelTab)} data-summary-jump="${esc(item.id)}">`
+            + `<span class="perception-summary-jump-icon">${icon(item.icon)}</span>`
+            + `<span class="perception-summary-jump-copy"><strong>${esc(item.title)}</strong><small>${esc(item.value)}</small></span>`
+            + `${boardBadgeMarkup(item.state, item.tag)}`
+            + `</button>`
+          ).join("")}</div>`
+        : `<p class="perception-preview-empty">${esc(meta.empty)}</p>`;
+      return `<section id="perception-summary-popover" class="perception-summary-popover is-${esc(activeSummaryState)}" role="region" aria-label="${esc(meta.title)}通道列表">
+        <header class="perception-summary-popover-head">
+          <strong>${esc(meta.title)}（${matched.length} 项）</strong>
+          <button type="button" class="perception-summary-close" data-summary-close aria-label="收起状态列表">${icon("x")}<span>收起</span></button>
+        </header>
+        ${listHtml}
+      </section>`;
+    })();
     const barMarkup = `<header class="perception-board-bar">
       <div>
-        <span class="perception-kicker">PERCEPTION · 感知态势总览</span>
         <h1>感知仪表盘</h1>
-        <p class="perception-board-sub">按四块能力卡片汇总当前角色的时空环境、模型路由、设备授权与外部来源；每张小卡片都是独立按钮，点击即可在下方查看实时内容与配置。</p>
       </div>
       <div class="perception-board-count">
         <span class="perception-board-sync is-${syncState.tone}">${icon(syncState.icon)}${esc(syncState.label)}</span>
         <b>${percepts.length} 个感知通道 · ${activeCount} 项实况在线</b>
-        <span class="perception-board-summary-pills"><small>${pendingCount} 待处理</small><small>${offCount} 未启用</small></span>
+        <span class="perception-board-summary-pills" role="group" aria-label="按感知状态查看">${summaryPill("standby", standbyCount, "待命")}${summaryPill("pending", pendingCount, "待处理")}${summaryPill("off", offCount, "未启用")}</span>
         <span class="perception-v9-sr">${esc(runtimeState === "error" ? (snapshot?.error || "读取超时") : "")}</span>
         <button type="button" id="perception-status-refresh" class="button small perception-refresh-btn" data-context-refresh>${icon("refresh-cw")}<span>重新读取</span></button>
       </div>
-    </header>`;
-    const boardMarkup = `<section class="perception-board" aria-label="感知态势板">${boardSpecs.map((spec, index) => {
+    </header>${summaryPopoverMarkup}`;
+    const boardMarkup = `<section class="perception-board perception-settings-list" aria-label="感知设置">${boardSpecs.map(spec => {
       const rows = boardRows(spec.id);
-      const live = rows.filter(item => item.state === "ready").length;
-      const count = spec.id === "environment" ? Math.max(rows.length, 4) : Math.max(rows.length, 1);
-      return `<article class="perception-board-card is-${spec.tone}" data-perception-board="${esc(spec.id)}">
-        <header id="perception-board-toggle-${spec.id}" class="perception-board-head"
-          aria-label="${esc(spec.title)}：${count} 个条目，${live} 项实况在线">
-          <span class="perception-board-icon">${icon(spec.icon)}</span>
-          <span class="perception-board-title">
-            <strong><span class="perception-board-index">0${index + 1}</span>${esc(spec.title)}</strong>
-            <small>${live} 项实况在线 · 共 ${count} 项可配置</small>
-          </span>
+      return `<article class="perception-settings-group" data-perception-board="${esc(spec.id)}" aria-labelledby="perception-board-toggle-${spec.id}">
+        <header class="perception-settings-heading">
+          <h2 id="perception-board-toggle-${spec.id}">${esc(spec.title)}</h2>
           <button type="button" class="perception-board-open" ${destinationAttrs(spec.tab, spec.modelTab)} aria-label="打开${esc(spec.title)}分区配置">
-            <span>分区设置</span>${icon("chevron-right")}
+            <span>分区设置</span>
           </button>
         </header>
-        <div class="perception-board-body">${boardBodyMarkup(spec)}</div>
+        <ul>${rows.map(settingsRow).join("")}</ul>
       </article>`;
-    }).join("")}</section>
-    <p class="perception-board-hint">点击任意感知条目卡片，可在下方单独查看该项的当前内容与设置；点击卡片右上角「分区设置」可切换整组配置。</p>`;
+    }).join("")}</section>`;
     root.innerHTML = `${barMarkup}${!selectedWindowRole()?'<p class="memory-notice">未选择私聊窗口；当前显示角色配置，窗口感知与撤回记录需选择当前角色的私聊窗口后查看。</p>':""}${boardMarkup}`;
     syncSelection();
     if (activePreviewItemId) preview(activePreviewItemId);
@@ -1889,10 +1821,27 @@ window.CompanionPerceptionOverviewPage = (() => {
       return;
     }
 
+    const summaryButton = event.target.closest("[data-summary-state]");
+    if (summaryButton) {
+      const nextState = summaryButton.dataset?.summaryState || "";
+      activeSummaryState = activeSummaryState === nextState ? "" : nextState;
+      render({balanceSource:false});
+      return;
+    }
+    if (event.target.closest("[data-summary-close]")) {
+      activeSummaryState = "";
+      render({balanceSource:false});
+      return;
+    }
+
     const gotoButton = event.target.closest("[data-board-goto]");
     if (gotoButton) {
       /* 配置本体由页面下方的分区面板维护。功能板条目只把对应的
          单项面板送到下方，不展开整个分类。 */
+      if (gotoButton.dataset?.summaryJump && activeSummaryState) {
+        activeSummaryState = "";
+        render({balanceSource:false});
+      }
       window.CompanionPerceptionTabs?.activate?.(gotoButton.dataset.boardGoto, {
         focus:true, scroll:true, modelTab:gotoButton.dataset.boardModelTab || "",
         single:gotoButton.dataset.boardSingle === "true",
@@ -1973,7 +1922,7 @@ window.CompanionPerceptionOverviewPage = (() => {
     modelStatus = null; modelState = "loading"; voiceStatus = null; voiceState = "loading";
     imageStatus = null; imageState = "loading"; semanticStatus = null; semanticState = "loading";
     recallStatus = null; recallState = "loading"; mihomeStatus = null; mihomeState = "loading";
-    lastDay = ""; selectedDestination = ""; selectedModelTab = "";
+    lastDay = ""; selectedDestination = ""; selectedModelTab = ""; activeSummaryState = "";
     balanceWorkspace = null; balanceMarkup = "";
     balanceConfig = null; balanceDraft = null; balanceExpanded = false; balanceConfigLoading = false;
     balanceStatus = null; balanceStatusLoading = false; balanceStatusRefreshQueued = false; balanceStatusError = "";

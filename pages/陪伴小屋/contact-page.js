@@ -2221,6 +2221,8 @@ window.CompanionContactPage = (() => {
             "两阶段先规划，决定发送后再写作；规划模型可在模型路由中单独设置。实际费用见运行统计。", {span:true}),
           srcNumber("generation_history_limit", "近期对话轮数", "轮", 0, 64, "同一轮中的分段消息会合并计数，并受上下文字数预算约束。"),
           srcNumber("history_max_chars", "历史字数上限", "字", 0, 8192, ""),
+          srcNumber("planning_history_material_limit", "双阶段规划历史材料", "项", 0, 24, "在近期对话与历史字数预算内保留的材料项数；设为 0 可停用该阶段的历史材料。"),
+          srcNumber("writing_history_material_limit", "双阶段写作历史材料", "项", 0, 24, "在近期对话与历史字数预算内保留的材料项数；设为 0 可停用该阶段的历史材料。"),
         ]},
         {master:srcToggle("enable_llm_proactive_persona_judge", "开口前先自评", "多一次模型调用，按阈值决定这条要不要发。", {master:true}),
           active:judgeOn, fields:[

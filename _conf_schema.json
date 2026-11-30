@@ -33,6 +33,31 @@
       }
     }
   },
+  "qq_pre_reply_reaction": {
+    "description": "QQ 回复前表情",
+    "hint": "NapCat / OneBot v11 确认进入模型回复后，在原消息上贴表情。回复后自动撤销。",
+    "type": "object",
+    "items": {
+      "enabled": {"description": "启用回复前表情", "type": "bool", "default": false},
+      "emoji_id": {"description": "QQ 表情编号", "type": "int", "default": 212},
+      "scope": {
+        "description": "适用回复范围",
+        "type": "string",
+        "options": ["all", "companion"],
+        "default": "all"
+      },
+      "clear_after_reply": {"description": "回复后撤销表情", "type": "bool", "default": true}
+    }
+  },
+  "qzone_credential_watch": {
+    "description": "QQ 空间凭据自动恢复",
+    "hint": "空间已启用时在后台尝试恢复凭据，按连接状态退避。可向同一 QQ 账号下的核心管理员私聊报告状态。",
+    "type": "object",
+    "items": {
+      "enabled": {"description": "启用凭据自动恢复", "type": "bool", "default": false},
+      "notify_admin": {"description": "向核心管理员发送凭据状态", "type": "bool", "default": true}
+    }
+  },
   "storage": {
     "description": "资料存储与清理",
     "hint": "存储位置变更会在重启插件时迁移 V2 资料；清理策略只管理已完成的备份快照。",
@@ -1113,34 +1138,6 @@
       }
     }
   },
-  "private_debounce_semantic": {
-    "description": "私聊语义防抖",
-    "type": "object",
-    "items": {
-      "model_dir": {
-        "description": "本地 ONNX 模型目录",
-        "type": "string",
-        "default": "",
-        "hint": "填写绝对路径。目录需包含 model.onnx 和 tokenizer/tokenizer.json。"
-      },
-      "threshold": {
-        "description": "完整性阈值",
-        "type": "float",
-        "default": 0.8
-      },
-      "maximum_wait_ms": {
-        "description": "未说完时等待（毫秒）",
-        "type": "int",
-        "default": 15000,
-        "hint": "从最近一条消息起算，仍受私聊连续输入的单轮总上限限制。"
-      },
-      "inference_timeout_ms": {
-        "description": "推理超时（毫秒）",
-        "type": "int",
-        "default": 1500
-      }
-    }
-  },
   "legacy": {
     "description": "兼容｜从 V1 迁移数据",
     "hint": "首次从 V1 换到 V2 时用。V1 的数据留在原来的插件数据目录里，这里填它的绝对路径（例如 …/data/plugin_data/astrbot_plugin_private_companion）。留空则按 V2 数据目录的同级目录自动寻找 V1。迁移是只读 V1、单向写入 V2：过程中不会修改或删除 V1 的任何文件，所以可以先试算几遍再决定。实际执行在「陪伴小屋 → 开始使用」的最后一步完成。",
@@ -1183,6 +1180,6 @@
         "default": 1500
       }
     },
-    "hint": "在 AstrBot 的 Python 环境安装 onnxruntime 和 tokenizers，填写模型目录并重载插件，再到陪伴小屋「私聊节奏 · 连续输入」开启本地模型判断。"
+    "hint": "仅在陪伴小屋「私聊节奏 · 连续输入 → 语义补话判断」选择「本地 ONNX 小模型」时需要配置：在 AstrBot 的 Python 环境安装 onnxruntime 和 tokenizers，填写模型目录并重载插件。若选择「复用 Laya 决策模型」，则无需配置此处。"
   }
 }

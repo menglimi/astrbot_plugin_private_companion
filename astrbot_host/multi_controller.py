@@ -35,6 +35,7 @@ from .multi_settings import MultiHostSettings, find_persona_mapping
 from .bootstrap_provider import resolve_bootstrap_provider
 from .group_settings import GroupTarget
 from .native import installed_native_types, native_text_provider
+from .persona_catalog import refresh_persona_mapping_cache
 from .backup_api import guard_restore_startup
 from .storage_location import resolve_data_root, selected_backup_directory
 from .native_extensions import NativeExtensionRegistry, together_execution_binding
@@ -142,12 +143,12 @@ class AstrBotMultiController:
         # Use it as the shared host's read-only bootstrap default so account
         # mapping works without a redundant save on a second configuration
         # screen. An explicitly saved provider still wins.
-        bootstrap = resolve_bootstrap_provider(
-            self.context, getattr(self.native_types, "is_text_provider", None), settings.common.provider_id)
-        if (not settings.common.provider_id and bootstrap.source == "auto"
-                and bootstrap.provider_id):
-            settings = replace(settings, common=replace(
-                settings.common, provider_id=bootstrap.provider_id))
+        if not settings.common.provider_id:
+            bootstrap = resolve_bootstrap_provider(
+                self.context, getattr(self.native_types, "is_text_provider", None), "")
+            if bootstrap.source == "auto" and bootstrap.provider_id:
+                settings = replace(settings, common=replace(
+                    settings.common, provider_id=bootstrap.provider_id))
         shared_root = self.data_root / "installations" / settings.installation_key
         legacy = config.get("staging", {}) if isinstance(config, dict) else {}
         legacy_id = legacy.get("profile_id") if isinstance(legacy, dict) else None
@@ -861,6 +862,7 @@ class AstrBotMultiController:
     async def _probe(self, settings=None, *, include_conversations=True, include_window_personas=True,
                      allow_unavailable_model=False, allow_unavailable_accounts=True):
         settings = settings or self._settings()
+        await refresh_persona_mapping_cache(self.context, (mapping.persona_id for mapping in settings.personas))
         personas = []
         for mapping in settings.personas:
             native = (None if mapping.persona_id == "[%None]" else
@@ -1532,10 +1534,33 @@ class AstrBotMultiController:
         return receipt
 
     async def start(self, *, automatic=False):
+        return await self._start(automatic=automatic)
+
+    async def reconnect_native(self):
+        result = await self._start(reconnect_native=True)
+        if result.failure is not None:
+            return result
+        report = result.unwrap()
+        return Outcome.success({"reconnected": True, "state": report["state"], "report": report})
+
+    async def _start(self, *, automatic=False, reconnect_native=False):
         async with self._lifecycle_lock:
             try:
+                if self._terminated:
+                    raise TaskError("host_terminated", "the shared host is stopping or terminated")
                 if automatic and self._stopped_by_user:
                     return Outcome.failed("host_manually_stopped", "the operator stopped this host")
+                if reconnect_native:
+                    previous = self.session or self.last_session
+                    if previous is None:
+                        raise TaskError("staging_not_initialized", "load the V2 profile before reconnecting")
+                    self._accepting = False
+                    if previous.application.state != "stopped":
+                        report = await previous.close(grace_seconds=0.5)
+                        if report.state != "stopped":
+                            raise TaskError("host_must_stop", "wait for the previous V2 session to stop")
+                    async with self._control_lock:
+                        self.last_session, self.session = previous, None
                 self._stopped_by_user = False
                 if self.session is not None and self.session.application.state == "running":
                     if self._can_hot_refresh_running_session(self.session):
@@ -1613,7 +1638,10 @@ class AstrBotMultiController:
                 return await self._start_initialized_session(session)
             except Exception as error:
                 self._accepting = False
-                return self._failure(error, operation="start")
+                operation = "reconnect_native" if reconnect_native else "start"
+                if reconnect_native and isinstance(error, (TaskError, HostControlError)):
+                    logger.warning("[CompanionV2] V2 执行器重连失败 code=%s", error.code)
+                return self._failure(error, operation=operation)
 
     async def _start_initialized_session(self, session):
         task, model = await asyncio.to_thread(self._startup_generations)
@@ -1621,6 +1649,8 @@ class AstrBotMultiController:
                                      expected_model_generation=model["generation"] if model else 0)
         require(result)
         async with self._control_lock:
+            if self._terminated:
+                raise TaskError("host_terminated", "the shared host is stopping or terminated")
             self._settings()
             if self.session is not session:
                 raise TaskError("host_session_changed", "the initialized host changed before it could resume")
@@ -1749,6 +1779,13 @@ class AstrBotMultiController:
         if special or type(persona_id) is not str:
             return None
         return find_persona_mapping(self.settings.personas, target.bot_id, persona_id)
+
+    def observe_private_window_input(self, event, target):
+        from companion_v2.conversation.native_turns import note_private_window_input
+
+        if self.runtime is not None and event_peer_id(event) != target.account_id:
+            window = (target.platform_id, target.account_id, target.bot_id, event_session_id(event))
+            note_private_window_input(self.runtime, window, self.now())
 
     def claims(self, event):
         from .recalls import is_notice_event
@@ -2073,6 +2110,7 @@ class AstrBotMultiController:
         self._stopped_by_user = True
         self._accepting = False
         async with self._lifecycle_lock:
+            self._stopped_by_user = True
             self._accepting = False
             try:
                 async with self._control_lock:

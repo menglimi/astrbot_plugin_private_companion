@@ -53,3 +53,20 @@ except ImportError:
 
 def has_main_agent_builder() -> bool:
     return callable(build_main_agent)
+
+
+def ensure_dashboard_registration(plugin):
+    """Restore this initialized Star's metadata to the AstrBot dashboard registry."""
+    try:
+        from astrbot.core.star.star import star_map, star_registry
+    except ImportError:
+        return False
+
+    module_path = type(plugin).__module__
+    metadata = star_map.get(module_path)
+    if (metadata is None or not metadata.activated or metadata.module_path != module_path
+            or metadata.star_cls is not plugin or any(item.module_path == module_path for item in star_registry)):
+        return False
+    star_registry.append(metadata)
+    logger.info("[CompanionV2] 已恢复 AstrBot 插件面板注册")
+    return True

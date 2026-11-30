@@ -5,9 +5,11 @@ import unittest
 from unittest.mock import patch
 
 from companion_v2.configuration.registry import FieldRegistry
+from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
 from companion_v2.execution.models import TERMINAL
 from companion_v2.model_gateway.routing import configuration_fields
 from companion_v2.proactive.service import persona_judge_profile, plan_profile
+from companion_v2.proactive.staged_prompts import _compact_materials
 from tests.contact_schedule_support import ContactScheduleFixture
 from tests.proactive_support import ContactFixture
 from tests.test_role_tool_loop import answered
@@ -19,6 +21,17 @@ class TwoStageContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         self.profiles += (plan_profile("primary", max_output_tokens=100),
                           persona_judge_profile("primary", max_output_tokens=100))
         self.registry = FieldRegistry(version="contact-two-stage.v1", fields=configuration_fields(self.profiles))
+
+    def test_small_history_budget_keeps_the_users_latest_exchange(self):
+        from types import SimpleNamespace
+
+        dialogue = PromptMaterial("conversation.private_history", "recent_private_dialogue",
+            '{"messages":[{"role":"user","text":"最近发现一首歌。"},{"role":"assistant","text":"什么风格的？"}]}')
+        contacts = tuple(PromptMaterial("delivery.history", "confirmed_background_message",
+            json.dumps({"text": text}, ensure_ascii=False)) for text in ("刚煮好茶。", "出门前看了眼云。"))
+        base = SimpleNamespace(context=SealedForegroundContext((dialogue, *contacts), (), ()))
+        self.assertEqual(_compact_materials(base, history_count=2), (dialogue, contacts[-1]))
+        self.assertEqual(_compact_materials(base, history_count=0), ())
 
     async def test_plan_then_write_and_switch_back_to_single_call(self):
         app = await self.enabled()
@@ -90,8 +103,8 @@ class TwoStageContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("voice_intent", envelope.original.instruction)
                 return answered('{"decision":"send","decision_confidence":0.9,'
                                 '"angle":"轻松聊书","facts":[],"avoid":[]}')
-            self.assertIn("voice_intent", envelope.original.instruction)
-            self.assertIn("poke_intent", envelope.original.instruction)
+            self.assertIn("voice_intent", envelope.original.user_instruction)
+            self.assertIn("poke_intent", envelope.original.user_instruction)
             return answered('{"text":"想听听你最近读的书。","voice_intent":true,'
                             '"voice_text":"想听听你最近读的书。","poke_intent":true}')
 

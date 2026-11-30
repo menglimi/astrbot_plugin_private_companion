@@ -1,6 +1,7 @@
 """Authorized projections of recorded role life, without executing background work."""
 
 from dataclasses import dataclass
+from datetime import datetime
 import json
 from zoneinfo import ZoneInfo
 
@@ -20,6 +21,7 @@ class LifeMaterial:
     reference: dict
     purpose: str
     payload: str
+    updated_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -29,9 +31,9 @@ class LifeCandidates:
     skipped: int
 
 
-def material(reference, purpose, payload):
+def material(reference, purpose, payload, *, updated_at=None):
     return LifeMaterial(reference, purpose, json.dumps(payload, ensure_ascii=False,
-        sort_keys=True, separators=(",", ":"), allow_nan=False))
+        sort_keys=True, separators=(",", ":"), allow_nan=False), updated_at)
 
 
 class RoleLifeContextReader:
@@ -111,7 +113,7 @@ class RoleLifeContextReader:
                 reading_payload["book_completed"] = True
             payload["reading"] = reading_payload
         return material({"kind": "activity", "activity_id": activity.activity_id,
-            "revision": activity.revision}, "role_life_activity", payload)
+            "revision": activity.revision}, "role_life_activity", payload, updated_at=activity.updated_at)
 
     def _entry(self, key, context, at):
         entry = self.journal.get_for_audience(key, scope=context.scope,
@@ -122,22 +124,26 @@ class RoleLifeContextReader:
         return entry
 
     @staticmethod
-    def _journal(entry, derived=None):
+    def _journal(entry, derived=None, *, excerpt=False):
         draft, key = entry.draft, entry.reference.key
         payload = {"basis": "subjective_" + key.kind.value, "kind": key.kind.value,
             "local_date": key.local_date, "timezone": draft.context.timezone,
             "updated_at": entry.updated_at.isoformat(), "origin": draft.origin.value,
             "form": draft.form, "recall": draft.recall.value if draft.recall else None}
-        if derived is None:
+        if excerpt:
+            payload.update(content_form="excerpt", body=draft.body[:400], afterglow=draft.afterglow[:200])
+        elif derived is None:
             payload.update(content_form="body", body=draft.body, afterglow=draft.afterglow)
         else:
             payload.update(content_form="derived", summary=derived.material.summary,
                 dream_fragments=derived.material.dream_fragments, continuity=derived.material.continuity)
         return material({"kind": "journal", "journal_kind": key.kind.value,
             "local_date": key.local_date, "revision": entry.reference.revision,
-            "derivative_revision": derived.revision if derived else 0}, "role_life_" + key.kind.value, payload)
+            "derivative_revision": derived.revision if derived else 0,
+            **({"excerpt": True} if excerpt else {})}, "role_life_" + key.kind.value, payload,
+            updated_at=entry.updated_at)
 
-    def candidates(self, context, at):
+    def candidates(self, context, at, *, journal_modes=None):
         with self.runtime.read_snapshot():
             self.authorize(context, at)
             owner = self.owner(context)
@@ -198,14 +204,19 @@ class RoleLifeContextReader:
                 except TaskError:
                     skipped += 1
             for head in journals:
+                mode = (journal_modes or {}).get(head.key.kind.value, "auto")
+                if mode == "on_demand":
+                    continue
                 try:
                     entry = self._entry(head.key, context, at)
-                    derived = self.journal.derivatives(head.key, observed_at=at)
-                    options = (self._journal(entry),)
-                    if derived is not None and (derived.material.summary or derived.material.dream_fragments
-                                                or derived.material.continuity):
-                        options = (self._journal(entry, derived),) + options
-                    variants.append(options)
+                    options = [self._journal(entry, excerpt=mode == "excerpt")] if mode != "summary" else []
+                    if mode in ("auto", "summary"):
+                        derived = self.journal.derivatives(head.key, observed_at=at)
+                        if derived is not None and (derived.material.summary or derived.material.dream_fragments
+                                                    or derived.material.continuity):
+                            options.insert(0, self._journal(entry, derived))
+                    if options:
+                        variants.append(tuple(options))
                 except TaskError:
                     skipped += 1
             return LifeCandidates(tuple(variants),
@@ -221,7 +232,7 @@ class RoleLifeContextReader:
         except Exception:
             return bool(DEFAULTS["reading_share_in_group"])
 
-    def public_reading_summaries(self, context, at, *, max_books=4):
+    def public_reading_summaries(self, context, at, *, max_books=4, since=None):
         """Project sanitized, opt-in role-wide reading summaries without exposing private sources or participants."""
         if not self._reading_share_in_group_enabled(context):
             return ()
@@ -232,6 +243,8 @@ class RoleLifeContextReader:
                 return ()
             by_book = {}
             for activity in rows:
+                if since is not None and activity.updated_at < since:
+                    continue
                 source = (activity.reading.source if activity.reading is not None
                           else activity.work.source if activity.work is not None else None)
                 if source is None:
@@ -313,5 +326,5 @@ class RoleLifeContextReader:
                         derived = self.journal.derivatives(key, observed_at=at)
                         if derived is None or derived.revision != reference["derivative_revision"]:
                             raise TaskError("life_context_changed", "original journal summary or fragments changed")
-                    result.append(self._journal(entry, derived))
+                    result.append(self._journal(entry, derived, excerpt=reference.get("excerpt", False)))
             return tuple(result)

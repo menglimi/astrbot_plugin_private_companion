@@ -83,7 +83,9 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
     async def test_original_qq_sticker_is_sent_after_primary_and_usage_tracks_real_return(self):
         event, message = await self.prepare()
         self.assertFalse(event.get_extra("enable_streaming"))
-        self.assertIn("<pc_reaction_expression>", self.request.system_prompt)
+        self.assertNotIn("<pc_reaction_expression>", self.request.system_prompt)
+        self.assertIn("<pc_reaction_expression>",
+                      event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_turn_notes"]["reactions"])
         retrieval_started_after = []
         search_native = self.semantic.reactions.search_native
 

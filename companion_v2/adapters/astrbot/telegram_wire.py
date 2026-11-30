@@ -2,6 +2,7 @@
 
 import asyncio
 from functools import partial
+import logging
 
 from astrbot.core.message.components import ActionRow, At, Face, File, Image, Plain, Record, Reply, Video
 from astrbot.core.utils.media_utils import convert_audio_format
@@ -9,18 +10,29 @@ from astrbot.core.utils.media_utils import convert_audio_format
 from .telegram_logging import redact_telegram_token
 
 
-class _TelegramVoice(Record):
+logger = logging.getLogger(__name__)
+
+
+class TelegramVoice(Record):
+    """Telegram shows a voice message only for OGG/Opus; AstrBot's Record always resolves to WAV."""
+
     async def convert_to_file_path(self):
         # AstrBot's Record resolves every source to WAV, including encoded input.
         wav = await super().convert_to_file_path()
-        return await convert_audio_format(wav, output_format="ogg")
+        try:
+            return await convert_audio_format(wav, output_format="ogg")
+        except Exception as error:
+            # Without Opus the recording still goes out, as AstrBot sent it before: a WAV file.
+            logger.warning("[CompanionV2] Telegram 语音转 OGG 失败，改发原录音 error_type=%s",
+                           type(error).__name__)
+            return wav
 
 
 def telegram_component(part):
     if isinstance(part, Face):
         return Plain(text=f"[QQ表情 {part.id}]")
-    if isinstance(part, Record):
-        return _TelegramVoice(file=part.file, url=part.url, path=part.path, text=part.text)
+    if isinstance(part, Record) and not isinstance(part, TelegramVoice):
+        return TelegramVoice(file=part.file, url=part.url, path=part.path, text=part.text)
     return part
 
 

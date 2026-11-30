@@ -27,6 +27,7 @@ DEFAULTS = {
     "planning_prompt": "",
     "planning_annual_calendars": "",
     "planning_weather_enabled": False,
+    "planning_outfit_prompt_enabled": False,
     "planning_weather_location": "",
     "planning_weather_max_age_minutes": WEATHER_MAX_AGE_MINUTES,
 }

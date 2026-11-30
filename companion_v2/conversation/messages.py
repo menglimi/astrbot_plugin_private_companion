@@ -29,7 +29,8 @@ from .foreground import (
 )
 from .date_context import ALMANAC_INSTRUCTION, CALENDAR_INSTRUCTION, project_local_date
 from .busy_gate import BUSY_DELAY_INSTRUCTION
-from .perception_settings import validate as validate_perception_settings, validate_snapshot as validate_perception_snapshot
+from .perception_settings import (DEFAULTS as PERCEPTION_DEFAULTS, life_context_options, sent_history_options,
+    validate_snapshot as validate_perception_snapshot)
 from .reply_settings import validate as validate_reply_settings
 from .models import InboundConversationEvent
 from . import debounce_log
@@ -848,8 +849,10 @@ class ConversationMessages:
                 saved["relationship_profile"] = relationship_profile_snapshot
             if self.reply_settings is not None:
                 saved["reply_settings"] = self.reply_settings.capture(context, self.tasks.now())
+            perception_values = PERCEPTION_DEFAULTS
             if context.scope.kind is ScopeKind.PRIVATE and self.perception_settings is not None:
                 perception = self.perception_settings.capture(context, self.tasks.now())
+                perception_values = {**PERCEPTION_DEFAULTS, **perception["settings"]}
                 annual_calendars = ""
                 if self.role_state_context is not None:
                     state_settings, _ = self.role_state_context.service.settings(context)
@@ -881,7 +884,8 @@ class ConversationMessages:
                 references = tuple(source_from_document(json.loads(item["event_json"])["source"]) for item in inputs)
                 saved["memory_context"] = self.memory_context.capture(context, batch_id, references, deadline_at)
             if private and self.life_context is not None:
-                saved["life_context"] = self.life_context.capture(context, self.tasks.now())
+                saved["life_context"] = self.life_context.capture(
+                    context, self.tasks.now(), **life_context_options(perception_values))
             if private and self.role_growth_context is not None:
                 saved["role_growth"] = self.role_growth_context.capture(context, self.tasks.now())
             if private and self.role_self_review_context is not None:
@@ -894,7 +898,9 @@ class ConversationMessages:
             if private and self.open_items_context is not None:
                 saved["open_items"] = self.open_items_context.capture(context, self.tasks.now())
             if private and self.background_history is not None:
-                saved["background_history"] = self.background_history.capture(context, self.tasks.now())
+                history_at = self.tasks.now()
+                saved["background_history"] = self.background_history.capture(
+                    context, history_at, **sent_history_options(perception_values, history_at))
             flow_row = self.runtime.read_one(
                 "SELECT * FROM conversation_flows WHERE batch_id = ?", (batch_id,))
             if flow_row is not None and flow_row["reason"] == "busy_delay":

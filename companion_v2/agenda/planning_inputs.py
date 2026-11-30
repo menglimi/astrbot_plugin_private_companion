@@ -78,11 +78,15 @@ def planning_calendar_context(at, end, zone, annual_calendars=(), *, holiday_ena
              "years": sorted(item.year for item in annual_calendars), "days": days, "partial": partial}}
 
 
-def _role_state_summary(app, context, at):
+def _role_state_summary(app, context, at, *, role_global=False):
     service = getattr(app, "role_state", None)
     if service is None:
         return None
     try:
+        if role_global:
+            record = service.records.get(context, "current")
+            if service.records.storage(context) != "role" or record.get("sources"):
+                return None
         state = service.read(context, at=at)
     except Exception:
         return None
@@ -420,13 +424,13 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         if used_chars + size <= MATERIAL_CHARS:
             material["sleep_schedule"] = sleep_schedule
             used_chars += size
-    role_state = _role_state_summary(app, context, at)
+    role_state = _role_state_summary(app, context, at, role_global=role_global)
     if role_state is not None:
         size = len(json.dumps(role_state, ensure_ascii=False, separators=(",", ":")))
         if used_chars + size <= MATERIAL_CHARS:
             material["role_state"] = role_state
             used_chars += size
-    recent_life = _recent_life_summary(app, context, at)
+    recent_life = None if role_global else _recent_life_summary(app, context, at)
     if recent_life is not None:
         size = len(json.dumps(recent_life, ensure_ascii=False, separators=(",", ":")))
         if used_chars + size <= MATERIAL_CHARS:

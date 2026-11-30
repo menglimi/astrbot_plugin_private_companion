@@ -18,7 +18,9 @@ This guard is the execution-time safety net for both shapes:
 * every requested-but-undeclared name is reported once per turn with the tool
   name, a summary of what this request really declares, and the turn's identity;
 * the round always keeps a matching tool result, so the loop can continue on the
-  host's normal "no such tool" path instead of dying on an unpaired call.
+  host's normal "no such tool" path instead of dying on an unpaired call;
+* Local isolation refusals add an explicit execution status to the model's
+  tool result while keeping the host's original reason.
 
 It never removes a call, never rewrites an argument and never answers on the
 user's behalf: the plugin cannot make an undeclared tool executable, only make
@@ -42,6 +44,15 @@ HANDLE_FUNCTION_TOOLS = "_handle_function_tools"
 COMPANION_TOOL_PREFIX = "companion_v2_"
 # Enough names to recognise the manifest in a log line, few enough to stay one line.
 SUMMARY_LIMIT = 12
+_LOCAL_EXECUTION_OPERATIONS = {
+    "astrbot_execute_shell": "Shell execution",
+    "astrbot_execute_python": "Python execution",
+    "astrbot_shell_session": "Shell session management",
+}
+_LOCAL_ISOLATION_FEEDBACK = (
+    "AstrBot 因本地隔离不可用拦截了本次工具调用，操作未执行。"
+    "请如实告诉用户本次操作失败及被拦截的原因。"
+)
 
 
 def mark_managed_turn(event, *, channel: str, event_ref: str) -> dict:
@@ -237,6 +248,31 @@ def observe_round(event, state, request, response):
     return _RoundGap(event, state, requests, declared)
 
 
+def _clarify_local_isolation_block(blocks, request, response) -> None:
+    """Put the execution status where the model reads the host's result."""
+    names = getattr(response, "tools_call_name", None) or ()
+    if not any(name in _LOCAL_EXECUTION_OPERATIONS for name in names):
+        return
+    declared = declared_tool_names(request) or ()
+    identifiers = getattr(response, "tools_call_ids", None) or ()
+    operations = {
+        call_id: _LOCAL_EXECUTION_OPERATIONS[name]
+        for name, call_id in zip(names, identifiers)
+        if name in _LOCAL_EXECUTION_OPERATIONS and name in declared and call_id
+    }
+    for block in blocks or ():
+        operation = operations.get(block.tool_call_id)
+        content = block.content
+        if (
+            operation and isinstance(content, str)
+            and content.startswith(
+                f"error: Local isolation unavailable. {operation} was blocked."
+            )
+            and not content.endswith(_LOCAL_ISOLATION_FEEDBACK)
+        ):
+            block.content = f"{content.rstrip()}\n\n{_LOCAL_ISOLATION_FEEDBACK}"
+
+
 def install_core_reply_tool_guard(event, run_context):
     """Watch this turn's tool rounds from the host's own dispatch point.
 
@@ -264,9 +300,10 @@ def install_core_reply_tool_guard(event, run_context):
                  "wrapper": None, "restored": False}
 
         async def guarded_tools(*args, **kwargs):
+            request = _argument(args, kwargs, "req", 0)
+            response = _argument(args, kwargs, "llm_response", 1)
             try:
-                gap = observe_round(event, state, _argument(args, kwargs, "req", 0),
-                                    _argument(args, kwargs, "llm_response", 1))
+                gap = observe_round(event, state, request, response)
             except Exception as error:
                 # A detector that raises must never cost the round AstrBot is
                 # already executing; report it and behave as if not installed.
@@ -276,13 +313,22 @@ def install_core_reply_tool_guard(event, run_context):
             carried = False
             try:
                 async for item in original(*args, **kwargs):
-                    if gap is not None and getattr(item, "kind", None) == "tool_call_result_blocks":
+                    if getattr(item, "kind", None) == "tool_call_result_blocks":
                         carried = True
                         try:
-                            gap.fill(item.tool_call_result_blocks)
+                            if gap is not None:
+                                gap.fill(item.tool_call_result_blocks)
                         except Exception as error:
                             logger.warning(
                                 "[CompanionV2] 工具结果补齐失败 reason=shape_changed error_type=%s",
+                                type(error).__name__)
+                        try:
+                            _clarify_local_isolation_block(
+                                item.tool_call_result_blocks, request, response,
+                            )
+                        except Exception as error:
+                            logger.warning(
+                                "[CompanionV2] 工具拒绝反馈整理失败 error_type=%s",
                                 type(error).__name__)
                     yield item
             except (GeneratorExit, asyncio.CancelledError):

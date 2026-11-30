@@ -229,7 +229,7 @@ test("overview shows the requested context, live routes, authorized devices and 
   assert.match(page.root.innerHTML, /model-live/);
   assert.match(page.root.innerHTML, /Provider provider-main · 备用 model-safe/);
   for (const model of ["model-live", "tts-live", "image-live", "vision-live"])
-    assert.match(page.root.innerHTML, new RegExp(`<strong>${model}</strong>`));
+    assert.match(page.root.innerHTML, new RegExp('<span class="perception-setting-value">' + model + '</span>'));
   assert.match(page.root.innerHTML, /image-live/);
   assert.match(page.root.innerHTML, /中文 · 已就绪/);
   assert.match(page.root.innerHTML, /Image 扩展 · image-live · 已就绪/);
@@ -258,8 +258,8 @@ test("overview shows the requested context, live routes, authorized devices and 
   assert.match(page.root.innerHTML, /data-context-clock-time/);
   assert.match(page.root.innerHTML, /data-context-clock-date/);
   assert.doesNotMatch(page.root.innerHTML, /perception-group|perception-stream-container|perception-stream-details|perception-board-config/);
-  assert.equal((page.root.innerHTML.match(/class="perception-board-card/g) || []).length, 4);
-  for (const item of ["所在地", "天气实况", "天气预警", "余额感知", "核心管理员对话", "语音模型", "生图模型",
+  assert.equal((page.root.innerHTML.match(/class="perception-settings-group/g) || []).length, 4);
+  for (const item of ["所在地", "天气实况", "天气预警", "余额感知", "对话模型", "语音模型", "生图模型",
     "视觉模型", "外部资讯", "当前定位", "识屏", "摄像头", "撤回记录", "运动健康", "语音模型",
     "米家设备", "其他注入"]) {
     assert.match(page.root.innerHTML, new RegExp(item));
@@ -310,7 +310,7 @@ test("image card shows the configured preferred model instead of the native owne
   await new Promise(resolve => setImmediate(resolve));
 
   for (const model of ["model-live", "tts-live", "gpt-image-2", "vision-live"])
-    assert.match(page.root.innerHTML, new RegExp(`<strong>${model}</strong>`));
+    assert.match(page.root.innerHTML, new RegExp('<span class="perception-setting-value">' + model + '</span>'));
   assert.match(page.root.innerHTML, /备选在线 API · 首选/);
   assert.doesNotMatch(page.root.innerHTML, /image\.native/);
   page.page.unmount();
@@ -392,7 +392,7 @@ test("configured balance is read through the model balance route and failed read
   const page=harness({balanceConfigured:true});
   page.page.mount(page.root);
   await new Promise(resolve=>setImmediate(resolve));
-  assert.match(page.root.innerHTML,/class="perception-hero is-balance is-ready" id="perception-channel-ext-balance"/);
+  assert.match(page.root.innerHTML,/class="perception-setting-row is-ready" id="perception-channel-ext-balance"/);
   assert.match(page.root.innerHTML,/123\.45 额度/);
   assert.ok(page.requested.includes("/astrbot_plugin_private_companion/model/balance"));
   assert.equal(page.bridgeRequests.some(([method,route])=>method==="POST"&&route==="host-options/balance/test"),false,
@@ -731,9 +731,6 @@ test("failed reads clear stale results, name the failed settings and recover on 
 });
 
 test("perception board enumerates real perception items and keeps every count consistent", async () => {
-  // 态势板把"真实能感知到的内容"逐条铺成一行；state=ready 即实况在线。
-  // 校验口径一致：每条通道只有一个出口、卡片读数之和＝页头读数，
-  // 且态势板与下方明细列表沿用同一份 percepts（不存在两边各喊一个数）。
   const page = harness({mihomeEnabled:false,otherInjections:[],recallEnabled:false,recallEntries:[]});
   page.page.mount(page.root);
   await new Promise(resolve => setImmediate(resolve));
@@ -747,16 +744,17 @@ test("perception board enumerates real perception items and keeps every count co
   const total = Number(headline[1]), live = Number(headline[2]);
   assert.ok(total >= 1 && live <= total, "实况在线数不应多于通道总数");
 
-  const heads = [...html.matchAll(/aria-label="([^"]*)：(\d+) 个条目，(\d+) 项实况在线/g)];
-  assert.equal(heads.length, 4, "四张卡都要各自给出条目数");
-  assert.ok(heads.every(match => Number(match[2]) >= 1), "每张功能板至少展示一个真实条目");
+  const rows = [...html.matchAll(/class="perception-setting-row is-(\w+)" id="perception-channel-([^"]+)"/g)];
+  assert.equal(rows.length, total);
+  assert.equal(rows.filter(row => row[1] === "ready").length, live);
+  assert.equal(new Set(rows.map(row => row[2])).size, total);
 
   assert.doesNotMatch(html, /data-perception-toggle|data-balance-toggle|perception-stream-container|perception-group/);
-  assert.equal((html.match(/class="perception-board-card/g) || []).length, 4);
+  assert.equal((html.match(/class="perception-settings-group/g) || []).length, 4);
   page.page.unmount();
 });
 
-test("perception dashboard uses theme tokens, clear clickable cards and no hardcoded v9 paper skin", async () => {
+test("perception dashboard uses theme tokens and flat, individually clickable settings", async () => {
   const page = harness();
   page.page.mount(page.root);
   await new Promise(resolve => setImmediate(resolve));
@@ -764,13 +762,10 @@ test("perception dashboard uses theme tokens, clear clickable cards and no hardc
   const html = page.root.innerHTML;
   assert.doesNotMatch(html, /perception-v9-page|perception-v9-hub|四象素面/);
   assert.match(html, /class="perception-board-bar"/);
-  assert.match(html, /class="perception-board"/);
-  assert.equal((html.match(/class="perception-board-open"/g) || []).length, 4,
-    "四个分区卡片头部都应提供明确的「分区设置」按钮");
-  assert.ok((html.match(/class="perception-hero /g) || []).length >= 5,
-    "主读数应以独立可点击卡片展示");
-  assert.ok((html.match(/class="perception-mini /g) || []).length >= 6,
-    "次级感知条目应以带边框与箭头的独立按钮展示");
+  assert.match(html, /class="perception-board perception-settings-list"/);
+  assert.equal((html.match(/class="perception-board-open"/g) || []).length, 4);
+  assert.match(html, /<li><button type="button" class="perception-setting-row /);
+  assert.doesNotMatch(html, /class="perception-(?:board-card|hero|mini)\b/);
   assert.doesNotMatch(styles, /--pv9-paper|--pv9-ink|#EFECE4/);
   page.page.unmount();
 });
@@ -984,5 +979,153 @@ test("overview shows parallel web exploration alongside AI daily RSS without con
   assert.match(page.root.innerHTML, /AI 日报已装配/);
   assert.match(page.root.innerHTML, /已并行开启网络探索/);
   assert.match(page.page.preview("ext-external"), /并行启用 · AstrBot 网页搜索 · 已记 2 条笔记/);
+  page.page.unmount();
+});
+
+test("four-state model classifies camera, screen, recalls, and mihome accurately without false pending or off", async () => {
+  const page = harness({recallEnabled:true, recallEntries:[]});
+  // Override runtime to test: camera disabled, screen empty, recalls enabled+0.
+  page.runtime.camera = {state:"disabled", reason:"camera_disabled", enabled:false};
+  page.runtime.screen = {state:"empty"};
+  // Override extensions bridge to return 0 mapped MiHome devices while enabled.
+  const origBridge = page.product.bridgeNow;
+  page.product.bridgeNow = () => {
+    const b = origBridge();
+    return {
+      ...b,
+      apiGet: async (route, query) => {
+        if (route === "extensions") {
+          return {extensions:{reality:{settings:{enabled:true,mihome:{enabled:true}},management:{mihome:{
+            tool_settings:{enable_readonly_tool:true},snapshot_at:"2026-10-01 17:55",devices:[]}}}}};
+        }
+        return b.apiGet(route, query);
+      },
+    };
+  };
+  page.page.mount(page.root);
+  await new Promise(resolve => setImmediate(resolve));
+
+  const html = page.root.innerHTML;
+  const card = id => html.match(new RegExp(`<button[^>]*id="perception-channel-${id}"[\\s\\S]*?<\\/button>`))?.[0] || "";
+  assert.match(card("device-camera"), /is-off/);
+  assert.match(card("device-camera"), /已关闭/);
+  assert.doesNotMatch(card("device-camera"), /is-pending/);
+
+  assert.match(card("device-screen"), /is-standby/);
+  assert.match(card("device-screen"), /已就绪·暂无解读/);
+
+  assert.match(card("device-recalls"), /is-standby/);
+  assert.match(card("device-recalls"), /已开启·暂无撤回/);
+  assert.doesNotMatch(card("device-recalls"), /is-off/);
+
+  assert.match(card("device-mihome"), /is-standby/);
+  assert.match(card("device-mihome"), /已开启·未映射设备/);
+  assert.doesNotMatch(card("device-mihome"), /is-pending/);
+
+  // Now switch camera to enabled + awaiting request -> standby (not pending).
+  page.runtime.camera = {state:"ready", reason:"no_recent_observation", enabled:true};
+  await page.page.refresh();
+  const cameraStandby = page.root.innerHTML.match(/<button[^>]*id="perception-channel-device-camera"[\s\S]*?<\/button>/)?.[0] || "";
+  assert.match(cameraStandby, /is-standby/);
+  assert.match(cameraStandby, /已开启·待命/);
+
+  // Camera missing consent -> pending.
+  page.runtime.camera = {state:"blocked", reason:"camera_consent_missing", enabled:true};
+  await page.page.refresh();
+  const cameraPending = page.root.innerHTML.match(/<button[^>]*id="perception-channel-device-camera"[\s\S]*?<\/button>/)?.[0] || "";
+  assert.match(cameraPending, /is-pending/);
+  assert.match(cameraPending, /需授权/);
+  assert.match(cameraPending, /等待此私聊授权/);
+  page.page.unmount();
+});
+
+test("top summary pills open a compact popover and jump directly to matching perception items", async () => {
+  const page = harness({recallEnabled:true, recallEntries:[]});
+  page.runtime.screen = {state:"empty"};
+  page.runtime.camera = {state:"disabled", reason:"camera_disabled", enabled:false};
+  page.page.mount(page.root);
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.match(page.root.innerHTML, /data-summary-state="standby"/);
+  assert.match(page.root.innerHTML, /data-summary-state="pending"/);
+  assert.match(page.root.innerHTML, /data-summary-state="off"/);
+  assert.doesNotMatch(page.root.innerHTML, /id="perception-summary-popover"/);
+
+  const click = (selector, dataset) => page.root.handlers.click({target:{closest(value) {
+    return value === selector ? {dataset} : null;
+  }}});
+
+  // Click standby pill -> opens popover listing screen & recalls.
+  click("[data-summary-state]", {summaryState:"standby"});
+  assert.match(page.root.innerHTML, /id="perception-summary-popover"/);
+  assert.match(page.root.innerHTML, /已开待命/);
+  assert.match(page.root.innerHTML, /data-summary-jump="device-screen"/);
+  assert.match(page.root.innerHTML, /data-summary-jump="device-recalls"/);
+
+  // Clicking jump activates the target item and closes the popover.
+  click("[data-board-goto]", {
+    boardGoto:"config-device:perception-detail-screen",
+    boardSingle:"true",
+    perceptionItem:"device-screen",
+    itemTitle:"识屏",
+    summaryJump:"device-screen",
+  });
+  assert.doesNotMatch(page.root.innerHTML, /id="perception-summary-popover"/);
+  assert.equal(page.tabActivations.at(-1)[1].itemId, "device-screen");
+
+  // Open off pill and close with close button.
+  click("[data-summary-state]", {summaryState:"off"});
+  assert.match(page.root.innerHTML, /data-summary-jump="device-camera"/);
+  click("[data-summary-close]", {});
+  assert.doesNotMatch(page.root.innerHTML, /id="perception-summary-popover"/);
+  page.page.unmount();
+});
+
+test("important dates card distinguishes year-round configured dates from unconfigured empty state", async () => {
+  const page = harness({contactDates:[], contactLookaheadDays:7});
+  page.page.mount(page.root);
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Configured dates exist outside the 7-day lookahead window -> standby + countdown, never off.
+  page.emit({
+    ...page.snapshot,
+    contact: {
+      ...page.snapshot.contact,
+      dates: "[]",
+      lookaheadDays: 7,
+      lookahead_days: 7,
+      configured_count: 2,
+      configured_items: [
+        {label:"角色生日", date_text:"11月15日", source:"角色档案", days_until:45, calendar:"gregorian"},
+        {label:"相识纪念日", date_text:"12月20日", source:"自定义重要日期", days_until:80, calendar:"gregorian"},
+      ],
+      next_upcoming: {label:"角色生日", date_text:"11月15日", source:"角色档案", days_until:45, calendar:"gregorian"},
+    },
+  });
+  const datesCard = page.root.innerHTML.match(/<button[^>]*id="perception-channel-env-dates"[\s\S]*?<\/button>/)?.[0] || "";
+  assert.match(datesCard, /is-standby/);
+  assert.match(datesCard, /已配置 2 项/);
+  assert.match(datesCard, /近 7 天无节日 · 下一项：角色生日（45 天后）/);
+  const datesPreview = page.page.preview("env-dates");
+  assert.match(datesPreview, /角色生日/);
+  assert.match(datesPreview, /相识纪念日/);
+  assert.match(datesPreview, /角色档案 · 11月15日 · 45 天后/);
+
+  // Truly zero configured dates -> off + 未配置.
+  page.emit({
+    ...page.snapshot,
+    contact: {
+      ...page.snapshot.contact,
+      dates: "[]",
+      lookaheadDays: 7,
+      lookahead_days: 7,
+      configured_count: 0,
+      configured_items: [],
+      next_upcoming: null,
+    },
+  });
+  const emptyCard = page.root.innerHTML.match(/<button[^>]*id="perception-channel-env-dates"[\s\S]*?<\/button>/)?.[0] || "";
+  assert.match(emptyCard, /is-off/);
+  assert.match(emptyCard, /未配置/);
   page.page.unmount();
 });

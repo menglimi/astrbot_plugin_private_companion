@@ -9,10 +9,10 @@ from zoneinfo import ZoneInfo
 from companion_v2.execution.models import encode_prompt
 from companion_v2.conversation.foreground import BackgroundPromptTrigger, PromptMaterial, PromptRequest, SealedForegroundContext
 from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDefinition,
-    TaskError, TaskRegistration, TaskResult, TaskSpec, digest, encode, require)
+    TaskError, TaskRegistration, TaskResult, TaskSpec, digest, encode, require, stamp)
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.service import outcome
-from companion_v2.foundation.refs import OperationRef, VersionRef
+from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.interventions import (CALENDAR_INTERVENTION,
     REST_WAKE_INTERVENTION, require_capability)
 from companion_v2.model_gateway.models import ModelTaskProfile
@@ -365,6 +365,15 @@ class CalendarPlanning:
         mode_note = MODE_INSTRUCTIONS.get(job["mode"], "")
         prompt_instruction = (INTERVENTION_INSTRUCTION if job.get("intervention")
                               else INSTRUCTION + ("\n" + mode_note if mode_note else ""))
+        outfit = None
+        if (job["mode"] == "daily" and context.scope.kind is ScopeKind.PRIVATE
+                and job["settings"].get("planning_outfit_prompt_enabled")):
+            outfit = {}
+            prompt_instruction += (
+                '\n在本次 daily JSON 的顶层同时给出 outfit_prompt。结合已提供的当日角色日程、有效天气和人物设定，'
+                '用一小段可直接给绘画模型使用的中文写一套衣着，包含颜色、衣料和必要配件。'
+                '写一套能在今天复用的穿搭，限服装与配件。信息不足时按角色平常的风格搭配。'
+            )
         if ":review:" in job["slot"]:
             prompt_instruction += ("\n当前是新时段对剩余一天的重新观察：按 now 之后的最新日历与角色状态重新考虑，"
                 "跳过已经过去的时段和已存在安排，不补写旧请求、不补造完成记录。")
@@ -383,13 +392,25 @@ class CalendarPlanning:
         try:
             if completion.draft is None:
                 raise TaskError("planning_output_invalid", "planning needs a complete result")
-            items, rejected = parse_output(completion.draft.text, job)
+            items, rejected = parse_output(completion.draft.text, job, outfit=outfit)
             await self.guard(context, job["instruction"])
             receipts = []
             replaced = 0
-            with self.runtime.transaction():
+            with self.runtime.transaction() as connection:
                 run.validate()
                 run.begin_effect()
+                if outfit:
+                    day = job["at"].astimezone(ZoneInfo(job["settings"]["planning_timezone"])).date().isoformat()
+                    connection.execute(
+                        "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+                        "WHERE (CASE WHEN json_valid(runtime_metadata.value) "
+                        "THEN json_extract(runtime_metadata.value, '$.planned_at') END) IS NULL "
+                        "OR json_extract(runtime_metadata.value, '$.planned_at') <= "
+                        "json_extract(excluded.value, '$.planned_at')",
+                        (self._outfit_key(context, role_global=job["role_global"]),
+                         encode({"local_date": day, "planned_at": stamp(job["at"]), **outfit})),
+                    )
                 if job.get("intervention"):
                     for index, change in enumerate(items):
                         if change["action"] == "create":
@@ -516,6 +537,30 @@ class CalendarPlanning:
                 if code in ("supervisor_fenced", "supervisor_generation_conflict"):
                     raise
                 self._set_result(context, {"state": "blocked", "code": code})
+
+    def _outfit_key(self, context, *, role_global=False):
+        if role_global:
+            return "calendar.role-outfit-prompt.v1:" + self.app.calendar.records.role_key(context)
+        return "calendar.outfit-prompt.v1:" + context.key
+
+    def today_outfit(self, context, at):
+        if context.scope.kind is not ScopeKind.PRIVATE:
+            return None
+        values, _ = self.app.role_state.settings(context)
+        if not values["planning_outfit_prompt_enabled"]:
+            return None
+        day = at.astimezone(ZoneInfo(values["planning_timezone"])).date().isoformat()
+        keys = (self._outfit_key(context), self._outfit_key(context, role_global=True))
+        rows = self.runtime.read_all(
+            """SELECT json_extract(value, '$.prompt') AS prompt FROM runtime_metadata
+            WHERE key IN (?, ?) AND json_valid(value)
+              AND json_extract(value, '$.local_date') = ?
+              AND json_extract(value, '$.planned_at') <= ?
+              AND json_type(value, '$.prompt') = 'text'
+            ORDER BY json_extract(value, '$.planned_at') DESC, key = ? DESC LIMIT 1""",
+            (*keys, day, stamp(at), keys[0]),
+        )
+        return {"local_date": day, "prompt": rows[0]["prompt"]} if rows else None
 
     def status(self, context):
         settings = self.app.role_state.settings(context)[0]

@@ -275,7 +275,7 @@ class ReactionSysHashStabilityTests(unittest.TestCase):
         inject_core_turn_notes(event, req)
         run_context = NS(messages=[
             Message(role="system", content=req.system_prompt),
-            Message(role="user", content="哈哈"),
+            Message(role="user", content="哈哈\n" + "\n".join(part.text for part in req.extra_user_content_parts)),
         ])
         finalize_core_reply_media_prompt(event, run_context)
         system_content = run_context.messages[0].content
@@ -297,10 +297,13 @@ class ReactionSysHashStabilityTests(unittest.TestCase):
                 self.assertEqual(sys_on.count(REACTION_INSTRUCTION), 1)
                 self.assertIn("本轮图库表情可用", notes_on)
                 self.assertIn("本轮不使用图库表情", notes_off)
+                self.assertIn("<pc_reaction_expression>", notes_on)
+                self.assertNotIn("<pc_reaction_expression>", notes_off)
+                self.assertNotIn("<pc_reaction_expression>", sys_off)
                 self.assertTrue(diag_on["reaction_enabled"])
                 self.assertTrue(diag_on["reaction_prompt_present"])
                 self.assertFalse(diag_off["reaction_enabled"])
-                self.assertTrue(diag_off["reaction_prompt_present"])
+                self.assertFalse(diag_off["reaction_prompt_present"])
 
     def test_reaction_incapable_window_omits_reaction_prompt_and_turn_note(self):
         sys_text, _, notes, diag = self._run_turn(capable=False, enabled=False, voice_policy=None)

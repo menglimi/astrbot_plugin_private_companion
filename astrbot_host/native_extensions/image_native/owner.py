@@ -118,10 +118,14 @@ class NativeImageOwner:
     def _accept(self, operation: dict, result: BackendResult) -> dict:
         if not isinstance(result, BackendResult):
             raise NativeImageError("backend_result_invalid")
+        receipt = dict(result.receipt)
+        if "generation_prompt" in operation["receipt"]:
+            receipt.setdefault("generation_prompt", operation["receipt"]["generation_prompt"])
         if result.images:
-            return self.store.complete(operation["scope"], operation["id"], tuple(result.images), dict(result.receipt))
+            return self.store.complete(operation["scope"], operation["id"], tuple(result.images), receipt)
         if result.locator:
-            return self.store.state(operation["scope"], operation["id"], "pending", locator=dict(result.locator), receipt=dict(result.receipt))
+            return self.store.state(operation["scope"], operation["id"], "pending",
+                                    locator=dict(result.locator), receipt=receipt)
         raise NativeImageError("backend_result_unconfirmed")
 
     async def recover(self, scope: str, operation_id: str, *, authorize: Callable) -> dict:

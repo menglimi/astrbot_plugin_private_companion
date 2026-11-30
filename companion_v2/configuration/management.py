@@ -9,6 +9,7 @@ idempotency rules as the rest of the cottage.
 """
 
 import re
+from dataclasses import asdict
 
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError, fingerprint
 from companion_v2.execution.models import TaskError, digest, require
@@ -59,6 +60,8 @@ from ..role_profile.configuration import (FIELD_LIMITS as ROLE_PROFILE_FIELD_LIM
     configuration_fields as role_profile_fields)
 from ..system_prompts.configuration import (GROUP as SYSTEM_PROMPT_GROUP,
     MAX_PROMPT_CHARS, OWNER as SYSTEM_PROMPT_OWNER)
+from ..system_prompts.catalog import ENTRY_BY_KEY as SYSTEM_PROMPT_ENTRIES
+from ..system_prompts.preview import build_preview as build_system_prompt_preview
 from ..relationships.profile import (FIELD_LIMITS as RELATIONSHIP_PROFILE_FIELD_LIMITS,
     GROUP as RELATIONSHIP_PROFILE_GROUP, OWNER as RELATIONSHIP_PROFILE_OWNER,
     configuration_fields as relationship_profile_fields,
@@ -212,7 +215,7 @@ class GroupEditor:
                     "fields": self._field_contract()}
 
     @outcome
-    def configure(self, operator, data):
+    def configure(self, operator, data, *, allow_unstarted=False):
         if (type(data) is not dict or not {"operation_key", "edit_token", "changes"} <= set(data)
                 or set(data) - {"operation_key", "edit_token", "changes", "reset_to_inherit"}
                 or type(data["operation_key"]) is not str or not data["operation_key"].strip()
@@ -229,7 +232,10 @@ class GroupEditor:
             raise TaskError(self._code("configuration_invalid"), "unknown setting for this group")
         with self.runtime.transaction():
             target = self._authorize(operator, "configuration.write")
-            require(self.app.tasks.check_generation())
+            # The first-run wizard saves settings on the current, assembled host
+            # before starting any task workers. Its API holds the lifecycle lock.
+            if not (allow_unstarted and self.app.state == "new"):
+                require(self.app.tasks.check_generation())
             op_id = (self.operation_prefix or f"{self.group}-config:") + digest(
                 [operator.subject, target.key, data["operation_key"]])
             try:
@@ -771,9 +777,15 @@ class SystemPromptManagement(GroupEditor):
 
     def _field_contract(self):
         contract = super()._field_contract()
-        for entry in contract.values():
-            entry["maximum_chars"] = MAX_PROMPT_CHARS
+        for key, field in contract.items():
+            entry = asdict(SYSTEM_PROMPT_ENTRIES[key])
+            entry.pop("default")
+            field.update(maximum_chars=MAX_PROMPT_CHARS, prompt=entry)
         return contract
+
+    @outcome
+    def status(self, operator):
+        return {**require(super().status(operator)), "prompt_preview": build_system_prompt_preview()}
 
 
 class RelationshipProfileManagement(GroupEditor):
