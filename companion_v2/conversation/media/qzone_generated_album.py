@@ -12,28 +12,40 @@ from .models import ImageDescriptor
 _TASKS = "SELECT * FROM execution_tasks WHERE kind = 'qzone.life_image' AND state = 'succeeded'"
 
 
+def _verified_task(context, row):
+    """Validate role-level ownership & settled receipt for one QZone life image task.
+
+    QZone life posts belong to the role on this installation/platform/account/bot
+    rather than one specific private peer window, so multi-window roles share
+    their QZone album consistently.
+    """
+    record = json.loads(row["record_json"])
+    spec = TaskSpec.restore(record["spec"])
+    original = spec.context
+    scope, source_scope = context.scope, original.scope
+    suffix = digest([original.key, spec.idempotency_key])
+    if (source_scope.kind is not ScopeKind.PRIVATE
+            or original.role_binding.role != context.role_binding.role
+            or (source_scope.installation_id, source_scope.platform, source_scope.bot_id,
+                source_scope.account_id)
+            != (scope.installation_id, scope.platform, scope.bot_id, scope.account_id)
+            or (spec.kind, spec.task_id, spec.request_ref, original.key)
+            != (KIND, row["task_id"], INVOCATION_PREFIX + suffix, row["origin_key"])
+            or spec.task_id != TASK_PREFIX + suffix
+            or record.get("effect") != "committed" or record.get("result_ref") != spec.request_ref
+            or not record.get("operation_id") or not record.get("receipt_ref")):
+        return None
+    return spec, record
+
+
 def _item(owner, context, row, *, load_content=True):
     from .generated import GeneratedAlbumImage
 
     try:
-        record = json.loads(row["record_json"])
-        spec = TaskSpec.restore(record["spec"])
-        original = spec.context
-        scope, source_scope = context.scope, original.scope
-        suffix = digest([original.key, spec.idempotency_key])
-        if (source_scope.kind is not ScopeKind.PRIVATE
-                or original.role_binding.role != context.role_binding.role
-                or original.actor.subject != context.actor.subject
-                or original.audience.recipients != context.audience.recipients
-                or (source_scope.installation_id, source_scope.platform, source_scope.bot_id,
-                    source_scope.account_id, source_scope.native_scope_id)
-                != (scope.installation_id, scope.platform, scope.bot_id, scope.account_id, scope.native_scope_id)
-                or (spec.kind, spec.task_id, spec.request_ref, original.key)
-                != (KIND, row["task_id"], INVOCATION_PREFIX + suffix, row["origin_key"])
-                or spec.task_id != TASK_PREFIX + suffix
-                or record.get("effect") != "committed" or record.get("result_ref") != spec.request_ref
-                or not record.get("operation_id") or not record.get("receipt_ref")):
+        verified = _verified_task(context, row)
+        if verified is None:
             return None
+        spec, record = verified
         result = owner.read_qzone_life_image(spec, record["operation_id"], record["receipt_ref"],
                                             load_content=load_content)
         if result is None:
@@ -41,10 +53,39 @@ def _item(owner, context, row, *, load_content=True):
         metadata, content = result
         descriptor = ImageDescriptor(0, metadata["media_type"], metadata["width"], metadata["height"],
                                      metadata["size_bytes"], metadata["sha256"])
-        return GeneratedAlbumImage("generated-image:" + spec.request_ref + ":0", row["created_at"],
-                                   KIND, descriptor, content)
+        return GeneratedAlbumImage(
+            "generated-image:" + spec.request_ref + ":0", row["created_at"],
+            KIND, descriptor, content, origin_kind="qzone", origin_scope_id="")
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error, TaskError):
         return None
+
+
+def prompt_excerpt(owner, context, invocation_id, *, max_chars=120) -> str:
+    """Return a bounded prompt excerpt for one QQ Zone life-post image."""
+    read_prompt = getattr(owner, "read_qzone_life_image_prompt", None)
+    if (not callable(read_prompt) or context.scope.kind is not ScopeKind.PRIVATE
+            or type(invocation_id) is not str or not invocation_id.startswith(INVOCATION_PREFIX)):
+        return ""
+    task_id = TASK_PREFIX + invocation_id.removeprefix(INVOCATION_PREFIX)
+    try:
+        row = owner.runtime.read_one(_TASKS + " AND task_id = ?", (task_id,))
+        if row is None:
+            return ""
+        verified = _verified_task(context, row)
+        if verified is None:
+            return ""
+        spec, record = verified
+        raw = read_prompt(spec, record["operation_id"], record["receipt_ref"])
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, sqlite3.Error, TaskError):
+        return ""
+    if type(raw) is not str:
+        return ""
+    cleaned = " ".join(raw.split())
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
 
 
 def _rows(owner, context, *, before=None):

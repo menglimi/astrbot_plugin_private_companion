@@ -5,7 +5,9 @@ window.CompanionOutputPage=(()=>{
   const PLATFORMS={auto:"自动识别",openai:"OpenAI 兼容接口",minimax:"MiniMax"};
   const ALBUM_PAGE_SIZES=[24,48,60];
   const ALBUM_FILTERS=[["all","全部"],["image.generate","文生图"],["edit","改图"],["wardrobe.outfit","每日穿搭"]];
-  const ALBUM_ACTION_LABELS={"image.generate":"文生图","image.edit":"改图","image.mask_edit":"蒙版改图","wardrobe.outfit":"每日穿搭"};
+  const ALBUM_ORIGINS=[["all","全部来源"],["private","私聊"],["group","群聊"],["qzone","QQ空间"]];
+  const ALBUM_ORIGIN_LABELS={private:"私聊",group:"群聊",qzone:"QQ空间",daily_outfit:"每日穿搭"};
+  const ALBUM_ACTION_LABELS={"image.generate":"文生图","image.edit":"改图","image.mask_edit":"蒙版改图","wardrobe.outfit":"每日穿搭","qzone.life_image":"空间配图"};
   const ALBUM_BATCH_PAGES=3;
   const ALBUM_FULL_CACHE_MAX=12;
   const REFERENCE_ROLES=[["identity","身份"],["outfit","穿搭"],["pose","姿态"],["scene","场景"],["style","风格"],["background","背景"],["continuity","连续性"],["edit_source","编辑源"],["edit_mask","编辑遮罩"]];
@@ -22,6 +24,7 @@ window.CompanionOutputPage=(()=>{
     staging_configuration_invalid:"V2 配置未通过校验，请检查宿主管理中的运行配置。",
     staging_native_reconnect_failed:"V2 执行器重连失败，请查看 AstrBot 日志中的 CompanionV2 错误后再试。",
     generated_album_limit_invalid:"每页加载数量超出允许范围（1–60 张）。",
+    generated_album_filter_invalid:"当前图库来源筛选参数无效，请切换回全部来源重试。",
     generated_album_selection_invalid:"请选择 1–24 张不重复的产出图片。",
     generated_album_export_too_large:"选中的图片总大小超过导出上限，请少选几张。",
     generated_album_folder_unavailable:"产出图库目录当前不可用。",
@@ -46,7 +49,7 @@ window.CompanionOutputPage=(()=>{
   let root=null,abort=null,ticket=0,scope="",base=null,draft=null,revision="",busy="",notice="",bad=false,hostRegistered=false,expanded=new Set(),tests=new Map(),testKeys=new Map(),observation=null,observationBusy=false,observationError="",observationSeq=0,observationRefreshedAt="",sceneEditorOpen=false,sceneDraft=null,sceneError="",sceneSaving=false;
   const formatClock=(date=new Date())=>`${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}:${String(date.getSeconds()).padStart(2,"0")}`;
   let albumSources=[],albumItems=[],albumCursor=null,albumTotal=null,albumLoaded=false,albumLoading=false,albumBatchLoading=false,albumBatchStep=0,albumBatchTotal=0,albumError="",albumSelected=-1,albumSelectedId="",albumSelectedIds=new Set(),albumNotice="",albumBusy="";
-  let albumPageSize=24,albumFilter="all",albumAutoLoad=true,albumObserver=null,albumAutoLoader=null,albumZoomed=false,albumCopyFeedback="",albumCopyTimer=null,albumStandaloneItem=null;
+  let albumPageSize=24,albumFilter="all",albumOrigin="all",albumOriginScope="",albumKnownGroupScopes=new Set(),albumAutoLoad=true,albumObserver=null,albumAutoLoader=null,albumZoomed=false,albumCopyFeedback="",albumCopyTimer=null,albumStandaloneItem=null;
   const fullImageCache=new Map(),fullImagePending=new Map(),albumFullError=new Map();
   let albumReferenceOpen=false,albumReferenceImageId="",albumReferenceLabel="",albumReferenceRoles=new Set(["identity"]),albumReferenceError="";
   let naiStatus=null;
@@ -153,6 +156,27 @@ window.CompanionOutputPage=(()=>{
   }
   function albumActionLabel(action){
     return ALBUM_ACTION_LABELS[action]||action||"生成图片";
+  }
+  function albumOriginLabel(item){
+    const kind=item?.origin_kind||(item?.action==="wardrobe.outfit"?"daily_outfit":item?.action==="qzone.life_image"?"qzone":"");
+    return ALBUM_ORIGIN_LABELS[kind]||"";
+  }
+  function groupScopeDisplayName(scopeId){
+    const targets=product()?.targets?.()||[];
+    for(const target of targets){
+      if(target?.scope_kind!=="group")continue;
+      const candidate=String(target.group_id||target.native_scope_id||"");
+      if(candidate&&candidate===scopeId)return String(target.display_name||target.label||"").trim()||`群 ${scopeId}`;
+    }
+    return scopeId?`群 ${scopeId}`:"群聊";
+  }
+  function availableGroupScopes(){
+    const scopes=new Set(albumKnownGroupScopes);
+    for(const item of albumItems){
+      if(item?.origin_kind==="group"&&item.origin_scope_id)scopes.add(String(item.origin_scope_id));
+    }
+    if(albumOriginScope)scopes.add(albumOriginScope);
+    return [...scopes].sort((a,b)=>a.localeCompare(b));
   }
   function fallbackAlbumFilename(item){
     const mime=String(item?.mime_type||"").toLowerCase();
@@ -336,11 +360,16 @@ window.CompanionOutputPage=(()=>{
   }
   function albumCard(item,index){
     const isOutfit=item.action==="wardrobe.outfit";
+    const originKind=item.origin_kind||(isOutfit?"daily_outfit":item.action==="qzone.life_image"?"qzone":"private");
     const headline=isOutfit&&item.local_date?item.local_date:formatTime(item.created_at);
-    const meta=[item.width&&item.height?item.width+' × '+item.height:'',formatMimeLabel(item.mime_type),albumActionLabel(item.action)].filter(Boolean).join(' · ')||'生成图片';
+    const originTag=originKind==="group"||originKind==="qzone"?albumOriginLabel(item):"";
+    const meta=[item.width&&item.height?item.width+' × '+item.height:'',formatMimeLabel(item.mime_type),originTag,albumActionLabel(item.action)].filter(Boolean).join(' · ')||'生成图片';
     const checked=albumSelectedIds.has(item.image_id);
     const tip=item.filename?` title="${esc(item.filename)}"`:"";
-    const badge=isOutfit?'<span class="output-album-card-badge">每日穿搭</span>':'';
+    const badge=isOutfit?'<span class="output-album-card-badge">每日穿搭</span>'
+      :originKind==="group"?'<span class="output-album-card-badge is-group">群聊</span>'
+      :originKind==="qzone"?'<span class="output-album-card-badge is-qzone">QQ空间</span>'
+      :'';
     return '<article class="output-album-card'+(checked?' is-selected':'')+'"><label class="output-album-select"><input type="checkbox" data-output-album-select="'+esc(item.image_id)+'"'+(checked?' checked':'')+' aria-label="选择产出图片 '+(index+1)+'"></label>'+badge+'<button type="button" class="output-album-open" data-output-native-action="album-open" data-output-image-index="'+index+'"'+tip+' aria-label="查看产出图片 '+(index+1)+'"><img src="'+esc(item.thumbnail)+'" alt="'+esc(item.filename||albumActionLabel(item.action))+'" loading="lazy" decoding="async"><span class="output-album-card-meta"><strong>'+esc(headline)+'</strong><small>'+esc(meta)+'</small></span></button></article>';
   }
   function renderAlbumReference(){
@@ -364,27 +393,36 @@ window.CompanionOutputPage=(()=>{
     syncAlbumSelectedIndex();
     const visible=filteredAlbumItems();
     let body="";
-    if(albumLoading&&!albumItems.length)body='<div class="output-album-state is-loading"><strong>正在读取产出图库</strong><span>只展示当前角色已经生成并保存的图片。</span></div>';
-    else if(albumError&&!albumItems.length)body=`<div class="output-album-state is-error"><strong>产出图库暂不可读</strong><span>${esc(albumError)}</span><button type="button" class="button small" data-output-native-action="album-refresh">重新读取</button></div>`;
-    else if(!albumLoaded&&!albumItems.length)body='<div class="output-album-state"><strong>等待读取产出图库</strong><span>点击刷新图库读取当前角色的生成记录。</span></div>';
-    else if(!albumItems.length)body='<div class="output-album-state"><strong>还没有生成图片</strong><span>完成一次图像生成后，图片会自动出现在这里。</span></div>';
-    else{
+    const hasActiveOrigin=albumOrigin!=="all"||Boolean(albumOriginScope);
+    const buildHeadBar=()=>{
       const countText=albumTotal!==null
         ?`已加载 <b>${albumItems.length}</b> / 共 <b>${albumTotal}</b> 张`
         :`已加载 <b>${albumItems.length}</b> 张`;
       const filterNote=albumFilter!=="all"?` · 当前筛选显示 ${visible.length} 张`:"";
       const statusText=albumCursor?"还有更早的产出":"已全部加载";
+      const originButtons=ALBUM_ORIGINS.map(([id,label])=>`<button type="button" class="output-album-pill${albumOrigin===id?" is-active":""}" data-output-native-action="album-origin" data-output-album-origin="${id}" aria-pressed="${albumOrigin===id}"${albumLoading||albumBatchLoading?" disabled":""}>${label}</button>`).join("");
       const filterButtons=ALBUM_FILTERS.map(([id,label])=>`<button type="button" class="output-album-pill${albumFilter===id?" is-active":""}" data-output-native-action="album-filter" data-output-album-filter="${id}" aria-pressed="${albumFilter===id}">${label}</button>`).join("");
       const sizeButtons=ALBUM_PAGE_SIZES.map(size=>`<button type="button" class="output-album-pill${albumPageSize===size?" is-active":""}" data-output-native-action="album-page-size" data-output-album-size="${size}" aria-pressed="${albumPageSize===size}"${albumLoading||albumBatchLoading?" disabled":""}>${size}</button>`).join("");
-      body=`<div class="output-album-head-bar">
+      const groupScopes=albumOrigin==="group"?availableGroupScopes():[];
+      const scopeBar=groupScopes.length
+        ?`<div class="output-album-scope-bar"><div class="output-album-pills" role="group" aria-label="按群聊筛选"><span class="output-album-pills-label">群聊窗口</span><button type="button" class="output-album-pill${!albumOriginScope?" is-active":""}" data-output-native-action="album-origin-scope" data-output-album-scope="" aria-pressed="${!albumOriginScope}"${albumLoading||albumBatchLoading?" disabled":""}>全部群聊</button>${groupScopes.map(scopeId=>`<button type="button" class="output-album-pill${albumOriginScope===scopeId?" is-active":""}" data-output-native-action="album-origin-scope" data-output-album-scope="${esc(scopeId)}" aria-pressed="${albumOriginScope===scopeId}"${albumLoading||albumBatchLoading?" disabled":""}>${esc(groupScopeDisplayName(scopeId))}</button>`).join("")}</div></div>`
+        :"";
+      return `<div class="output-album-head-bar">
         <div class="output-album-summary"><span class="output-album-count">${countText}${esc(filterNote)}</span><span class="output-album-progress">${statusText}</span></div>
         <div class="output-album-controls">
+          <div class="output-album-pills" role="group" aria-label="按来源筛选">${originButtons}</div>
           <div class="output-album-pills" role="group" aria-label="按类型筛选">${filterButtons}</div>
           <div class="output-album-pills" role="group" aria-label="每页加载数量"><span class="output-album-pills-label">每页</span>${sizeButtons}</div>
           <label class="output-album-check output-album-autoload"><input type="checkbox" data-output-album-autoload${albumAutoLoad?" checked":""}>自动滚动加载</label>
         </div>
-      </div>`;
-    }
+      </div>${scopeBar}`;
+    };
+    if(albumLoading&&!albumItems.length)body=(hasActiveOrigin?buildHeadBar():"")+'<div class="output-album-state is-loading"><strong>正在读取产出图库</strong><span>只展示当前角色已经生成并保存的图片。</span></div>';
+    else if(albumError&&!albumItems.length)body=(hasActiveOrigin?buildHeadBar():"")+`<div class="output-album-state is-error"><strong>产出图库暂不可读</strong><span>${esc(albumError)}</span><button type="button" class="button small" data-output-native-action="album-refresh">重新读取</button></div>`;
+    else if(!albumLoaded&&!albumItems.length)body='<div class="output-album-state"><strong>等待读取产出图库</strong><span>点击刷新图库读取当前角色的生成记录。</span></div>';
+    else if(!albumItems.length&&hasActiveOrigin)body=buildHeadBar()+'<div class="output-album-state"><strong>当前来源下暂无产出图片</strong><span>可切换其他来源，或返回查看角色全部产出图。</span><button type="button" class="button small" data-output-native-action="album-origin" data-output-album-origin="all">查看全部来源</button></div>';
+    else if(!albumItems.length)body='<div class="output-album-state"><strong>还没有生成图片</strong><span>完成一次图像生成后，图片会自动出现在这里。</span></div>';
+    else body=buildHeadBar();
     if(albumItems.length){
       const selected=visibleSelectedIds().length;
       const all=visible.length>0&&visible.every(item=>albumSelectedIds.has(item.image_id));
@@ -425,6 +463,8 @@ window.CompanionOutputPage=(()=>{
       const pending=sources.filter(source=>!source.done);
       const results=await Promise.allSettled(pending.map(async source=>{
         const params=source.cursor?{cursor:source.cursor,limit:albumPageSize}:{limit:albumPageSize};
+        if(albumOrigin!=="all")params.origin_kind=albumOrigin;
+        if(albumOrigin==="group"&&albumOriginScope)params.origin_scope_id=albumOriginScope;
         const data=await product().request("GET",source.endpoint,params);
         if(!Array.isArray(data?.items))throw new Error("产出图库返回格式不完整");
         if(data.next_cursor&&data.next_cursor===source.cursor)throw new Error("产出图库分页未前进，请刷新图库");
@@ -451,6 +491,9 @@ window.CompanionOutputPage=(()=>{
       const known=new Set();
       albumItems=items.filter(item=>{if(known.has(item.image_id))return false;known.add(item.image_id);return true;})
         .sort((a,b)=>String(b.created_at||"").localeCompare(String(a.created_at||""))||String(a.image_id).localeCompare(String(b.image_id)));
+      for(const item of albumItems){
+        if(item?.origin_kind==="group"&&item.origin_scope_id)albumKnownGroupScopes.add(String(item.origin_scope_id));
+      }
       albumSelectedIds=new Set([...albumSelectedIds].filter(imageId=>known.has(imageId)));
       if(!append||!known.has(albumSelectedId)){albumSelectedId="";albumZoomed=false;}
       syncAlbumSelectedIndex();
@@ -511,6 +554,8 @@ window.CompanionOutputPage=(()=>{
           size_bytes:data.size_bytes??item.size_bytes,
           created_at:data.created_at||item.created_at||"",
           action:data.action||item.action||"",
+          origin_kind:data.origin_kind||item.origin_kind||"",
+          origin_scope_id:data.origin_scope_id||item.origin_scope_id||"",
           local_date:data.local_date||item.local_date||"",
           weather:data.weather||item.weather||null,
           activities:Array.isArray(data.activities)?data.activities:(Array.isArray(item.activities)?item.activities:[]),
@@ -665,6 +710,7 @@ window.CompanionOutputPage=(()=>{
           <div class="output-album-lightbox-head-copy">
             <strong>${isOutfit?"每日穿搭图":"产出图片"}</strong>
             ${posChip}
+            ${(meta.origin_kind==="group"||meta.origin_kind==="qzone")?`<span class="output-album-lightbox-origin is-${esc(meta.origin_kind)}">${esc(meta.origin_kind==="group"&&meta.origin_scope_id?groupScopeDisplayName(meta.origin_scope_id):albumOriginLabel(meta))}</span>`:""}
             <span class="output-album-lightbox-tag">${esc(albumActionLabel(meta.action))}</span>
           </div>
           <div class="output-album-lightbox-head-actions">
@@ -1305,6 +1351,31 @@ window.CompanionOutputPage=(()=>{
       if(ALBUM_FILTERS.some(([id])=>id===next)&&next!==albumFilter){albumFilter=next;albumSelectedIds.clear();albumAutoLoader?.reset?.();renderAlbum();}
       return;
     }
+    if(action==="album-origin"){
+      const next=target.dataset.outputAlbumOrigin||"all";
+      if(ALBUM_ORIGINS.some(([id])=>id===next)&&!albumLoading&&!albumBatchLoading&&(next!==albumOrigin||albumOriginScope)){
+        albumOrigin=next;
+        if(next!=="group")albumOriginScope="";
+        albumSelectedIds.clear();
+        albumItems=[];
+        albumCursor=null;
+        albumAutoLoader?.reset?.();
+        void loadAlbum(false);
+      }
+      return;
+    }
+    if(action==="album-origin-scope"){
+      const next=String(target.dataset.outputAlbumScope||"");
+      if(albumOrigin==="group"&&!albumLoading&&!albumBatchLoading&&next!==albumOriginScope){
+        albumOriginScope=next;
+        albumSelectedIds.clear();
+        albumItems=[];
+        albumCursor=null;
+        albumAutoLoader?.reset?.();
+        void loadAlbum(false);
+      }
+      return;
+    }
     if(action==="album-page-size"){
       const next=Number(target.dataset.outputAlbumSize);
       if(ALBUM_PAGE_SIZES.includes(next)&&next!==albumPageSize&&!albumLoading&&!albumBatchLoading){
@@ -1377,7 +1448,7 @@ window.CompanionOutputPage=(()=>{
   function unmount(){
     ticket++;abort?.abort();abort=null;disconnectAlbumObserver();destroyAlbumAutoLoader();clearFullImageCache();clearTimeout(albumCopyTimer);albumCopyTimer=null;clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;
     root=null;draft=base=null;naiStatus=null;busy="";scope="";observation=null;observationBusy=false;observationSeq++;observationRefreshedAt="";sceneEditorOpen=false;sceneDraft=null;sceneSaving=false;
-    albumSources=[];albumItems=[];albumCursor=null;albumTotal=null;albumLoaded=false;albumLoading=false;albumBatchLoading=false;albumBatchStep=0;albumBatchTotal=0;albumError="";albumStandaloneItem=null;albumSelected=-1;albumSelectedId="";albumSelectedIds=new Set();albumNotice="";albumBusy="";albumFilter="all";albumZoomed=false;albumCopyFeedback="";
+    albumSources=[];albumItems=[];albumCursor=null;albumTotal=null;albumLoaded=false;albumLoading=false;albumBatchLoading=false;albumBatchStep=0;albumBatchTotal=0;albumError="";albumStandaloneItem=null;albumSelected=-1;albumSelectedId="";albumSelectedIds=new Set();albumNotice="";albumBusy="";albumFilter="all";albumOrigin="all";albumOriginScope="";albumKnownGroupScopes=new Set();albumZoomed=false;albumCopyFeedback="";
     albumReferenceOpen=false;albumReferenceImageId="";albumReferenceLabel="";albumReferenceRoles=new Set(["identity"]);albumReferenceError="";
     authoringStatus=null;
   }
