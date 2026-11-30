@@ -23,7 +23,7 @@ from . import codec
 from .configuration import target_for
 from .models import AtomRef, owner_key, text, timestamp
 from .prompts import REFLECTION_INSTRUCTION
-from .reflection_output import REFLECTION_SCHEMA, proposal_for_repair
+from .reflection_output import GROUP_REFLECTION_SCHEMA, REFLECTION_SCHEMA, proposal_for_repair
 from . import reflection_recovery as recovery
 from .reflection_selection import ReflectionSelection
 from .reflection_jobs import describe_job
@@ -353,8 +353,9 @@ class MemoryReflection:
         with self.runtime.transaction() as connection:
             connection.execute("UPDATE memory_reflections SET manifest_json = ? WHERE batch_id = ?", (encode(manifest), batch_id))
         changes = require(self.memory.writer.changes(context, limit=100))
+        schema = GROUP_REFLECTION_SCHEMA if context.scope.kind is ScopeKind.GROUP else REFLECTION_SCHEMA
         materials.append(PromptMaterial("memory", "correction_receipts", encode_prompt(changes)))
-        materials.append(PromptMaterial("memory", "proposal_format", encode(REFLECTION_SCHEMA)))
+        materials.append(PromptMaterial("memory", "proposal_format", encode(schema)))
         materials.append(PromptMaterial("memory", "pending_proposals", encode_prompt(manifest.get("pending", []))))
         if context.scope.kind is ScopeKind.GROUP:
             # Safety hits are bounded evidence for review. They are never facts,
@@ -378,11 +379,16 @@ class MemoryReflection:
                     "direction": safety["direction"], "severity": safety["severity"],
                     "evidence": evidence, "occurred_at": safety["occurred_at"],
                     "review_state": safety["review_state"]})
+            manifest["safety_hit_ids"] = [hit["hit_id"] for hit in hits]
+            with self.runtime.transaction() as connection:
+                connection.execute("UPDATE memory_reflections SET manifest_json = ? WHERE batch_id = ?", (encode(manifest), batch_id))
             materials.append(PromptMaterial("group.member_safety", "daily_hits", encode({
                 "start": manifest["start"], "end": manifest["end"], "hits": hits,
                 "guidance": [
                     "These deterministic rule hits are evidence, not established facts.",
                     "Only produce a review suggestion when the evidence supports it and cite hit_id.",
+                    "If deterministic group joke_guard or tension signals were clearly triggered by game banter, joking or harmless context, you may optionally output top-level atmosphere_calibration={joke_guard_false_positive, tension_false_positive, reason}.",
+                    "For listed pending safety hits whose context clearly shows a false positive or confirmed review concern, you may optionally output top-level safety_hit_verdicts=[{hit_id, verdict: 'false_positive'|'confirmed', reason}].",
                     "Do not create a member profile or infer identity from a rule hit.",
                     "Do not mute, ban, change permissions, or take any other enforcement action.",
                     ADDRESSING_REFLECTION_INSTRUCTION,
@@ -416,7 +422,7 @@ class MemoryReflection:
         mode = self.memory.settings.read(context)[0]["memory.reflection_response_format"] if self.memory.settings else "text"
         return PromptRequest(event, manifest["role_instruction"], SealedForegroundContext(tuple(materials), (), ()),
                              REFLECTION_INSTRUCTION, context.role_binding, output_format="memory_reflection",
-                             response_format=mode, response_schema_json=encode(REFLECTION_SCHEMA))
+                             response_format=mode, response_schema_json=encode(schema))
 
     async def _generate(self, run):
         context, batch_id = run.task.spec.context, run.task.spec.request_ref
@@ -611,6 +617,57 @@ class MemoryReflection:
                 receipts["sequence"] = self._sequence(context)
                 connection.execute("UPDATE memory_reflections SET receipts_json = ?, result_json = ?, updated_at = ? WHERE batch_id = ?",
                                    (encode(receipts), encode(output), stamp(self.tasks.now()), batch_id))
+        if context.scope.kind is ScopeKind.GROUP and (
+                output.get("atmosphere_calibration") or output.get("safety_hit_verdicts")):
+            with self.runtime.transaction() as connection:
+                row = self._row(context, batch_id)
+                self._validate_inputs(context, row)
+                receipts = json.loads(row["receipts_json"])
+                group_owner = group_memory_owner_key(context)
+                now = self.tasks.now()
+                calibration = output.get("atmosphere_calibration")
+                if isinstance(calibration, dict) and "group:atmosphere_calibration" not in receipts["items"]:
+                    from companion_v2.conversation.group_observation import GroupPresenceStore, calibrate_atmosphere
+                    changes = calibrate_atmosphere(
+                        GroupPresenceStore(self.runtime), connection, group_owner,
+                        joke_guard_false_positive=calibration.get("joke_guard_false_positive") is True,
+                        tension_false_positive=calibration.get("tension_false_positive") is True,
+                        reason=calibration.get("reason", ""), at=now,
+                    )
+                    receipts["items"]["group:atmosphere_calibration"] = {
+                        "state": "applied" if changes else "no_op",
+                        "changes": changes,
+                        "permissions_changed": False,
+                    }
+                for item in output.get("safety_hit_verdicts") or ():
+                    hit_id = item.get("hit_id")
+                    verdict = item.get("verdict")
+                    receipt_key = "group:safety_hit:" + str(hit_id)
+                    if not hit_id or receipt_key in receipts["items"]:
+                        continue
+                    next_state = "dismissed" if verdict == "false_positive" else "reviewed"
+                    review_doc = {
+                        "source": "group_reflection",
+                        "batch_id": batch_id,
+                        "verdict": verdict,
+                        "review_state": next_state,
+                        "reason": str(item.get("reason") or "")[:240],
+                        "reviewed_at": stamp(now),
+                        "permissions_changed": False,
+                    }
+                    cursor = connection.execute(
+                        """UPDATE group_member_safety_hits
+                           SET review_state = ?, review_json = ?
+                           WHERE owner_key = ? AND hit_id = ? AND review_state = 'pending'""",
+                        (next_state, encode(review_doc), group_owner, hit_id),
+                    )
+                    receipts["items"][receipt_key] = {
+                        "state": "applied" if cursor.rowcount else "skipped",
+                        "review_state": next_state,
+                        "permissions_changed": False,
+                    }
+                connection.execute("UPDATE memory_reflections SET receipts_json = ?, updated_at = ? WHERE batch_id = ?",
+                                   (encode(receipts), stamp(now), batch_id))
         with self.runtime.transaction() as connection:
             self._validate_inputs(context, self._row(context, batch_id))
             self.memory.writer._complete(batch_id)

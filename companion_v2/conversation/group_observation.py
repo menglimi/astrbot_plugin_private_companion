@@ -652,3 +652,50 @@ def observe(store, *, owner, settings, items, at, current_speaker=""):
             records[JOKE_KIND] = record
             facts["joke_guard"] = record
     return {"facts": facts, "records": records}
+
+
+def calibrate_atmosphere(store, connection, owner, *, joke_guard_false_positive=False,
+                         tension_false_positive=False, reason="", at):
+    """Apply a bounded group-reflection calibration to false-positive mood/joke_guard state.
+
+    Only dampens false-positive deterministic signals; never mutates permissions,
+    never stores member identities, and never elevates hostility.
+    """
+    updated = {}
+    safe_reason = " ".join(str(reason or "").split())[:240]
+    if joke_guard_false_positive:
+        existing_joke = store.read(owner, JOKE_KIND)
+        if isinstance(existing_joke, dict) and int(_low(existing_joke.get("objections"))) > 0:
+            calibrated_joke = {
+                **existing_joke,
+                "objections": 0,
+                "level": "normal",
+                "samples": [],
+                "calibrated_at": at.isoformat(),
+                "calibration_reason": safe_reason,
+                "updated_at": at.isoformat(),
+            }
+            store.write(connection, owner, JOKE_KIND, calibrated_joke)
+            updated["joke_guard"] = "reset_to_normal"
+    if tension_false_positive:
+        existing_mood = store.read(owner, MOOD_KIND)
+        if isinstance(existing_mood, dict) and isinstance(existing_mood.get("mood_scores"), dict):
+            scores = dict(existing_mood["mood_scores"])
+            current_tension = _low(scores.get("tension"))
+            if current_tension > 0.0:
+                scores["tension"] = round(current_tension * 0.25, 2)
+                social_tension = round(sum(
+                    min(100.0, max(0.0, _low(scores.get(label)))) * TENSION_WEIGHTS.get(label, 0.0)
+                    for label in MOOD_LABELS if label != "dead_silence"), 2)
+                calibrated_mood = {
+                    **existing_mood,
+                    "mood_scores": scores,
+                    "top_mood": _top_mood(scores),
+                    "social_tension": social_tension,
+                    "calibrated_at": at.isoformat(),
+                    "calibration_reason": safe_reason,
+                    "updated_at": at.isoformat(),
+                }
+                store.write(connection, owner, MOOD_KIND, calibrated_mood)
+                updated["tension"] = scores["tension"]
+    return updated

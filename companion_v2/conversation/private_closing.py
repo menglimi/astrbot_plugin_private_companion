@@ -31,6 +31,14 @@ import re
 import unicodedata
 
 from companion_v2.configuration.models import ConfigurationError
+from companion_v2.conversation.text_processing import has_closing_tag, strip_closing_protocol
+
+
+CLOSING_TAG_INSTRUCTION = (
+    "【自然收尾标记】当你本轮回复明确是在和对方道别、互道晚安或自然结束这一段对话、"
+    "并且不再追问也不期待对方继续接话时，可在回复末尾附带不可见标签 <pc_closing/>（发送前会自动剥离）；"
+    "只要回复包含提问、请求或新话题，就不要附带该标签。"
+)
 
 
 DEFAULTS = {
@@ -243,21 +251,26 @@ def _ends_with_strong_closing(compact):
     return False
 
 
-def role_closed(text):
+def role_closed(text, *, explicit_closing=False):
     """Whether the role's own message is a strong, non-question closing.
 
     The message may contain other content, but it must end in a strong closing
-    and must not ask or request anything.  A bare acknowledgement is not enough:
-    the user's first goodnight still deserves one reply.
+    (or carry a validated model-authored ``<pc_closing/>`` marker) and must not
+    ask or request anything.  A bare acknowledgement is not enough: the user's
+    first goodnight still deserves one reply.
     """
     raw = str(text or "")
-    if not raw.strip():
+    tagged = bool(explicit_closing) or has_closing_tag(raw)
+    visible = strip_closing_protocol(raw)
+    if not visible.strip():
         return False
-    if _QUESTION_OR_REQUEST.search(raw):
+    if _QUESTION_OR_REQUEST.search(visible):
         return False
-    compact = normalize(raw)
+    compact = normalize(visible)
     if not compact or len(compact) > MAX_BOT_CLOSING_CHARS:
         return False
+    if tagged:
+        return True
     kinds = _scan(compact)
     if kinds and any(kind in STRONG_KINDS for kind in kinds):
         return True
@@ -322,7 +335,10 @@ def closing_decision(settings, dialogue, *, current_text, at, has_media=False):
         if role_at is not None and now is not None:
             delta = (now - role_at).total_seconds()
             if 0 <= delta <= settings.window_seconds:
-                role_closed_flag = role_closed(assistant.get("text"))
+                role_closed_flag = role_closed(
+                    assistant.get("text"),
+                    explicit_closing=bool(assistant.get("closing_tag")),
+                )
                 prior_closed = bool(prior_user is not None and is_closing(prior_user.get("text")))
                 evidence.update(
                     last_reply_at=assistant.get("at"),

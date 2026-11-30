@@ -1683,9 +1683,23 @@ class PrivateCompanionV2StagingPlugin(Star):
             try:
                 closing = prepare_private_closing_decision(
                     event, prepared, application=application, now=self.staging.now)
+                if (not closing.get("suppress_reply") and closing.get("categories")
+                        and closing.get("status") == "ok"):
+                    from companion_v2.conversation.private_closing import CLOSING_TAG_INSTRUCTION
+                    prepared["prompt_instruction"] = (
+                        str(prepared.get("prompt_instruction") or "") + "\n\n" + CLOSING_TAG_INSTRUCTION
+                    ).strip()
             except Exception as error:
                 logger.warning("[CompanionV2] 私聊收尾判断暂不可用，继续核心回复 event_ref=%s error_type=%s",
                                event_ref, type(error).__name__)
+            try:
+                model_tag_note = self._harassment_guard().model_tag_instruction(self.staging.runtime)
+                if model_tag_note:
+                    prepared["prompt_instruction"] = (
+                        str(prepared.get("prompt_instruction") or "") + "\n\n" + model_tag_note
+                    ).strip()
+            except Exception:
+                pass
         suppress_reply = bool(decision.get("suppress_reply") or closing.get("suppress_reply"))
 
         if (channel == "group" and group_admission is not None and group_admission.get("reason") == "repeat"
@@ -2640,6 +2654,33 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_llm_response()
     async def observe_companion_model_session(self, event: AstrMessageEvent, response):
+        raw_text = ""
+        closing_tagged = False
+        boundary_flag = None
+        if (response is not None and getattr(response, "role", None) == "assistant"
+                and not getattr(response, "is_chunk", False)):
+            from companion_v2.conversation.text_processing import (
+                extract_boundary_flag, has_closing_tag,
+                strip_boundary_flag_protocol, strip_closing_protocol,
+            )
+            orig_completion = getattr(response, "completion_text", "") or ""
+            chain_parts = getattr(getattr(response, "result_chain", None), "chain", ()) or ()
+            raw_text = orig_completion or "".join(
+                part.text for part in chain_parts if type(getattr(part, "text", None)) is str
+            )
+            closing_tagged = has_closing_tag(raw_text)
+            _, boundary_flag = extract_boundary_flag(raw_text)
+            # Strip invisible tags before reaction/voice/history observers run so
+            # extract_reply_intent cannot swallow them before capture and no tag
+            # ever leaks into voice capture, native history, or observer.output.
+            stripped_text = strip_boundary_flag_protocol(strip_closing_protocol(orig_completion))
+            if stripped_text != orig_completion:
+                response.completion_text = stripped_text
+            for part in chain_parts:
+                if type(getattr(part, "text", None)) is str:
+                    cleaned_part = strip_boundary_flag_protocol(strip_closing_protocol(part.text))
+                    if cleaned_part != part.text:
+                        part.text = cleaned_part
         from .astrbot_host.core_reply_reaction_delivery import observe_core_reaction_response
         observe_core_reaction_response(event, response)
         from .astrbot_host.core_reply_cleanup import clean_reply_text
@@ -2653,6 +2694,32 @@ class PrivateCompanionV2StagingPlugin(Star):
                 for part in getattr(getattr(response, "result_chain", None), "chain", ()) or ():
                     if type(getattr(part, "text", None)) is str:
                         part.text, _ = clean_reply_text(part.text)
+            state_meta = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            prepared_meta = state_meta.get("prepared") if isinstance(state_meta, dict) else None
+            if (isinstance(prepared_meta, dict) and prepared_meta.get("channel") == "private"
+                    and not getattr(response, "tools_call_name", ())):
+                if closing_tagged:
+                    try:
+                        from .astrbot_host.core_reply_closing import record_assistant_closing
+                        closing_source = (cleaned + "<pc_closing/>") if removed else raw_text
+                        record_assistant_closing(
+                            self.staging.runtime, prepared_meta.get("context"),
+                            reply_text=closing_source, at=self.staging.now(),
+                        )
+                    except Exception:
+                        pass
+                if boundary_flag is not None:
+                    try:
+                        now = self.staging.now()
+                        self._harassment_guard().record_model_tag(
+                            self.staging.runtime,
+                            scope=self._harassment_scope(event),
+                            user_id=self._harassment_user(event),
+                            reason=boundary_flag.get("reason", ""),
+                            now=now.timestamp() if hasattr(now, "timestamp") else None,
+                        )
+                    except Exception:
+                        pass
         from .astrbot_host.core_reply_voice import observe_core_voice_response
         observe_core_voice_response(event, response)
         observe_native_host_response(self.staging, event, response)

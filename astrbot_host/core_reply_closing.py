@@ -11,18 +11,79 @@ stale read must never turn into silence.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import logging
 from time import perf_counter
 
 from companion_v2.conversation import private_closing
 from companion_v2.conversation.native_history import dialogue
 from companion_v2.conversation.reply_settings import GROUP
-from companion_v2.execution.models import TaskContext, require
+from companion_v2.conversation.text_processing import has_closing_tag, strip_internal_expression_protocol
+from companion_v2.conversation.voice_reply import strip_voice_markup
+from companion_v2.execution.models import TaskContext, digest, require, stamp
 
 
 logger = logging.getLogger(__name__)
 _PRESENTATION_PREFIX = GROUP + "."
+_CLOSING_TAG_META_PREFIX = "conversation.private_closing.tag.v1:"
 _HEAVY_CONTENT = frozenset({"Image", "Record", "Video", "File", "Forward", "Node", "Nodes", "Json"})
+
+
+def _closing_tag_key(context):
+    return _CLOSING_TAG_META_PREFIX + digest(context.key)
+
+
+def record_assistant_closing(runtime, context, *, reply_text, at=None):
+    """Persist a bounded closing-tag marker when the reply carries a valid <pc_closing/>."""
+    if runtime is None or not isinstance(context, TaskContext) or not isinstance(reply_text, str):
+        return False
+    if not has_closing_tag(reply_text):
+        return False
+    if not private_closing.role_closed(reply_text):
+        return False
+    visible = strip_voice_markup(strip_internal_expression_protocol(reply_text)).strip()
+    if not visible:
+        return False
+    when = at if isinstance(at, datetime) else datetime.now(timezone.utc)
+    payload = json.dumps(
+        {"at": stamp(when), "text_digest": digest(" ".join(visible.split()))},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    with runtime.transaction() as connection:
+        connection.execute(
+            """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (_closing_tag_key(context), payload),
+        )
+    return True
+
+
+def _apply_recorded_closing_marker(application, context, recent):
+    """Attach closing_tag=True onto the latest assistant turn when its stored marker matches."""
+    runtime = getattr(application, "runtime", None)
+    if runtime is None or not recent:
+        return recent
+    try:
+        row = runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (_closing_tag_key(context),),
+        )
+        if row is None:
+            return recent
+        marker = json.loads(row["value"])
+    except Exception:
+        return recent
+    if not isinstance(marker, dict) or not marker.get("text_digest"):
+        return recent
+    items = [dict(item) if isinstance(item, dict) else item for item in recent]
+    for index in range(len(items) - 1, -1, -1):
+        entry = items[index]
+        if isinstance(entry, dict) and entry.get("speaker") == "assistant":
+            clean = strip_voice_markup(strip_internal_expression_protocol(str(entry.get("text") or ""))).strip()
+            if clean and digest(" ".join(clean.split())) == marker["text_digest"]:
+                entry["closing_tag"] = True
+            break
+    return items
 
 
 def _has_heavy_content(event):
@@ -99,7 +160,9 @@ def prepare_private_closing_decision(event, prepared, *, application, now=None):
         _log(prepared, result)
         return result
     try:
-        recent = _read_dialogue(application, context, at)
+        recent = _apply_recorded_closing_marker(
+            application, context, _read_dialogue(application, context, at),
+        )
     except Exception as error:
         result.update(reason="history_unavailable", elapsed_ms=_elapsed(started),
                       detail=type(error).__name__)

@@ -62,6 +62,24 @@ REFLECTION_SCHEMA = object_schema({
     })},
 })
 
+MAX_SAFETY_HIT_VERDICTS = 32
+GROUP_REFLECTION_SCHEMA = object_schema({
+    **REFLECTION_SCHEMA["properties"],
+    "atmosphere_calibration": {"anyOf": [
+        object_schema({
+            "joke_guard_false_positive": {"type": "boolean"},
+            "tension_false_positive": {"type": "boolean"},
+            "reason": {"type": "string"},
+        }),
+        {"type": "null"},
+    ]},
+    "safety_hit_verdicts": {"type": "array", "maxItems": MAX_SAFETY_HIT_VERDICTS, "items": object_schema({
+        "hit_id": {"type": "string"},
+        "verdict": {"type": "string", "enum": ["false_positive", "confirmed"]},
+        "reason": {"type": "string"},
+    })},
+})
+
 
 class OutputProblem(ValueError):
     def __init__(self, code, path="$"):
@@ -131,7 +149,8 @@ def parse_output(raw):
     except (ValueError, UnicodeError, RecursionError):
         raise OutputProblem("invalid_json") from None
     if (type(result) is not dict or not {"summary", "proposals"}.issubset(result)
-            or set(result) - {"summary", "proposals", "pending_decisions", "anniversaries"}):
+            or set(result) - {"summary", "proposals", "pending_decisions", "anniversaries",
+                              "atmosphere_calibration", "safety_hit_verdicts"}):
         raise OutputProblem("invalid_shape")
     try:
         text(result["summary"], "summary", 8192, empty=True)
@@ -423,6 +442,39 @@ def proposal_for_repair(proposal, manifest):
     return data
 
 
+def _validate_group_calibration(output, manifest):
+    """Extract bounded, whitelisted group atmosphere calibration & safety-hit verdicts."""
+    calibration = None
+    raw_cal = output.get("atmosphere_calibration")
+    if isinstance(raw_cal, dict):
+        joke_fp = raw_cal.get("joke_guard_false_positive") is True
+        tension_fp = raw_cal.get("tension_false_positive") is True
+        reason = redact_text(" ".join(str(raw_cal.get("reason") or "").split())[:240])
+        if joke_fp or tension_fp:
+            calibration = {
+                "joke_guard_false_positive": joke_fp,
+                "tension_false_positive": tension_fp,
+                "reason": reason,
+            }
+    allowed_hits = set(manifest.get("safety_hit_ids") or ())
+    verdicts = []
+    seen_hits = set()
+    raw_verdicts = output.get("safety_hit_verdicts")
+    if isinstance(raw_verdicts, list) and allowed_hits:
+        for entry in raw_verdicts[:MAX_SAFETY_HIT_VERDICTS]:
+            if not isinstance(entry, dict):
+                continue
+            hit_id = entry.get("hit_id")
+            verdict = entry.get("verdict")
+            if (type(hit_id) is not str or hit_id not in allowed_hits or hit_id in seen_hits
+                    or verdict not in ("false_positive", "confirmed")):
+                continue
+            seen_hits.add(hit_id)
+            reason = redact_text(" ".join(str(entry.get("reason") or "").split())[:240])
+            verdicts.append({"hit_id": hit_id, "verdict": verdict, "reason": reason})
+    return calibration, verdicts
+
+
 def validate_output(reflection, context, manifest, output):
     candidates, identifiers = [], {}
     resolver = ManifestResolver(reflection, manifest)
@@ -580,6 +632,12 @@ def validate_output(reflection, context, manifest, output):
         for identifier in sorted(set(allowed) - set(identifiers)):
             rejected.append({"item_id": identifier, "raw": None, "kind": "missing",
                              "problem": {"code": "missing_repair_item", "path": "proposals"}})
-    return {"summary": redact_text(output["summary"]), "proposals": proposals,
-            "pending_decisions": decisions, "anniversaries": anniversary_candidates,
-            "skipped": skipped, "rejected": rejected}
+    atmosphere_calibration, safety_hit_verdicts = _validate_group_calibration(output, manifest)
+    result = {"summary": redact_text(output["summary"]), "proposals": proposals,
+              "pending_decisions": decisions, "anniversaries": anniversary_candidates,
+              "skipped": skipped, "rejected": rejected}
+    if atmosphere_calibration is not None:
+        result["atmosphere_calibration"] = atmosphere_calibration
+    if safety_hit_verdicts:
+        result["safety_hit_verdicts"] = safety_hit_verdicts
+    return result

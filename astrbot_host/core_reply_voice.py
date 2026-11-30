@@ -209,14 +209,24 @@ def _captured_speech(core, visible):
     selected = []
     for index, (position, speech) in enumerate(authored["spans"]):
         displayed = visible_speech(speech)
+        lang = getattr(speech, "lang", "")
         if authored["visible"].startswith(displayed, position):
             left, right = max(start, position), min(end, position + len(displayed))
             if right > left:
-                selected.append(slice_speech(speech, left - position, right - position))
+                piece = slice_speech(speech, left - position, right - position)
+                if lang:
+                    from companion_v2.conversation.voice_reply import AuthoredSpeech
+                    piece = AuthoredSpeech(piece, lang=lang)
+                selected.append(piece)
         elif index not in authored["used"] and start <= position < end:
             selected.append(speech)
             authored["used"].add(index)
-    return "\n".join(selected)
+    joined = "\n".join(selected)
+    langs = {getattr(item, "lang", "") for item in selected if getattr(item, "lang", "")}
+    if len(langs) == 1 and joined:
+        from companion_v2.conversation.voice_reply import AuthoredSpeech
+        return AuthoredSpeech(joined, lang=next(iter(langs)))
+    return joined
 
 
 def _plain_text(message):
@@ -373,7 +383,13 @@ def _extract_segment_speech(core, message, policy, *, singsing, whole=False, pre
     voice_source = getattr(message, "_companion_v2_voice_source", source if checked_code else visible)
     captured_speech = _captured_speech(core, voice_source) if not spans else ""
     candidates = speech_candidates(visible, (visible,), spans, policy)
-    segment_speech = captured_speech or (candidates[0].strip() if candidates else "")
+    first_candidate = candidates[0] if candidates else ""
+    first_stripped = first_candidate.strip() if first_candidate else ""
+    first_lang = getattr(first_candidate, "lang", "")
+    if first_lang and first_stripped:
+        from companion_v2.conversation.voice_reply import AuthoredSpeech
+        first_stripped = AuthoredSpeech(first_stripped, lang=first_lang)
+    segment_speech = captured_speech or first_stripped
     fallback_plain = False
     if not segment_speech:
         fallback = _voice_only_plain_fallback_speech(

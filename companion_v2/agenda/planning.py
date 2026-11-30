@@ -385,6 +385,11 @@ class CalendarPlanning:
                 '用一小段可直接给绘画模型使用的中文写一套衣着，包含颜色、衣料和必要配件。'
                 '写一套能在今天复用的穿搭，限服装与配件。信息不足时按角色平常的风格搭配。'
             )
+        planned_queries = [] if (job["mode"] in ("daily", "horizon") and context.scope.kind is ScopeKind.PRIVATE) else None
+        if planned_queries is not None:
+            prompt_instruction += (
+                '\n若临近重要日期或兴趣需要做背景功课，可在顶层可选提供 exploration_queries（最多 2 条简短去敏搜索词，不含姓名/电话/邮箱/私密信息）；不需要时省略。'
+            )
         if ":review:" in job["slot"]:
             prompt_instruction += ("\n当前是新时段对剩余一天的重新观察：按 now 之后的最新日历与角色状态重新考虑，"
                 "跳过已经过去的时段和已存在安排，不补写旧请求、不补造完成记录。")
@@ -403,13 +408,18 @@ class CalendarPlanning:
         try:
             if completion.draft is None:
                 raise TaskError("planning_output_invalid", "planning needs a complete result")
-            items, rejected = parse_output(completion.draft.text, job, outfit=outfit)
+            items, rejected = parse_output(
+                completion.draft.text, job, outfit=outfit, exploration_queries=planned_queries,
+            )
             await self.guard(context, job["instruction"])
             receipts = []
             replaced = 0
             with self.runtime.transaction() as connection:
                 run.validate()
                 run.begin_effect()
+                if planned_queries:
+                    from companion_v2.proactive.exploration import store_planned_queries
+                    store_planned_queries(connection, context, planned_queries, at=job["at"])
                 if outfit:
                     day = job["at"].astimezone(ZoneInfo(job["settings"]["planning_timezone"])).date().isoformat()
                     connection.execute(
