@@ -152,8 +152,23 @@ window.CompanionStateEditor = (() => {
         draft={kind,base,token:status.contact.edit_token,values:{...base},purposes:structuredClone(contact.purposes(status.contact)),stale:false};
       } else if(configKinds.has(kind)) {
         const token=kind==="settings"&&windowSelected()?status.edit_token:status.role_edit_token;
-        if(typeof token!=="string")return;
-        if(kind!=="settings"&&!maintenance?.fields(kind).every(key=>key==="planning_density"&&status.settings?.[key]===undefined?true:maintenance.validField(key,status.settings?.[key])))return;
+        if(typeof token!=="string") {
+          if(notify){category=categoryOf(kind);say("当前角色编辑令牌尚未就绪，请先刷新状态或重新选择窗口后再试。",true);emit();}
+          return false;
+        }
+        if(kind!=="settings") {
+          const fields=maintenance?.fields(kind)||[];
+          const invalidKeys=fields.filter(key=>!maintenance.validField(key,key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings?.[key]));
+          if(!fields.length||invalidKeys.length) {
+            if(notify) {
+              category=categoryOf(kind);
+              const detail=invalidKeys.length?`（待核对字段：${invalidKeys.map(key=>maintenance?.label?.(key)||key).join("、")}）`:"";
+              say(`当前状态快照暂不可直接编辑${detail}，请刷新页面或重新读取状态后再试。`,true);
+              emit();
+            }
+            return false;
+          }
+        }
         const base=Object.fromEntries(editableFields(kind).map(key=>[key,key==="presence_priority"?(status.settings?.[key]??"custom_first"):key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings[key]]));
         draft={kind,base,token,windowToken:status.edit_token,roleToken:status.role_edit_token,
           values:{...base},implicit:!notify,currentPhase:status.state?.cycle_timeline?.phase,
@@ -380,9 +395,15 @@ window.CompanionStateEditor = (() => {
       if(!kind)return "";
       const title=maintenance?.titles[kind]||"QQ 展示设置";
       const tokenReady=typeof (kind==="settings"&&windowSelected()?status.edit_token:status.role_edit_token)==="string";
+      const kindFields=kind==="settings"||kind==="align"?[]:(maintenance?.fields(kind)||[]);
+      const invalidFields=kind==="settings"||kind==="align"?[]:kindFields.filter(key=>!maintenance.validField(key,status.settings?.[key]));
       const unavailable=!tokenReady||(kind==="settings"?!editableFields(kind).every(key=>key==="typing_refresh_seconds"?Number.isInteger(status.settings?.[key])&&status.settings[key]>=1&&status.settings[key]<=10:key==="presence_priority"?(status.settings?.[key]===undefined||validPresencePriority(status.settings[key])):typeof status.settings?.[key]==="boolean")
-        :kind==="align"?!maintenance.canAlign(status):!maintenance?.fields(kind)?.length
-          ||!maintenance.fields(kind).every(key=>maintenance.validField(key,status.settings?.[key])));
+        :kind==="align"?!maintenance.canAlign(status):!kindFields.length||invalidFields.length>0);
+      const unavailableReason=!unavailable?"":!tokenReady?"角色编辑令牌尚未就绪，请先读取或刷新当前角色状态"
+        :kind==="settings"?"当前展示设置快照不完整，请刷新状态后再试"
+        :kind==="align"?"请先开启生理期模拟并读取角色状态"
+        :!kindFields.length?"当前配置项定义尚未就绪，请刷新页面后再试"
+        :`当前快照中有待核对字段（${invalidFields.map(key=>maintenance?.label?.(key)||key).join("、")}），请刷新状态后再试`;
       const editing=draft&&(draft.kind===kind||feature==="cycle"&&draft.kind==="align"||feature==="planning"&&draft.kind==="wording");
       const action=feature==="home"?"home":feature==="energy"?"intensity":kind;
       const scopes=feature==="presentation"?"当前角色 · QQ 展示":"当前人格";
@@ -398,7 +419,7 @@ window.CompanionStateEditor = (() => {
       const alignReady=maintenance?.canAlign(status);
       const alignAction=feature==="cycle"&&draft?.kind!=="align"
         ?`<section class="state-config-calibration"><div><h4>校准当前周期</h4><p>按实际周期日重建定位，会清除旧周期感受；“交回角色判断”在下次维护采纳。</p></div><button type="button" class="memory-button" data-state-edit="align" ${busy||loading||pending||!alignReady?"disabled":""} ${alignReady?"":"title=\"请先开启生理期模拟并读取角色状态\""}>校准当前周期</button></section>`:"";
-      const sharedForm=editing?form({after:details+related+alignAction,grouped:true}):`<div class="state-feature-action-bar"><div class="state-feature-action-copy"><span class="state-feature-action-kicker">${feature==="home"?"展示与维护":"配置与表达"}</span><p class="state-feature-scope">${summary}</p>${displayed}</div><button type="button" class="memory-button state-feature-action-btn" data-state-edit="${action}" ${busy||loading||pending||unavailable||calendarEditor?.interacting?"disabled":""}>${feature==="home"?"配置状态与首页展示":feature==="energy"?"调整能量表达":"配置"+title}</button></div>`;
+      const sharedForm=editing?form({after:details+related+alignAction,grouped:true}):`<div class="state-feature-action-bar"><div class="state-feature-action-copy"><span class="state-feature-action-kicker">${feature==="home"?"展示与维护":"配置与表达"}</span><p class="state-feature-scope">${summary}</p>${displayed}</div><button type="button" class="memory-button state-feature-action-btn" data-state-edit="${action}" ${busy||loading||pending||unavailable||calendarEditor?.interacting?"disabled":""}${unavailableReason?` title="${e(unavailableReason)}"`:""}>${feature==="home"?"配置状态与首页展示":feature==="energy"?"调整能量表达":"配置"+title}</button></div>`;
       const feedbackVisible=feature==="home"
         ?category==="home"
         :feature==="presentation"
@@ -426,12 +447,16 @@ window.CompanionStateEditor = (() => {
           <button type="button" class="memory-button" data-state-edit="dismiss" ${busy?"disabled":""}>结束核对</button></div></div>`:""}`;
     }
     function weatherMarkup() {
-      const unavailable=typeof status.role_edit_token!=="string"
-        ||!maintenance?.fields("weather")?.every(key=>maintenance.validField(key,status.settings?.[key]));
+      const tokenReady=typeof status.role_edit_token==="string";
+      const weatherFields=maintenance?.fields("weather")||[];
+      const invalidWeatherFields=weatherFields.filter(key=>!maintenance.validField(key,status.settings?.[key]));
+      const unavailable=!tokenReady||!weatherFields.length||invalidWeatherFields.length>0;
+      const unavailableReason=!unavailable?"":!tokenReady?"角色编辑令牌尚未就绪，请先读取或刷新当前角色状态"
+        :`当前天气快照中有待核对字段（${invalidWeatherFields.map(key=>maintenance?.label?.(key)||key).join("、")}），请刷新状态后再试`;
       return `<section class="state-weather-config" aria-label="角色天气设置">${category==="weather"?feedbackMarkup():""}
         ${draft?.kind==="weather"?form():`<div class="state-weather-config-summary"><div><span>角色天气</span><strong>${maintenance.actionSummary("weather",status,e)}</strong>
           <p>按角色所在地读取实况；地点和观测时效随当前人格保存。天气凭据由宿主管理。</p></div>
-          <button type="button" class="memory-button" data-state-edit="weather" ${busy||loading||pending||unavailable?"disabled":""}>编辑地点与感知</button></div>`}
+          <button type="button" class="memory-button" data-state-edit="weather" ${busy||loading||pending||unavailable?"disabled":""}${unavailableReason?` title="${e(unavailableReason)}"`:""}>编辑地点与感知</button></div>`}
       </section>`;
     }
     function markup({section="state",configPanel=null,feature=null,related="",details=""}={}) {
