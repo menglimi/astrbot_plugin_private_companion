@@ -761,3 +761,143 @@ test("Setup guide keeps 陪伴通用模型 editable after initialization and sav
   assert.equal(saveCall.body.provider_id, "p1");
   assert.equal(saveCall.body.fallback_provider_id, "p3");
 });
+
+test("PR-20: Pinyin ü→u normalization, multi-polyphone variants, dead polyphone cleanup, wholeSynonyms & aliases", () => {
+  const win = loadEngineWindow();
+  const engine = win.CompanionSearchEngine;
+
+  /* 1. ü→u normalization matches both standard u-input and v-input */
+  for (const [text, query] of [
+    ["整理策略", "celue"],
+    ["整理策略", "zhenglicelue"],
+    ["整理策略", "celve"],
+    ["内容过滤", "guolu"],
+    ["内容过滤", "guolv"],
+    ["模型倍率", "beilu"],
+    ["模型倍率", "beilv"],
+    ["女性角色", "nuxing"],
+    ["女性角色", "nvxing"],
+  ]) {
+    const py = engine.toPinyin(text);
+    const score = engine.matchPinyinMeta(py, query);
+    assert.ok(score >= 0.72, `Expected "${query}" to match "${text}", got score=${score} (variants=${JSON.stringify(py.variants)})`);
+  }
+
+  /* 2. Multi-polyphone combinations (two polyphones in one phrase) */
+  const poly = engine.toPinyin("角色调整");
+  assert.ok(engine.matchPinyinMeta(poly, "juesetiaozheng") >= 0.72, "juesetiaozheng should match 角色调整");
+  assert.ok(engine.matchPinyinMeta(poly, "jiaosetiaozheng") >= 0.72, "jiaosetiaozheng should match 角色调整");
+  assert.ok(engine.matchPinyinMeta(poly, "juesediaozheng") >= 0.72, "juesediaozheng should match 角色调整");
+
+  /* 3. Dead polyphones ("应"/"当"/"间") removed from source table */
+  const engineSrc = fs.readFileSync(path.join(PAGE_DIR, "search-engine.js"), "utf8");
+  const polyBlock = engineSrc.slice(engineSrc.indexOf("const POLYPHONE_MAP"), engineSrc.indexOf("};", engineSrc.indexOf("const POLYPHONE_MAP")) + 2);
+  for (const dead of ["应", "当", "间"]) {
+    assert.ok(!polyBlock.includes(`"${dead}"`), `Dead polyphone "${dead}" should be removed from POLYPHONE_MAP`);
+  }
+
+  /* 4. wholeSynonyms consumed in scoreEntry for multi-word synonym phrases */
+  const prepared = engine.prepare([
+    {
+      label: "配置导入导出",
+      help: "批量导入导出配置快照",
+      aliases: ["导入导出"],
+      key: "config_port",
+    },
+    {
+      label: "网页极简性能模式",
+      help: "低配设备节省资源",
+      aliases: ["极简", "极简模式"],
+      key: "performance.enabled",
+    },
+  ]);
+  const wholeHits = engine.search(prepared, "config port");
+  assert.ok(wholeHits.some(h => h.item.key === "config_port"), "Multi-word synonym query 'config port' should hit via wholeSynonyms");
+  const liteHits = engine.search(prepared, "极简");
+  assert.equal(liteHits[0]?.item?.key, "performance.enabled", "极简 alias must rank performance.enabled #1");
+});
+
+test("PR-20: All-features filter caches prepared index across keystrokes and invalidates when rows change", () => {
+  const { sandbox, af } = createAllFeaturesHarness();
+  const hostEl = makeFakeElement();
+  const countEl = makeFakeElement();
+  const clearBtn = makeFakeElement({ hidden: true });
+  sandbox.document.querySelector = sel => ({
+    "#allFeatureResultsHost": hostEl,
+    "[data-all-feature-count]": countEl,
+    "[data-all-feature-clear-filter]": clearBtn,
+  }[sel] || null);
+
+  let prepareCalls = 0;
+  const origPrepare = sandbox.window.CompanionSearchEngine.prepare;
+  sandbox.window.CompanionSearchEngine.prepare = function (...args) {
+    prepareCalls += 1;
+    return origPrepare.apply(this, args);
+  };
+
+  af.filterAllFeatures("转");
+  const afterFirst = prepareCalls;
+  assert.ok(afterFirst <= 2, `First query should prepare rows + static extension strip at most once each, got ${afterFirst}`);
+  af.filterAllFeatures("转告");
+  af.filterAllFeatures("fdr");
+  assert.equal(prepareCalls, afterFirst, "Repeated keystrokes on identical rows must reuse cached prepared indexes with zero rebuilds");
+
+  /* Mutating the underlying row list must invalidate and rebuild once */
+  af.allFeaturesState.extraRows.push({
+    key: "synthetic.extra",
+    name: "synthetic_extra",
+    field: "enabled",
+    domain: "全局检索与预算",
+    label: "动态新增开关",
+    help: "测试缓存失效",
+    groupTitle: "测试组",
+    scopeLabel: "测试",
+    sourceTag: "测试",
+    value: true,
+    editable: false,
+  });
+  af.filterAllFeatures("动态新增");
+  assert.equal(prepareCalls, afterFirst + 1, "Row change must invalidate and rebuild only the row index once");
+  assert.match(hostEl.innerHTML, /data-all-feature-key="synthetic\.extra"/);
+});
+
+test("PR-20: Dynamic catalog.performance_tuning wiring, huawei_health_sync container fix, and standalone coverage", () => {
+  const win = loadEngineWindow();
+  const reg = win.CompanionSearchRegistry;
+
+  /* 1. Builtin huawei_health_sync points to config-health (never hidden config-screen) */
+  const offlineEntries = reg.collectSettings();
+  const hwSync = offlineEntries.find(e => e.field === "huawei_health_sync");
+  assert.ok(hwSync, "huawei_health_sync must exist");
+  assert.equal(hwSync.location.perceptionTab, "config-health:perception-detail-health");
+
+  /* 2. Standalone page field-level coverage exists offline */
+  for (const expectedField of [
+    "health_enabled",
+    "tts_create_provider",
+    "image_gen_endpoints",
+    "laya_connection_mode",
+    "pricing_display_currency",
+    "quota_add_station",
+    "room_scene_theme",
+    "room_house_style",
+  ]) {
+    assert.ok(offlineEntries.some(e => e.field === expectedField), `Missing standalone field entry: ${expectedField}`);
+  }
+
+  /* 3. Backend catalog.performance_tuning is consumed dynamically without duplicates */
+  reg.setCatalog({
+    performance_tuning: [
+      { key: "performance_tuning_profile", label: "性能调优档位", hint: "从后端下发", target: "tuning", aliases: ["低配模式"] },
+      { key: "custom_dynamic_slot", label: "动态下发并发槽位", hint: "验证实时消费", target: "tuning", aliases: ["动态槽位"] },
+      { key: "database_health_compaction", label: "数据库健康体检与瘦身", hint: "从后端下发", target: "storage", aliases: ["瘦身"] },
+    ],
+  });
+  const liveEntries = reg.collectSettings();
+  const dynamicEntry = liveEntries.find(e => e.field === "custom_dynamic_slot");
+  assert.ok(dynamicEntry, "Dynamic backend performance_tuning item must be wired automatically");
+  assert.equal(dynamicEntry.location.tuningField, "custom_dynamic_slot");
+  assert.equal(dynamicEntry.location.selector, '[data-tuning-field="custom_dynamic_slot"]');
+  const profileCount = liveEntries.filter(e => e.field === "performance_tuning_profile").length;
+  assert.equal(profileCount, 1, "performance_tuning_profile must not duplicate when catalog provides it");
+});

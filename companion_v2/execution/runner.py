@@ -258,13 +258,40 @@ class LocalTaskRunner(_TaskRunner):
         return await self._run(lambda: self.supervisor.claim(lane))
 
 
+DEFAULT_FOREGROUND_CHECK_INTERVAL = 0.05
+DEFAULT_BACKGROUND_CHECK_INTERVAL = 0.5
+
+
+def _default_exact_check_interval(supervisor: TaskSupervisor, kinds: frozenset[str]) -> float:
+    """Use a calmer 0.5s fencing poll for background-only runners while keeping foreground snappy."""
+    if not kinds:
+        return DEFAULT_FOREGROUND_CHECK_INTERVAL
+    registrations = getattr(supervisor, "registrations", None)
+    if not registrations:
+        return DEFAULT_FOREGROUND_CHECK_INTERVAL
+    lanes = []
+    for kind in kinds:
+        registration = registrations.get(kind)
+        if registration is None:
+            return DEFAULT_FOREGROUND_CHECK_INTERVAL
+        lanes.append(registration.definition.lane)
+    if lanes and all(lane is Lane.BACKGROUND for lane in lanes):
+        return DEFAULT_BACKGROUND_CHECK_INTERVAL
+    return DEFAULT_FOREGROUND_CHECK_INTERVAL
+
+
 class ExactTaskRunner(_TaskRunner):
     """Run one submitted child; share cancellation/fencing semantics with queue workers."""
 
-    def __init__(self, supervisor, kinds: frozenset[str], handler, *, check_interval=0.05, stop_grace=0.1,
+    def __init__(self, supervisor, kinds: frozenset[str], handler, *, check_interval=None, stop_grace=0.1,
                  waiting=None, retain_refusals=False):
+        resolved_interval = (
+            _default_exact_check_interval(supervisor, kinds)
+            if check_interval is None
+            else check_interval
+        )
         super().__init__(supervisor, {kind: handler for kind in kinds},
-                         check_interval=check_interval, stop_grace=stop_grace)
+                         check_interval=resolved_interval, stop_grace=stop_grace)
         if waiting is not None and waiting.supervisor is not supervisor:
             raise ValueError("waiting must use the original task supervisor")
         if type(retain_refusals) is not bool:

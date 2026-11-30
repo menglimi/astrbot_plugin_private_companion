@@ -132,16 +132,27 @@ def publish(*, check=False, preview=None):
     bundle_css = "\n".join(css_parts).rstrip("\n") + "\n"
     bundle_hash = hashlib.sha256(bundle_css.encode("utf-8")).hexdigest()[:16]
     projected["bundle.css"] = emit(SOURCE / "bundle.css", bundle_css.encode("utf-8"))
-    index_path = SOURCE / "index.html"
-    index_text = index_path.read_text(encoding="utf-8-sig")
-    index_text = re.sub(r"bundle\.css\?v=[^\"]+", f"bundle.css?v={bundle_hash}", index_text)
-    projected["index.html"] = emit(index_path, index_text.encode("utf-8"))
 
     files = {p.relative_to(SOURCE).as_posix(): normalized_payload(p, p.read_bytes())
              for p in sorted(SOURCE.rglob("*"))
-             if p.is_file() and p.name not in {"page-build.json", "shell-preview.html", "shell-preview-mock.html"}
+             if p.is_file() and p.name not in {"index.html", "page-build.json", "shell-preview.html", "shell-preview-mock.html"}
              and p.suffix.lower() not in {".bak", ".backup"} and "__pycache__" not in p.parts}
     files.update(projected)
+    asset_hashes = {name: hashlib.sha256(payload).hexdigest() for name, payload in sorted(files.items())}
+
+    def _sync_asset_version(match):
+        attr, rel = match.group(1), match.group(2)
+        digest = asset_hashes.get(rel)
+        if not digest or rel == "bundle.css":
+            return match.group(0)
+        return f'{attr}="{rel}?v={digest[:12]}"'
+
+    index_path = SOURCE / "index.html"
+    index_text = index_path.read_text(encoding="utf-8-sig")
+    index_text = re.sub(r"bundle\.css\?v=[^\"]+", f"bundle.css?v={bundle_hash}", index_text)
+    index_text = re.sub(r'(src|href)="([^"?#]+\.(?:js|css))\?v=[0-9a-f]{12}"', _sync_asset_version, index_text)
+    projected["index.html"] = emit(index_path, index_text.encode("utf-8"))
+    files["index.html"] = projected["index.html"]
     hashes = {name: hashlib.sha256(payload).hexdigest() for name, payload in sorted(files.items())}
     manifest = (json.dumps({"source": "astrbot_plugin_private_companion/pages/陪伴小屋",
         "workspaces": WORKSPACES, "files": hashes}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")

@@ -15,7 +15,9 @@ from companion_v2.adapters.astrbot.native import configured_default_persona_id, 
 from companion_v2.execution.models import TaskError, require
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
-from companion_v2.persona_designer.protocol import MAX_DOCUMENT_BYTES, document, model_request, model_response
+from companion_v2.persona_craft.models import MAX_PERSONA_SOURCE_CHARS
+from companion_v2.persona_designer.protocol import (MAX_DOCUMENT_BYTES, TEXT_LIMITS, document,
+                                                    model_request, model_response)
 from companion_v2.persona_designer.store import DraftStore
 from .bootstrap_provider import (provider_identifier, supported_text_provider,
                                  text_provider_catalog, text_provider_predicate)
@@ -174,7 +176,8 @@ class PersonaDesignerWebAPI:
             except Exception:
                 persona_summaries = {}
         return {"models": models, "personas": personas, "default_persona_id": selected,
-                "persona_issue": persona_issue, "persona_summaries": persona_summaries}
+                "persona_issue": persona_issue, "persona_summaries": persona_summaries,
+                "limits": dict(TEXT_LIMITS)}
 
     async def persona(self, owner):
         query = self._query(("id",))
@@ -200,8 +203,11 @@ class PersonaDesignerWebAPI:
         if not isinstance(record, dict):
             record = vars(record) if record is not None else {}
         text = persona_instruction(record)
-        if len(text) > 30000:
-            raise TaskError("persona_designer_source_large", "这份人设较长，请手动选取需要优化的部分。")
+        if len(text) > MAX_PERSONA_SOURCE_CHARS:
+            raise TaskError(
+                "persona_designer_source_large",
+                f"这份人设超过 {MAX_PERSONA_SOURCE_CHARS} 字上限，请手动选取需要优化的部分。",
+            )
         return {"id": identifier, "name": record.get("name") or identifier, "text": text}
 
     async def _text_chat(self, provider, *, prompt, system):

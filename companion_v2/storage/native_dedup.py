@@ -78,6 +78,47 @@ DEDUP_INDEX_STATEMENTS = (
     "ON conversation_contexts(context_key)",
     "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_kind_role "
     "ON conversation_contexts(scope_kind, role_binding_key)",
+    # Covering expression indexes so ``matching_context_hashes`` seeks directly
+    # without scanning ``conversation_contexts`` or touching table pages.
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_role_scope "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.role_binding.scope.native_scope_id'), "
+    "json_extract(context_json, '$.role_binding.scope.session_id'), "
+    "json_extract(context_json, '$.role_binding.scope.conversation_id'), "
+    "context_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_audience_scope "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.audience.scope.installation_id'), "
+    "json_extract(context_json, '$.audience.scope.platform'), "
+    "json_extract(context_json, '$.audience.scope.kind'), "
+    "json_extract(context_json, '$.audience.scope.native_scope_id'), "
+    "json_extract(context_json, '$.audience.scope.bot_id'), "
+    "json_extract(context_json, '$.audience.scope.account_id'), "
+    "json_extract(context_json, '$.audience.scope.session_id'), "
+    "context_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_role_bot_inst "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.role_binding.role.subject_id'), "
+    "json_extract(context_json, '$.role_binding.scope.bot_id'), "
+    "json_extract(context_json, '$.role_binding.scope.installation_id'), "
+    "scope_kind, "
+    "json_extract(context_json, '$.actor.subject.subject_id'), "
+    "context_hash)",
+)
+
+# Dead expression indexes whose ``json_extract(context_json, ...)`` keys evaluate
+# to NULL on every deduplicated ``{"_ctx_ref":"<sha256>"}`` row, plus the unused
+# duplicate ``conversation_native_turn_context_idx`` superseded by
+# ``conversation_native_turn_context_recent_idx``.
+DEAD_NATIVE_INDEX_NAMES = (
+    "conversation_native_input_role_idx",
+    "conversation_native_observations_private_participant_idx",
+    "conversation_native_obs_role_input_recent_idx",
+    "conversation_native_scope_idx",
+    "conversation_native_turns_scope_family_idx",
+    "conversation_native_turns_private_participant_idx",
+    "idx_core_reply_scope_lookup",
+    "conversation_native_turn_context_idx",
 )
 
 
@@ -149,12 +190,41 @@ def _has_table(runtime_or_conn: Any, table_name: str) -> bool:
     return table_exists(runtime_or_conn, table_name)
 
 
-def ensure_dedup_tables(connection: sqlite3.Connection) -> None:
+def ensure_dedup_tables(connection: sqlite3.Connection) -> bool:
     """Idempotently create dedup lookup tables and indexes on an open connection."""
+    existing_indexes = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL"
+        )
+    }
     for statement in DEDUP_TABLE_STATEMENTS:
         connection.execute(statement)
     for statement in DEDUP_INDEX_STATEMENTS:
         connection.execute(statement)
+    after_indexes = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL"
+        )
+    }
+    return after_indexes != existing_indexes
+
+
+def drop_dead_native_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
+    """Idempotently drop superseded all-NULL ``json_extract(context_json)`` and redundant indexes."""
+    existing = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL"
+        )
+    }
+    dropped: list[str] = []
+    for index_name in DEAD_NATIVE_INDEX_NAMES:
+        if index_name in existing:
+            connection.execute(f"DROP INDEX IF EXISTS {index_name}")
+            dropped.append(index_name)
+    return tuple(dropped)
 
 
 # ---------------------------------------------------------------------------
@@ -730,4 +800,7 @@ def dedup_native_storage(
                             (new_ctx, rowid),
                         )
 
+    with runtime.transaction() as connection:
+        dropped = drop_dead_native_indexes(connection)
+    stats["dead_indexes_dropped"] = len(dropped)
     return stats

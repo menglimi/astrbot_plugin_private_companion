@@ -22,10 +22,11 @@ from companion_v2.expression import learning as style_learning
 from companion_v2.expression import style_rotation
 from companion_v2.expression import rule_details
 from companion_v2.expression.style_evidence import evidence_snapshot
+from companion_v2.expression.window_scope import handles_allowed
 from companion_v2.foundation.refs import ScopeKind
 
 from .foreground import ContextContribution, ContributionState
-from .scope_family import group_identity_key, scope_family_keys
+from .scope_family import group_identity_key, same_stable_group_scope, scope_family_keys
 
 
 SNAPSHOT_VERSION = "conversation.expression-style-context.v2"
@@ -200,16 +201,12 @@ class ConversationExpressionStyleContext:
                     else:
                         source = self.catalog.evidence_context(window, context)
                         eligible = self.catalog.private_source_available(source, context, at)
-                elif source_kind in ("shared_pack", "legacy_expression"):
-                    # These rules carry their own text, so they belong to the
-                    # group and follow it through conversation rotations. The
-                    # rows above already come from exactly these two sources.
+                else:
+                    # A group owns both self-contained and dialogue rules across
+                    # AstrBot's ``/new`` conversation rotations, scoped to the
+                    # stable group family (platform, bot, account, group, session, role).
                     eligible = row["scope_key"] in own or (
                         family is not None and row["scope_key"] in family)
-                else:
-                    # A dialogue rule is re-read from the live window it was
-                    # captured in, so it stays bound to that exact window.
-                    eligible = row["scope_key"] == scope_key
             except Exception:
                 eligible = False
             if eligible:
@@ -224,8 +221,18 @@ class ConversationExpressionStyleContext:
             # still-valid rules out of the bounded rotation.
             if eligible and window.get("source_kind") == "conversation_input":
                 try:
-                    source = self.catalog.evidence_context(window, context)
-                    eligible = self.catalog.reviews.allows_handles(source, json.loads(row["evidence_json"]))
+                    handles = json.loads(row["evidence_json"])
+                    if evidence_snapshot(window, handles) is not None:
+                        source = None
+                        if window.get("context_key"):
+                            try:
+                                source = self.catalog.evidence_context(window, context)
+                            except TaskError:
+                                source = None
+                        eligible = handles_allowed(self.catalog, context, handles, source=source)
+                    else:
+                        source = self.catalog.evidence_context(window, context)
+                        eligible = handles_allowed(self.catalog, context, handles, source=source)
                 except Exception:
                     eligible = False
             if eligible:
@@ -330,9 +337,18 @@ class ConversationExpressionStyleContext:
         if evidence_snapshot(window, handles) is not None:
             # The cited conversation may have been cleaned; the run's bounded
             # excerpt is the immutable evidence that was reviewed and adopted.
-            if (source_kind == "conversation_input"
-                    and not self.catalog.reviews.allows_handles(context, handles)):
-                raise TaskError("expression_sample_changed", "sample approval was revoked")
+            if (context.scope.kind is ScopeKind.GROUP
+                    and not self._owns_rule_scope(row["scope_key"], context, memo)):
+                raise TaskError("expression_style_context_changed", "group style rule belongs to another scope")
+            if source_kind == "conversation_input":
+                source = None
+                if window.get("context_key"):
+                    try:
+                        source = self.catalog.evidence_context(window, context)
+                    except TaskError:
+                        source = None
+                if not handles_allowed(self.catalog, context, handles, source=source):
+                    raise TaskError("expression_sample_changed", "sample approval was revoked")
             basis = "adopted_dialogue_expression_snapshot"
         elif source_kind == "legacy_expression":
             from companion_v2.expression.legacy_import import evidence
@@ -348,11 +364,16 @@ class ConversationExpressionStyleContext:
         else:
             original = self.catalog.evidence_context(window, context)
             if context.scope.kind.value == "group":
-                if row["scope_key"] != digest(context.scope):
-                    raise TaskError("expression_style_context_changed", "group style rule belongs to another window")
+                if (not self._owns_rule_scope(row["scope_key"], context, memo)
+                        or not same_stable_group_scope(
+                            original.scope, context.scope,
+                            left_role=original.role_binding.role,
+                            right_role=context.role_binding.role)):
+                    raise TaskError("expression_style_context_changed", "group style rule belongs to another group or role")
             elif not self.catalog.private_source_available(original, context, at):
                 raise TaskError("expression_sample_changed", "source relationship or selection is no longer authorized")
-            if source_kind == "conversation_input" and not self.catalog.reviews.allows_handles(original, handles):
+            if (source_kind == "conversation_input"
+                    and not handles_allowed(self.catalog, context, handles, source=original)):
                 raise TaskError("expression_sample_changed", "sample approval was revoked")
             self.catalog.resolve_handles(handles, opened_at, closed_at, original, at, source_kind=source_kind)
             basis = "adopted_dialogue_expression" if source_kind == "conversation_input" else "adopted_role_expression"

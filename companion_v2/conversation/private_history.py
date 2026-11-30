@@ -10,6 +10,7 @@ from companion_v2.execution.models import TaskContext, TaskError, digest, requir
 from companion_v2.foundation.refs import ScopeKind
 
 from .reset import boundary, require_current_batch
+from .turn_dedup import collapse_turn_assistant_items, is_substantial_duplicate
 
 
 VERSION = "conversation.private_history.v1"
@@ -59,7 +60,8 @@ class PrivateConversationHistory:
             raise TaskError("private_history_unavailable", "private dialogue requires its original message owner")
         self.confirmed._authorize(context, action, at)
 
-    def _cached_body(self, ref, context, at, *, historical=False, round_metadata=False):
+    def _cached_body(self, ref, context, at, *, historical=False, round_metadata=False,
+                     native_turn_ids=None):
         """Reuse one validated reference inside a single capture.
 
         同一条对话快照会被每个分段、每条引用重复展开；一次 `_capture` 里
@@ -68,22 +70,36 @@ class PrivateConversationHistory:
         """
         scope = self.confirmed._validation.get()
         if scope is None:
-            return self._body(ref, context, at, historical=historical, round_metadata=round_metadata)
+            return self._body(ref, context, at, historical=historical, round_metadata=round_metadata,
+                              native_turn_ids=native_turn_ids)
         key = (context.key, stamp(at), historical, round_metadata,
                json.dumps(ref, ensure_ascii=False, sort_keys=True))
         hit = scope["dialogue"].get(key)
         if hit is None:
-            hit = self._body(ref, context, at, historical=historical, round_metadata=round_metadata)
+            hit = self._body(ref, context, at, historical=historical, round_metadata=round_metadata,
+                             native_turn_ids=native_turn_ids)
             scope["dialogue"][key] = hit
         return {**hit}
 
-    def _body(self, ref, context, at, *, historical=False, round_metadata=False):
+    def _body(self, ref, context, at, *, historical=False, round_metadata=False,
+              native_turn_ids=None):
         self.reference_key(ref)
         if ref["kind"] in ("native_input", "native_reply"):
             from .native_history import body
             item = body(self.messages, ref, context, at, historical=historical)
             if round_metadata:
-                item["_history_round"] = "native:" + ref["observation_id"]
+                obs_id = ref["observation_id"]
+                if native_turn_ids is not None:
+                    turn_id = native_turn_ids.get(obs_id, "")
+                else:
+                    row = self.runtime.read_one(
+                        "SELECT turn_id FROM conversation_native_observations WHERE observation_id = ?",
+                        (obs_id,),
+                    )
+                    turn_id = row["turn_id"] if row is not None and row["turn_id"] else ""
+                item["_history_round"] = (
+                    "native-turn:" + turn_id if turn_id else "native:" + obs_id
+                )
             return item
         if ref["kind"] == "reply":
             original = {key: value for key, value in ref.items() if key != "kind"}
@@ -139,8 +155,30 @@ class PrivateConversationHistory:
         keys = [self.reference_key(ref) for ref in snapshot["references"]]
         if len(set(keys)) != len(keys):
             raise TaskError("private_history_invalid", "dialogue references must be unique")
-        items = tuple(self._cached_body(ref, context, at, historical=historical, round_metadata=round_metadata)
-                      for ref in snapshot["references"])
+        native_turn_ids = None
+        if round_metadata:
+            native_ids = tuple(dict.fromkeys(
+                ref["observation_id"] for ref in snapshot["references"]
+                if ref["kind"] in ("native_input", "native_reply")
+            ))
+            if native_ids:
+                native_turn_ids = {}
+                for offset in range(0, len(native_ids), 500):
+                    chunk = native_ids[offset:offset + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in self.runtime.read_all(
+                        f"SELECT observation_id, turn_id FROM conversation_native_observations "
+                        f"WHERE observation_id IN ({placeholders})",
+                        chunk,
+                    ):
+                        native_turn_ids[row["observation_id"]] = row["turn_id"] or ""
+        items = tuple(
+            self._cached_body(
+                ref, context, at, historical=historical, round_metadata=round_metadata,
+                native_turn_ids=native_turn_ids,
+            )
+            for ref in snapshot["references"]
+        )
         if sum(len(json.dumps({key: value for key, value in item.items() if not key.startswith("_")},
                               ensure_ascii=False)) for item in items) > MAX_CHARS:
             raise TaskError("private_history_invalid", "dialogue exceeds its bounded context budget")
@@ -169,11 +207,20 @@ class PrivateConversationHistory:
             WHERE h.origin_key = ? AND b.rowid > ? AND h.delivered_at <= ?
         ) GROUP BY batch_id ORDER BY latest_at DESC, batch_id DESC LIMIT ?""",
             (context.key, sequence, stamp(at), context.key, sequence, stamp(at), scan_limit))
-        native = native_rows(self.runtime, context, end=stamp(at), limit=scan_limit)
+        native_scan_limit = min(MAX_REFERENCES, scan_limit * 8)
+        native = native_rows(self.runtime, context, end=stamp(at), limit=native_scan_limit)
+        native_groups = {}
+        for row in native:
+            group_id = row["turn_id"] or ("obs:" + row["observation_id"])
+            item_at = row["sent_at"] or row["observed_at"]
+            entry = native_groups.setdefault(group_id, {"latest_at": item_at, "rows": []})
+            if item_at > entry["latest_at"]:
+                entry["latest_at"] = item_at
+            entry["rows"].append((item_at, 0 if row["kind"] == "input" else 1, row["observation_id"], row))
         candidates = [(row["latest_at"], 0, row["batch_id"], "batch", None)
                       for row in standard_rounds]
-        candidates.extend((row["sent_at"] or row["observed_at"], 1, row["observation_id"], "native", row)
-                          for row in native)
+        candidates.extend((entry["latest_at"], 1, group_id, "native", entry["rows"])
+                          for group_id, entry in native_groups.items())
         candidates.sort(key=lambda item: item[:3], reverse=True)
         candidates = candidates[:scan_limit]
         batch_ids = [round_id for _, _, round_id, kind, _ in candidates if kind == "batch"]
@@ -210,25 +257,67 @@ class PrivateConversationHistory:
         # history budget can drop the user's answer together with the segments,
         # leaving a later proactive opportunity to ask the same question again.
         prepared = []
-        for order, (latest_at, _, round_id, kind, native_row) in enumerate(candidates):
+        for order, (latest_at, _, round_id, kind, native_members) in enumerate(candidates):
             if kind == "batch":
                 members = sorted(batch_refs.get(round_id, ()), key=lambda item: item[:3])
-                refs = [ref for _, _, _, ref in members]
+                resolved = []
+                for _, _, _, ref in members:
+                    try:
+                        item = self._body(ref, context, at)
+                    except (TaskError, ValueError, KeyError, TypeError):
+                        continue
+                    resolved.append((ref, item, len(json.dumps(item, ensure_ascii=False))))
             else:
-                if (exclude_event_id and native_row["kind"] == "input"
-                        and native_row["event_id"] == exclude_event_id):
-                    continue
-                if (exclude_reply_part_id and native_row["kind"] == "assistant"
-                        and native_row["observation_id"] == exclude_reply_part_id):
-                    continue
-                refs = [native_reference(native_row)]
-            resolved = []
-            for ref in refs:
-                try:
-                    item = self._body(ref, context, at)
-                except (TaskError, ValueError, KeyError, TypeError):
-                    continue
-                resolved.append((ref, item, len(json.dumps(item, ensure_ascii=False))))
+                members = sorted(native_members, key=lambda item: item[:3])
+                raw_resolved = []
+                for _, _, _, native_row in members:
+                    if (exclude_event_id and native_row["kind"] == "input"
+                            and native_row["event_id"] == exclude_event_id):
+                        continue
+                    ref = native_reference(native_row)
+                    try:
+                        item = self._body(ref, context, at)
+                    except (TaskError, ValueError, KeyError, TypeError):
+                        continue
+                    raw_resolved.append((native_row, ref, item, len(json.dumps(item, ensure_ascii=False))))
+                # Collapse cumulative snapshots and duplicate assistant segments
+                # inside the same turn before applying exclude_reply_part_id so
+                # superseded partial bubbles do not leak back when the final
+                # cumulative observation is already carried as last_reply.
+                assistant_entries = [
+                    (idx, entry) for idx, entry in enumerate(raw_resolved)
+                    if entry[2].get("role") == "assistant"
+                ]
+                kept_assistant_indices = {
+                    idx for idx, _ in collapse_turn_assistant_items(
+                        assistant_entries,
+                        text_of=lambda pair: str(pair[1][2].get("text", "")),
+                    )
+                }
+                excluded_dup_text = None
+                if exclude_reply_part_id:
+                    for idx, (native_row, _, item, _) in enumerate(raw_resolved):
+                        if (native_row["kind"] == "assistant"
+                                and native_row["observation_id"] == exclude_reply_part_id
+                                and idx not in kept_assistant_indices):
+                            excluded_dup_text = str(item.get("text", ""))
+                            break
+                resolved = [
+                    (ref, item, size)
+                    for idx, (native_row, ref, item, size) in enumerate(raw_resolved)
+                    if (item.get("role") != "assistant" or idx in kept_assistant_indices)
+                    and not (
+                        exclude_reply_part_id
+                        and native_row["kind"] == "assistant"
+                        and (
+                            native_row["observation_id"] == exclude_reply_part_id
+                            or (
+                                excluded_dup_text is not None
+                                and is_substantial_duplicate(str(item.get("text", "")), excluded_dup_text)
+                            )
+                        )
+                    )
+                ]
             if not resolved:
                 continue
             prepared.append({

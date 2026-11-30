@@ -65,14 +65,18 @@ class ProactiveInspirations:
                 "part_count": len(saved.get("parts") or (row["body"],)),
                 "provenance": saved.get("news_provenance")}
 
-    def _capture(self, context, at):
+    def _capture(self, context, at, *, limit=MAX_ITEMS, max_chars=MAX_CHARS):
         """Seal references and validate them inside one bounded read snapshot."""
         with validation_batch(self.runtime, at), self.contacts.history.validation_scope():
-            return self._capture_locked(context, at)
+            return self._capture_locked(context, at, limit=limit, max_chars=max_chars)
 
-    def _capture_locked(self, context, at):
+    def _capture_locked(self, context, at, *, limit=MAX_ITEMS, max_chars=MAX_CHARS):
         self._authorize(context, at)
         snapshot = {"version": VERSION, "context_key": context.key, "entries": []}
+        item_limit = max(0, min(MAX_ITEMS, int(limit)))
+        char_limit = max(0, min(MAX_CHARS, int(max_chars)))
+        if item_limit == 0 or char_limit == 0:
+            return snapshot, ()
         items = []
         validated_records = {}
         rows = self.runtime.read_all("""SELECT c.contact_id, MAX(d.delivered_at) AS shared_at
@@ -80,7 +84,7 @@ class ProactiveInspirations:
               ON d.owner = ? AND json_extract(d.request_json, '$.source_ref') = c.contact_id
             WHERE c.origin_key = ? AND d.state = 'delivered' AND d.delivered_at <= ?
             GROUP BY c.contact_id ORDER BY shared_at DESC, c.contact_id DESC LIMIT ?""",
-            ("proactive.contact", context.key, stamp(at), MAX_ITEMS))
+            ("proactive.contact", context.key, stamp(at), item_limit))
         if not rows:
             return snapshot, ()
         contact_ids = tuple(row["contact_id"] for row in rows)
@@ -117,18 +121,18 @@ class ProactiveInspirations:
             except (TaskError, KeyError, TypeError, ValueError):
                 continue
             size = len(json.dumps(item, ensure_ascii=False))
-            if used + size > MAX_CHARS:
+            if used + size > char_limit:
                 continue
             snapshot["entries"].append(entry)
             items.append(item)
             used += size
-            if len(snapshot["entries"]) >= MAX_ITEMS:
+            if len(snapshot["entries"]) >= item_limit:
                 break
         return snapshot, tuple(items)
 
-    def capture(self, context, at):
+    def capture(self, context, at, *, limit=MAX_ITEMS, max_chars=MAX_CHARS):
         """Seal references to recent confirmed inspirations in this exact window."""
-        return self._capture(context, at)[0]
+        return self._capture(context, at, limit=limit, max_chars=max_chars)[0]
 
     def read(self, snapshot, context, at):
         """Recheck every receipt and source whenever a sealed list is used."""
@@ -153,9 +157,9 @@ class ProactiveInspirations:
     def contribution(self, snapshot, context, at):
         return self._contribution(self.read(snapshot, context, at))
 
-    def capture_contribution(self, context, at):
+    def capture_contribution(self, context, at, *, limit=MAX_ITEMS, max_chars=MAX_CHARS):
         """Prepare prompt data with one full receipt and provenance validation pass."""
-        _, items = self._capture(context, at)
+        _, items = self._capture(context, at, limit=limit, max_chars=max_chars)
         return self._contribution(items) if items else None
 
     @staticmethod

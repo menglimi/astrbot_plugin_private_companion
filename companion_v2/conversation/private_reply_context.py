@@ -9,6 +9,7 @@ from companion_v2.execution.models import require, stamp
 from companion_v2.foundation.refs import ScopeKind
 
 from .native_history import dialogue
+from .turn_dedup import INTRA_TURN_DUPLICATE_MIN_CHARS, collapse_turn_assistant_items
 
 
 logger = logging.getLogger(__name__)
@@ -37,7 +38,6 @@ AFTER_TURNS = 12
 # SegmentationPolicy accepts at most 64 bubbles in one reply turn.
 MAX_BUBBLES_PER_TURN = 64
 # Read-side repetition guard thresholds (sources are never mutated or deduplicated).
-INTRA_TURN_DUPLICATE_MIN_CHARS = 16
 REPEAT_SUPPRESS_MIN_CHARS = 24
 REPEAT_SUPPRESS_SIMILARITY = 0.85
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -134,9 +134,15 @@ def merged_input_sequence(entries):
     return sorted(result, key=lambda item: item["received_at"])
 
 
-def capture_private_reply_context(messages, context, native_input, *, at, merged_inputs=(), confirmed_contacts=()):
+def capture_private_reply_context(messages, context, native_input, *, at, merged_inputs=(),
+                                  confirmed_contacts=(), before_turns=BEFORE_TURNS,
+                                  after_turns=AFTER_TURNS):
     """Merge authorized delivery material with input observations and native send callbacks."""
     if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+        return None
+    before_limit = max(0, min(BEFORE_TURNS, int(before_turns)))
+    after_limit = max(0, min(AFTER_TURNS, int(after_turns)))
+    if before_limit == 0 and after_limit == 0:
         return None
     received = _moment(getattr(native_input, "at", None))
     now = _moment(at)
@@ -155,12 +161,14 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
             inputs = [{"text": native_input.text, "received_at": stamp(received)}]
         else:
             received = _moment(inputs[0]["received_at"])
-    earlier = dialogue(messages, context, now, end=stamp(received),
-                       limit=BEFORE_TURNS * MAX_BUBBLES_PER_TURN, max_chars=3600,
-                       include_turns=True)
-    later = dialogue(messages, context, now, start=stamp(received), end=stamp(now),
-                     limit=AFTER_TURNS * MAX_BUBBLES_PER_TURN, max_chars=1800,
-                     include_turns=True)
+    earlier = (dialogue(messages, context, now, end=stamp(received),
+                        limit=before_limit * MAX_BUBBLES_PER_TURN, max_chars=3600,
+                        include_turns=True)
+               if before_limit > 0 else ())
+    later = (dialogue(messages, context, now, start=stamp(received), end=stamp(now),
+                      limit=after_limit * MAX_BUBBLES_PER_TURN, max_chars=1800,
+                      include_turns=True)
+             if after_limit > 0 else ())
 
     sent_before, sent_after = [], []
     for contact in confirmed_contacts:
@@ -198,25 +206,23 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
                 turn_bubbles.append(None)
             elif (entry["speaker"] == previous_speaker == "assistant" and entry["turn_id"]
                     and result[-1]["turn_id"] == entry["turn_id"]):
-                incoming_stripped = entry["text"].strip()
-                seen_bubbles = turn_bubbles[-1]
-                if (len(incoming_stripped) >= INTRA_TURN_DUPLICATE_MIN_CHARS
-                        and seen_bubbles is not None and incoming_stripped in seen_bubbles):
-                    result[-1]["at"] = entry["at"]
-                else:
-                    result[-1]["text"] += "\n" + entry["text"]
-                    result[-1]["at"] = entry["at"]
-                    if seen_bubbles is not None and incoming_stripped:
-                        seen_bubbles.add(incoming_stripped)
+                bubbles = turn_bubbles[-1]
+                bubbles.append(entry["text"])
+                collapsed = collapse_turn_assistant_items(
+                    bubbles,
+                    text_of=lambda text: text,
+                    min_exact_chars=INTRA_TURN_DUPLICATE_MIN_CHARS,
+                )
+                result[-1]["text"] = "\n".join(collapsed)
+                result[-1]["at"] = entry["at"]
             else:
                 result.append(entry)
-                stripped = entry["text"].strip()
-                turn_bubbles.append({stripped} if stripped else set())
+                turn_bubbles.append([entry["text"]])
             previous_speaker = entry["speaker"]
         return _slice_recent_turns(result, limit)
 
-    before = project(earlier, limit=BEFORE_TURNS)
-    after = project(later, after_input=True, limit=AFTER_TURNS)
+    before = project(earlier, limit=before_limit)
+    after = project(later, after_input=True, limit=after_limit)
     suppressed_turns = _suppress_repeated_assistant_turns(before)
     if suppressed_turns:
         logger.warning(

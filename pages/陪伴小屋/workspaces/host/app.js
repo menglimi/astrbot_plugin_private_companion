@@ -20,6 +20,7 @@
     staging_not_initialized: "角色数据正在自动准备，请稍候刷新状态。",
     staging_session_unavailable: "当前没有可用的 V2 会话，请刷新状态后重试。",
     staging_host_terminated: "插件正在停止或已停止，请刷新状态后重试。",
+    staging_provider_missing: "配置的模型提供方不存在（可能已被删除或改名）：请重新绑定模型提供方。",
     staging_batch_invalid: "指定的对话批次不存在或已不可读取。",
     staging_delivery_session_active: "角色映射正在应用，请稍候再保存。",
     authorization_denied: "当前关系设置不允许在这个会话中回复。",
@@ -185,7 +186,33 @@
     const text = String(value ?? "").trim();
     return text || fallback;
   };
-  const platformLabel = value => ({telegram:"Telegram",qq:"QQ · OneBot",default:"QQ · OneBot",aiocqhttp:"QQ · OneBot",onebot:"QQ · OneBot",qq_official:"QQ 官方机器人",qq_official_webhook:"QQ 官方机器人（Webhook）"})[value] || "当前平台";
+  const PLATFORM_LABELS = Object.freeze({
+    telegram: "Telegram",
+    qq: "QQ · OneBot",
+    default: "QQ · OneBot",
+    aiocqhttp: "QQ · OneBot",
+    onebot: "QQ · OneBot",
+    qq_official: "QQ 官方机器人",
+    qq_official_webhook: "QQ 官方机器人（Webhook）",
+    weixin_oc: "微信",
+    wechat: "微信",
+    wechat_native: "微信",
+    gewechat: "微信",
+    wecom: "企业微信",
+    wecom_ai_bot: "企业微信 AI 机器人",
+    weixin_official_account: "微信公众号",
+    lark: "飞书机器人",
+    discord: "Discord",
+    slack: "Slack",
+    kook: "KOOK",
+    dingtalk: "钉钉",
+    line: "LINE",
+    satori: "Satori",
+    mattermost: "Mattermost",
+    misskey: "Misskey",
+    webchat: "WebChat",
+  });
+  const platformLabel = value => PLATFORM_LABELS[String(value ?? "").trim().toLowerCase()] || "当前平台";
   const nativeId = value => String(value ?? "").trim();
   const numericId = value => /^\d+$/.test(nativeId(value)) ? nativeId(value) : "";
   const topologyScope = (target) => {
@@ -1441,6 +1468,103 @@
       && String(target.persona_override || target.persona_id || "") === personaId);
   }
 
+  const EXISTING_ROLE_DATALIST_ID = "existing-role-names";
+  function knownRoleCatalog() {
+    const roles = new Map();
+    const record = (roleId, personaId = "") => {
+      const key = String(roleId || "").trim();
+      if (!key) return;
+      if (!roles.has(key)) roles.set(key, new Set());
+      const pid = String(personaId || "").trim();
+      if (pid) roles.get(key).add(pid);
+    };
+    for (const row of bindingConfig?.personas || []) {
+      record(row.role_id, row.persona_id);
+    }
+    const editor = $("edit-accounts");
+    if (editor) {
+      editor.querySelectorAll(".role-binding-card").forEach(card => {
+        const roleId = card.querySelector("[data-role-id]")?.value?.trim() || "";
+        if (!roleId) return;
+        const checked = [...card.querySelectorAll("[data-persona-choice]:checked")];
+        if (!checked.length) record(roleId);
+        else checked.forEach(input => record(roleId, input.dataset.personaId));
+      });
+    }
+    return [...roles.entries()]
+      .map(([roleId, personaIds]) => ({roleId, personaIds: [...personaIds]}))
+      .sort((left, right) => left.roleId.localeCompare(right.roleId, "zh-CN"));
+  }
+  function applyExistingRoleToCard(card, roleId) {
+    const value = String(roleId || "").trim();
+    if (!card || !value) return false;
+    const input = card.querySelector("[data-role-id]");
+    if (!input) return false;
+    input.value = value;
+    input.title = value;
+    const owner = card.closest(".account-binding-card");
+    const catalogEntry = knownRoleCatalog().find(item => item.roleId === value);
+    if (catalogEntry?.personaIds?.length && !card.querySelectorAll("[data-persona-choice]:checked").length) {
+      const usedOnAccount = new Set(
+        [...(owner?.querySelectorAll("[data-persona-choice]:checked") || [])]
+          .map(item => nativePersonaKey(item.dataset.botId, item.dataset.personaId))
+      );
+      const wanted = new Set(catalogEntry.personaIds);
+      card.querySelectorAll("[data-persona-choice]").forEach(checkbox => {
+        const key = nativePersonaKey(checkbox.dataset.botId, checkbox.dataset.personaId);
+        if (wanted.has(checkbox.dataset.personaId) && !usedOnAccount.has(key)) {
+          checkbox.checked = true;
+          usedOnAccount.add(key);
+        }
+      });
+    }
+    markBindingsDirty(owner);
+    return true;
+  }
+  function refreshExistingRolePickers() {
+    const catalog = knownRoleCatalog();
+    const datalist = $(EXISTING_ROLE_DATALIST_ID);
+    if (datalist) {
+      datalist.replaceChildren(...catalog.map(item => {
+        const option = document.createElement("option");
+        option.value = item.roleId;
+        return option;
+      }));
+    }
+    const editor = $("edit-accounts");
+    if (!editor) return;
+    editor.querySelectorAll(".role-binding-card").forEach(card => {
+      const picker = card.querySelector("[data-reuse-role]");
+      if (!picker) return;
+      const owner = card.closest(".account-binding-card");
+      const currentValue = card.querySelector("[data-role-id]")?.value?.trim() || "";
+      const siblingRoles = new Set(
+        [...(owner?.querySelectorAll(".role-binding-card") || [])]
+          .filter(other => other !== card)
+          .map(other => other.querySelector("[data-role-id]")?.value?.trim() || "")
+          .filter(Boolean)
+      );
+      const choices = catalog.filter(item => item.roleId !== currentValue && !siblingRoles.has(item.roleId));
+      picker.hidden = choices.length === 0;
+      if (picker.hidden) {
+        picker.replaceChildren();
+        return;
+      }
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "复用已有角色…";
+      picker.replaceChildren(placeholder, ...choices.map(item => {
+        const option = document.createElement("option");
+        option.value = item.roleId;
+        option.textContent = item.personaIds.length
+          ? `${item.roleId}（${item.personaIds.slice(0, 2).join("、")}）`
+          : item.roleId;
+        return option;
+      }));
+      picker.value = "";
+    });
+  }
+
   function roleBindingCard(account, roleId = "", mappings = []) {
     const botId = String(account.bot_id || "");
     const card = document.createElement("section");
@@ -1453,9 +1577,21 @@
     input.maxLength = 128;
     input.dataset.roleId = "";
     input.value = roleId;
-    input.placeholder = "角色名";
+    input.placeholder = "角色名（同名可跨平台共用小屋）";
     input.setAttribute("aria-label", "角色名");
+    input.setAttribute("list", EXISTING_ROLE_DATALIST_ID);
     input.title = roleId;
+    const reuse = document.createElement("select");
+    reuse.className = "role-reuse-select";
+    reuse.dataset.reuseRole = "";
+    reuse.setAttribute("aria-label", "复用已有角色名以共用小屋");
+    reuse.hidden = true;
+    reuse.addEventListener("change", (event) => {
+      event.stopPropagation();
+      const picked = reuse.value.trim();
+      if (!picked) return;
+      applyExistingRoleToCard(card, picked);
+    });
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "button button-quiet binding-remove";
@@ -1480,7 +1616,7 @@
       input.setAttribute("aria-label", "内部角色标识");
       identity.append(name, input, hint);
       heading.append(identity, remove);
-    } else heading.append(input, remove);
+    } else heading.append(input, reuse, remove);
     const choices = document.createElement("div");
     choices.className = "role-persona-choices";
     const selected = new Set(mappings.map(row => nativePersonaKey(row.bot_id, row.persona_id)));
@@ -1609,6 +1745,7 @@
       empty.textContent = "已保存的人格所属账号当前未连接";
       root.append(empty);
     }
+    refreshExistingRolePickers();
     refreshPersonaVisibility();
   }
   function refreshPersonaVisibility() {
@@ -1924,6 +2061,7 @@
   function markBindingsDirty(source) {
     bindingsDirty = true;
     syncSharedAccountDraft(source);
+    refreshExistingRolePickers();
     refreshPersonaVisibility();
     updateBindingCheck(); updateGroupTargetControls(); renderTopology();
   }

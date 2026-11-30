@@ -38,7 +38,7 @@ class CoreReplyObservationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reference.owner, INPUT_OWNER)
         indexes = {row["name"] for row in self.app.runtime.read_all(
             "PRAGMA index_list(conversation_native_observations)", ())}
-        self.assertTrue({"conversation_native_input_context_idx", "conversation_native_input_role_idx"}
+        self.assertTrue({"conversation_native_input_context_idx", "idx_native_obs_input_role_key"}
                         .issubset(indexes))
         evidence = self.app.memory.writer.access.capture(context, reference)
         self.assertEqual(evidence.source_kind, "human_message")

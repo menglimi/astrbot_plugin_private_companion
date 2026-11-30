@@ -120,6 +120,36 @@ class BundledNativeLease:
         self._close_task = loop.create_task(self.aclose(), name="companion-v2:extension-close")
 
 
+def _configure_screen_provider_sqlite(provider, *, busy_timeout_ms: int = 5000):
+    """Apply WAL & busy_timeout to NativeScreenProvider without modifying hashed screen_provider.py."""
+    from contextlib import contextmanager
+    import sqlite3
+    from companion_v2.storage.sqlite_tuning import apply_sidecar_pragmas
+
+    database = getattr(provider, "database", None)
+    if database is None:
+        return provider
+    init_conn = sqlite3.connect(database, timeout=busy_timeout_ms / 1000.0)
+    try:
+        apply_sidecar_pragmas(init_conn, enable_wal=True, read_only=False, busy_timeout_ms=busy_timeout_ms)
+        init_conn.commit()
+    finally:
+        init_conn.close()
+
+    @contextmanager
+    def _tuned_connect():
+        connection = sqlite3.connect(database, timeout=busy_timeout_ms / 1000.0)
+        try:
+            apply_sidecar_pragmas(connection, enable_wal=False, read_only=False, busy_timeout_ms=busy_timeout_ms)
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    provider._connect = _tuned_connect
+    return provider
+
+
 def create_bundled_extension(data_root, name, *, now=None, context=None, controller=None):
     root = Path(data_root).resolve()
     factory = lambda: create_bundled_extension(root, name, now=now, context=context, controller=controller)
@@ -141,7 +171,9 @@ def create_bundled_extension(data_root, name, *, now=None, context=None, control
             furniture=FurnitureDescriptor(name, IMAGE_EXTENSION_ID, "画面工作室", name))
     if name == "screen":
         version = PRODUCT_VERSION + "+screen." + screen_package_hash()[:12]
-        port = NativeScreenProvider(root / "extensions" / name, version=version, now=now)
+        port = _configure_screen_provider_sqlite(
+            NativeScreenProvider(root / "extensions" / name, version=version, now=now)
+        )
         return BundledNativeLease(SCREEN_PACKAGE_ID, port, factory=factory, package_version=version,
             furniture=FurnitureDescriptor(name, SCREEN_EXTENSION_ID, "屏幕台", name))
     from importlib import import_module

@@ -11,7 +11,11 @@ window.CompanionPerceptionOverviewPage = (() => {
   let recallStatus = null, recallState = "loading", recallError = "", mihomeStatus = null, mihomeState = "loading";
   let huaweiHealth = null, huaweiHealthState = "loading", huaweiHealthError = "";
   let materialPool = null, materialPoolState = "loading", materialPoolError = "";
-  let itemPreviewMarkup = new Map(), activePreviewItemId = "", activeSummaryState = "";
+  let itemPreviewMarkup = new Map(), itemPreviewBadge = new Map(), activePreviewItemId = "", activeSummaryState = "";
+  let previewPanel = null;
+  const expandedPreviewLists = new Set();
+  const expandedPreviewItems = new Set();
+  let tracesDrawerOpen = false, tracesShowAll = false;
   let balanceConfig = null, balanceDraft = null, balanceExpanded = false, balanceConfigLoading = false;
   let balanceWorkspace = null, balanceMarkup = "", selectedDestination = "", selectedModelTab = "", selectedItemId = "";
   let balanceStatus = null, balanceStatusLoading = false, balanceStatusRefreshQueued = false, balanceStatusError = "";
@@ -306,6 +310,101 @@ window.CompanionPerceptionOverviewPage = (() => {
     if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
     if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`;
     return new Intl.DateTimeFormat("zh-CN", {month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit"}).format(date);
+  }
+  function formatLocalTimestamp(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    if (!/T\d{2}:\d{2}|(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) return raw;
+    const date = new Date(raw);
+    if (Number.isNaN(date.getTime())) return raw;
+    try {
+      const parts = Object.fromEntries(new Intl.DateTimeFormat("zh-CN", {
+        timeZone:clockZone(),
+        year:"numeric", month:"2-digit", day:"2-digit",
+        hour:"2-digit", minute:"2-digit", hourCycle:"h23",
+      }).formatToParts(date).filter(part => part.type !== "literal").map(part => [part.type, part.value]));
+      if (parts.year && parts.month && parts.day && parts.hour && parts.minute) {
+        return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+      }
+    } catch (_) {}
+    const pad = n => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+  function normalizeVoiceLang(value) {
+    const raw = String(value || "").trim().toLowerCase().replace(/_/g, "-");
+    if (!raw) return "";
+    if (raw === "ja" || raw === "jp" || raw.startsWith("ja-") || raw.includes("日语") || raw.includes("日文") || raw.includes("japanese")) return "ja";
+    if (raw === "zh" || raw === "cn" || raw.startsWith("zh-") || raw.includes("中文") || raw.includes("汉语") || raw.includes("chinese")) return "zh";
+    if (raw === "en" || raw === "eng" || raw.startsWith("en-") || raw.includes("英语") || raw.includes("英文") || raw.includes("english")) return "en";
+    return raw;
+  }
+  function voiceLangDisplay(code, fallback = "") {
+    const norm = normalizeVoiceLang(code);
+    return ({zh:"中文", ja:"日语", en:"英语"})[norm] || fallback || String(code || "默认语种");
+  }
+  function resolveActiveVoice(status) {
+    const languages = Array.isArray(status?.languages) ? status.languages.filter(item => item && typeof item === "object") : [];
+    const providers = Array.isArray(status?.providers) ? status.providers.filter(item => item && typeof item === "object") : [];
+    const channels = Array.isArray(status?.channels) ? status.channels.filter(item => item && typeof item === "object") : [];
+    const explicitLang = normalizeVoiceLang(status?.active_language || status?.voice_language || "");
+    const activeChannel = String(status?.active_channel || "").trim().toLowerCase();
+    const matchByLang = lang => languages.find(item => normalizeVoiceLang(item.k || item.n) === lang) || null;
+    const channelBindFor = lang => {
+      if (!activeChannel || !lang) return "";
+      const ch = channels.find(item => String(item.k || "").trim().toLowerCase() === activeChannel);
+      const map = ch?.bindings && typeof ch.bindings === "object" ? ch.bindings : null;
+      if (!map) return "";
+      const direct = map[lang];
+      if (typeof direct === "string" && direct.trim()) return direct.trim();
+      for (const [k, v] of Object.entries(map)) {
+        if (normalizeVoiceLang(k) === lang && typeof v === "string" && v.trim()) return v.trim();
+      }
+      return "";
+    };
+    let primary = explicitLang ? matchByLang(explicitLang) : null;
+    if (!primary && explicitLang) {
+      primary = {k:explicitLang, n:voiceLangDisplay(explicitLang), bind:String(status?.active_provider_id || "").trim()};
+    }
+    if (!primary) {
+      primary = languages.find(item => typeof item.bind === "string" && item.bind.trim())
+        || matchByLang("zh")
+        || languages[0]
+        || null;
+    }
+    const primaryKey = normalizeVoiceLang(primary?.k || primary?.n || explicitLang);
+    const effectiveBind = String(
+      (explicitLang && status?.active_provider_id)
+      || channelBindFor(primaryKey)
+      || primary?.bind
+      || status?.active_provider_id
+      || ""
+    ).trim();
+    const provider = effectiveBind ? providers.find(item => item.id === effectiveBind) || null : null;
+    const otherBound = languages.filter(item => {
+      if (!item || item === primary) return false;
+      const itemKey = normalizeVoiceLang(item.k || item.n);
+      if (primaryKey && itemKey === primaryKey) return false;
+      return Boolean((typeof item.bind === "string" && item.bind.trim()) || channelBindFor(itemKey));
+    });
+    const enabled = status?.effective_voice_enabled !== undefined
+      ? status.effective_voice_enabled !== false
+      : status?.voice_enabled !== false;
+    return {
+      primary, primaryKey,
+      primaryLabel: primary ? (primary.n || voiceLangDisplay(primary.k)) : (explicitLang ? voiceLangDisplay(explicitLang) : ""),
+      effectiveBind, provider, otherBound, enabled, languages, providers,
+    };
+  }
+  function isProactiveTraceItem(item) {
+    if (!item || typeof item !== "object") return false;
+    return Boolean(
+      item.trace_window_id
+      || item.scope === "window"
+      || item.source === "主动念头记录"
+      || item.source === "主动消息记录"
+      || item.category === "未发送的念头"
+      || item.category === "主动消息"
+    );
   }
   function reasonLabel(code) {
     return ({capability_consent_missing:"等待此私聊授权", capability_consent_revoked:"此私聊已撤回授权",
@@ -638,16 +737,29 @@ window.CompanionPerceptionOverviewPage = (() => {
     renderBalanceSource();
     if (balanceExpanded && !balanceConfig && !balanceConfigLoading) void readBalanceConfig(generation);
   }
+  function bindPreviewPanel(panel) {
+    if (!panel || panel === previewPanel) return;
+    previewPanel = panel;
+    if (abort) previewPanel.addEventListener?.("click", previewClick, {signal:abort.signal});
+  }
   function preview(itemId) {
     activePreviewItemId = String(itemId || "").trim();
-    const panel = typeof document !== "undefined" ? document.getElementById("perceptionSingleItemPreview") : null;
+    const panel = typeof document !== "undefined" ? document.getElementById?.("perceptionSingleItemPreview") : null;
+    const statusChip = typeof document !== "undefined" ? document.getElementById?.("perceptionSingleItemStatus") : null;
+    if (panel) bindPreviewPanel(panel);
     if (!activePreviewItemId) {
       if (panel) { panel.hidden = true; panel.innerHTML = ""; }
+      if (statusChip) { statusChip.hidden = true; statusChip.innerHTML = ""; }
       return "";
     }
     const markup = itemPreviewMarkup.get(activePreviewItemId)
       || `<p class="perception-preview-empty">这一项暂无可展示的内容。</p>`;
     if (panel) { panel.innerHTML = markup; panel.hidden = false; }
+    if (statusChip) {
+      const badgeHtml = itemPreviewBadge.get(activePreviewItemId) || "";
+      statusChip.innerHTML = badgeHtml;
+      statusChip.hidden = !badgeHtml;
+    }
     return markup;
   }
   function render({balanceSource=true} = {}) {
@@ -666,8 +778,14 @@ window.CompanionPerceptionOverviewPage = (() => {
     const modelStateLabel = modelInfo ? "路由已读取" : modelState === "loading" ? "正在读取模型路由" : "模型路由暂不可读";
     const news = snapshot?.news || {};
     const windowRequired = !selectedWindowRole() || snapshot?.windowRequired === true;
-    const poolItemList = Array.isArray(materialPool?.items) ? materialPool.items.filter(item => item && typeof item.title === "string") : [];
-    const poolCount = poolItemList.length || (Number.isInteger(materialPool?.count) ? materialPool.count : 0);
+    const rawPoolItems = Array.isArray(materialPool?.items) ? materialPool.items.filter(item => item && typeof item.title === "string") : [];
+    const poolItemList = rawPoolItems.filter(item => !isProactiveTraceItem(item));
+    const traceItemList = rawPoolItems.filter(item => isProactiveTraceItem(item));
+    const traceItemCount = traceItemList.length;
+    const poolCount = poolItemList.length
+      || (Number.isInteger(materialPool?.shared_count) ? materialPool.shared_count
+        : traceItemCount > 0 ? 0
+        : (Number.isInteger(materialPool?.count) ? materialPool.count : 0));
     const locationName = environment.locationName || "";
     const balanceEnabled = snapshot?.contact?.balanceAwarenessEnabled;
     const balanceAllowed = snapshot?.contact?.automaticAllowed;
@@ -736,8 +854,8 @@ window.CompanionPerceptionOverviewPage = (() => {
       Number.isInteger(news.explorationResultCount) ? `每次最多 ${news.explorationResultCount} 条` : "",
       Number.isInteger(news.itemCount) ? `最近检查 ${news.itemCount} 条` : "",
       networkLabel,
-      news.lastAttemptAt ? `最近尝试 ${news.lastAttemptAt}` : "",
-      news.lastCheckedAt ? `最近同步 ${news.lastCheckedAt}` : "",
+      news.lastAttemptAt ? `最近尝试 ${formatLocalTimestamp(news.lastAttemptAt)}` : "",
+      news.lastCheckedAt ? `最近同步 ${formatLocalTimestamp(news.lastCheckedAt)}` : "",
     ].filter(Boolean).join(" · ");
     const weatherValue = weather.state === "available"
       ? `${weather.location || environment.locationName || "当前位置"} · ${weather.condition || "天气已读取"}${weather.temperature_c == null ? "" : ` · ${weather.temperature_c}°C`}`
@@ -755,13 +873,19 @@ window.CompanionPerceptionOverviewPage = (() => {
     const detailForRoute = route => route
       ? `Provider ${route.provider}${route.fallback ? ` · 备用 ${route.fallback}` : " · 无备用"} · 来源 ${routeSourceLabel(route.source)}`
       : modelState === "error" ? "任务路由暂不可读" : "此任务当前没有可用路由";
-    const voiceLanguage = voiceStatus?.languages?.find(item => /^(zh|zh[-_])|中文/i.test(item.k || item.n || ""))
-      || voiceStatus?.languages?.[0];
-    const voiceProvider = voiceStatus?.providers?.find(item => item.id === voiceLanguage?.bind);
+    const voiceResolved = resolveActiveVoice(voiceStatus);
+    const voiceLanguage = voiceResolved.primary;
+    const voiceProvider = voiceResolved.provider;
+    const voiceBindId = voiceResolved.effectiveBind;
+    const voiceEnabled = voiceResolved.enabled;
     const voiceValue = voiceState === "loading" ? "正在读取语音绑定"
       : voiceState === "error" ? "TTS 绑定暂不可读"
-        : voiceStatus?.voice_enabled === false ? "语音回复未启用"
-          : voiceProvider?.model || voiceProvider?.label || voiceProvider?.name || voiceLanguage?.bind || "尚未绑定 TTS";
+        : !voiceEnabled ? "语音回复未启用"
+          : voiceProvider?.model || voiceProvider?.label || voiceProvider?.name || voiceBindId || "尚未绑定 TTS";
+    const voiceOtherLabels = voiceResolved.otherBound.map(item => item.n || voiceLangDisplay(item.k)).filter(Boolean);
+    const voiceDetail = voiceResolved.primaryLabel
+      ? `${voiceResolved.primaryLabel}${voiceOtherLabels.length ? `（当前）· 另配${voiceOtherLabels.join("、")}` : ""} · ${modelAvailabilityLabel(voiceStatus?.catalog_state)}`
+      : "按语种绑定，配置在模型与连接页。";
     const generated = imageStatus?.actions?.find(item => item.action === "image.generate");
     const imageRoute = modelRoute("image.generate");
     const preferredImage = imageStatus?.preferred_image && typeof imageStatus.preferred_image === "object"
@@ -895,9 +1019,9 @@ window.CompanionPerceptionOverviewPage = (() => {
       state:modelInfo ? "ready" : "pending", tag:modelInfo ? "实际路由" : modelStateLabel});
     channel("model-tts", "models", {tab:tabModel, modelTab:"voice", icon:"audio-lines", title:"语音模型",
       value:voiceValue,
-      detail:voiceLanguage ? `${voiceLanguage.n || voiceLanguage.k} · ${modelAvailabilityLabel(voiceStatus?.catalog_state)}` : "按语种绑定，配置在模型与连接页。",
-      state:voiceState === "error" || voiceState === "loading" ? "pending" : voiceStatus?.voice_enabled === false || !voiceLanguage?.bind ? "off" : "ready",
-      tag:voiceState === "error" ? "读取失败" : voiceState === "loading" ? "读取中" : voiceStatus?.voice_enabled === false ? "未启用" : voiceLanguage?.bind ? "已绑定" : "未绑定"});
+      detail:voiceDetail,
+      state:voiceState === "error" || voiceState === "loading" ? "pending" : !voiceEnabled || !voiceBindId ? "off" : "ready",
+      tag:voiceState === "error" ? "读取失败" : voiceState === "loading" ? "读取中" : !voiceEnabled ? "未启用" : voiceBindId ? "已绑定" : "未绑定"});
     channel("model-image", "models", {tab:tabModel, modelTab:"image", icon:"image", title:"生图模型",
       value:imageValue,
       detail:imageDetail,
@@ -954,17 +1078,19 @@ window.CompanionPerceptionOverviewPage = (() => {
       detail:weatherDetail,
       state:weather.state === "available" ? "ready" : weather.state === "disabled" ? "off" : "pending",
       tag:weather.state === "available" ? "实况" : weather.state === "disabled" ? "未启用" : weather.state === "unconfigured" ? "待配置" : runtimeState === "loading" ? "读取中" : "读取失败"});
-    if (alertList.length) channel("env-alert", "environment", {tab:tabPlace, icon:"triangle-alert", title:"天气预警",
+    const alertFailed = runtimeState === "error" || (!ready && configurationFailed);
+    channel("env-alert", "environment", alertList.length ? {
+      tab:tabPlace, icon:"triangle-alert", title:"天气预警",
       value:alertList[0].title || alertList[0].event_name || "有官方预警",
-      detail:`${({minor:"蓝色 · 一般",moderate:"黄色 · 较重",severe:"橙色 · 严重",extreme:"红色 · 特别严重"}[alertList[0].severity] || alertList[0].severity || "级别待核对")}${alertList[0].ends_at ? ` · 至 ${new Date(alertList[0].ends_at).toLocaleString("zh-CN")}` : ""}${alertList.length > 1 ? ` · 另有 ${alertList.length - 1} 条` : ""}`,
-      state:"ready", tag:`${alertList.length} 条预警`});
-    else {
-      const failed = runtimeState === "error" || configurationFailed;
-      channel("env-alert", "environment", {tab:tabPlace, icon:"triangle-alert", title:"天气预警",
-        value:failed ? "预警读取失败" : environment.alertsReady ? "当前无预警" : "预警状态未配置",
-        state:failed ? "pending" : environment.alertsReady ? "ready" : "off",
-        tag:failed ? "读取失败" : environment.alertsReady ? "无预警" : "未配置"});
-    }
+      detail:`${({minor:"蓝色 · 一般",moderate:"黄色 · 较重",severe:"橙色 · 严重",extreme:"红色 · 特别严重"}[alertList[0].severity] || alertList[0].severity || "级别待核对")}${alertList[0].ends_at ? ` · 至 ${formatLocalTimestamp(alertList[0].ends_at)}` : ""}${alertList.length > 1 ? ` · 另有 ${alertList.length - 1} 条` : ""}`,
+      state:"ready", tag:`${alertList.length} 条预警`,
+    } : {
+      tab:tabPlace, icon:"triangle-alert", title:"天气预警",
+      value:alertFailed ? "预警读取失败" : environment.alertsReady ? "当前无预警" : "预警状态未配置",
+      detail:weather.state === "available" ? `${weather.provider || "天气来源"} · 已检查` : "天气不可用时不会沿用旧预警",
+      state:alertFailed ? "pending" : environment.alertsReady ? "ready" : "off",
+      tag:alertFailed ? "读取失败" : environment.alertsReady ? "无预警" : "未配置",
+    });
     const daysText = days => days === 0 ? "今天" : days === 1 ? "明天" : `${days} 天后`;
     const datesLookahead = Number.isInteger(snapshot?.contact?.lookahead_days)
       ? snapshot.contact.lookahead_days
@@ -1111,9 +1237,9 @@ window.CompanionPerceptionOverviewPage = (() => {
       value:mihomeSummary,
       detail:configuredDevices.length
         ? configuredDevices.slice(0, 3).map(item => `${item.name || item.aliases?.[0] || "设备"} ${item.online === true ? "在线" : item.online === false ? "离线" : "状态未知"}`).join(" · ")
-          + (mihomeStatus?.snapshot_at ? ` · 同步 ${mihomeStatus.snapshot_at}` : "")
+          + (mihomeStatus?.snapshot_at ? ` · 同步 ${formatLocalTimestamp(mihomeStatus.snapshot_at)}` : "")
         : "只读设备状态已开启，前往米家设备设置映射别名后即可查看实况"
-          + (mihomeStatus?.snapshot_at ? ` · 同步 ${mihomeStatus.snapshot_at}` : ""),
+          + (mihomeStatus?.snapshot_at ? ` · 同步 ${formatLocalTimestamp(mihomeStatus.snapshot_at)}` : ""),
       state:configuredDevices.length === 0 ? "standby" : offlineCount ? "pending" : "ready",
       tag:configuredDevices.length === 0 ? "已开启·未映射设备" : offlineCount ? `${offlineCount} 台离线` : "设备正常"});
     if (injectionLabels.length) channel("ext-injection", "external", {tab:"config-injection:perception-detail-injection", icon:"layers-3", title:"其他注入",
@@ -1127,13 +1253,14 @@ window.CompanionPerceptionOverviewPage = (() => {
       {id:"devices", title:"现实感知功能", tab:tabDevice},
       {id:"external", title:"外部与记录", tab:"config-news:perception-detail-external"},
     ];
+    const boardGroupLabels = Object.fromEntries(boardSpecs.map((spec, index) => [spec.id, `0${index + 1} ${spec.title}`]));
     const destinationAttrs = (destination, modelTab="") => `data-board-goto="${esc(destination)}" aria-controls="${esc(destination.split(":")[0])}" aria-expanded="false"${modelTab ? ` data-board-model-tab="${esc(modelTab)}"` : ""}`;
-    const singleAttrs = (destination, title, itemId="", modelTab="") => `${destinationAttrs(destination, modelTab)} data-board-single="true" data-perception-item="${esc(itemId)}" data-item-title="${esc(title)}"`;
+    const singleAttrs = (destination, title, itemId="", modelTab="", groupLabel="") => `${destinationAttrs(destination, modelTab)} data-board-single="true" data-perception-item="${esc(itemId)}" data-item-title="${esc(title)}"${groupLabel ? ` data-board-group="${esc(groupLabel)}"` : ""}`;
     /* 标题与 aria 只拼接真正存在的读数：删掉一句说明后不该留下尾随的「 · 」。 */
     const channelAttrs = item => {
       const readout = [item.tag, item.value, item.detail].filter(Boolean).join(" · ");
       const spoken = [item.tag, item.value, item.detail].filter(Boolean).join("。");
-      return `id="perception-channel-${item.id}" ${singleAttrs(item.tab, item.title, item.id, item.modelTab)} title="${esc(readout)}" aria-label="${esc(`${item.title}：${spoken}。打开这一项的设置`)}"`;
+      return `id="perception-channel-${item.id}" ${singleAttrs(item.tab, item.title, item.id, item.modelTab, boardGroupLabels[item.board] || "")} title="${esc(readout)}" aria-label="${esc(`${item.title}：${spoken}。打开这一项的设置`)}"`;
     };
     const channelById = id => percepts.find(item => item.id === id);
     const boardBadgeMarkup = (state, label) => `<span class="perception-reading-badge is-${esc(state)}"><i class="perception-dot" aria-hidden="true"></i>${esc(label)}</span>`;
@@ -1150,12 +1277,50 @@ window.CompanionPerceptionOverviewPage = (() => {
       </button></li>`;
     };
 
-    const previewField = (label, value) => `<div class="perception-preview-field"><span>${esc(label)}</span><strong>${esc(value || "—")}</strong></div>`;
-    const previewFields = entries => `<div class="perception-preview-fields">${entries.map(([label, value]) => previewField(label, value)).join("")}</div>`;
-    const previewCard = ({title, tag="", state="off", body="", note=""}) => `<section class="perception-item-preview">
+    const previewField = (label, value, {title=""} = {}) => `<div class="perception-preview-field"><span>${esc(label)}</span><strong${title ? ` title="${esc(title)}"` : ""}>${esc(value || "—")}</strong></div>`;
+    const previewFields = entries => `<div class="perception-preview-fields${entries.length === 3 ? " is-cols-3" : ""}">${entries.map(([label, value, opts]) => previewField(label, value, opts)).join("")}</div>`;
+    const previewListShell = ({key, heading, count, rowsHtml, threshold=3}) => {
+      const expandable = count > threshold;
+      const expanded = expandable && expandedPreviewLists.has(key);
+      const toggleBtn = expandable
+        ? `<button type="button" class="perception-preview-expand" data-preview-list-toggle="${esc(key)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起为滚动窗" : `展开全部 (${count} 条)`}</button>`
+        : "";
+      return `<div class="perception-preview-feed" data-preview-feed="${esc(key)}">
+        <div class="perception-preview-feed-head">
+          <span class="perception-preview-feed-title">${esc(heading)}<em>${count} 条</em></span>
+          ${toggleBtn}
+        </div>
+        <ul class="perception-preview-material-list is-scroll${expanded ? " is-expanded" : ""}">${rowsHtml}</ul>
+      </div>`;
+    };
+    const expandableBodyMarkup = ({key, summary="", fullText="", url="", metaHtml="", previewLimit=220}) => {
+      const rawSummary = String(summary || "").trim();
+      const rawFull = String(fullText || "").trim();
+      const hasRicherFull = Boolean(rawFull && (rawFull.length > rawSummary.length || rawFull.includes("\n")));
+      const fullBody = hasRicherFull ? rawFull : rawSummary;
+      const canExpand = Boolean(fullBody && (hasRicherFull || rawSummary.length > previewLimit));
+      const expanded = canExpand && expandedPreviewItems.has(key);
+      const collapsedText = rawSummary.length > previewLimit ? `${rawSummary.slice(0, previewLimit).trimEnd()}…` : rawSummary;
+      const bodyHtml = !fullBody ? ""
+        : expanded ? `<div class="perception-item-fulltext">${esc(fullBody)}</div>`
+          : `<span class="perception-item-summary">${esc(collapsedText)}</span>`;
+      const actions = [];
+      if (canExpand) {
+        actions.push(`<button type="button" class="perception-item-toggle" data-preview-item-toggle="${esc(key)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起 ▴" : "展开全文 ▾"}</button>`);
+      }
+      if (url) {
+        const extLabel = !canExpand && /(\.\.\.|…)$/.test(rawSummary) ? "阅读原文 ↗" : "原文 ↗";
+        actions.push(`<a class="perception-item-action" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${extLabel}</a>`);
+      }
+      const footHtml = (metaHtml || actions.length)
+        ? `<div class="perception-item-foot">${metaHtml ? `<small>${metaHtml}</small>` : "<span></span>"}${actions.length ? `<div class="perception-item-actions">${actions.join("")}</div>` : ""}</div>`
+        : "";
+      return `${bodyHtml}${footHtml}`;
+    };
+    const previewCard = ({title, tag="", state="off", body="", note="", noteHtml=""}) => `<section class="perception-item-preview">
       <header class="perception-preview-head"><div><small>当前内容</small><h3>${esc(title)}</h3></div>${boardBadgeMarkup(state, tag)}</header>
       <div class="perception-preview-body">${body}</div>
-      <p class="perception-preview-note">${esc(note || "这里展示当前已读取或已保存的内容；是否进入下一轮对话由实际上下文决定。")}</p>
+      <p class="perception-preview-note">${noteHtml || esc(note || "这里展示当前已读取或已保存的内容；是否进入下一轮对话由实际上下文决定。")}</p>
     </section>`;
     const healthSectionIcon = title => /睡眠|HRV/i.test(title) ? "moon"
       : /静息心率|心率/.test(title) ? "heart-pulse"
@@ -1189,7 +1354,9 @@ window.CompanionPerceptionOverviewPage = (() => {
     };
     const buildItemPreviews = () => {
       itemPreviewMarkup = new Map();
+      itemPreviewBadge = new Map();
       for (const item of percepts) {
+        itemPreviewBadge.set(item.id, boardBadgeMarkup(item.state, item.tag));
         itemPreviewMarkup.set(item.id, previewCard({title:item.title, state:item.state, tag:item.tag,
           body:previewFields([["当前读数", item.value], ["来源与时效", item.detail]])}));
       }
@@ -1199,25 +1366,43 @@ window.CompanionPerceptionOverviewPage = (() => {
       itemPreviewMarkup.set("env-location", previewCard({title:"所在地", state:environment.locationName ? "ready" : ready ? "off" : "pending",
         tag:environment.locationName ? "已配置" : "待设置",
         body:previewFields([["地点", environment.locationName || "尚未设置"], ["用途", "用于天气、日程与生活规划；不显示经纬度"]])}));
+      const alertListHtml = alertList.length
+        ? previewListShell({
+            key:"env-alert", heading:"生效中的官方预警", count:alertList.length, threshold:3,
+            rowsHtml:alertList.map((alert, idx) => {
+              const metaHtml = `${esc(alert.severity || "级别待核对")}${alert.ends_at ? ` · 至 <time title="${esc(alert.ends_at)}">${esc(formatLocalTimestamp(alert.ends_at))}</time>` : ""}`;
+              const desc = typeof alert.description === "string" ? alert.description.trim() : "";
+              return `<li><strong>${esc(alert.title || alert.event_name || "天气预警")}</strong>${desc
+                ? expandableBodyMarkup({key:`alert:${alert.id || idx}`, summary:desc, fullText:desc, metaHtml, previewLimit:140})
+                : `<span>${metaHtml}</span>`}</li>`;
+            }).join(""),
+          })
+        : "";
       itemPreviewMarkup.set("env-weather", previewCard({title:"天气实况", state:weather.state === "available" ? "ready" : "off",
         tag:weather.state === "available" ? "实况" : "未就绪",
         body:previewFields([["地点", weather.location || locationName || "—"],
           ["天气", weather.state === "available" ? `${weather.condition || "已读取"}${weather.temperature_c == null ? "" : ` · ${weather.temperature_c}°C`}` : weatherValue],
           ["湿度与风", [weather.humidity_pct == null ? "" : `湿度 ${weather.humidity_pct}%`, weather.wind_kph == null ? "" : `风速 ${weather.wind_kph} km/h`].filter(Boolean).join(" · ") || "—"],
           ["来源与时效", weatherDetail]])
-          + (alertList.length ? `<ul class="perception-preview-material-list">${alertList.map(alert => `<li><strong>${esc(alert.title || alert.event_name || "天气预警")}</strong><span>${esc(alert.severity || "级别待核对")}${alert.ends_at ? ` · 至 ${esc(new Date(alert.ends_at).toLocaleString("zh-CN"))}` : ""}</span></li>`).join("")}</ul>` : `<p class="perception-preview-empty">当前没有官方天气预警。</p>`)}));
+          + (alertListHtml || `<p class="perception-preview-empty">当前没有官方天气预警。</p>`)}));
       itemPreviewMarkup.set("env-alert", previewCard({title:"天气预警", state:alertList.length ? "pending" : "ready",
         tag:alertList.length ? `${alertList.length} 条` : "无预警",
-        body:alertList.length ? `<ul class="perception-preview-material-list">${alertList.map(alert => `<li><strong>${esc(alert.title || alert.event_name || "天气预警")}</strong><span>${esc(alert.severity || "级别待核对")}${alert.ends_at ? ` · 至 ${esc(new Date(alert.ends_at).toLocaleString("zh-CN"))}` : ""}</span></li>`).join("")}</ul>` : `<p class="perception-preview-empty">当前无预警。</p>`}));
+        body:alertListHtml || `<p class="perception-preview-empty">当前无预警。</p>`}));
       const datesItem = channelById("env-dates");
       const datesPreviewList = configuredDateItems.length
-        ? `<ul class="perception-preview-material-list is-scroll">${configuredDateItems.map(item => {
-            const countdown = Number.isInteger(item.days_until) ? daysText(item.days_until) : "待换算";
-            const meta = [item.source || "重要日期", item.date_text || item.date || "", countdown].filter(Boolean).join(" · ");
-            return `<li><strong>${esc(item.label)}</strong><span>${esc(meta)}</span></li>`;
-          }).join("")}</ul>`
+        ? previewListShell({
+            key:"env-dates", heading:"已配置重要日期", count:configuredDateItems.length, threshold:4,
+            rowsHtml:configuredDateItems.map(item => {
+              const countdown = Number.isInteger(item.days_until) ? daysText(item.days_until) : "待换算";
+              const meta = [item.source || "重要日期", item.date_text || item.date || "", countdown].filter(Boolean).join(" · ");
+              return `<li><strong>${esc(item.label)}</strong><span>${esc(meta)}</span></li>`;
+            }).join(""),
+          })
         : events.length
-          ? `<ul class="perception-preview-material-list">${events.map(event => `<li><strong>${esc(event.label)}</strong><span>${daysText(event.days)}</span></li>`).join("")}</ul>`
+          ? previewListShell({
+              key:"env-dates-events", heading:"近期提醒日期", count:events.length, threshold:4,
+              rowsHtml:events.map(event => `<li><strong>${esc(event.label)}</strong><span>${daysText(event.days)}</span></li>`).join(""),
+            })
           : `<p class="perception-preview-empty">尚未配置生日或纪念日；可在角色档案、私聊资料或下方重要日期设置中添加。</p>`;
       const extraInWindow = configuredDateItems.length && events.length
         ? events.filter(event => !configuredDateItems.some(item => item.label === event.label && item.days_until === event.days))
@@ -1240,11 +1425,24 @@ window.CompanionPerceptionOverviewPage = (() => {
       if (calendarView) itemPreviewMarkup.set("env-calendar", previewCard({title:"日期与历法", state:"ready", tag:"服务端日历",
         body:previewFields([["今天", calendarView.labels], ["农历/节气/黄历", calendarView.detail],
           ["时区", clockZone()]])}));
-      const modelIds = ["model-conversation", "model-tts", "model-image", "model-vision"];
+      const modelIds = ["model-conversation", "model-image", "model-vision"];
       for (const id of modelIds) {
         const item = channelById(id);
         if (item) itemPreviewMarkup.set(id, previewCard({title:item.title, state:item.state, tag:item.tag,
           body:previewFields([["当前路由", item.value], ["Provider 与状态", item.detail]])}));
+      }
+      const ttsItem = channelById("model-tts");
+      if (ttsItem) {
+        const altBindings = voiceResolved.otherBound.map(item => {
+          const p = voiceResolved.providers.find(entry => entry.id === item.bind);
+          return `${item.n || voiceLangDisplay(item.k)}：${p?.model || p?.label || item.bind}`;
+        });
+        itemPreviewMarkup.set("model-tts", previewCard({title:"语音模型", state:ttsItem.state, tag:ttsItem.tag,
+          body:previewFields([
+            ["当前朗读语种", voiceResolved.primaryLabel || "默认语种"],
+            ["当前绑定模型", voiceValue],
+            ["状态与备选语种", [modelAvailabilityLabel(voiceStatus?.catalog_state), altBindings.length ? `另配 ${altBindings.join(" / ")}` : ""].filter(Boolean).join(" · ")],
+          ])}));
       }
       const location = channelById("device-location");
       if (location) itemPreviewMarkup.set("device-location", previewCard({title:"当前定位", state:location.state, tag:location.tag,
@@ -1271,26 +1469,73 @@ window.CompanionPerceptionOverviewPage = (() => {
           ["时间", cameraResult.state === "available" ? ageLabel(cameraResult.captured_at) : "暂无已保存结果"]])}));
       const mihome = channelById("device-mihome");
       if (mihome) itemPreviewMarkup.set("device-mihome", previewCard({title:"米家设备", state:mihome.state, tag:mihome.tag,
-        body:configuredDevices.length ? `<ul class="perception-preview-material-list">${configuredDevices.map(item => `<li><strong>${esc(item.name || item.aliases?.[0] || "未命名设备")}</strong><span>${esc((item.aliases || []).join("、") || "未设置别名")} · ${item.online === true ? "在线" : item.online === false ? "离线" : "状态未知"}</span></li>`).join("")}</ul>` : `<p class="perception-preview-empty">只读设备状态已开启，暂无已映射设备。</p>`}));
+        body:configuredDevices.length
+          ? previewListShell({
+              key:"device-mihome", heading:"已映射设备", count:configuredDevices.length, threshold:4,
+              rowsHtml:configuredDevices.map(item => `<li><strong>${esc(item.name || item.aliases?.[0] || "未命名设备")}</strong><span>${esc((item.aliases || []).join("、") || "未设置别名")} · ${item.online === true ? "在线" : item.online === false ? "离线" : "状态未知"}</span></li>`).join(""),
+            })
+          : `<p class="perception-preview-empty">只读设备状态已开启，暂无已映射设备。</p>`}));
       const external = channelById("ext-external");
       if (external) {
-        const poolItems = Array.isArray(materialPool?.items) ? materialPool.items.filter(item => item && typeof item.title === "string") : [];
+        const poolItems = poolItemList;
         const poolHtml = materialPoolState === "loading" ? `<p class="perception-preview-empty">正在读取资讯池…</p>`
           : materialPoolState === "error" ? `<p class="perception-preview-empty">资讯池读取失败：${esc(materialPoolError)}</p>`
-            : poolItems.length ? `<ul class="perception-preview-material-list is-scroll">${poolItems.map(item => `<li><strong>${esc(item.title)}</strong>${item.detail ? `<span>${esc(String(item.detail).slice(0, 280))}</span>` : ""}<small>${esc(item.note || item.source || "资讯")}${item.captured_at ? ` · ${esc(ageLabel(item.captured_at))}` : ""}</small></li>`).join("")}</ul>`
-              : `<p class="perception-preview-empty">资讯池暂无可展示条目。</p>`;
+            : poolItems.length
+              ? previewListShell({
+                  key:"ext-external", heading:"当前资讯条目", count:poolItems.length, threshold:3,
+                  rowsHtml:poolItems.map((item, idx) => {
+                    const safeUrl = typeof item.url === "string" && /^https?:\/\//i.test(item.url.trim()) ? item.url.trim() : "";
+                    const titleHtml = safeUrl
+                      ? `<a class="perception-preview-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(item.title)}</a>`
+                      : esc(item.title);
+                    const metaTime = item.captured_at ? ` · <time title="${esc(item.captured_at)}">${esc(ageLabel(item.captured_at))}</time>` : "";
+                    const metaHtml = `${esc(item.note || item.source || "外部资讯")}${metaTime}`;
+                    const itemKey = `ext:${item.id || item.url || idx}`;
+                    return `<li><strong>${titleHtml}</strong>${expandableBodyMarkup({
+                      key:itemKey, summary:item.detail || "", fullText:item.full_text || item.body || "",
+                      url:safeUrl, metaHtml, previewLimit:220,
+                    })}</li>`;
+                  }).join(""),
+                })
+              : `<p class="perception-preview-empty">${traceItemCount > 0 ? "资讯池暂无可展示的外部资讯条目（已自动过滤主动联系念头记录）。" : "资讯池暂无可展示条目。"}</p>`;
         const explorationRow = !searchSource && explorationEnabled
           ? [["网络探索", news.explorationSearchReady === false ? "已启用（搜索源未装配）"
             : `并行启用${news.explorationSearchLabel ? ` · ${news.explorationSearchLabel}` : ""}${news.explorationNoteCount ? ` · 已记 ${news.explorationNoteCount} 条笔记` : ""}`]]
           : [];
+        const checkedRaw = news.lastCheckedAt || materialPool?.checked_at || "";
+        const checkedDisplay = checkedRaw ? formatLocalTimestamp(checkedRaw) : "—";
+        const checkedCountText = Number.isInteger(news.itemCount) ? `${news.itemCount} 条` : poolCount > 0 ? `资讯池 ${poolCount} 条` : "";
+        const externalNoteBase = "这里展示当前资讯池中的外部资讯与探索内容；只有实际被选中的条目才会进入对话，不会整批注入。";
+        const externalNoteHtml = traceItemCount > 0
+          ? `${esc(externalNoteBase)}<span class="perception-preview-filtered">已自动归类隐藏 ${traceItemCount} 条近期主动念头/触发记录。<button type="button" class="perception-inline-toggle" data-preview-traces-toggle aria-expanded="${tracesDrawerOpen ? "true" : "false"}" aria-controls="perceptionFilteredTraces">${tracesDrawerOpen ? "收起内部记录 ▴" : `查看这 ${traceItemCount} 条内部记录 ▾`}</button><button type="button" class="perception-inline-jump" data-go="manage" data-manage="contact" data-contact-view="materials">前往「主动与联系」管理规则 ›</button></span>`
+          : esc(externalNoteBase);
+        const visibleTraces = tracesShowAll ? traceItemList : traceItemList.slice(0, 30);
+        const tracesDrawerHtml = tracesDrawerOpen && traceItemList.length
+          ? `<section id="perceptionFilteredTraces" class="perception-traces-drawer" aria-label="已归类隐藏的主动念头与触发记录">
+              <header class="perception-traces-head">
+                <strong>近期主动念头 / 触发记录（共 ${traceItemCount} 条）</strong>
+                ${traceItemList.length > 30 ? `<button type="button" class="perception-preview-expand" data-preview-traces-all aria-expanded="${tracesShowAll ? "true" : "false"}">${tracesShowAll ? "仅显示前 30 条" : `显示全部 (${traceItemCount} 条)`}</button>` : ""}
+              </header>
+              <ul class="perception-traces-list">${visibleTraces.map((item, idx) => {
+                const when = item.captured_at ? `<time title="${esc(item.captured_at)}">${esc(formatLocalTimestamp(item.captured_at))}</time>` : "";
+                const targetBits = [item.trace_target, item.trace_role].filter(Boolean).map(esc).join(" · ");
+                const metaHtml = [esc(item.source || "主动记录"), targetBits, when].filter(Boolean).join(" · ");
+                const detail = String(item.detail || "").trim();
+                const body = detail
+                  ? expandableBodyMarkup({key:`trace:${item.id || idx}`, summary:detail, fullText:detail, metaHtml, previewLimit:160})
+                  : `<div class="perception-item-foot"><small>${metaHtml}</small></div>`;
+                return `<li><div class="perception-trace-head"><span class="perception-trace-badge">${esc(item.category || "主动记录")}</span>${item.purpose ? `<span class="perception-trace-purpose">${esc(item.purpose)}</span>` : ""}</div><strong>${esc(item.title || "主动联系记录")}</strong>${body}</li>`;
+              }).join("")}</ul>
+            </section>`
+          : "";
         itemPreviewMarkup.set("ext-external", previewCard({title:"外部资讯", state:external.state, tag:external.tag,
           body:previewFields([
             ["来源", externalWindowPending ? "请选择私聊窗口查看" : news.label || "尚未配置"],
             ...(externalWindowPending ? [] : explorationRow),
             ["自选兴趣", externalWindowPending ? "按私聊窗口读取" : news.explorationInterests || "未指定"],
             ["检查节奏", externalWindowPending ? "请选择私聊窗口查看" : [Number.isInteger(news.explorationIntervalHours) ? `最短 ${news.explorationIntervalHours} 小时` : "", Number.isInteger(news.explorationResultCount) ? `每次最多 ${news.explorationResultCount} 条` : ""].filter(Boolean).join(" · ") || "—"],
-            ["最近检查", [news.lastCheckedAt || materialPool?.checked_at || "—", Number.isInteger(news.itemCount) ? `${news.itemCount} 条` : poolCount > 0 ? `资讯池 ${poolCount} 条` : ""].filter(Boolean).join(" · ")]])
-            + poolHtml, note:"这里展示当前资讯池中的自选内容；只有实际被选中的条目才会进入对话，不会整批注入。"}));
+            ["最近检查", [checkedDisplay, checkedCountText].filter(Boolean).join(" · "), checkedRaw ? {title:checkedRaw} : {}]])
+            + poolHtml + tracesDrawerHtml, noteHtml:externalNoteHtml}));
       }
       const balance = channelById("ext-balance");
       if (balance) itemPreviewMarkup.set("ext-balance", previewCard({title:"余额感知", state:balance.state, tag:balance.tag,
@@ -1299,7 +1544,17 @@ window.CompanionPerceptionOverviewPage = (() => {
           ["用途", "仅在余额达到阈值时作为主动联系素材，不进入日常对话"]])}));
       const recallsItem = channelById("device-recalls");
       if (recallsItem) itemPreviewMarkup.set("device-recalls", previewCard({title:"撤回记录", state:recallsItem.state, tag:recallsItem.tag,
-        body:recalls.length ? `<ul class="perception-preview-material-list is-scroll">${recalls.map(item => `<li><strong>${esc(item.local_time || ageLabel(item.withdrawn_at))} · ${esc(item.author || "当前会话")}</strong><span>${esc(String(item.text || "（无可展示文本）").slice(0, 1000))}</span></li>`).join("")}</ul>` : `<p class="perception-preview-empty">${esc(recallState === "error" ? `读取失败（${recallError || "原因未知"}）` : recallStatus?.enabled === false ? "撤回转录未启用。" : "当前保留时限内没有可读的撤回记录。")}</p>`}));
+        body:recalls.length
+          ? previewListShell({
+              key:"device-recalls", heading:"近期撤回记录", count:recalls.length, threshold:3,
+              rowsHtml:recalls.map((item, idx) => {
+                const rawText = String(item.text || "（无可展示文本）");
+                return `<li><strong>${esc(item.local_time || ageLabel(item.withdrawn_at))} · ${esc(item.author || "当前会话")}</strong>${expandableBodyMarkup({
+                  key:`recall:${item.id || idx}`, summary:rawText, fullText:rawText, previewLimit:200,
+                })}</li>`;
+              }).join(""),
+            })
+          : `<p class="perception-preview-empty">${esc(recallState === "error" ? `读取失败（${recallError || "原因未知"}）` : recallStatus?.enabled === false ? "撤回转录未启用。" : "当前保留时限内没有可读的撤回记录。")}</p>`}));
       if (injectionLabels.length) itemPreviewMarkup.set("ext-injection", previewCard({title:"其他注入", state:"ready", tag:"本轮材料",
         body:`<ul class="perception-preview-material-list">${injectionLabels.map(label => `<li><strong>${esc(label)}</strong><span>本轮上下文材料</span></li>`).join("")}</ul>`}));
     };
@@ -1327,7 +1582,7 @@ window.CompanionPerceptionOverviewPage = (() => {
       const matched = percepts.filter(item => item.state === activeSummaryState);
       const listHtml = matched.length
         ? `<div class="perception-summary-jump-list">${matched.map(item =>
-            `<button type="button" class="perception-summary-jump is-${esc(item.state)}" ${singleAttrs(item.tab, item.title, item.id, item.modelTab)} data-summary-jump="${esc(item.id)}">`
+            `<button type="button" class="perception-summary-jump is-${esc(item.state)}" ${singleAttrs(item.tab, item.title, item.id, item.modelTab, boardGroupLabels[item.board] || "")} data-summary-jump="${esc(item.id)}">`
             + `<span class="perception-summary-jump-icon">${icon(item.icon)}</span>`
             + `<span class="perception-summary-jump-copy"><strong>${esc(item.title)}</strong><small>${esc(item.value)}</small></span>`
             + `${boardBadgeMarkup(item.state, item.tag)}`
@@ -1343,29 +1598,43 @@ window.CompanionPerceptionOverviewPage = (() => {
       </section>`;
     })();
     const barMarkup = `<header class="perception-board-bar">
-      <div>
+      <div class="perception-board-intro">
+        <span class="perception-kicker">PERCEPTION · 感知态势总览</span>
         <h1>感知仪表盘</h1>
+        <p class="perception-board-sub">按四组平铺清单汇总当前角色的时空环境、模型路由、设备授权与外部来源；点击任意一行即可在下方查看实时内容与单项配置。</p>
       </div>
       <div class="perception-board-count">
-        <span class="perception-board-sync is-${syncState.tone}">${icon(syncState.icon)}${esc(syncState.label)}</span>
-        <b>${percepts.length} 个感知通道 · ${activeCount} 项实况在线</b>
-        <span class="perception-board-summary-pills" role="group" aria-label="按感知状态查看">${summaryPill("standby", standbyCount, "待命")}${summaryPill("pending", pendingCount, "待处理")}${summaryPill("off", offCount, "未启用")}</span>
-        <span class="perception-v9-sr">${esc(runtimeState === "error" ? (snapshot?.error || "读取超时") : "")}</span>
-        <button type="button" id="perception-status-refresh" class="button small perception-refresh-btn" data-context-refresh>${icon("refresh-cw")}<span>重新读取</span></button>
+        <div class="perception-telemetry-top">
+          <span class="perception-board-sync is-${syncState.tone}"><i class="perception-sync-dot" aria-hidden="true"></i>${icon(syncState.icon)}${esc(syncState.label)}</span>
+          <b>${percepts.length} 个感知通道 · ${activeCount} 项实况在线</b>
+        </div>
+        <div class="perception-telemetry-bottom">
+          <span class="perception-board-summary-pills" role="group" aria-label="按感知状态查看">${summaryPill("standby", standbyCount, "待命")}${summaryPill("pending", pendingCount, "待处理")}${summaryPill("off", offCount, "未启用")}</span>
+          <span class="perception-v9-sr">${esc(runtimeState === "error" ? (snapshot?.error || "读取超时") : "")}</span>
+          <button type="button" id="perception-status-refresh" class="button small perception-refresh-btn" data-context-refresh>${icon("refresh-cw")}<span>重新读取</span></button>
+        </div>
       </div>
     </header>${summaryPopoverMarkup}`;
-    const boardMarkup = `<section class="perception-board perception-settings-list" aria-label="感知设置">${boardSpecs.map(spec => {
+    const boardMarkup = `<section class="perception-board perception-settings-list" aria-label="感知设置">${boardSpecs.map((spec, index) => {
       const rows = boardRows(spec.id);
+      const live = rows.filter(item => item.state === "ready").length;
+      const standby = rows.filter(item => item.state === "standby").length;
+      const count = rows.length;
       return `<article class="perception-settings-group" data-perception-board="${esc(spec.id)}" aria-labelledby="perception-board-toggle-${spec.id}">
-        <header class="perception-settings-heading">
-          <h2 id="perception-board-toggle-${spec.id}">${esc(spec.title)}</h2>
+        <header class="perception-settings-heading" aria-label="${esc(spec.title)}：${count} 个条目，${live} 项实况在线">
+          <div class="perception-heading-title">
+            <span class="perception-board-index" aria-hidden="true">0${index + 1}</span>
+            <h2 id="perception-board-toggle-${spec.id}">${esc(spec.title)}</h2>
+            <small class="perception-heading-meta">${live} 项在线${standby ? ` · ${standby} 项待命` : ""} · 共 ${count} 项</small>
+          </div>
           <button type="button" class="perception-board-open" ${destinationAttrs(spec.tab, spec.modelTab)} aria-label="打开${esc(spec.title)}分区配置">
-            <span>分区设置</span>
+            <span>分区设置</span>${icon("chevron-right")}
           </button>
         </header>
         <ul>${rows.map(settingsRow).join("")}</ul>
       </article>`;
-    }).join("")}</section>`;
+    }).join("")}</section>
+    <p class="perception-board-hint">点击任意感知行可在下方单独查看该项的当前内容与设置；点击分区右侧「分区设置」可展开整组配置。</p>`;
     root.innerHTML = `${barMarkup}${!selectedWindowRole()?'<p class="memory-notice">未选择私聊窗口；当前显示角色配置，窗口感知与撤回记录需选择当前角色的私聊窗口后查看。</p>':""}${boardMarkup}`;
     syncSelection();
     if (activePreviewItemId) preview(activePreviewItemId);
@@ -1377,7 +1646,7 @@ window.CompanionPerceptionOverviewPage = (() => {
     if (mihomePanel) mihomePanel.hidden = !mihomeEnabled;
     const mihomeWorkspace = page?.querySelector("#mihomeStatusWorkspace");
     if (mihomeWorkspace) mihomeWorkspace.innerHTML = mihomeEnabled
-      ? `<p class="perception-mihome-note">${mihomeStatus.snapshot_at ? `设备目录最近同步 ${esc(mihomeStatus.snapshot_at)}。` : "当前展示米家扩展缓存的设备目录状态。"} 状态未知时不会调用设备接口补采。</p>${configuredDevices.length
+      ? `<p class="perception-mihome-note">${mihomeStatus.snapshot_at ? `设备目录最近同步 <time title="${esc(mihomeStatus.snapshot_at)}">${esc(formatLocalTimestamp(mihomeStatus.snapshot_at))}</time>。` : "当前展示米家扩展缓存的设备目录状态。"} 状态未知时不会调用设备接口补采。</p>${configuredDevices.length
         ? `<ul>${configuredDevices.map(item => `<li class="perception-mihome-device"><span><strong>${esc(item.name || item.aliases?.[0] || "未命名设备")}</strong><small>${esc((item.aliases || []).join("、") || "未设置别名")}</small></span><b class="state-${item.online === true ? "online" : item.online === false ? "offline" : "unknown"}">${item.online === true ? "在线" : item.online === false ? "离线" : "未核实"}</b></li>`).join("")}</ul>`
         : `<p class="memory-notice" role="status">只读状态已启用，暂时没有已映射设备。</p>`}` : "";
     const recallWorkspace = page?.querySelector("#perceptionRecallWorkspace");
@@ -1797,6 +2066,39 @@ window.CompanionPerceptionOverviewPage = (() => {
       || !balanceDraftTestable(balanceDraft);
     if (hadDraftObservation) render({balanceSource:false});
   }
+  function previewClick(event) {
+    if (event.target?.closest?.("[data-preview-traces-toggle]")) {
+      tracesDrawerOpen = !tracesDrawerOpen;
+      if (!tracesDrawerOpen) tracesShowAll = false;
+      render({balanceSource:false});
+      previewPanel?.querySelector?.("[data-preview-traces-toggle]")?.focus?.({preventScroll:true});
+      return;
+    }
+    if (event.target?.closest?.("[data-preview-traces-all]")) {
+      tracesShowAll = !tracesShowAll;
+      render({balanceSource:false});
+      previewPanel?.querySelector?.("[data-preview-traces-all]")?.focus?.({preventScroll:true});
+      return;
+    }
+    const itemKey = event.target?.closest?.("[data-preview-item-toggle]")?.dataset?.previewItemToggle || "";
+    if (itemKey) {
+      if (expandedPreviewItems.has(itemKey)) expandedPreviewItems.delete(itemKey);
+      else expandedPreviewItems.add(itemKey);
+      render({balanceSource:false});
+      const safeKey = itemKey.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      previewPanel?.querySelector?.(`[data-preview-item-toggle="${safeKey}"]`)?.focus?.({preventScroll:true});
+      return;
+    }
+    const toggle = event.target?.closest?.("[data-preview-list-toggle]");
+    if (!toggle) return;
+    const key = toggle.dataset?.previewListToggle || "";
+    if (!key) return;
+    if (expandedPreviewLists.has(key)) expandedPreviewLists.delete(key);
+    else expandedPreviewLists.add(key);
+    render({balanceSource:false});
+    const updated = previewPanel?.querySelector?.(`[data-preview-list-toggle="${key}"]`);
+    updated?.focus?.({preventScroll:true});
+  }
   function click(event) {
     const restore = event.target.closest("[data-balance-restore-default]");
     const load = event.target.closest("[data-balance-load-preset]");
@@ -1842,12 +2144,14 @@ window.CompanionPerceptionOverviewPage = (() => {
         activeSummaryState = "";
         render({balanceSource:false});
       }
-      window.CompanionPerceptionTabs?.activate?.(gotoButton.dataset.boardGoto, {
+      const activateOptions = {
         focus:true, scroll:true, modelTab:gotoButton.dataset.boardModelTab || "",
         single:gotoButton.dataset.boardSingle === "true",
         itemId:gotoButton.dataset.perceptionItem || "",
         itemTitle:gotoButton.dataset.itemTitle || "",
-      });
+      };
+      if (gotoButton.dataset.boardGroup) activateOptions.itemGroup = gotoButton.dataset.boardGroup;
+      window.CompanionPerceptionTabs?.activate?.(gotoButton.dataset.boardGoto, activateOptions);
       return;
     }
     if (event.target.closest("[data-balance-reload]")) {readBalanceConfig(generation); return;}
@@ -1893,6 +2197,7 @@ window.CompanionPerceptionOverviewPage = (() => {
     huaweiHealth = cached.huaweiHealth || null; huaweiHealthState = cached.huaweiHealthState || "loading";
     materialPool = cached.materialPool || null; materialPoolState = cached.materialPoolState || "loading";
     root.addEventListener("click", click, {signal:abort.signal});
+    bindPreviewPanel(typeof document !== "undefined" ? document.getElementById?.("perceptionSingleItemPreview") : null);
     if (balanceWorkspace) {
       balanceWorkspace.addEventListener("click", click, {signal:abort.signal});
       balanceWorkspace.addEventListener("submit", saveBalanceConfig, {signal:abort.signal});
@@ -1923,6 +2228,7 @@ window.CompanionPerceptionOverviewPage = (() => {
     imageStatus = null; imageState = "loading"; semanticStatus = null; semanticState = "loading";
     recallStatus = null; recallState = "loading"; mihomeStatus = null; mihomeState = "loading";
     lastDay = ""; selectedDestination = ""; selectedModelTab = ""; activeSummaryState = "";
+    previewPanel = null; expandedPreviewLists.clear(); expandedPreviewItems.clear(); tracesDrawerOpen = false; tracesShowAll = false; itemPreviewBadge.clear();
     balanceWorkspace = null; balanceMarkup = "";
     balanceConfig = null; balanceDraft = null; balanceExpanded = false; balanceConfigLoading = false;
     balanceStatus = null; balanceStatusLoading = false; balanceStatusRefreshQueued = false; balanceStatusError = "";

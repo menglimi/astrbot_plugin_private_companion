@@ -75,15 +75,17 @@ from .configuration import (application_subject_allowed_for_context, read_settin
 from .sample_review import PREFIX as SAMPLE_REVIEW_PREFIX
 from .style_evidence import (INPUT_SAMPLE_SOURCE, MAX_WINDOW_HOURS, sample_document,
                              sample_handles, sample_snapshot)
-from .window_scope import active_rule_count, row_usable
+from .window_scope import active_rule_count, row_usable, usable_rule_counts
 
 _DEFAULT_ROLE_PRIVATE_CONTEXTS = _private_scope.role_private_contexts
+PENDING_REVIEW_BACKPRESSURE_LIMIT = 20
 _CACHEABLE_EMPTY_PREPARE_STATES = frozenset({
     "insufficient_samples",
     "waiting_for_new_messages",
     "waiting_for_sample_review",
     "learning_disabled",
     "source_not_selected",
+    "pending_review_backlog",
 })
 MAX_EMPTY_PREPARE_WATERMARKS = 512
 PRIVATE_DISCOVERY_CACHE_SECONDS = 300
@@ -652,15 +654,25 @@ class ExpressionStyleService:
     def _active_signal_count(self, context, family_keys=None):
         """Rules this window can inject among the family its owner already holds.
 
-        The family supplies the budget's scope, but only rules this exact window
-        can inject may spend it: a group dialogue rule from a rotated window, or
-        one whose sample approval was withdrawn, is listed by the review page yet
-        can never be injected here.
+        The family supplies the budget's scope, and only rules this conversation
+        can inject may spend it: a rule outside the group's stable scope family,
+        or one whose sample approval was withdrawn, is listed by the review page
+        yet can never be injected here.
         """
         keys = tuple(self._family_keys(context) if family_keys is None else family_keys)
         return active_rule_count(self.runtime, context,
                                  digest(self.samples.role_owner(context)), keys,
                                  samples=self.samples, at=self.tasks.now())
+
+    def _pending_signal_count(self, context, family_keys=None):
+        """Unreviewed pending rules currently queued for this window's scope family."""
+        if not callable(getattr(self.runtime, "read_all", None)):
+            return 0
+        keys = tuple(self._family_keys(context) if family_keys is None else family_keys)
+        counts = usable_rule_counts(self.runtime, context,
+                                    digest(self.samples.role_owner(context)), keys,
+                                    samples=self.samples, at=self.tasks.now())
+        return int(counts.get("pending", 0))
 
     def _note_skipped(self, identifier, job, receipt, *, epoch, at):
         """Say which earlier attempt owns this batch instead of only skipping it.
@@ -1153,9 +1165,19 @@ class ExpressionStyleService:
             self._set_result(self._work_key(context), {"state": "source_not_selected"})
             return None
         family_keys = self._family_keys(context)
-        if self._active_signal_count(context, family_keys=family_keys) >= policy.active_signal_limit:
+        active_count = self._active_signal_count(context, family_keys=family_keys)
+        if active_count >= policy.active_signal_limit:
             self._set_result(self._work_key(context), {"state": "capacity_reached", "limit": policy.active_signal_limit})
             return None
+        if active_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
+            pending_count = self._pending_signal_count(context, family_keys=family_keys)
+            if pending_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
+                self._set_result(self._work_key(context), {
+                    "state": "pending_review_backlog",
+                    "pending": pending_count,
+                    "limit": PENDING_REVIEW_BACKPRESSURE_LIMIT,
+                })
+                return None
         progress = self._progress(context)
         latest_sequence = progress["input_sequence"]
         if context.scope.kind is ScopeKind.GROUP:
@@ -1214,7 +1236,7 @@ class ExpressionStyleService:
         forms_by_id = rule_details.read_many(self.runtime, [row["signal_id"] for row in all_prior_rows])
         existing_rows = []
         for row in all_prior_rows[:RULE_READ_LIMIT]:
-            if row_usable(context, row, samples=self.samples, at=at):
+            if row_usable(context, row, samples=self.samples, at=at, family_keys=family_keys):
                 existing_rows.append(row)
         existing_rows.sort(key=lambda row: (row["created_at"], row["signal_id"]), reverse=True)
         existing_rules = tuple(
@@ -1714,7 +1736,8 @@ class ExpressionStyleService:
                 existing_rows = []
                 for row in raw_existing_rows:
                     if row["state"] in ("pending", "adopted"):
-                        if row_usable(context, row, samples=self.samples, at=now_commit):
+                        if row_usable(context, row, samples=self.samples, at=now_commit,
+                                      family_keys=family_keys):
                             existing_rows.append(row)
                     else:
                         # Keep rejected/retired rules as suppression priors even if their
@@ -2252,6 +2275,10 @@ class ExpressionStyleService:
                 return None
             max_inputs = read_one("SELECT COALESCE(MAX(rowid), 0) FROM conversation_inputs", ())
             max_runs = read_one("SELECT COALESCE(MAX(rowid), 0) FROM expression_style_runs", ())
+            pending_signals = read_one(
+                "SELECT COUNT(*) FROM expression_style_signals WHERE state = 'pending'",
+                (),
+            )
             # Always include review_marker regardless of sample_review_enabled:
             # rejected samples are excluded from eligible() even when sample review is off.
             owner = self.samples.role_owner(context)
@@ -2292,6 +2319,7 @@ class ExpressionStyleService:
             input_marker,
             max_inputs[0] if max_inputs is not None else 0,
             max_runs[0] if max_runs is not None else 0,
+            pending_signals[0] if pending_signals is not None else 0,
             review_marker,
             cfg_row[0] if cfg_row is not None else "",
             policy_sig,
@@ -2350,9 +2378,19 @@ class ExpressionStyleService:
         # scope families and validates stored rule evidence).
         if not self.due(context, at, scan_minutes=scan_minutes):
             return False
-        if self._active_signal_count(context) >= policy.active_signal_limit:
+        active_count = self._active_signal_count(context)
+        if active_count >= policy.active_signal_limit:
             self._set_result(work_key, {"state": "capacity_reached", "limit": policy.active_signal_limit})
             return False
+        if active_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
+            pending_count = self._pending_signal_count(context)
+            if pending_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
+                self._set_result(work_key, {
+                    "state": "pending_review_backlog",
+                    "pending": pending_count,
+                    "limit": PENDING_REVIEW_BACKPRESSURE_LIMIT,
+                })
+                return False
         watermark = self._empty_prepare_watermark(context, policy, at)
         if watermark is not None:
             with self._lock():

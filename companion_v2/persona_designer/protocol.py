@@ -4,69 +4,23 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import re
 
 from companion_v2.execution.models import TaskError
+from companion_v2.persona_craft.json_extract import MAX_JSON_DECODE_ATTEMPTS, extract_json_object
+from companion_v2.persona_craft.models import MAX_DRAFT_CHARS, MAX_PERSONA_SOURCE_CHARS
 
 
 STAGES = ("positioning", "personality", "voice", "background", "review")
-TEXT_LIMITS = {"provider_id": 200, "source_persona_id": 200, "source_text": 30000,
-               "confirmed": 16000, "draft": 65536, "lorebook": 20000, "input": 8000}
-MAX_DOCUMENT_BYTES = 768000
-_FENCE_BLOCK = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+TEXT_LIMITS = {"provider_id": 200, "source_persona_id": 200, "source_text": MAX_PERSONA_SOURCE_CHARS,
+               "confirmed": 16000, "draft": MAX_DRAFT_CHARS, "lorebook": 20000, "input": 8000}
+MAX_DOCUMENT_BYTES = 1024 * 1024
+MAX_MODEL_CONTEXT_CHARS = 200000
+MAX_MODEL_RESPONSE_CHARS = 180000
 _RESPONSE_KEYS = frozenset({"reply", "options", "confirmed", "stage", "draft", "lorebook"})
 
 
-MAX_JSON_DECODE_ATTEMPTS = 256
-
-
 def _decode_response_object(raw: str) -> dict:
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate result key")
-            result[key] = value
-        return result
-
-    def reject_nonfinite(_token):
-        raise ValueError("invalid number")
-
-    decoder = json.JSONDecoder(object_pairs_hook=unique, parse_constant=reject_nonfinite)
-    text = raw.strip()
-    search_spaces = []
-    for match in _FENCE_BLOCK.finditer(text):
-        inner = match.group(1).strip()
-        if inner:
-            search_spaces.append(inner)
-    search_spaces.append(text)
-
-    seen_spaces = set()
-    last_error = None
-    for space in search_spaces:
-        if space in seen_spaces:
-            continue
-        seen_spaces.add(space)
-        pos = 0
-        attempts = 0
-        while attempts < MAX_JSON_DECODE_ATTEMPTS:
-            start = space.find("{", pos)
-            if start < 0:
-                break
-            attempts += 1
-            try:
-                parsed, _end = decoder.raw_decode(space, start)
-            except json.JSONDecodeError as error:
-                last_error = error
-                pos = start + 1
-                continue
-            if type(parsed) is dict:
-                return parsed
-            last_error = ValueError("response is not a JSON object")
-            pos = start + 1
-    if last_error is not None:
-        raise last_error
-    raise ValueError("no JSON object found")
+    return extract_json_object(raw, max_attempts=MAX_JSON_DECODE_ATTEMPTS)
 
 
 def invalid():
@@ -116,7 +70,7 @@ def model_request(state, action):
         raise TaskError("persona_designer_draft_required", "先生成或填写一份人设稿，再试试它的口吻。")
     payload = {key: value for key, value in state.items() if key != "input"}
     payload["action"] = action
-    if len(json.dumps(payload, ensure_ascii=False)) > 140000:
+    if len(json.dumps(payload, ensure_ascii=False)) > MAX_MODEL_CONTEXT_CHARS:
         raise TaskError("persona_designer_context_full", "这次设计的内容较长，请保存草稿并精简当前对话后继续。")
     method = Path(__file__).with_name("methodology.md").read_text(encoding="utf-8")
     return method, json.dumps(payload, ensure_ascii=False)
@@ -124,7 +78,7 @@ def model_request(state, action):
 
 def model_response(raw, *, default_stage="positioning", fallback_confirmed="",
                    fallback_draft="", fallback_lorebook=""):
-    if type(raw) is not str or not raw.strip() or len(raw) > 140000:
+    if type(raw) is not str or not raw.strip() or len(raw) > MAX_MODEL_RESPONSE_CHARS:
         raise TaskError("persona_designer_response_invalid", "模型没有返回完整的设计结果，可以重试本轮。")
     try:
         result = _decode_response_object(raw)
@@ -144,7 +98,8 @@ def model_response(raw, *, default_stage="positioning", fallback_confirmed="",
             "lorebook": fallback_lorebook,
         }
         normalized = {"reply": reply, "stage": stage}
-        for key, limit in {"confirmed": 16000, "draft": 65536, "lorebook": 20000}.items():
+        for key, limit in {"confirmed": TEXT_LIMITS["confirmed"], "draft": TEXT_LIMITS["draft"],
+                           "lorebook": TEXT_LIMITS["lorebook"]}.items():
             if key not in result or result[key] is None:
                 value = defaults[key]
             else:

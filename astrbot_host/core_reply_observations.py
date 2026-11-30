@@ -75,8 +75,15 @@ class CoreReplyObservations:
         def record():
             self.session.authorize(context)
             reference = self.owner.capture_input(context, native_input, turn_id=turn_id)
+            if context.scope.kind is ScopeKind.PRIVATE and native_input.text.strip():
+                mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
+                if callable(mark_stale):
+                    try:
+                        mark_stale(context, text=native_input.text, source="dialogue", at=native_input.at)
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 私聊输入状态刷新标记跳过 error_type=%s", type(error).__name__)
             if expression_signal_ids:
-                from companion_v2.execution.models import digest
+                from companion_v2.execution.models import digest, stamp
                 from companion_v2.expression.feedback import stage_injection
                 expression = self.session.application.messages.expression_style_context
                 try:
@@ -86,7 +93,10 @@ class CoreReplyObservations:
                             stage_injection(self.session.runtime, batch_id=turn_id,
                                 owner_key=digest(expression.catalog.role_owner(context)), scope_key=digest(context.scope),
                                 signal_ids=expression_signal_ids, at=native_input.at)
-                            connection.execute("INSERT INTO runtime_metadata VALUES (?, ?)", (stage_key, "true"))
+                            connection.execute(
+                                "INSERT INTO runtime_metadata VALUES (?, ?)",
+                                (stage_key, stamp(native_input.at)),
+                            )
                 except Exception as error:
                     logger.warning("[CompanionV2] 核心表达注入观察降级 error_type=%s", type(error).__name__)
             return reference
@@ -270,14 +280,20 @@ class CoreReplyObservations:
         if not selected:
             return
 
-        jobs = []
-        if "state" in selected:
-            jobs.append(app.state_maintenance.run(context, binding[1], request_id + ":state",
-                intervention=True, expected_input_epoch=input_epoch))
-        if "calendar" in selected:
-            jobs.append(app.calendar_planning.run_intervention(context, binding[1], request_id + ":calendar",
-                expected_input_epoch=input_epoch))
-        outcomes = await asyncio.gather(*jobs, return_exceptions=True)
+        if selected == {"state", "calendar"}:
+            from companion_v2.role_work.combined_intervention import execute_both_interventions
+            outcomes = await execute_both_interventions(
+                app, context, binding[1], request_id, expected_input_epoch=input_epoch,
+            )
+        else:
+            jobs = []
+            if "state" in selected:
+                jobs.append(app.state_maintenance.run(context, binding[1], request_id + ":state",
+                    intervention=True, expected_input_epoch=input_epoch))
+            if "calendar" in selected:
+                jobs.append(app.calendar_planning.run_intervention(context, binding[1], request_id + ":calendar",
+                    expected_input_epoch=input_epoch))
+            outcomes = await asyncio.gather(*jobs, return_exceptions=True)
         for outcome in outcomes:
             if isinstance(outcome, BaseException):
                 logger.info("[CompanionV2] 获授权的角色内容更新未完成 error_type=%s",
@@ -289,8 +305,16 @@ class CoreReplyObservations:
 
         def record():
             self.session.authorize(context)
-            return self.owner.capture_output(context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
-                                            text=text, at=at, state=state)
+            reference = self.owner.capture_output(context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
+                                                  text=text, at=at, state=state)
+            if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE and isinstance(text, str) and text.strip():
+                mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
+                if callable(mark_stale):
+                    try:
+                        mark_stale(context, text=text, source="dialogue", at=at)
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 私聊回复状态刷新标记跳过 error_type=%s", type(error).__name__)
+            return reference
 
         pending = self._schedule(record, context_key=context.key, before=prepared.get("native_source_future"))
         if pending is not None:

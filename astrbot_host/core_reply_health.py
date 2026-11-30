@@ -62,6 +62,27 @@ def _role_enabled(runtime, context):
     return bool(selection and selection.enabled)
 
 
+def reality_mobile_window_capable(application, context) -> bool:
+    """Return True when this private window has Reality mobile sensing enabled and consented.
+
+    Strictly checks window/role capability state without reading per-turn mobile
+    snapshots so static contract feature-gating remains turn-invariant.
+    """
+    if getattr(getattr(context, "scope", None), "kind", None) != ScopeKind.PRIVATE:
+        return False
+    runtime = getattr(application, "runtime", None)
+    registry = _reality_registry(application)
+    if runtime is None or registry is None:
+        return False
+    service = registry.active_service(REALITY_EXTENSION)
+    if service is None or not callable(getattr(service, "mobile_context", None)):
+        return False
+    try:
+        return bool(_role_enabled(runtime, context) and _consent_active(runtime, context))
+    except Exception:
+        return False
+
+
 def authorized_mobile_snapshot(application, context):
     """Return the mobile snapshot this private window is allowed to read.
 
@@ -105,4 +126,4 @@ def health_perception_snapshot(application, context, at):
         return None
 
 
-__all__ = ["authorized_mobile_snapshot", "health_perception_snapshot"]
+__all__ = ["authorized_mobile_snapshot", "health_perception_snapshot", "reality_mobile_window_capable"]

@@ -36,6 +36,44 @@ TOOL_FIELDS = {
     "reminder.reschedule": (frozenset({"reminder_id", "expected_revision", "schedule"}), frozenset({"expected_memo_revision"})),
     "operation.lookup": (frozenset({"operation_id"}), frozenset()),
 }
+AGENDA_MEMO_ACTION = "agenda.memo"
+AGENDA_REMINDER_ACTION = "agenda.reminder"
+CONSOLIDATED_AGENDA_ACTIONS = frozenset({AGENDA_MEMO_ACTION, AGENDA_REMINDER_ACTION})
+MEMO_SUBACTIONS = ("create", "read", "list", "edit", "complete", "reopen", "pin", "unpin", "delete", "lookup")
+REMINDER_SUBACTIONS = ("create", "read", "list", "cancel", "reschedule", "lookup")
+AGENDA_READ_ACTIONS = frozenset({"memo.read", "memo.list", "reminder.read", "reminder.list", "operation.lookup"})
+
+
+def resolve_agenda_action(tool_action: str, arguments: Mapping[str, object]) -> tuple[str, dict[str, object]]:
+    """Resolve consolidated ``agenda.memo`` / ``agenda.reminder`` or legacy actions.
+
+    Validates sub-action membership and exact required/optional field sets from
+    ``TOOL_FIELDS`` so consolidated dispatch keeps identical strictness to the
+    individual legacy schemas while preserving backward-compatible direct calls.
+    """
+    if not isinstance(arguments, Mapping):
+        raise AgendaError("invalid_tool_arguments", "tool arguments must be an object")
+    if tool_action in TOOL_FIELDS:
+        canonical = tool_action
+        payload = dict(arguments)
+    elif tool_action == AGENDA_MEMO_ACTION:
+        sub = arguments.get("action")
+        if not isinstance(sub, str) or sub not in MEMO_SUBACTIONS:
+            raise AgendaError("invalid_tool_arguments", "agenda.memo requires a valid action")
+        canonical = "operation.lookup" if sub == "lookup" else f"memo.{sub}"
+        payload = {key: value for key, value in arguments.items() if key != "action"}
+    elif tool_action == AGENDA_REMINDER_ACTION:
+        sub = arguments.get("action")
+        if not isinstance(sub, str) or sub not in REMINDER_SUBACTIONS:
+            raise AgendaError("invalid_tool_arguments", "agenda.reminder requires a valid action")
+        canonical = "operation.lookup" if sub == "lookup" else f"reminder.{sub}"
+        payload = {key: value for key, value in arguments.items() if key != "action"}
+    else:
+        raise AgendaError("tool_not_available", "action is not exposed by this local adapter")
+    required, optional = TOOL_FIELDS[canonical]
+    if not required.issubset(payload) or set(payload).difference(required | optional):
+        raise AgendaError("invalid_tool_arguments", "tool arguments do not match its explicit schema")
+    return canonical, payload
 
 CONTINUATION_INSTRUCTION = (
     "继续当前角色和当前会话，不另起办事人格。以下工具结果是本轮实际操作记录，便签保存、提醒安排和实际投递分别解释：local_registered/local_prepared 只证明本地阶段，delivery=not_started 时不得说已经发出或用户已收到。便签完成是一次状态操作，不证明用户实际做过对应活动；replayed 表示返回原操作结果，不是又执行了一次。操作回执的 revision 和状态属于该次已完成操作；同轮后来又修改过对象时，以最新实际结果解释变化，不把较早回执当成对象当前状态。权限不足或操作失败不影响正常聊天，但不编造成功、私有内容或换对象重试。private_result_required 表示本轮没有可用于当前受众的私密结果；说明需在私密入口查看，不声称已另外私信。按角色自然表达，不朗读内部字段。"
@@ -169,14 +207,10 @@ class AgendaRoleSession:
         try:
             self._current()
             opaque(call_id)
-            fields = TOOL_FIELDS.get(action)
-            if fields is None:
-                raise AgendaError("tool_not_available", "action is not exposed by this local adapter")
-            if not isinstance(arguments, Mapping) or not fields[0].issubset(arguments) or set(arguments).difference(fields[0] | fields[1]):
-                raise AgendaError("invalid_tool_arguments", "tool arguments do not match its explicit schema")
+            canonical_action, canonical_arguments = resolve_agenda_action(action, arguments)
             # A detached JSON copy prevents a caller from altering a retained revalidation request.
-            parameters = json.loads(encode(dict(arguments)))
-            request_hash = fingerprint([action, parameters])
+            parameters = json.loads(encode(canonical_arguments))
+            request_hash = fingerprint([canonical_action, parameters])
             cached = self._results.get(call_id)
             if cached is not None:
                 if cached[0] != request_hash:
@@ -186,7 +220,7 @@ class AgendaRoleSession:
                     raise AgendaError("tool_result_changed", "original tool material is no longer current")
                 return Outcome.success(cached[1])
             try:
-                value, reader = self._dispatch(call_id, action, parameters)
+                value, reader = self._dispatch(call_id, canonical_action, parameters)
                 payload = encode(value)
                 state = "succeeded"
             except AgendaError as error:
@@ -195,7 +229,7 @@ class AgendaRoleSession:
                 reader = lambda: True
             if not self._private_result_allowed():
                 state, payload = "private_result_required", encode({"result_available_to_current_audience": False})
-            result = AgendaToolResult(call_id, action, state, payload)
+            result = AgendaToolResult(call_id, canonical_action, state, payload)
             self._results[call_id] = (request_hash, result, reader)
             return Outcome.success(result)
         except AgendaError as error:

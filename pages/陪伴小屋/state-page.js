@@ -360,7 +360,7 @@ window.CompanionStatePage = (() => {
     location:["位置","map-pin"],mood:["心情","smile"],planning:["日程与规划","calendar-days"],weather:["天气感知","cloud-sun"],
     datetime:["时间与日期","calendar-clock"],patrol:["每日巡视","scan-heart"],presentation:["QQ 状态","radio-tower"]};
   const featureEditors={energy:"intensity",health:"health",hunger:"hunger",cycle:"cycle",mood:"mood",
-    planning:"planning",datetime:"datetime",patrol:"patrol",presentation:"settings"};
+    planning:"planning",weather:"weather",datetime:"datetime",patrol:"patrol",presentation:"settings"};
   /* 头部副标题：与「当前情况」的 detail 同源，落到设计稿 5 段骨架第 1 段。 */
   const featureSubtitles={
     energy:"日常精力随休息、活动与互动自然演化，可单独设置表达强度。",
@@ -494,7 +494,10 @@ window.CompanionStatePage = (() => {
     if(!feature||!featureInfo[feature])return "";
     const [title,icon]=featureInfo[feature],values=status.state?.values||{},settings=status.settings||{};
     let body="";
-    if(feature==="energy")body=workspaceOverview(status,feature)+(editor?.markup({feature,related:relatedSettings([["生理期 · 周期精力偏移","六阶段的精力偏移在「生理期」子页面里单独设置。","calendar-heart",'data-state-open-feature="cycle"']])})||"");
+    if(feature==="energy"){
+      const cyclePhaseCopy=settings.cycle_mode==="basic"?"三阶段":settings.cycle_mode==="six_phase"?"六阶段":"各阶段";
+      body=workspaceOverview(status,feature)+(editor?.markup({feature,related:relatedSettings([["生理期 · 周期精力偏移",`${cyclePhaseCopy}的精力偏移在「生理期」子页面里单独设置。`,"calendar-heart",'data-state-open-feature="cycle"']])})||"");
+    }
     else if(feature==="sleep") {
       const plan=status.sleep_schedule||{},execution=status.body_sleep;
       const rhythmNames={awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",sleeping:"睡眠中",recovering:"醒来恢复"};
@@ -512,8 +515,10 @@ window.CompanionStatePage = (() => {
       +`<section class="state-config-note"><h4>关于位置</h4><p>位置只在角色自己的语境里使用，不会读取或记录聊天对象的真实位置。</p></section>`;
     else if(feature==="planning") {
       const plan=status.planning,continuous=settings.schedule_simulation_mode==="continuous";
+      const densityLabels={sparse:"简约留白",balanced:"均衡日常",full_day:"充实全天"};
+      const densityText=densityLabels[settings.planning_density||"sparse"]||"简约留白";
       const running=!settings.calendar_enabled?"角色日程已关闭":continuous?"对话时接续现有计划":!settings.planning_enabled?"自动规划已关闭":plan?.running?"正在规划":plan?"等待下次检查":"运行状态尚未提供";
-      body=overviewMarkup(feature,"当前运行",running,"日程配置对同一角色的所有私聊生效，各私聊安排仍相互隔离。",[["所选模式",continuous?"连续日程（HDSI）":"日程编排"],["安排节奏",continuous?"接续已接受的计划；自动编排暂停":`每天安排 · 每周补充长期节点 · 提前 ${settings.planning_refine_minutes??"未提供"} 分钟细化`],["规划范围",`${settings.planning_horizon_days??"未提供"} 天 · 每次最多 ${settings.planning_max_items??"未提供"} 项`],["下次检查",plan?.next_check?when(plan.next_check):"尚未排程"]]);
+      body=overviewMarkup(feature,"当前运行",running,"日程配置对同一角色的所有私聊生效，各私聊安排仍相互隔离。",[["所选模式",continuous?"连续日程（HDSI）":"日程编排"],["安排节奏",continuous?"接续已接受的计划；自动编排暂停":`${densityText} · 每天安排 · 提前 ${settings.planning_refine_minutes??"未提供"} 分钟细化`],["规划范围",`${settings.planning_horizon_days??"未提供"} 天 · 每次最多 ${settings.planning_max_items??"未提供"} 项`],["下次检查",plan?.next_check?when(plan.next_check):"尚未排程"]]);
       body+=(editor?.markup({feature,related:relatedSettings([["天气感知","长期安排会参考所在地天气；前往调整开关、地点与信息时效。","cloud-sun","data-state-open-weather"]])})||"")+(editor?.plansMarkup?.()||"");
       body+=`<details class="state-config-diagnostics"><summary>查看规划运行记录</summary>${window.CompanionStateMaintenance?.planningSummary(status,e)||""}</details>`;
     } else if(feature==="weather") {
@@ -626,6 +631,15 @@ window.CompanionStatePage = (() => {
       return root.querySelector('#state-weather-location-name, [data-state-weather-location="name"]');
     return null;
   }
+  function notifyStateToast(message) {
+    if(!message)return;
+    if(typeof window.CompanionToast==="function"){window.CompanionToast(message);return;}
+    const node=typeof document!=="undefined"?document.querySelector?.("#toast"):null;
+    if(node){
+      node.textContent=message;
+      node.classList?.add?.("show");
+    }
+  }
   /* 全局搜索的落地钩子：搜索命中 role.state 的某个字段时，先切到对应图块，
      再打开它的编辑表单（支持冷启动加载中排队、home 弹窗及 cycle 阶段子视图自动切换），
      最后展开祖先折叠块、居中滚动、聚焦并施加搜索目标脉冲高亮。 */
@@ -637,7 +651,10 @@ window.CompanionStatePage = (() => {
       return true;
     }
     pendingEditor=null;
-    if(editor&&!editor.discardIfPristine())return false;
+    if(editor&&!editor.discardIfPristine()){
+      notifyStateToast("当前状态编辑器有未保存改动，请先保存或放弃后再跳转。");
+      return false;
+    }
     if(targetKind==="home"){
       if(!settingsOpen){settingsReturnFeature=activeFeature;settingsReturnFocus=document.activeElement;}
       settingsOpen=true;activeFeature=null;
@@ -1047,6 +1064,7 @@ window.CompanionStatePage = (() => {
       if(editor&&!editor.discardIfPristine())return;
       section="state";activeFeature="weather";render();schedule();
       root?.querySelector("#state-feature-detail")?.scrollIntoView({behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth",block:"nearest"});
+      if(typeof CustomEvent==="function")window.dispatchEvent?.(new CustomEvent("companion:state-route"));
       return;
     }
     const close=event.target.closest("[data-state-feature-close]");

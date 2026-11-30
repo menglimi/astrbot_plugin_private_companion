@@ -20,6 +20,15 @@ DREAM = JOURNAL_DREAM_GUIDANCE + JOURNAL_DREAM_FORMAT
 
 DERIVE = JOURNAL_DERIVE_GUIDANCE + JOURNAL_DERIVE_FORMAT
 
+INLINE_DERIVATIVES_FORMAT = (
+    '若本轮需要一并提取衍生索引，可在同一 JSON 对象中附带可选字段 "derivatives"：'
+    '{"summary":"简短摘要","dream_fragments":[{"text":"带必要创作/梦境语境的碎片",'
+    '"material_ids":["原素材id"]}],"continuity":"仍在延续的问题或感受，可空"}。'
+    "摘要保留“写到/读到/想到/梦见”等限定，不把小说或梦境写成真实经历；"
+    "每条碎片的 material_ids 只能引用本轮 writing_materials 中真实存在的 id 且不可重复，"
+    "纯主观余韵可为空数组；无合适衍生内容时可省略 derivatives 字段。"
+)
+
 
 def entry_document(entry, derivatives=None):
     draft = entry.draft
@@ -59,7 +68,8 @@ def dream_instruction(settings):
     return "".join(parts)
 
 
-def request_for(job, entries, *, parent=None, dream=None, style=None, prompt_overrides=None):
+def request_for(job, entries, *, parent=None, dream=None, style=None, prompt_overrides=None,
+                inline_derivatives=False):
     overrides = prompt_overrides or {}
     def material(purpose, value):
         return PromptMaterial("role.journal", purpose, json.dumps(value, ensure_ascii=False))
@@ -74,10 +84,14 @@ def request_for(job, entries, *, parent=None, dream=None, style=None, prompt_ove
         context.append(material("writing_materials", [material_document(item) for item in job.materials]))
         context.extend(material("recent_journal", entry_document(entry, derivatives)) for entry, derivatives in entries)
         diary = job.target.key.kind is JournalKind.DIARY
+        format_rule = JOURNAL_DIARY_FORMAT if diary else JOURNAL_DREAM_FORMAT
+        if inline_derivatives:
+            format_rule = format_rule.replace("本轮不附摘要、连续性总结或梦境素材。", "").strip()
         rules = (overrides.get("journal_common", JOURNAL_GUIDANCE), JOURNAL_EVIDENCE,
                  overrides.get("journal_diary", JOURNAL_DIARY_GUIDANCE) if diary
                  else overrides.get("journal_dream", JOURNAL_DREAM_GUIDANCE),
-                 JOURNAL_DIARY_FORMAT if diary else JOURNAL_DREAM_FORMAT,
+                 format_rule,
+                 INLINE_DERIVATIVES_FORMAT if inline_derivatives else "",
                  "" if diary else dream, style)
         output_format = "journal"
     instruction = "\n".join(rule.strip() for rule in rules if rule)

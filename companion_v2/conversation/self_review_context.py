@@ -43,18 +43,35 @@ class ConversationSelfReviewContext:
         self.catalog = catalog
         self.runtime = catalog.runtime
 
-    def capture(self, context, at):
+    def capture(self, context, at, *, limit=MAX_ITEMS, max_chars=MAX_PAYLOAD_CHARS):
         snapshot = {"version": SNAPSHOT_VERSION, "context_key": context.key, "captured_at": stamp(at),
                     "state": "ready", "references": [], "truncated": False, "reason": None}
         if not _enabled(self.runtime):
+            return snapshot
+        item_limit = max(0, min(MAX_ITEMS, int(limit)))
+        char_limit = max(0, min(MAX_PAYLOAD_CHARS, int(max_chars)))
+        if item_limit == 0 or char_limit == 0:
             return snapshot
         try:
             references = self._active(context, at)
         except TaskError as error:
             return {**snapshot, "state": "unavailable", "reason": error.code}
-        if len(references) > MAX_ITEMS:
-            references = references[:MAX_ITEMS]
+        if len(references) > item_limit:
+            references = references[:item_limit]
             snapshot["truncated"] = True
+        if char_limit < MAX_PAYLOAD_CHARS and references:
+            selected, used = [], 0
+            for reference in references:
+                try:
+                    payload = self._material(reference, context, at)
+                except TaskError:
+                    continue
+                if used + len(payload) > char_limit:
+                    snapshot["truncated"] = True
+                    continue
+                selected.append(reference)
+                used += len(payload)
+            references = selected
         return {**snapshot, "references": references}
 
     def _active(self, context, at):

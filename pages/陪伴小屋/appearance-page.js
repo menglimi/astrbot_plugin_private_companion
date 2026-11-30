@@ -98,7 +98,7 @@ window.CompanionAppearancePage = (() => {
     </div>
   `;
 
-  let root = null, state = null, version = 0;
+  let root = null, state = null, version = 0, unsubBrandIcon = null;
 
   const esc = value => String(value ?? "").replace(/[&<>"']/g,
     ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
@@ -252,6 +252,32 @@ window.CompanionAppearancePage = (() => {
     return found ? `${spec[1]}：${found[1]}` : "";
   }
 
+  function brandIconRow() {
+    const api = window.CompanionBrandIcon;
+    const info = api?.state?.() || { custom: false, updated_at: "", size: 0, data_url: "" };
+    const hasCustom = Boolean(info.custom && info.data_url);
+    const thumbHtml = hasCustom
+      ? `<img src="${esc(info.data_url)}" alt="当前自定义图标">`
+      : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+    const updatedText = hasCustom && info.updated_at && typeof api?.formatLocalTime === "function"
+      ? ` · 更新于 ${api.formatLocalTime(info.updated_at)}` : "";
+    const sizeText = hasCustom && info.size && typeof api?.formatSize === "function"
+      ? ` · ${api.formatSize(info.size)}` : "";
+    const desc = hasCustom
+      ? `已启用自定义品牌图标${updatedText}${sizeText}；也可以直接点击左上角图标更换。`
+      : "当前使用默认陪伴小屋图标；支持上传 PNG / JPG / WebP / GIF 并自由平移缩放裁剪。";
+    return `<div class="ap-brand-row" id="apBrandIconCard" data-ap-brand-card>
+      <div class="ap-brand-row-lead">
+        <span class="ap-brand-thumb${hasCustom ? " has-custom" : ""}" aria-hidden="true">${thumbHtml}</span>
+        <span class="ap-brand-copy"><b>自定义左上角图标</b><small>${esc(desc)}</small></span>
+      </div>
+      <div class="ap-brand-actions">
+        <button type="button" class="button small primary" data-ap-brand-icon>${hasCustom ? "更换图标" : "自定义图标"}</button>
+        ${hasCustom ? '<button type="button" class="button small" data-ap-brand-icon-reset>恢复默认</button>' : ""}
+      </div>
+    </div>`;
+  }
+
   function render() {
     if (!root) return;
     const ticket = version;
@@ -269,6 +295,7 @@ window.CompanionAppearancePage = (() => {
           <span><b>显示偏好</b><small>保存到当前账号 · 同一账号换设备也会同步</small></span>
           <button type="button" class="button small" data-ap-reset>恢复默认外观</button>
         </div>
+        ${brandIconRow()}
         <div class="ap-top-grid">${previewSection()}${themeSection()}</div>
       </section>
       <section class="ap-section" aria-labelledby="ap-section-dimensions-title">
@@ -293,6 +320,7 @@ window.CompanionAppearancePage = (() => {
       <p class="ap-footer-note">主题、密度、圆角、字号、动效与辅助文字保存在当前 AstrBot 账号下；使用同一 Dashboard 账号登录其他设备时会同步。</p>
     </div>${state.notice ? `<div class="ap-notice" role="status">${esc(state.notice)}</div>` : ""}`;
     if (!ticket || ticket !== version) return;
+    window.CompanionBrandIcon?.applyToDom?.();
   }
 
   /* 改一项：交给 product 落盘与广播，然后只更新受影响的部分。
@@ -370,6 +398,9 @@ window.CompanionAppearancePage = (() => {
 
   function onClick(event) {
     const target = event.target;
+    const brandBtn = target.closest("[data-ap-brand-icon]");
+    if (brandBtn) { window.CompanionBrandIcon?.openModal?.(brandBtn); return; }
+    if (target.closest("[data-ap-brand-icon-reset]")) { void window.CompanionBrandIcon?.resetToDefault?.(); return; }
     const theme = target.closest("[data-ap-theme]");
     if (theme) { apply("theme", theme.dataset.apTheme); return; }
     const dim = target.closest("[data-ap-dim]");
@@ -466,6 +497,13 @@ window.CompanionAppearancePage = (() => {
     root.addEventListener("click", onClick);
     root.addEventListener("keydown", onKeydown);
     syncHintPreference(ticket);
+    if (typeof window.CompanionBrandIcon?.subscribe === "function") {
+      let initial = true;
+      unsubBrandIcon = window.CompanionBrandIcon.subscribe(() => {
+        if (initial) { initial = false; return; }
+        if (ticket === version && root) render();
+      });
+    }
     /* product.appearance() 在宿主注入完成前读不到值。挂载时如果不是 ready，
        补一次读取——不轮询，只补一拍，避免在预览环境里空转。 */
     if (!state.ready) setTimeout(() => {
@@ -478,6 +516,7 @@ window.CompanionAppearancePage = (() => {
   }
 
   function unmount() {
+    if (unsubBrandIcon) { try { unsubBrandIcon(); } catch (_) {} unsubBrandIcon = null; }
     if (root) { root.removeEventListener("click", onClick); root.removeEventListener("keydown", onKeydown); }
     root = null; state = null;
     ++version;

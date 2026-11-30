@@ -400,9 +400,9 @@ test("learning-hub.css 清理串扰、非法 -var()、双栏独立滚动、对�
 
   // 学习工作台通用响应式修复：外框圆角与内层单行滚动轨解耦 + 窄容器尾部柔和渐隐 + 5 列看板 auto-fit 防挤压
   assert.match(hubCss, /\.learning-hub\{[^}]*container-type:inline-size;container-name:learning-hub/);
-  assert.match(hubCss, /\.learning-hub-nav\{[^}]*border:1px solid var\(--t-line\);border-radius:var\(--r-md\)/);
+  assert.match(hubCss, /\.learning-hub-nav\{[^}]*border:1px solid var\(--t-line\);border-radius:var\(--t-tab-track-radius\)/);
   assert.match(hubCss, /\.learning-hub-tabs\{[^}]*display:flex;flex-wrap:nowrap[^}]*overflow-x:auto/);
-  assert.match(hubCss, /\.learning-hub-tab\.is-active,\.learning-hub-tab\.is-active:hover\{[^}]*background:var\(--t-accent-solid\);color:var\(--t-on-solid\)/);
+  assert.match(hubCss, /\.learning-hub-tab\.is-active,\.learning-hub-tab\.is-active:hover\{[^}]*background:var\(--t-tab-active-bg\);color:var\(--t-tab-active-fg\)/);
   assert.match(hubCss, /@container learning-hub \(max-width:740px\)\{[\s\S]*?\.learning-hub-tabs\{[\s\S]*?mask-image:linear-gradient\(to right,black 0,black calc\(100% - 22px\),transparent 100%\)/);
   assert.match(hubCss, /\.lh-overview-lanes\{[^}]*grid-template-columns:repeat\(auto-fit,minmax\(min\(220px,100%\),1fr\)\)/);
   const posMedia1320 = hubCss.indexOf("@media(max-width:1320px)");
@@ -413,4 +413,69 @@ test("learning-hub.css 清理串扰、非法 -var()、双栏独立滚动、对�
     posMedia1320 > 0 && posMedia1320 < posMedia880 && posMedia880 < posContainer740 && posContainer740 < posMedia520,
     "学习导航断点必须按 1320 -> 880 -> 740 -> 520 严格降序排列，避免宽断点覆盖窄容器",
   );
+});
+
+test("审阅中心按 unavailable_reason 准确展示文案，不将窗口轮换误报为依据不可读取", async () => {
+  const h = createHarness({
+    style: [
+      {
+        signal_id: "s-rotated",
+        source_kind: "conversation_input",
+        proposal: "窗口轮换条目",
+        created_at: "2026-11-30T10:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "expression_rule_window_rotated",
+        view_token: "t-rot",
+        evidence: [],
+      },
+      {
+        signal_id: "s-revoked",
+        source_kind: "conversation_input",
+        proposal: "样本已撤回条目",
+        created_at: "2026-11-30T09:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "expression_rule_review_revoked",
+        view_token: "t-rev",
+        evidence: [],
+      },
+      {
+        signal_id: "s-damaged",
+        source_kind: "conversation_input",
+        proposal: "依据损坏条目",
+        created_at: "2026-11-30T08:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "expression_sample_changed",
+        view_token: "t-dmg",
+        evidence: [],
+      },
+      {
+        signal_id: "s-unknown",
+        source_kind: "conversation_input",
+        proposal: "未知原因条目",
+        created_at: "2026-11-30T07:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "some_legacy_reason",
+        view_token: "t-unk",
+        evidence: [],
+      },
+    ],
+  });
+  await h.mount();
+
+  const detailHtml = () => h.root.innerHTML.slice(h.root.innerHTML.indexOf('<article class="lh-review-detail">'));
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-rotated"});
+  assert.match(detailHtml(), /该条目所属会话窗口已轮换，无法在当前窗口采纳。/);
+  assert.doesNotMatch(detailHtml(), /依据已不可读取，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-revoked"});
+  assert.match(detailHtml(), /相关样本审批已撤回或驳回，无法采纳。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-damaged"});
+  assert.match(detailHtml(), /依据原文已不可读取，无法采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-unknown"});
+  assert.match(detailHtml(), /依据已不可读取，只能驳回。/);
+
+  h.page.unmount();
 });

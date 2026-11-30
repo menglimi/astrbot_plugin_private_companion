@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+import re
 from zoneinfo import ZoneInfo
 
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
@@ -127,8 +128,20 @@ def time_bucket(local):
     return "凌晨", minute
 
 
+_PURE_FILLER_NOISE = re.compile(
+    r"^(?:[哈呵嘿嘻哼哦嗯啊呀哇噢]+|h{2,}|23{2,}|6{2,})$",
+    re.IGNORECASE,
+)
+
+
 def message_is_noise(text):
-    return not text or len(text) > MAX_EXAMPLE_CHARS or text.startswith(("/", "!", "！", "#", "<"))
+    if not text or len(text) > MAX_EXAMPLE_CHARS or text.startswith(("/", "!", "！", "#", "<")):
+        return True
+    from companion_v2.conversation.private_closing import is_closing, normalize as normalize_closing
+    compact = normalize_closing(text)
+    if not compact or _PURE_FILLER_NOISE.fullmatch(compact):
+        return True
+    return is_closing(text)
 
 
 def classify_message(value):

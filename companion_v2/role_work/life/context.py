@@ -9,6 +9,7 @@ from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.foundation.refs import RoleOwnerRef
 from companion_v2.role_work.journal.models import JournalKey, JournalKind
 from companion_v2.role_work.models import RoleActivityState as ActivityState
+from companion_v2.sources.dependencies import active_validation_batch, validation_batch
 from companion_v2.sources.privacy import redact_text
 
 
@@ -143,13 +144,33 @@ class RoleLifeContextReader:
             **({"excerpt": True} if excerpt else {})}, "role_life_" + key.kind.value, payload,
             updated_at=entry.updated_at)
 
+    def _prefetch_journal_derivatives(self, journals, at):
+        batch = active_validation_batch(self.runtime, at)
+        if batch is None or not journals:
+            return
+        deriv_cache = batch.extras.setdefault("role_journal.derivatives_rows", {})
+        missing_keys = [digest(head.key) for head in journals if digest(head.key) not in deriv_cache]
+        if not missing_keys:
+            return
+        for ek in missing_keys:
+            deriv_cache.setdefault(ek, None)
+        for start in range(0, len(missing_keys), 200):
+            chunk = missing_keys[start:start + 200]
+            marks = ",".join("?" for _ in chunk)
+            for drow in self.runtime.read_all(
+                f"SELECT * FROM role_journal_derivatives WHERE entry_key IN ({marks})",
+                tuple(chunk),
+            ):
+                deriv_cache[drow["entry_key"]] = drow
+
     def candidates(self, context, at, *, journal_modes=None):
-        with self.runtime.read_snapshot():
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
             self.authorize(context, at)
             owner = self.owner(context)
             activities = self.life.context_activities(owner, context.scope, observed_at=at, limit=SCAN_LIMIT)
             reading_rows = self.life.context_reading_activities(owner, context.scope, observed_at=at, limit=48)
             journals = self.journal.context_days(owner, context.scope, observed_at=at, limit=SCAN_LIMIT)
+            self._prefetch_journal_derivatives(journals, at)
             # Deduplicate reading chunks by book source so one multi-chunk book
             # or an old paused chunk never crowds out newly finished books, and
             # balance reading vs non-reading activities so sleep logs never
@@ -211,7 +232,7 @@ class RoleLifeContextReader:
                     entry = self._entry(head.key, context, at)
                     options = [self._journal(entry, excerpt=mode == "excerpt")] if mode != "summary" else []
                     if mode in ("auto", "summary"):
-                        derived = self.journal.derivatives(head.key, observed_at=at)
+                        derived = self.journal.derivatives(head.key, observed_at=at, _validated_entry=entry)
                         if derived is not None and (derived.material.summary or derived.material.dream_fragments
                                                     or derived.material.continuity):
                             options.insert(0, self._journal(entry, derived))
@@ -236,7 +257,7 @@ class RoleLifeContextReader:
         """Project sanitized, opt-in role-wide reading summaries without exposing private sources or participants."""
         if not self._reading_share_in_group_enabled(context):
             return ()
-        with self.runtime.read_snapshot():
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
             owner = self.owner(context)
             rows = self.life.role_reading_activities(owner, observed_at=at, limit=48)
             if not rows:
@@ -304,7 +325,7 @@ class RoleLifeContextReader:
 
     def read(self, references, context, at):
         """Reconstruct only the original selection, under current source governance."""
-        with self.runtime.read_snapshot():
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
             self.authorize(context, at)
             result = []
             for reference in references:
@@ -323,7 +344,7 @@ class RoleLifeContextReader:
                         raise TaskError("life_context_changed", "original journal changed")
                     derived = None
                     if reference["derivative_revision"]:
-                        derived = self.journal.derivatives(key, observed_at=at)
+                        derived = self.journal.derivatives(key, observed_at=at, _validated_entry=entry)
                         if derived is None or derived.revision != reference["derivative_revision"]:
                             raise TaskError("life_context_changed", "original journal summary or fragments changed")
                     result.append(self._journal(entry, derived, excerpt=reference.get("excerpt", False)))

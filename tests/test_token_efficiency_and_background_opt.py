@@ -412,19 +412,19 @@ class ProactiveJudgeBeforeReviewAndLedgerTests(ContactScheduleFixture, unittest.
         self.assertEqual(self.sent, [])
 
     async def test_persona_judge_allow_runs_contact_review_after_judge_and_keeps_ledger_generated(self):
+        # When persona_judge is enabled, expression rules are consolidated into
+        # proactive.judge (no third contact_review call). Standalone contact_review
+        # remains active when persona_judge is disabled and keeps ledger 'generated'.
         host, _ = await self.scheduled()
         app = host.application
         self.sent.clear()
-        self.settings(app, {"enable_llm_proactive_persona_judge": True}).unwrap()
+        self.settings(app, {"enable_llm_proactive_persona_judge": False}).unwrap()
         self._seed_adopted_expression_rule(app, self.contact_context())
 
         call_sequence = []
 
         async def model_fn(envelope):
             fmt = envelope.original.output_format
-            if any(item.purpose == "proactive_draft" for item in envelope.original.context.materials):
-                call_sequence.append("judge")
-                return answered('{"decision":"send","score":92,"reason":"贴合人设"}')
             if fmt == "role_expression_review":
                 call_sequence.append("review")
                 return answered('{"decision":"rewrite","text":"润色后的自然主动消息。"}')
@@ -436,7 +436,7 @@ class ProactiveJudgeBeforeReviewAndLedgerTests(ContactScheduleFixture, unittest.
         app.contact_schedule.advance()
         await self.automatic_delivery(app)
 
-        self.assertEqual(call_sequence, ["compose", "judge", "review"])
+        self.assertEqual(call_sequence, ["compose", "review"])
         self.assertEqual([msg.text for msg in self.sent], ["润色后的自然主动消息。"])
 
         # Verify expression/review.py ledger accounting bug fix: successful review stays 'generated' (NOT 'discarded')!
@@ -463,9 +463,9 @@ class ProactiveJudgeBeforeReviewAndLedgerTests(ContactScheduleFixture, unittest.
         async def model_fn(envelope):
             fmt = envelope.original.output_format
             if any(item.purpose == "proactive_draft" for item in envelope.original.context.materials):
-                return answered('{"decision":"send","score":95,"reason":"贴合人设"}')
+                return answered('{"decision":"rewrite","score":95,"category":"wording","reason":"润色表达","text":"润色后的中文朗读正文。"}')
             if fmt == "role_expression_review":
-                return answered('{"decision":"rewrite","text":"润色后的中文朗读正文。"}')
+                raise AssertionError("contact_review must be consolidated into persona_judge when judge is enabled")
             return answered('{"decision":"send","text":"未润色的旧草稿正文。","voice_intent":true}')
 
         self.model_behavior = model_fn

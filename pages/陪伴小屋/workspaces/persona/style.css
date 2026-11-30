@@ -1059,11 +1059,30 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
 @media (max-width: 650px) {
   .pw-context-bar { padding: var(--sp-2); }
   .foot-actions { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); }
-  .foot-actions .button { width: 100%; min-height: 40px; white-space: normal; }
+  .foot-actions .button { width: 100%; min-height: 44px; white-space: normal; }
   .compare-quickbar .button { flex: 1 1 auto; }
   .save-guide-head .button { margin-left: 0; width: 100%; }
   .clues-collapse > summary { padding: var(--sp-3); }
   .clues-body { padding: var(--sp-3); }
+}
+.char-counter { font-family: var(--numeric-font); font-variant-numeric: tabular-nums; }
+.is-near-limit { color: var(--t-warn-ink, var(--amber)) !important; font-weight: 600; }
+.is-over-limit { color: var(--t-risk-ink, var(--danger)) !important; font-weight: 650; }
+.score.is-over-limit { border-color: var(--t-risk, var(--danger)); background: var(--t-risk-quiet, var(--danger-soft)); }
+.field-limit-hint {
+  display: block;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--t-risk, var(--danger)) 42%, transparent);
+  border-radius: min(6px, var(--r-xs));
+  background: var(--t-risk-quiet, var(--danger-soft));
+  color: var(--t-risk-ink, var(--danger));
+  font-size: var(--fs-micro);
+  line-height: 1.5;
+}
+textarea[aria-invalid="true"] {
+  border-color: var(--t-risk, var(--danger));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--t-risk, var(--danger)) 18%, transparent);
 }
 @media (prefers-reduced-motion: reduce) {
   .gen-dot { animation: none; }

@@ -45,9 +45,6 @@
     "着": ["zhe", "zhao"],
     "得": ["de", "dei"],
     "地": ["di", "de"],
-    "应": ["ying", "ying"],
-    "当": ["dang", "dang"],
-    "间": ["jian", "jian"],
     "度": ["du", "duo"],
   };
 
@@ -114,18 +111,22 @@
     return grams;
   }
 
-  /* Convert text to syllable-aligned full pinyin & initials (with polyphone alternates). */
+  function normalizeUmlautSyllable(syl) {
+    if (syl === "lv" || syl === "lve" || syl === "nv" || syl === "nve") {
+      return syl.replace("v", "u");
+    }
+    return syl;
+  }
+
+  /* Convert text to syllable-aligned full pinyin & initials (with ü→u and per-char polyphone variants). */
   function toPinyin(text) {
     const map = getCharMap();
     const norm = normalize(text);
-    const syllables = [];
-    const altSyllables = [];
-    let hasAlt = false;
+    const tokenReadings = [];
     let asciiBuf = "";
     const flushAscii = () => {
       if (!asciiBuf) return;
-      syllables.push(asciiBuf);
-      altSyllables.push(asciiBuf);
+      tokenReadings.push([asciiBuf]);
       asciiBuf = "";
     };
     for (let i = 0; i < norm.length; i += 1) {
@@ -138,14 +139,18 @@
       if (IS_CJK_CHAR(ch)) {
         const primary = map[ch];
         if (primary) {
-          syllables.push(primary);
+          const list = [primary];
+          const uPrimary = normalizeUmlautSyllable(primary);
+          if (uPrimary !== primary) list.push(uPrimary);
           const poly = POLYPHONES[ch];
-          if (poly && poly.length > 1 && poly[1] !== primary) {
-            altSyllables.push(poly[1]);
-            hasAlt = true;
-          } else {
-            altSyllables.push(primary);
+          if (poly && poly.length > 1) {
+            for (const reading of poly) {
+              if (reading && !list.includes(reading)) list.push(reading);
+              const uReading = normalizeUmlautSyllable(reading);
+              if (uReading && !list.includes(uReading)) list.push(uReading);
+            }
           }
+          tokenReadings.push(list);
         }
       }
     }
@@ -161,9 +166,45 @@
       }
       return { syllables: list, joined: list.join(""), initials, starts };
     };
-    const primary = buildMeta(syllables);
-    const alt = hasAlt ? buildMeta(altSyllables) : null;
-    return { ...primary, alt };
+    const primaryList = tokenReadings.map(r => r[0]);
+    const variants = [];
+    const seenJoined = new Set();
+    const pushVariant = list => {
+      const joined = list.join("");
+      if (seenJoined.has(joined)) return;
+      seenJoined.add(joined);
+      variants.push(buildMeta(list));
+    };
+    pushVariant(primaryList);
+
+    /* Always include full ü→u variant (e.g. celue / zhenglicelue / guolu / beilu / nuxing). */
+    const uList = primaryList.map(normalizeUmlautSyllable);
+    pushVariant(uList);
+
+    /* Include full secondary-polyphone variant plus per-character combinations (capped at 8). */
+    const polyPositions = [];
+    for (let i = 0; i < tokenReadings.length; i += 1) {
+      if (tokenReadings[i].length > 1) polyPositions.push(i);
+    }
+    if (polyPositions.length) {
+      const allAlt = tokenReadings.map(r => r[r.length > 1 ? 1 : 0]);
+      pushVariant(allAlt);
+      pushVariant(allAlt.map(normalizeUmlautSyllable));
+      for (const pos of polyPositions) {
+        if (variants.length >= 8) break;
+        for (let ri = 1; ri < tokenReadings[pos].length && variants.length < 8; ri += 1) {
+          const singleAlt = primaryList.slice();
+          singleAlt[pos] = tokenReadings[pos][ri];
+          pushVariant(singleAlt);
+          const singleAltU = uList.slice();
+          singleAltU[pos] = normalizeUmlautSyllable(tokenReadings[pos][ri]);
+          pushVariant(singleAltU);
+        }
+      }
+    }
+    const primary = variants[0];
+    const alt = variants.length > 1 ? variants[1] : null;
+    return { ...primary, alt, variants };
   }
 
   /* Match pure-ASCII pinyin query against a compiled pinyin metadata object.
@@ -217,8 +258,15 @@
       }
       return 0;
     };
-    let best = scoreSingle(meta);
-    if (meta.alt) best = Math.max(best, scoreSingle(meta.alt));
+    const candidates = Array.isArray(meta.variants) && meta.variants.length
+      ? meta.variants
+      : (meta.alt ? [meta, meta.alt] : [meta]);
+    let best = 0;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const sc = scoreSingle(candidates[i]);
+      if (sc > best) best = sc;
+      if (best >= 1.0) break;
+    }
     return best;
   }
 
@@ -255,7 +303,7 @@
     ["一起房间", "共处电话", "一起看", "一起读", "小说", "together"],
     ["现实触及", "叫醒", "闹钟", "reality"],
     ["群聊", "插话", "复读", "接话", "旁听", "话题线", "interjection"],
-    ["性能模式", "低配", "低配机", "省内存", "精简模式", "轻量模式", "性能调优", "性能档位", "兼容稳妥", "机械硬盘", "hdd", "nas", "卡顿", "防卡顿", "流畅", "performance", "tuning"],
+    ["性能模式", "极简", "极简模式", "极简网页", "极简网页模式", "低配", "低配机", "低配设备", "省内存", "精简模式", "轻量模式", "性能调优", "性能档位", "兼容稳妥", "机械硬盘", "hdd", "nas", "卡顿", "防卡顿", "流畅", "performance", "tuning"],
     ["分段", "拆句", "多条发送", "segmentation", "segment"],
     ["表情", "表情包", "贴纸", "reaction", "emoji"],
     ["联网", "搜索服务", "网页搜索", "deepseek"],
@@ -267,6 +315,14 @@
     ["存储", "清理", "缓存", "磁盘", "storage"],
     ["数据库瘦身", "数据库体检", "一键瘦身", "瘦身", "体检", "压缩", "释放空间", "空闲页", "vacuum", "去重", "冷归档", "compact"],
     ["连库数", "查库通道", "连接池", "内存映射", "mmap", "写盘策略", "synchronous", "wal", "写入合并", "后台并发", "语音并发"],
+    ["强度档位", "主动节奏档位", "主动联系强度", "联系强度", "三圈强度", "节奏档位", "proactive_intensity_preset"],
+    ["日程细化", "提前细化时间", "日程密度", "日程编排", "planning_refine_minutes", "planning_density"],
+    ["订阅余量", "订阅窗口", "滚动窗口", "5小时窗口", "每周限额", "用量窗口"],
+    ["感知仪表盘", "感知总览", "感知功能板"],
+    ["频控与主题策略", "空间频控", "主题策略", "发帖频控"],
+    ["主动检视", "素材与主动检视", "外部素材", "主动素材池"],
+    ["事实治理", "事实更正", "钉选事实", "遗忘事实"],
+    ["系统提示词", "提示词预览", "核心回复策略", "上下文预算", "reply_policy", "proactive_judge"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */
@@ -729,9 +785,10 @@
     const matchedTerms = [];
     const kindPriority = { exact: 5, direct: 4, alias: 3, synonym: 3, pinyin: 2, ngram: 2, fuzzy: 1 };
 
+    let failedTerm = false;
     for (const termInfo of parsedQuery.expandedByTerm) {
       const res = scoreOneTerm(entry, termInfo);
-      if (res.score <= 0) return { score: -1, matchKind: "", reason: "", matchedTerms: [] };
+      if (res.score <= 0) { failedTerm = true; break; }
       total += res.score;
       for (const mt of res.matchedTerms) {
         if (mt && !matchedTerms.includes(mt)) matchedTerms.push(mt);
@@ -741,6 +798,39 @@
         if (res.reason) { primaryKind = res.matchKind; primaryReason = res.reason; }
         else if (!primaryKind) { primaryKind = res.matchKind; }
       }
+    }
+
+    if (failedTerm) {
+      if (!Array.isArray(parsedQuery.wholeSynonyms) || !parsedQuery.wholeSynonyms.length) {
+        return { score: -1, matchKind: "", reason: "", matchedTerms: [] };
+      }
+      let wholeBest = 0;
+      let wholeReason = "";
+      let wholeTerm = "";
+      for (const syn of parsedQuery.wholeSynonyms) {
+        if (!entry.combined.includes(syn.phrase)) continue;
+        const scT = directScore(entry.title, syn.phrase, [104, 82, 64]) * 0.88;
+        const scK = directScore(entry.key, syn.phrase, [76, 60, 46]) * 0.88;
+        const scG = directScore(entry.group, syn.phrase, [54, 42, 30]) * 0.88;
+        const scD = directScore(entry.desc, syn.phrase, [22, 18, 13]) * 0.88;
+        let scA = 0;
+        let aliasLabel = syn.label;
+        for (const al of entry.aliases) {
+          const sa = directScore(al.norm, syn.phrase, [84, 66, 48]) * 0.88;
+          if (sa > scA) { scA = sa; aliasLabel = al.raw; }
+        }
+        const cand = Math.round(Math.max(scT, scK, scG, scD, scA));
+        if (cand > wholeBest) {
+          wholeBest = cand;
+          wholeReason = `别名：${aliasLabel}`;
+          wholeTerm = syn.phrase;
+        }
+      }
+      if (wholeBest <= 0) return { score: -1, matchKind: "", reason: "", matchedTerms: [] };
+      total = wholeBest;
+      primaryKind = "synonym";
+      primaryReason = wholeReason;
+      if (wholeTerm && !matchedTerms.includes(wholeTerm)) matchedTerms.push(wholeTerm);
     }
 
     /* Exact full-title bonus & current-tab contextual boost */
@@ -831,7 +921,63 @@
     return () => registryListeners.delete(listener);
   }
 
-  /* Map backend _conf_schema.json section prefixes to their best in-cottage target. */
+  const STORAGE_FIELD_SELECTORS = {
+    path: 'input[name="path"]',
+    backup_path: 'input[name="backup_path"]',
+    auto_backup_enabled: "[data-storage-auto-toggle]",
+    auto_backup_interval_minutes: 'input[name="auto_backup_interval_minutes"]',
+    retention_count: 'input[name="retention_count"]',
+    retention_days: 'input[name="retention_days"]',
+  };
+
+  const HOST_OPTION_VOICE_FIELDS = new Set([
+    "enabled", "singsing_enabled", "probability", "private_probability", "group_probability",
+  ]);
+  const HOST_ONLY_VOICE_COOLDOWN_FIELDS = new Set([
+    "private_cooldown_seconds", "group_cooldown_seconds",
+  ]);
+
+  /* Resolve the canonical in-cottage entry that already edits a given `_conf_schema.json`
+   * key, so global search merges schema aliases onto the real workspace entry instead of
+   * emitting duplicate rows or polling 4s for a dotted data-wb-field. */
+  function pluginConfigCanonicalOwner(itemOrPath) {
+    const path = typeof itemOrPath === "string" ? itemOrPath : String(itemOrPath?.path || itemOrPath?.field || "");
+    if (!path || !path.includes(".")) return null;
+    const dot = path.indexOf(".");
+    const section = path.slice(0, dot);
+    const field = path.slice(dot + 1);
+    if (path === "model.provider_id" || path === "model.fallback_provider_id") {
+      return { group: "host.workspace", field: path };
+    }
+    if (path === "model.streaming") {
+      return { group: "conversation.presentation", field: "streaming" };
+    }
+    if (section === "segmentation") {
+      return { group: "conversation.presentation", field };
+    }
+    if (section === "voice_reply") {
+      if (HOST_OPTION_VOICE_FIELDS.has(field)) return { group: "voice_reply", field };
+      if (!HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)) {
+        return { group: "conversation.presentation", field: `voice_${field}` };
+      }
+      return null;
+    }
+    if (section === "poke") {
+      return { group: "poke", field };
+    }
+    if (path === "runtime.enable_daily_token_soft_limit" || path === "runtime.daily_token_soft_limit") {
+      return { group: "budget", field };
+    }
+    if (path === "runtime.background_slots") {
+      return { group: "tuning.page", field: "background_slots" };
+    }
+    if (section === "runtime" && field.startsWith("forward_")) {
+      return { group: "forward_intake", field: field.slice("forward_".length) };
+    }
+    return null;
+  }
+
+  /* Map backend _conf_schema.json section prefixes to their exact in-cottage target. */
   function pluginConfigLocation(item) {
     const path = String(item.path || "");
     const section = String(item.section || "");
@@ -842,36 +988,108 @@
     if (path === "model.fallback_provider_id") {
       return { next: "manage", tab: "host", workspaceFocus: { workspace: "host", selector: "#shared-model-fallback" } };
     }
+    if (path === "model.streaming") {
+      return { next: "manage", tab: "expression", subtab: "segment", expressionModule: "expression-text", root: "#replyWorkspace", targetField: "streaming", selector: '[data-wb-field="streaming"]' };
+    }
     if (section === "model") {
-      if (field.includes("microusd")) return { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace" };
-      return { next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace" };
+      if (field.includes("microusd")) {
+        return {
+          next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace",
+          selector: "[data-pw-card], [data-pricing-currency], .pw-toolbar, #modelWorkspace",
+          hostConfigHint: "插件全局默认费率在 AstrBot 后台「插件配置 → 模型」修改；此处可按模型配置单价与汇率。",
+        };
+      }
+      if (field === "fallback_on_refusal" || field === "replacement_rules") {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", modelsSub: "pol", root: "#modelWorkspace",
+          selector: '[data-model-sub="pol"], .model-pol-card, [data-rule-card], .model-tabs',
+        };
+      }
+      if (field === "max_output_tokens" || field === "task_prompt") {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace",
+          selector: '[data-model-open="conversation.reply"], .model-rrow, .model-tabs',
+        };
+      }
+      return {
+        next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace",
+        selector: ".model-tabs, #modelWorkspace",
+        hostConfigHint: "全局默认输入估算上限与输出限制参数为插件全局配置，请在 AstrBot 后台「插件配置 → 模型」中修改。",
+      };
     }
     if (section === "segmentation") {
-      return { next: "manage", tab: "expression", subtab: "segment", expressionModule: "expression-text", root: "#replyWorkspace" };
+      return { next: "manage", tab: "expression", subtab: "segment", expressionModule: "expression-text", root: "#replyWorkspace", targetField: field };
     }
     if (section === "voice_reply") {
-      if (field.endsWith("_provider_id") || field === "provider_id") {
-        return { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace" };
+      if (HOST_OPTION_VOICE_FIELDS.has(field)) {
+        return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#voiceReplyPolicyWorkspace", targetField: field };
       }
-      return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#voiceReplyPolicyWorkspace" };
+      if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)) {
+        return {
+          next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#replyWorkspace",
+          selector: '[data-wb-field="voice_cooldown_seconds"], #voiceReplyPolicyWorkspace',
+          hostConfigHint: "私聊/群聊独立语音冷却覆盖在 AstrBot 后台「插件配置 → 回复｜语音强化」中修改；此处可编辑会话基础冷却秒数。",
+        };
+      }
+      return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#replyWorkspace", targetField: `voice_${field}` };
     }
     if (section === "poke") {
-      return { next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform", root: "#pokePolicyWorkspace" };
+      return { next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform", root: "#pokePolicyWorkspace", targetField: field };
+    }
+    if (section === "qq_pre_reply_reaction") {
+      return {
+        next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform",
+        root: "#expression-panel-expression-platform",
+        selector: "#expressionPlatformReplyHost, #pokePolicyWorkspace, #expression-panel-expression-platform",
+        hostConfigHint: "「QQ 回复前表情」为插件全局配置，请在 AstrBot 后台「插件配置 → QQ 回复前表情」中修改。",
+      };
+    }
+    if (section === "qzone_credential_watch") {
+      return {
+        next: "manage", tab: "action", root: "#qzoneConfigWorkspace",
+        selector: "#qzoneConfigWorkspace",
+        hostConfigHint: "「QQ 空间凭据自动恢复」为插件全局配置，请在 AstrBot 后台「插件配置 → QQ 空间凭据自动恢复」中修改。",
+      };
+    }
+    if (section === "private_debounce_semantic") {
+      return {
+        next: "manage", tab: "decision", decisionView: "tempo", root: "#decisionReplyWorkspace",
+        targetField: "private_debounce_semantic_mode",
+        selector: '[data-wb-field="private_debounce_semantic_mode"], #decisionReplyWorkspace',
+        hostConfigHint: "私聊语义防抖本地 ONNX 目录、阈值与超时在 AstrBot 后台「插件配置 → 私聊语义防抖」中修改；此处可切换语义补话判断模式。",
+      };
     }
     if (section === "runtime") {
-      if (field.includes("budget") || field.includes("soft_limit") || field.includes("soft_deferred")) {
-        return { next: "manage", tab: "models", modelsTab: "fn", root: "#budgetConfigWorkspace" };
+      if (field === "enable_daily_token_soft_limit" || field === "daily_token_soft_limit") {
+        return { next: "manage", tab: "models", modelsTab: "fn", root: "#budgetConfigWorkspace", targetField: field };
+      }
+      if (field === "background_slots") {
+        return {
+          next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace",
+          tuningField: "background_slots", selector: '[data-tuning-field="background_slots"]',
+        };
+      }
+      if (field.includes("budget") || field.includes("hard_limit") || field.includes("soft_deferred")) {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", root: "#budgetConfigWorkspace",
+          selector: "#budgetConfigWorkspace",
+          hostConfigHint: "插件每日硬预算与软限额延后任务清单为插件全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+        };
       }
       if (field.startsWith("forward_")) {
-        return { next: "manage", tab: "understanding", understandingTab: "forwards", root: "#forwardIntakeWorkspace" };
+        return { next: "manage", tab: "understanding", understandingTab: "forwards", root: "#forwardIntakeWorkspace", targetField: field.slice("forward_".length) };
       }
-      return { next: "manage", tab: "maintenance" };
+      return {
+        next: "manage", tab: "maintenance", root: "#maintenanceWorkspace",
+        selector: "#maintenanceWorkspace",
+        hostConfigHint: "运行期等待超时与任务槽位上限为插件全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+      };
     }
     if (section === "storage") {
-      if (field.includes("backup") || field.includes("retention")) {
-        return { next: "manage", tab: "data", subtab: "backup", root: "#backupWorkspace" };
-      }
-      return { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace" };
+      return {
+        next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace",
+        selector: STORAGE_FIELD_SELECTORS[field] || "[data-storage-form]",
+      };
     }
     if (section === "performance") {
       return { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", selector: "[data-tuning-lite-card]" };
@@ -880,21 +1098,53 @@
       return { next: "manage", tab: "host", workspaceFocus: { workspace: "host", selector: "#binding-editor-heading" } };
     }
     if (section === "weather") {
-      return { next: "manage", tab: "perception", perceptionTab: "config-environment:perception-detail-place", root: "#perceptionWeatherSourceWorkspace" };
+      return {
+        next: "manage", tab: "perception", perceptionTab: "config-environment:perception-detail-place",
+        root: "#perceptionWeatherSourceWorkspace",
+        selector: `[name="${field}"]`,
+        weatherAuthMode: field === "credential" ? "credential" : field.startsWith("jwt_") ? "signed_jwt" : "",
+      };
     }
     if (section === "service_balance") {
-      return { next: "manage", tab: "perception", perceptionTab: "config-balance:perception-detail-balance-source", root: "#perceptionBalanceSourceWorkspace" };
+      const isAdvancedChild = field.startsWith("advanced_") && field !== "advanced_enabled";
+      return {
+        next: "manage", tab: "perception", perceptionTab: "config-balance:perception-detail-balance-source",
+        root: "#perceptionBalanceSourceWorkspace",
+        fieldAttr: "data-balance-field",
+        targetField: field,
+        selector: isAdvancedChild
+          ? `[data-balance-field="${field}"], [data-balance-field="advanced_enabled"]`
+          : `[data-balance-field="${field}"]`,
+        conditionalParentHint: isAdvancedChild ? "此项属于高级余额配置；请先勾选「启用高级设置」后再编辑。" : "",
+      };
     }
     if (section === "news") {
-      return { next: "manage", tab: "perception", perceptionTab: "config-news:perception-detail-external", root: "#nativeModelWorkspace" };
+      return {
+        next: "manage", tab: "perception", perceptionTab: "config-news:perception-detail-external",
+        root: "#nativeNewsWorkspace",
+        selector: ".native-news-feed, .native-perception-meta, #nativeNewsWorkspace",
+        hostConfigHint: "宿主级默认 AI 资讯来源在 AstrBot 后台「插件配置 → AI 资讯来源」修改；下方可直接配置当前角色的外部资讯源。",
+      };
     }
     if (section === "solar_terms") {
-      return { next: "manage", tab: "perception", perceptionTab: "config-environment:perception-detail-calendar", root: "#nativeCalendarWorkspace" };
+      return {
+        next: "manage", tab: "perception", perceptionTab: "config-environment:perception-detail-calendar",
+        root: "#nativeCalendarWorkspace",
+        selector: '[data-native-field="automatic_solar_terms_enabled"], #nativeCalendarWorkspace',
+        hostConfigHint: "节气表年份边界在 AstrBot 后台「插件配置 → 节气表年份范围」修改；此处可开关节气日期感知。",
+      };
     }
     if (section === "legacy") {
-      return { next: "manage", tab: "data", subtab: "migration", root: "#legacyMigrationWorkspace" };
+      return {
+        next: "manage", tab: "data", subtab: "migration", root: "#legacyMigrationWorkspace",
+        selector: '[data-setup-legacy="root"], #legacyMigrationWorkspace',
+      };
     }
-    return { next: "manage", tab: "host" };
+    return {
+      next: "manage", tab: "maintenance", root: "#maintenanceWorkspace",
+      selector: "#maintenanceWorkspace",
+      hostConfigHint: "此项为插件全局配置，请在 AstrBot 后台「插件配置」中修改。",
+    };
   }
 
   /* Built-in canonical entries covering all 7 previously unindexed UI surfaces:
@@ -1058,7 +1308,29 @@
         label: "TTS 语音服务管理、发音人音色与连接试听",
         help: "配置在线/本地 TTS 语音提供方（Fish Audio / IndexTTS2 / GPT-SoVITS 等）、音色与测试合成。",
         aliases: ["TTS", "语音服务", "发音人", "音色", "Fish Audio", "IndexTTS2", "试听"],
-        location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace" },
+        location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", selector: "[data-tts-pick], [data-tts-create-toggle], #modelWorkspace" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "voice",
+        sectionTitle: "语音模型（TTS）",
+        field: "tts_create_provider",
+        label: "新增或克隆 TTS 语音服务与音色模板",
+        help: "从内置模板创建新的 TTS 语音服务、编辑音色参数并测试合成。",
+        aliases: ["新增 TTS", "添加语音服务", "克隆语音服务", "新建发音人"],
+        location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", selector: "[data-tts-create-toggle], [data-tts-clone], [data-tts-pick]" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "voice",
+        sectionTitle: "语音模型（TTS）",
+        field: "tts_service_enable",
+        label: "启用当前 TTS 语音服务与语音试听",
+        help: "启停所选 TTS 语音提供方，调整语速/音色字段并发起试听测试。",
+        aliases: ["启用语音服务", "TTS 开关", "语音试听", "测试语音"],
+        location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace", selector: "[data-tts-enable], [data-tts-test], [data-tts-pick]" },
       },
       {
         group: "models.tab",
@@ -1069,7 +1341,18 @@
         label: "生图模型连接（在线模型 / ComfyUI / SD WebUI）",
         help: "配置文生图与参考图生图服务、工作流模板、优先级与开关。",
         aliases: ["生图模型", "ComfyUI", "SD WebUI", "在线生图", "文生图", "改图", "画图模型"],
-        location: { next: "manage", tab: "models", modelsTab: "image", root: "#modelWorkspace" },
+        location: { next: "manage", tab: "models", modelsTab: "image", root: "#modelWorkspace", selector: "[data-img-route-card], [data-img-config-field], #modelWorkspace" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "image",
+        sectionTitle: "生图模型",
+        field: "image_gen_endpoints",
+        label: "生图接口路线、API 地址、模型 ID 与尺寸参数",
+        help: "配置在线生图或本地 ComfyUI/SD WebUI 端点、协议、分辨率、比例与工作流参数。",
+        aliases: ["生图端点", "生图参数", "生图工作流", "生图 API", "ComfyUI 工作流"],
+        location: { next: "manage", tab: "models", modelsTab: "image", root: "#modelWorkspace", selector: "[data-img-config-field], [data-img-route-card], #modelWorkspace" },
       },
       {
         group: "models.tab",
@@ -1091,7 +1374,40 @@
         label: "Laya 决策接口、本地检查点与运行日志",
         help: "配置本地或远程 Laya 决策分类模型接入方式、地址、超时与分类开关。",
         aliases: ["Laya", "外置决策", "决策分类模型", "SystemOne"],
-        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace" },
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="enabled"], #modelWorkspace' },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "laya",
+        sectionTitle: "Laya 决策模型",
+        field: "laya_connection_mode",
+        label: "Laya 接入方式、服务端点与调用超时",
+        help: "切换本地 Python 包 / 远程 HTTP / OpenAI 兼容网关 / Cloudflare Workers AI 并配置超时与代理。",
+        aliases: ["Laya 地址", "Laya 超时", "Laya 接入方式", "TypeSafe Jev", "Workers AI"],
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="mode"], [data-laya-field="timeout_seconds"]' },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "laya",
+        sectionTitle: "Laya 决策模型",
+        field: "laya_followup_threshold",
+        label: "Laya 连续接话置信阈值",
+        help: "约束非点名续接时 Laya 行动概率的门槛，低于此值时改为旁听。",
+        aliases: ["连续接话阈值", "Laya 置信度", "followup_confidence_threshold"],
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="followup_confidence_threshold"]' },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "laya",
+        sectionTitle: "Laya 决策模型",
+        field: "laya_decision_fields",
+        label: "Laya 决策分类开关（是否说完 / 行为 / 意图 / 风格 / 分段）",
+        help: "按分类启用或关闭 Laya 语义判断维度，关闭的分类沿用宿主配置。",
+        aliases: ["决策分类", "Laya 分类开关", "判断是否说完", "判断对话行为"],
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: "[data-laya-decision], .model-laya-decision-grid" },
       },
       {
         group: "models.tab",
@@ -1102,7 +1418,40 @@
         label: "模型单价、缓存费率、币种显示与实时汇率",
         help: "配置各模型输入/缓存/输出百万 Token 单价、展示币种（CNY/USD）与汇率换算。",
         aliases: ["模型单价", "汇率", "计价", "费用统计", "费率", "Token 价格"],
-        location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace" },
+        location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace", selector: "[data-pricing-currency], [data-pw-card], #modelWorkspace" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "pricing",
+        sectionTitle: "计价与汇率",
+        field: "pricing_display_currency",
+        label: "计价展示币种（人民币 / 美元）与汇率模式",
+        help: "切换费用统计展示币种（CNY/USD），选择自动同步汇率或手动固定汇率。",
+        aliases: ["展示币种", "汇率模式", "自动汇率", "手动汇率", "人民币美元"],
+        location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace", selector: "[data-pricing-currency], [data-pricing-rate-mode]" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "pricing",
+        sectionTitle: "计价与汇率",
+        field: "pricing_catalog_sync",
+        label: "模型价格目录自动同步与内置单价预设",
+        help: "开启每日自动同步主流模型最新单价，或启用/查看内置模型单价预设。",
+        aliases: ["同步模型单价", "自动同步价格", "内置单价预设", "价格目录"],
+        location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace", selector: "[data-pricing-auto-daily], [data-pricing-sync-catalog], [data-pricing-builtin-presets]" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "pricing",
+        sectionTitle: "计价与汇率",
+        field: "pricing_period_schedule",
+        label: "模型分时段单价与峰谷优惠费率",
+        help: "为指定供应商配置闲时/峰谷分时段折扣单价与生效星期。",
+        aliases: ["分时段单价", "闲时优惠", "峰谷费率", "时段价格"],
+        location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace", selector: "[data-pricing-sched-name], [data-pw-card]" },
       },
       {
         group: "models.tab",
@@ -1111,9 +1460,39 @@
         sectionTitle: "额度看板",
         field: "model_quota_dashboard",
         label: "多站点额度看板、自动识别接入与余额感知联动",
-        help: "统一监控多个中转站与官方 API 剩余余额，支持自动识别站点协议、汇率汇总、双单位切换与订阅余量查看。",
-        aliases: ["额度看板", "多站点余额", "中转站余额", "NewAPI 额度", "神人站", "quota", "余额监控", "余额看板", "账户余额", "双单位", "订阅余量"],
-        location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace" },
+        help: "统一监控多个中转站与官方 API 剩余余额，支持自动识别站点协议、汇率汇总、双单位切换、订阅余量与滚动窗口查看。",
+        aliases: ["额度看板", "多站点余额", "中转站余额", "NewAPI 额度", "神人站", "quota", "余额监控", "余额看板", "账户余额", "双单位", "订阅余量", "订阅窗口", "滚动窗口", "5小时窗口", "每周限额", "用量窗口"],
+        location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: "[data-qw-hero-core], #modelWorkspace" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "quota",
+        sectionTitle: "额度看板",
+        field: "quota_add_station",
+        label: "额度看板 · 添加监测站点与自动协议识别",
+        help: "通过 AstrBot 供应商或手动地址接入新中转站/官方站，自动探测协议与余额接口。",
+        aliases: ["添加站点", "新增额度站点", "接入中转站", "自动识别协议"],
+        location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: "[data-qw-open-wizard], [data-qw-add-station], [data-qw-hero-core]" },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "quota",
+        sectionTitle: "额度看板 · 余额感知",
+        field: "quota_awareness_mode",
+        label: "额度看板 · 余额感知聚合模式（主站 / 多站汇总 / 任一偏低）",
+        help: "配置多站点余额如何汇总反馈给陪伴低余额提醒与账户余额询问。",
+        aliases: ["聚合模式", "多站折算汇总", "任一站点偏低", "余额感知聚合"],
+        location: {
+          next: "manage",
+          tab: "models",
+          modelsTab: "quota",
+          quotaFocus: "awareness",
+          quotaField: "mode",
+          root: "#modelWorkspace",
+          selector: '[data-qw-aw-field="mode"], .qw-awareness-panel',
+        },
       },
       {
         group: "models.tab",
@@ -1129,8 +1508,9 @@
           tab: "models",
           modelsTab: "quota",
           quotaFocus: "awareness",
+          quotaField: "primary_station_id",
           root: "#modelWorkspace",
-          selector: '[data-qw-aw-field="primary_station_id"]',
+          selector: '[data-qw-aw-field="primary_station_id"], [data-qw-aw-field="mode"], .qw-awareness-panel',
         },
       },
 
@@ -1185,23 +1565,26 @@
         group: "storage.page",
         groupTitle: "资料与维护",
         section: "storage",
+        sectionTitle: "插件存储管理",
+        field: "storage_auto_cleanup",
+        label: "快照保留与定期自动清理策略",
+        help: "按保留份数与保留天数自动清理旧快照与临时缓存。",
+        aliases: ["自动清理开关", "定时清理", "快照清理策略"],
+        location: { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace", selector: ".storage-policy, [data-storage-clean-review]" },
+      },
+      /* Static offline fallback for performance tuning (superseded dynamically when
+       * backend catalog.performance_tuning is loaded to prevent schema drift). */
+      ...(Array.isArray(backendCatalog?.performance_tuning) && backendCatalog.performance_tuning.length ? [] : [
+      {
+        group: "storage.page",
+        groupTitle: "资料与维护",
+        section: "storage",
         sectionTitle: "数据库体检与瘦身",
         field: "storage_database_health_compaction",
         label: "数据库体检与一键瘦身",
         help: "扫描主库与副库体积、重复上下文、冷遥测明细和空闲页碎片，支持在线常规无损瘦身与全量深度重组（VACUUM）。",
         aliases: ["数据库瘦身", "数据库体检", "一键瘦身", "瘦身", "体检", "压缩", "释放空间", "清理空闲页", "VACUUM", "SQLite 瘦身", "重复上下文去重", "冷遥测归档"],
         location: { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace", selector: "[data-db-health-card]" },
-      },
-      {
-        group: "storage.page",
-        groupTitle: "资料与维护",
-        section: "storage",
-        sectionTitle: "插件存储管理",
-        field: "storage_auto_cleanup",
-        label: "开启定期自动清理旧记录与临时文件",
-        help: "按保留天数与容量上限定期清理旧日志和临时附件。",
-        aliases: ["自动清理开关", "定时清理"],
-        location: { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace", selector: "[data-storage-auto-toggle]" },
       },
       {
         group: "tuning.page",
@@ -1211,7 +1594,7 @@
         field: "performance_tuning_profile",
         label: "性能调优档位（自动 / 省内存 / 平衡 / 高性能 / 兼容稳妥）",
         help: "自动识别本机内存（含容器限额）与 CPU 核心数并推荐档位，支持五档一键切换、机械硬盘兼容稳妥模式与防爆内存保护。",
-        aliases: ["性能调优", "性能档位", "自动推荐", "省内存轻量化", "省内存", "低配机", "平衡推荐", "高性能流畅", "高性能", "兼容稳妥", "机械硬盘", "HDD", "NAS", "卡顿", "防卡顿", "auto", "eco", "balanced", "turbo", "compat"],
+        aliases: ["性能调优", "性能档位", "极简", "极简网页模式", "自动推荐", "省内存轻量化", "省内存", "低配机", "平衡推荐", "高性能流畅", "高性能", "兼容稳妥", "机械硬盘", "HDD", "NAS", "卡顿", "防卡顿", "auto", "eco", "balanced", "turbo", "compat"],
         location: { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", selector: "[data-tuning-profiles]" },
       },
       ...[
@@ -1237,6 +1620,7 @@
         aliases,
         location: { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", tuningField: field, selector: `[data-tuning-field="${field}"]` },
       })),
+      ]),
       /* 4c. backup-page.js */
       {
         group: "backup.page",
@@ -1259,7 +1643,52 @@
         label: "华为运动健康账号登录与健康数据同步",
         help: "配置华为运动健康账号/Cookie、自动信任登录与步数/心率/睡眠数据感知。",
         aliases: ["华为健康", "运动健康", "心率", "步数", "睡眠数据", "健康感知"],
-        location: { next: "manage", tab: "perception", perceptionTab: "config-screen:perception-detail-health", root: "#huaweiHealthWorkspace", selector: "[data-hw-account], [data-hw-action]" },
+        location: { next: "manage", tab: "perception", perceptionTab: "config-health:perception-detail-health", root: "#huaweiHealthWorkspace", selector: "[data-hw-account], [data-hw-action]" },
+      },
+      {
+        group: "huawei.health",
+        groupTitle: "感知",
+        section: "health",
+        sectionTitle: "华为运动健康",
+        field: "health_enabled",
+        label: "允许角色在聊天中感知华为健康数据",
+        help: "开启后允许角色在对话中读取已同步的步数、心率与睡眠健康摘要。",
+        aliases: ["华为健康开关", "健康数据感知开关", "健康摘要感知"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-health:perception-detail-health", root: "#huaweiHealthWorkspace", fieldAttr: "data-hw-perception-field", selector: '[data-hw-perception-field="health_enabled"]' },
+      },
+      {
+        group: "huawei.health",
+        groupTitle: "感知",
+        section: "health",
+        sectionTitle: "华为运动健康",
+        field: "health_proactive_enabled",
+        label: "允许华为健康状态触发主动关心",
+        help: "开启后角色可结合近期睡眠或心率变化自然发起健康关心。",
+        aliases: ["健康主动关心", "睡眠关心", "华为健康主动联系"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-health:perception-detail-health", root: "#huaweiHealthWorkspace", fieldAttr: "data-hw-perception-field", selector: '[data-hw-perception-field="health_proactive_enabled"]' },
+      },
+      /* 4e. room-editor.js */
+      {
+        group: "room.editor",
+        groupTitle: "首页与小屋",
+        section: "room",
+        sectionTitle: "布置房间",
+        field: "room_scene_theme",
+        label: "小屋场景主题（庭院 / 森林 / 海岸 / 山巅 / 天台 / 和室）",
+        help: "打开房间布置工具，切换小屋整体场景氛围与配色风格。",
+        aliases: ["场景主题", "房间主题", "小屋主题", "庭院", "森林木屋", "海岸白屋", "竹林和室"],
+        location: { next: "life", tab: "home", roomEditor: true, root: "#roomEditor", selector: "[data-room-theme], #roomEditor" },
+      },
+      {
+        group: "room.editor",
+        groupTitle: "首页与小屋",
+        section: "room",
+        sectionTitle: "布置房间",
+        field: "room_house_style",
+        label: "小屋房屋样式与家具摆放布置",
+        help: "打开房间布置工具，调整房屋建筑样式、地面材质与家具陈设位置。",
+        aliases: ["布置房间", "房间布置", "家具摆放", "房屋样式", "装修小屋", "小屋布局"],
+        location: { next: "life", tab: "home", roomEditor: true, root: "#roomEditor", selector: "[data-room-house], #roomEditor" },
       },
       /* 4e. weather-source-page.js */
       {
@@ -1309,6 +1738,118 @@
         aliases: ["行为模仿", "群聊习惯", "学到的群聊互动", "行为学习"],
         location: { next: "manage", tab: "learning", subtab: "behavior", root: "#behaviorLearningWorkspace", selector: "[data-behavior-filter], [data-behavior-toggle]" },
       },
+      /* 4i. QQ 空间工作区重点分区（能力开关 / 频控与主题策略） */
+      {
+        group: "qzone.section",
+        groupTitle: "行动",
+        section: "switches",
+        sectionTitle: "QQ 空间 · 能力开关",
+        field: "qzone_capability_switches",
+        label: "QQ 空间能力开关（刷空间 / 点赞 / 评论 / 发说说）",
+        help: "集中控制 QQ 空间总闸以及刷空间、点赞、评论回复与发说说的放行开关。",
+        aliases: ["能力开关", "QQ 空间能力开关", "空间能力开关", "空间总闸", "空间开关"],
+        location: { next: "manage", tab: "action", root: "#qzoneConfigWorkspace", selector: '[data-wb-field="enabled"], #qzoneConfigWorkspace' },
+      },
+      {
+        group: "qzone.section",
+        groupTitle: "行动",
+        section: "policy",
+        sectionTitle: "QQ 空间 · 频控与主题策略",
+        field: "qzone_rate_topic_policy",
+        label: "QQ 空间频控与主题策略（间隔、每日上限与允许主题）",
+        help: "配置 QQ 空间公开动作最短间隔、单轮与每日上限，以及允许发说说的主题与场景策略。",
+        aliases: ["频控与主题策略", "空间频控", "主题策略", "发帖频控", "空间主题策略", "每日说说上限"],
+        location: { next: "manage", tab: "action", root: "#qzoneConfigWorkspace", selector: '[data-wb-field="action_min_interval_minutes"], #qzoneConfigWorkspace' },
+      },
+      /* 4j. 感知专题单项面板完整直达（确保全部 16 个 perception-detail-* 单项面板 100% 可搜） */
+      {
+        group: "perception.panel",
+        groupTitle: "感知",
+        section: "environment",
+        sectionTitle: "时空与环境",
+        field: "perception_important_days",
+        label: "重要日子与饭点提醒设置",
+        help: "配置角色的纪念日、生日与每日三餐饭点时间参考。",
+        aliases: ["重要日子", "重要日子与饭点", "饭点", "纪念日", "生日提醒"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-environment:perception-detail-important-days", root: "#perceptionDatesWorkspace" },
+      },
+      {
+        group: "perception.panel",
+        groupTitle: "感知",
+        section: "models",
+        sectionTitle: "模型能力",
+        field: "perception_model_route",
+        label: "感知 · 模型能力与任务路由入口",
+        help: "在感知页直接查看并调整当前角色的模型能力与任务路由。",
+        aliases: ["感知模型路由", "模型能力与路由", "感知模型能力"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-models:perception-detail-model-route", root: "#modelWorkspace" },
+      },
+      {
+        group: "perception.panel",
+        groupTitle: "感知",
+        section: "models",
+        sectionTitle: "模型能力",
+        field: "perception_context_injection",
+        label: "本轮上下文材料预览",
+        help: "实时查看本轮对话将被注入的感知上下文材料清单。",
+        aliases: ["本轮上下文材料", "上下文材料", "上下文注入预览", "感知材料"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-models:perception-detail-injection", root: "#perceptionInjectionWorkspace" },
+      },
+      {
+        group: "perception.panel",
+        groupTitle: "感知",
+        section: "reality",
+        sectionTitle: "现实触及 · 授权与隐私",
+        field: "perception_screen_access",
+        label: "屏幕读取权限授权与最近主动识屏",
+        help: "管理屏幕截图读取授权开关、有效范围与最近主动识屏记录。",
+        aliases: ["屏幕读取权限", "截屏权限", "看屏授权", "主动识屏"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-screen:perception-detail-device-access", root: "#perception-detail-device-access", selector: "[data-screen-access], #perception-detail-device-access" },
+      },
+      {
+        group: "perception.panel",
+        groupTitle: "感知",
+        section: "reality",
+        sectionTitle: "现实触及 · 授权与隐私",
+        field: "perception_reality_access",
+        label: "手机读取与摄像头授权",
+        help: "管理手机前置感知数据与摄像头画面的隐私访问授权。",
+        aliases: ["手机读取与摄像头授权", "摄像头授权", "手机读取授权", "现实权限"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-screen:perception-detail-reality-access", root: "#perception-detail-reality-access", selector: "[data-reality-access], #perception-detail-reality-access" },
+      },
+      {
+        group: "perception.panel",
+        groupTitle: "感知",
+        section: "reality",
+        sectionTitle: "现实触及 · 设备与终端",
+        field: "perception_device_providers",
+        label: "摄像头、音响与手机终端接入状态",
+        help: "查看已接入的现实触及设备与外部终端提供方状态。",
+        aliases: ["设备与终端", "摄像头、音响与手机终端", "外置摄像头", "智能音响", "终端接入"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-screen:perception-detail-providers", root: "#perceptionProviderWorkspace" },
+      },
+      {
+        group: "perception.panel",
+        groupTitle: "感知",
+        section: "reality",
+        sectionTitle: "现实触及 · 米家与家居",
+        field: "perception_mihome_status",
+        label: "米家设备状态与智能家居感知",
+        help: "查看已同步的米家智能家居设备状态与环境传感器读数。",
+        aliases: ["米家设备状态", "米家与家居", "智能家居状态", "家居设备"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-screen:perception-detail-mihome", root: "#mihomeStatusWorkspace" },
+      },
+      {
+        group: "perception.panel",
+        groupTitle: "感知",
+        section: "external",
+        sectionTitle: "外部与记录 · 余额联系条件",
+        field: "perception_balance_conditions",
+        label: "余额联系条件与低余额提醒触发",
+        help: "设置余额低于阈值时是否允许主动提醒与联系条件。",
+        aliases: ["余额联系条件", "低余额提醒条件", "余额提醒触发", "欠费提醒条件"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-balance:perception-detail-balance", root: "#perceptionBalanceConfigWorkspace" },
+      },
     ];
     return entries;
   }
@@ -1336,14 +1877,26 @@
       }
     }
 
-    /* 2. _conf_schema.json visible global plugin settings (all 107 visible keys;
+    /* 2. _conf_schema.json visible global plugin settings (all visible keys;
      *    model.provider_id & model.fallback_provider_id are already registered
      *    under host.workspace with identical field keys to avoid duplicate top rows). */
+    const PLUGIN_CONFIG_EXTRA_ALIASES = {
+      "performance.enabled": ["极简", "极简模式", "极简网页", "极简网页模式", "低配设备", "低配模式"],
+      "service_balance.url": ["NewAPI 地址", "余额接口地址", "余额服务地址", "NewAPI"],
+      "service_balance.api_key": ["余额令牌", "余额管理令牌", "NewAPI 令牌", "NewAPI API Key"],
+      "service_balance.advanced_enabled": ["高级余额模式", "余额高级模式", "自定义余额脚本模式"],
+      "service_balance.advanced_script": ["余额脚本", "高级余额脚本", "余额提取脚本", "高级脚本", "自定义余额脚本"],
+      "storage.retention_days": ["备份保留天数", "保留天数", "备份天数"],
+      "storage.retention_count": ["备份保留份数", "保留份数", "备份数量"],
+      "weather.api_key": ["和风天气 API Key", "天气 API Key", "天气密钥"],
+      "weather.jwt_private_key": ["和风天气私钥", "和风 JWT 私钥", "天气私钥"],
+    };
     if (Array.isArray(catalog.plugin_config)) {
       for (const item of catalog.plugin_config) {
         if (!item?.path) continue;
         if (item.path === "model.provider_id" || item.path === "model.fallback_provider_id") continue;
-        const aliases = [item.path, item.field, item.description].filter(Boolean);
+        const extraAliases = PLUGIN_CONFIG_EXTRA_ALIASES[item.path] || [];
+        const aliases = [item.path, item.field, item.description, ...extraAliases].filter(Boolean);
         entries.push({
           group: `plugin_config.${item.section || "global"}`,
           groupTitle: "插件全局配置",
@@ -1354,6 +1907,35 @@
           help: item.hint || item.section_hint || "插件全局配置项（AstrBot 插件配置 / 陪伴小屋联动）",
           aliases,
           location: pluginConfigLocation(item),
+        });
+      }
+    }
+
+    /* 2b. Backend performance_tuning catalog (single source of truth when connected). */
+    if (Array.isArray(catalog.performance_tuning)) {
+      for (const item of catalog.performance_tuning) {
+        if (!item?.key) continue;
+        const isStorage = item.target === "storage";
+        const isProfile = item.key === "performance_tuning_profile";
+        const aliases = [
+          ...(Array.isArray(item.aliases) ? item.aliases : []),
+          ...(isProfile ? ["极简", "极简网页模式", "极简模式"] : []),
+          item.key,
+        ].filter(Boolean);
+        entries.push({
+          group: isStorage ? "storage.page" : "tuning.page",
+          groupTitle: isStorage ? "资料与维护" : "性能调优",
+          section: isStorage ? "storage" : "tuning",
+          sectionTitle: isStorage ? "数据库体检与瘦身" : (isProfile ? "性能调优" : "性能高级微调"),
+          field: item.key,
+          label: item.label || item.key,
+          help: item.hint || "",
+          aliases,
+          location: isStorage
+            ? { next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace", selector: "[data-db-health-card]" }
+            : isProfile
+              ? { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", selector: "[data-tuning-profiles]" }
+              : { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", tuningField: item.key, selector: `[data-tuning-field="${item.key}"]` },
         });
       }
     }
@@ -1448,6 +2030,7 @@
     getCatalog: () => backendCatalog,
     collectSettings,
     pluginConfigLocation,
+    pluginConfigCanonicalOwner,
     BUILTIN_MODEL_TASKS,
   };
 

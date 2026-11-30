@@ -3,9 +3,16 @@
 import re
 
 
-VOICE_TAG_NAME_PATTERN = r"(?:p[\s._-]*c{1,2}[\s._-]*tts|tts)"
+VOICE_TAG_NAME_PATTERN = r"(?:p[\s._-]*c{1,2}[\s._-]*(?:tts|voice)|tts)"
 VOICE_PROTOCOL_LT = r"(?:<|＜|&lt;|&#0*60;|&#x0*3c;)"
 VOICE_PROTOCOL_GT = r"(?:>|＞|&gt;|&#0*62;|&#x0*3e;)"
+VOICE_LANGUAGES = frozenset(("zh", "ja", "en"))
+_VOICE_LANGUAGE_ALIASES = {
+    "zh": "zh", "zh-cn": "zh", "zh-tw": "zh", "zh-hans": "zh", "zh-hant": "zh", "cn": "zh", "chinese": "zh",
+    "ja": "ja", "ja-jp": "ja", "jp": "ja", "japanese": "ja",
+    "en": "en", "en-us": "en", "en-gb": "en", "english": "en",
+}
+_VOICE_LANG_ATTR = re.compile(r"""(?:^|\s)lang\s*=\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z_-]+))""", re.I)
 SINGING_PROVIDER_CUE = "[singsing]"
 _SINGING_PROVIDER_CUE = re.compile(re.escape(SINGING_PROVIDER_CUE), re.I)
 _SINGING_BODY_CUE = re.compile(r"(?<!\[)\[singsing\](?!\]|\s*\()", re.I)
@@ -18,7 +25,18 @@ def strip_singing_provider_cue(text):
 def canonical_voice_tag(name):
     """Normalize common separator and doubled-letter slips in voice tags."""
     normalized = re.sub(r"[\s._-]+", "", str(name).casefold())
-    return "pc_tts" if normalized in {"pctts", "pcctts"} else normalized
+    return "pc_tts" if normalized in {"pctts", "pcctts", "pcvoice", "pccvoice"} else normalized
+
+
+def extract_voice_language(attrs):
+    """Parse an optional lang='ja|en|zh' attribute from a voice tag, or '' if absent/invalid."""
+    if not isinstance(attrs, str) or not attrs.strip():
+        return ""
+    match = _VOICE_LANG_ATTR.search(attrs)
+    if match is None:
+        return ""
+    raw = (match.group(1) or match.group(2) or match.group(3) or "").strip().lower()
+    return _VOICE_LANGUAGE_ALIASES.get(raw, "")
 
 
 _TAG_NAMES = ("whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful",

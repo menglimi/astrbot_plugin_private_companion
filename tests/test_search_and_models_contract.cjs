@@ -252,7 +252,9 @@ test("Contract: ALL config search entries resolve to valid routes, subtabs, DOM 
   for (const v of ["dial", "morning", "purposes", "gates", "budgets", "sources"]) {
     assert.ok(contactViewsSeen.has(v), `Expected proactive.contact to map into contactView=${v}`);
   }
-  assert.equal(stateKindsSeen.size, 12, "Expected all 12 role.state sections");
+  assert.equal(stateKindsSeen.size, 11, "Expected 11 deduplicated canonical role.state sections");
+  const stateFields = h.window.CompanionStateMaintenance.searchEntries().map(e => e.field);
+  assert.equal(stateFields.length, new Set(stateFields).size, "role.state searchEntries must have zero duplicate field keys");
   assert.ok(perceptionTabsSeen.has("config-environment:perception-detail-calendar"));
   assert.ok(perceptionTabsSeen.has("config-models:perception-detail-context"));
   assert.ok(perceptionTabsSeen.has("config-recall:perception-detail-recalls"));
@@ -935,5 +937,446 @@ test("Modal UX: state-home-settings and detail-dialog-settings enforce three-tie
     assert.equal(Boolean(targetInput.usedFallbackScrollIntoView), false, "Should scroll inner body directly instead of scrollIntoView on dialog");
   } finally {
     ctx.CompanionStatePage.unmount();
+  }
+});
+
+test("PR-18: plugin_config routes, deduplication, state dirty toast, and quota non-primary fallback", async () => {
+  const h = createNavAndSearchContext();
+  vm.runInContext(readPage("search-engine.js"), h.context, {filename: "search-engine.js"});
+  const registry = h.window.CompanionSearchRegistry;
+
+  // 1) All 30 previously broken routes now target visible roots & exact selectors
+  for (const field of ["source_kind", "bilibili_uid", "feed_url", "hot_sources", "search_url", "hot_result_count"]) {
+    const loc = registry.pluginConfigLocation({section: "news", field, path: `news.${field}`});
+    assert.equal(loc.perceptionTab, "config-news:perception-detail-external");
+    assert.equal(loc.root, "#nativeNewsWorkspace");
+    assert.ok(loc.selector);
+  }
+  for (const [field, expectedSel] of [
+    ["path", 'input[name="path"]'],
+    ["backup_path", 'input[name="backup_path"]'],
+    ["auto_backup_enabled", "[data-storage-auto-toggle]"],
+    ["auto_backup_interval_minutes", 'input[name="auto_backup_interval_minutes"]'],
+    ["retention_count", 'input[name="retention_count"]'],
+    ["retention_days", 'input[name="retention_days"]'],
+  ]) {
+    const loc = registry.pluginConfigLocation({section: "storage", field, path: `storage.${field}`});
+    assert.equal(loc.tab, "data");
+    assert.equal(loc.subtab, "storage");
+    assert.equal(loc.root, "#storageWorkspace");
+    assert.equal(loc.selector, expectedSel);
+  }
+  for (const field of ["enabled", "emoji_id", "scope", "clear_after_reply"]) {
+    const loc = registry.pluginConfigLocation({section: "qq_pre_reply_reaction", field, path: `qq_pre_reply_reaction.${field}`});
+    assert.equal(loc.tab, "expression");
+    assert.equal(loc.expressionModule, "expression-platform");
+    assert.equal(loc.root, "#expression-panel-expression-platform");
+    assert.ok(loc.hostConfigHint);
+  }
+  for (const field of ["enabled", "notify_admin"]) {
+    const loc = registry.pluginConfigLocation({section: "qzone_credential_watch", field, path: `qzone_credential_watch.${field}`});
+    assert.equal(loc.tab, "action");
+    assert.equal(loc.root, "#qzoneConfigWorkspace");
+    assert.ok(loc.hostConfigHint);
+  }
+  for (const field of ["model_dir", "threshold", "maximum_wait_ms", "inference_timeout_ms"]) {
+    const loc = registry.pluginConfigLocation({section: "private_debounce_semantic", field, path: `private_debounce_semantic.${field}`});
+    assert.equal(loc.tab, "decision");
+    assert.equal(loc.decisionView, "tempo");
+    assert.equal(loc.root, "#decisionReplyWorkspace");
+    assert.match(loc.selector, /private_debounce_semantic_mode/);
+  }
+  for (const field of ["quiet_seconds", "maximum_wait_seconds", "turn_timeout_seconds", "part_gap_seconds", "foreground_slots", "queued_per_lane", "retained_tasks"]) {
+    const loc = registry.pluginConfigLocation({section: "runtime", field, path: `runtime.${field}`});
+    assert.equal(loc.tab, "maintenance");
+    assert.equal(loc.root, "#maintenanceWorkspace");
+    assert.ok(loc.selector);
+  }
+  const bgLoc = registry.pluginConfigLocation({section: "runtime", field: "background_slots", path: "runtime.background_slots"});
+  assert.equal(bgLoc.tab, "data");
+  assert.equal(bgLoc.subtab, "tuning");
+  assert.equal(bgLoc.root, "#tuningWorkspace");
+  assert.equal(bgLoc.tuningField, "background_slots");
+
+  const sbLoc = registry.pluginConfigLocation({section: "service_balance", field: "advanced_script", path: "service_balance.advanced_script"});
+  assert.equal(sbLoc.root, "#perceptionBalanceSourceWorkspace");
+  assert.equal(sbLoc.fieldAttr, "data-balance-field");
+  assert.match(sbLoc.selector, /advanced_enabled/);
+  assert.ok(sbLoc.conditionalParentHint);
+
+  const weatherJwtLoc = registry.pluginConfigLocation({section: "weather", field: "jwt_credential_id", path: "weather.jwt_credential_id"});
+  assert.equal(weatherJwtLoc.root, "#perceptionWeatherSourceWorkspace");
+  assert.equal(weatherJwtLoc.weatherAuthMode, "signed_jwt");
+
+  // 2) Deduplication merges plugin_config.* aliases onto canonical cottage entries
+  registry.setCatalog({
+    plugin_config: [
+      {path: "segmentation.streaming_mode", section: "segmentation", field: "streaming_mode", label: "流式分段发送方式", hint: ""},
+      {path: "voice_reply.trigger_mode", section: "voice_reply", field: "trigger_mode", label: "语音触发", hint: ""},
+      {path: "runtime.daily_token_soft_limit", section: "runtime", field: "daily_token_soft_limit", label: "每日 Token 软限额默认阈值", hint: ""},
+      {path: "runtime.background_slots", section: "runtime", field: "background_slots", label: "后台任务槽", hint: ""},
+      {path: "storage.retention_days", section: "storage", field: "retention_days", label: "备份保留天数", hint: ""},
+    ],
+  });
+  h.run("invalidateSearchCache()");
+  const entries = h.run("searchableConfigEntries()");
+  assert.equal(entries.some(e => e.entry.group === "plugin_config.segmentation"), false, "segmentation.* must merge into conversation.presentation");
+  assert.equal(entries.some(e => e.entry.group === "plugin_config.voice_reply" && e.entry.field === "voice_reply.trigger_mode"), false, "voice_reply.trigger_mode must merge into conversation.presentation");
+  assert.equal(entries.some(e => e.entry.field === "runtime.daily_token_soft_limit"), false, "runtime.daily_token_soft_limit must merge into budget");
+  assert.equal(entries.some(e => e.entry.field === "runtime.background_slots"), false, "runtime.background_slots must merge into tuning.page");
+  const segEntry = entries.find(e => e.entry.group === "conversation.presentation" && e.entry.field === "streaming_mode");
+  assert.ok(segEntry && segEntry.schemaPaths.includes("segmentation.streaming_mode"), "Merged entry must retain schemaPaths");
+  assert.ok(segEntry.texts.aliases.includes("segmentation.streaming_mode"), "Merged entry must stay searchable by dotted key");
+  const storageRetention = entries.find(e => e.entry.field === "storage.retention_days");
+  assert.ok(storageRetention && storageRetention.location.root === "#storageWorkspace");
+
+  // 3) state-page openEditor notifies via CompanionToast when blocked by unsaved dirty draft
+  const dirtyToasts = [];
+  const stateCtx = vm.createContext({
+    window: {},
+    document: {hidden: false, activeElement: null, documentElement: {dataset: {}}, body: {classList: {contains: () => false, toggle() {}}}, addEventListener() {}, querySelector: () => null, getElementById: () => null},
+    console, setTimeout, clearTimeout, requestAnimationFrame: cb => cb(), matchMedia: () => ({matches: false}),
+  });
+  stateCtx.window = stateCtx;
+  stateCtx.CompanionToast = msg => dirtyToasts.push(msg);
+  stateCtx.CompanionProduct = {
+    hosted: () => true, scopeKey: () => "scope-dirty",
+    selection: () => ({target_id: "t1", bot_id: "b1", role_id: "r1"}),
+    roleTarget: () => ({target_id: "t1", bot_id: "b1", scope_kind: "private"}),
+    directory: () => ({installation_id: "inst", operator_id: "op", targets: [{target_id: "t1", bot_id: "b1", scope_kind: "private", roles: [{role_id: "r1", state_api: "/astrbot_plugin_private_companion/targets/t1/roles/r1/state"}]}]}),
+    bridgeNow: () => ({ready: async () => ({pluginName: "astrbot_plugin_private_companion"}), apiGet: async () => ({status: "ok", data: {state: {revision: 1, values: {}}, settings: {enabled: true}, sleep_schedule: {}, calendar: {items: []}}})}),
+  };
+  vm.runInContext(readPage("state-maintenance.js"), stateCtx, {filename: "state-maintenance.js"});
+  stateCtx.CompanionStateEditor = {
+    create: () => ({busy: false, dirty: true, interacting: false, setScope() {}, setStatus() {}, invalidate() {}, destroy() {}, discardIfPristine: () => false, markup: () => "", open() {}}),
+  };
+  vm.runInContext(readPage("state-page.js"), stateCtx, {filename: "state-page.js"});
+  const fakeStateRoot = {isConnected: true, innerHTML: "", addEventListener() {}, removeEventListener() {}, contains: () => false, querySelectorAll: () => [], querySelector: () => null};
+  try {
+    await stateCtx.CompanionStatePage.mount(fakeStateRoot, {section: "state"});
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    assert.equal(stateCtx.CompanionStatePage.openEditor("mood", "mood_enabled"), false);
+    assert.ok(dirtyToasts.some(msg => msg.includes("未保存")), "Dirty state editor abort must show toast");
+  } finally {
+    stateCtx.CompanionStatePage.unmount();
+  }
+
+  // 4) quota-workbench openAwareness falls back gracefully in non-primary mode with highlight & toast
+  const quotaToasts = [];
+  const quotaHighlights = [];
+  const modeSelect = {
+    focused: false, scrolled: false,
+    scrollIntoView() { this.scrolled = true; },
+    focus() { this.focused = true; },
+    closest: () => null,
+  };
+  const qCtx = vm.createContext({
+    window: {},
+    document: {documentElement: {dataset: {}}, body: {classList: {contains: () => false}}, querySelector: () => null},
+    console, setTimeout, clearTimeout, requestAnimationFrame: cb => cb(), matchMedia: () => ({matches: false}),
+  });
+  qCtx.window = qCtx;
+  qCtx.CompanionToast = msg => quotaToasts.push(msg);
+  qCtx.CompanionSearchHighlight = node => quotaHighlights.push(node);
+  vm.runInContext(readPage("quota-currency.js"), qCtx, {filename: "quota-currency.js"});
+  vm.runInContext(readPage("quota-workbench.js"), qCtx, {filename: "quota-workbench.js"});
+  const qw = qCtx.CompanionQuotaWorkbench;
+  const qState = qw.createState();
+  qState.data = {
+    stations: [{id: "st1", name: "测试站", enabled: true}],
+    awareness: {mode: "aggregate_sum", primary_station_id: "", target_currency: "CNY", participating_station_ids: ["st1"]},
+    summary: {total_stations: 1, ok_count: 1, display_currency: "CNY"},
+  };
+  const fakeHeroRoot = {
+    querySelector: sel => sel === '[data-qw-aw-field="mode"]' ? modeSelect : null,
+    querySelectorAll: () => [],
+  };
+  qw.openAwareness({q: qState, root: () => fakeHeroRoot, render() {}, isCurrent: () => true}, "primary_station_id");
+  assert.equal(qState.awarenessOpen, true);
+  assert.equal(modeSelect.scrolled, true);
+  assert.equal(modeSelect.focused, true);
+  assert.equal(quotaHighlights[0], modeSelect);
+  assert.ok(quotaToasts.some(msg => msg.includes("指定单个主站点")), "Non-primary mode must explain how to pick a primary station");
+});
+
+test("PR-19: iframe focus-scroll, models focusTask, native conditional fallback + IME/pinyin, contact selectView, private scope hint, and PageUp/Down flush", async () => {
+  // 1) embedded-bridge.js sends focus-scroll rect to parent on focus-selector
+  const postedToParent = [];
+  let bridgeMessageHandler = null;
+  const targetEl = {
+    parentElement: null,
+    tabIndex: 0,
+    hasAttribute: () => false,
+    matches: () => false,
+    closest: () => null,
+    classList: {add() {}, remove() {}},
+    scrollIntoView() { this.scrolled = true; },
+    focus() { this.focused = true; },
+    getBoundingClientRect: () => ({top: 640, height: 80}),
+  };
+  const fakeParent = {postMessage: msg => postedToParent.push(msg)};
+  const bridgeCtx = vm.createContext({
+    window: {
+      scrollY: 120,
+      addEventListener(type, fn) { if (type === "message") bridgeMessageHandler = fn; },
+      matchMedia: () => ({matches: false}),
+    },
+    parent: fakeParent,
+    document: {
+      documentElement: {dataset: {}},
+      addEventListener() {},
+      dispatchEvent() {},
+      querySelector: sel => sel === "#group-target-panel" ? targetEl : null,
+      querySelectorAll: () => [],
+    },
+    CustomEvent: function(name, init) { this.type = name; this.detail = init?.detail; },
+    console, setTimeout, clearTimeout,
+  });
+  bridgeCtx.globalThis = bridgeCtx;
+  vm.runInContext(readPage("embedded-bridge.js"), bridgeCtx, {filename: "embedded-bridge.js"});
+  assert.ok(bridgeMessageHandler, "embedded-bridge must register message listener");
+  bridgeMessageHandler({
+    source: fakeParent,
+    data: {channel: "companion-workspace", kind: "focus-selector", selector: "#group-target-panel", highlight: true},
+  });
+  const scrollMsg = postedToParent.find(m => m.kind === "focus-scroll");
+  assert.ok(scrollMsg, "embedded-bridge must post focus-scroll to parent");
+  assert.equal(scrollMsg.top, 760);
+  assert.equal(scrollMsg.height, 80);
+
+  // Verify product-page.js handles focus-scroll by scrolling parent scroll container
+  const productSrc = readPage("product-page.js");
+  assert.match(productSrc, /message\.kind==="focus-scroll"/);
+  assert.match(productSrc, /scrollWorkspaceOffsetIntoView/);
+
+  // 2) models-page.js focusTask resets s.sub="pol", providerFilter, and groupCollapsed
+  const flush = () => new Promise(r => setImmediate(r));
+  const modelHighlights = [];
+  let rowScrolled = false;
+  let openBtnFocused = false;
+  const fakeRow = {
+    matches: () => false,
+    scrollIntoView() { rowScrolled = true; },
+    querySelector: sel => sel.includes("memory.reflect") ? {focus() { openBtnFocused = true; }} : null,
+  };
+  const fakeModelRoot = {
+    isConnected: true,
+    innerHTML: "",
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector: sel => sel === '[data-task-row="memory.reflect"]' ? fakeRow : null,
+    querySelectorAll: () => [],
+  };
+  const mCtx = vm.createContext({
+    window: {},
+    document: {documentElement: {dataset: {}}, body: {classList: {contains: () => false}}, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}},
+    console, setTimeout, clearTimeout, requestAnimationFrame: cb => cb(), matchMedia: () => ({matches: false}),
+    sessionStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+    localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+    URL,
+  });
+  mCtx.window = mCtx;
+  mCtx.CompanionSearchHighlight = node => modelHighlights.push(node);
+  mCtx.CompanionWorkbench = {scopeHintClick: () => false, scopeHintReset() {}, scopeHintKeydown() {}, dismissScopeHints() {}, scopeObjectForEndpoint: () => ({}), saveScopeLabel: () => "当前角色", scopeHintMarkup: () => ""};
+  const modelBridge = {
+    apiGet: () => Promise.resolve({
+      status: "ok",
+      data: {
+        providers: [{id: "p1", name: "Provider 1", capabilities: ["text"]}],
+        tasks: [{
+          kind: "memory.reflect", lane: "background", capabilities: ["text"], edit_token: "a".repeat(64),
+          fields: {
+            provider: {value: "p1", explicit: false, inherited_value: "p1", source: "default"},
+            fallback: {value: "", explicit: false, inherited_value: "", source: "default"},
+            prompt: {value: "", explicit: false, inherited_value: "", source: "default"},
+            max_output_tokens: {value: 2048, explicit: false, inherited_value: 2048, source: "default"},
+            timeout_seconds: {value: 60, explicit: false, inherited_value: 60, source: "default"},
+          },
+        }],
+      },
+    }),
+  };
+  mCtx.CompanionProduct = {
+    hosted: () => true,
+    identity: () => ({installation_id: "inst", operator_id: "op"}),
+    role: () => ({role_id: "r1", model_api: "/astrbot_plugin_private_companion/targets/t1/roles/r1/model"}),
+    roleTarget: () => ({scope_kind: "private", roles: [{role_id: "r1", model_api: "/astrbot_plugin_private_companion/targets/t1/roles/r1/model"}]}),
+    selection: () => ({target_id: "t1", role_id: "r1"}),
+    bridgeNow: () => modelBridge,
+    bridgeFor: () => Promise.resolve(modelBridge),
+  };
+  vm.runInContext(readPage("models-page.js"), mCtx, {filename: "models-page.js"});
+  mCtx.CompanionModelsPage.mount(fakeModelRoot, {initialTab: "fn", sub: "pol"});
+  await flush();
+  await flush();
+  // Confirm we started on sub="pol", then focusTask resets to cfg/tasks and focuses memory.reflect
+  assert.equal(mCtx.CompanionModelsPage.focusTask("memory.reflect"), true);
+  assert.equal(rowScrolled, true);
+  assert.equal(openBtnFocused, true);
+  assert.equal(modelHighlights[0], fakeRow);
+  mCtx.CompanionModelsPage.unmount();
+
+  // 3) native-extension-panel conditional parent fallback + stale query reset + IME/pinyin
+  const nativeToasts = [];
+  const nativeHighlights = [];
+  const panelListeners = {};
+  const parentSwitchRow = {
+    hidden: false,
+    dataset: {field: "home.enabled", nativeFieldLabel: "启用智能家居"},
+    textContent: "启用智能家居",
+    parentElement: null,
+    closest: () => null,
+    querySelector: () => ({focus() { this.focused = true; }}),
+    scrollIntoView() { this.scrolled = true; },
+  };
+  const searchInputEl = {value: "旧筛选词", hasAttribute: a => a === "data-native-search"};
+  const noticeEl = {textContent: "", classList: {toggle() {}}};
+  const fakePanelRoot = {
+    isConnected: true,
+    innerHTML: "",
+    addEventListener(type, fn) { panelListeners[type] = fn; },
+    removeEventListener() {},
+    querySelector(sel) {
+      if (sel === "[data-native-search]") return searchInputEl;
+      if (sel === "[data-native-notice]") return noticeEl;
+      if (sel === '[data-field="home.enabled"]') return parentSwitchRow;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  const neCtx = vm.createContext({
+    window: {},
+    document: {documentElement: {dataset: {}}, querySelectorAll: () => []},
+    console, setTimeout, clearTimeout, matchMedia: () => ({matches: false}),
+  });
+  neCtx.window = neCtx;
+  neCtx.CompanionToast = msg => nativeToasts.push(msg);
+  neCtx.CompanionSearchHighlight = node => nativeHighlights.push(node);
+  neCtx.CompanionProduct = {
+    request: async () => ({
+      extensions: {
+        reality: {
+          revision: "rev1",
+          settings: {home: {enabled: false, base_url: ""}},
+          schema: {
+            home: {
+              type: "object",
+              description: "智能家居",
+              items: {
+                enabled: {type: "bool", description: "启用智能家居", default: false},
+                base_url: {type: "string", description: "Home Assistant 地址", condition: {enabled: true}},
+              },
+            },
+          },
+        },
+      },
+    }),
+  };
+  vm.runInContext(readPage("search-engine.js"), neCtx, {filename: "search-engine.js"});
+  vm.runInContext(readPage("native-extension-panel.js"), neCtx, {filename: "native-extension-panel.js"});
+  const panel = neCtx.CompanionNativeExtensionPanel.mount(fakePanelRoot, {extensionId: "reality"});
+  await flush();
+  await flush();
+  panel.query = "旧筛选词";
+  assert.equal(panel.applyFieldFocus("home.base_url"), true);
+  assert.equal(panel.query, "", "applyFieldFocus must clear stale query");
+  assert.equal(searchInputEl.value, "", "applyFieldFocus must clear search input value");
+  assert.ok(nativeToasts.some(m => m.includes("启用智能家居") && m.includes("Home Assistant 地址")),
+    "Unrendered conditional field must guide user to enable parent switch");
+  // IME composing must pause search input filtering
+  panel.query = "";
+  panelListeners.compositionstart({target: searchInputEl});
+  assert.equal(panel.composing, true);
+  panelListeners.input({target: {hasAttribute: a => a === "data-native-search", value: "zhn"}, isComposing: true});
+  assert.equal(panel.searchTimer, null, "IME composing must not schedule filter");
+  panelListeners.compositionend({target: {hasAttribute: a => a === "data-native-search", value: "智能"}});
+  assert.equal(panel.composing, false);
+  neCtx.CompanionNativeExtensionPanel.unmount(fakePanelRoot);
+
+  // 4) contact-page selectView("gates") queues before mount and activates gates view reliably
+  const cCtx = vm.createContext({
+    window: {},
+    document: {documentElement: {dataset: {}}, body: {classList: {contains: () => false}}, addEventListener() {}, getElementById: () => ({hidden: true})},
+    console, setTimeout, clearTimeout, requestAnimationFrame: cb => cb(), matchMedia: () => ({matches: false}),
+    history: {state: null, replaceState() {}},
+    sessionStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+    localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+  });
+  cCtx.window = cCtx;
+  cCtx.CompanionProduct = {hosted: () => false, scopeKey: () => "c2", identity: () => ({}), bridgeNow: () => null, bridgeFor: () => Promise.reject(new Error("no"))};
+  vm.runInContext(readPage("contact-page.js"), cCtx, {filename: "contact-page.js"});
+  assert.equal(cCtx.CompanionContactPage.selectView("gates"), true, "selectView must queue when called before mount");
+  const fakeContactRoot = {isConnected: true, innerHTML: "", addEventListener() {}, removeEventListener() {}, querySelector: () => null, querySelectorAll: () => []};
+  void cCtx.CompanionContactPage.mount(fakeContactRoot);
+  assert.equal(cCtx.CompanionContactPage.state.data.view, "gates", "Queued selectView('gates') must apply on mount");
+  cCtx.CompanionContactPage.unmount();
+
+  // 5) app.js scopeRequirement==='private' warns in group scope + PageDown flushes pending render + Home doesn't hijack non-empty input
+  const h = createNavAndSearchContext({
+    product: {target: () => ({target_id: "g1", scope_kind: "group"})},
+  });
+  await h.run(`openSearchSetting({entry: {group: "role.state", section: "mood", field: "mood_enabled"}})`);
+  assert.ok(h.toasts.some(msg => msg.includes("私聊专属")), "Group scope must toast private-only hint");
+
+  let flushed = false;
+  let preventedHome = false;
+  h.run(`
+    flushSearchRender = () => { window.__flushed = true; };
+    moveSearchSelection = () => true;
+    visibleSearchResults = [{}, {}];
+  `);
+  h.targets.set("#globalSearch", {value: "abc"});
+  h.run("handleGlobalSearchKeydown({key:'PageDown', preventDefault(){}})");
+  flushed = h.window.__flushed;
+  assert.equal(flushed, true, "PageDown must flush pending debounced search render");
+  h.run("handleGlobalSearchKeydown({key:'Home', altKey:false, preventDefault(){ window.__preventedHome = true; }})");
+  preventedHome = Boolean(h.window.__preventedHome);
+  assert.equal(preventedHome, false, "Plain Home with non-empty search input must not hijack cursor");
+});
+
+test("PR-20: room.editor search/openRoomEditor dispatch and expanded SEARCH_EXTENDED_FIELD_SELECTOR", async () => {
+  const h = createNavAndSearchContext();
+  let roomOpened = 0;
+  h.run(`openRoomEditor = () => { window.__roomOpened = (window.__roomOpened || 0) + 1; };`);
+
+  /* 1. Opening real 布置房间 entry from searchIndex invokes openRoomEditor() */
+  const roomPageEntry = h.run(`searchIndex.find(item => item[0] === "布置房间")`);
+  assert.ok(roomPageEntry, "searchIndex must contain 布置房间 entry");
+  await h.run(`openSearchPage(searchIndex.find(item => item[0] === "布置房间"))`);
+  roomOpened = h.window.__roomOpened;
+  assert.equal(roomOpened, 1, "openSearchPage with 布置房间 entry must invoke openRoomEditor()");
+
+  /* 2. Opening room_house_style setting entry navigates to life/home and opens room editor */
+  await h.run(`openSearchSetting({ entry: { group: "room.editor", section: "layout", field: "room_house_style" }, location: { next: "life", tab: "home", roomEditor: true, root: "#roomEditor", selector: "#roomEditor" } })`);
+  roomOpened = h.window.__roomOpened;
+  assert.equal(roomOpened, 2, "openSearchSetting with roomEditor:true must invoke openRoomEditor()");
+
+  /* 2b. Opening 事实治理 entry clicks #memory-area-facts and highlights it */
+  let factsClicked = false;
+  h.elementsById.set("memory-area-facts", {
+    click() { factsClicked = true; },
+    scrollIntoView() {},
+    focus() {},
+    classList: { add() {}, remove() {} },
+  });
+  await h.run(`openSearchPage(searchIndex.find(item => item[0] === "事实治理"))`);
+  assert.equal(factsClicked, true, "openSearchPage with 事实治理 entry must click #memory-area-facts");
+
+  /* 3. SEARCH_EXTENDED_FIELD_SELECTOR includes all newly expanded standalone data-*-field attributes */
+  const selectorStr = h.run("SEARCH_EXTENDED_FIELD_SELECTOR");
+  for (const attr of [
+    "data-balance-field",
+    "data-hw-perception-field",
+    "data-laya-field",
+    "data-laya-decision",
+    "data-qw-field",
+    "data-qw-aw-field",
+    "data-tuning-field",
+    "data-tts-field",
+    "data-img-config-field",
+    "data-output-native-field",
+  ]) {
+    assert.ok(selectorStr.includes(`[${attr}]`), `SEARCH_EXTENDED_FIELD_SELECTOR missing [${attr}]`);
   }
 });

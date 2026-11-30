@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 
@@ -30,20 +31,37 @@ if str(REPO_ROOT) not in sys.path:
 from astrbot_host.search_catalog import (  # noqa: E402
     CONF_SCHEMA_PATH,
     NATIVE_EXTENSIONS_ROOT,
+    WEBUI_EXPOSED_SECTIONS,
     build_search_catalog,
 )
 
 
-def _independent_walk_leaves(schema: dict[str, Any], prefix: str = "", require_type: bool = False) -> list[dict[str, Any]]:
+def _independent_walk_leaves(
+    schema: dict[str, Any],
+    prefix: str = "",
+    require_type: bool = False,
+    *,
+    expose_invisible_sections: frozenset[str] = frozenset(),
+    root_section: str = "",
+) -> list[dict[str, Any]]:
     leaves: list[dict[str, Any]] = []
     for key, raw in schema.items():
         if not isinstance(raw, dict):
             continue
         dotted = f"{prefix}.{key}" if prefix else key
-        if raw.get("type") == "object" and isinstance(raw.get("items"), dict):
-            leaves.extend(_independent_walk_leaves(raw["items"], dotted, require_type=require_type))
+        current_section = root_section or key
+        if raw.get("invisible") is True and current_section not in expose_invisible_sections:
             continue
-        if raw.get("invisible") is True:
+        if raw.get("type") == "object" and isinstance(raw.get("items"), dict):
+            leaves.extend(
+                _independent_walk_leaves(
+                    raw["items"],
+                    dotted,
+                    require_type=require_type,
+                    expose_invisible_sections=expose_invisible_sections,
+                    root_section=current_section,
+                )
+            )
             continue
         if require_type and "type" not in raw:
             continue
@@ -67,19 +85,88 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const repoRoot = process.argv[1];
+const repoRoot = process.argv[2];
 const catalog = JSON.parse(fs.readFileSync(0, "utf8"));
 const pageDir = path.join(repoRoot, "pages", "陪伴小屋");
+const readPage = fileName => fs.readFileSync(path.join(pageDir, fileName), "utf8");
 
-function loadScript(windowObj, fileName) {
-  const code = fs.readFileSync(path.join(pageDir, fileName), "utf8");
-  vm.runInNewContext(code, {
+function makeSandbox() {
+  const location = { hash: "", pathname: "/", search: "" };
+  const toastNode = { textContent: "", classList: { add(){}, remove(){} } };
+  const dialog = { open: false, showModal(){ this.open = true; }, close(){ this.open = false; } };
+  const document = {
+    hidden: false,
+    body: { classList: { contains: () => false, add(){}, remove(){}, toggle(){} } },
+    documentElement: { dataset: {} },
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector: sel => sel === "#toast" ? toastNode : sel === "#detailDialog" ? dialog : null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    createElement: () => ({ style: {}, classList: { add(){}, remove(){}, toggle(){} }, setAttribute(){}, appendChild(){} }),
+  };
+  const windowObj = {
+    document,
+    location,
+    history: { replaceState() {}, pushState() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    scrollTo() {},
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    CompanionWorkbench: {
+      escapeHTML: s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])),
+    },
+    CompanionProduct: {
+      _scopeKind: "private",
+      scopeKey: () => "audit",
+      role: () => ({
+        role_id: "role-1",
+        reply_api: "/astrbot_plugin_private_companion/targets/t1/roles/role-1/reply",
+        config_api: "/astrbot_plugin_private_companion/targets/t1/roles/role-1/config",
+        growth_api: "/astrbot_plugin_private_companion/targets/t1/roles/role-1/growth",
+      }),
+      target() { return { target_id: "t1", scope_kind: this._scopeKind, bot_id: "b1" }; },
+      roleTarget() { return { target_id: "t1", scope_kind: this._scopeKind, bot_id: "b1" }; },
+      targets: () => [{
+        target_id: "t1",
+        scope_kind: "private",
+        bot_id: "b1",
+        roles: [{
+          role_id: "role-1",
+          reply_api: "/astrbot_plugin_private_companion/targets/t1/roles/role-1/reply",
+          config_api: "/astrbot_plugin_private_companion/targets/t1/roles/role-1/config",
+          growth_api: "/astrbot_plugin_private_companion/targets/t1/roles/role-1/growth",
+        }],
+      }],
+      roleLabel: () => "角色",
+      accountLabel: () => "账号",
+      targetLabel: () => "私聊",
+      connection: () => ({ state: "connected", label: "已连接" }),
+      manifest: { extensions: [], providers: [] },
+      extension: () => null,
+      provider: () => null,
+      capability: () => null,
+      workspace: () => '<section class="workspace-stub"></section>',
+      statusLabel: () => "已连接",
+      appearance: () => ({ theme: "warm", density: "standard", radius: "standard", typeScale: "m", motion: "full" }),
+      followLight: () => false,
+      setAppearance: (_, value) => value,
+      request: async () => ({}),
+    },
+  };
+  const ctx = vm.createContext({
     window: windowObj,
-    document: windowObj.document,
+    document,
     globalThis: windowObj,
+    location,
+    history: windowObj.history,
     console,
+    structuredClone,
     setTimeout,
     clearTimeout,
+    requestAnimationFrame: cb => cb(),
+    matchMedia: windowObj.matchMedia,
+    localStorage: { getItem: () => null, setItem(){}, removeItem(){} },
     URLSearchParams,
     RegExp,
     Intl,
@@ -95,109 +182,282 @@ function loadScript(windowObj, fileName) {
     Boolean,
     Promise,
   });
+  ctx.window = windowObj;
+  windowObj.window = windowObj;
+  for (const file of [
+    "shell.js",
+    "page-guards.js",
+    "search-engine.js",
+    "config-editor.js",
+    "reply-page.js",
+    "host-options-page.js",
+    "state-maintenance.js",
+    "memory-settings-section.js",
+    "perception-native-page.js",
+    "contact-page.js",
+  ]) {
+    vm.runInContext(readPage(file), ctx, { filename: file });
+  }
+  windowObj.CompanionSearchRegistry.setCatalog(catalog);
+  const appSrc = readPage("app.js");
+  const cutoff = appSrc.indexOf("document.addEventListener('click'");
+  if (cutoff < 0) throw new Error("Could not locate event bootstrap cutoff in app.js");
+  vm.runInContext(appSrc.slice(0, cutoff), ctx, { filename: "app.js" });
+  return { ctx, win: windowObj };
 }
 
-const win = {
-  document: {
-    hidden: false,
-    addEventListener() {},
-    removeEventListener() {},
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    getElementById: () => null,
-    createElement: () => ({ style: {}, classList: { add(){}, remove(){}, toggle(){} }, setAttribute(){}, appendChild(){} }),
-  },
-  location: { hash: "", pathname: "/", search: "" },
-  history: { replaceState() {}, pushState() {} },
-  addEventListener() {},
-  removeEventListener() {},
-  matchMedia: () => ({ matches: false, addEventListener() {} }),
-  CompanionWorkbench: {
-    escapeHTML: s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])),
-  },
-  CompanionProduct: {
-    role: () => ({}),
-    target: () => ({ scope_kind: "private" }),
-    scopeKey: () => "test",
-    request: async () => ({}),
-  },
-};
-
-for (const file of [
-  "search-engine.js",
-  "config-editor.js",
-  "reply-page.js",
-  "host-options-page.js",
-  "state-maintenance.js",
-  "memory-settings-section.js",
-  "perception-native-page.js",
-]) {
-  loadScript(win, file);
+function extractIds(html) {
+  const ids = new Set();
+  for (const m of String(html || "").matchAll(/\bid=["']([^"']+)["']/g)) ids.add(m[1]);
+  return ids;
 }
 
-win.CompanionSearchRegistry.setCatalog(catalog);
-
-const appSrc = fs.readFileSync(path.join(pageDir, "app.js"), "utf8");
-const startIdx = appSrc.indexOf("const searchIndex=");
-const endIdx = appSrc.indexOf("const tokenTaskSettings=");
-if (startIdx < 0 || endIdx <= startIdx) {
-  throw new Error("Could not locate search slice in app.js");
+function extractClasses(html) {
+  const classes = new Set();
+  for (const m of String(html || "").matchAll(/\bclass=["']([^"']+)["']/g)) {
+    for (const token of m[1].split(/\s+/)) if (token) classes.add(token);
+  }
+  return classes;
 }
-const slice = appSrc.slice(startIdx, endIdx);
-const ctx = {
-  window: win,
-  document: win.document,
-  route: "home",
-  manageTab: "all",
-  lifeTab: "state",
-  escapeHTML: win.CompanionWorkbench.escapeHTML,
-  console,
-  setTimeout,
-  clearTimeout,
-  Date,
-  Math,
-  JSON,
-  Object,
-  Array,
-  Map,
-  Set,
-  RegExp,
-};
-vm.createContext(ctx);
-vm.runInContext(
-  `const $ = () => null;
-   const I = () => "";
-   const icons = () => {};
-   const manageTabs = [];
-   const product = { target: () => ({ scope_kind: "private" }), role: () => ({}) };
-   ${slice}
-   globalThis.__audit = {
-     searchIndex,
-     searchableConfigEntries,
-     rankedSearchResults,
-     resolveSettingTarget,
-   };`,
-  ctx
-);
 
-const entries = ctx.__audit.searchableConfigEntries();
+function parseSectionMap(html, markerRegex) {
+  const map = new Map();
+  const matches = [...String(html || "").matchAll(markerRegex)];
+  for (let i = 0; i < matches.length; i += 1) {
+    const key = matches[i][1];
+    const start = matches[i].index;
+    const end = i + 1 < matches.length ? matches[i + 1].index : html.length;
+    map.set(key, extractIds(html.slice(start, end)));
+  }
+  return map;
+}
+
+const { ctx, win } = makeSandbox();
+
+/* Blind spot 1: Render REAL cottage templates & map per-panel visible DOM containers */
+const perceptionHtml = vm.runInContext("renderPerceptionOriginal()", ctx);
+const outputHtml = vm.runInContext("renderOutputOriginal()", ctx);
+const expressionHtml = vm.runInContext("renderExpressionOriginal()", ctx);
+const decisionHtml = vm.runInContext(`(() => {
+  window.CompanionProduct._scopeKind = "private";
+  const priv = renderDecisionOriginal();
+  window.CompanionProduct._scopeKind = "group";
+  const grp = renderDecisionOriginal();
+  window.CompanionProduct._scopeKind = "private";
+  return priv + "\\n" + grp;
+})()`, ctx);
+const governanceHtml = vm.runInContext("['profile','relationship','knowledge'].map(p => { selfPane = p; return renderGovernanceOriginal(); }).join('\\n')", ctx);
+const modelsHtml = vm.runInContext("renderModelsPage()", ctx);
+const contactHtml = vm.runInContext("renderContactPage()", ctx);
+const phoneHtml = vm.runInContext("renderPhoneUsage()", ctx);
+const mobileHtml = vm.runInContext("renderMobileConnection()", ctx);
+const identityHtml = [
+  vm.runInContext("renderIdentityAccessPage()", ctx),
+  vm.runInContext("renderIdentityPage()", ctx),
+  vm.runInContext("renderIdentityPeoplePage()", ctx),
+  vm.runInContext("renderIdentityGroupsPage()", ctx),
+].join("\n");
+const understandingHtml = vm.runInContext("renderUnderstanding()", ctx);
+const decisionPageHtml = vm.runInContext("renderDecision()", ctx);
+const learningHtml = vm.runInContext("['overview','strategy','behavior','semantic','reflection'].map(t => { learningTab = t; return renderLearningPage(); }).join('\\n')", ctx);
+const actionHtml = vm.runInContext("qzoneConfigMarkup()", ctx);
+const maintenanceHtml = vm.runInContext("renderMaintenancePageOriginal()", ctx);
+const appearanceHtml = vm.runInContext("renderAppearancePage()", ctx);
+const setupHtml = vm.runInContext("renderSetupPageOriginal()", ctx);
+const memoryHtml = vm.runInContext("(() => { memoryWorkspaceRoute = 'settings'; const h = renderMemoryPage(); memoryWorkspaceRoute = 'records'; return h; })()", ctx);
+const diaryHtml = vm.runInContext("renderViewPanel('diary')", ctx);
+const stateHtml = vm.runInContext("renderViewPanel('state')", ctx);
+const dataSubtabIds = new Map();
+const dataChunks = [];
+for (const sub of ["storage", "tuning", "backup", "migration", "port"]) {
+  const html = vm.runInContext(`(() => { dataPane = ${JSON.stringify(sub)}; return renderDataOriginal(); })()`, ctx);
+  dataSubtabIds.set(sub, extractIds(html));
+  dataChunks.push(html);
+}
+
+const staticSourceText = [
+  perceptionHtml, outputHtml, expressionHtml, decisionHtml, governanceHtml,
+  modelsHtml, contactHtml, phoneHtml, mobileHtml, identityHtml, understandingHtml,
+  decisionPageHtml, learningHtml, actionHtml, maintenanceHtml, appearanceHtml,
+  setupHtml, memoryHtml, diaryHtml, stateHtml, ...dataChunks,
+  readPage("decision-page.js"),
+  readPage("understanding-page.js"),
+  readPage("learning-page.js"),
+  readPage("room-editor.js"),
+].join("\n");
+
+const allDomIds = extractIds(staticSourceText);
+const allDomClasses = extractClasses(staticSourceText);
+for (const id of vm.runInContext("Object.values(identitySettingsSpecs).map(s => s.id)", ctx)) {
+  if (id) allDomIds.add(id);
+}
+/* Compatibility fallback roots referenced when location.identitySettings opens a dialog */
+for (const id of ["personConfigWorkspace", "memberClueWorkspace"]) allDomIds.add(id);
+
+const perceptionPageIds = parseSectionMap(perceptionHtml, /data-perception-page="([^"]+)"/g);
+const perceptionZoneToPage = new Map();
+for (const [pageKey, idSet] of perceptionPageIds.entries()) {
+  perceptionZoneToPage.set(pageKey, pageKey);
+  for (const id of idSet) {
+    if (id.startsWith("config-")) perceptionZoneToPage.set(id, pageKey);
+  }
+}
+const expressionPanelIds = parseSectionMap(expressionHtml, /id="expression-panel-([^"]+)"/g);
+const outputPanelIds = parseSectionMap(outputHtml, /id="output-panel-([^"]+)"/g);
+
+/* Blind spot 2: Collect all real JS attribute/selector declarations across pages/陪伴小屋/*.js */
+const allPageJsCorpus = fs.readdirSync(pageDir)
+  .filter(f => f.endsWith(".js") && f !== "search-engine.js")
+  .map(f => readPage(f))
+  .join("\n");
+
+const entries = vm.runInContext("searchableConfigEntries()", ctx);
+const searchIndex = vm.runInContext("searchIndex", ctx);
+const rankedSearchResults = q => vm.runInContext(`rankedSearchResults(${JSON.stringify(q)})`, ctx);
 const errors = [];
 
+const tuningCatalogKeys = new Set((catalog.performance_tuning || []).map(item => item && item.key).filter(Boolean));
 const byField = new Set(entries.map(r => r.entry.field));
+const bySchemaPath = new Set(entries.flatMap(r => [r.entry.field, ...(Array.isArray(r.schemaPaths) ? r.schemaPaths : [])]));
 const byGroup = new Map();
+const seenGroupField = new Set();
+
 for (const r of entries) {
   const g = r.entry.group || "";
+  const field = r.entry.field || "";
+  const loc = r.location;
   if (!byGroup.has(g)) byGroup.set(g, []);
   byGroup.get(g).push(r);
-  if (!r.location || !r.location.next || !r.location.tab) {
-    errors.push(`Broken location for ${g}.${r.entry.field}`);
+
+  if (!loc || !loc.next || !loc.tab) {
+    errors.push(`Broken location for ${g}.${field}`);
+    continue;
+  }
+
+  /* Blind spot 3: Zero duplicate (group, field) pairs */
+  const gfKey = `${g}\0${field}`;
+  if (seenGroupField.has(gfKey)) {
+    errors.push(`Duplicate searchable entry for ${g}.${field}`);
+  }
+  seenGroupField.add(gfKey);
+
+  /* Blind spot 1: Every entry must resolve to a concrete visible container/handler */
+  const hasConcreteTarget = Boolean(
+    loc.root || loc.workspaceFocus || loc.nativeExtension || loc.stateKind || loc.identitySettings || loc.roomEditor
+  );
+  if (!hasConcreteTarget) {
+    errors.push(`Rootless/silent-fail route for ${g}.${field}: ${JSON.stringify(loc)}`);
+  }
+
+  if (loc.root) {
+    if (loc.root.startsWith("#")) {
+      const rootId = loc.root.slice(1);
+      if (!allDomIds.has(rootId)) {
+        errors.push(`Target root ${loc.root} not found in rendered DOM for ${g}.${field}`);
+      }
+      if (loc.perceptionTab) {
+        const [zoneId, subpanelId = ""] = String(loc.perceptionTab).split(":", 2);
+        const pageKey = perceptionZoneToPage.get(zoneId);
+        const pageIds = pageKey ? perceptionPageIds.get(pageKey) : null;
+        if (!pageIds) {
+          errors.push(`Unknown perceptionTab "${loc.perceptionTab}" for ${g}.${field}`);
+        } else {
+          if (subpanelId && !pageIds.has(subpanelId)) {
+            errors.push(`Perception subpanel #${subpanelId} not inside ${pageKey} for ${g}.${field}`);
+          }
+          if (!pageIds.has(rootId)) {
+            errors.push(`Hidden-container mismatch: ${loc.root} is NOT inside perception page "${pageKey}" (from ${loc.perceptionTab}) for ${g}.${field}`);
+          }
+        }
+      }
+      if (loc.tab === "data" && loc.subtab && dataSubtabIds.has(loc.subtab)) {
+        if (!dataSubtabIds.get(loc.subtab).has(rootId)) {
+          errors.push(`Subtab mismatch: ${loc.root} is NOT rendered in data/${loc.subtab} for ${g}.${field}`);
+        }
+      }
+      if (loc.expressionModule && expressionPanelIds.has(loc.expressionModule)) {
+        const panelIds = expressionPanelIds.get(loc.expressionModule);
+        const reparentedReplyOk = rootId === "replyWorkspace" && (
+          panelIds.has("expressionReplyHost")
+          || panelIds.has("expressionVoiceReplyHost")
+          || panelIds.has("expressionPlatformReplyHost")
+        );
+        if (!panelIds.has(rootId) && rootId !== `expression-panel-${loc.expressionModule}` && !reparentedReplyOk) {
+          errors.push(`Expression panel mismatch: ${loc.root} is NOT inside expression-panel-${loc.expressionModule} for ${g}.${field}`);
+        }
+      }
+      if (loc.outputTab && outputPanelIds.has(loc.outputTab)) {
+        const panelIds = outputPanelIds.get(loc.outputTab);
+        const reparentedImageOutputOk = rootId === "imageOutputWorkspace" && (
+          panelIds.has("outputTriggerPreferences") || panelIds.has("outputPromptHost")
+        );
+        if (!panelIds.has(rootId) && !reparentedImageOutputOk) {
+          errors.push(`Output panel mismatch: ${loc.root} is NOT inside output-panel-${loc.outputTab} for ${g}.${field}`);
+        }
+      }
+    } else if (loc.root.startsWith(".")) {
+      const cls = loc.root.slice(1);
+      if (!allDomClasses.has(cls)) {
+        errors.push(`Target root class ${loc.root} not found in rendered DOM for ${g}.${field}`);
+      }
+    }
+  }
+
+  /* Blind spot 2: No plugin_config.* entry may pass a raw dotted field to waitAndFocusTarget without selector/targetField/workspaceFocus */
+  if (g.startsWith("plugin_config.") && field.includes(".") && !loc.selector && !loc.targetField && !loc.workspaceFocus) {
+    errors.push(`Unresolved dotted plugin_config field (will 4s-timeout): ${g}.${field}`);
+  }
+
+  /* Verify static attribute selectors referenced by entries actually exist in page JS sources */
+  if (typeof loc.selector === "string" && loc.selector) {
+    const firstPart = loc.selector.split(",")[0].trim();
+    const dataAttrMatch = firstPart.match(/^\[(data-[a-z0-9-]+)(?:="([^"]+)")?\]$/i);
+    if (dataAttrMatch) {
+      const [, attrName, attrVal] = dataAttrMatch;
+      if (!allPageJsCorpus.includes(attrName)) {
+        errors.push(`Selector attribute [${attrName}] not found in cottage JS sources for ${g}.${field}`);
+      } else if (attrVal && attrName === "data-tuning-field") {
+        if (!tuningCatalogKeys.has(attrVal)) {
+          errors.push(`Selector value "${attrVal}" for [data-tuning-field] not found in catalog.performance_tuning for ${g}.${field}`);
+        }
+      } else if (attrVal && !allPageJsCorpus.includes(attrVal)) {
+        errors.push(`Selector value "${attrVal}" for [${attrName}] not found in cottage JS sources for ${g}.${field}`);
+      }
+    }
+    const nameAttrMatch = firstPart.match(/^(?:input|select|textarea)?\[name="([^"]+)"\]$/i);
+    if (nameAttrMatch) {
+      const nameVal = nameAttrMatch[1];
+      if (!allPageJsCorpus.includes(`name="${nameVal}"`) && !allPageJsCorpus.includes(`name='${nameVal}'`)) {
+        errors.push(`Selector [name="${nameVal}"] not found in cottage JS sources for ${g}.${field}`);
+      }
+    }
   }
 }
 
-/* 1. Every _conf_schema.json visible leaf must be searchable by its dotted path */
+/* 1. Every _conf_schema.json visible leaf must be searchable (standalone or merged into canonical cottage entry) */
 for (const item of catalog.plugin_config || []) {
-  if (!byField.has(item.path)) {
+  if (!bySchemaPath.has(item.path)) {
     errors.push(`Missing _conf_schema.json key in searchable entries: ${item.path}`);
+  }
+}
+
+/* 1b. Canonical cottage-owned plugin_config sections must be deduplicated, never duplicated */
+for (const forbiddenDupGroup of ["plugin_config.segmentation", "plugin_config.poke"]) {
+  if (byGroup.has(forbiddenDupGroup)) {
+    errors.push(`Duplicate plugin_config group was not deduplicated: ${forbiddenDupGroup}`);
+  }
+}
+
+/* 1c. role.state must have zero duplicate field keys */
+const roleStateFields = (byGroup.get("role.state") || []).map(r => r.entry.field);
+if (roleStateFields.length !== new Set(roleStateFields).size) {
+  errors.push(`Duplicate field keys remain in role.state (${roleStateFields.length} vs ${new Set(roleStateFields).size})`);
+}
+
+/* 1d. Every backend catalog.performance_tuning item must be wired & searchable */
+for (const item of catalog.performance_tuning || []) {
+  if (!byField.has(item.key)) {
+    errors.push(`Unconsumed catalog.performance_tuning entry: ${item.key}`);
   }
 }
 
@@ -227,12 +487,21 @@ const requiredGroups = [
   "models.tab",
   "appearance.page",
   "storage.page",
+  "tuning.page",
   "backup.page",
   "huawei.health",
   "weather.source",
+  "room.editor",
   "semantic.page",
   "self.review",
   "behavior.page",
+  "plugin_config.service_balance",
+  "plugin_config.weather",
+  "plugin_config.storage",
+  "plugin_config.news",
+  "plugin_config.qq_pre_reply_reaction",
+  "plugin_config.qzone_credential_watch",
+  "plugin_config.private_debounce_semantic",
   "native_ext.game",
   "native_ext.live",
   "native_ext.reality",
@@ -244,9 +513,12 @@ for (const group of requiredGroups) {
   }
 }
 
-/* 5. All 8 学习与反思 sub-tabs must exist in searchIndex */
+/* 5. Permanent structural immunization gate:
+ *    EVERY sidebar nav tab, life tab, perception-detail-* single-item panel,
+ *    output/expression/understanding/models/data/learning/governance/contact sub-tab
+ *    must be reachable through searchIndex or searchableConfigEntries(). */
 const learningSubtabs = new Set(
-  ctx.__audit.searchIndex
+  searchIndex
     .filter(item => item[3] === "manage" && item[4] === "learning")
     .map(item => (item[5] && item[5].subtab) || "overview")
 );
@@ -255,8 +527,83 @@ for (const expected of ["overview", "strategy", "review", "chain", "expression",
     errors.push(`Missing learning sub-tab in searchIndex: ${expected}`);
   }
 }
+const manageTabIds = vm.runInContext("manageTabs.map(t => t[0])", ctx);
+const indexedManageTabs = new Set(searchIndex.filter(item => item[3] === "manage").map(item => item[4]));
+for (const tabId of manageTabIds) {
+  if (!indexedManageTabs.has(tabId)) {
+    errors.push(`Sidebar manageTab "${tabId}" is missing from searchIndex`);
+  }
+}
+const indexedLifeTabs = new Set(searchIndex.filter(item => item[3] === "life").map(item => item[4]));
+for (const lifeTab of ["home", "state", "diary"]) {
+  if (!indexedLifeTabs.has(lifeTab)) {
+    errors.push(`Life nav tab "${lifeTab}" is missing from searchIndex`);
+  }
+}
 
-/* 6. Fuzzy / Synonym / Pinyin / Typo top-hit recall verification */
+const coveredPercPanels = new Set();
+const coveredOutTabs = new Set();
+const coveredExprModules = new Set();
+const coveredUndTabs = new Set();
+const coveredContactViews = new Set();
+const coveredModelsTabs = new Set();
+const coveredDataSubtabs = new Set();
+const coveredGovPanes = new Set();
+for (const item of searchIndex) {
+  const [, , , , tab, opts = {}] = item;
+  if (opts.perceptionTab) { const p = String(opts.perceptionTab).split(":")[1]; if (p) coveredPercPanels.add(p); }
+  if (opts.outputTab) coveredOutTabs.add(opts.outputTab);
+  if (opts.understandingTab) coveredUndTabs.add(opts.understandingTab);
+  if (opts.contactView) coveredContactViews.add(opts.contactView);
+  if (tab === "models") coveredModelsTabs.add(opts.modelsTab || opts.subtab || "fn");
+  if (tab === "data") coveredDataSubtabs.add(opts.subtab || "storage");
+  if (tab === "governance") coveredGovPanes.add(opts.subtab || "profile");
+}
+for (const r of entries) {
+  const loc = r.location || {};
+  if (loc.perceptionTab) { const p = String(loc.perceptionTab).split(":")[1]; if (p) coveredPercPanels.add(p); }
+  if (loc.outputTab) coveredOutTabs.add(loc.outputTab);
+  if (loc.expressionModule) coveredExprModules.add(loc.expressionModule);
+  if (loc.understandingTab) coveredUndTabs.add(loc.understandingTab);
+  if (loc.contactView) coveredContactViews.add(loc.contactView);
+  if (loc.tab === "models") coveredModelsTabs.add(loc.modelsTab || loc.subtab || "fn");
+  if (loc.tab === "data") coveredDataSubtabs.add(loc.subtab || "storage");
+  if (loc.tab === "governance") coveredGovPanes.add(loc.subtab || "profile");
+}
+for (const panelId of [...perceptionHtml.matchAll(/id="(perception-detail-[a-z0-9-]+)"/g)].map(m => m[1])) {
+  if (!coveredPercPanels.has(panelId)) {
+    errors.push(`Uncovered perception single-item panel (no search entry routes to it): #${panelId}`);
+  }
+}
+for (const outId of outputPanelIds.keys()) {
+  if (!coveredOutTabs.has(outId)) {
+    errors.push(`Uncovered output sub-tab (no search entry routes to it): ${outId}`);
+  }
+}
+for (const exprId of expressionPanelIds.keys()) {
+  if (!coveredExprModules.has(exprId)) {
+    errors.push(`Uncovered expression module (no search entry routes to it): ${exprId}`);
+  }
+}
+for (const undId of [...new Set([...understandingHtml.matchAll(/data-understanding-tab="([a-z0-9-]+)"/g)].map(m => m[1]))]) {
+  if (!coveredUndTabs.has(undId)) {
+    errors.push(`Uncovered understanding sub-tab (no search entry routes to it): ${undId}`);
+  }
+}
+for (const mTab of ["fn", "voice", "image", "search", "pricing", "quota", "laya"]) {
+  if (!coveredModelsTabs.has(mTab)) errors.push(`Uncovered models sub-tab: ${mTab}`);
+}
+for (const dSub of ["storage", "tuning", "backup", "migration", "port"]) {
+  if (!coveredDataSubtabs.has(dSub)) errors.push(`Uncovered data sub-tab: ${dSub}`);
+}
+for (const gPane of ["profile", "relationship", "questionnaire", "knowledge"]) {
+  if (!coveredGovPanes.has(gPane)) errors.push(`Uncovered governance pane: ${gPane}`);
+}
+for (const cView of ["dial", "purposes", "morning", "budgets", "gates", "sources", "materials"]) {
+  if (!coveredContactViews.has(cView)) errors.push(`Uncovered contact workbench view: ${cView}`);
+}
+
+/* 6. Fuzzy / Synonym / Pinyin (including ü→u) / Alias / Restored-section / Redesigned-surface recall verification */
 const probes = [
   { q: "陪伴通用模型", expectField: "model.provider_id" },
   { q: "共享启动模型", expectField: "model.provider_id" },
@@ -274,24 +621,88 @@ const probes = [
   { q: "指定主站", expectField: "quota_awareness_primary_station" },
   { q: "主站", expectField: "quota_awareness_primary_station" },
   { q: "zhuzhan", expectField: "quota_awareness_primary_station" },
+  { q: "极简", expectField: "performance.enabled" },
+  { q: "NewAPI 地址", expectField: "service_balance.url" },
+  { q: "余额管理令牌", expectField: "service_balance.api_key" },
+  { q: "余额脚本", expectField: "service_balance.advanced_script" },
+  { q: "备份保留天数", expectField: "storage.retention_days", expectRoot: "#storageWorkspace" },
+  { q: "zhenglicelue", expectPage: "整理策略" },
+  { q: "布置房间", expectPage: "布置房间" },
+  { q: "家具摆放", expectField: "room_house_style" },
+  /* Redesigned & high-frequency Companion surfaces */
+  { q: "QQ 空间", expectPage: "行动" },
+  { q: "能力开关", expectField: "qzone_capability_switches" },
+  { q: "频控与主题策略", expectField: "qzone_rate_topic_policy" },
+  { q: "强度档位", expectField: "proactive_intensity_preset" },
+  { q: "qddw", expectField: "proactive_intensity_preset" },
+  { q: "感知仪表盘", expectPage: "感知" },
+  { q: "gzybp", expectPage: "感知" },
+  { q: "外部资讯", expectPage: "外部资讯" },
+  { q: "日期与历法", expectPage: "日期与历法" },
+  { q: "语音模型", expectPage: "语音模型" },
+  { q: "订阅余量", expectField: "model_quota_dashboard" },
+  { q: "订阅窗口", expectField: "model_quota_dashboard" },
+  { q: "事实治理", expectPage: "事实治理" },
+  { q: "sszl", expectPage: "事实治理" },
+  { q: "日程细化", expectField: "planning_refine_minutes" },
+  { q: "rcxh", expectField: "planning_refine_minutes" },
+  { q: "连续接话置信阈值", expectField: "laya_followup_threshold" },
+  { q: "产出图库", expectPage: "产出图库" },
+  { q: "主动检视", expectPage: "主动检视" },
+  { q: "zdjs", expectPage: "主动检视" },
+  { q: "系统提示词", expectPage: "系统提示词" },
+  { q: "提示词预览", expectPage: "系统提示词" },
 ];
 for (const probe of probes) {
-  const hits = ctx.__audit.rankedSearchResults(probe.q);
+  const hits = rankedSearchResults(probe.q);
   const top3 = hits.slice(0, 3);
-  const matched = top3.some(h => h.kind === "setting" && h.entry.field === probe.expectField);
+  const matched = probe.expectPage
+    ? top3.some(h => h.kind === "page" && h.data[0] === probe.expectPage)
+    : top3.some(h => h.kind === "setting" && h.entry.field === probe.expectField
+      && (!probe.expectRoot || h.location?.root === probe.expectRoot));
   if (!matched) {
     errors.push(
-      `Probe failed for "${probe.q}": expected ${probe.expectField} in top 3, got ${JSON.stringify(
+      `Probe failed for "${probe.q}": expected ${probe.expectPage ? `page:${probe.expectPage}` : probe.expectField} in top 3, got ${JSON.stringify(
         top3.map(h => (h.kind === "setting" ? `${h.entry.field}(${h.score})` : `page:${h.data[0]}(${h.score})`))
       )}`
     );
   }
 }
 
+/* 6b. Pinyin ü→u accuracy gate (celue / guolu / beilu / nuxing) */
+const engine = win.CompanionSearchEngine;
+for (const [text, query] of [
+  ["整理策略", "celue"],
+  ["整理策略", "zhenglicelue"],
+  ["内容过滤", "guolu"],
+  ["倍率", "beilu"],
+  ["女性", "nuxing"],
+  ["倍率", "beilv"],
+  ["策略", "celve"],
+]) {
+  const py = engine.toPinyin(text);
+  const score = engine.matchPinyinMeta(py, query);
+  if (score < 0.72) {
+    errors.push(`Pinyin ü→u regression: "${query}" failed to match "${text}" (score=${score})`);
+  }
+}
+const celueHits = rankedSearchResults("celue").slice(0, 5);
+if (!celueHits.some(h => (h.kind === "page" ? h.data[0] : h.entry.label).includes("策略"))) {
+  errors.push(`Live search for "celue" did not rank any 策略 entry in top 5: ${JSON.stringify(celueHits.map(h => h.kind === "page" ? h.data[0] : h.entry.label))}`);
+}
+const guoluHits = rankedSearchResults("guolu").slice(0, 5);
+if (!guoluHits.some(h => {
+  const txt = h.kind === "page" ? `${h.data[0]} ${h.data[1]}` : `${h.entry.label} ${h.entry.help}`;
+  return txt.includes("过滤");
+})) {
+  errors.push(`Live search for "guolu" did not rank any 过滤 entry in top 5: ${JSON.stringify(guoluHits.map(h => h.kind === "page" ? h.data[0] : h.entry.label))}`);
+}
+
 const summary = {
   total_searchable_settings: entries.length,
-  total_searchable_pages: ctx.__audit.searchIndex.length,
+  total_searchable_pages: searchIndex.length,
   plugin_config_count: (catalog.plugin_config || []).length,
+  performance_tuning_count: (catalog.performance_tuning || []).length,
   native_extension_fields: (catalog.native_extensions || []).reduce((acc, e) => acc + (e.items || []).length, 0),
   model_tasks_count: taskFields.size,
   learning_subtabs_count: learningSubtabs.size,
@@ -308,13 +719,24 @@ def run_audit() -> dict[str, Any]:
 
     # 1. Verify _conf_schema.json 100% visible leaf coverage & secret safety
     conf_schema = json.loads(CONF_SCHEMA_PATH.read_text(encoding="utf-8-sig"))
-    expected_conf_leaves = _independent_walk_leaves(conf_schema, require_type=False)
+    expected_conf_leaves = _independent_walk_leaves(
+        conf_schema,
+        require_type=False,
+        expose_invisible_sections=WEBUI_EXPOSED_SECTIONS,
+    )
     expected_conf_paths = {leaf["path"] for leaf in expected_conf_leaves}
     actual_conf_items = catalog.get("plugin_config", [])
     actual_conf_paths = {item["path"] for item in actual_conf_items}
     missing_conf = sorted(expected_conf_paths - actual_conf_paths)
     if missing_conf:
         errors.append(f"Missing _conf_schema.json visible keys: {missing_conf}")
+    unexpected_conf = sorted(actual_conf_paths - expected_conf_paths)
+    if unexpected_conf:
+        errors.append(f"Leaked hidden _conf_schema.json keys in catalog: {unexpected_conf}")
+    for forbidden_prefix in ("staging.", "target.", "multi_host.", "poke."):
+        leaked = sorted(p for p in actual_conf_paths if p.startswith(forbidden_prefix))
+        if leaked:
+            errors.append(f"Container-invisible section leaked into catalog: {leaked}")
 
     for item in actual_conf_items:
         if item.get("type") == "bool":
@@ -354,14 +776,17 @@ def run_audit() -> dict[str, Any]:
         errors.append(f"Model tasks in models-page.js missing from search catalog: {missing_tasks}")
 
     # 4. Run Node end-to-end search registry + fuzzy recall verification
-    proc = subprocess.run(
-        ["node", "-e", NODE_AUDIT_SCRIPT, str(REPO_ROOT)],
-        input=json.dumps(catalog, ensure_ascii=False),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
+    with tempfile.TemporaryDirectory(prefix="search_audit_") as tmp_dir:
+        script_path = Path(tmp_dir) / "audit_search_coverage.cjs"
+        script_path.write_text(NODE_AUDIT_SCRIPT, encoding="utf-8")
+        proc = subprocess.run(
+            ["node", str(script_path), str(REPO_ROOT)],
+            input=json.dumps(catalog, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
     node_summary: dict[str, Any] = {}
     if proc.stdout.strip():
         try:

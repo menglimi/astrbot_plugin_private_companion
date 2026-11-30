@@ -14,6 +14,8 @@ from .protocol import document
 
 
 IDENTIFIER = re.compile(r"[a-f0-9]{32}\Z")
+SQLITE_TIMEOUT_SECONDS = 5.0
+SQLITE_BUSY_TIMEOUT_MS = 5000
 
 
 class DraftStore:
@@ -22,7 +24,24 @@ class DraftStore:
 
     def _read(self):
         from companion_v2.storage.sqlite_path import readonly_uri
-        return sqlite3.connect(readonly_uri(self.path), uri=True, timeout=0.25)
+        db = sqlite3.connect(readonly_uri(self.path), uri=True, timeout=SQLITE_TIMEOUT_SECONDS)
+        try:
+            db.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+        except Exception:
+            db.close()
+            raise
+        return db
+
+    def _write(self):
+        db = sqlite3.connect(self.path, timeout=SQLITE_TIMEOUT_SECONDS)
+        try:
+            db.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
+        except Exception:
+            db.close()
+            raise
+        return db
 
     def list(self, owner, before=0):
         if not self.path.exists():
@@ -53,7 +72,7 @@ class DraftStore:
         snapshot = json.dumps(document(state), ensure_ascii=False, sort_keys=True)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         created = datetime.now(timezone.utc).isoformat()
-        with closing(sqlite3.connect(self.path, timeout=0.25)) as db, db:
+        with closing(self._write()) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS drafts (sequence INTEGER PRIMARY KEY AUTOINCREMENT, "
                        "owner TEXT NOT NULL, draft_id TEXT NOT NULL, title TEXT NOT NULL, "
                        "snapshot TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(owner, draft_id))")

@@ -1547,9 +1547,10 @@ class ContactSchedule:
             if isinstance(greeting, dict) and greeting.get("kind") == "insomnia_night":
                 return None
         settings = rest_gate.read_settings(self.runtime, context)
-        if not settings.enable_rest_reply_simulation:
-            return None
-        sleep = rest_gate.sleep_context(self.runtime, context, now=at, settings=settings)
+        if settings.enable_rest_reply_simulation:
+            sleep = rest_gate.sleep_context(self.runtime, context, now=at, settings=settings)
+        else:
+            sleep = rest_gate.active_sleep_execution(self.runtime, context, now=at)
         if not sleep.get("resting"):
             return None
         grace = rest_gate.awake_grace(rest_gate.document(self.runtime, context), now=at)

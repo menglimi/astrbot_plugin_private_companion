@@ -8,12 +8,75 @@ from companion_v2.execution.models import TaskError, digest, encode, require, st
 
 from . import codec
 from .models import owner_key, timestamp
+from .pinned import select_pinned
 from .reflection_inputs import HELD_SQL, reservation, span_key
-from .search import index_failure
+from .search import index_failure, terms
 
 
 ORDER = ("json_extract(d.metadata_json, '$.message_time')", "json_extract(d.metadata_json, '$.source_id')",
          "json_extract(d.metadata_json, '$.start')", "d.id")
+MAX_FACT_RECALL_SLICES = 4
+MAX_FACT_INTENT_CHARS = 220
+MAX_FACT_INTENT_TOKENS = 420
+MIN_REFLECTION_FACT_LIMIT = 16
+MAX_REFLECTION_FACT_LIMIT = 24
+
+
+def _trim_intent(value, *, max_chars=MAX_FACT_INTENT_CHARS, max_tokens=MAX_FACT_INTENT_TOKENS):
+    cleaned = " ".join(str(value or "").split()).strip()
+    if not cleaned:
+        return ""
+    candidate = cleaned[:max_chars]
+    while candidate and len(dict.fromkeys(terms(candidate))) > max_tokens:
+        candidate = candidate[:max(1, int(len(candidate) * 0.75))].strip()
+    return candidate
+
+
+def _stratified_intents(entries, *, max_slices=MAX_FACT_RECALL_SLICES):
+    """Build bounded multi-point query intents covering early, mid and late batch spans.
+
+    A single trailing slice misses facts stated earlier in the day once evening
+    greetings or closings occupy the tail. Each slice stays under FactIndex's
+    512-token expression ceiling.
+    """
+    human_texts = [" ".join(text.split()).strip() for kind, text in entries
+                   if kind == "human_message" and str(text or "").strip()]
+    all_texts = [" ".join(text.split()).strip() for _, text in entries if str(text or "").strip()]
+    pool = human_texts or all_texts
+    if not pool:
+        return ()
+    joined = " ".join(pool)
+    if len(joined) <= MAX_FACT_INTENT_CHARS and len(dict.fromkeys(terms(joined))) <= MAX_FACT_INTENT_TOKENS:
+        trimmed = _trim_intent(joined)
+        return (trimmed,) if trimmed else ()
+    raw_slices = []
+    if len(pool) >= 3:
+        first_cut = max(1, len(pool) // 3)
+        second_cut = max(first_cut + 1, (len(pool) * 2) // 3)
+        early = " ".join(pool[:first_cut])
+        middle = " ".join(pool[first_cut:second_cut])
+        late = " ".join(pool[second_cut:])
+        raw_slices.append(early[:MAX_FACT_INTENT_CHARS])
+        mid_start = max(0, (len(middle) - MAX_FACT_INTENT_CHARS) // 2)
+        raw_slices.append(middle[mid_start:mid_start + MAX_FACT_INTENT_CHARS])
+        raw_slices.append(late[-MAX_FACT_INTENT_CHARS:])
+        if len(pool) > 3 and max_slices >= 4:
+            step = max(1, len(pool) // 6)
+            sampled = " ".join(item[:34] for item in pool[::step][:6])
+            raw_slices.append(sampled)
+    else:
+        raw_slices.append(joined[:MAX_FACT_INTENT_CHARS])
+        mid_start = max(0, (len(joined) - MAX_FACT_INTENT_CHARS) // 2)
+        raw_slices.append(joined[mid_start:mid_start + MAX_FACT_INTENT_CHARS])
+        raw_slices.append(joined[-MAX_FACT_INTENT_CHARS:])
+    intents = []
+    for raw in raw_slices:
+        intent = _trim_intent(raw)
+        if intent and intent not in intents:
+            intents.append(intent)
+        if len(intents) >= max_slices:
+            break
+    return tuple(intents)
 
 
 class ReflectionSelection:
@@ -115,14 +178,41 @@ class ReflectionSelection:
             snapshot = query.fact_index.advance(context, "personal")
             if not snapshot["ready"]:
                 return False
-            intent = " ".join(reflection.memory.writer.access.evidence(context, codec.evidence(raw), action="memory.reflect")
-                              for raw in manifest["evidence"])[-240:]
+            policy = reflection.memory.writer.access.policy_for(context)
+            entries = []
+            for raw in manifest["evidence"]:
+                evidence = codec.evidence(raw)
+                body = reflection.memory.writer.access.evidence(context, evidence, action="memory.reflect")
+                entries.append((evidence.source_kind, body))
+            max_slices = max(1, min(MAX_FACT_RECALL_SLICES, policy.turn_calls))
+            intents = _stratified_intents(entries, max_slices=max_slices)
+            total_limit = min(MAX_REFLECTION_FACT_LIMIT, max(MIN_REFLECTION_FACT_LIMIT, policy.query_items))
+            per_call_limit = min(12, policy.query_items)
+            selected, seen_ids = [], set()
+            pinned_refs, pinned_omitted = select_pinned(reflection.memory.writer, context, policy)
+            for ref in pinned_refs:
+                if ref["atom_id"] not in seen_ids and len(selected) < total_limit:
+                    seen_ids.add(ref["atom_id"])
+                    selected.append(ref)
+            selection_complete = not pinned_omitted
             session = batch_id + ":preparation"
             query.begin(context, session, expires_at=reflection.tasks.now() + timedelta(minutes=10))
-            related = require(query.query(context, session, query_intent=intent,
-                limit=min(8, reflection.memory.writer.access.policy_for(context).query_items)))
-            manifest["facts"] = [{"atom_id": item["atom_id"], "revision": item["revision"]} for item in related["items"]]
-            manifest["fact_selection_complete"] = related["complete"]
+            for intent in intents:
+                if len(selected) >= total_limit:
+                    selection_complete = False
+                    break
+                related = require(query.query(context, session, query_intent=intent, limit=per_call_limit))
+                selection_complete = selection_complete and related["complete"]
+                for item in related["items"]:
+                    if item["atom_id"] in seen_ids:
+                        continue
+                    if len(selected) >= total_limit:
+                        selection_complete = False
+                        break
+                    seen_ids.add(item["atom_id"])
+                    selected.append({"atom_id": item["atom_id"], "revision": item["revision"]})
+            manifest["facts"] = selected
+            manifest["fact_selection_complete"] = selection_complete
         total = self.runtime.read_one("SELECT COUNT(*) n FROM memory_atoms WHERE owner_key = ? AND state = 'active'",
                                       (owner_key(context),))["n"]
         manifest["unexamined_fact_count"] = max(0, total - len(manifest["facts"]))

@@ -230,6 +230,9 @@ class ShutdownReport:
 
 class CompanionApplication:
     WAL_CHECKPOINT_INTERVAL_SECONDS = 30.0
+    TELEMETRY_RETENTION_INITIAL_DELAY_SECONDS = 600.0
+    TELEMETRY_RETENTION_INTERVAL_SECONDS = 21600.0
+    TELEMETRY_RETENTION_VACUUM_PAGES = 2048
     CONTACT_SCHEDULE_INTERVAL_SECONDS = 2.0
     CONTACT_DELIVERY_INTERVAL_SECONDS = 1.0
     # How long one drive pass may occupy the loop before the rest of the
@@ -610,6 +613,7 @@ class CompanionApplication:
         self._wake = asyncio.Event()
         self._driver = None
         self._wal_checkpoint_worker = None
+        self._telemetry_retention_worker = None
         self._thread_futures = set()
         # Built by the first drive pass, once every component exists and the loop
         # that will time the slices is running.
@@ -918,11 +922,37 @@ class CompanionApplication:
                     self.semantics.errors.pop("reaction_usage", None)
             except Exception as exc:
                 self.semantics.errors["reaction_usage"] = getattr(exc, "code", type(exc).__name__)
+        mark_delivered = getattr(self.state_maintenance, "mark_proactive_delivered", None)
+        if callable(mark_delivered):
+            try:
+                mark_delivered(delivery_id)
+            except Exception as exc:
+                logger.debug("[CompanionV2] 主动投递状态刷新回调跳过 delivery=%s error_type=%s",
+                             delivery_id, type(exc).__name__)
         self.notify()
 
     def _record_contact_delivery_receipt(self, request, receipt):
         if request.owner == CONTACT_GROUP:
             self.proactive.record_delivery_receipt(request, receipt)
+
+    def _checkpoint_wal_stores(self):
+        """Checkpoint main runtime WAL and any attached split configuration store."""
+        result = None
+        checkpoint = getattr(self.runtime, "checkpoint_passive", None)
+        if callable(checkpoint):
+            result = checkpoint()
+        config_store = getattr(self.runtime, "configuration_store", None)
+        if config_store is not None and config_store is not self.runtime:
+            config_checkpoint = getattr(config_store, "checkpoint_passive", None)
+            if callable(config_checkpoint):
+                try:
+                    config_checkpoint()
+                except Exception as error:
+                    logger.warning(
+                        "[CompanionV2] Configuration SQLite WAL checkpoint failed error_type=%s",
+                        type(error).__name__,
+                    )
+        return result
 
     @staticmethod
     def _report_wal_checkpoint(task):
@@ -932,6 +962,63 @@ class CompanionApplication:
             task.result()
         except Exception as error:
             logger.warning("[CompanionV2] SQLite WAL checkpoint failed error_type=%s", type(error).__name__)
+
+    def _run_periodic_telemetry_retention(self):
+        """Archive cold telemetry, prune expired ephemeral metadata, and incrementally reclaim pages."""
+        from companion_v2.storage.telemetry_archive import (
+            DEFAULT_TELEMETRY_TTL_DAYS,
+            archive_cold_telemetry,
+            prune_expired_runtime_metadata,
+        )
+        from companion_v2.storage.tuning_config import active_telemetry_ttl_days
+
+        now_at = self.now()
+        ttl_days = active_telemetry_ttl_days(default=DEFAULT_TELEMETRY_TTL_DAYS)
+        archive_stats = archive_cold_telemetry(self.runtime, ttl_days=ttl_days, now=now_at)
+        metadata_stats = prune_expired_runtime_metadata(self.runtime, ttl_days=ttl_days, now=now_at)
+        freed_pages = 0
+        did_work = (
+            archive_stats.get("core_rows_archived", 0) > 0
+            or archive_stats.get("laya_payloads_archived", 0) > 0
+            or metadata_stats.get("total_pruned", 0) > 0
+        )
+        if did_work:
+            inc_vacuum = getattr(self.runtime, "incremental_vacuum", None)
+            if callable(inc_vacuum):
+                try:
+                    freed_pages = int(inc_vacuum(self.TELEMETRY_RETENTION_VACUUM_PAGES) or 0)
+                except Exception as error:
+                    logger.warning(
+                        "[CompanionV2] 定时增量页回收跳过 error_type=%s",
+                        type(error).__name__,
+                    )
+            self._checkpoint_wal_stores()
+            logger.info(
+                "[CompanionV2] 定时冷遥测归档与元数据清理完成 core_archived=%d laya_archived=%d "
+                "metadata_pruned=%d freed_pages=%d ttl_days=%d",
+                archive_stats.get("core_rows_archived", 0),
+                archive_stats.get("laya_payloads_archived", 0),
+                metadata_stats.get("total_pruned", 0),
+                freed_pages,
+                ttl_days,
+            )
+        return {
+            "archive": archive_stats,
+            "metadata_prune": metadata_stats,
+            "freed_pages": freed_pages,
+        }
+
+    @staticmethod
+    def _report_telemetry_retention(task):
+        if task.cancelled():
+            return
+        try:
+            task.result()
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 定时冷遥测归档与元数据清理失败 error_type=%s",
+                type(error).__name__,
+            )
 
     def _reconcile_contact_reactions(self):
         last = ""
@@ -1210,6 +1297,7 @@ class CompanionApplication:
             self._maintenance = self._maintenance_rotation(loop)
             next_contact_schedule_check = 0.0
             next_wal_checkpoint = loop.time()
+            next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INITIAL_DELAY_SECONDS
             next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
             while self.state == "running":
                 self._wake.clear()
@@ -1270,13 +1358,29 @@ class CompanionApplication:
                 await asyncio.sleep(0)
                 if loop.time() >= next_wal_checkpoint:
                     checkpoint = getattr(self.runtime, "checkpoint_passive", None)
+                    config_store = getattr(self.runtime, "configuration_store", None)
+                    has_config_checkpoint = (
+                        config_store is not None
+                        and config_store is not self.runtime
+                        and callable(getattr(config_store, "checkpoint_passive", None))
+                    )
                     worker = self._wal_checkpoint_worker
-                    if callable(checkpoint) and (worker is None or worker.done()):
-                        worker = asyncio.create_task(asyncio.to_thread(checkpoint),
+                    if (callable(checkpoint) or has_config_checkpoint) and (worker is None or worker.done()):
+                        worker = asyncio.create_task(asyncio.to_thread(self._checkpoint_wal_stores),
                                                      name="companion:sqlite-wal-checkpoint")
                         worker.add_done_callback(self._report_wal_checkpoint)
                         self._wal_checkpoint_worker = worker
                     next_wal_checkpoint = loop.time() + self.WAL_CHECKPOINT_INTERVAL_SECONDS
+                if loop.time() >= next_telemetry_retention:
+                    retention_worker = self._telemetry_retention_worker
+                    if retention_worker is None or retention_worker.done():
+                        retention_worker = asyncio.create_task(
+                            asyncio.to_thread(self._run_periodic_telemetry_retention),
+                            name="companion:sqlite-telemetry-retention",
+                        )
+                        retention_worker.add_done_callback(self._report_telemetry_retention)
+                        self._telemetry_retention_worker = retention_worker
+                    next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INTERVAL_SECONDS
                 if loop.time() >= next_budget_reclaim:
                     # Maintenance, not a request path: a superseded or shutting-down
                     # controller simply leaves reclamation to the next startup.
@@ -1367,6 +1471,9 @@ class CompanionApplication:
             if self._wal_checkpoint_worker is not None:
                 await asyncio.gather(self._wal_checkpoint_worker, return_exceptions=True)
                 self._wal_checkpoint_worker = None
+            if self._telemetry_retention_worker is not None:
+                await asyncio.gather(self._telemetry_retention_worker, return_exceptions=True)
+                self._telemetry_retention_worker = None
             pending_threads = tuple(future for future in self._thread_futures if not future.done())
             if pending_threads:
                 await asyncio.wait(pending_threads, timeout=5.0)

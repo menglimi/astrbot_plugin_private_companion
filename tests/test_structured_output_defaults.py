@@ -104,15 +104,15 @@ class StagingOutputDefaultTests(StagingFixture, unittest.IsolatedAsyncioTestCase
         profiles = session.application.router.profiles
         self.assertLessEqual(set(profiles), set(THINKING_MARGIN))
         expected = {
-            "role.expression.learn": 30000,
-            "role.self_review": 30000,
-            "memory.reflect": 30000,
-            "content.authoring.draft": 30000,
-            "role.expression.review": 30000,
-            "role.state.maintain": 30000,
-            "proactive.compose": 30000,
-            "calendar.plan": 30000,
-            "screen.interpretation": 30000,
+            "role.expression.learn": 16384,
+            "role.self_review": 16384,
+            "memory.reflect": 16384,
+            "content.authoring.draft": 16384,
+            "role.expression.review": 8192,
+            "role.state.maintain": 8192,
+            "proactive.compose": 8192,
+            "calendar.plan": 8192,
+            "screen.interpretation": 8192,
             "conversation.reply": 2048,
             "conversation.poke_reply": 4096,
             "proactive.judge": 2048,
@@ -125,7 +125,7 @@ class StagingOutputDefaultTests(StagingFixture, unittest.IsolatedAsyncioTestCase
         session = self.staging_with_global_budget()
         group = "model.role.expression.learn"
         field = self.snapshot_field(session, group)
-        self.assertEqual(field.value, 30000)
+        self.assertEqual(field.value, 16384)
         self.assertIsNone(field.source)
         self.assertFalse(field.explicit)
         self.assertIsNone(self.runtime.read_one(
@@ -139,7 +139,7 @@ class StagingOutputDefaultTests(StagingFixture, unittest.IsolatedAsyncioTestCase
         field = self.snapshot_field(session, group)
         self.assertEqual(field.value, 4096)
         self.assertTrue(field.explicit)
-        self.assertEqual(session.application.router.profiles[group.removeprefix("model.")].max_output_tokens, 30000)
+        self.assertEqual(session.application.router.profiles[group.removeprefix("model.")].max_output_tokens, 16384)
 
 
 class StagingRegistrationTests(StagingFixture, unittest.IsolatedAsyncioTestCase):

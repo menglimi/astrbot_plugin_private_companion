@@ -27,7 +27,7 @@ class RoleTimelineHostTests(HostFixture, unittest.IsolatedAsyncioTestCase):
             reading=RoleReadingReceipt(reading.source, reading.input_hash, len("一篇关于水彩构图的阅读材料。"), 0, 3, NOW)))
         async def respond(envelope):
             actions = {tool.action for tool in envelope.tools}
-            self.assertTrue({"role.timeline.query", "role.growth.list", "memory.query", "memo.create"}.issubset(actions))
+            self.assertTrue({"role.timeline.query", "role.growth.list", "memory.query", "agenda.memo"}.issubset(actions))
             if not envelope.tool_history:
                 return requested(call("timeline", "role.timeline.query", kinds=["growth", "activity"]))
             item = json.loads(envelope.tool_history[0].result_json)["payload"]["items"][0]

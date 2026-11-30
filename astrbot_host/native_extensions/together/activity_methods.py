@@ -701,6 +701,9 @@ class TogetherActivityMethods:
             MemoryPushRecord,
             push_memory,
             push_memory_id,
+            resolve_push_user_name,
+            sanitize_memory_push_id,
+            sanitize_memory_push_name,
         )
 
         application = resolved.application if resolved is not None else None
@@ -713,34 +716,63 @@ class TogetherActivityMethods:
         native_scope_id = room.user_id
         bot_id = ''
         bot_account_id = ''
+        persona_id = ''
         if context is not None:
             platform = str(getattr(context.scope, 'platform', '') or '')
             raw_session_id = str(getattr(context.scope, 'session_id', '') or room.user_id)
             native_scope_id = str(getattr(context.scope, 'native_scope_id', '') or room.user_id)
             bot_id = str(getattr(context.scope, 'bot_id', '') or '')
             bot_account_id = str(getattr(context.scope, 'account_id', '') or '')
+            if room.native_v2 is not None:
+                persona_id = sanitize_memory_push_id(getattr(room.native_v2, 'persona_id', ''), limit=96)
         elif room.native_v2 is not None:
             platform = str(room.native_v2.platform or '')
             raw_session_id = str(room.native_v2.session_id or room.user_id)
             bot_id = str(room.native_v2.bot_id or '')
             bot_account_id = str(room.native_v2.account_id or '')
+            persona_id = sanitize_memory_push_id(getattr(room.native_v2, 'persona_id', ''), limit=96)
         else:
             platform_ids = self._astrbot_conversation_platform_ids()
             platform = platform_ids[0] if platform_ids else ''
+            persona_id = sanitize_memory_push_id(getattr(self, 'persona_id', ''), limit=96)
+        if persona_id == '[%None]':
+            persona_id = ''
         session_id = canonical_private_session_id(platform, raw_session_id, native_scope_id) or raw_session_id
         bot_name = ''
         room_bot_name = getattr(self, '_room_bot_name', None)
         if callable(room_bot_name):
             try:
-                bot_name = _single_line(room_bot_name(room), 60)
+                bot_name = sanitize_memory_push_name(_single_line(room_bot_name(room), 60))
             except Exception:
                 bot_name = ''
+        user_name = ''
+        if application is not None and context is not None:
+            user_name = resolve_push_user_name(getattr(application, 'runtime', None), context, at=now)
+        if not user_name:
+            user_name = sanitize_memory_push_name(_single_line(getattr(room, 'user_name', '') or '', 80))
         memory_type = {'watch': 'shared_watch', 'call': 'shared_call'}.get(room.mode, 'shared_experience')
         memory_id = (
             push_memory_id(PUSH_SHARED_EXPERIENCE, 'together_room', room.room_id)
             if epoch <= 0
             else push_memory_id(PUSH_SHARED_EXPERIENCE, 'together_room', room.room_id, f'epoch:{epoch}')
         )
+        metadata_items = [
+            ('source', 'together_room'),
+            ('visibility', 'private_owner'),
+            ('room_id', room.room_id),
+            ('watch_epoch', epoch),
+            ('mode', room.mode),
+            ('memory_type', memory_type),
+            ('user_id', room.user_id),
+            ('bot_id', bot_id),
+            ('bot_name', bot_name),
+            ('owner_bot_id', bot_account_id or bot_id),
+            ('visual_digest_count', len(getattr(room, 'visual_digest_ring', ()) or ())),
+        ]
+        if user_name:
+            metadata_items.append(('user_name', user_name))
+        if persona_id:
+            metadata_items.append(('persona_id', persona_id))
         record = MemoryPushRecord(
             memory_id=memory_id,
             content=summary,
@@ -751,19 +783,7 @@ class TogetherActivityMethods:
             occurred_at=now.isoformat(),
             tags=('shared_experience', room.mode, 'together_room'),
             visibility='private_owner',
-            metadata=(
-                ('source', 'together_room'),
-                ('visibility', 'private_owner'),
-                ('room_id', room.room_id),
-                ('watch_epoch', epoch),
-                ('mode', room.mode),
-                ('memory_type', memory_type),
-                ('user_id', room.user_id),
-                ('bot_id', bot_id),
-                ('bot_name', bot_name),
-                ('owner_bot_id', bot_account_id or bot_id),
-                ('visual_digest_count', len(getattr(room, 'visual_digest_ring', ()) or ())),
-            ),
+            metadata=tuple(metadata_items),
             confidence=0.9,
             importance=0.72,
             context=context,

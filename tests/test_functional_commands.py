@@ -129,8 +129,9 @@ class FunctionalCommandParsingTests(unittest.TestCase):
 
     def test_open_loop_delete_uses_the_memo_tools(self):
         instruction = command_instruction(parse_functional_command("陪伴 删除话头 午饭", channel="private"))
-        self.assertIn("companion_v2_memo_list", instruction)
-        self.assertIn("companion_v2_memo_delete", instruction)
+        self.assertIn("companion_v2_agenda_memo", instruction)
+        self.assertIn("action=list", instruction)
+        self.assertIn("action=delete", instruction)
         self.assertIn("expected_revision", instruction)
 
     def test_repair_confirmation_is_an_exact_private_command(self):
@@ -248,13 +249,19 @@ class FunctionalCommandInjectionTests(unittest.TestCase):
         with patch("astrbot_host.event_routing.competing_command_handler", return_value=None):
             command = inject_functional_command_instruction(event, request, channel="private")
         self.assertEqual(command.intent, "status")
-        self.assertIn("functional_command:start", request.system_prompt)
+        # Functional command guidance rides in temporary turn context so the
+        # cached system prompt stays byte-identical across ordinary and command turns.
+        self.assertEqual(request.system_prompt, "role")
+        texts = [getattr(part, "text", "") for part in request.extra_user_content_parts]
+        self.assertTrue(any("<companion_v2_native_functional_command>" in text for text in texts))
+        self.assertTrue(all(getattr(part, "_no_save", False) for part in request.extra_user_content_parts))
 
-        request.system_prompt = "role"
         with patch("astrbot_host.event_routing.competing_command_handler", return_value=object()):
             command = inject_functional_command_instruction(event, request, channel="private")
         self.assertIsNone(command)
-        self.assertNotIn("functional_command:start", request.system_prompt)
+        self.assertEqual(request.system_prompt, "role")
+        texts = [getattr(part, "text", "") for part in request.extra_user_content_parts]
+        self.assertFalse(any("<companion_v2_native_functional_command>" in text for text in texts))
 
 
 if __name__ == "__main__":

@@ -510,29 +510,49 @@ def _prepare_audio_bytes(audio, *, max_bytes=None, compress_threshold=None):
     return audio
 
 
+_ONE_SHOT_TTS_TEMP_PREFIXES = ("fishaudio_tts_api_",)
+
+
+def _is_one_shot_tts_temp_file(path: Path, temp_root: Path) -> bool:
+    """Return True only for disposable per-call TTS outputs inside AstrBot's temp dir."""
+    if path.parent != temp_root:
+        return False
+    name = path.name.lower()
+    return any(name.startswith(prefix) for prefix in _ONE_SHOT_TTS_TEMP_PREFIXES)
+
+
 def _read_audio(path_value, *, allow_data=False):
     if not isinstance(path_value, (str, Path)) or not str(path_value):
         return None
     path = Path(path_value).resolve(strict=True)
-    roots = [Path(get_astrbot_temp_path()).resolve()]
+    temp_root = Path(get_astrbot_temp_path()).resolve()
+    roots = [temp_root]
     if allow_data:
         roots.append(Path(get_astrbot_data_path()).resolve())
     if not any(path.is_relative_to(root) for root in roots) or not path.is_file():
         return None
-    with path.open("rb") as stream:
-        audio = stream.read(MAX_RAW_AUDIO_BYTES + 1)
-    if not audio:
-        return None
-    if len(audio) > MAX_RAW_AUDIO_BYTES:
-        logger.warning(
-            "[CompanionV2] 语音原始文件超过读取上限 actual_bytes=>%d max_raw_bytes=%d path=%s",
-            MAX_RAW_AUDIO_BYTES, MAX_RAW_AUDIO_BYTES, path.name,
-        )
-        raise VoiceAudioTooLargeError(
-            len(audio), MAX_RAW_AUDIO_BYTES, audio_format=_audio_format_label(audio),
-            detail="raw_file_exceeds_read_limit",
-        )
-    return _prepare_audio_bytes(audio)
+    cleanup_temp = _is_one_shot_tts_temp_file(path, temp_root)
+    try:
+        with path.open("rb") as stream:
+            audio = stream.read(MAX_RAW_AUDIO_BYTES + 1)
+        if not audio:
+            return None
+        if len(audio) > MAX_RAW_AUDIO_BYTES:
+            logger.warning(
+                "[CompanionV2] 语音原始文件超过读取上限 actual_bytes=>%d max_raw_bytes=%d path=%s",
+                MAX_RAW_AUDIO_BYTES, MAX_RAW_AUDIO_BYTES, path.name,
+            )
+            raise VoiceAudioTooLargeError(
+                len(audio), MAX_RAW_AUDIO_BYTES, audio_format=_audio_format_label(audio),
+                detail="raw_file_exceeds_read_limit",
+            )
+        return _prepare_audio_bytes(audio)
+    finally:
+        if cleanup_temp:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("[CompanionV2] 清理一次性 TTS 临时文件失败 path=%s", path.name, exc_info=True)
 
 
 def _configured_tts_provider(context, provider_id):

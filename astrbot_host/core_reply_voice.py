@@ -52,6 +52,86 @@ _SINGSING_INSTRUCTION = (
 )
 
 
+_LANGUAGE_LABELS = {"zh": "中文", "ja": "日语", "en": "英语"}
+_PRIMARY_MENTION_NOTE = "主要用户的已认证账号在本轮原生消息中被提及，且正文命中定向语音词。"
+
+
+def static_voice_reply_policy(prepared):
+    """Window-level voice policy for the cached system prompt.
+
+    Keying the static voice protocol on ``configured_voice_reply_policy`` keeps
+    ``sys_hash`` invariant across voice-eligible and cooldown/untriggered turns.
+    Falls back to ``voice_reply_policy`` when a caller only supplies the active
+    policy.
+    """
+    if not isinstance(prepared, Mapping):
+        return None
+    if "configured_voice_reply_policy" in prepared:
+        return prepared.get("configured_voice_reply_policy")
+    return prepared.get("voice_reply_policy")
+
+
+def static_voice_provider_instruction(prepared):
+    """Window-level TTS performance guidance paired with ``static_voice_reply_policy``."""
+    if not isinstance(prepared, Mapping):
+        return ""
+    if "configured_voice_provider_instruction" in prepared:
+        return str(prepared.get("configured_voice_provider_instruction") or "")
+    return str(prepared.get("voice_provider_instruction") or "")
+
+
+def static_voice_singsing_enabled(prepared):
+    """Window-level singing capability paired with ``static_voice_reply_policy``."""
+    if not isinstance(prepared, Mapping):
+        return False
+    if "configured_voice_singsing_enabled" in prepared:
+        return bool(prepared.get("configured_voice_singsing_enabled"))
+    return bool(prepared.get("voice_singsing_enabled"))
+
+
+def voice_turn_note(prepared):
+    """Per-turn voice eligibility and overrides carried in the uncached user tail."""
+    static_policy = static_voice_reply_policy(prepared)
+    if not isinstance(static_policy, VoiceReplyPolicy):
+        return ""
+    active_policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
+    if not isinstance(active_policy, VoiceReplyPolicy):
+        return ("本轮不使用语音回复：不要输出 <pc_tts> 或任何语音标签，"
+                "按普通可见文字回复，不要向用户解释这条规则。")
+    notes = []
+    if active_policy.uses_model_tags:
+        if active_policy.trigger_mode == "always":
+            notes.append("本轮语音可用：请按系统语音规则输出语音标签。")
+        elif active_policy.trigger_mode == "request":
+            notes.append("本轮已命中语音请求：请按系统语音规则输出语音标签。")
+        else:
+            notes.append("本轮语音可用：可按语境自主决定是否输出语音标签。")
+    if active_policy.language != static_policy.language:
+        label = _LANGUAGE_LABELS.get(active_policy.language, active_policy.language)
+        detail = f"本轮用户指定语种为{label}：语音标签内请改用自然{label}表达。"
+        if active_policy.language == "zh":
+            detail += "用户要求中文时标签内直接写中文，不再另附译文。"
+        notes.append(detail)
+    if active_policy.delivery_mode != static_policy.delivery_mode and active_policy.delivery_mode == "voice_only":
+        notes.append("本轮为仅语音发送：请把全部口语正文放进语音标签内，标签外不重复普通文字。")
+    if bool(isinstance(prepared, Mapping) and prepared.get("voice_primary_mention")):
+        notes.append(_PRIMARY_MENTION_NOTE)
+        mention_extra = static_policy.primary_mention_prompt.strip()
+        if mention_extra:
+            notes.append(mention_extra)
+    else:
+        active_extra = active_policy.extra_prompt.strip()
+        static_extra = static_policy.extra_prompt.strip()
+        if active_extra and active_extra != static_extra:
+            notes.append(active_extra)
+    if static_voice_singsing_enabled(prepared):
+        if bool(isinstance(prepared, Mapping) and prepared.get("voice_singsing_enabled")):
+            notes.append('本轮支持按语境使用唱歌样式（style="sing"）。')
+        else:
+            notes.append('本轮不使用唱歌样式（不要使用 style="sing"）。')
+    return "\n".join(notes)
+
+
 def voice_prompt_instruction(policy, provider_instruction="", rules_override="", *, singsing=False):
     if not isinstance(policy, VoiceReplyPolicy):
         return ""
@@ -63,6 +143,19 @@ def voice_prompt_instruction(policy, provider_instruction="", rules_override="",
                            if singsing and policy.uses_model_tags and policy.direction_mode != "off" else "")
     return "\n".join(part for part in (capability_instruction(policy), rules, provider_instruction,
                                       singing_instruction) if part)
+
+
+def _cleanup_voice_policy(prepared):
+    """Return active voice policy, or configured model-tag policy for non-voice turn cleanup."""
+    if not isinstance(prepared, Mapping):
+        return None
+    active = prepared.get("voice_reply_policy")
+    if isinstance(active, VoiceReplyPolicy):
+        return active
+    configured = prepared.get("configured_voice_reply_policy")
+    if isinstance(configured, VoiceReplyPolicy) and configured.uses_model_tags:
+        return configured
+    return None
 
 
 def observe_core_voice_response(event, response, *, final=True):
@@ -77,19 +170,24 @@ def observe_core_voice_response(event, response, *, final=True):
     core["_voice_observed_response"] = response
     prepared = core.get("prepared")
     policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
-    singsing = bool(isinstance(prepared, Mapping) and prepared.get("voice_singsing_enabled"))
+    cleanup_policy = _cleanup_voice_policy(prepared)
+    singsing = bool(isinstance(prepared, Mapping) and (
+        prepared.get("voice_singsing_enabled") or prepared.get("configured_voice_singsing_enabled")
+    ))
     result_chain = getattr(response, "result_chain", None)
     chain = getattr(result_chain, "chain", None)
     if isinstance(chain, list):
         text = _plain_text(result_chain)
-        visible, spans, cleaned = _clean_plain_runs(result_chain, policy, unwrap_calls=False, singsing=singsing)
+        visible, spans, cleaned = _clean_plain_runs(result_chain, cleanup_policy, unwrap_calls=False, singsing=singsing)
         if visible != text:
             chain[:] = cleaned.chain
     else:
         text = getattr(response, "completion_text", "") or ""
-        visible, spans = separate_spoken(text, policy, singsing=singsing)
+        visible, spans = separate_spoken(text, cleanup_policy, singsing=singsing)
         if visible != text:
             response.completion_text = visible
+    if not isinstance(policy, VoiceReplyPolicy):
+        spans = ()
     core["_voice_checked_code_reply"] = visible if any(is_code for is_code, _ in markdown_code_runs(visible)) else ""
     repaired = core.pop("_voice_repaired_response", None)
     if repaired is not None and repaired["response"] is response:
@@ -109,16 +207,59 @@ def observe_core_voice_response(event, response, *, final=True):
                     core["_voice_response_diagnostics"]["reason"])
 
 
+def clean_core_voice_response_text(event, response):
+    """Run post-voice exact-dedup safety net while keeping authored voice span offsets aligned."""
+    if (response is None or getattr(response, "role", None) != "assistant"
+            or getattr(response, "is_chunk", False)):
+        return 0
+    from .core_reply_cleanup import clean_reply_text
+
+    text = getattr(response, "completion_text", "") or ""
+    cleaned, removed = clean_reply_text(text)
+    if not removed:
+        return 0
+    response.completion_text = cleaned
+    for part in getattr(getattr(response, "result_chain", None), "chain", ()) or ():
+        if type(getattr(part, "text", None)) is str:
+            part.text, _ = clean_reply_text(part.text)
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    authored = core.get("_voice_authored") if isinstance(core, dict) else None
+    if isinstance(authored, dict) and authored.get("visible") == text:
+        old_len = len(text)
+        new_len = len(cleaned)
+        remapped, seen = [], set()
+        for offset, speech in authored.get("spans", ()):
+            if new_len <= 0:
+                continue
+            if offset >= new_len:
+                delta = old_len - new_len
+                mapped = offset - delta if delta > 0 and offset >= delta else 0
+                mapped = max(0, min(mapped, new_len - 1))
+            else:
+                mapped = offset
+            key = (mapped, speech)
+            if key not in seen:
+                seen.add(key)
+                remapped.append((mapped, speech))
+        authored["visible"] = cleaned
+        authored["spans"] = tuple(remapped)
+    return removed
+
+
 def capture_core_voice_message(event, message):
     """Consume native tool speech before text cleanup or segmentation."""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     prepared = core.get("prepared") if isinstance(core, dict) else None
     policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
+    cleanup_policy = _cleanup_voice_policy(prepared)
     source = _plain_text(message)
-    if not isinstance(policy, VoiceReplyPolicy) or _already_checked_code(core, source):
+    if not isinstance(cleanup_policy, VoiceReplyPolicy) or _already_checked_code(core, source):
         return message
-    visible, spans, cleaned = _clean_plain_runs(message, policy, singsing=bool(prepared.get("voice_singsing_enabled")))
-    if spans:
+    singsing = bool(isinstance(prepared, Mapping) and (
+        prepared.get("voice_singsing_enabled") or prepared.get("configured_voice_singsing_enabled")
+    ))
+    visible, spans, cleaned = _clean_plain_runs(message, cleanup_policy, singsing=singsing)
+    if spans and isinstance(policy, VoiceReplyPolicy):
         core["_voice_authored"] = {"visible": visible, "spans": spans, "cursor": 0, "used": set()}
         return cleaned
     if visible == source:
@@ -209,14 +350,24 @@ def _captured_speech(core, visible):
     selected = []
     for index, (position, speech) in enumerate(authored["spans"]):
         displayed = visible_speech(speech)
+        lang = getattr(speech, "lang", "")
         if authored["visible"].startswith(displayed, position):
             left, right = max(start, position), min(end, position + len(displayed))
             if right > left:
-                selected.append(slice_speech(speech, left - position, right - position))
+                piece = slice_speech(speech, left - position, right - position)
+                if lang:
+                    from companion_v2.conversation.voice_reply import AuthoredSpeech
+                    piece = AuthoredSpeech(piece, lang=lang)
+                selected.append(piece)
         elif index not in authored["used"] and start <= position < end:
             selected.append(speech)
             authored["used"].add(index)
-    return "\n".join(selected)
+    joined = "\n".join(selected)
+    langs = {getattr(item, "lang", "") for item in selected if getattr(item, "lang", "")}
+    if len(langs) == 1 and joined:
+        from companion_v2.conversation.voice_reply import AuthoredSpeech
+        return AuthoredSpeech(joined, lang=next(iter(langs)))
+    return joined
 
 
 def _plain_text(message):
@@ -373,7 +524,13 @@ def _extract_segment_speech(core, message, policy, *, singsing, whole=False, pre
     voice_source = getattr(message, "_companion_v2_voice_source", source if checked_code else visible)
     captured_speech = _captured_speech(core, voice_source) if not spans else ""
     candidates = speech_candidates(visible, (visible,), spans, policy)
-    segment_speech = captured_speech or (candidates[0].strip() if candidates else "")
+    first_candidate = candidates[0] if candidates else ""
+    first_stripped = first_candidate.strip() if first_candidate else ""
+    first_lang = getattr(first_candidate, "lang", "")
+    if first_lang and first_stripped:
+        from companion_v2.conversation.voice_reply import AuthoredSpeech
+        first_stripped = AuthoredSpeech(first_stripped, lang=first_lang)
+    segment_speech = captured_speech or first_stripped
     fallback_plain = False
     if not segment_speech:
         fallback = _voice_only_plain_fallback_speech(

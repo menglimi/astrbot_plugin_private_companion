@@ -28,6 +28,8 @@ class ReplyWebAPI:
         return [(PREFIX, self.status, ["GET"], "Read reply settings and recent diagnostics"),
                 (PREFIX + "/preview", self.preview, ["POST"], "Preview reply segmentation without model access"),
                 (PREFIX + "/configure", self.configure, ["POST"], "Save reply settings for subsequent turns"),
+                (PREFIX + "/reset-window", self.reset_window, ["POST"],
+                 "Reset window-layer reply overrides to inherit role defaults"),
                 (PREFIX + "/expression", self.expression, ["GET"], "Read the expression-learning bounds"),
                 (PREFIX + "/expression/configure", self.expression_configure, ["POST"],
                  "Save the expression-learning bounds"),
@@ -81,7 +83,7 @@ class ReplyWebAPI:
         return session, runtime, controller.now()
 
     def _attach_status_capabilities(self, session, observed_at, result, action):
-        if result.is_success and action in ("status", "configure"):
+        if result.is_success and action in ("status", "configure", "reset_window"):
             status = result.value if action == "status" else result.value["status"]
             status["tts"] = self._tts_catalog()
             # 附件解析器与视频工具是否装好，直接随设置一起下发，理解页不用另开接口。
@@ -108,18 +110,41 @@ class ReplyWebAPI:
                 }
         return result
 
+    @staticmethod
+    def _layer_query(query, *, allow_layer):
+        keys = set(query.keys()) if query else set()
+        if not allow_layer:
+            if keys:
+                raise TaskError("reply_request_invalid", "reply routes do not accept target overrides")
+            return ConfigLayer.ROLE, False
+        if keys - {"layer"}:
+            raise TaskError("reply_request_invalid", "reply routes do not accept target overrides")
+        if "layer" not in keys:
+            return ConfigLayer.ROLE, False
+        getlist = getattr(query, "getlist", None)
+        if callable(getlist):
+            values = getlist("layer")
+            if len(values) != 1:
+                raise TaskError("reply_request_invalid", "select role defaults or this conversation window")
+            raw_layer = values[0]
+        else:
+            raw_layer = query.get("layer")
+        if raw_layer not in ("role", "window"):
+            raise TaskError("reply_request_invalid", "select role defaults or this conversation window")
+        return ConfigLayer(raw_layer), True
+
     async def _run(self, action):
         from .web_api import outcome_response
         try:
             username = request.username
             if type(username) is not str or not username.strip() or username.startswith("api_key:"):
                 raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
-            if request.query:
-                raise TaskError("reply_request_invalid", "reply routes do not accept target overrides")
+            allow_layer = action in ("status", "preview", "configure", "reset_window")
+            layer, query_explicit = self._layer_query(request.query, allow_layer=allow_layer)
             data = None
             if action not in ("status", "expression"):
                 raw = await request.body()
-                if len(raw) > 300000:
+                if len(raw) > (16384 if action == "reset_window" else 300000):
                     raise ValueError("reply request is too large")
                 def unique(pairs):
                     result = {}
@@ -131,15 +156,29 @@ class ReplyWebAPI:
                 def finite(value):
                     raise ValueError("nonfinite value")
                 data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=finite)
-                expected = {"settings", "text"} if action == "preview" else {"operation_key", "edit_token", "changes"}
-                optional = {"image_count"} if action == "preview" else {"reset_to_inherit"} if action == "configure" else set()
+                if action == "preview":
+                    expected, optional = {"settings", "text"}, {"image_count"}
+                elif action == "configure":
+                    expected, optional = {"operation_key", "edit_token", "changes"}, {"reset_to_inherit", "layer"}
+                elif action == "reset_window":
+                    expected, optional = {"operation_key"}, {"fields", "edit_token", "layer"}
+                else:
+                    expected, optional = {"operation_key", "edit_token", "changes"}, set()
                 if (type(data) is not dict or not expected <= set(data)
                         or set(data) - expected - optional):
                     raise ValueError("unexpected or missing reply fields")
+                if "layer" in data:
+                    raw_body_layer = data.pop("layer")
+                    if raw_body_layer not in ("role", "window"):
+                        raise TaskError("reply_request_invalid", "select role defaults or this conversation window")
+                    body_layer = ConfigLayer(raw_body_layer)
+                    if query_explicit and body_layer is not layer:
+                        raise TaskError("reply_request_invalid", "conflicting configuration layer selection")
+                    layer = body_layer
 
             def execute(session, runtime, observed_at):
                 operator = dashboard_operator(runtime, username, at=observed_at)
-                manager = ReplyManagement(session.application, session.profile.target, layer=ConfigLayer.ROLE)
+                manager = ReplyManagement(session.application, session.profile.target, layer=layer)
                 if action == "status":
                     result = manager.status(operator)
                 elif action == "preview":
@@ -148,6 +187,8 @@ class ReplyWebAPI:
                     result = manager.expression_status(operator)
                 elif action == "expression_configure":
                     result = manager.expression_configure(operator, data)
+                elif action == "reset_window":
+                    result = manager.reset_window_overrides(operator, data)
                 else:
                     result = manager.configure(operator, data)
                 return self._attach_status_capabilities(session, observed_at, result, action)
@@ -174,6 +215,9 @@ class ReplyWebAPI:
 
     async def configure(self):
         return await self._run("configure")
+
+    async def reset_window(self):
+        return await self._run("reset_window")
 
     async def expression(self):
         return await self._run("expression")

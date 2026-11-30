@@ -55,6 +55,7 @@ class NewsItem:
     summary: str
     published_at: datetime | None
     category: str = ""
+    full_text: str = ""
 
 
 def _text(value: object, field: str, *, optional: bool = False) -> str:
@@ -192,7 +193,9 @@ def _news_row(raw: object, default_source: str) -> tuple[NewsItem, str, str]:
     elif isinstance(category_value, (list, tuple)):
         category_value = next((value for value in category_value if type(value) is str and value.strip()), "")
     category = " ".join(category_value.split())[:48] if type(category_value) is str else ""
-    item = NewsItem(source, identifier, title, url, summary, published, category)
+    raw_full = raw.get("full_text", raw.get("body", raw.get("content", "")))
+    full_text = raw_full.strip()[:12000] if type(raw_full) is str else ""
+    item = NewsItem(source, identifier, title, url, summary, published, category, full_text)
     source_key = source.casefold()
     url_key = canonical
     fallback = _fold(title) + "|" + (published.date().isoformat() if published else source_key)

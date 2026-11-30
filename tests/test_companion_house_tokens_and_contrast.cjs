@@ -103,7 +103,7 @@ test("pages/陪伴小屋/*.css 不再存在未定义的语义/尺度/兼容 CSS 
   assert.doesNotMatch(readPage("migration-config-table.css"), /var\(--t-warn-soft\b|#fff4df|#946020/i);
   assert.doesNotMatch(readPage("weather-source.css"), /var\(--font-mono\b/);
   assert.doesNotMatch(readPage("screen-access.js"), /var\(--fs-small\b/);
-  assert.doesNotMatch(readPage("styles.css"), /-\s*var\(--/);
+  assert.doesNotMatch(readPage("styles.css"), /(?:^|[:(,\s])-var\(--/);
   assert.doesNotMatch(readPage("styles.css"), /\.all-functions-error\{[^}]*var\(--danger\)/);
   assert.doesNotMatch(readPage("styles.css"), /#87521f/i);
 });

@@ -6,6 +6,7 @@ window.CompanionStateMaintenance = (() => {
   let selectedCycleView="plan";
   const modes={basic:"基础三阶段",six_phase:"六阶段"};
   const scheduleModes={continuous:"连续日程（HDSI）",orchestrated:"日程编排"};
+  const planningDensities={sparse:"简约留白（1–3 项）",balanced:"均衡日常（4–6 项）",full_day:"充实全天（6–10 项）"};
   const initialization={natural:"自然定位",unknown:"暂不定位",first_day:"从第 1 天开始"};
   const applicability={applicable:"指定当前周期日",not_applicable:"该角色不适用",unknown:"保持尚未确定",auto:"交回角色判断"};
   const discomfortChoices=Object.fromEntries(["痛经","头痛","腰酸","乏力","情绪低落","恶心"].map(value=>[value,value]));
@@ -37,6 +38,7 @@ window.CompanionStateMaintenance = (() => {
     humanized_state_intensity:{label:"状态表达强度",type:"number",min:0,max:100},
     schedule_simulation_mode:{label:"日程模式",type:"select",choices:scheduleModes},
     planning_enabled:{label:"启用自动规划",type:"boolean"},
+    planning_density:{label:"日程密度",type:"select",choices:planningDensities,help:"控制每日自动规划的充实程度（简约留白 / 均衡日常 / 充实全天）。"},
     planning_outfit_prompt_enabled:{label:"当日规划生成穿搭提示词",type:"boolean"},
     planning_timezone:{label:"规划时区",type:"text"},
     planning_horizon_days:{label:"长期规划范围（天）",type:"number",max:366},
@@ -83,12 +85,8 @@ window.CompanionStateMaintenance = (() => {
     typing_refresh_seconds:{label:"输入提示刷新间隔（秒）",type:"number",min:1,max:10},
     presence_enabled:{label:"启用 QQ 自定义短状态",type:"boolean"},
     ...Object.fromEntries(Object.entries(phases).map(([key,label])=>["cycle_"+key+"_days",{label:label+"天数",type:"number",max:30}])),
-    /* 六阶段的能量与提示词。能量是 -50–30 的偏移量（负值表示该阶段精力偏低），
-       提示词是角色在该阶段实际读到的表达引导，上限 512 字。
-       六个 _mood 氛围词刻意不接控件：默认「疲惫/轻快/敏感」这类词已够用，
-       接上只是多六个低价值输入框。但它们仍要声明**正确的上限 80**——
-       闭包检查会读它们，页面若按默认 2048 放行，值到后端才被拒，
-       整个周期设置会连带存不进去。*/
+    /* 六阶段的能量、氛围词与提示词。能量是 -50–30 的偏移量（负值表示该阶段精力偏低），
+       氛围词上限 80 字，提示词上限 512 字，三者均在「生理期参数 → 阶段表达」视图中渲染。*/
     ...Object.fromEntries(Object.entries(phases).flatMap(([key,label])=>[
       ["cycle_"+key+"_energy",{label:label+"精力偏移",type:"number",min:-50,max:30}],
       ["cycle_"+key+"_prompt",{label:label+"表达引导",type:"textarea",maxLength:512,
@@ -106,7 +104,7 @@ window.CompanionStateMaintenance = (() => {
     hunger:["hunger_enabled","hunger_expression_prompt"],
     weather:["planning_weather_enabled","planning_weather_location","planning_weather_max_age_minutes"],
     datetime:["planning_timezone"],
-    planning:["calendar_enabled","schedule_simulation_mode","planning_enabled","planning_outfit_prompt_enabled","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items","planning_annual_calendars","planning_prompt"],
+    planning:["calendar_enabled","schedule_simulation_mode","planning_enabled","planning_density","planning_outfit_prompt_enabled","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items","planning_annual_calendars","planning_prompt"],
     cycle:["cycle_enabled","cycle_mode","cycle_timezone","cycle_initialization","cycle_variation_enabled","cycle_discomfort_enabled",
       ...Object.keys(phases).map(key=>"cycle_"+key+"_days"),"cycle_expression_prompt","cycle_link_intensity","cycle_discomfort_chance","cycle_discomfort_types",
       ...Object.keys(phases).flatMap(key=>["cycle_"+key+"_energy","cycle_"+key+"_prompt","cycle_"+key+"_mood"])],
@@ -366,6 +364,7 @@ window.CompanionStateMaintenance = (() => {
     for(const name of fields(kind)){
       const field=definitions[name];let value=values[name];
       if(name==="maintenance_grant_scope"&&value===undefined)value="role";
+      if(name==="planning_density"&&value===undefined)value="sparse";
       if(name==="planning_weather_location"&&locationParts)value=weatherLocationValue(locationParts);
       if(field.type==="number"||field.type==="range")value=Number(value);
       if(field.type==="probability")value=Number(value);
@@ -416,7 +415,7 @@ window.CompanionStateMaintenance = (() => {
     return `<section class="state-config-group"><header><span class="state-config-index">${String(index).padStart(2,"0")}</span><div><h4>${title}</h4><p>${help}</p></div></header>${content}</section>`;
   }
   function configField(name,values,e,{help="",title=null,tile=false,slider=false,stepper=false,ariaLabel=""}={}) {
-    const spec=definitions[name],id="state-config-"+name,value=values[name],text=title||spec.label;
+    const spec=definitions[name],id="state-config-"+name,value=name==="planning_density"&&(values[name]===undefined||values[name]==="")?"sparse":values[name],text=title||spec.label;
     const base=`id="${id}" data-state-field="${name}"${ariaLabel?` aria-label="${e(ariaLabel)}"`:""}`;
     const copy=`<span class="state-config-copy"><span>${e(text)}</span>${help?`<small id="${id}-help">${e(help)}</small>`:""}</span>`;
     const described=help?` aria-describedby="${id}-help"`:"";
@@ -546,7 +545,7 @@ window.CompanionStateMaintenance = (() => {
           <fieldset class="state-planning-mode-options"><legend>选择一种模式</legend>${modeChoices}</fieldset>
           ${configField("planning_enabled",values,e,{help:"仅在「日程编排」模式下自动生成计划。"})}
           ${configField("planning_outfit_prompt_enabled",values,e,{help:"结合日程与天气，为本窗的聊天和自拍生成可复用的当天穿搭。"})}`)}
-        ${configGroup(2,"编排范围","这些参数决定计划覆盖的时间跨度与细化节奏。",`<div class="state-config-grid">${["planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items"].map(name=>configField(name,values,e,{tile:true})).join("")}</div>`)}
+        ${configGroup(2,"编排范围","这些参数决定计划覆盖的时间跨度、日程密度与细化节奏。",`<div class="state-config-grid">${["planning_density","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items"].map(name=>configField(name,values,e,{tile:true,help:name==="planning_density"?"控制每日自动规划的充实程度；简约留白沿用原有节奏，均衡与充实全天会生成更完整的日间时段。":""})).join("")}</div>`)}
         ${configGroup(3,"年度日历","按年份填写节假日、调休与节气；不填写时沿用默认日历。",annualCalendarFields(values,e))}
         ${configGroup(4,"生活偏好","为规划提供方向，角色仍可结合当下对话自行调整。",configField("planning_prompt",values,e,{help:"最多 4096 字，留空使用默认规划。自动规划需先启用角色日程并选择「日程编排」。"}))}
       </div>`;
@@ -611,7 +610,7 @@ window.CompanionStateMaintenance = (() => {
   }
   function planningSummary(status,e) {
     const settings=status.settings||{},planning=status.planning;
-    const supported=fields("planning").every(key=>validField(key,settings[key]));
+    const supported=fields("planning").every(key=>key==="planning_density"&&settings[key]===undefined?true:validField(key,settings[key]));
     const heading=`<header class="state-planning-panel-heading"><h3>日程运行情况</h3></header>`;
     if(!supported)return heading+`<p class="state-edit-help">自动规划设置暂未完整读到，请重新读取状态后再查看。</p>`;
     const enabled=typeof planning?.enabled==="boolean"?planning.enabled:settings.planning_enabled;
@@ -632,7 +631,7 @@ window.CompanionStateMaintenance = (() => {
     return heading+`<div class="state-planning-statusbar"><div><span class="state-planning-status-dot ${calendar&&continuous?"is-continuous":enabled&&calendar?"is-active":"is-paused"}"></span><div><small>当前运行</small><strong>${e(state)}</strong></div></div>
       <div class="state-planning-mode-label"><small>所选模式</small><strong>${e(scheduleModes[scheduleMode]||"暂不可用")}</strong></div></div>
       <dl class="state-maintenance-summary"><div><dt>角色日程</dt><dd>${calendar?"全局已启用 · 私聊安排彼此隔离":"全局关闭"}</dd></div>
-      <div><dt>安排节奏</dt><dd>${continuous?"结合已接受的计划回应；自动编排暂停":"每天安排 · 每周补充长期节点 · 提前 "+e(settings.planning_refine_minutes)+" 分钟细化"}</dd></div>
+      <div><dt>安排节奏</dt><dd>${continuous?"结合已接受的计划回应；自动编排暂停":"每天安排（"+e(planningDensities[settings.planning_density||"sparse"]||planningDensities.sparse)+"）· 每周补充长期节点 · 提前 "+e(settings.planning_refine_minutes)+" 分钟细化"}</dd></div>
       <div><dt>规划范围</dt><dd>${e(settings.planning_horizon_days)} 天 · 每次最多 ${e(settings.planning_max_items)} 项 · ${e(settings.planning_timezone)}</dd></div>
       <div><dt>天气参考</dt><dd>${settings.planning_weather_enabled?"已开启 · "+e(weatherLocationParts(settings.planning_weather_location).name||"地点待配置")+" · 沿用 "+e(settings.planning_weather_max_age_minutes)+" 分钟":"已关闭"}</dd></div>
       <div><dt>最近一次</dt><dd>${e(last)}${counts?` · ${e(counts)}`:""}</dd></div><div><dt>下次检查</dt><dd>${e(nextText)}</dd></div></dl>
@@ -727,16 +726,34 @@ window.CompanionStateMaintenance = (() => {
     ["online_status_enabled","启用 QQ 在线状态","按角色的模拟状态同步 QQ 在线／隐身（不自动切换离开或忙碌）。"],
     ["presence_priority","QQ 状态展示优先策略","选择角色模拟时段自定义短状态与在线状态的优先顺序，默认自定义短状态优先。"],
   ];
+  /* 全局搜索按专用分区优先去重：health_enabled / hunger_enabled / cycle_enabled / mood_enabled
+     同时出现在 home（及旧 maintenance 别名）与各自专题卡，planning_timezone 同时出现在 datetime
+     与 planning。优先落到专题卡，避免搜索结果出现 2–3 条同名重复开关。 */
+  const CANONICAL_SEARCH_KINDS=[
+    "health","hunger","cycle","mood","datetime","planning","weather","intensity","patrol","home",
+  ];
+  const SEARCH_FIELD_ALIASES={
+    planning_timezone:["规划时区","日程时区","小屋时区"],
+  };
   function searchEntries() {
-    const kinds=Object.keys(titles).filter(kind=>groups[kind]);
-    const entries=kinds.flatMap(kind=>(groups[kind]||[]).filter(name=>definitions[name]).map(field=>({
-      group:"role.state",groupTitle:"角色状态",field,
-      label:definitions[field].label||field,help:definitions[field].help||"",
-      section:kind,sectionTitle:titles[kind],sectionCount:kinds.length,
-    })));
+    const kinds=CANONICAL_SEARCH_KINDS.filter(kind=>titles[kind]&&groups[kind]);
+    const seen=new Set();
+    const entries=[];
+    for(const kind of kinds) {
+      for(const field of (groups[kind]||[])) {
+        if(!definitions[field]||seen.has(field))continue;
+        seen.add(field);
+        entries.push({
+          group:"role.state",groupTitle:"角色状态",field,
+          label:definitions[field].label||field,help:definitions[field].help||"",
+          aliases:SEARCH_FIELD_ALIASES[field]||[],
+          section:kind,sectionTitle:titles[kind],sectionCount:kinds.length+1,
+        });
+      }
+    }
     return entries.concat(presentationFields.map(([field,label,help])=>({
       group:"role.state",groupTitle:"角色状态",field,label,help,
-      section:"settings",sectionTitle:titles.settings,sectionCount:kinds.length,
+      section:"settings",sectionTitle:titles.settings,sectionCount:kinds.length+1,
     })));
   }
   return {fields,label,validField,normalized,weatherLocationParts,weatherLocationValue,toggleChecklist,applyAnnualInput,annualAction,snapshot,canAlign,alignment,form,summary,planningSummary,titles,homeFeatures,pendingText,phases,actionSummary,syncDurationPreview,selectPhase,selectCycleView,resetPhase,searchEntries};

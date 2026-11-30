@@ -639,7 +639,7 @@ class MultiHostSession:
             # 核心不反向导入宿主包。写入端口复用同一条发现路径：日记、梦境与主动
             # 消息完成后推给当前对外表达记忆的一方，失败不影响已完成的领域动作。
             memory_owner=memory_owner_provider(native_context),
-            memory_push=memory_push_provider(native_context),
+            memory_push=memory_push_provider(native_context, identity_resolver=self._memory_push_identity),
             weather_port=weather_port,
             weather_alert_port=weather_alert_port,
             balance_port=balance_port,
@@ -698,6 +698,56 @@ class MultiHostSession:
         return ScopeRef(self.runtime.installation_id, target.platform_id, ScopeKind.PRIVATE, target.participant_id,
                         target.bot_id, target.account_id, conversation_id, self.bridge.private_session_id(
                             self.bridge.accounts[(target.platform_id, target.account_id)], target.participant_id))
+
+    def _memory_push_identity(self, context):
+        """Resolve AstrBot persona, bot, and private user display identity for external memory pushes."""
+        from companion_v2.capabilities.memory_push import (
+            resolve_push_user_name,
+            sanitize_memory_push_id,
+            sanitize_memory_push_name,
+        )
+
+        scope = getattr(context, "scope", None)
+        role = getattr(getattr(context, "role_binding", None), "role", None)
+        role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
+        bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
+        account_id = sanitize_memory_push_id(getattr(scope, "account_id", None))
+        persona_id = ""
+        for projection in tuple(getattr(self.bridge, "personas", {}).values()):
+            proj_role = getattr(getattr(projection, "role", None), "subject_id", "")
+            proj_bot = getattr(projection, "bot_id", "")
+            candidate = sanitize_memory_push_id(getattr(projection, "persona_id", None), limit=96)
+            if proj_role == role_id and (not bot_id or proj_bot == bot_id) and candidate and candidate != "[%None]":
+                persona_id = candidate
+                break
+        if not persona_id:
+            for item in tuple(getattr(self.settings, "personas", ()) or ()):
+                candidate = sanitize_memory_push_id(getattr(item, "persona_id", None), limit=96)
+                if (getattr(item, "role_id", "") == role_id
+                        and (not bot_id or getattr(item, "bot_id", "") == bot_id)
+                        and candidate and candidate != "[%None]"):
+                    persona_id = candidate
+                    break
+        bot_name = (
+            sanitize_memory_push_name(persona_id)
+            if persona_id and persona_id.casefold() not in {"default", "[%none]"}
+            else ""
+        )
+        user_name = resolve_push_user_name(self.runtime, context, at=self.now())
+        info = {}
+        if account_id or bot_id:
+            info["owner_bot_id"] = account_id or bot_id
+        if bot_id:
+            info["bot_id"] = bot_id
+        if role_id:
+            info["role_id"] = role_id
+        if persona_id:
+            info["persona_id"] = persona_id
+        if bot_name:
+            info["bot_name"] = bot_name
+        if user_name:
+            info["user_name"] = user_name
+        return info
 
     def _wake_snapshot(self, context):
         """Read the Reality wake signals for this exact private target.
@@ -1451,6 +1501,8 @@ class MultiHostSession:
                 perception_options = None
                 perception_context, perception_instructions, perception_guidance = "", (), ""
                 perception_style = None
+                perception_policy = None
+                static_contract_features = None
                 native_contact_parts = ()
                 context_materials, preparation_steps = (), ()
                 try:
@@ -1498,6 +1550,8 @@ class MultiHostSession:
                         perception_instructions = getattr(prompt, "perception_instructions", ())
                         perception_guidance = getattr(prompt, "perception_guidance", "")
                         perception_style = getattr(prompt, "perception_style", None)
+                        perception_policy = getattr(prompt, "perception_policy", None)
+                        static_contract_features = getattr(prompt, "static_contract_features", None)
                         native_contact_parts = getattr(prompt, "native_contact_parts", ())
                         preparation_steps = ({"name": "context_build", "state": "returned",
                             "started_at": stamp(build_started_at), "finished_at": stamp(self.now()),
@@ -1516,6 +1570,8 @@ class MultiHostSession:
                         logger.warning("[CompanionV2] 表情回复准备降级 error_type=%s", type(error).__name__)
                 voice_policy, configured_voice_policy = None, None
                 singsing_enabled = False
+                configured_singsing_enabled = False
+                voice_primary_mention = False
                 is_group_repeat = group_admission and group_admission.get("reason") == "repeat"
                 if not is_group_repeat:
                     from companion_v2.conversation.voice_reply import eligible, voice_policy_for_turn
@@ -1531,6 +1587,14 @@ class MultiHostSession:
                         admin_override = admin_voice_override(
                             configured_voice_policy, captured.text,
                             tts_provider_catalog(self.bridge.context))
+                    if configured_voice_policy is not None and (
+                            getattr(self.settings.common, "voice_singsing_enabled", False)
+                            and configured_voice_policy.uses_model_tags
+                            and configured_voice_policy.direction_mode != "off"):
+                        configured_singsing_enabled = await singsing_route_available(
+                            self.bridge.context, event.unified_msg_origin,
+                            configured_voice_policy.provider_for_language(channel),
+                            config_umo=singsing_config_origin(event))
                     if admin_override is not None:
                         configured_voice_policy = configured_voice_policy or admin_override
                         voice_policy = admin_override
@@ -1545,11 +1609,16 @@ class MultiHostSession:
                         if allow_singing and (voice_eligible or eligible(
                                 candidate, input_text=captured.text, kind=channel, batch_id=turn_id,
                                 primary_mention=primary_mention, allow_singing=True)):
-                            singsing_enabled = await singsing_route_available(
-                                self.bridge.context, event.unified_msg_origin,
-                                candidate.provider_for_language(channel), config_umo=singsing_config_origin(event))
+                            if (candidate.provider_for_language(channel)
+                                    == configured_voice_policy.provider_for_language(channel)):
+                                singsing_enabled = configured_singsing_enabled
+                            else:
+                                singsing_enabled = await singsing_route_available(
+                                    self.bridge.context, event.unified_msg_origin,
+                                    candidate.provider_for_language(channel), config_umo=singsing_config_origin(event))
                         if voice_eligible or singsing_enabled:
                             if primary_mention:
+                                voice_primary_mention = True
                                 mention_prompt = "主要用户的已认证账号在本轮原生消息中被提及，且正文命中定向语音词。"
                                 extra_prompt = "\n".join(part for part in (
                                     candidate.extra_prompt.strip(), mention_prompt,
@@ -1560,6 +1629,13 @@ class MultiHostSession:
                             voice_policy = candidate
                 from .fish_audio import provider_direction
                 voice_direction = await provider_direction(self.bridge.context, voice_policy, event.unified_msg_origin, channel)
+                if configured_voice_policy is None:
+                    configured_voice_direction = ""
+                elif voice_policy == configured_voice_policy:
+                    configured_voice_direction = voice_direction
+                else:
+                    configured_voice_direction = await provider_direction(
+                        self.bridge.context, configured_voice_policy, event.unified_msg_origin, channel)
                 source_future = None
                 if self.core_reply_observations is not None:
                     try:
@@ -1592,6 +1668,8 @@ class MultiHostSession:
                     "perception_instructions": perception_instructions,
                     "perception_guidance": perception_guidance,
                     "perception_style": perception_style,
+                    "perception_policy": perception_policy,
+                    "static_contract_features": static_contract_features,
                     "context_materials": context_materials,
                     "preparation_steps": preparation_steps,
                     "expression_signal_ids": expression_signal_ids,
@@ -1610,6 +1688,9 @@ class MultiHostSession:
                     "voice_reply_policy": voice_policy,
                     "voice_singsing_enabled": singsing_enabled,
                     "configured_voice_reply_policy": configured_voice_policy,
+                    "configured_voice_singsing_enabled": configured_singsing_enabled,
+                    "configured_voice_provider_instruction": configured_voice_direction,
+                    "voice_primary_mention": voice_primary_mention,
                     "voice_provider_instruction": voice_direction,
                     "reaction_reply_enabled": reaction_reply_enabled,
                 })

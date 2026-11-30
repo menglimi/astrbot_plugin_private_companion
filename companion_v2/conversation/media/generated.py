@@ -54,6 +54,8 @@ class GeneratedAlbumImage:
     descriptor: ImageDescriptor
     content: bytes = field(repr=False)
     parent: SourceRef | None = field(default=None, repr=False)
+    origin_kind: str = "private"
+    origin_scope_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,7 @@ class GeneratedImages:
     def __init__(self, messages):
         self.messages, self.runtime = messages, messages.runtime
         self.read_qzone_life_image = None
+        self.read_qzone_life_image_prompt = None
 
     @staticmethod
     def reference(row, context):
@@ -197,28 +200,54 @@ class GeneratedImages:
         return planner.prepare(material, resolved=context.actor, capability=capability, observed_at=at,
                                authorizer=authorizer, role_owner=material.role_owner)
 
-    def album_page(self, context, at, *, limit=24, cursor=None):
+    def album_page(self, context, at, *, limit=24, cursor=None, include_groups=False,
+                   origin_kind=None, origin_scope_id=None):
         """Read accepted Image output as a role-scoped, non-owning album projection."""
         if type(limit) is not int or isinstance(limit, bool) or not 1 <= limit <= ALBUM_MAX_LIMIT:
             raise TaskError("generated_album_limit_invalid", "the album page size is outside its bounds")
         before = self._album_cursor(cursor)
         self.messages.authorize(context, at)
-        parameters = [context.key]
-        where = ["b.origin_key = ?", "b.state = 'ready'", "i.action IN (?,?,?)", "i.state = 'succeeded'"]
-        parameters.extend(sorted(IMAGE_ACTIONS))
-        if before is not None:
-            where.append("(i.created_at < ? OR (i.created_at = ? AND i.invocation_id <= ?))")
-            parameters.extend((before["created_at"], before["created_at"], before["invocation_id"]))
+        normalized_kind = origin_kind if origin_kind and origin_kind != "all" else None
+        normalized_scope = origin_scope_id or None
+        if normalized_kind == "daily_outfit":
+            return {"items": (), "next_cursor": None}
+        context_kind = context.scope.kind.value
+        context_scope_id = context.scope.native_scope_id
+        want_legacy = (
+            (normalized_kind is None or normalized_kind == context_kind)
+            and (normalized_scope is None or normalized_scope == context_scope_id)
+        )
+        want_channel_sources = normalized_kind in (None, "private", "group")
+        want_qzone = normalized_kind in (None, "qzone") and normalized_scope is None
         sql_limit = max(128, limit * 2 + 8)
-        rows = self.runtime.read_all(
-            """SELECT i.invocation_id, i.batch_id, i.action, i.created_at
-               FROM extension_tool_invocations i JOIN conversation_batches b ON b.batch_id=i.batch_id
-               WHERE """ + " AND ".join(where) + f" ORDER BY i.created_at DESC, i.invocation_id DESC LIMIT {sql_limit}",
-            tuple(parameters))
-        from .native_generated_album import page as native_page
-        from .external_generated_album import page as external_page
-        native_items, native_more = native_page(self, context, at, before=before, limit=limit)
-        external_items, external_more = external_page(self, context, at, before=before, limit=limit)
+        rows = ()
+        if want_legacy:
+            parameters = [context.key]
+            where = ["b.origin_key = ?", "b.state = 'ready'", "i.action IN (?,?,?)", "i.state = 'succeeded'"]
+            parameters.extend(sorted(IMAGE_ACTIONS))
+            if before is not None:
+                where.append("(i.created_at < ? OR (i.created_at = ? AND i.invocation_id <= ?))")
+                parameters.extend((before["created_at"], before["created_at"], before["invocation_id"]))
+            rows = self.runtime.read_all(
+                """SELECT i.invocation_id, i.batch_id, i.action, i.created_at
+                   FROM extension_tool_invocations i JOIN conversation_batches b ON b.batch_id=i.batch_id
+                   WHERE """ + " AND ".join(where) + f" ORDER BY i.created_at DESC, i.invocation_id DESC LIMIT {sql_limit}",
+                tuple(parameters))
+        native_items, native_more = [], False
+        external_items, external_more = [], False
+        if want_channel_sources:
+            from .native_generated_album import page as native_page
+            from .external_generated_album import page as external_page
+            native_items, native_more = native_page(
+                self, context, at, before=before, limit=limit,
+                include_groups=include_groups, origin_kind=normalized_kind,
+                origin_scope_id=normalized_scope,
+            )
+            external_items, external_more = external_page(
+                self, context, at, before=before, limit=limit,
+                include_groups=include_groups, origin_kind=normalized_kind,
+                origin_scope_id=normalized_scope,
+            )
         by_batch = {}
         items = []
         for row in rows:
@@ -231,7 +260,8 @@ class GeneratedImages:
                 item = GeneratedAlbumImage(
                     "generated-image:" + row["invocation_id"] + ":" + str(image.descriptor.position),
                     row["created_at"], row["action"], image.descriptor,
-                    base64.b64decode(image.data_base64, validate=True))
+                    base64.b64decode(image.data_base64, validate=True),
+                    origin_kind=context_kind, origin_scope_id=context_scope_id)
                 if before is not None and (item.created_at, row["invocation_id"], image.descriptor.position) >= (
                         before["created_at"], before["invocation_id"], before["position"]):
                     continue
@@ -240,8 +270,9 @@ class GeneratedImages:
                 break
         items.extend(native_items)
         items.extend(external_items)
-        from . import qzone_generated_album
-        items.extend(qzone_generated_album.page(self, context, before=before, limit=limit))
+        if want_qzone:
+            from . import qzone_generated_album
+            items.extend(qzone_generated_album.page(self, context, before=before, limit=limit))
         items.sort(key=lambda item: (item.created_at, self._album_tiebreaker(item), item.descriptor.position),
                     reverse=True)
         more = len(items) > limit or len(rows) == sql_limit or native_more or external_more
@@ -249,53 +280,77 @@ class GeneratedImages:
         next_cursor = self._encode_album_cursor(page[-1]) if page and more else None
         return {"items": page, "next_cursor": next_cursor}
 
-    def album_count(self, context, at, *, hidden_ids=()):
+    def album_count(self, context, at, *, hidden_ids=(), include_groups=False,
+                    origin_kind=None, origin_scope_id=None):
         """Count visible governed album images for one role without decoding image bytes."""
         self.messages.authorize(context, at)
+        normalized_kind = origin_kind if origin_kind and origin_kind != "all" else None
+        normalized_scope = origin_scope_id or None
+        if normalized_kind == "daily_outfit":
+            return 0
         hidden = set(hidden_ids or ())
         seen_ids = set()
-        rows = self.runtime.read_all(
-            """SELECT i.invocation_id, i.action, i.state, i.error_code, i.created_at
-               FROM extension_tool_invocations i JOIN conversation_batches b ON b.batch_id=i.batch_id
-               WHERE b.origin_key = ? AND b.state = 'ready' AND i.action IN (?,?,?) AND i.state = 'succeeded'""",
-            (context.key, *sorted(IMAGE_ACTIONS)),
+        context_kind = context.scope.kind.value
+        context_scope_id = context.scope.native_scope_id
+        want_legacy = (
+            (normalized_kind is None or normalized_kind == context_kind)
+            and (normalized_scope is None or normalized_scope == context_scope_id)
         )
-        for row in rows:
-            if self.rejected(row) is not None:
-                continue
-            reference = self.reference(row, context)
-            payload_rows = self.runtime.read_all(
-                """SELECT p.position FROM conversation_image_payloads p
-                   JOIN sources ps
-                     ON ps.source_id = p.parent_id
-                    AND ps.lineage_id = p.parent_lineage
-                    AND ps.source_revision = p.parent_revision
-                    AND ps.state = 'active'
-                   JOIN sources s
-                     ON s.source_id = p.source_id
-                    AND s.lineage_id = p.source_lineage
-                    AND s.source_revision = p.source_revision
-                    AND s.state = 'active'
-                   JOIN assets a
-                     ON a.asset_id = p.asset_id
-                    AND a.lineage_id = p.asset_lineage
-                    AND a.asset_revision = p.asset_revision
-                    AND a.state = 'active'
-                   WHERE p.parent_id = ? AND p.parent_lineage = ? AND p.parent_revision = ?""",
-                key(reference),
+        if want_legacy:
+            rows = self.runtime.read_all(
+                """SELECT i.invocation_id, i.action, i.state, i.error_code, i.created_at
+                   FROM extension_tool_invocations i JOIN conversation_batches b ON b.batch_id=i.batch_id
+                   WHERE b.origin_key = ? AND b.state = 'ready' AND i.action IN (?,?,?) AND i.state = 'succeeded'""",
+                (context.key, *sorted(IMAGE_ACTIONS)),
             )
-            for payload_row in payload_rows:
-                image_id = f"generated-image:{row['invocation_id']}:{payload_row['position']}"
-                if image_id not in hidden:
-                    seen_ids.add(image_id)
-        from .native_generated_album import count as native_count
-        from .external_generated_album import count as external_count
-        _, native_ids = native_count(self, context, hidden_ids=hidden)
-        seen_ids.update(native_ids)
-        _, external_ids = external_count(self, context, hidden_ids=hidden)
-        seen_ids.update(external_ids)
-        from . import qzone_generated_album
-        return len(seen_ids) + qzone_generated_album.count(self, context, hidden_ids=hidden)
+            for row in rows:
+                if self.rejected(row) is not None:
+                    continue
+                reference = self.reference(row, context)
+                payload_rows = self.runtime.read_all(
+                    """SELECT p.position FROM conversation_image_payloads p
+                       JOIN sources ps
+                         ON ps.source_id = p.parent_id
+                        AND ps.lineage_id = p.parent_lineage
+                        AND ps.source_revision = p.parent_revision
+                        AND ps.state = 'active'
+                       JOIN sources s
+                         ON s.source_id = p.source_id
+                        AND s.lineage_id = p.source_lineage
+                        AND s.source_revision = p.source_revision
+                        AND s.state = 'active'
+                       JOIN assets a
+                         ON a.asset_id = p.asset_id
+                        AND a.lineage_id = p.asset_lineage
+                        AND a.asset_revision = p.asset_revision
+                        AND a.state = 'active'
+                       WHERE p.parent_id = ? AND p.parent_lineage = ? AND p.parent_revision = ?""",
+                    key(reference),
+                )
+                for payload_row in payload_rows:
+                    image_id = f"generated-image:{row['invocation_id']}:{payload_row['position']}"
+                    if image_id not in hidden:
+                        seen_ids.add(image_id)
+        if normalized_kind in (None, "private", "group"):
+            from .native_generated_album import count as native_count
+            from .external_generated_album import count as external_count
+            _, native_ids = native_count(
+                self, context, hidden_ids=hidden,
+                include_groups=include_groups, origin_kind=normalized_kind,
+                origin_scope_id=normalized_scope,
+            )
+            seen_ids.update(native_ids)
+            _, external_ids = external_count(
+                self, context, hidden_ids=hidden,
+                include_groups=include_groups, origin_kind=normalized_kind,
+                origin_scope_id=normalized_scope,
+            )
+            seen_ids.update(external_ids)
+        qzone_total = 0
+        if normalized_kind in (None, "qzone") and normalized_scope is None:
+            from . import qzone_generated_album
+            qzone_total = qzone_generated_album.count(self, context, hidden_ids=hidden)
+        return len(seen_ids) + qzone_total
 
     def observability_page(self, context, at, *, limit=20):
         """Read safe image invocation outcomes for the exact selected private route."""
@@ -334,18 +389,18 @@ class GeneratedImages:
                           "finished_at": row["finished_at"], "elapsed_ms": elapsed_ms})
         return {"total": int(count["total"] if count is not None else 0) + native_count, "items": tuple(items)}
 
-    def album_image(self, context, at, image_id):
+    def album_image(self, context, at, image_id, *, include_groups=False):
         """Re-read one exact accepted image after checking its original context and receipt."""
         if type(image_id) is not str or len(image_id) > 180:
             raise TaskError("generated_image_missing", "the selected album image is unavailable")
         if image_id.startswith("imgart_"):
             self.messages.authorize(context, at)
             from .native_generated_album import artifact
-            return artifact(self, context, at, image_id)
+            return artifact(self, context, at, image_id, include_groups=include_groups)
         if image_id.startswith("external-image:"):
             self.messages.authorize(context, at)
             from .external_generated_album import image as external_image
-            return external_image(self, context, at, image_id)
+            return external_image(self, context, at, image_id, include_groups=include_groups)
         if not image_id.startswith("generated-image:"):
             raise TaskError("generated_image_missing", "the selected album image is unavailable")
         try:
@@ -367,15 +422,17 @@ class GeneratedImages:
             (invocation_id, context.key, *sorted(IMAGE_ACTIONS)))
         if row is None:
             from .native_generated_album import image
-            return image(self, context, at, invocation_id, position)
+            return image(self, context, at, invocation_id, position, include_groups=include_groups)
         reference = self.reference(row, context)
         for image in self.read_batch(row["batch_id"], context, at):
             if image.parent.source_id == reference.source_id and image.descriptor.position == position:
-                return GeneratedAlbumImage(image_id, row["created_at"], row["action"], image.descriptor,
-                                           base64.b64decode(image.data_base64, validate=True))
+                return GeneratedAlbumImage(
+                    image_id, row["created_at"], row["action"], image.descriptor,
+                    base64.b64decode(image.data_base64, validate=True),
+                    origin_kind=context.scope.kind.value, origin_scope_id=context.scope.native_scope_id)
         raise TaskError("generated_image_missing", "the selected album image is no longer available")
 
-    def album_prompt_excerpt(self, context, at, image_id, *, max_chars=120):
+    def album_prompt_excerpt(self, context, at, image_id, *, max_chars=120, include_groups=False):
         """Return a bounded, whitespace-collapsed prompt summary for one album image."""
         if type(image_id) is str and image_id.startswith("external-image:"):
             try:
@@ -383,7 +440,9 @@ class GeneratedImages:
             except TaskError:
                 return ""
             from .external_generated_album import prompt_excerpt as external_prompt_excerpt
-            return external_prompt_excerpt(self, context, image_id, max_chars=max_chars)
+            return external_prompt_excerpt(
+                self, context, image_id, max_chars=max_chars, include_groups=include_groups,
+            )
         if type(image_id) is not str or not image_id.startswith("generated-image:"):
             return ""
         try:
@@ -396,6 +455,9 @@ class GeneratedImages:
             self.messages.authorize(context, at)
         except TaskError:
             return ""
+        from .qzone_generated_album import INVOCATION_PREFIX, prompt_excerpt as qzone_prompt_excerpt
+        if invocation_id.startswith(INVOCATION_PREFIX):
+            return qzone_prompt_excerpt(self, context, invocation_id, max_chars=max_chars)
         raw_args = ""
         row = self.runtime.read_one(
             """SELECT i.arguments_json FROM extension_tool_invocations i
@@ -408,7 +470,8 @@ class GeneratedImages:
         else:
             from .native_generated_album import _operation_or_none, _origin_keys
             operation = _operation_or_none(self.runtime, invocation_id)
-            if operation is not None and operation.get("origin_key") in _origin_keys(self, context):
+            allowed = _origin_keys(self, context, include_groups=include_groups)
+            if operation is not None and operation.get("origin_key") in allowed:
                 raw_args = operation.get("arguments_json") or ""
         if not raw_args:
             return ""

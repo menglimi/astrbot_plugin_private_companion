@@ -142,17 +142,23 @@ class AdaptivePoolAndPragmaTests(unittest.TestCase):
                     ("rk", "2026-11-23"),
                 )
                 self.assertIn("COVERING INDEX idx_core_reply_role_watermark", plan_wm)
+                plan_ctx = _explain(
+                    runtime,
+                    "SELECT context_hash FROM conversation_contexts "
+                    "WHERE json_extract(context_json, '$.role_binding.scope.native_scope_id') = ? "
+                    "AND json_extract(context_json, '$.role_binding.scope.session_id') = ? "
+                    "AND json_extract(context_json, '$.role_binding.scope.conversation_id') = ?",
+                    ("n1", "s1", "c1"),
+                )
+                self.assertIn("COVERING INDEX idx_conversation_contexts_role_scope", plan_ctx)
                 plan_diag = _explain(
                     runtime,
-                    "SELECT record_json FROM astrbot_core_reply_observations "
-                    "WHERE role_key = ? AND scope_kind = ? "
-                    "AND json_extract(context_json, '$.role_binding.scope.native_scope_id') = ? "
-                    "AND json_extract(context_json, '$.role_binding.scope.session_id') = ? "
-                    "AND json_extract(context_json, '$.role_binding.scope.conversation_id') = ? "
+                    "SELECT turn_id, received_at FROM astrbot_core_reply_observations "
+                    "WHERE role_key = ? AND scope_kind = ? AND context_hash IN (?) "
                     "ORDER BY received_at DESC, turn_id DESC LIMIT 20",
-                    ("rk", "private", "n1", "s1", "c1"),
+                    ("rk", "private", "h1"),
                 )
-                self.assertIn("idx_core_reply_scope_lookup", plan_diag)
+                self.assertIn("COVERING INDEX idx_core_reply_role_scope_ctxhash", plan_diag)
 
                 # Verify per-table write tracker increments on repeated identical SQL statements.
                 groups = (frozenset(("runtime_metadata",)), frozenset(("sources",)))

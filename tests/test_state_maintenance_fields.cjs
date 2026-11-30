@@ -241,3 +241,28 @@ test("日程设置明确提供连续 HDSI 与日程编排两种模式",()=>{
   assert.match(weatherForm,/坐标与官方预警区域/);
   assert.match(weatherForm,/同一角色的所有私聊共用此开关/);
 });
+
+test("日程密度支持简约留白、均衡日常与充实全天，并向后兼容缺省快照",()=>{
+  const m=load();
+  assert.equal(m.label("planning_density"),"日程密度");
+  assert.ok(m.fields("planning").includes("planning_density"));
+  assert.equal(m.validField("planning_density","sparse"),true);
+  assert.equal(m.validField("planning_density","balanced"),true);
+  assert.equal(m.validField("planning_density","full_day"),true);
+  assert.equal(m.validField("planning_density","unsupported"),false);
+
+  const base={schedule_simulation_mode:"orchestrated",planning_timezone:"Asia/Shanghai",planning_horizon_days:90,planning_refine_minutes:15,
+    planning_max_items:12,planning_outfit_prompt_enabled:false,planning_prompt:"",planning_annual_calendars:"",planning_weather_enabled:false,
+    planning_weather_location:"",planning_weather_max_age_minutes:120,planning_enabled:true,calendar_enabled:true};
+  // Omitted planning_density defaults cleanly to sparse during normalization and form rendering.
+  assert.equal(m.normalized("planning",base).planning_density,"sparse");
+  assert.equal(m.normalized("planning",{...base,planning_density:"full_day"}).planning_density,"full_day");
+  const form=m.form({kind:"planning",values:{...base,planning_density:"balanced"}},String);
+  assert.match(form,/data-state-field="planning_density"/);
+  assert.match(form,/简约留白（1–3 项）/);
+  assert.match(form,/均衡日常（4–6 项）/);
+  assert.match(form,/充实全天（6–10 项）/);
+  assert.match(form,/value="balanced" selected/);
+  const summary=m.planningSummary({settings:{...base,planning_density:"full_day"},planning:{enabled:true,running:false}},String);
+  assert.match(summary,/充实全天（6–10 项）/);
+});

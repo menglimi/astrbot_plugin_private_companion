@@ -26,7 +26,11 @@ from companion_v2.execution.models import TaskError, digest
 
 
 # 与 native.py 对输入文本的上限一致：人格正文再长也不该超过一次对话输入的额度。
+# 全链路（工坊草稿、工坊原文、角色档案草稿、关系档案草稿、「新的她」共创）共享同一来源上限，
+# 消除 30,000 vs 65,536 的裂脑限制；同时预留 128 KiB 字符安全天花板供显式扩展场景校验。
 MAX_DRAFT_CHARS = 65536
+MAX_PERSONA_SOURCE_CHARS = MAX_DRAFT_CHARS
+MAX_PERSONA_SAFE_CAP_CHARS = 131072
 # 备注是人写的短标签，不是第二份人格正文。
 MAX_NOTE_CHARS = 200
 # 一页最多读回的版本数。历史只增不删，所以读取必须分页有界。
@@ -133,6 +137,15 @@ def clean_draft(text: object) -> str:
     return text
 
 
+def clean_source(text: object, *, limit: int = MAX_PERSONA_SOURCE_CHARS) -> str:
+    """原文快照**逐字**保存；与草稿正文使用同一字符上限，绝不静默截断。"""
+    if type(limit) is not int or isinstance(limit, bool) or not 1 <= limit <= MAX_PERSONA_SAFE_CAP_CHARS:
+        raise ValueError(f"persona source limit must be between 1 and {MAX_PERSONA_SAFE_CAP_CHARS}")
+    if type(text) is not str or len(text) > limit:
+        raise TaskError("persona_draft_invalid", f"the source snapshot must be text under {limit} characters")
+    return text
+
+
 def clean_expected_current(value: object) -> str:
     """比较并交换用的「你以为当前是哪一版」。空串表示「我以为还没有历史」。"""
     if type(value) is not str or len(value) > 128:
@@ -141,5 +154,5 @@ def clean_expected_current(value: object) -> str:
 
 
 __all__ = ["DRAFT_KIND", "DraftVersion", "KINDS", "MAX_DRAFT_CHARS", "MAX_NOTE_CHARS", "MAX_PAGE",
-           "PersonaSnapshot", "RESTORE_KIND", "clean_draft", "clean_expected_current", "clean_note",
-           "owner_key", "version_id"]
+           "MAX_PERSONA_SAFE_CAP_CHARS", "MAX_PERSONA_SOURCE_CHARS", "PersonaSnapshot", "RESTORE_KIND",
+           "clean_draft", "clean_expected_current", "clean_note", "clean_source", "owner_key", "version_id"]

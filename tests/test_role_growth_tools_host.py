@@ -17,7 +17,7 @@ class RoleGrowthToolsHostTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         app = host.application
         async def respond(envelope):
             actions = {t.action for t in envelope.tools}
-            self.assertTrue({"memory.query", "memo.create", "role.growth.propose"}.issubset(actions))
+            self.assertTrue({"memory.query", "agenda.memo", "role.growth.propose"}.issubset(actions))
             count = len(envelope.tool_history)
             if count == 0:
                 return requested(call("propose", "role.growth.propose", kind="skill", title="水彩构图",

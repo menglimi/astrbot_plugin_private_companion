@@ -26,6 +26,7 @@ from .state_api import StateWebAPI
 from .reply_api import ReplyWebAPI
 from .model_api import ModelWebAPI
 from .page_api import PageWebAPI
+from .brand_icon_api import BrandIconWebAPI
 from .acquaintance_api import AcquaintanceWebAPI
 from .integration_api import IntegrationWebAPI
 from .semantic_api import SemanticWebAPI
@@ -162,7 +163,7 @@ class StagingWebAPI:
         snapshot = list(registered) if isinstance(registered, list) else None
         try:
             all_routes = [(API_PREFIX + suffix, handler, methods, description)
-                          for suffix, handler, methods, description in routes] + self.relationships.routes() + self.backup.routes() + self.memory.routes() + self.life.routes() + self.growth.routes() + self.state.routes() + self.reply.routes() + self.model.routes() + list(self.logs.routes()) + PageWebAPI(self.controller).routes() + self.integration.routes() + AcquaintanceWebAPI(self.controller).routes()
+                          for suffix, handler, methods, description in routes] + self.relationships.routes() + self.backup.routes() + self.memory.routes() + self.life.routes() + self.growth.routes() + self.state.routes() + self.reply.routes() + self.model.routes() + list(self.logs.routes()) + PageWebAPI(self.controller).routes() + BrandIconWebAPI(self.controller).routes() + self.integration.routes() + AcquaintanceWebAPI(self.controller).routes()
             all_routes += SemanticWebAPI(self.controller).routes()
             all_routes += PerceptionWebAPI(self.controller).routes()
             all_routes += NativeExtensionWebAPI(self.controller).routes()
