@@ -803,7 +803,7 @@ class NativeModelTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
         async def respond(payload, tools):
             if not any(m["role"] == "tool" for m in payload["messages"]):
                 return completion(tools=[NS(id="read-memos", type="function",
-                    function=NS(name=tool_alias("memo.list"), arguments='{}'))])
+                    function=NS(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))])
             self.assertIn("succeeded", payload["messages"][-2]["content"])
             self.assertIn("末尾约束", payload["messages"][-1]["content"])
             return completion()

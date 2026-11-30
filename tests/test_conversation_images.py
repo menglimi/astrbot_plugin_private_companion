@@ -116,7 +116,7 @@ class ConversationImageTests(ImageFixture, unittest.IsolatedAsyncioTestCase):
             results = [m for m in payload["messages"] if m["role"] == "tool"]
             if not results:
                 return completion(tools=[NS(id="image-read-memos", type="function",
-                    function=NS(name=tool_alias("memo.list"), arguments='{}'))])
+                    function=NS(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))])
             self.assertEqual(len(results), 1)
             self.assertEqual(results[0]["tool_call_id"], "image-read-memos")
             self.assertIn("succeeded", results[0]["content"])

@@ -53,7 +53,7 @@ class ImageNarrationTests(unittest.IsolatedAsyncioTestCase):
         service = PrivateImageNarrationService(None)
         service.tasks = SimpleNamespace(now=lambda: "now")
         service.gateway = SimpleNamespace(router=router)
-        service.app = SimpleNamespace(messages=SimpleNamespace(request=lambda _run: request))
+        service.app = SimpleNamespace(messages=SimpleNamespace(request=lambda _run, **_options: request))
         settings = {
             "enable_private_image_self_recognition": True,
             "image_understanding_private_enabled": True,

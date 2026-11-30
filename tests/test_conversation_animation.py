@@ -195,7 +195,8 @@ class ConversationAnimationTests(ImageFixture, unittest.IsolatedAsyncioTestCase)
             content = next(m["content"] for m in payload["messages"] if m["role"] == "user")
             payloads.append(content)
             if not any(m["role"] == "tool" for m in payload["messages"]):
-                return completion(tools=[NS(id="frames-memo", type="function", function=NS(name=tool_alias("memo.list"), arguments='{}'))])
+                return completion(tools=[NS(id="frames-memo", type="function",
+                    function=NS(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))])
             evidence = json.loads(content[1]["text"])["image_evidence"]
             return completion(final_text("第一帧是红色的。", evidence=evidence))
         self.native.provider.client.state.behavior = respond

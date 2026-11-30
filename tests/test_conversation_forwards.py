@@ -206,7 +206,8 @@ class ConversationForwardTests(ForwardFixture, unittest.IsolatedAsyncioTestCase)
             content = next(m["content"] for m in payload["messages"] if m["role"] == "user")
             frames.append(content[1:])
             if not any(m["role"] == "tool" for m in payload["messages"]):
-                return completion(tools=[NS(id="forward-memo", type="function", function=NS(name=tool_alias("memo.list"), arguments='{}'))])
+                return completion(tools=[NS(id="forward-memo", type="function",
+                    function=NS(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))])
             evidence = json.loads(content[1]["text"])["image_evidence"]
             return completion(final_text("记录图片的首帧是红色。", evidence=evidence))
         self.native.provider.client.state.behavior = respond

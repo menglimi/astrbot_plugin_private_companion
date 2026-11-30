@@ -64,12 +64,12 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(preferences)
         self.assertEqual(len(self.offered), 3)
 
-    def test_without_image_tools_no_preferences_or_references_are_read(self):
-        with patch("astrbot_host.core_reply_image_prompt.effective_settings") as settings:
+    def test_without_image_tools_reads_diagnostic_settings_but_no_references(self):
+        with patch("astrbot_host.core_reply_image_prompt.effective_settings", return_value=DEFAULTS) as settings:
             offered, values = core_image_tools(self.session, self.offered[:1])
         self.assertEqual(offered, self.offered[:1])
         self.assertIsNone(values)
-        settings.assert_not_called()
+        settings.assert_called_once_with(self.application.runtime, self.session.context)
         self.references.prompt_material.assert_not_called()
 
     def test_nai_prompt_mode_follows_the_selected_plugin_instead_of_companion_preferences(self):

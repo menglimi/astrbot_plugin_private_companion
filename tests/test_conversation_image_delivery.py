@@ -119,7 +119,8 @@ class ConversationImageDeliveryTests(ForwardFixture, unittest.IsolatedAsyncioTes
         async def respond(payload, _):
             snapshots.append(offered_images(payload))
             if not any(m["role"] == "tool" for m in payload["messages"]):
-                return completion(tools=[NS(id="before-image", type="function", function=NS(name=tool_alias("memo.list"), arguments='{}'))])
+                return completion(tools=[NS(id="before-image", type="function",
+                    function=NS(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))])
             return image_reply(payload)
         self.native.provider.client.state.behavior = respond
         host = await self.setup_host()
