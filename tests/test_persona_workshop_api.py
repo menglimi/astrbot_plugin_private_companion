@@ -20,11 +20,12 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from astrbot_host.persona_workshop_api import (COMMANDS, MAX_WORKSHOP_BODY_BYTES,
-    PERSONA_STANDARD_SECTION_ALIASES, PERSONA_STANDARD_SECTIONS, PREFIX, PERSONA_TRYOUT_SCENARIOS,
-    PersonaWorkshopWebAPI, _session_provider_id,
+from astrbot_host.persona_workshop_api import (COMMANDS, MAX_STANDARD_SECTION_CHARS,
+    MAX_WORKSHOP_BODY_BYTES, PERSONA_STANDARD_SECTION_ALIASES, PERSONA_STANDARD_SECTIONS, PREFIX,
+    PERSONA_TRYOUT_SCENARIOS, PersonaWorkshopWebAPI, _session_provider_id,
     build_persona_standardization_prompt, canonical_persona_text,
-    extract_canonical_persona_sections, parse_persona_standardization_draft)
+    extract_canonical_persona_sections, extract_world_knowledge_query_excerpt,
+    parse_persona_standardization_draft, role_profile_world_knowledge)
 from companion_v2.adapters.astrbot.native import persona_instruction
 from companion_v2.knowledge.catalog import EntryDocument, KnowledgeCatalog, SourceBinding
 from companion_v2.knowledge.configuration import (GROUP as KNOWLEDGE_GROUP,
@@ -984,6 +985,125 @@ class WorkshopBackendBugfixTests(PersonaWorkshopFixture):
         self.assertEqual(failed["data"]["code"], "role_profile_draft_failed")
         self.assertFalse(any("super-secret-key" in line for line in err_logs.output))
         self.assertTrue(any("operation=standardize" in line and "RuntimeError" in line for line in err_logs.output))
+
+    async def test_unified_65k_limits_1mib_body_and_status_limits_contract(self):
+        from companion_v2.persona_craft.models import MAX_DRAFT_CHARS, MAX_PERSONA_SOURCE_CHARS
+        from companion_v2.persona_designer.protocol import TEXT_LIMITS as DESIGNER_LIMITS
+        from companion_v2.relationships.profile_drafts import MAX_SOURCE_CHARS as REL_SOURCE_CHARS
+        from companion_v2.role_profile.drafts import MAX_SOURCE_CHARS as ROLE_SOURCE_CHARS
+        from companion_v2.role_profile.migration import MAX_PERSONA_CHARS as MIGRATION_SOURCE_CHARS
+
+        self.assertEqual(MAX_WORKSHOP_BODY_BYTES, 1024 * 1024)
+        self.assertEqual(MAX_PERSONA_SOURCE_CHARS, 65536)
+        self.assertEqual(MAX_DRAFT_CHARS, 65536)
+        self.assertEqual(ROLE_SOURCE_CHARS, MAX_PERSONA_SOURCE_CHARS)
+        self.assertEqual(REL_SOURCE_CHARS, MAX_PERSONA_SOURCE_CHARS)
+        self.assertEqual(MIGRATION_SOURCE_CHARS, MAX_PERSONA_SOURCE_CHARS)
+        self.assertEqual(DESIGNER_LIMITS["source_text"], MAX_PERSONA_SOURCE_CHARS)
+        self.assertEqual(DESIGNER_LIMITS["draft"], MAX_DRAFT_CHARS)
+
+        await self.initialize()
+        status = await self.state()
+        self.assertEqual(status["limits"]["source_chars"], MAX_PERSONA_SOURCE_CHARS)
+        self.assertEqual(status["limits"]["draft_chars"], MAX_DRAFT_CHARS)
+        self.assertEqual(status["limits"]["section_chars"], MAX_STANDARD_SECTION_CHARS)
+        self.assertEqual(status["limits"]["body_bytes"], 1024 * 1024)
+
+        # Dual 60k + 55k Chinese UTF-8 payload (~345 KB > old 256 KB ceiling) saves verbatim!
+        draft_60k = "琴" * 60000
+        orig_55k = "雪" * 55000
+        self.assertGreater(len((draft_60k + orig_55k).encode("utf-8")), 320 * 1024)
+        saved = await self.post({
+            "action": "save",
+            "text": draft_60k,
+            "original_text": orig_55k,
+            "note": "超长双份中文保存",
+            "expected_current": "",
+        })
+        self.assertEqual(saved["status"], "ok", saved)
+        self.assertEqual(len(saved["data"]["version"]["draft_text"]), 60000)
+        self.assertEqual(len(saved["data"]["version"]["original_text"]), 55000)
+
+        # Standardize & profile_draft both accept >30,000-char (45k) Chinese personas
+        provider = self.controller.session.model.native
+        source_45k = "# 基本信息\n冬马和纱\n" + ("排练笔记。" * 8990)
+        self.assertGreater(len(source_45k), 44000)
+        draft_json = json.dumps({"sections": {"identity": "冬马和纱"}, "notes": []}, ensure_ascii=False)
+        with patch.object(provider, "text_chat", AsyncMock(return_value=NS(completion_text=draft_json))):
+            std = await self.post_standardize({
+                "source_mode": "paste",
+                "source_text": source_45k,
+                "answers": {},
+            })
+        self.assertEqual(std["status"], "ok", std)
+
+        self.native.persona = {"name": "original", "prompt": source_45k}
+        profile_json = json.dumps({"fields": {"name": "冬马和纱"}, "inferred_fields": [], "notes": []},
+                                  ensure_ascii=False)
+        with patch.object(provider, "text_chat", AsyncMock(return_value=NS(completion_text=profile_json))):
+            prof = await self.post_profile_draft({"supplement": ""})
+        self.assertEqual(prof["status"], "ok", prof)
+
+    async def test_world_knowledge_query_extracts_late_sections_beyond_9000_chars(self):
+        await self.initialize()
+        runtime = self.controller.runtime
+        target = self.controller.session.profile.target
+        role_id = target.role_binding.role.subject_id
+
+        # Construct a 38k-char persona where dense NAI tags & early filler occupy >28k chars
+        # and the world-setting section sits past char 32,000!
+        nai_tags = "## NAI Outfit Tags\n" + ", ".join(f"tag_item_{i}, long hair, blue dress, concert hall" for i in range(520))
+        early_prose = "## 日常随笔\n" + ("平时练琴喝茶散步整理乐谱。" * 900)
+        late_world = "## 世界设定\n故事舞台位于维也纳苍穹音乐学院与银月交响厅，律法回廊记载着失落的古谱秘钥。"
+        long_persona = f"{nai_tags}\n\n{early_prose}\n\n{late_world}"
+        self.assertGreater(len(long_persona), 35000)
+        self.assertNotIn("苍穹音乐学院", long_persona[:9000])
+
+        excerpt = extract_world_knowledge_query_excerpt(long_persona, max_chars=9000)
+        self.assertLessEqual(len(excerpt), 9000)
+        self.assertIn("苍穹音乐学院", excerpt)
+        self.assertIn("律法回廊", excerpt)
+
+        # Short persona stays untouched verbatim
+        short = "简短人设正文"
+        self.assertEqual(extract_world_knowledge_query_excerpt(short, max_chars=9000), short)
+
+        # End-to-end retrieval hits the late-section worldbook entry!
+        catalog = KnowledgeCatalog(runtime)
+        late_entry = EntryDocument(
+            "late-world-entry",
+            "维也纳苍穹音乐学院的律法回廊保存着百年古谱秘钥。",
+            name="苍穹音乐学院秘史",
+            document_name="苍穹音乐学院秘史",
+            keywords=("苍穹音乐学院", "律法回廊", "古谱秘钥"),
+        )
+        distractor = EntryDocument(
+            "unrelated-entry",
+            "沙漠绿洲商队遵循星辰历法迁徙。",
+            name="沙漠商队",
+            document_name="沙漠商队",
+            keywords=("沙漠绿洲", "商队"),
+        )
+        catalog.save(
+            SourceBinding(runtime.installation_id, role_id=role_id),
+            source_id="worldbook:late-test",
+            locator="fixture",
+            format="worldbook",
+            content_digest=digest("late-world-test"),
+            entries=(distractor, late_entry),
+            members=(),
+            issues=(),
+            at=support.NOW,
+        )
+        hits = role_profile_world_knowledge(
+            runtime,
+            self.controller.session,
+            persona_id="original",
+            persona_text=long_persona,
+            supplement="",
+        )
+        self.assertTrue(hits)
+        self.assertEqual(hits[0]["title"], "苍穹音乐学院秘史")
 
 
 if __name__ == "__main__":

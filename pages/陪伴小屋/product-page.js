@@ -1462,7 +1462,7 @@ window.CompanionProduct = (() => {
       if(context.kind!=="designer"||typeof message.text!=="string"||!message.text.trim())return;
       try{ valid(); }catch{ return; }
       pendingWorkshopHandoff={
-        text:message.text.slice(0,30000),
+        text:message.text,
         personaId:typeof message.personaId==="string"?message.personaId.slice(0,200):"",
         at:Date.now(),
       };

@@ -37,19 +37,27 @@
     host_conversation_missing: "原来绑定的会话已不存在，请重新绑定。",
     host_conversation_changed: "读取过程中会话被改动，请刷新后重试。",
     persona_note_invalid: "请填写版本备注，最多 200 字。",
-    persona_draft_invalid: "草稿必须是文本。",
-    persona_draft_too_large: "草稿超出单次保存的长度上限。",
+    persona_draft_invalid: "草稿或原文必须是有效文本，且不得超出字符上限。",
+    persona_draft_too_large: "草稿超出单次保存的长度上限，请精简后再保存。",
     persona_draft_conflict: "草稿在编辑期间已经有新版本，已重新读取；请核对后重试。",
     persona_version_unavailable: "这一版已不在当前角色的记录里，请刷新列表。",
     persona_workshop_scope_unsupported: "当前会话暂不支持读取独立私聊人格，可切换至「粘贴人格文本」或从管理入口继续整理。",
     persona_workshop_request_invalid: "请求与当前接口不匹配，请刷新页面后重试。",
     persona_standardization_invalid: "填写参数不符合长度或格式要求，请检查后重试。",
     persona_model_output_invalid: "模型输出格式不规范，可重试或更换其他文本模型。",
-    persona_standardization_source_too_large: "所选人格文本过长，暂时无法整理。",
+    persona_standardization_source_too_large: "所选人格文本超出上限，请精简后再整理。",
     role_profile_model_unavailable: "所选模型暂时不可用，请切换其他文本模型后重试。",
     role_profile_draft_timeout: "模型生成超时，当前内容仍保留，可稍后重试或更换响应更快的模型。",
     role_profile_source_changed: "人格、角色或模型已变化，请重新读取后生成。",
     role_profile_draft_failed: "模型未能完成生成，请检查模型设置或换一个文本模型后重试。",
+  };
+  const DEFAULT_LIMITS = {
+    source_chars: 65536,
+    draft_chars: 65536,
+    note_chars: 200,
+    section_chars: 10000,
+    answer_chars: 4000,
+    reference_chars: 4000,
   };
   let bridge = null, state = null, sourceId = "", sourceMode = "current", strength = "medium", selectedProviderId = "";
   let activeStep = 1, unlockedStep = 1, busy = false, loadTicket = 0, genTicket = 0, genTimer = null, genStartedAt = 0;
@@ -60,9 +68,16 @@
 
   function emptySections() { return Object.fromEntries(sectionRows.map(item => [item.key, ""])); }
   const persona = () => state && state.persona ? state.persona : {persona_id: "", name: "", text: "", resolved: false};
+  const limitOf = key => {
+    const val = state && state.limits && state.limits[key];
+    return Number.isInteger(val) && val > 0 ? val : DEFAULT_LIMITS[key];
+  };
   const currentVersion = () => state && state.current ? state.current : null;
   const expected = () => currentVersion() ? currentVersion().version_id : "";
   const count = value => Array.from(String(value || "")).length;
+  const formatLimitCount = (used, max) => used > max
+    ? `${used.toLocaleString("zh-CN")} / ${max.toLocaleString("zh-CN")} 字 · 超出 ${(used - max).toLocaleString("zh-CN")} 字`
+    : `${used.toLocaleString("zh-CN")} / ${max.toLocaleString("zh-CN")} 字`;
   const node = (tag, text, className) => {
     const item = document.createElement(tag);
     if (text !== undefined) item.textContent = text;
@@ -147,7 +162,8 @@
   }
   function cleanRecord(value, keys, max, fallback) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return Object.assign({}, fallback || {});
-    return Object.fromEntries(keys.map(key => [key, typeof value[key] === "string" ? value[key].slice(0, max) : ""]));
+    return Object.fromEntries(keys.map(key => [key, typeof value[key] === "string"
+      ? (Number.isInteger(max) && max > 0 ? value[key].slice(0, max) : value[key]) : ""]));
   }
   function paintCluesCount() {
     const filled = questionKeys.filter(key => String(answers[key] || "").trim()).length;
@@ -157,8 +173,25 @@
     badge.classList.toggle("has-filled", filled > 0);
   }
   function paintPasteCount() {
+    const input = $("source-text");
+    const used = count(input ? input.value : "");
+    const max = limitOf("source_chars");
+    const over = used > max;
+    const near = !over && used >= Math.floor(max * 0.85);
     const el = $("paste-char-count");
-    if (el) el.textContent = count($("source-text").value) + " 字";
+    if (el) {
+      el.textContent = formatLimitCount(used, max);
+      el.classList.toggle("is-near-limit", near);
+      el.classList.toggle("is-over-limit", over);
+    }
+    if (input) input.setAttribute("aria-invalid", over ? "true" : "false");
+    const hint = $("paste-limit-hint");
+    if (hint) {
+      hint.hidden = !over;
+      hint.textContent = over
+        ? `粘贴的人格文本已超出 ${max.toLocaleString("zh-CN")} 字上限（当前 ${used.toLocaleString("zh-CN")} 字，超出 ${(used - max).toLocaleString("zh-CN")} 字）。内容已完整保留，请精简后再整理。`
+        : "";
+    }
   }
   function paintProviderChoices() {
     const providers = Array.isArray(state && state.providers) ? state.providers : [];
@@ -193,18 +226,18 @@
     sourceMode = ["current", "paste"].includes(saved.sourceMode) ? saved.sourceMode : "current";
     strength = ["light", "medium", "deep"].includes(saved.strength) ? saved.strength : "medium";
     if (typeof saved.selectedProviderId === "string") selectedProviderId = saved.selectedProviderId.slice(0, 256);
-    answers = cleanRecord(saved.answers, questionKeys, 4000, {});
-    $("source-text").value = typeof saved.sourceText === "string" ? saved.sourceText.slice(0, 30000) : "";
-    $("reference-material").value = typeof saved.reference === "string" ? saved.reference.slice(0, 4000) : "";
-    sourceSnapshot = typeof saved.sourceSnapshot === "string" ? saved.sourceSnapshot.slice(0, 30000) : persona().text;
-    rightSections = cleanRecord(saved.rightSections, sectionRows.map(item => item.key), 10000, emptySections());
-    rightStyle = typeof saved.rightStyle === "string" ? saved.rightStyle.slice(0, 5000) : "";
-    rightExamples = typeof saved.rightExamples === "string" ? saved.rightExamples.slice(0, 3000) : "";
-    rightRaw = typeof saved.rightRaw === "string" ? saved.rightRaw.slice(0, 65536) : "";
-    leftSections = cleanRecord(saved.leftSections, sectionRows.map(item => item.key), 20000, emptySections());
-    leftStyle = typeof saved.leftStyle === "string" ? saved.leftStyle.slice(0, 10000) : "";
-    leftExamples = typeof saved.leftExamples === "string" ? saved.leftExamples.slice(0, 6000) : "";
-    leftRaw = typeof saved.leftRaw === "string" ? saved.leftRaw.slice(0, 65536) : "";
+    answers = cleanRecord(saved.answers, questionKeys, limitOf("answer_chars"), {});
+    $("source-text").value = typeof saved.sourceText === "string" ? saved.sourceText : "";
+    $("reference-material").value = typeof saved.reference === "string" ? saved.reference.slice(0, limitOf("reference_chars")) : "";
+    sourceSnapshot = typeof saved.sourceSnapshot === "string" ? saved.sourceSnapshot : persona().text;
+    rightSections = cleanRecord(saved.rightSections, sectionRows.map(item => item.key), null, emptySections());
+    rightStyle = typeof saved.rightStyle === "string" ? saved.rightStyle : "";
+    rightExamples = typeof saved.rightExamples === "string" ? saved.rightExamples : "";
+    rightRaw = typeof saved.rightRaw === "string" ? saved.rightRaw : "";
+    leftSections = cleanRecord(saved.leftSections, sectionRows.map(item => item.key), null, emptySections());
+    leftStyle = typeof saved.leftStyle === "string" ? saved.leftStyle : "";
+    leftExamples = typeof saved.leftExamples === "string" ? saved.leftExamples : "";
+    leftRaw = typeof saved.leftRaw === "string" ? saved.leftRaw : "";
     styleNotes = Array.isArray(saved.styleNotes) ? saved.styleNotes.filter(item => typeof item === "string").slice(0, 30) : [];
     tryoutBatch = Number.isInteger(saved.tryoutBatch) ? Math.max(0, Math.min(100, saved.tryoutBatch)) : 0;
     tryoutRows = Array.isArray(saved.tryoutRows) ? saved.tryoutRows.filter(row => scenes.some(scene => scene.id === row.id)) : [];
@@ -272,8 +305,22 @@
   function paintSourceMode() {
     $("persona-select-wrap").hidden = sourceMode !== "current"; $("paste-wrap").hidden = sourceMode !== "paste";
     document.querySelectorAll("[data-source-option]").forEach(label => label.classList.toggle("on", label.dataset.sourceOption === sourceMode));
-    const valid = sourceMode === "paste" ? Boolean($("source-text").value.trim()) : Boolean(persona().resolved && sourceId);
+    const maxSource = limitOf("source_chars");
+    const pasteText = $("source-text").value;
+    const pasteOver = count(pasteText) > maxSource;
+    const currentOver = count(persona().text) > maxSource;
+    const valid = sourceMode === "paste"
+      ? (Boolean(pasteText.trim()) && !pasteOver)
+      : (Boolean(persona().resolved && sourceId) && !currentOver);
     $("generate-draft").disabled = busy || !valid; $("absent").hidden = persona().resolved || sourceMode === "paste";
+    const sourceHint = $("source-limit-hint");
+    if (sourceHint) {
+      const showCurrentOver = sourceMode === "current" && persona().resolved && currentOver;
+      sourceHint.hidden = !showCurrentOver;
+      sourceHint.textContent = showCurrentOver
+        ? `当前所选人格共 ${count(persona().text).toLocaleString("zh-CN")} 字，已超出 ${maxSource.toLocaleString("zh-CN")} 字上限；可切换到「粘贴人格文本」分段整理。`
+        : "";
+    }
   }
   function toneForName(name) {
     let hash = 0;
@@ -377,10 +424,16 @@
     $("persona-state").dataset.state = item.resolved ? "ready" : "empty";
     if ($("persona-mark")) $("persona-mark").textContent = Array.from(name)[0] || "设";
     const versionCount = Number(state && state.count) || 0;
-    $("original-count").textContent = count(item.text) + " 字"; $("version-count").textContent = String(versionCount);
+    const origUsed = count(item.text), maxSource = limitOf("source_chars");
+    const origEl = $("original-count");
+    origEl.textContent = origUsed.toLocaleString("zh-CN") + " 字";
+    origEl.classList.toggle("is-near-limit", origUsed <= maxSource && origUsed >= Math.floor(maxSource * 0.85));
+    origEl.classList.toggle("is-over-limit", origUsed > maxSource);
+    origEl.title = `当前原文 ${origUsed.toLocaleString("zh-CN")} / ${maxSource.toLocaleString("zh-CN")} 字`;
+    $("version-count").textContent = String(versionCount);
     $("load-version").disabled = versionCount < 1 || busy;
     $("history-count").textContent = String(state && state.count || 0) + " 版";
-    paintProviderChoices(); paintPersonaChoices(); paintSourceMode();
+    paintPasteCount(); paintProviderChoices(); paintPersonaChoices(); paintSourceMode();
   }
   function canonical(values, style, examples) {
     const role = ["<Role_Profile>"];
@@ -504,12 +557,15 @@
   }
   function paintReviewMetrics() {
     const filled = sectionRows.filter(item => rightSections[item.key].trim()).length;
+    const draftLen = count(rightText()), draftMax = limitOf("draft_chars");
+    const draftDetail = draftLen > draftMax ? `超出上限（${draftMax.toLocaleString("zh-CN")}）` : (rightText().trim() ? "可编辑" : "未生成");
     const values = [[filled + " / " + sectionRows.length, "已填分区", Math.round(filled / sectionRows.length * 100) + "%"],
       [styleNotes.length + " 条", "审核提醒", styleNotes.length ? "待确认" : "无提醒"],
-      [count(rightText()) + " 字", "基础稿", rightText().trim() ? "可编辑" : "未生成"]];
+      [draftLen.toLocaleString("zh-CN") + " 字", "基础稿", draftDetail]];
     const host = $("review-metrics"); host.replaceChildren();
     values.forEach(([value, label, detail]) => {
       const card = node("div", undefined, "score");
+      if (label === "基础稿" && draftLen > draftMax) card.classList.add("is-over-limit");
       card.append(node("b", value), node("small", label), node("span", detail)); host.append(card);
     });
   }
@@ -740,8 +796,14 @@
     document.querySelectorAll("[data-answer]").forEach(field => { answers[field.dataset.answer] = field.value; });
     if (busy) return;
     const original = sourceMode === "paste" ? $("source-text").value : persona().text;
+    const maxSource = limitOf("source_chars");
     if (sourceMode === "current" && !sourceId) { notice("请选择一个 AstrBot 人格。", true); return; }
     if (!original.trim()) { notice("请先选择或粘贴人格文本。", true); return; }
+    if (count(original) > maxSource) {
+      notice(`待整理人格共 ${count(original).toLocaleString("zh-CN")} 字，超出 ${maxSource.toLocaleString("zh-CN")} 字上限，请精简后再整理。`, true);
+      if (sourceMode === "paste") $("source-text").focus();
+      return;
+    }
     const ticket = ++genTicket;
     setBusy(true); notice("");
     startProgress([
@@ -758,7 +820,7 @@
       if (ticket !== genTicket) return;
       const draft = result.draft || {};
       if (draft.sections) {
-        rightSections = cleanRecord(draft.sections, sectionRows.map(item => item.key), 10000, emptySections());
+        rightSections = cleanRecord(draft.sections, sectionRows.map(item => item.key), limitOf("section_chars"), emptySections());
         rightStyle = ""; rightExamples = ""; rightRaw = "";
       } else {
         const parsed = extractCanonical(draft.text || "");
@@ -842,6 +904,15 @@
     const note = $("note").value.trim(), text = leftText();
     if (!note) { notice(errors.persona_note_invalid, true); $("note").focus(); return; }
     if (!text.trim()) { notice("左侧人格内容为空，无法保存。", true); return; }
+    const maxDraft = limitOf("draft_chars"), maxSource = limitOf("source_chars");
+    if (count(text) > maxDraft) {
+      notice(`待保存底稿共 ${count(text).toLocaleString("zh-CN")} 字，超出 ${maxDraft.toLocaleString("zh-CN")} 字上限，请精简后再保存。`, true);
+      return;
+    }
+    if (count(sourceSnapshot) > maxSource) {
+      notice(`对照原文共 ${count(sourceSnapshot).toLocaleString("zh-CN")} 字，超出 ${maxSource.toLocaleString("zh-CN")} 字上限，请精简后再保存。`, true);
+      return;
+    }
     await runCommand({action: "save", text, original_text: sourceSnapshot, note, expected_current: expected()});
   }
   function adoptAllRight() {
@@ -875,10 +946,15 @@
     if (!handoff || typeof handoff.text !== "string" || !handoff.text.trim()) return;
     sourceMode = "paste";
     document.querySelector('input[name="source-mode"][value="paste"]').checked = true;
-    $("source-text").value = handoff.text.slice(0, 30000);
+    $("source-text").value = handoff.text;
     activeStep = 1;
     paintPasteCount(); paintSourceMode(); paintFlow(); persist();
-    notice("已从「新的她」带入人设草稿，选好整理强度后点「一键开始整理」即可逐段规范核对。");
+    const maxSource = limitOf("source_chars"), used = count(handoff.text);
+    if (used > maxSource) {
+      notice(`已完整带入来自「新的她」的草稿（${used.toLocaleString("zh-CN")} 字），但已超出 ${maxSource.toLocaleString("zh-CN")} 字上限，请精简后再开始整理。`, true);
+    } else {
+      notice("已从「新的她」带入人设草稿，选好整理强度后点「一键开始整理」即可逐段规范核对。");
+    }
   }
 
   $("cancel-generation").addEventListener("click", () => {

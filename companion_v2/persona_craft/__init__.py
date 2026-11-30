@@ -5,12 +5,14 @@ V1 的「人格标准化问卷」让模型改写人格并存回宿主，用户�
 """
 
 from .models import (DRAFT_KIND, DraftVersion, KINDS, MAX_DRAFT_CHARS, MAX_NOTE_CHARS, MAX_PAGE,
-                     PersonaSnapshot, RESTORE_KIND, clean_draft, clean_note, owner_key, version_id)
+                     MAX_PERSONA_SAFE_CAP_CHARS, MAX_PERSONA_SOURCE_CHARS, PersonaSnapshot, RESTORE_KIND,
+                     clean_draft, clean_note, clean_source, owner_key, version_id)
 from .repositories import PersonaDraftRepository
 from .service import PersonaWorkshop
 
 __all__ = [
     "DRAFT_KIND", "DraftVersion", "KINDS", "MAX_DRAFT_CHARS", "MAX_NOTE_CHARS", "MAX_PAGE",
-    "PersonaDraftRepository", "PersonaSnapshot", "PersonaWorkshop", "RESTORE_KIND",
-    "clean_draft", "clean_note", "owner_key", "version_id",
+    "MAX_PERSONA_SAFE_CAP_CHARS", "MAX_PERSONA_SOURCE_CHARS", "PersonaDraftRepository",
+    "PersonaSnapshot", "PersonaWorkshop", "RESTORE_KIND",
+    "clean_draft", "clean_note", "clean_source", "owner_key", "version_id",
 ]
