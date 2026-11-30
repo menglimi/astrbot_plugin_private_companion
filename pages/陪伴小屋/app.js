@@ -5562,18 +5562,26 @@ async function saveAllFeatures(){
 function allFeatureRowIsOn(row){
   return row.editable===false?Boolean(row.value):Boolean(allFeaturesState.draft?.[row.name]?.[row.field]);
 }
+let allFeaturePreparedCache=null;
+let allFeatureFilterTimer=0;
 function allFeatureFuzzyFilter(rows,rawQuery){
   const query=String(rawQuery??'').trim();
   if(!query)return rows.map(row=>({row,reason:'',matchedTerms:[]}));
   const engine=window.CompanionSearchEngine;
   if(engine&&typeof engine.prepare==='function'&&typeof engine.search==='function'){
-    const prepared=engine.prepare(rows,{
-      getTitle:r=>r.label,
-      getDesc:r=>r.help,
-      getKey:r=>`${r.field} ${r.key}`,
-      getAliases:r=>[r.groupTitle,r.domain,r.scopeLabel,r.sourceTag].filter(Boolean),
-      getGroup:r=>r.domain||r.groupTitle||'',
-    });
+    const sig=rows.map(r=>`${r.key}\u0001${r.label}`).join('\u0000');
+    let prepared=allFeaturePreparedCache&&allFeaturePreparedCache.engine===engine&&allFeaturePreparedCache.sig===sig
+      ?allFeaturePreparedCache.prepared:null;
+    if(!prepared){
+      prepared=engine.prepare(rows,{
+        getTitle:r=>r.label,
+        getDesc:r=>r.help,
+        getKey:r=>`${r.field} ${r.key}`,
+        getAliases:r=>[r.groupTitle,r.domain,r.scopeLabel,r.sourceTag].filter(Boolean),
+        getGroup:r=>r.domain||r.groupTitle||'',
+      });
+      allFeaturePreparedCache={engine,sig,prepared};
+    }
     return engine.search(prepared,query).map(hit=>({
       row:hit.item,
       reason:hit.reason||'',
@@ -5597,19 +5605,29 @@ function allFeatureHighlight(text,matchedTerms){
   const pattern=new RegExp(`(${terms.map(escRe).join('|')})`,'gi');
   return raw.split(pattern).map((part,idx)=>idx%2?`<mark>${escapeHTML(part)}</mark>`:escapeHTML(part)).join('');
 }
+let allFeatureExtPreparedCache={engine:null,prepared:null};
 function renderAllFeatureExtensionsStrip(rawQuery=''){
   const norm=s=>typeof normalizeSearchText==='function'?normalizeSearchText(s):String(s??'').normalize('NFKC').toLocaleLowerCase();
   const extMeta=new Map((allFeaturesState.extensionsMeta||[]).map(item=>[item.id,item]));
   const query=norm(rawQuery).trim();
+  const engine=window.CompanionSearchEngine;
+  let fuzzyMatchedExtIds=null;
+  if(query&&engine&&typeof engine.prepare==='function'&&typeof engine.search==='function'){
+    if(allFeatureExtPreparedCache.engine!==engine||!allFeatureExtPreparedCache.prepared){
+      allFeatureExtPreparedCache={
+        engine,
+        prepared:engine.prepare(ALL_FEATURE_NATIVE_EXTENSIONS,{getTitle:x=>x.name,getDesc:x=>x.desc,getKey:x=>x.id}),
+      };
+    }
+    fuzzyMatchedExtIds=new Set(engine.search(allFeatureExtPreparedCache.prepared,rawQuery,{limit:ALL_FEATURE_NATIVE_EXTENSIONS.length}).map(h=>h.item.id));
+  }
   const cards=ALL_FEATURE_NATIVE_EXTENSIONS.map(ext=>{
     const meta=extMeta.get(ext.id);
     const boolCount=meta?.bool_count||ext.defaultBoolCount;
     const runtimeExt=window.CompanionProduct?.extension?.(ext.id);
     const statusText=runtimeExt?.state?window.CompanionProduct?.statusLabel?.(runtimeExt.state)||'可配置':'专属面板';
     const matchesQuery=!query||norm(`${ext.name} ${ext.id} ${ext.desc}`).includes(query)
-      ||(window.CompanionSearchEngine?.search?.(
-        window.CompanionSearchEngine.prepare([ext],{getTitle:x=>x.name,getDesc:x=>x.desc,getKey:x=>x.id}),
-        rawQuery).length>0);
+      ||Boolean(fuzzyMatchedExtIds?.has(ext.id));
     if(query&&!matchesQuery)return '';
     return `<button type="button" class="all-feature-ext-card" data-detail="${escapeHTML(ext.detail)}">
       <span class="all-feature-ext-icon" aria-hidden="true">${I(ext.icon)}</span>
@@ -5777,7 +5795,15 @@ function openAllFeatureDetail(group, field=''){
   }
 }
 
+function scheduleAllFeatureFilter(value){
+  if(typeof clearTimeout==='function')clearTimeout(allFeatureFilterTimer);
+  if(typeof setTimeout!=='function'){filterAllFeatures(value);return;}
+  allFeatureFilterTimer=setTimeout(()=>{allFeatureFilterTimer=0;filterAllFeatures(value);},90);
+  allFeatureFilterTimer?.unref?.();
+}
 function filterAllFeatures(value){
+  if(typeof clearTimeout==='function')clearTimeout(allFeatureFilterTimer);
+  allFeatureFilterTimer=0;
   allFeaturesState.query=String(value??'');
   const board=allFeatureBoardGroups();
   const domainNames=[...new Set(board.map(group=>group.domain))];
@@ -6422,20 +6448,22 @@ function openDetailDialog(title,body){
 
 const searchIndex=[
   ['首页与小屋','生活总览、观察与家具能力','house','life','home',{aliases:['首页','小屋','总览']}],
-  ['状态与日程','身体与心情状态、生理期、睡眠与日程规划','activity','life','state',{aliases:['角色状态','日程','生理期','能量','健康','心情']}],
+  ['布置房间','切换小屋场景主题、房屋样式与家具摆放','sofa','life','home',{roomEditor:true,aliases:['房间布置','家具摆放','场景主题','房屋样式','装修小屋','小屋布局']}],
+  ['状态与日程','身体与心情状态、生理期、睡眠与日程规划细化','activity','life','state',{aliases:['角色状态','日程','生理期','能量','健康','心情','日程细化','日程密度']}],
   ['日记与生活','日记、睡眠、阅读与作息配置','notebook-pen','life','diary',{aliases:['日记','睡眠','阅读','作息','梦境']}],
   ['生活观察','日记、梦境、生活轨迹、状态与交互影响','scan-eye','home-section','observation',{aliases:['轨迹','观察']}],
   ['家具与能力','基础生活与拓展家具，启用状态和连接','armchair','home-section','furniture',{aliases:['能力目录','拓展','一起活动','共读','棋桌']}],
-  ['自我','角色档案、外貌口吻、相处资料与世界知识','user-round','manage','governance',{subtab:'profile',aliases:['角色档案','人设','角色设定']}],
+  ['自我','角色档案、外貌口吻、相处资料与世界知识','user-round','manage','governance',{subtab:'profile',aliases:['角色档案','人设','角色设定','人设工坊','配置层级','窗口覆盖']}],
   ['相处资料','核心用户称呼、关系定位与相处方式','heart-handshake','manage','governance',{subtab:'relationship',aliases:['关系资料','核心用户']}],
-  ['人格处理','规范人格、创建人格与拟人优化','notebook-pen','manage','governance',{subtab:'questionnaire',aliases:['人格问卷','创建人格','拟人优化']}],
+  ['人格处理','规范人格、创建人格与拟人优化','notebook-pen','manage','governance',{subtab:'questionnaire',aliases:['人格问卷','创建人格','拟人优化','人设工坊','长人设']}],
   ['世界知识','世界设定、导入来源与注入上限','book-open-text','manage','governance',{subtab:'knowledge',aliases:['世界观','知识库']}],
   ['关系网','查看用户与群聊之间的连接关系','network','manage','identity',{aliases:['人物关系']}],
   ['用户','用户目录、逐人资料与私聊默认权限','users-round','manage','identity-people',{aliases:['用户目录','私聊权限','陌生号']}],
   ['群聊','群聊目录、群内成员与成员线索','messages-square','manage','identity-groups',{aliases:['群聊目录','群成员','成员线索']}],
   ['跨窗口与跨群递话','私聊与群聊目标、确认和成员权限','corner-up-right','manage','identity-access',{aliases:['访问规则','递话','转告']}],
   ['关系与情感','角色关系记录、好感与情感状态','heart-handshake','manage','identity-feelings',{aliases:['情感','好感','关系记录']}],
-  ['事实与经历','本插件事实、原话、经历与冷归档','orbit','manage','memory',{subtab:'records',aliases:['记忆','共同经历','事实','冷归档']}],
+  ['事实与经历','本插件事实、原话、经历、事实治理与冷归档','orbit','manage','memory',{subtab:'records',aliases:['记忆','共同经历','事实','冷归档','整理与修复','来源与经历']}],
+  ['事实治理','已保存事实的更正、钉选、撤回与遗忘治理','shield-check','manage','memory',{subtab:'records',memoryArea:'facts',aliases:['事实更正','钉选事实','遗忘事实','撤回事实']}],
   ['整理策略','事实反思、对话情节与习惯学习设置','sliders-horizontal','manage','memory',{subtab:'settings',aliases:['记忆设置','反思设置','习惯学习']}],
   ['学习与反思','成长进展、表达学习、行为学习与每日复盘','graduation-cap','manage','learning',{subtab:'overview',aliases:['复盘','成长','表达学习','行为学习','学习总览']}],
   ['角色学习策略','技能成长与表达学习的角色级策略','sliders-horizontal','manage','learning',{subtab:'strategy',aliases:['角色策略','技能策略','自定义技能域','表达学习策略']}],
@@ -6445,15 +6473,18 @@ const searchIndex=[
   ['行为模仿','群聊行为模仿策略与习得互动习惯','users','manage','learning',{subtab:'behavior',aliases:['行为学习','群聊习惯','模仿策略']}],
   ['语义目录','全局语义模型策略与观察素材分类','library','manage','learning',{subtab:'semantic',aliases:['全局语义策略','语义素材']}],
   ['每日复盘','角色每日自我复盘开关与历史复盘记录','history','manage','learning',{subtab:'reflection',aliases:['自我复盘','每日反思','插件复盘','self_review']}],
-  ['感知','时空环境、模型能力、现实触及、健康与撤回记录','scan-eye','manage','perception',{aliases:['环境','历法','撤回','余额','健康感知']}],
+  ['感知','感知仪表盘、时空环境、模型能力、现实触及、外部资讯、健康与撤回记录','scan-eye','manage','perception',{aliases:['感知仪表盘','感知总览','环境','历法','撤回','余额','健康感知','时空与环境']}],
+  ['日期与历法','当前日期时区、节假日、农历、节气与黄历上下文设置','calendar-days','manage','perception',{perceptionTab:'config-environment:perception-detail-calendar',aliases:['历法','日历','节气','黄历','农历','日期设置']}],
+  ['外部资讯','外部资讯来源、网络探索与每日资讯池配置','newspaper','manage','perception',{perceptionTab:'config-news:perception-detail-external',aliases:['资讯来源','AI 资讯','网络探索','外部资讯与检索','每日资讯']}],
   ['现实触及','屏幕读取、手机摄像头授权与米家家居','radio','manage','perception',{perceptionTab:'config-screen',aliases:['屏幕','摄像头','米家','设备授权']}],
   ['理解','图片、视频、文件、网页与合并转发理解','brain-circuit','manage','understanding',{understandingTab:'overview',aliases:['图片理解','视频理解','文件理解','网页理解','合并转发']}],
   ['决策','本轮唤醒、回复节奏、安全防护与群聊参与判断','brain','manage','decision',{decisionView:'overview',aliases:['群聊参与','唤醒','插话','安全防护']}],
-  ['行动','QQ 空间动态互动、发说说与拓展行动能力','play','manage','action',{aliases:['QQ 空间','说说','好友动态','空间']}],
-  ['主动联系','主动契机、联系节律盘、晨间唤醒与开口闸门','heart-handshake','manage','contact',{contactView:'dial',aliases:['节律盘','免打扰','晨间唤醒','契机','开口闸门']}],
+  ['行动','QQ 空间能力开关、频控与主题策略、发说说与拓展行动能力','play','manage','action',{aliases:['QQ 空间','说说','好友动态','空间','空间能力开关','频控与主题策略']}],
+  ['主动联系','主动契机、强度档位、联系节律盘、晨间唤醒与开口闸门','heart-handshake','manage','contact',{contactView:'dial',aliases:['节律盘','免打扰','晨间唤醒','契机','开口闸门','强度档位','主动联系强度','联系节奏']}],
+  ['主动检视','查看主动联系素材池、外部素材、历史主动记录与触发诊断','sparkles','manage','contact',{contactView:'materials',aliases:['素材与主动检视','外部素材','主动记录','主动素材池','内部记录']}],
   ['表达','文字风格与分段、语音朗读、表情配图与平台动作','message-square-more','manage','expression',{subtab:'text',aliases:['文字风格','分段','语音朗读','表情配图','平台动作','戳一戳']}],
   ['产出','图像生成触发、额度审核与模型路线','shapes','manage','output',{outputTab:'visual',aliases:['生图','图像生成','生图触发']}],
-  ['产出图库','查看、导出与管理当前角色已生成的图片','images','manage','output',{outputTab:'gallery',aliases:['相册','图库','生图相册']}],
+  ['产出图库','查看、筛选、导出与管理当前角色与群聊已生成的图片','images','manage','output',{outputTab:'gallery',aliases:['相册','图库','生图相册','群聊相册','来源筛选','图库导出']}],
   ['参考素材与衣柜','参考图、衣柜穿搭与素材管理','shirt','manage','output',{outputTab:'materials',aliases:['参考图','衣柜','穿搭','素材']}],
   ['创作与作品','Content 作品库、原生创作与作品预览','book-open','manage','output',{outputTab:'creation',aliases:['作品库','创作书架','Content','原稿','小说']}],
   ['模型与连接','功能任务路由、主备模型与后台任务预算','sliders-horizontal','manage','models',{subtab:'fn',aliases:['任务模型','功能模型','模型路由','模型管理','陪伴通用模型','备用模型']}],
@@ -6461,17 +6492,19 @@ const searchIndex=[
   ['生图模型','在线生图、ComfyUI 与 SD WebUI 连接','image','manage','models',{subtab:'image',aliases:['ComfyUI','SD WebUI','文生图','改图','画图']}],
   ['联网搜索模型','DeepSeek 与外置联网搜索服务配置','globe','manage','models',{subtab:'search',aliases:['联网搜索','搜索服务','DeepSeek 搜索','网页搜索']}],
   ['计价与汇率','模型单价配置、币种显示与实时汇率','coins','manage','models',{subtab:'pricing',aliases:['模型单价','单价','汇率','费用','价格','成本']}],
-  ['额度看板','多站点余额监控、指定主站、双单位切换与陪伴余额感知联动','wallet-cards','manage','models',{subtab:'quota',aliases:['多站点余额','中转站余额','NewAPI 额度','神人站','余额看板','指定主站','主站','主站点','切换主站','账户余额','quota']}],
+  ['额度看板','多站点余额监控、订阅余量与滚动窗口、指定主站、双单位切换与陪伴余额感知联动','wallet-cards','manage','models',{subtab:'quota',aliases:['多站点余额','中转站余额','NewAPI 额度','神人站','余额看板','指定主站','主站','主站点','切换主站','账户余额','订阅余量','订阅窗口','滚动窗口','5小时窗口','quota']}],
   ['Laya 决策模型','Laya 决策接口、连接测试与运行日志','cpu','manage','models',{subtab:'laya',aliases:['Laya','外置决策']}],
   ['治理与维护','Token 费用统计、运行诊断、投递排障与缓存状态','settings-2','manage','maintenance',{aliases:['运行诊断','运行状态','排障','Token 统计','费用统计']}],
+  ['任务提示词','查看与自定义各后台模型任务的运行提示词模板','file-code-2','manage','maintenance',{subtab:'prompts',aliases:['提示词模板','任务提示','模型提示词']}],
+  ['系统提示词','编辑角色级系统提示词并按场景预览上下文与预算','scroll-text','manage','maintenance',{subtab:'system-prompts',aliases:['提示词预览','场景预览','核心回复策略','reply_policy','proactive_judge','上下文预算','系统提示']}],
   ['每日巡视','每日状态巡视时刻、记录与保留时长','scan-heart','manage','maintenance',{subtab:'patrol',aliases:['巡视','状态巡视']}],
   ['回复诊断','当前会话最近回复的组成、耗时与诊断详情','stethoscope','manage','maintenance',{subtab:'reply-diagnostics',aliases:['消息诊断','回复排障']}],
   ['资料与维护','插件存储空间占用、数据库体检与一键瘦身','database','manage','data',{subtab:'storage',aliases:['存储管理','插件存储','数据清理','数据库瘦身','数据库体检','一键瘦身','VACUUM']}],
-  ['性能调优','五档性能预设（自动/省内存/平衡/高性能/兼容稳妥）与高级微调','gauge','manage','data',{subtab:'tuning',aliases:['性能档位','省内存','低配机','平衡推荐','高性能','兼容稳妥','机械硬盘','HDD','卡顿','防卡顿']}],
+  ['性能调优','五档性能预设（自动/省内存/平衡/高性能/兼容稳妥）与高级微调','gauge','manage','data',{subtab:'tuning',aliases:['性能档位','极简','极简模式','极简网页模式','省内存','低配机','平衡推荐','高性能','兼容稳妥','机械硬盘','HDD','卡顿','防卡顿']}],
   ['备份与还原','创建、校验与还原插件数据备份','archive','manage','data',{subtab:'backup',aliases:['备份','还原','恢复']}],
   ['旧版资料迁入','从旧版数据目录迁入角色与历史资料','folder-input','manage','data',{subtab:'migration',aliases:['迁移','旧版数据']}],
   ['配置导入导出','导出脱敏配置快照或从文件导入','arrow-up-down','manage','data',{subtab:'port',aliases:['导出配置','导入配置']}],
-  ['账号与会话','陪伴通用模型（全局默认）、Bot 账号、角色映射与窗口绑定','power','manage','host',{aliases:['Bot 账号','角色映射','会话','私聊目标','陪伴通用模型','共享启动模型','插件启动模型','全局默认模型']}],
+  ['账号与会话','陪伴通用模型（全局默认）、Bot 账号、角色映射与跨平台共享窗口绑定','power','manage','host',{aliases:['Bot 账号','角色映射','会话','私聊目标','陪伴通用模型','共享启动模型','插件启动模型','全局默认模型','跨平台','跨平台共用','共享角色','微信']}],
   ['开始使用','首次连接、陪伴通用模型、选择对象与快速配置','rocket','manage','setup',{aliases:['首次连接','引导','新手配置','陪伴通用模型','快速配置']}],
   ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone',{aliases:['ADB','手机操作','安卓']}],
   ['手机端连接','陪伴终端配对、网关与上报','link-2','manage','mobile',{aliases:['陪伴终端','配对','网关','手机上报']}],
@@ -7006,8 +7039,8 @@ function focusTokenTaskElement(element,{highlight=false}={}){
   if(highlight)applySearchHighlight(element);
   return true;
 }
-const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field]';
-const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','nativeField','perceptionField','field','stateField','guardField','balanceField'];
+const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field],[data-hw-perception-field],[data-output-native-field],[data-output-scene-field],[data-native-wake-field],[data-qw-field],[data-qw-aw-field],[data-tuning-field],[data-model-field],[data-tts-field],[data-img-config-field],[data-laya-field],[data-laya-decision],[data-calendar-field],[data-profile-field]';
+const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','nativeField','perceptionField','field','stateField','guardField','balanceField','hwPerceptionField','outputNativeField','outputSceneField','nativeWakeField','qwField','qwAwField','tuningField','modelField','ttsField','imgConfigField','layaField','layaDecision','calendarField','profileField'];
 function matchSearchField(host,fieldName,fieldAttr=''){
   if(!host||!fieldName)return null;
   const safe=globalThis.CSS?.escape?.(fieldName)||String(fieldName).replace(/["\\]/g,'\\$&');
@@ -7119,6 +7152,12 @@ async function openSearchPage(data){
         document.querySelector(`#contactWorkspace [data-view="${opts.contactView}"]`)?.click();
       }
     }
+    if(opts.memoryArea){
+      const areaBtn=document.getElementById(`memory-area-${opts.memoryArea}`);
+      if(areaBtn){areaBtn.click?.();focusTokenTaskElement(areaBtn,{highlight:true});}
+      else waitAndFocusTarget({root:'#memoryWorkspace',selector:`#memory-area-${opts.memoryArea}`,highlight:true},jump);
+    }
+    if(opts.roomEditor&&typeof openRoomEditor==='function')openRoomEditor();
   });
   return true;
 }
@@ -7167,6 +7206,13 @@ async function openSearchSetting(result){
     /* 嵌入工作区 iframe（如账号与会话中的陪伴通用模型 / 备用模型）：发消息滚动高亮。 */
     if(location.workspaceFocus){
       product?.focusWorkspace?.(location.workspaceFocus.workspace,location.workspaceFocus.selector,{highlight:true});
+      return;
+    }
+    if(location.roomEditor){
+      if(typeof openRoomEditor==='function')openRoomEditor();
+      if(location.selector){
+        waitAndFocusTarget({root:location.root||'#roomEditor',selector:location.selector,highlight:true},jump);
+      }
       return;
     }
     /* 开始使用快速配置分区（如快速配置 → 模型）。 */
@@ -7733,7 +7779,7 @@ document.addEventListener('paste',event=>{
 });
 document.addEventListener('input',event=>{
   const el=event.target;
-  if(el.dataset.allFeatureFilter!==undefined){if(!event.isComposing)filterAllFeatures(el.value);return;}
+  if(el.dataset.allFeatureFilter!==undefined){if(!event.isComposing)scheduleAllFeatureFilter(el.value);return;}
   /* QQ 空间的草稿只在这里同步进状态：动作结束后整块重画，正文才不会丢。 */
   if(el.dataset.qzoneDraft==='publish'){qzoneState.publishDraft=el.value;qzoneCounts();}
   if(el.dataset.qzoneDraft==='reply'){qzoneState.replyDraft=el.value;qzoneState.replyDraftFor=Number(el.dataset.qzonePost);qzoneCounts();}
