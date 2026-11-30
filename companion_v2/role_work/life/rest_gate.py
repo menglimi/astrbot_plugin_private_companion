@@ -381,6 +381,37 @@ def sleep_receipts(runtime, context, *, limit=MAX_SLEEP_RECEIPTS):
     return tuple(activities)
 
 
+def active_sleep_execution(runtime, context, *, now):
+    """Return resting state strictly from an active execution-confirmed sleep receipt.
+
+    Used by background scheduling even when ``enable_rest_reply_simulation`` is
+    off: disabling passive rest-reply deferral only means incoming user messages
+    are answered immediately, while an actively sleeping role whose background
+    state is frozen should still defer discretionary proactive outreach until
+    ``wake_at``.
+    """
+    now = normalize_utc(now, field="rest gate time")
+    try:
+        receipts = sleep_receipts(runtime, context)
+    except Exception:
+        receipts = ()
+    if not receipts:
+        return {"resting": False, "reason": "not_sleeping", "sleep": None, "wake_at": None, "until_seconds": None}
+    activity = receipts[-1]
+    wake_at = activity.work.due_at if activity.work else None
+    if activity.state is ActivityState.PAUSED:
+        return {"resting": False, "reason": "sleep_interrupted", "sleep": activity.activity_id,
+                "wake_at": wake_at, "until_seconds": 0.0}
+    if activity.state is not ActivityState.ACTIVE:
+        return {"resting": False, "reason": "not_sleeping", "sleep": None, "wake_at": None, "until_seconds": None}
+    if wake_at is not None and wake_at <= now:
+        return {"resting": False, "reason": "sleep_timer_due", "sleep": activity.activity_id,
+                "wake_at": wake_at, "until_seconds": 0.0}
+    until = None if wake_at is None else max(0.0, (wake_at - now).total_seconds())
+    return {"resting": True, "reason": "sleep_execution", "sleep": activity.activity_id,
+            "wake_at": wake_at, "until_seconds": until}
+
+
 def sleep_context(runtime, context, *, now, settings=None):
     """Is the role actually asleep inside one configured window right now?"""
     settings = settings or Settings.from_values(DEFAULTS)
