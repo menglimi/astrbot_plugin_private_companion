@@ -211,6 +211,40 @@ class LegacyStagingReceiptTests(unittest.TestCase):
 
 
 class MultiHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_mapping_saves_a_persona_missing_from_the_compiled_host_cache(self):
+        candidate = multi_config()
+        self.controller = self.make_controller(candidate)
+        manager = self.native.persona_manager
+        rows = [NS(persona_id=name, system_prompt=record["prompt"])
+                for name, record in self.native.persona_records.items()]
+        rows.append(NS(persona_id="deepseek-girl", system_prompt="已保存的新角色。"))
+        manager.personas = rows[:-1]
+        manager.default_persona = "original"
+        manager.get_all_personas = AsyncMock(return_value=rows)
+
+        def compile_personas():
+            self.native.persona_records.update(
+                {item.persona_id: {"name": item.persona_id, "prompt": item.system_prompt}
+                 for item in manager.personas})
+
+        manager.get_v3_persona_data = compile_personas
+        def save(document):
+            self.controller.config.clear()
+            self.controller.config.update(deepcopy(document))
+
+        self.controller.save_plugin_config = save
+        updated = deepcopy(candidate)
+        updated["multi_host"]["personas"].append(
+            {"bot_id": "bot-a", "persona_id": "deepseek-girl", "role_id": "role-new"})
+
+        result = await self.controller.apply_bindings(updated)
+
+        self.assertTrue(result["saved"], result)
+        self.assertTrue(result["started"], result)
+        self.assertEqual(manager.default_persona, "original")
+        mapping = find_persona_mapping(self.controller.settings.personas, "bot-a", "deepseek-girl")
+        self.assertEqual(mapping.role_id, "role-new")
+
     async def test_image_executor_reconnect_rebuilds_the_native_session(self):
         await self.start_host()
         session, registry = self.controller.session, self.controller.native_extensions

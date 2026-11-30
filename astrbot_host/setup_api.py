@@ -35,7 +35,7 @@ from .bootstrap_provider import (active_chat_provider_info, provider_capabilitie
 from .identity_derivation import derive_bot_id, derive_role_id, normalize_persona_id
 from .management_identity import dashboard_operator
 from .page_api import read_user_hint_preferences
-from .persona_catalog import available_personas
+from .persona_catalog import available_personas, refresh_persona_mapping_cache
 from .settings import HostControlError
 from .setup_state import SETUP_STEPS, SetupStateStore, SetupStepsIncomplete
 from .display_names import display_names
@@ -773,6 +773,9 @@ class SetupWebAPI:
             selector = getattr(self.controller, "select_core_binding", None)
             if not callable(selector):
                 raise TaskError("setup_binding_unavailable", "the active host cannot select a private window directly")
+            selected_persona = data.get("persona_id", "")
+            if isinstance(selected_persona, str):
+                await refresh_persona_mapping_cache(self.controller.context, (selected_persona.strip(),))
 
             def select_sync():
                 result = selector(
