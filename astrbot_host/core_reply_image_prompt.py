@@ -172,7 +172,8 @@ def _reference_date(session):
             snapshot = json.loads(snapshot)
         except ValueError:
             snapshot = None
-    clock = snapshot.get("current_local_time") if isinstance(snapshot, Mapping) else None
+    clock = (snapshot.get("current_local_time") or snapshot.get("local_calendar_context")
+             if isinstance(snapshot, Mapping) else None)
     if isinstance(clock, Mapping):
         timezone_name = clock.get("timezone") or timezone_name
     return at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
