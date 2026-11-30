@@ -6484,25 +6484,25 @@ const configSearchLocations={
   image_review:{next:'manage',tab:'output',outputTab:'visual',root:'#imageControlWorkspace'},
   'image.output':{next:'manage',tab:'output',outputTab:'visual',root:'#imageOutputWorkspace'},
   reaction:{next:'manage',tab:'expression',expressionModule:'expression-reaction',root:'#reactionConfigWorkspace'},
-  busy_gate:{next:'manage',tab:'contact',contactView:'gates',root:'#replyGateConfigWorkspace'},
+  busy_gate:{next:'manage',tab:'contact',contactView:'gates',root:'#replyGateConfigWorkspace',scopeRequirement:'private',scopeHint:'忙碌顺延与开口闸门为私聊专属设置；请切换到私聊窗口后编辑。'},
   budget:{next:'manage',tab:'models',modelsTab:'fn',root:'#budgetConfigWorkspace'},
   recall:{next:'manage',tab:'perception',perceptionTab:'config-recall:perception-detail-recalls',root:'#recallConfigWorkspace'},
   screen:{next:'manage',tab:'perception',perceptionTab:'config-screen:perception-detail-screen',root:'#screenConfigWorkspace'},
   web_understanding:{next:'manage',tab:'understanding',understandingTab:'web',root:'#webUnderstandingWorkspace'},
-  person:{next:'manage',tab:'identity-people',identitySettings:'person',root:'#personConfigWorkspace'},
-  private_access:{next:'manage',tab:'identity-people',identitySettings:'private-access',root:'#privateAccessWorkspace'},
+  person:{next:'manage',tab:'identity-people',identitySettings:'person',root:'#personConfigWorkspace',scopeRequirement:'private',scopeHint:'人物与私聊授权为私聊专属设置；请切换到私聊窗口后编辑。'},
+  private_access:{next:'manage',tab:'identity-people',identitySettings:'private-access',root:'#privateAccessWorkspace',scopeRequirement:'private',scopeHint:'私聊访问规则为私聊专属设置；请切换到私聊窗口后编辑。'},
   private_access_installation:{next:'manage',tab:'identity-people',identitySettings:'stranger-access',root:'#identityStrangerAccessSettingsWorkspace'},
   relay:{next:'manage',tab:'identity-access',root:'#relayConfigWorkspace'},
   role_growth:{next:'manage',tab:'identity-people',identitySettings:'person'},
   'role.growth.skills':{next:'manage',tab:'learning',subtab:'strategy',root:'#growthConfigWorkspace'},
   'expression.learning':{next:'manage',tab:'learning',subtab:'strategy',root:'#expressionLearningConfigWorkspace'},
   role_profile:{next:'manage',tab:'governance',subtab:'profile',root:'#roleProfileConfigWorkspace'},
-  relationship_profile:{next:'manage',tab:'governance',subtab:'relationship',root:'#relationshipProfileConfigWorkspace',focusSection:'',fieldAttr:'data-self-relationship-field'},
-  library:{next:'life',tab:'diary',subtab:'archive',root:'#libraryConfigWorkspace'},
+  relationship_profile:{next:'manage',tab:'governance',subtab:'relationship',root:'#relationshipProfileConfigWorkspace',focusSection:'',fieldAttr:'data-self-relationship-field',scopeRequirement:'private',scopeHint:'相处资料为私聊专属设置；请切换到私聊窗口后编辑。'},
+  library:{next:'life',tab:'diary',subtab:'archive',root:'#libraryConfigWorkspace',scopeRequirement:'private',scopeHint:'书架与阅读为私聊专属设置；请切换到私聊窗口后编辑。'},
   'content.authoring':{next:'manage',tab:'output',outputTab:'creation',root:'#contentAuthoringWorkspace'},
   wardrobe:{next:'manage',tab:'output',outputTab:'materials',root:'#materialControlWorkspace'},
   'photo.reference':{next:'manage',tab:'output',outputTab:'materials',root:'#materialControlWorkspace'},
-  'proactive.contact':{next:'manage',tab:'contact',contactView:'dial',contactFocus:true,root:'#contactWorkspace'},
+  'proactive.contact':{next:'manage',tab:'contact',contactView:'dial',contactFocus:true,root:'#contactWorkspace',scopeRequirement:'private',scopeHint:'主动联系为私聊专属设置；请切换到私聊窗口后编辑。'},
   voice_reply:{next:'manage',tab:'expression',subtab:'voice',expressionModule:'expression-voice',root:'#voiceReplyPolicyWorkspace'},
   poke:{next:'manage',tab:'expression',subtab:'platform',expressionModule:'expression-platform',root:'#pokePolicyWorkspace'},
   forward_intake:{next:'manage',tab:'understanding',understandingTab:'forwards',root:'#forwardIntakeWorkspace'},
@@ -6540,7 +6540,8 @@ function contactSearchView(entry){
 }
 function configSearchLocation(entry){
   /* 专用编辑器与多子签分区统一在此归口解析，确保全局搜索单一真源。 */
-  if(entry.group==='role.state')return {next:'life',tab:'state',stateKind:entry.section,stateField:entry.field};
+  if(entry.group==='role.state')return {next:'life',tab:'state',stateKind:entry.section,stateField:entry.field,
+    scopeRequirement:'private',scopeHint:'角色状态与日程维护为私聊专属设置；请切换到私聊窗口后编辑。'};
   if(entry.group==='memory')return {next:'manage',tab:'memory',subtab:'settings',memoryRoute:'settings',
     root:'#memorySettingsHost',focusSection:entry.section};
   if(entry.group==='conversation.perception'){
@@ -6553,7 +6554,8 @@ function configSearchLocation(entry){
   }
   if(entry.group==='proactive.contact')return {next:'manage',tab:'contact',
     contactView:contactSearchView(entry),contactFocus:true,contactField:entry.field,
-    contactSection:entry.section||'',root:'#contactWorkspace'};
+    contactSection:entry.section||'',root:'#contactWorkspace',
+    scopeRequirement:'private',scopeHint:'主动联系为私聊专属设置；请切换到私聊窗口后编辑。'};
   if(entry.group==='image.output'){
     if(entry.section==='scenes')return {next:'manage',tab:'output',outputTab:'capabilities',
       root:'.output-scene-presets',focusSection:''};
@@ -6570,8 +6572,10 @@ function configSearchLocation(entry){
     ?{next:'manage',tab:'identity-groups',identitySettings:'group-clues',root:'#memberClueWorkspace',focusSection:''}
     :{next:'manage',tab:'governance',subtab:'knowledge',root:'#knowledgeConfigWorkspace'};
   if(entry.group==='life')return ['rest','backlog'].includes(entry.section)
-    ?{next:'manage',tab:'contact',contactView:'gates',root:'#replyGateConfigWorkspace'}
-    :{next:'life',tab:'diary',subtab:'archive',root:'#lifeConfigWorkspace'};
+    ?{next:'manage',tab:'contact',contactView:'gates',root:'#replyGateConfigWorkspace',
+      scopeRequirement:'private',scopeHint:'作息与积压门控为私聊专属设置；请切换到私聊窗口后编辑。'}
+    :{next:'life',tab:'diary',subtab:'archive',root:'#lifeConfigWorkspace',
+      scopeRequirement:'private',scopeHint:'日记、梦境与生活作息为私聊专属设置；请切换到私聊窗口后编辑。'};
   if(entry.group==='group_participation'&&entry.section==='behavior')return {next:'manage',tab:'learning',subtab:'behavior',root:'#behaviorLearningConfigWorkspace'};
   if(entry.group==='group_participation')return entry.section==='denoise'
     ?{next:'manage',tab:'expression',expressionModule:'expression-group',root:'#groupDenoiseWorkspace',focusSection:''}
@@ -6850,13 +6854,16 @@ function handleGlobalSearchKeydown(event){
     event.preventDefault();flushSearchRender();moveSearchSelection(event.key==='ArrowDown'?1:-1);return;
   }
   if(event.key==='PageDown'||event.key==='PageUp'){
-    event.preventDefault();moveSearchSelection(event.key==='PageDown'?5:-5);return;
+    event.preventDefault();flushSearchRender();moveSearchSelection(event.key==='PageDown'?5:-5);return;
   }
   if(event.key==='Home'||event.key==='End'){
-    event.preventDefault();
-    if(visibleSearchResults.length){
-      activeSearchResultIndex=event.key==='Home'?0:visibleSearchResults.length-1;
-      updateSearchSelection();
+    const inputVal=$('#globalSearch')?.value||'';
+    if(!inputVal||event.altKey){
+      event.preventDefault();flushSearchRender();
+      if(visibleSearchResults.length){
+        activeSearchResultIndex=event.key==='Home'?0:visibleSearchResults.length-1;
+        updateSearchSelection();
+      }
     }
     return;
   }
@@ -7107,7 +7114,11 @@ async function openSearchPage(data){
     if(opts.perceptionTab)activatePerceptionTab(opts.perceptionTab,{focus:true,scroll:true});
     if(opts.understandingTab)window.CompanionUnderstandingPage?.select?.(opts.understandingTab,{focus:true});
     if(opts.decisionView)window.CompanionDecisionPage?.setView?.(opts.decisionView);
-    if(opts.contactView)document.querySelector(`#contactWorkspace [data-view="${opts.contactView}"]`)?.click();
+    if(opts.contactView){
+      if(!window.CompanionContactPage?.selectView?.(opts.contactView)){
+        document.querySelector(`#contactWorkspace [data-view="${opts.contactView}"]`)?.click();
+      }
+    }
   });
   return true;
 }
@@ -7139,14 +7150,17 @@ async function openSearchSetting(result){
     memoryWorkspaceRoute=location.memoryRoute;
     if(route==='manage'&&manageTab==='memory')render();
   }
-  /* 群聊专属设置（如本群主动插话）：若当前会话非群聊，先落到决策页并给出明确轻量提示。 */
+  /* 作用域提示：私聊搜群聊专属设置时落到决策页并提示；群聊搜私聊专属设置时仍完成定位并弹轻量提示。 */
+  const currentScope=product?.target?.()?.scope_kind;
   if(location.scopeRequirement==='group'){
-    const currentScope=product?.target?.()?.scope_kind;
     if(currentScope&&currentScope!=='group'){
       if(location.decisionView)window.CompanionDecisionPage?.setView?.(location.decisionView);
       toast(location.scopeHint||'此项为群聊专属设置；请先切换到群聊窗口后再编辑。');
       return true;
     }
+  }
+  if(location.scopeRequirement==='private'&&currentScope&&currentScope!=='private'){
+    toast(location.scopeHint||'此项为私聊专属设置；请先切换到私聊窗口后再编辑。');
   }
   requestAnimationFrame(()=>{
     if(jump!==tokenTaskSettingsJump)return;
@@ -7164,6 +7178,7 @@ async function openSearchSetting(result){
       return;
     }
     if(location.modelsTab)window.CompanionModelsPage?.selectTab?.(location.modelsTab,{notify:false});
+    if(location.modelsSub)window.CompanionModelsPage?.selectSub?.(location.modelsSub);
     if(location.quotaFocus){
       const handled=window.CompanionModelsPage?.focusQuota?.(location.quotaFocus,location.quotaField||'');
       if(!handled&&location.selector){
@@ -7172,6 +7187,7 @@ async function openSearchSetting(result){
       return;
     }
     if(location.modelsTask){
+      if(window.CompanionModelsPage?.focusTask?.(location.modelsTask))return;
       const safeTask=globalThis.CSS?.escape?.(location.modelsTask)||String(location.modelsTask).replace(/["\\]/g,'\\$&');
       const taskSel=`[data-fncard="${safeTask}"], [data-model-open="${safeTask}"], [data-model-kind="${safeTask}"], [data-task-kind="${safeTask}"], [data-model-task="${safeTask}"]`;
       waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:taskSel,highlight:true},jump);
@@ -7215,7 +7231,11 @@ async function openSearchSetting(result){
       window.CompanionContactPage.focusField(location.contactField||entry.field,location.contactSection||entry.section||'');
       return;
     }
-    if(location.contactView)document.querySelector(`#contactWorkspace [data-view="${location.contactView}"]`)?.click();
+    if(location.contactView){
+      if(!window.CompanionContactPage?.selectView?.(location.contactView)){
+        document.querySelector(`#contactWorkspace [data-view="${location.contactView}"]`)?.click();
+      }
+    }
     if(entry.group==='conversation.presentation'){
       if(!location.understandingTab)window.CompanionReplyPage?.selectSection?.(entry.section,{scroll:false});
     }

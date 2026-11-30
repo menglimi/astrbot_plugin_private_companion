@@ -1013,7 +1013,17 @@ window.CompanionModelsPage = (() => {
         if (draft && (draft.touched || draft.pending)) draft.stale = true;
       }
       s.bad = true; s.denied = false; s.notice = fail(err, "无法读取任务配置，请点击重新读取。"); }
-    finally { s.loading = false; if (current(ticket, s)) render(); } }
+    finally {
+      s.loading = false;
+      if (current(ticket, s)) {
+        render();
+        if (pendingTaskFocus && s.status) {
+          const queued = pendingTaskFocus;
+          pendingTaskFocus = null;
+          focusTask(queued.kind, { openInspector: queued.openInspector });
+        }
+      }
+    } }
   async function reloadConflict(s, ticket) {
     const data = await api("GET", taskPath, {layer: s.layer || "role"}, TASK_CONFIG_TIMEOUT_MS);
     if (!current(ticket, s)) return false;
@@ -4120,6 +4130,63 @@ window.CompanionModelsPage = (() => {
     }
     return true;
   }
+  let pendingTaskFocus = null;
+  function selectSub(sub) {
+    if (!state || !root?.isConnected || !["cfg", "pol"].includes(sub)) return false;
+    selectTab("fn", { notify: false });
+    if (state.sub !== sub) {
+      state.sub = sub;
+      state.expanded = null;
+      state.drawer = null;
+      render();
+    }
+    return true;
+  }
+  function focusTask(kind, { openInspector = false } = {}) {
+    if (!kind || !state || !root?.isConnected) return false;
+    const s = state;
+    selectTab("fn", { notify: false });
+    s.sub = "cfg";
+    s.view = "tasks";
+    s.providerFilter = null;
+    s.query = "";
+    s.custom = null;
+    s.lane = "all";
+    s.drawer = null;
+    if (!s.status || s.loading) {
+      pendingTaskFocus = { kind, openInspector };
+      render();
+      return true;
+    }
+    pendingTaskFocus = null;
+    const task = taskOf(s, kind);
+    if (task) {
+      const laneKey = "lane:" + (task.lane === "foreground" ? "foreground" : "background");
+      if (s.groupCollapsed[laneKey]) s.groupCollapsed[laneKey] = false;
+      const ownerGroup = taskGroups(s).find(([, items]) => items.some(([k]) => k === kind));
+      if (ownerGroup && s.groupCollapsed[ownerGroup[0]]) s.groupCollapsed[ownerGroup[0]] = false;
+    }
+    if (openInspector) s.expanded = kind;
+    render();
+    const locate = () => {
+      if (!root?.isConnected) return;
+      const safe = globalThis.CSS?.escape?.(kind) || String(kind).replace(/["\\]/g, "\\$&");
+      const row = root.querySelector(`[data-task-row="${safe}"]`) || root.querySelector(`[data-model-open="${safe}"]`);
+      if (!row) return;
+      const reduced = Boolean(
+        document.body?.classList?.contains?.("reduce-motion")
+        || ["low", "off"].includes(document.documentElement?.dataset?.motion)
+        || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+      );
+      row.scrollIntoView?.({ behavior: reduced ? "instant" : "smooth", block: "center" });
+      const trigger = row.matches?.("[data-model-open]") ? row : row.querySelector?.(`[data-model-open="${safe}"]`);
+      trigger?.focus?.({ preventScroll: true });
+      window.CompanionSearchHighlight?.(row);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(locate);
+    else locate();
+    return true;
+  }
   function focusQuota(section = "awareness", field = "") {
     if (!state || !root?.isConnected) return false;
     selectTab("quota", { notify: false });
@@ -4190,6 +4257,7 @@ window.CompanionModelsPage = (() => {
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); }
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); }
     if (state) { quotaWorkbench()?.unmount?.(state.quota); state.loading = false; state.busy = false; state.globalBusy = false; }
+    pendingTaskFocus = null;
     root = null; state = null; path = taskPath = key = null; onTabChange = null; }
   function mount(element, options = {}) { unmount(); root = element; if (!root) return; onTabChange = typeof options.onTabChange === "function" ? options.onTabChange : null; const product = window.CompanionProduct;
     /* 这里原先先判断 hosted()，桥还没注入时直接写「从 AstrBot 管理界面打开陪伴小屋后…」。
@@ -4378,5 +4446,5 @@ window.CompanionModelsPage = (() => {
   }
   const isBusy = () => Boolean(state && (state.busy || state.globalBusy || state.voice?.busy || state.voice?.ttsBusy
     || state.voice?.ttsTesting || state.image?.busy || state.image?.configSaving || state.laya?.busy || state.search?.busy || pricingWorkbench()?.isBusy?.(state.pricing) || quotaWorkbench()?.isBusy?.(state.quota)));
-  return { mount, unmount, selectTab, focusQuota, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges };
+  return { mount, unmount, selectTab, selectSub, focusTask, focusQuota, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges };
 })();
