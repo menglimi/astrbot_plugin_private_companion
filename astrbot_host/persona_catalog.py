@@ -21,9 +21,8 @@ import inspect
 from typing import Any
 
 
-# Tried in order. Each entry is the attribute name to look for; the first callable
-# wins, so a host that adds one of these later is picked up without a code change.
-ENUMERATORS = ("get_personas", "get_all_personas", "list_personas", "get_persona_list")
+# Compatibility enumerators for hosts without the saved-persona API.
+ENUMERATORS = ("get_personas", "list_personas", "get_persona_list")
 
 # The shapes a returned record may take, from the most specific to the loosest.
 NAME_KEYS = ("name", "persona_id", "id")
@@ -57,6 +56,23 @@ def _from_mapping(manager: Any) -> list[str]:
     return []
 
 
+async def _enumerate(manager: Any, attribute: str) -> list[str]:
+    method = getattr(manager, attribute, None)
+    if not callable(method):
+        return []
+    try:
+        value = method()
+        if inspect.isawaitable(value):
+            value = await value
+    except Exception:  # A fallback catalog is available when the host read fails.
+        return []
+    if isinstance(value, dict):
+        value = list(value)
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    return [name for name in (_name_of(entry) for entry in value) if name and name != "[%None]"]
+
+
 async def available_personas(context: Any) -> list[str]:
     """Persona names the operator may choose, sorted and free of blanks.
 
@@ -66,29 +82,15 @@ async def available_personas(context: Any) -> list[str]:
     manager = getattr(context, "persona_manager", None)
     if manager is None:
         return []
-    # AstrBot 4.27 keeps the active dashboard personas in ``personas_v3``.
-    # ``get_personas`` below is a legacy database API and can omit those choices.
+    # The current native cache can be narrower than the Dashboard's saved list.
+    # Keep native choices such as the built-in default alongside saved personas.
     current = getattr(manager, "personas_v3", None)
+    names = await _enumerate(manager, "get_all_personas")
     if isinstance(current, (list, tuple)):
-        names = [name for name in (_name_of(entry) for entry in current) if name]
-        names = sorted({name for name in names if name != "[%None]"})
-        if names:
-            return names
-    names: list[str] = []
-    for attribute in ENUMERATORS:
-        method = getattr(manager, attribute, None)
-        if not callable(method):
-            continue
-        try:
-            value = method()
-            if inspect.isawaitable(value):
-                value = await value
-        except Exception:  # noqa: BLE001 -- a host-specific failure is not fatal here.
-            continue
-        if isinstance(value, dict):
-            value = list(value)
-        if isinstance(value, (list, tuple, set)):
-            names = [name for name in (_name_of(entry) for entry in value) if name]
+        names.extend(name for name in (_name_of(entry) for entry in current) if name and name != "[%None]")
+    if not names:
+        for attribute in ENUMERATORS:
+            names = await _enumerate(manager, attribute)
             if names:
                 break
     if not names:

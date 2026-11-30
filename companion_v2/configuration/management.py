@@ -215,7 +215,7 @@ class GroupEditor:
                     "fields": self._field_contract()}
 
     @outcome
-    def configure(self, operator, data):
+    def configure(self, operator, data, *, allow_unstarted=False):
         if (type(data) is not dict or not {"operation_key", "edit_token", "changes"} <= set(data)
                 or set(data) - {"operation_key", "edit_token", "changes", "reset_to_inherit"}
                 or type(data["operation_key"]) is not str or not data["operation_key"].strip()
@@ -232,7 +232,10 @@ class GroupEditor:
             raise TaskError(self._code("configuration_invalid"), "unknown setting for this group")
         with self.runtime.transaction():
             target = self._authorize(operator, "configuration.write")
-            require(self.app.tasks.check_generation())
+            # The first-run wizard saves settings on the current, assembled host
+            # before starting any task workers. Its API holds the lifecycle lock.
+            if not (allow_unstarted and self.app.state == "new"):
+                require(self.app.tasks.check_generation())
             op_id = (self.operation_prefix or f"{self.group}-config:") + digest(
                 [operator.subject, target.key, data["operation_key"]])
             try:
