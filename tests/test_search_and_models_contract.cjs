@@ -252,7 +252,9 @@ test("Contract: ALL config search entries resolve to valid routes, subtabs, DOM 
   for (const v of ["dial", "morning", "purposes", "gates", "budgets", "sources"]) {
     assert.ok(contactViewsSeen.has(v), `Expected proactive.contact to map into contactView=${v}`);
   }
-  assert.equal(stateKindsSeen.size, 12, "Expected all 12 role.state sections");
+  assert.equal(stateKindsSeen.size, 11, "Expected 11 deduplicated canonical role.state sections");
+  const stateFields = h.window.CompanionStateMaintenance.searchEntries().map(e => e.field);
+  assert.equal(stateFields.length, new Set(stateFields).size, "role.state searchEntries must have zero duplicate field keys");
   assert.ok(perceptionTabsSeen.has("config-environment:perception-detail-calendar"));
   assert.ok(perceptionTabsSeen.has("config-models:perception-detail-context"));
   assert.ok(perceptionTabsSeen.has("config-recall:perception-detail-recalls"));
@@ -936,4 +938,164 @@ test("Modal UX: state-home-settings and detail-dialog-settings enforce three-tie
   } finally {
     ctx.CompanionStatePage.unmount();
   }
+});
+
+test("PR-18: plugin_config routes, deduplication, state dirty toast, and quota non-primary fallback", async () => {
+  const h = createNavAndSearchContext();
+  vm.runInContext(readPage("search-engine.js"), h.context, {filename: "search-engine.js"});
+  const registry = h.window.CompanionSearchRegistry;
+
+  // 1) All 30 previously broken routes now target visible roots & exact selectors
+  for (const field of ["source_kind", "bilibili_uid", "feed_url", "hot_sources", "search_url", "hot_result_count"]) {
+    const loc = registry.pluginConfigLocation({section: "news", field, path: `news.${field}`});
+    assert.equal(loc.perceptionTab, "config-news:perception-detail-external");
+    assert.equal(loc.root, "#nativeNewsWorkspace");
+    assert.ok(loc.selector);
+  }
+  for (const [field, expectedSel] of [
+    ["path", 'input[name="path"]'],
+    ["backup_path", 'input[name="backup_path"]'],
+    ["auto_backup_enabled", "[data-storage-auto-toggle]"],
+    ["auto_backup_interval_minutes", 'input[name="auto_backup_interval_minutes"]'],
+    ["retention_count", 'input[name="retention_count"]'],
+    ["retention_days", 'input[name="retention_days"]'],
+  ]) {
+    const loc = registry.pluginConfigLocation({section: "storage", field, path: `storage.${field}`});
+    assert.equal(loc.tab, "data");
+    assert.equal(loc.subtab, "storage");
+    assert.equal(loc.root, "#storageWorkspace");
+    assert.equal(loc.selector, expectedSel);
+  }
+  for (const field of ["enabled", "emoji_id", "scope", "clear_after_reply"]) {
+    const loc = registry.pluginConfigLocation({section: "qq_pre_reply_reaction", field, path: `qq_pre_reply_reaction.${field}`});
+    assert.equal(loc.tab, "expression");
+    assert.equal(loc.expressionModule, "expression-platform");
+    assert.equal(loc.root, "#expression-panel-expression-platform");
+    assert.ok(loc.hostConfigHint);
+  }
+  for (const field of ["enabled", "notify_admin"]) {
+    const loc = registry.pluginConfigLocation({section: "qzone_credential_watch", field, path: `qzone_credential_watch.${field}`});
+    assert.equal(loc.tab, "action");
+    assert.equal(loc.root, "#qzoneConfigWorkspace");
+    assert.ok(loc.hostConfigHint);
+  }
+  for (const field of ["model_dir", "threshold", "maximum_wait_ms", "inference_timeout_ms"]) {
+    const loc = registry.pluginConfigLocation({section: "private_debounce_semantic", field, path: `private_debounce_semantic.${field}`});
+    assert.equal(loc.tab, "decision");
+    assert.equal(loc.decisionView, "tempo");
+    assert.equal(loc.root, "#decisionReplyWorkspace");
+    assert.match(loc.selector, /private_debounce_semantic_mode/);
+  }
+  for (const field of ["quiet_seconds", "maximum_wait_seconds", "turn_timeout_seconds", "part_gap_seconds", "foreground_slots", "queued_per_lane", "retained_tasks"]) {
+    const loc = registry.pluginConfigLocation({section: "runtime", field, path: `runtime.${field}`});
+    assert.equal(loc.tab, "maintenance");
+    assert.equal(loc.root, "#maintenanceWorkspace");
+    assert.ok(loc.selector);
+  }
+  const bgLoc = registry.pluginConfigLocation({section: "runtime", field: "background_slots", path: "runtime.background_slots"});
+  assert.equal(bgLoc.tab, "data");
+  assert.equal(bgLoc.subtab, "tuning");
+  assert.equal(bgLoc.root, "#tuningWorkspace");
+  assert.equal(bgLoc.tuningField, "background_slots");
+
+  const sbLoc = registry.pluginConfigLocation({section: "service_balance", field: "advanced_script", path: "service_balance.advanced_script"});
+  assert.equal(sbLoc.root, "#perceptionBalanceSourceWorkspace");
+  assert.equal(sbLoc.fieldAttr, "data-balance-field");
+  assert.match(sbLoc.selector, /advanced_enabled/);
+  assert.ok(sbLoc.conditionalParentHint);
+
+  const weatherJwtLoc = registry.pluginConfigLocation({section: "weather", field: "jwt_credential_id", path: "weather.jwt_credential_id"});
+  assert.equal(weatherJwtLoc.root, "#perceptionWeatherSourceWorkspace");
+  assert.equal(weatherJwtLoc.weatherAuthMode, "signed_jwt");
+
+  // 2) Deduplication merges plugin_config.* aliases onto canonical cottage entries
+  registry.setCatalog({
+    plugin_config: [
+      {path: "segmentation.streaming_mode", section: "segmentation", field: "streaming_mode", label: "流式分段发送方式", hint: ""},
+      {path: "voice_reply.trigger_mode", section: "voice_reply", field: "trigger_mode", label: "语音触发", hint: ""},
+      {path: "runtime.daily_token_soft_limit", section: "runtime", field: "daily_token_soft_limit", label: "每日 Token 软限额默认阈值", hint: ""},
+      {path: "runtime.background_slots", section: "runtime", field: "background_slots", label: "后台任务槽", hint: ""},
+      {path: "storage.retention_days", section: "storage", field: "retention_days", label: "备份保留天数", hint: ""},
+    ],
+  });
+  h.run("invalidateSearchCache()");
+  const entries = h.run("searchableConfigEntries()");
+  assert.equal(entries.some(e => e.entry.group === "plugin_config.segmentation"), false, "segmentation.* must merge into conversation.presentation");
+  assert.equal(entries.some(e => e.entry.group === "plugin_config.voice_reply" && e.entry.field === "voice_reply.trigger_mode"), false, "voice_reply.trigger_mode must merge into conversation.presentation");
+  assert.equal(entries.some(e => e.entry.field === "runtime.daily_token_soft_limit"), false, "runtime.daily_token_soft_limit must merge into budget");
+  assert.equal(entries.some(e => e.entry.field === "runtime.background_slots"), false, "runtime.background_slots must merge into tuning.page");
+  const segEntry = entries.find(e => e.entry.group === "conversation.presentation" && e.entry.field === "streaming_mode");
+  assert.ok(segEntry && segEntry.schemaPaths.includes("segmentation.streaming_mode"), "Merged entry must retain schemaPaths");
+  assert.ok(segEntry.texts.aliases.includes("segmentation.streaming_mode"), "Merged entry must stay searchable by dotted key");
+  const storageRetention = entries.find(e => e.entry.field === "storage.retention_days");
+  assert.ok(storageRetention && storageRetention.location.root === "#storageWorkspace");
+
+  // 3) state-page openEditor notifies via CompanionToast when blocked by unsaved dirty draft
+  const dirtyToasts = [];
+  const stateCtx = vm.createContext({
+    window: {},
+    document: {hidden: false, activeElement: null, documentElement: {dataset: {}}, body: {classList: {contains: () => false, toggle() {}}}, addEventListener() {}, querySelector: () => null, getElementById: () => null},
+    console, setTimeout, clearTimeout, requestAnimationFrame: cb => cb(), matchMedia: () => ({matches: false}),
+  });
+  stateCtx.window = stateCtx;
+  stateCtx.CompanionToast = msg => dirtyToasts.push(msg);
+  stateCtx.CompanionProduct = {
+    hosted: () => true, scopeKey: () => "scope-dirty",
+    selection: () => ({target_id: "t1", bot_id: "b1", role_id: "r1"}),
+    roleTarget: () => ({target_id: "t1", bot_id: "b1", scope_kind: "private"}),
+    directory: () => ({installation_id: "inst", operator_id: "op", targets: [{target_id: "t1", bot_id: "b1", scope_kind: "private", roles: [{role_id: "r1", state_api: "/astrbot_plugin_private_companion/targets/t1/roles/r1/state"}]}]}),
+    bridgeNow: () => ({ready: async () => ({pluginName: "astrbot_plugin_private_companion"}), apiGet: async () => ({status: "ok", data: {state: {revision: 1, values: {}}, settings: {enabled: true}, sleep_schedule: {}, calendar: {items: []}}})}),
+  };
+  vm.runInContext(readPage("state-maintenance.js"), stateCtx, {filename: "state-maintenance.js"});
+  stateCtx.CompanionStateEditor = {
+    create: () => ({busy: false, dirty: true, interacting: false, setScope() {}, setStatus() {}, invalidate() {}, destroy() {}, discardIfPristine: () => false, markup: () => "", open() {}}),
+  };
+  vm.runInContext(readPage("state-page.js"), stateCtx, {filename: "state-page.js"});
+  const fakeStateRoot = {isConnected: true, innerHTML: "", addEventListener() {}, removeEventListener() {}, contains: () => false, querySelectorAll: () => [], querySelector: () => null};
+  try {
+    await stateCtx.CompanionStatePage.mount(fakeStateRoot, {section: "state"});
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    assert.equal(stateCtx.CompanionStatePage.openEditor("mood", "mood_enabled"), false);
+    assert.ok(dirtyToasts.some(msg => msg.includes("未保存")), "Dirty state editor abort must show toast");
+  } finally {
+    stateCtx.CompanionStatePage.unmount();
+  }
+
+  // 4) quota-workbench openAwareness falls back gracefully in non-primary mode with highlight & toast
+  const quotaToasts = [];
+  const quotaHighlights = [];
+  const modeSelect = {
+    focused: false, scrolled: false,
+    scrollIntoView() { this.scrolled = true; },
+    focus() { this.focused = true; },
+    closest: () => null,
+  };
+  const qCtx = vm.createContext({
+    window: {},
+    document: {documentElement: {dataset: {}}, body: {classList: {contains: () => false}}, querySelector: () => null},
+    console, setTimeout, clearTimeout, requestAnimationFrame: cb => cb(), matchMedia: () => ({matches: false}),
+  });
+  qCtx.window = qCtx;
+  qCtx.CompanionToast = msg => quotaToasts.push(msg);
+  qCtx.CompanionSearchHighlight = node => quotaHighlights.push(node);
+  vm.runInContext(readPage("quota-currency.js"), qCtx, {filename: "quota-currency.js"});
+  vm.runInContext(readPage("quota-workbench.js"), qCtx, {filename: "quota-workbench.js"});
+  const qw = qCtx.CompanionQuotaWorkbench;
+  const qState = qw.createState();
+  qState.data = {
+    stations: [{id: "st1", name: "测试站", enabled: true}],
+    awareness: {mode: "aggregate_sum", primary_station_id: "", target_currency: "CNY", participating_station_ids: ["st1"]},
+    summary: {total_stations: 1, ok_count: 1, display_currency: "CNY"},
+  };
+  const fakeHeroRoot = {
+    querySelector: sel => sel === '[data-qw-aw-field="mode"]' ? modeSelect : null,
+    querySelectorAll: () => [],
+  };
+  qw.openAwareness({q: qState, root: () => fakeHeroRoot, render() {}, isCurrent: () => true}, "primary_station_id");
+  assert.equal(qState.awarenessOpen, true);
+  assert.equal(modeSelect.scrolled, true);
+  assert.equal(modeSelect.focused, true);
+  assert.equal(quotaHighlights[0], modeSelect);
+  assert.ok(quotaToasts.some(msg => msg.includes("指定单个主站点")), "Non-primary mode must explain how to pick a primary station");
 });

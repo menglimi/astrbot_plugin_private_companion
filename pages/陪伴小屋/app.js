@@ -110,6 +110,7 @@ let hostProbeVersion=0;
 function persist(){try{localStorage.setItem(KEY,JSON.stringify(state));return true;}catch{return false;}}
 function saved(message){toast(persist()?message:`${message}；此环境仅保留至页面关闭`);}
 function toast(message){clearTimeout(toastTimer);$('#toast').textContent=message;$('#toast').classList.add('show');toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),2900);}
+window.CompanionToast=toast;
 function updateProfileAvatarPreview(dataUrl){
   const hasAvatar=Boolean(dataUrl);
   document.querySelectorAll('[data-profile-portrait]').forEach(portrait=>{
@@ -6653,23 +6654,61 @@ function searchableConfigEntries(){
   const memories=window.CompanionMemorySettingsSection?.searchEntries?.()||[];
   const perceptions=window.CompanionNativePerceptionPage?.searchEntries?.()||[];
   const registered=registry?.collectSettings?.()||[];
+  const nonPluginRegistered=[];
+  const pluginConfigRegistered=[];
+  for(const item of registered){
+    if(String(item?.group||'').startsWith('plugin_config.'))pluginConfigRegistered.push(item);
+    else nonPluginRegistered.push(item);
+  }
   const seen=new Set();
-  const entries=[...editors,...replies,...hostOptions,...states,...memories,...perceptions,...registered].map(entry=>{
+  const byCanonical=new Map();
+  const entries=[];
+  const appendEntry=entry=>{
     const location=resolveSettingTarget(entry);
     if(!location)return null;
     const key=JSON.stringify([entry.group,entry.section,entry.field]);
     if(seen.has(key))return null;
     seen.add(key);
-    const breadcrumb=[entry.groupTitle||SEARCH_PAGE_LABELS[location.tab]||location.tab,entry.sectionTitle].filter(Boolean).join(' › ');
-    return {kind:'setting',entry,location,breadcrumb,texts:{
-      label:normalizeSearchText(entry.label),
-      field:normalizeSearchText(entry.field),
-      sectionTitle:normalizeSearchText(entry.sectionTitle),
-      groupTitle:normalizeSearchText(entry.groupTitle),
-      help:normalizeSearchText(entry.help),
-      aliases:(Array.isArray(entry.aliases)?entry.aliases:[]).map(normalizeSearchText),
-    }};
-  }).filter(Boolean);
+    const breadcrumb=[entry.groupTitle||SEARCH_PAGE_LABELS[location.tab]||location.tab,entry.sectionTitle].filter((part,idx,arr)=>part&&arr.indexOf(part)===idx).join(' › ');
+    const aliases=Array.isArray(entry.aliases)?[...entry.aliases]:[];
+    const wrapped={kind:'setting',entry:{...entry,aliases},location,breadcrumb,
+      schemaPaths:String(entry.field||'').includes('.')?[entry.field]:[],
+      texts:{
+        label:normalizeSearchText(entry.label),
+        field:normalizeSearchText(entry.field),
+        sectionTitle:normalizeSearchText(entry.sectionTitle),
+        groupTitle:normalizeSearchText(entry.groupTitle),
+        help:normalizeSearchText(entry.help),
+        aliases:aliases.map(normalizeSearchText),
+      }};
+    entries.push(wrapped);
+    const canonicalKey=`${entry.group}\0${entry.field}`;
+    if(!byCanonical.has(canonicalKey))byCanonical.set(canonicalKey,wrapped);
+    return wrapped;
+  };
+  for(const entry of [...editors,...replies,...hostOptions,...states,...memories,...perceptions,...nonPluginRegistered]){
+    appendEntry(entry);
+  }
+  const resolveCanonicalOwner=registry?.pluginConfigCanonicalOwner;
+  for(const entry of pluginConfigRegistered){
+    const ownerSpec=typeof resolveCanonicalOwner==='function'?resolveCanonicalOwner(entry.field):null;
+    const owner=ownerSpec?byCanonical.get(`${ownerSpec.group}\0${ownerSpec.field}`):null;
+    if(owner){
+      const extraAliases=[entry.field,entry.label,...(Array.isArray(entry.aliases)?entry.aliases:[])].filter(Boolean);
+      const existingNorm=new Set(owner.texts.aliases);
+      for(const alias of extraAliases){
+        const norm=normalizeSearchText(alias);
+        if(!norm||existingNorm.has(norm))continue;
+        existingNorm.add(norm);
+        owner.entry.aliases.push(alias);
+        owner.texts.aliases.push(norm);
+      }
+      if(!owner.schemaPaths.includes(entry.field))owner.schemaPaths.push(entry.field);
+      continue;
+    }
+    const wrapped=appendEntry(entry);
+    if(wrapped&&!wrapped.schemaPaths.includes(entry.field))wrapped.schemaPaths.push(entry.field);
+  }
   searchEntryCache=entries;
   searchEntryCacheAt=now;
   searchPreparedSettingsCache=null;
@@ -6960,8 +6999,8 @@ function focusTokenTaskElement(element,{highlight=false}={}){
   if(highlight)applySearchHighlight(element);
   return true;
 }
-const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field]';
-const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','nativeField','perceptionField','field','stateField','guardField'];
+const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field]';
+const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','nativeField','perceptionField','field','stateField','guardField','balanceField'];
 function matchSearchField(host,fieldName,fieldAttr=''){
   if(!host||!fieldName)return null;
   const safe=globalThis.CSS?.escape?.(fieldName)||String(fieldName).replace(/["\\]/g,'\\$&');
@@ -6974,6 +7013,15 @@ function matchSearchField(host,fieldName,fieldAttr=''){
   if(wbMatch)return wbMatch;
   const candidates=[...(host.querySelectorAll?.(SEARCH_EXTENDED_FIELD_SELECTOR)||[])];
   return candidates.find(item=>SEARCH_EXTENDED_FIELD_DATA_KEYS.some(key=>item?.dataset?.[key]===fieldName))||null;
+}
+function ensureWeatherAuthPanelVisible(host,weatherAuthMode){
+  if(!host||!weatherAuthMode||typeof host.querySelector!=='function')return;
+  const radio=host.querySelector(`input[name="auth_mode"][value="${weatherAuthMode}"]`);
+  if(radio&&!radio.checked){
+    radio.checked=true;
+    radio.click?.();
+    if(typeof Event==='function')radio.dispatchEvent?.(new Event('change',{bubbles:true}));
+  }
 }
 function waitAndFocusTarget(spec,jump,attempt=0){
   if(jump!==tokenTaskSettingsJump||!spec)return;
@@ -7000,13 +7048,25 @@ function waitAndFocusTarget(spec,jump,attempt=0){
       timer?.unref?.();
       return;
     }
-    focusTokenTaskElement(scopeHost,{highlight:Boolean(spec.highlight)});return;
+    focusTokenTaskElement(scopeHost,{highlight:Boolean(spec.highlight)});
+    if(spec.hostConfigHint)toast(spec.hostConfigHint);
+    return;
   }
   if(tab&&tab.getAttribute?.('aria-selected')!=='true')tab.click();
+  if(spec.weatherAuthMode)ensureWeatherAuthPanelVisible(scopeHost,spec.weatherAuthMode);
   if(spec.selector&&typeof scopeHost.querySelector==='function'){
     let directNode=null;
     try{directNode=scopeHost.querySelector(spec.selector);}catch(_){directNode=null;}
-    if(directNode){focusTokenTaskElement(directNode,{highlight:Boolean(spec.highlight)});return;}
+    if(!directNode&&scopeHost.matches?.(spec.selector))directNode=scopeHost;
+    if(directNode){
+      focusTokenTaskElement(directNode,{highlight:Boolean(spec.highlight)});
+      if(spec.conditionalParentHint&&spec.targetField&&directNode.dataset?.balanceField&&directNode.dataset.balanceField!==spec.targetField){
+        toast(spec.conditionalParentHint);
+      }else if(spec.hostConfigHint){
+        toast(spec.hostConfigHint);
+      }
+      return;
+    }
     if(attempt<maxAttempts){
       const timer=setTimeout(()=>waitAndFocusTarget(spec,jump,attempt+1),80);
       timer?.unref?.();
@@ -7014,13 +7074,18 @@ function waitAndFocusTarget(spec,jump,attempt=0){
     }
   }
   const field=spec.field?matchSearchField(scopeHost,spec.field,spec.fieldAttr):null;
-  if(field){focusTokenTaskElement(field,{highlight:Boolean(spec.highlight)});return;}
+  if(field){
+    focusTokenTaskElement(field,{highlight:Boolean(spec.highlight)});
+    if(spec.hostConfigHint)toast(spec.hostConfigHint);
+    return;
+  }
   if(spec.field&&attempt<maxAttempts){
     const timer=setTimeout(()=>waitAndFocusTarget(spec,jump,attempt+1),80);
     timer?.unref?.();
     return;
   }
   focusTokenTaskElement(field||tab||group||scopeHost,{highlight:Boolean(spec.highlight)});
+  if(spec.hostConfigHint)toast(spec.hostConfigHint);
 }
 function focusTokenTaskWorkbench(target,jump,attempt=0){
   return waitAndFocusTarget(target,jump,attempt);
@@ -7100,8 +7165,8 @@ async function openSearchSetting(result){
     }
     if(location.modelsTab)window.CompanionModelsPage?.selectTab?.(location.modelsTab,{notify:false});
     if(location.quotaFocus){
-      window.CompanionModelsPage?.focusQuota?.(location.quotaFocus);
-      if(location.selector){
+      const handled=window.CompanionModelsPage?.focusQuota?.(location.quotaFocus,location.quotaField||'');
+      if(!handled&&location.selector){
         waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:location.selector,highlight:true},jump);
       }
       return;
@@ -7122,7 +7187,18 @@ async function openSearchSetting(result){
     if(location.perceptionTab){
       activatePerceptionTab(location.perceptionTab,{scroll:false});
       const perceptionRoot=location.root||`#perception-page-${location.perceptionSection}`;
-      waitAndFocusTarget({root:perceptionRoot,section:location.focusSection||'',field:location.perceptionField||entry.field,fieldAttr:location.fieldAttr||'',selector:location.selector||'',highlight:true},jump);
+      waitAndFocusTarget({
+        root:perceptionRoot,
+        section:location.focusSection||'',
+        field:location.perceptionField||location.targetField||entry.field,
+        targetField:location.targetField||'',
+        fieldAttr:location.fieldAttr||'',
+        selector:location.selector||'',
+        weatherAuthMode:location.weatherAuthMode||'',
+        conditionalParentHint:location.conditionalParentHint||'',
+        hostConfigHint:location.hostConfigHint||'',
+        highlight:true,
+      },jump);
       return;
     }
     if(location.identitySettings){
@@ -7151,12 +7227,28 @@ async function openSearchSetting(result){
       window.CompanionTuningPage.focusField(location.tuningField);
     }
     if(location.selector){
-      waitAndFocusTarget({root:location.root||'#shellPanel',selector:location.selector,highlight:true},jump);
+      waitAndFocusTarget({
+        root:location.root||'#shellPanel',
+        selector:location.selector,
+        targetField:location.targetField||'',
+        conditionalParentHint:location.conditionalParentHint||'',
+        hostConfigHint:location.hostConfigHint||'',
+        highlight:true,
+      },jump);
       return;
     }
     const section=location.understandingTab||location.selfSection?'':location.focusSection!==undefined?location.focusSection
       :entry.sectionCount>1?entry.section:'';
-    waitAndFocusTarget({root:location.root,group:entry.group,section,field:entry.field,fieldAttr:location.fieldAttr||'',highlight:true},jump);
+    waitAndFocusTarget({
+      root:location.root,
+      group:entry.group,
+      section,
+      field:location.targetField||entry.field,
+      targetField:location.targetField||'',
+      fieldAttr:location.fieldAttr||'',
+      hostConfigHint:location.hostConfigHint||'',
+      highlight:true,
+    },jump);
   });
   return true;
 }

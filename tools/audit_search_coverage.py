@@ -30,20 +30,37 @@ if str(REPO_ROOT) not in sys.path:
 from astrbot_host.search_catalog import (  # noqa: E402
     CONF_SCHEMA_PATH,
     NATIVE_EXTENSIONS_ROOT,
+    WEBUI_EXPOSED_SECTIONS,
     build_search_catalog,
 )
 
 
-def _independent_walk_leaves(schema: dict[str, Any], prefix: str = "", require_type: bool = False) -> list[dict[str, Any]]:
+def _independent_walk_leaves(
+    schema: dict[str, Any],
+    prefix: str = "",
+    require_type: bool = False,
+    *,
+    expose_invisible_sections: frozenset[str] = frozenset(),
+    root_section: str = "",
+) -> list[dict[str, Any]]:
     leaves: list[dict[str, Any]] = []
     for key, raw in schema.items():
         if not isinstance(raw, dict):
             continue
         dotted = f"{prefix}.{key}" if prefix else key
-        if raw.get("type") == "object" and isinstance(raw.get("items"), dict):
-            leaves.extend(_independent_walk_leaves(raw["items"], dotted, require_type=require_type))
+        current_section = root_section or key
+        if raw.get("invisible") is True and current_section not in expose_invisible_sections:
             continue
-        if raw.get("invisible") is True:
+        if raw.get("type") == "object" and isinstance(raw.get("items"), dict):
+            leaves.extend(
+                _independent_walk_leaves(
+                    raw["items"],
+                    dotted,
+                    require_type=require_type,
+                    expose_invisible_sections=expose_invisible_sections,
+                    root_section=current_section,
+                )
+            )
             continue
         if require_type and "type" not in raw:
             continue
@@ -184,6 +201,7 @@ const entries = ctx.__audit.searchableConfigEntries();
 const errors = [];
 
 const byField = new Set(entries.map(r => r.entry.field));
+const bySchemaPath = new Set(entries.flatMap(r => [r.entry.field, ...(Array.isArray(r.schemaPaths) ? r.schemaPaths : [])]));
 const byGroup = new Map();
 for (const r of entries) {
   const g = r.entry.group || "";
@@ -194,9 +212,9 @@ for (const r of entries) {
   }
 }
 
-/* 1. Every _conf_schema.json visible leaf must be searchable by its dotted path */
+/* 1. Every _conf_schema.json visible leaf must be searchable by its dotted path (standalone or merged into canonical cottage entry) */
 for (const item of catalog.plugin_config || []) {
-  if (!byField.has(item.path)) {
+  if (!bySchemaPath.has(item.path)) {
     errors.push(`Missing _conf_schema.json key in searchable entries: ${item.path}`);
   }
 }
@@ -308,7 +326,11 @@ def run_audit() -> dict[str, Any]:
 
     # 1. Verify _conf_schema.json 100% visible leaf coverage & secret safety
     conf_schema = json.loads(CONF_SCHEMA_PATH.read_text(encoding="utf-8-sig"))
-    expected_conf_leaves = _independent_walk_leaves(conf_schema, require_type=False)
+    expected_conf_leaves = _independent_walk_leaves(
+        conf_schema,
+        require_type=False,
+        expose_invisible_sections=WEBUI_EXPOSED_SECTIONS,
+    )
     expected_conf_paths = {leaf["path"] for leaf in expected_conf_leaves}
     actual_conf_items = catalog.get("plugin_config", [])
     actual_conf_paths = {item["path"] for item in actual_conf_items}

@@ -628,6 +628,15 @@ window.CompanionStatePage = (() => {
       return root.querySelector('#state-weather-location-name, [data-state-weather-location="name"]');
     return null;
   }
+  function notifyStateToast(message) {
+    if(!message)return;
+    if(typeof window.CompanionToast==="function"){window.CompanionToast(message);return;}
+    const node=typeof document!=="undefined"?document.querySelector?.("#toast"):null;
+    if(node){
+      node.textContent=message;
+      node.classList?.add?.("show");
+    }
+  }
   /* 全局搜索的落地钩子：搜索命中 role.state 的某个字段时，先切到对应图块，
      再打开它的编辑表单（支持冷启动加载中排队、home 弹窗及 cycle 阶段子视图自动切换），
      最后展开祖先折叠块、居中滚动、聚焦并施加搜索目标脉冲高亮。 */
@@ -639,7 +648,10 @@ window.CompanionStatePage = (() => {
       return true;
     }
     pendingEditor=null;
-    if(editor&&!editor.discardIfPristine())return false;
+    if(editor&&!editor.discardIfPristine()){
+      notifyStateToast("当前状态编辑器有未保存改动，请先保存或放弃后再跳转。");
+      return false;
+    }
     if(targetKind==="home"){
       if(!settingsOpen){settingsReturnFeature=activeFeature;settingsReturnFocus=document.activeElement;}
       settingsOpen=true;activeFeature=null;
