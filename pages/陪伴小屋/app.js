@@ -2794,6 +2794,7 @@ const QZONE_ERRORS={
   core_access_required:'当前账号没有管理权限。',
   staging_not_initialized:'角色数据尚未加载，请重新读取。',
   staging_host_terminated:'陪伴服务已停止，请重新读取。',
+  staging_provider_missing:'配置的模型提供方不存在（可能已被删除或改名）：请在「宿主管理」里重新绑定模型。',
 };
 /* 状态放在模块级：行动页的 DOM 每次渲染整块重写（面板 innerHTML），
  * 挂在节点上的状态会在切分区时丢掉。 */

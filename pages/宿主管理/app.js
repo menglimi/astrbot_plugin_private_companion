@@ -20,6 +20,7 @@
     staging_not_initialized: "角色数据正在自动准备，请稍候刷新状态。",
     staging_session_unavailable: "当前没有可用的 V2 会话，请刷新状态后重试。",
     staging_host_terminated: "插件正在停止或已停止，请刷新状态后重试。",
+    staging_provider_missing: "配置的模型提供方不存在（可能已被删除或改名）：请重新绑定模型提供方。",
     staging_batch_invalid: "指定的对话批次不存在或已不可读取。",
     staging_delivery_session_active: "角色映射正在应用，请稍候再保存。",
     authorization_denied: "当前关系设置不允许在这个会话中回复。",

@@ -116,6 +116,9 @@ def _classify_not_started(attempts: list[dict]) -> tuple[str, str, dict]:
     if task_error_code in _PERSONA_MISMATCH_CODES:
         cause = "persona_binding_mismatch"
         hint = "会话人格与陪伴角色映射不一致或已切换；请到「陪伴小屋 → 账号与会话」核对角色映射，或在聊天窗口 /reset 后重载插件"
+    elif task_error_code == "staging_provider_missing":
+        cause = "provider_config_changed"
+        hint = "配置的模型提供方不存在（可能已被删除或改名）；请到「宿主管理」重新绑定模型提供方"
     elif task_error_code == "host_provider_changed":
         cause = "provider_config_changed"
         hint = "模型 Provider 配置或模型 ID 在运行期间变更；请检查「模型与连接」配置并重载插件"
