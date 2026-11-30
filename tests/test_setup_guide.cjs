@@ -13,7 +13,8 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const settle = async () => { for (let i = 0; i < 12; i += 1) await flush(); };
 
 function harness({status, responses = {}, targets = [], refreshedTargets = targets, accounts = [], personas = [],
-  bridgeResponses = {}, configEditorsAvailable = true, confirmResult = true, directoryError = null}) {
+  bridgeResponses = {}, configEditorsAvailable = true, confirmResult = true, directoryError = null,
+  stepInstance = null}) {
   const calls = [];
   const bridgeCalls = [];
   const editorCalls = [];
@@ -84,7 +85,8 @@ function harness({status, responses = {}, targets = [], refreshedTargets = targe
   }};
   const configEditors = configEditorsAvailable ? {create(kinds, rootProvider, views, endpoint) {
     editorCalls.push({kinds: [...kinds], host: rootProvider(), views, endpoint});
-    return {restore() {}, paint() {}, read() {}, stop() { editorStops.push([...kinds]); }};
+    return {restore() {}, paint() {}, read() {}, stop() { editorStops.push([...kinds]); },
+      state: {instances: stepInstance ? [stepInstance] : []}};
   }} : null;
   const sandbox = {window: {CompanionProduct: product, CompanionConfigEditors: configEditors,
     navigate: (...args) => navigation.push(args),
@@ -1252,7 +1254,28 @@ test('the guide carries the proactive, schedule and group steps with their edito
     assert.match(page.html, /data-setup-action="complete-step"/, step);
     assert.match(page.html, /data-setup-action="skip-step"/, step);
     assert.deepEqual(page.editorCalls.at(-1).kinds, kinds, step);
+    assert.equal(page.editorCalls.at(-1).endpoint, '/astrbot_plugin_private_companion/setup/config', step);
   }
+});
+
+test('completing a settings step keeps the editor and saves its draft first', async () => {
+  let dirty = true;
+  const instance = {dirty: () => dirty, state: {status: {}}, async saveBeforeLeave() {
+    dirty = false;
+    return true;
+  }};
+  const page = harness({status: {step: 'proactive', prepared: true, ready: false}, stepInstance: instance,
+    responses: {'POST setup/complete': () => { assert.equal(dirty, false); return {}; }}});
+  page.mount();
+  await settle();
+  page.click('refresh');
+  await settle();
+  assert.equal(page.editorCalls.length, 1);
+  assert.equal(dirty, true);
+  page.click('complete-step');
+  await settle();
+  assert.equal(page.calls.filter(call => call.route === 'setup/complete').length, 1);
+  assert.equal(dirty, false);
 });
 
 test('quick setup edits common V2 settings in place without leaving the start page', async () => {

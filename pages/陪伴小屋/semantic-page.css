@@ -1715,3 +1715,26 @@
 @media(prefers-reduced-motion:reduce){.semantic-catalog-stat.is-interactive,.semantic-awaiting-badge,.semantic-filter-tab{transition:none;transform:none}}
 :root[data-motion="off"] .semantic-catalog-stat.is-interactive,:root[data-motion="off"] .semantic-awaiting-badge,:root[data-motion="off"] .semantic-filter-tab{transition:none;transform:none}
 
+.perception-board.perception-settings-list{display:block}
+.perception-settings-group + .perception-settings-group{margin-top:var(--sp-5)}
+.perception-settings-heading{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);padding:var(--sp-2) 0;border-bottom:1px solid var(--t-line-firm)}
+.perception-settings-heading h2{margin:0;color:var(--t-text-strong);font-size:var(--fs-title)}
+.perception-settings-heading .perception-board-open{min-height:44px;padding-inline:var(--sp-2)}
+.perception-settings-group ul{list-style:none;margin:0;padding:0}
+.perception-settings-group li{border-bottom:1px solid var(--t-line)}
+.perception-setting-row{display:grid;grid-template-columns:20px minmax(6rem,1fr) minmax(0,3fr) minmax(5rem,auto) 16px;align-items:center;gap:var(--sp-3);width:100%;min-height:48px;padding:var(--sp-2);border:0;background:transparent;color:var(--t-text-strong);font:inherit;text-align:left;cursor:pointer}
+.perception-setting-row:hover,.perception-setting-row.is-selected{background:var(--t-surface-soft)}
+.perception-setting-row :is(strong,.perception-setting-value){min-width:0;overflow-wrap:anywhere}
+.perception-setting-icon,.perception-setting-value,.perception-setting-chevron{color:var(--t-text-soft)}
+.perception-setting-row .perception-reading-badge{justify-self:end;min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.perception-setting-icon svg,.perception-setting-chevron svg{width:16px;height:16px}
+.perception-setting-value b{font-variant-numeric:tabular-nums}
+.perception-setting-date{display:block}
+.perception-setting-date [hidden]{display:none}
+@media(max-width:540px){
+  .perception-setting-row{grid-template-columns:18px minmax(0,1fr) minmax(0,1fr) 14px;gap:var(--sp-1) var(--sp-2)}
+  .perception-setting-value{grid-column:2/4;grid-row:2}
+  .perception-setting-row .perception-reading-badge{grid-column:3;grid-row:1}
+  .perception-setting-chevron{grid-column:4;grid-row:1}
+}
+

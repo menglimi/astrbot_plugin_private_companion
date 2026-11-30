@@ -1863,10 +1863,12 @@ window.CompanionConfigEditors = (() => {
    * 工作区也全都不会挂上。用户看到的就是「这些页面完全无法使用」。
    * 读不到就返回 null，由调用方渲染等待态，而不是把整页一起带走。 */
   const INSTALLATION_KINDS = new Set(["proactive.contact", "reaction", "budget", "private_access_installation"]);
+  const SETUP_ENDPOINT = PREFIX + "setup/config";
   const groupOnlyUnavailable = (product, kind, override) => !(typeof override === "string" && override.endsWith("/reply/participation"))
     && product?.roleTarget?.()?.scope_kind === "group" && kind !== "system.prompts"
     && !INSTALLATION_KINDS.has(kind);
   function endpointFor(product, override = "", kinds = []) {
+    if (override === SETUP_ENDPOINT) return override;
     if (Array.isArray(kinds) && kinds.some(kind => INSTALLATION_KINDS.has(kind))) {
       return kinds.every(kind => INSTALLATION_KINDS.has(kind)) ? PREFIX + "config" : null;
     }
@@ -1888,7 +1890,8 @@ window.CompanionConfigEditors = (() => {
   function create(kinds, rootProvider, views = {}, endpointOverride = "") {
     const product = window.CompanionProduct;
     const names = (kinds || []).filter(kind => Object.hasOwn(spec, kind));
-    const unavailableKinds = new Set(names.filter(kind => groupOnlyUnavailable(product, kind, endpointOverride)));
+    const unavailableKinds = new Set(names.filter(kind => endpointOverride !== SETUP_ENDPOINT
+      && groupOnlyUnavailable(product, kind, endpointOverride)));
     const availableNames = names.filter(kind => !unavailableKinds.has(kind));
     const endpoint = endpointFor(product, endpointOverride, availableNames);
     if (!names.length || (!endpoint && availableNames.length)) return null;
@@ -1998,9 +2001,11 @@ window.CompanionConfigEditors = (() => {
       audit: current.audit || null,
       onStatus: current.onStatus || null,
       endpoint,
+      scopeKey: endpoint === SETUP_ENDPOINT ? view?.scopeKey : null,
       unavailable: unavailableKinds.has(kind)
         ? "当前角色只有群聊入口，此设置尚无角色默认接口。请在「账号与会话」配置该角色的私聊入口后使用。" : "",
       statusRestriction: status => {
+        if (endpoint === SETUP_ENDPOINT) return "";
         if (typeof product?.selection !== "function") return "";
         const fields = status?.fields || {};
         const fieldNames = Object.keys(fields);

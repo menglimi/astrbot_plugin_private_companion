@@ -101,11 +101,19 @@ def _document(raw, *, expected, optional=()):
     return data
 
 
+def setup_session_allows_unstarted(controller, session):
+    """Check the prepared session while the caller holds the lifecycle lock."""
+    if controller._terminated or session is not (controller.session or controller.last_session):
+        raise TaskError("supervisor_fenced", "the setup session changed before the write")
+    return controller.session is session
+
+
 class ConfigurationWebAPI:
     """One route family for the groups the cottage edits outside their own page."""
 
-    def __init__(self, controller, *, allowed_sections=None):
+    def __init__(self, controller, *, allowed_sections=None, setup_context=None):
         self.controller = controller
+        self.setup_context = setup_context
         self._section_cache = OrderedDict()
         self._section_cache_lock = threading.Lock()
         if allowed_sections is None:
@@ -365,15 +373,21 @@ class ConfigurationWebAPI:
             controller = self.controller
             if controller._terminated:
                 raise TaskError("staging_host_terminated", "plugin is stopped")
-            session = controller.session or controller.last_session
+            if self.setup_context is not None:
+                if {"target_id", "role_id"} & (set(query) | set(data or {})):
+                    raise TaskError("configuration_request_invalid", "setup uses the confirmed administrator window")
+                session, context, _instruction = await self.setup_context()
+            else:
+                session = controller.session or controller.last_session
             if session is None or controller.runtime is None:
                 raise TaskError("staging_not_initialized", "load the V2 profile first")
             runtime = controller.runtime
             application = session.application
-            context = await self._management_context(
-                controller, session,
-                data.get("target_id", "") if isinstance(data, dict) else query.get("target_id", ""),
-                data.get("role_id", "") if isinstance(data, dict) else query.get("role_id", ""))
+            if self.setup_context is None:
+                context = await self._management_context(
+                    controller, session,
+                    data.get("target_id", "") if isinstance(data, dict) else query.get("target_id", ""),
+                    data.get("role_id", "") if isinstance(data, dict) else query.get("role_id", ""))
             observed_at = controller.now()
             if action == "status":
                 requested = self._requested(query)
@@ -393,7 +407,11 @@ class ConfigurationWebAPI:
                     body = {key: data[key] for key in ("operation_key", "edit_token", "changes")}
                     if reset:
                         body["reset_to_inherit"] = reset
-                    saved = editor.configure(operator, body)
+                    if self.setup_context is not None:
+                        saved = editor.configure(operator, body,
+                            allow_unstarted=setup_session_allows_unstarted(controller, session))
+                    else:
+                        saved = editor.configure(operator, body)
                     if saved.is_success:
                         # The operation receipt confirms the write. Pages refresh status
                         # separately so a slow projection cannot turn a committed write
@@ -593,4 +611,7 @@ class ConfigurationWebAPI:
         return await self._run("status")
 
     async def configure(self):
+        if self.setup_context is not None:
+            async with self.controller._lifecycle_lock:
+                return await self._run("configure")
         return await self._run("configure")
