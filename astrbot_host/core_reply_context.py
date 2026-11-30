@@ -5,6 +5,7 @@ This bridge only reads the domain owners' authorized background. It never
 admits a V2 reply batch, invokes a model or starts a worker.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import json
@@ -45,7 +46,7 @@ from companion_v2.system_prompts.catalog import (
     BACKGROUND_INSTRUCTION, CORE_REPLY_TIME_STYLE, KNOWLEDGE_INSTRUCTION, MEMORY_INSTRUCTION,
 )
 from companion_v2.system_prompts.context import SystemPromptContext
-from .core_reply_health import health_perception_snapshot
+from .core_reply_health import health_perception_snapshot, reality_mobile_window_capable
 from .core_reply_mobile import (
     device_scene_snapshot,
     location_scene_snapshot,
@@ -118,6 +119,153 @@ class CoreReplyPrompt:
     perception_style: str | None = None
     perception_policy: str | None = None
     native_contact_parts: tuple[tuple[str, int], ...] = ()
+    static_contract_features: dict[str, bool] | None = None
+
+
+_VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
+
+
+def _compact_calendar_payload(payload):
+    """Strip disabled calendar sub-blocks so dynamic JSON carries only active signals."""
+    if not isinstance(payload, dict):
+        return payload
+    cleaned = {}
+    lunar_disabled = payload.get("lunar_status") == "disabled"
+    for key, value in payload.items():
+        if isinstance(value, dict) and value.get("status") == "disabled":
+            continue
+        if key == "lunar_status" and value == "disabled":
+            continue
+        if key == "lunar_date" and value is None and lunar_disabled:
+            continue
+        if key == "fixed_gregorian_holiday" and value is None:
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def _person_card_is_turn_invariant(material) -> bool:
+    """Return True only when a private person_card carries zero per-turn volatile counters."""
+    payload_text = getattr(material, "payload", None)
+    if not isinstance(payload_text, str) or not payload_text.strip():
+        return False
+    try:
+        decoded = json.loads(payload_text)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(decoded, dict):
+        return False
+    return not any(key in decoded for key in _VOLATILE_PERSON_CARD_KEYS)
+
+
+def _window_static_contract_features(application, context, settings, at) -> dict[str, bool]:
+    """Compute window/role-level static feature switches for system-prompt rule gating.
+
+    Every boolean here MUST depend strictly on window/role configuration or
+    installed service capabilities (never on per-turn text, per-speaker identity
+    in groups, or transient DB row presence), so ``system_hash`` stays 100%
+    invariant across turns while omitting rules for disabled subsystems.
+    """
+    messages = getattr(application, "messages", None)
+    runtime = getattr(application, "runtime", None)
+    is_private = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.PRIVATE
+    calendar_on = bool(settings.get("calendar_enabled", True))
+    features = {
+        "current_time": bool(settings.get("current_time_enabled", True)),
+        "calendar": calendar_on,
+        "almanac": bool(calendar_on and settings.get("almanac_enabled", False)),
+        "personal_date": True,
+        "emoji": True,
+        "cross_window": getattr(messages, "cross_window_context", None) is not None,
+        "knowledge": getattr(messages, "knowledge", None) is not None,
+        "knowledge_member": getattr(messages, "knowledge", None) is not None,
+        "memory": True,
+    }
+    role_state_owner = getattr(messages, "role_state_context", None)
+    if role_state_owner is None:
+        features.update(role_state=False, mood=False, cycle=False, schedule=False)
+    else:
+        state_service = getattr(role_state_owner, "service", None)
+        if state_service is not None and callable(getattr(state_service, "settings", None)):
+            try:
+                state_values, _ = state_service.settings(context)
+                state_on = bool(state_values.get("enabled", False))
+                features["role_state"] = state_on
+                features["mood"] = bool(state_on and state_values.get("mood_enabled", False))
+                features["cycle"] = bool(state_on and state_values.get("cycle_enabled", False))
+                features["schedule"] = bool(state_on and state_values.get("calendar_enabled", True))
+            except Exception:
+                features.update(role_state=True, mood=True, cycle=True, schedule=True)
+        else:
+            features.update(role_state=True, mood=True, cycle=True, schedule=True)
+
+    expr_owner = getattr(messages, "expression_style_context", None)
+    if expr_owner is None:
+        features["expression_style"] = False
+    elif runtime is not None:
+        try:
+            from companion_v2.expression.configuration import read_settings as read_expr_settings
+            expr_policy = read_expr_settings(runtime, context)
+            if isinstance(expr_policy, Mapping):
+                features["expression_style"] = bool(expr_policy.get("enabled", True))
+            else:
+                features["expression_style"] = bool(
+                    expr_policy.applies_to(context) and getattr(expr_policy, "rules_per_turn", 1) > 0
+                )
+        except Exception:
+            features["expression_style"] = True
+    else:
+        features["expression_style"] = True
+
+    if is_private:
+        features["sent_messages"] = bool(
+            getattr(application, "background_history", None) is not None
+            and int(settings.get("sent_history_round_limit", 8) or 0) > 0
+        )
+        features["inspirations"] = getattr(messages, "proactive_inspirations", None) is not None
+        features["relationship"] = getattr(messages, "relationship_context", None) is not None
+        features["growth"] = getattr(messages, "role_growth_context", None) is not None
+        features["self_review"] = getattr(messages, "role_self_review_context", None) is not None
+        features["open_items"] = getattr(messages, "open_items_context", None) is not None
+
+        life_owner = getattr(messages, "life_context", None)
+        if life_owner is None:
+            features["life"] = False
+        elif runtime is not None:
+            try:
+                from companion_v2.role_work.life.configuration import (
+                    GROUP as LIFE_GROUP, LifeConfigurationOwner, configuration_fields as life_fields,
+                    target_for as life_target_for,
+                )
+                life_snap = LifeConfigurationOwner(runtime).read(life_target_for(context), life_fields())
+                features["life"] = bool(life_snap.fields[LIFE_GROUP + ".enabled"].value)
+            except Exception:
+                features["life"] = True
+        else:
+            features["life"] = True
+
+        mobile_capable = reality_mobile_window_capable(application, context)
+        features["health"] = bool(settings.get("health_enabled") is True and mobile_capable)
+        features["phone"] = mobile_capable
+        features["location"] = mobile_capable
+        features["device"] = mobile_capable
+
+        memory_owner = getattr(application, "memory", None)
+        legacy_owner = getattr(getattr(memory_owner, "query", None), "legacy", None)
+        if legacy_owner is None:
+            features["legacy_memory"] = False
+        else:
+            try:
+                policy = memory_owner.writer.access.policy_for(context)
+                features["legacy_memory"] = bool(policy.automatic_context and policy.context_items)
+            except Exception:
+                features["legacy_memory"] = True
+    else:
+        features["group_core"] = True
+        features["private_group_context"] = True
+
+    del at
+    return features
 
 
 @dataclass(frozen=True)
@@ -442,11 +590,27 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         return section
 
     optional("task_prompt", task_prompt, stable=True)
-    optional("person_card", lambda: (
-        _group_material_section("当前相识资料", (messages.acquaintance.card_contribution(context, at),))
-        if context.scope.kind is ScopeKind.GROUP
-        else _material_section("当前相识资料", system_text("memory", MEMORY_INSTRUCTION),
-                               (messages.acquaintance.card_contribution(context, at),))))
+
+    if context.scope.kind is ScopeKind.GROUP:
+        optional("person_card", lambda: _group_material_section(
+            "当前相识资料", (messages.acquaintance.card_contribution(context, at),)))
+    else:
+        private_card = None
+        card_error = None
+        try:
+            private_card = messages.acquaintance.card_contribution(context, at)
+        except Exception as error:
+            card_error = error
+        if card_error is not None:
+            def _raise_person_card(err=card_error):
+                raise err
+            optional("person_card", _raise_person_card)
+        elif private_card is None:
+            optional("person_card", lambda: "")
+        else:
+            optional("person_card", lambda card=private_card: _material_section(
+                "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,)),
+                stable=_person_card_is_turn_invariant(private_card))
     if context.scope.kind is ScopeKind.GROUP and isinstance(private_group_context, str) and private_group_context.strip():
         optional("private_group_context", lambda: "\n\n【当前发言者的私聊上下文摘要】\n"
                  + PRIVATE_GROUP_CONTEXT_INSTRUCTION + "\n"
@@ -485,12 +649,6 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         settings = perception_settings()
         perception_data, instructions = {}, []
-        if settings["current_time_enabled"]:
-            perception_data["current_local_time"] = project_local_date(at, settings["calendar_timezone"],
-                holiday_enabled=False, lunar_enabled=False, automatic_solar_terms_enabled=False,
-                almanac_enabled=False)
-            time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
-            instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
         if settings["calendar_enabled"]:
             annual_calendars = None
             owner = getattr(messages, "role_state_context", None)
@@ -500,15 +658,29 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     annual_calendars = configured_annual_calendars(values["planning_annual_calendars"])
                 except Exception as error:
                     logger.warning("[CompanionV2] 核心回复年度日历降级 error_type=%s", type(error).__name__)
+            # Single project_local_date() call when calendar is enabled:
+            # local_calendar_context already carries timezone, local_date,
+            # weekday, local_time and period, eliminating the duplicate
+            # current_local_time projection and disabled stub noise.
             payload = project_local_date(at, settings["calendar_timezone"], annual_calendars,
                 holiday_enabled=settings["holiday_enabled"], holiday_country=settings["holiday_country"],
                 lunar_enabled=settings["lunar_enabled"], almanac_enabled=settings["almanac_enabled"],
                 automatic_solar_terms_enabled=settings["automatic_solar_terms_enabled"],
                 solar_term_port=getattr(messages, "solar_term_port", None))
-            perception_data["local_calendar_context"] = payload
+            perception_data["local_calendar_context"] = _compact_calendar_payload(payload)
+            if settings["current_time_enabled"]:
+                time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
+                instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
             instructions.append(CALENDAR_INSTRUCTION)
             if settings["almanac_enabled"]:
                 instructions.append(ALMANAC_INSTRUCTION)
+        elif settings["current_time_enabled"]:
+            payload = project_local_date(at, settings["calendar_timezone"],
+                holiday_enabled=False, lunar_enabled=False, automatic_solar_terms_enabled=False,
+                almanac_enabled=False)
+            perception_data["current_local_time"] = _compact_calendar_payload(payload)
+            time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
+            instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
         # Health material is private by construction: mobile telemetry is keyed
         # to the current recipient and the Reality consent is checked again in
         # the host adapter before any reading reaches this prompt.  This is the
@@ -645,7 +817,9 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                                      (_linked_inspiration_material(material, sent_rounds),))
 
         optional("proactive_inspirations", inspirations)
-        profile("relationship_profile", getattr(messages, "relationship_profile_context", None))
+        # Private relationship_profile is explicitly human-configured and stable
+        # across turns, so hoist it into the cached Layer 2 system prefix.
+        profile("relationship_profile", getattr(messages, "relationship_profile_context", None), stable=True)
         optional("memory", lambda: _material_section("当前私聊记忆", system_text("memory", MEMORY_INSTRUCTION),
             _memory_materials(getattr(messages, "memory_context", None), context, native_input, at,
                               perception_settings()["calendar_timezone"])))
@@ -800,6 +974,12 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     if (type(options) is not tuple or len(options) != 3
             or any(type(value) is not bool for value in options)):
         options = None
+    static_contract_features = None
+    try:
+        static_contract_features = _window_static_contract_features(
+            application, context, perception_settings(), at)
+    except Exception:
+        static_contract_features = None
     return CoreReplyPrompt(
         instruction=instruction,
         sections=tuple(sections),
@@ -816,4 +996,5 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         perception_style=prompt_overrides.get("reply_style"),
         perception_policy=prompt_overrides.get("reply_policy"),
         native_contact_parts=tuple(native_contact_parts),
+        static_contract_features=static_contract_features,
     )
