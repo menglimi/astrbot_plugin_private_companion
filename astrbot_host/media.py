@@ -19,7 +19,7 @@ from yarl import URL
 
 from companion_v2.adapters.astrbot.native import NativeImageLocator
 from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS
-from companion_v2.adapters.astrbot.telegram_media import fetch_location
+from companion_v2.adapters.astrbot.telegram_media import TelegramFile, fetch_location
 from companion_v2.execution.models import TaskError
 
 from .animation import inspect_animation
@@ -116,6 +116,17 @@ def trusted_endpoint(prefix, *, local_files=False):
         yield
     finally:
         _trusted_endpoint.reset(token)
+
+
+@contextmanager
+def telegram_endpoint(locator):
+    """Read a frozen bot-owned Telegram file the way AstrBot does; other locators are unchanged."""
+    value = getattr(locator, "locator", None)
+    if not isinstance(value, TelegramFile):
+        yield
+        return
+    with trusted_endpoint(value.client.base_file_url, local_files=value.local):
+        yield
 
 
 def _under_prefix(value, prefix):
@@ -261,7 +272,8 @@ async def load_native_image(locator, *, maximum_bytes=MAX_IMAGE_BYTES):
             content = await asyncio.to_thread(_read_host_resolved_image, value, maximum_bytes)
         else:
             # Do not interpret a network message's file/path field as local disk authority.
-            content = await fetch_image(value, maximum_bytes=maximum_bytes)
+            with telegram_endpoint(locator):
+                content = await fetch_image(value, maximum_bytes=maximum_bytes)
         with account_for_decode(content):
             if len(content) > maximum_bytes:
                 raise TaskError("host_image_limit", "image exceeds remaining capacity")

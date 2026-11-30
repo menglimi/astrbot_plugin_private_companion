@@ -2,14 +2,49 @@
 
 import asyncio
 from dataclasses import dataclass, field, replace
+from pathlib import PurePosixPath, PureWindowsPath
+
+from yarl import URL
 
 from companion_v2.execution.models import TaskError
 
 
+_TELEGRAM_API_HOST = "api.telegram.org"
+
+
 @dataclass(frozen=True)
 class TelegramFile:
-    path: str
+    """A file of the bot's own Bot API server: a path under its file URL, or a local-mode disk path."""
+
+    path: str = field(repr=False)
     client: object = field(repr=False, compare=False)
+    local: bool = False
+
+
+def _telegram_hosted(url):
+    """Whether ``url`` is on Telegram's own Bot API host, however the operator spelled it."""
+    try:
+        parsed = URL(url)
+        return (parsed.scheme == "https" and (parsed.host or "").lower().rstrip(".") == _TELEGRAM_API_HOST
+                and parsed.port == 443)
+    except (TypeError, ValueError):
+        # UnicodeError (a bad punycode host) is a ValueError: not Telegram's server.
+        return False
+
+
+def self_hosted(client):
+    """Whether the operator runs the Bot API server.
+
+    A local-mode server answers ``getFile`` (``telegram_api_base_url``) with
+    paths on a shared disk, so either endpoint being self-hosted counts.
+    """
+    base, api = getattr(client, "base_file_url", None), getattr(client, "base_url", None)
+    return not _telegram_hosted(base) or isinstance(api, str) and not _telegram_hosted(api)
+
+
+def _local_path(value):
+    return (not value.startswith(("//", "\\"))
+            and (PurePosixPath(value).is_absolute() or PureWindowsPath(value).is_absolute()))
 
 
 def telegram_token(event):
@@ -34,9 +69,18 @@ def freeze_attachment(event, locator):
         locator = replace(locator, name=locator.name.replace(token, "[redacted]"))
     if not token or token not in value:
         return locator
-    prefix = getattr(client, "base_file_url", "") + "/"
+    base = getattr(client, "base_file_url", "")
+    prefix = base + "/"
     path = value.removeprefix(prefix)
-    if path == value or not path or token in path or token not in prefix:
+    if path == value and self_hosted(client) and _local_path(value):
+        # A local-mode server hands files over on a shared disk, under a directory named by the token.
+        return replace(locator, locator=TelegramFile(value, client, local=True))
+    try:
+        # The SDK appends the token to the file path; an unusual base (e.g. in a query) gets no trust.
+        token_in_path = token in URL(base).path
+    except (TypeError, ValueError):
+        token_in_path = False
+    if path == value or not path or token in path or not token_in_path:
         raise TaskError("host_media_location_invalid", "invalid Telegram file location")
     return replace(locator, locator=TelegramFile(path, client))
 
@@ -44,7 +88,7 @@ def freeze_attachment(event, locator):
 def fetch_location(locator):
     value = locator.locator
     if isinstance(value, TelegramFile):
-        return value.client.base_file_url + "/" + value.path
+        return value.path if value.local else value.client.base_file_url + "/" + value.path
     return value
 
 

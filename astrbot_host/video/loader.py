@@ -14,7 +14,7 @@ from companion_v2.conversation.media.models import CapturedImage, MAX_TURN_BYTES
 from companion_v2.conversation.media.video.models import CapturedVideo, VideoDescriptor, MAX_VIDEO_BYTES
 from companion_v2.adapters.astrbot.telegram_media import fetch_location
 from companion_v2.execution.models import TaskError
-from ..media import AttachmentReadError, account_for_decode, fetch_attachment
+from ..media import AttachmentReadError, account_for_decode, fetch_attachment, telegram_endpoint
 
 
 DECODE_TIMEOUT = 12
@@ -89,7 +89,8 @@ async def fetch_native_video_bytes(locator, *, maximum_bytes=MAX_VIDEO_BYTES):
                 raise TaskError("host_video_limit", "video exceeds its intake byte budget")
             content = await asyncio.to_thread(_b64decode_strict, encoded)
         else:
-            content = await fetch_attachment(value, maximum_bytes=limit)
+            with telegram_endpoint(locator):
+                content = await fetch_attachment(value, maximum_bytes=limit)
         if not 0 < len(content) <= limit:
             raise AttachmentReadError("host_video_limit", "video exceeds its intake byte budget", len(content))
         return content

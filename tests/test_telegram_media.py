@@ -590,6 +590,185 @@ class TelegramCaptureTests(TelegramHostFixture, unittest.IsolatedAsyncioTestCase
             self.assertEqual(captured.audios, ())
 
 
+class _FileServer:
+    """The bot's file endpoint for aiohttp: one body per file name, the last path segment."""
+
+    def __init__(self, bodies):
+        self.bodies, self.requests, self.sessions, self.headers = bodies, [], [], []
+
+    def __call__(self, *args, **kwargs):
+        self.sessions.append(kwargs)
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def get(self, url, **kwargs):
+        self.requests.append(url.rsplit("/", 1)[-1])
+        self.headers.append(kwargs.get("headers"))
+        return _FileResponse(self.bodies[url.rsplit("/", 1)[-1]])
+
+    def serving(self):
+        return patch("astrbot_host.media.aiohttp.ClientSession", self), patch("astrbot_host.media.aiohttp.TCPConnector")
+
+
+class _FileResponse:
+    status, headers, content_length = 200, {}, None
+
+    def __init__(self, body):
+        self.body, self.content = body, self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def read(self, size):
+        chunk, self.body = self.body[:size], self.body[size:]
+        return chunk
+
+
+class TelegramFileEndpointTests(TelegramHostFixture, unittest.IsolatedAsyncioTestCase):
+    """The bot's own Bot API server is read the way AstrBot reads it: its proxy, self-hosted and local mode."""
+
+    async def asyncSetUp(self):
+        from astrbot_host.files.loader import load_native_file
+        from astrbot_host.media import load_native_image
+        from astrbot_host.video.loader import load_native_video
+
+        await self.start_host()
+        self.bridge = self.controller.session.bridge
+        self.bridge.image_type, self.bridge.image_loader = Image, load_native_image
+        self.bridge.video_type, self.bridge.video_loader = Video, load_native_video
+        self.bridge.file_type, self.bridge.file_loader = File, load_native_file
+        self.bridge.file_settings = lambda *_: {"file_understanding_enabled": True}
+        self.bot = self.platform.client
+        self.bot.username = "synthetic_bot"
+        self.token = self.bot.token
+        self.event = telegram_event(self.platform)
+        self.event.created_at = self.clock.now().timestamp()
+        self.official = f"https://api.telegram.org/file/bot{self.token}"
+
+    async def convert(self, file_path, **fields):
+        """Convert an update whose getFile answers ``file_path(file_id)``, as the configured server would."""
+        self.bot.get_file = AsyncMock(side_effect=lambda file_id, **_: NS(file_path=file_path(file_id)))
+        update = Update.de_json({"update_id": 1, "message": {"message_id": 1, "date": 1,
+            "chat": {"type": "private", "id": OWNER},
+            "from": {"id": OWNER, "is_bot": False, "first_name": "Synthetic"}, **fields}}, self.bot)
+        self.event.message_obj = await self.platform.convert_message(update, NS(bot=self.bot))
+
+    async def capture(self, server):
+        session, connector = server.serving()
+        with session, connector:
+            return (await self.bridge.capture(self.event)).unwrap()
+
+    @staticmethod
+    def kinds():
+        clip = dict(file_id="v1", file_unique_id="v1", width=64, height=48, duration=1)
+        return (("photo", dict(photo=[dict(file_id="p1", file_unique_id="p1", width=3, height=2)])),
+                ("video", dict(video=clip)),
+                ("document", dict(document=dict(file_id="d1", file_unique_id="d1", file_name="notes.txt"))))
+
+    def check(self, kind, captured):
+        from tests.test_conversation_images import image_bytes
+        from tests.video_support import video_bytes
+
+        if kind == "photo":
+            self.assertEqual([image.content for image in captured.images], [image_bytes()])
+        elif kind == "video":
+            self.assertEqual([video.content for video in captured.videos], [video_bytes()])
+        else:
+            self.assertIn("document body", captured.text)
+        self.assertNotIn("附件不可用", captured.text)
+        self.assertNotIn("文件读取失败", captured.text)
+        self.assertNotIn(self.token, repr(captured))
+
+    def bodies(self):
+        from tests.test_conversation_images import image_bytes
+        from tests.video_support import video_bytes
+
+        return {"p1": image_bytes(), "v1": video_bytes(), "d1": b"document body"}
+
+    async def test_downloads_use_the_host_proxy_and_ask_for_identity(self):
+        # AstrBot puts its http_proxy setting in the environment; its own Telegram downloads honor it.
+        self.bot.base_file_url = self.official
+        for kind, fields in self.kinds():
+            with self.subTest(kind=kind):
+                await self.convert(lambda file_id: f"{self.official}/media/{file_id}", **fields, caption="look")
+                server = _FileServer(self.bodies())
+                self.check(kind, await self.capture(server))
+                self.assertEqual(len(server.requests), 1)
+                self.assertEqual([session["trust_env"] for session in server.sessions], [True])
+                self.assertEqual(server.headers, [{"Accept-Encoding": "identity"}])
+
+    async def test_self_hosted_file_endpoint_on_a_private_address_is_read(self):
+        # telegram_file_base_url pointing at the operator's own Bot API server.
+        self.bot.base_file_url = base = f"http://127.0.0.1:8081/file/bot{self.token}"
+        for kind, fields in self.kinds():
+            with self.subTest(kind=kind):
+                await self.convert(lambda file_id: f"{base}/media/{file_id}", **fields, caption="look")
+                server = _FileServer(self.bodies())
+                self.check(kind, await self.capture(server))
+                self.assertEqual(len(server.requests), 1)
+
+    async def test_local_mode_server_files_are_read_from_the_shared_disk(self):
+        # A local-mode server answers getFile with absolute paths under a directory named by the token.
+        # getFile goes to telegram_api_base_url, so that endpoint alone can point at the server.
+        public_api = f"https://api.telegram.org/bot{self.token}"
+        configs = {"file endpoint": (f"http://127.0.0.1:8081/file/bot{self.token}", public_api),
+                   "api endpoint": (self.official, f"http://127.0.0.1:8081/bot{self.token}")}
+        with TemporaryDirectory() as shared:
+            folder = Path(shared, self.token)
+            folder.mkdir()
+            for name, body in self.bodies().items():
+                Path(folder, name).write_bytes(body)
+            for config, (base, api) in configs.items():
+                self.bot.base_file_url, self.bot.base_url = base, api
+                for kind, fields in self.kinds():
+                    with self.subTest(config=config, kind=kind):
+                        await self.convert(lambda file_id: str(Path(folder, file_id)), **fields, caption="look")
+                        server = _FileServer({})
+                        self.check(kind, await self.capture(server))
+                        self.assertEqual(server.requests, [])
+
+    async def test_telegram_own_server_never_reads_local_paths(self):
+        from companion_v2.adapters.astrbot.telegram_media import self_hosted
+
+        with TemporaryDirectory() as shared:
+            folder = Path(shared, self.token)
+            folder.mkdir()
+            Path(folder, "d1").write_bytes(b"document body")
+            # The same public host, however the operator spelled it.
+            for spelling in ("https://api.telegram.org", "https://API.telegram.org", "https://api.telegram.org:443"):
+                self.bot.base_file_url, self.bot.base_url = f"{spelling}/file/bot{self.token}", f"{spelling}/bot{self.token}"
+                with self.subTest(spelling=spelling):
+                    self.assertFalse(self_hosted(self.bot))
+                    await self.convert(lambda file_id: str(Path(folder, file_id)), **dict(self.kinds())["document"])
+                    server = _FileServer({})
+                    session, connector = server.serving()
+                    with session, connector, patch("astrbot_host.media._read_local_attachment") as read:
+                        result = await self.bridge.capture(self.event)
+                    self.assertEqual(result.failure.code, "host_media_location_invalid")
+                    read.assert_not_called()
+                    self.assertEqual(server.requests, [])
+
+    async def test_only_a_file_endpoint_with_the_token_in_its_path_is_trusted(self):
+        from companion_v2.adapters.astrbot.native import NativeVideoLocator
+        from companion_v2.adapters.astrbot.telegram_media import freeze_attachment
+        from companion_v2.execution.models import TaskError
+
+        self.event.message_obj.message = [Plain("hello")]
+        # A gateway that takes the token in a query: nothing under it is the bot's own file.
+        self.bot.base_file_url = base = f"https://gateway.example/download?file_base=bot{self.token}"
+        with self.assertRaises(TaskError) as raised:
+            freeze_attachment(self.event, NativeVideoLocator(0, f"{base}/media/v1"))
+        self.assertEqual(raised.exception.code, "host_media_location_invalid")
+
+
 class TelegramWireTests(unittest.IsolatedAsyncioTestCase):
     async def test_picture_and_reaction_use_native_photo_and_animation_sends(self):
         from astrbot.core.message.message_event_result import MessageChain

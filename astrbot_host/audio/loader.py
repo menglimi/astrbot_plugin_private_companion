@@ -15,7 +15,7 @@ from companion_v2.conversation.media.audio.models import AudioDescriptor, Captur
 from companion_v2.conversation.media.models import MAX_IMAGE_BYTES
 from companion_v2.adapters.astrbot.telegram_media import fetch_location
 from companion_v2.execution.models import TaskError
-from ..media import AttachmentReadError, account_for_decode, fetch_image as fetch_public_attachment
+from ..media import AttachmentReadError, account_for_decode, fetch_image as fetch_public_attachment, telegram_endpoint
 
 
 DECODE_TIMEOUT = 8
@@ -126,7 +126,8 @@ async def fetch_native_audio_bytes(locator, *, maximum_bytes):
             # The existing public attachment transport enforces this same byte
             # ceiling and checks redirects plus the actual connector DNS result.
             assert MAX_AUDIO_BYTES == MAX_IMAGE_BYTES
-            content = await fetch_public_attachment(value, maximum_bytes=maximum_bytes)
+            with telegram_endpoint(locator):
+                content = await fetch_public_attachment(value, maximum_bytes=maximum_bytes)
         if len(content) > maximum_bytes:
             raise AttachmentReadError("host_audio_limit", "voice exceeds remaining capacity", len(content))
         return content

@@ -128,7 +128,7 @@ async def bounded_file_component(event, locator, remaining, preferences, scope, 
     from companion_v2.conversation.media.understanding import media_scope_enabled
     from companion_v2.adapters.astrbot.telegram_media import fetch_location
     from companion_v2.execution.models import TaskError
-    from .media import fetch_attachment
+    from .media import fetch_attachment, telegram_endpoint
 
     # SDK File.get_file would download the original without the burst's remaining cap.
     if not preferences["file_understanding_enabled"] or not media_scope_enabled(preferences, "file_understanding", scope):
@@ -140,8 +140,9 @@ async def bounded_file_component(event, locator, remaining, preferences, scope, 
         return Plain(f"[文件 {locator.name}：文件读取超时，本轮未读取]"), 0
     maximum_bytes = min(remaining, preferences["file_understanding_max_size_mb"] * 1024**2)
     try:
-        data = await asyncio.wait_for(fetch_attachment(fetch_location(locator), maximum_bytes=maximum_bytes),
-                                      time_left)
+        with telegram_endpoint(locator):
+            data = await asyncio.wait_for(fetch_attachment(fetch_location(locator), maximum_bytes=maximum_bytes),
+                                          time_left)
     except TimeoutError:
         # A cancelled prefetch can have consumed at most the offered document allowance.
         return Plain(f"[文件 {locator.name}：文件读取超时，本轮未读取]"), maximum_bytes
