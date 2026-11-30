@@ -931,6 +931,25 @@ class CompanionApplication:
         if request.owner == CONTACT_GROUP:
             self.proactive.record_delivery_receipt(request, receipt)
 
+    def _checkpoint_wal_stores(self):
+        """Checkpoint main runtime WAL and any attached split configuration store."""
+        result = None
+        checkpoint = getattr(self.runtime, "checkpoint_passive", None)
+        if callable(checkpoint):
+            result = checkpoint()
+        config_store = getattr(self.runtime, "configuration_store", None)
+        if config_store is not None and config_store is not self.runtime:
+            config_checkpoint = getattr(config_store, "checkpoint_passive", None)
+            if callable(config_checkpoint):
+                try:
+                    config_checkpoint()
+                except Exception as error:
+                    logger.warning(
+                        "[CompanionV2] Configuration SQLite WAL checkpoint failed error_type=%s",
+                        type(error).__name__,
+                    )
+        return result
+
     @staticmethod
     def _report_wal_checkpoint(task):
         if task.cancelled():
@@ -1277,9 +1296,15 @@ class CompanionApplication:
                 await asyncio.sleep(0)
                 if loop.time() >= next_wal_checkpoint:
                     checkpoint = getattr(self.runtime, "checkpoint_passive", None)
+                    config_store = getattr(self.runtime, "configuration_store", None)
+                    has_config_checkpoint = (
+                        config_store is not None
+                        and config_store is not self.runtime
+                        and callable(getattr(config_store, "checkpoint_passive", None))
+                    )
                     worker = self._wal_checkpoint_worker
-                    if callable(checkpoint) and (worker is None or worker.done()):
-                        worker = asyncio.create_task(asyncio.to_thread(checkpoint),
+                    if (callable(checkpoint) or has_config_checkpoint) and (worker is None or worker.done()):
+                        worker = asyncio.create_task(asyncio.to_thread(self._checkpoint_wal_stores),
                                                      name="companion:sqlite-wal-checkpoint")
                         worker.add_done_callback(self._report_wal_checkpoint)
                         self._wal_checkpoint_worker = worker
