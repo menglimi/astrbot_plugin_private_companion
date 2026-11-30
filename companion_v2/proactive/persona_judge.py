@@ -44,6 +44,13 @@ score 是 0 到 100 的整数。改写时按改写后正文评分，reason 使�
 contact_now 是 UTC 机器时间，只用于核对事件先后。判定时段、星期与「现在是几点」只看 local_now、local_time、period 和 weekday，不要用 contact_now 的钟点自行换算，也不要凭正文语感另编一个钟点。
 period 只说明一天中的时段，不说明对方此刻在上班、下班、通勤或休息。正文若据此假设对方正在做什么，按上面两条要求核对材料；材料只显示夜班或跨夜班次时，period=早上 应当理解为快下班，而不是去上班。
 """
+EXPRESSION_REVIEW_INSTRUCTION = (
+    "若本轮同时提供 expression_style_rule，一并完成表达润色复核：检查草稿是否生硬套用、"
+    "照抄用户、标点或表情堆叠或泄露内部学习、审核与规则。若话题、时机、事实和边界都合适且表达已自然，"
+    "直接输出 send，无需额外改写；只在确有表达生硬或上述问题时输出 rewrite（category=wording）"
+    "给出小幅润色后的完整正文。若提供 protected_statements，其中每项原文必须逐字保留，"
+    "不改事实、时间、数字、名称、引用、承诺边界和不确定性，不扩写新内容。"
+)
 
 
 @dataclass(frozen=True)
@@ -93,18 +100,28 @@ def judge_request(job):
         draft["invitation_schedule"] = job["invitation_schedule"]
     if job.get("thought"):
         draft["thought"] = job["thought"]
+    expression_rules = tuple(str(item) for item in (job.get("expression_rules") or ())
+                             if isinstance(item, str) and item)
+    protected_statements = tuple(item for item in (job.get("protected_statements") or ())
+                                 if isinstance(item, str) and item)
+    if protected_statements:
+        draft["protected_statements"] = list(protected_statements)
     dedup_instruction = job.get("dedup_instruction", "")
     materials = [PromptMaterial(GROUP, DRAFT_PURPOSE, json.dumps(draft, ensure_ascii=False))]
     materials.extend(evidence_materials(job.get("records", ())))
     materials.extend(history_materials(job.get("history", ()), dialogue=job.get("dialogue", ()),
                                        last_reply=job.get("last_reply"), dedup_active=bool(dedup_instruction),
                                        sent_cutoff=job.get("dedup_cutoff"), reply_for_dedup=bool(dedup_instruction)))
+    if expression_rules:
+        materials.extend(PromptMaterial("role.expression", "expression_style_rule", payload)
+                         for payload in expression_rules)
     trigger = BackgroundPromptTrigger(job["cause_id"], job["context"].actor.principal,
                                       job["context"].scope, job["observed_at"])
     return PromptRequest(trigger, job["role_instruction"],
                          SealedForegroundContext(tuple(materials), (), ()),
                          INSTRUCTION + "\n" + TOPIC_CONTINUITY_INSTRUCTION +
                          "\n" + DIALOGUE_INSTRUCTION + "\n" + CONTEXT_INSTRUCTION +
+                         ("\n" + EXPRESSION_REVIEW_INSTRUCTION if expression_rules else "") +
                          ("\n" + dedup_instruction + "确认草稿只是重述时，给出 drop。" if dedup_instruction else ""),
                          job["context"].role_binding, output_format=OUTPUT_FORMAT)
 

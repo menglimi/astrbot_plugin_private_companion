@@ -36,6 +36,7 @@ from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, Ta
 from companion_v2.execution.runner import CAPACITY_REFUSALS, ExactTaskRunner, RunResult
 from companion_v2.execution.service import outcome
 from companion_v2.expression.configuration import read_settings as expression_settings
+from companion_v2.expression.review import reviewed_text
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, VersionRef, normalize_utc
 from companion_v2.model_gateway.models import ModelCompletion, ModelTaskProfile, is_released
@@ -1890,8 +1891,35 @@ class ProactiveContacts:
                  "dedup_instruction": dedup_instruction, "dedup_cutoff": dedup_cutoff,
                  "role_state": role_state_for_prompt(
                      self._role_state_summary(context, at), data["purpose"])}
+        pending_review = data.get("pending_expression_review")
+        guard = data.get("judge_rewrite_guard") or {}
+        expression_review_rules = ()
+        expression_protected = ()
+        expression_alert_suffix = ""
+        if (isinstance(pending_review, dict) and pending_review.get("rules")
+                and self.expression_review is not None
+                and expression_settings(self.runtime, context).style_review_enabled):
+            expression_review_rules = tuple(
+                str(payload) for payload in pending_review["rules"]
+                if isinstance(payload, str) and payload
+            )
+            if expression_review_rules:
+                expression_protected = tuple(
+                    item for item in (pending_review.get("protected_statements") or ())
+                    if isinstance(item, str) and item
+                )
+                expression_alert_suffix = str(pending_review.get("alert_suffix") or "")
+        guard_statements = tuple(
+            item for item in (guard.get("statements") or ()) if isinstance(item, str) and item
+        )
+        effective_suffix = str(guard.get("suffix") or "") or expression_alert_suffix
+        combined_protected = tuple(dict.fromkeys((*guard_statements, *expression_protected)))
         if data["purpose"] == "invitation" and not data.get("administrator_test"):
             entry["invitation_schedule"] = self._invitation_schedule(context, at, preferences.values["quiet_timezone"])
+        if expression_review_rules:
+            entry["expression_rules"] = expression_review_rules
+            if combined_protected:
+                entry["protected_statements"] = combined_protected
         completion = await self.gateway.generate(run, judge_request(entry))
         if completion.draft is None:
             raise ValueError("persona judgement requires a final decision")
@@ -1904,55 +1932,43 @@ class ProactiveContacts:
         judge_allowed = decision in ("send", "rewrite") and score >= threshold
         allowed = judge_allowed
         reviewed_final = None
+        rewrite_applied = False
         review_failure = None
         post_review_skip_reason = None
         post_review_dedup_reason = None
         if allowed and revision is not None:
-            guard = data.get("judge_rewrite_guard") or {}
-            statements = tuple(guard.get("statements") or ())
-            suffix = str(guard.get("suffix") or "")
-            reviewed_final = self._finalize_reviewed_body(
-                strip_voice_markup(strip_internal_expression_protocol(revision)),
-                presentation=text_policy(data.get("presentation_settings") or {}),
-                segmentation=_segmentation_policy(data.get("segmentation_settings")),
-                statements=statements, suffix=suffix, scope_kind=context.scope.kind.value)
-            if reviewed_final is None:
+            cleaned_revision = strip_voice_markup(strip_internal_expression_protocol(revision))
+            if not cleaned_revision.strip():
                 allowed = False
                 review_failure = "judge_rewrite_rejected"
-        pending_review = data.get("pending_expression_review")
-        if (allowed and revision is None and isinstance(pending_review, dict) and pending_review.get("rules")
-                and self.expression_review is not None
-                and expression_settings(self.runtime, context).style_review_enabled):
-            raw_body = row["body"] or ""
-            alert_suffix = str(pending_review.get("alert_suffix") or "")
-            body_for_review = (raw_body[:-len(alert_suffix)]
-                               if alert_suffix and raw_body.endswith(alert_suffix) else raw_body)
-            review_materials = tuple(
-                PromptMaterial("role.expression", "expression_style_rule", str(payload))
-                for payload in pending_review["rules"] if isinstance(payload, str) and payload
-            )
-            if review_materials and body_for_review.strip():
-                review_request = PromptRequest(
-                    BackgroundPromptTrigger(digest([run.task.task_id, "contact-review"]),
-                                            context.actor.principal, context.scope, self.tasks.now()),
-                    batch["role_instruction"],
-                    SealedForegroundContext(review_materials, (), ()),
-                    "",
-                    context.role_binding,
+            else:
+                raw_body = row["body"] or ""
+                original_for_guard = (raw_body[:-len(effective_suffix)]
+                                      if effective_suffix and raw_body.endswith(effective_suffix) else raw_body)
+                candidate_for_guard = (cleaned_revision[:-len(effective_suffix)]
+                                       if effective_suffix and cleaned_revision.endswith(effective_suffix)
+                                       else cleaned_revision)
+                guarded_revision = reviewed_text(
+                    json.dumps({"decision": "rewrite", "text": candidate_for_guard}, ensure_ascii=False),
+                    original_for_guard,
+                    (),
+                    protected_statements=combined_protected,
                 )
-                protected = tuple(item for item in (pending_review.get("protected_statements") or ())
-                                  if isinstance(item, str) and item)
-                reviewed = await self.expression_review.review(
-                    run, review_request, ModelDraft(body_for_review, ()),
-                    protected_statements=protected)
-                reviewed = strip_voice_markup(strip_internal_expression_protocol(reviewed))
-                if reviewed != body_for_review:
-                    presentation = text_policy(data.get("presentation_settings") or {})
-                    segmentation = _segmentation_policy(data.get("segmentation_settings"))
+                if guarded_revision != original_for_guard:
                     reviewed_final = self._finalize_reviewed_body(
-                        reviewed, presentation=presentation, segmentation=segmentation,
-                        statements=protected, suffix=alert_suffix,
+                        guarded_revision,
+                        presentation=text_policy(data.get("presentation_settings") or {}),
+                        segmentation=_segmentation_policy(data.get("segmentation_settings")),
+                        statements=combined_protected, suffix=effective_suffix,
                         scope_kind=context.scope.kind.value)
+                    if reviewed_final is None:
+                        allowed = False
+                        review_failure = "judge_rewrite_rejected"
+                    else:
+                        rewrite_applied = True
+                # When reviewed_text() reverts a rewrite that dropped any
+                # protected statement or exceeded its length ceiling, keep the
+                # already-sealed body intact without spending another LLM call.
         if allowed and reviewed_final is not None:
             reviewed_body, reviewed_segments = reviewed_final
             review_job = type("_ReviewedJob", (), {
@@ -2070,7 +2086,7 @@ class ProactiveContacts:
             document["decision"] = "send" if send else "skip"
             document["judge"] = {**judge, "state": "resolved", "decision": decision, "score": score,
                                  "reason": reason, "allowed": judge_allowed and review_failure is None, "cached": False,
-                                 "category": category, "rewritten": bool(allowed and revision is not None),
+                                 "category": category, "rewritten": bool(allowed and rewrite_applied),
                                  "attempt_id": run.claim.attempt_id,
                                  "model_call_id": completion.call_id, "failure": review_failure}
             document["skip_reason"] = ((post_review_skip_reason or "persona_review") if not allowed else
