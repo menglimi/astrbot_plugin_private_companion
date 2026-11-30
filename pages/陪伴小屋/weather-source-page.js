@@ -28,7 +28,7 @@ window.CompanionWeatherSourcePage = (() => {
     invalid_response:"数据源配置未能读取，请重新读取。",
   };
   let root = null, status = null, draft = null, busy = false, loading = false, pending = false, stale = false;
-  let generation = 0, loadTicket = 0, abort = null, message = "", refreshedAt = "", leavePrompt = null;
+  let generation = 0, loadTicket = 0, abort = null, message = "", refreshedAt = "", leavePrompt = null, authExpanded = null;
   const formatClock = (date = new Date()) => `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(date.getSeconds()).padStart(2, "0")}`;
   const askConfirm = options => typeof window.CompanionConfirm === "function"
     ? window.CompanionConfirm(options) : Promise.resolve(false);
@@ -103,6 +103,8 @@ window.CompanionWeatherSourcePage = (() => {
       ? "当前凭据来自环境变量；若要修改 Host，需要同时填写一份页面凭据。" : "";
     const openMeteoNote = draft.provider === "open-meteo"
       ? "当前选择 Open-Meteo，和风凭据不会参与实况拉取；切回「和风天气」或「自动选择」后生效。" : "";
+    const authCanCollapse = Boolean(status.has_credential) && status.source_state !== "invalid" && draft.provider !== "open-meteo" && !dirty();
+    const authOpen = authExpanded === null ? !authCanCollapse : authExpanded;
     const authCards = Object.entries(authModes).map(([value, item]) => `
       <label class="weather-source-auth-option ${mode === value ? "is-selected" : ""}">
         <input type="radio" name="auth_mode" value="${value}" ${mode === value ? "checked" : ""}>
@@ -115,25 +117,32 @@ window.CompanionWeatherSourcePage = (() => {
           <label class="perception-setting" for="weather-source-provider"><strong>天气数据源</strong><select id="weather-source-provider" name="provider">${Object.entries(providers).map(([value,label]) => `<option value="${value}" ${draft.provider === value ? "selected" : ""}>${label}</option>`).join("")}</select><small>自动模式有和风凭据时使用和风，否则使用 Open-Meteo。</small></label>
           <label class="perception-setting" for="weather-source-refresh"><strong>天气缓存刷新间隔（分钟）</strong><input id="weather-source-refresh" name="refresh_minutes" type="number" min="1" max="120" step="1" value="${esc(draft.refresh_minutes)}" required><small>1–120 分钟；控制实况数据源的读取频率。</small></label>
           <label class="perception-setting weather-source-wide" for="weather-source-host"><strong>和风天气 API Host</strong><input id="weather-source-host" name="api_host" type="text" maxlength="253" value="${esc(draft.api_host)}" autocomplete="off" spellcheck="false" placeholder="例如 abc123.re.qweatherapi.com"><small>填写和风控制台分配的专属 Host，也可粘贴 HTTPS Host；不含接口路径。</small></label>
-          <section class="weather-source-auth-card" aria-labelledby="weather-source-auth-title">
-            <div class="weather-source-auth-heading"><div><h5 id="weather-source-auth-title">和风认证</h5><p>和风实况与官方预警共用这一组凭据。</p></div><span class="weather-source-badge ${modeConfigured ? "is-configured" : ""}">${esc(authState)}</span></div>
-            <p class="weather-source-auth-summary">${esc(credentials.text)}。${modeConfigured ? "当前所选方式已配置，可直接留空对应凭据输入框。" : "请完成所选认证方式要求的字段后再保存。"}</p>
-            <div class="weather-source-auth-options" role="radiogroup" aria-label="和风认证方式">${authCards}</div>
-            <div class="weather-source-auth-panel" ${mode === "credential" ? "" : "hidden"}>
-              <label class="perception-setting" for="weather-source-credential"><strong>和风凭据（API Key 或现成 JWT）</strong><input id="weather-source-credential" name="credential" type="password" maxlength="4096" value="${esc(draft.credential)}" autocomplete="new-password" spellcheck="false" placeholder="${status.has_credential ? (status.credential_source === "environment" ? "环境变量已配置，留空继续使用" : "已配置，留空保留现有凭据") : "粘贴 API Key 或现成 JWT"}"><small>${esc(credentialHint)}</small></label>
-              ${environmentNote ? `<p class="weather-source-inline-note">${esc(environmentNote)}</p>` : ""}
-              <p class="weather-source-inline-note">选择 API Key／现成 JWT 时，下面的 kid、sub、iss 和私钥都不需要填写。</p>
-            </div>
-            <div class="weather-source-auth-panel" ${mode === "signed_jwt" ? "" : "hidden"}>
-              <p class="weather-source-panel-note">选择自动签发时，不需要填写上方 API Key／JWT。kid、sub 与 Ed25519 私钥必须同时提供，iss 可选。</p>
-              <div class="weather-source-signed-grid">
-                <label class="perception-setting" for="weather-source-jwt-kid"><strong>JWT 凭据 ID（kid）</strong><input id="weather-source-jwt-kid" name="jwt_credential_id" type="text" maxlength="64" value="${esc(draft.jwt_credential_id || "")}" autocomplete="off" spellcheck="false" placeholder="QWeather 控制台的凭据 ID"><small>自动签发时必填。</small></label>
-                <label class="perception-setting" for="weather-source-jwt-sub"><strong>JWT 项目 ID（sub）</strong><input id="weather-source-jwt-sub" name="jwt_project_id" type="text" maxlength="64" value="${esc(draft.jwt_project_id || "")}" autocomplete="off" spellcheck="false" placeholder="QWeather 项目 ID"><small>自动签发时必填。</small></label>
-                <label class="perception-setting" for="weather-source-jwt-iss"><strong>JWT 开发者 ID（iss，可选）</strong><input id="weather-source-jwt-iss" name="jwt_developer_id" type="text" maxlength="64" value="${esc(draft.jwt_developer_id || "")}" autocomplete="off" spellcheck="false" placeholder="仅项目要求时填写"><small>仅在你的和风项目要求 iss 时填写。</small></label>
-                <label class="perception-setting weather-source-private-key" for="weather-source-jwt-key"><strong>Ed25519 私钥（PEM）</strong><textarea id="weather-source-jwt-key" name="jwt_private_key" rows="4" maxlength="16384" autocomplete="off" spellcheck="false" placeholder="${settings.has_jwt_private_key ? "已配置，留空保留现有私钥" : "-----BEGIN PRIVATE KEY-----"}"></textarea><small>保存后不再回显私钥原文；留空表示保留已保存的私钥。</small></label>
+          <section class="weather-source-auth-card${authOpen ? " is-expanded" : " is-compact"}" aria-labelledby="weather-source-auth-title">
+            <details class="weather-source-auth-disclosure" ${authOpen ? "open" : ""}>
+              <summary class="weather-source-auth-heading weather-source-auth-summary-bar" data-weather-source-action="toggle-auth">
+                <div><h5 id="weather-source-auth-title">和风认证</h5><p>${status.has_credential ? esc(credentials.text) : "和风实况与官方预警共用这一组凭据。"}</p></div>
+                <div class="weather-source-auth-bar-right"><span class="weather-source-badge ${modeConfigured ? "is-configured" : ""}">${esc(authState)}</span><span class="weather-source-auth-toggle">${authOpen ? "收起凭据" : "修改凭据"}</span></div>
+              </summary>
+              <div class="weather-source-auth-body">
+                <p class="weather-source-auth-summary">${esc(credentials.text)}。${modeConfigured ? "当前所选方式已配置，可直接留空对应凭据输入框。" : "请完成所选认证方式要求的字段后再保存。"}</p>
+                <div class="weather-source-auth-options" role="radiogroup" aria-label="和风认证方式">${authCards}</div>
+                <div class="weather-source-auth-panel" ${mode === "credential" ? "" : "hidden"}>
+                  <label class="perception-setting" for="weather-source-credential"><strong>和风凭据（API Key 或现成 JWT）</strong><input id="weather-source-credential" name="credential" type="password" maxlength="4096" value="${esc(draft.credential)}" autocomplete="new-password" spellcheck="false" placeholder="${status.has_credential ? (status.credential_source === "environment" ? "环境变量已配置，留空继续使用" : "已配置，留空保留现有凭据") : "粘贴 API Key 或现成 JWT"}"><small>${esc(credentialHint)}</small></label>
+                  ${environmentNote ? `<p class="weather-source-inline-note">${esc(environmentNote)}</p>` : ""}
+                  <p class="weather-source-inline-note">选择 API Key／现成 JWT 时，下面的 kid、sub、iss 和私钥都不需要填写。</p>
+                </div>
+                <div class="weather-source-auth-panel" ${mode === "signed_jwt" ? "" : "hidden"}>
+                  <p class="weather-source-panel-note">选择自动签发时，不需要填写上方 API Key／JWT。kid、sub 与 Ed25519 私钥必须同时提供，iss 可选。</p>
+                  <div class="weather-source-signed-grid">
+                    <label class="perception-setting" for="weather-source-jwt-kid"><strong>JWT 凭据 ID（kid）</strong><input id="weather-source-jwt-kid" name="jwt_credential_id" type="text" maxlength="64" value="${esc(draft.jwt_credential_id || "")}" autocomplete="off" spellcheck="false" placeholder="QWeather 控制台的凭据 ID"><small>自动签发时必填。</small></label>
+                    <label class="perception-setting" for="weather-source-jwt-sub"><strong>JWT 项目 ID（sub）</strong><input id="weather-source-jwt-sub" name="jwt_project_id" type="text" maxlength="64" value="${esc(draft.jwt_project_id || "")}" autocomplete="off" spellcheck="false" placeholder="QWeather 项目 ID"><small>自动签发时必填。</small></label>
+                    <label class="perception-setting" for="weather-source-jwt-iss"><strong>JWT 开发者 ID（iss，可选）</strong><input id="weather-source-jwt-iss" name="jwt_developer_id" type="text" maxlength="64" value="${esc(draft.jwt_developer_id || "")}" autocomplete="off" spellcheck="false" placeholder="仅项目要求时填写"><small>仅在你的和风项目要求 iss 时填写。</small></label>
+                    <label class="perception-setting weather-source-private-key" for="weather-source-jwt-key"><strong>Ed25519 私钥（PEM）</strong><textarea id="weather-source-jwt-key" name="jwt_private_key" rows="4" maxlength="16384" autocomplete="off" spellcheck="false" placeholder="${settings.has_jwt_private_key ? "已配置，留空保留现有私钥" : "-----BEGIN PRIVATE KEY-----"}"></textarea><small>保存后不再回显私钥原文；留空表示保留已保存的私钥。</small></label>
+                  </div>
+                </div>
+                ${openMeteoNote ? `<p class="weather-source-inline-note">${esc(openMeteoNote)}</p>` : ""}
               </div>
-            </div>
-            ${openMeteoNote ? `<p class="weather-source-inline-note">${esc(openMeteoNote)}</p>` : ""}
+            </details>
           </section>
         </fieldset>
         <div class="weather-source-footer"><p>和风实况与官方预警共用这组凭据。保存后页面只读取配置状态，不回显密钥原文。</p><div class="native-perception-actions"><span class="refresh-cluster">${refreshedAt ? `<span class="refresh-stamp" role="status">刚刚已刷新 ${esc(refreshedAt)}</span>` : ""}<button class="button small${loading ? " is-refreshing" : ""}" type="button" data-weather-source-action="reload" aria-busy="${loading ? "true" : "false"}" ${busy || loading ? "disabled" : ""}>${loading ? "读取中…" : "重新读取"}</button></span>${status.credential_source === "plugin" ? `<button class="button small" type="button" data-weather-source-action="clear" ${busy || loading || pending ? "disabled" : ""}>清除页面凭据</button>` : ""}<button class="button primary small" type="submit" ${busy || loading || pending || stale ? "disabled" : ""}>${busy ? "正在保存…" : "保存数据源"}</button></div></div>
@@ -182,6 +191,7 @@ window.CompanionWeatherSourcePage = (() => {
       const previousMode = savedAuthMode(status);
       const credential = text(draft.credential);
       if (mode === "credential" && previousMode === "signed_jwt" && !credential) {
+        authExpanded = true;
         message = "已切换到 API Key／现成 JWT，请填写新的和风凭据后再保存。";
         render(); return;
       }
@@ -193,6 +203,7 @@ window.CompanionWeatherSourcePage = (() => {
         const environmentSigned = status.has_credential
           && status.credential_kind === "signed_jwt" && status.credential_source === "environment";
         if (!environmentSigned && (!kid || !project || !privateKey)) {
+          authExpanded = true;
           message = "私钥自动签发需要同时填写 JWT 凭据 ID（kid）、项目 ID（sub）和 Ed25519 私钥。";
           render(); return;
         }
@@ -221,6 +232,7 @@ window.CompanionWeatherSourcePage = (() => {
       const next = await request("POST", {edit_token:status.edit_token,changes});
       if (!active(ticket)) return;
       status = next; statusByScope.set(currentScope(), next); draft = {...next.settings,credential:"",jwt_private_key:"",auth_mode:savedAuthMode(next)};
+      authExpanded = null;
       message = clear ? "页面凭据已清除，当前来源已更新。" : modeChanged ? "认证方式已切换，数据源已保存并立即生效。" : "数据源已保存并立即生效。";
       window.CompanionNativePerceptionPage?.refresh();
       document.dispatchEvent(new CustomEvent("companion:weather-source-updated"));
@@ -240,19 +252,32 @@ window.CompanionWeatherSourcePage = (() => {
     const cached = statusByScope.get(currentScope());
     if (cached) { status = cached; draft = {...cached.settings, credential:"", jwt_private_key:"", auth_mode:savedAuthMode(cached)}; }
     root.addEventListener("input", event => {
-      if (draft && Object.hasOwn(draft,event.target.name)) draft[event.target.name] = event.target.value;
+      if (draft && Object.hasOwn(draft,event.target.name)) {
+        draft[event.target.name] = event.target.value;
+        if (["credential","jwt_credential_id","jwt_project_id","jwt_developer_id","jwt_private_key"].includes(event.target.name)) authExpanded = true;
+      }
     }, {signal:abort.signal});
     root.addEventListener("change", event => {
       if (!draft || !Object.hasOwn(draft,event.target.name)) return;
       draft[event.target.name] = event.target.value;
       if (event.target.name === "auth_mode" || event.target.name === "provider") {
+        if (event.target.name === "auth_mode") authExpanded = true;
         message = "";
         render();
       }
     }, {signal:abort.signal});
     root.addEventListener("submit", event => {if (event.target.matches("[data-weather-source-form]")) {event.preventDefault(); save();}}, {signal:abort.signal});
     root.addEventListener("click", async event => {
-      const action = event.target.closest("[data-weather-source-action]")?.dataset.weatherSourceAction;
+      const action = event.target.closest?.("[data-weather-source-action]")?.dataset.weatherSourceAction;
+      if (action === "toggle-auth") {
+        event.preventDefault?.();
+        const currentlyOpen = authExpanded === null
+          ? !(Boolean(status?.has_credential) && status?.source_state !== "invalid" && draft?.provider !== "open-meteo" && !dirty())
+          : authExpanded;
+        authExpanded = !currentlyOpen;
+        render();
+        return;
+      }
       if (action === "reload") {
         if (dirty() && !await askConfirm({title:"放弃天气数据源修改",message:"重新读取会清空未保存的数据源修改。",confirmText:"重新读取"})) return;
         load({manual: true});
@@ -271,7 +296,7 @@ window.CompanionWeatherSourcePage = (() => {
     return leavePrompt;
   }
   function unmount() {
-    generation++; loadTicket++; abort?.abort(); abort = null; root = status = draft = null; leavePrompt = null;
+    generation++; loadTicket++; abort?.abort(); abort = null; root = status = draft = null; leavePrompt = null; authExpanded = null;
     busy = loading = pending = stale = false; message = ""; refreshedAt = "";
   }
   window.addEventListener("beforeunload", event => {if (dirty() || busy) {event.preventDefault(); event.returnValue = "";}});

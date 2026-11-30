@@ -152,7 +152,7 @@ test("perception-subpages.css：5 槽导航、消除 (2,2) 网格碰撞、健康
   const css = stripComments(read("pages/陪伴小屋/perception-subpages.css"));
   assert.match(css, /\.perception-config-workspace\s*\{[^}]*container-name:\s*perception-workspace/);
   assert.match(css, /\.perception-config-nav\s*\{[^}]*repeat\(\s*5\s*,\s*minmax\(\s*0\s*,\s*1fr\s*\)\)/);
-  assert.match(css, /#perception-detail-model-route\s*\{[^}]*grid-row:\s*1(?:\s*;|})/);
+  assert.match(css, /\.perception-config-grid-models\s*\{[^}]*grid-template-columns:\s*minmax\(\s*0\s*,\s*1fr\s*\)/);
   assert.doesNotMatch(css, /#perception-detail-model-route\s*\{[^}]*span\s+2/);
   assert.match(css, /#perception-detail-health\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
   assert.match(css, /@container\s+perception-workspace\s*\(\s*max-width:\s*960px\s*\)[\s\S]*?\.reality-config-shell\s*\{[^}]*grid-template-columns:\s*minmax\(\s*0\s*,\s*1fr\s*\)/);
@@ -376,18 +376,18 @@ test("视觉打磨 P1 回归：模型页签不拆字、感知时钟单行不折�
   const semanticCss = stripComments(read("pages/陪伴小屋/semantic-page.css"));
   assert.match(
     semanticCss,
-    /\.perception-hero\.is-time\s*\{[^}]*container-type:\s*inline-size/,
-    "semantic-page.css 的 .perception-hero.is-time 应提供 inline-size 容器供时钟流体缩放",
+    /\.perception-setting-value\s*\{[^}]*container-type:\s*inline-size/,
+    "semantic-page.css 的 .perception-setting-value 应提供 inline-size 容器供时钟流体缩放",
   );
   assert.match(
     semanticCss,
-    /\.perception-hero\.is-time\s+\.perception-hero-copy\s+strong\s+b\s*\{[^}]*white-space:\s*nowrap/,
+    /\.perception-setting-value\s+b\s*\{[^}]*white-space:\s*nowrap/,
     "感知时钟必须声明 white-space:nowrap，禁止 HH:MM:SS 末位换行",
   );
   assert.match(
     semanticCss,
-    /\.perception-hero\.is-time\s+\.perception-hero-copy\s+strong\s+b\s*\{[^}]*clamp\([^;]*cqi/,
-    "感知时钟应使用 clamp(... cqi ...) 与视口 fallback 自适应字号",
+    /\.perception-setting-value\s+b\s*\{[^}]*clamp\([^;]*cqi/,
+    "感知时钟应使用 clamp(... cqi ...) 自适应字号",
   );
 
   const contactCss = stripComments(read("pages/陪伴小屋/contact-page.css"));

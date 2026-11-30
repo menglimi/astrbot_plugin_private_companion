@@ -4,6 +4,34 @@ window.CompanionNativePerceptionPage = (() => {
   const product = window.CompanionProduct;
   const prefix = "/astrbot_plugin_private_companion/";
   const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]));
+  function formatLocalTimestamp(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    if (!/T\d{2}:\d{2}|(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) return raw;
+    const date = new Date(raw);
+    if (Number.isNaN(date.getTime())) return raw;
+    const tz = status?.model?.settings?.calendar_timezone
+      || status?.environment?.settings?.planning_timezone
+      || "";
+    try {
+      const opts = {
+        year:"numeric", month:"2-digit", day:"2-digit",
+        hour:"2-digit", minute:"2-digit", hourCycle:"h23",
+      };
+      if (tz) opts.timeZone = tz;
+      const parts = Object.fromEntries(new Intl.DateTimeFormat("zh-CN", opts)
+        .formatToParts(date).filter(part => part.type !== "literal").map(part => [part.type, part.value]));
+      if (parts.year && parts.month && parts.day && parts.hour && parts.minute) {
+        return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+      }
+    } catch (_) {}
+    const pad = n => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+  const timestampMarkup = value => {
+    const raw = String(value || "").trim();
+    return raw ? `<time title="${esc(raw)}">${esc(formatLocalTimestamp(raw))}</time>` : "";
+  };
   const errors = {
     configuration_revision_conflict:"配置已变化，草稿仍在。刷新后核对，再采用最新版本保存。",
     idempotency_key_conflict:"原请求与当前内容不一致，请刷新后核对。",
@@ -83,6 +111,7 @@ window.CompanionNativePerceptionPage = (() => {
   let generation = 0, abort = null;
   let refreshTimer = null;
   const subscribers = new Set();
+  const expandedFeedItems = new Set();
   const formatClock = (date = new Date()) => `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(date.getSeconds()).padStart(2, "0")}`;
   const createOperationKey = () => (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
     ? crypto.randomUUID()
@@ -315,7 +344,7 @@ window.CompanionNativePerceptionPage = (() => {
     const networkStatus = diagnostic.network_status || (failure.code ? "failed"
       : diagnostic.last_checked_at ? "succeeded" : assembled ? "not_checked" : "not_configured");
     const checkText = networkStatus === "succeeded"
-      ? `网络检查通过 · ${esc(diagnostic.last_checked_at || "")} · ${Number(diagnostic.item_count) || 0} 条`
+      ? `网络检查通过${diagnostic.last_checked_at ? ` · ${timestampMarkup(diagnostic.last_checked_at)}` : ""} · ${Number(diagnostic.item_count) || 0} 条`
       : networkStatus === "failed" ? `最近尝试失败${diagnostic.last_attempt_at ? ` · ${esc(diagnostic.last_attempt_at)}` : ""}`
       : networkStatus === "not_configured" ? "网络状态：未配置资讯源" : "后台维护：等待首次同步 · 网络状态：尚未检查";
     const successText = networkStatus === "failed" && diagnostic.last_checked_at
@@ -328,10 +357,38 @@ window.CompanionNativePerceptionPage = (() => {
     const label = news?.source?.label || "外部资讯源";
     const isDaily = /AI\s*(早报|日报)|橘鸦/i.test(label);
     const last = diagnostic.last_success_at || diagnostic.last_checked_at || "";
-    const lastText = last ? `最近同步 ${esc(last)}` : "等待后台首次同步";
-    const itemMarkup = items.length ? `<ol class="native-news-feed-list">${items.map(item => {
-      const published = typeof item.published_at === "string" ? item.published_at.slice(0, 16).replace("T", " ") : "日期待核对";
-      return `<li><a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(item.title || "未命名资讯")}</strong><span>${esc(item.source || label)} · ${esc(published)}</span><p>${esc(item.summary || "暂无摘要")}</p></a></li>`;
+    const lastText = last ? `最近同步 ${timestampMarkup(last)}` : "等待后台首次同步";
+    const itemMarkup = items.length ? `<ol class="native-news-feed-list">${items.map((item, idx) => {
+      const publishedRaw = typeof item.published_at === "string" ? item.published_at.trim() : "";
+      const publishedHtml = publishedRaw
+        ? (/T\d{2}:\d{2}|(?:Z|[+-]\d{2}:?\d{2})$/i.test(publishedRaw)
+            ? timestampMarkup(publishedRaw)
+            : esc(publishedRaw.slice(0, 16).replace("T", " ")))
+        : "日期待核对";
+      const safeUrl = typeof item.url === "string" && /^https?:\/\//i.test(item.url.trim()) ? item.url.trim() : "";
+      const summary = String(item.summary || "").trim();
+      const fullText = String(item.full_text || item.body || "").trim();
+      const hasRicherFull = Boolean(fullText && (fullText.length > summary.length || fullText.includes("\n")));
+      const canExpand = hasRicherFull || summary.length > 90;
+      const key = String(item.url || `${item.title || "item"}:${idx}`);
+      const expanded = canExpand && expandedFeedItems.has(key);
+      const titleInner = `<strong>${esc(item.title || "未命名资讯")}</strong>`;
+      const titleHtml = safeUrl
+        ? `<a class="native-news-feed-title" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${titleInner}</a>`
+        : `<div class="native-news-feed-title">${titleInner}</div>`;
+      const bodyHtml = expanded
+        ? `<div class="native-news-feed-full">${esc(hasRicherFull ? fullText : summary)}</div>`
+        : `<p class="native-news-feed-summary">${esc(summary || "暂无摘要")}</p>`;
+      const actionBits = [];
+      if (canExpand) {
+        actionBits.push(`<button type="button" class="native-news-feed-toggle" data-native-feed-toggle="${esc(key)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起 ▴" : "展开全文 ▾"}</button>`);
+      }
+      if (safeUrl) {
+        const extLabel = !hasRicherFull && /(\.\.\.|…)$/.test(summary) ? "查看原文 ↗" : "原文链接 ↗";
+        actionBits.push(`<a class="native-news-feed-ext" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${extLabel}</a>`);
+      }
+      const actionsHtml = actionBits.length ? `<div class="native-news-feed-actions">${actionBits.join("")}</div>` : "";
+      return `<li class="native-news-feed-item${expanded ? " is-expanded" : ""}"><div class="native-news-feed-item-head">${titleHtml}<span class="native-news-feed-meta">${esc(item.source || label)} · ${publishedHtml}</span></div>${bodyHtml}${actionsHtml}</li>`;
     }).join("")}</ol>` : `<p class="memory-notice native-news-feed-empty">${diagnostic.network_status === "failed" ? "最近同步失败；后台会按间隔自动重试。" : "后台正在维护来源，首次同步完成后会在这里显示。"}</p>`;
     return `<section class="native-news-feed" aria-label="已获取资讯"><header><div><span class="perception-section-index">PERSISTED FEED</span><h4>${isDaily ? "AI 日报" : "已获取资讯"}</h4><p>${esc(label)} · ${lastText} · 已保留 ${items.length} 条</p></div><span class="native-news-feed-state">后台自动维护</span></header>${itemMarkup}</section>`;
   }
@@ -373,11 +430,10 @@ window.CompanionNativePerceptionPage = (() => {
     const title=section==="calendar"?"日期与历法":({model:"来源标识与表达偏好"})[section];
     const formMarkup=`<form class="perception-settings-form native-perception-form" data-native-section="${sourceSection}">
       <div class="perception-settings-heading"><div><h4>${title}</h4></div>
-      <button class="button small" type="submit" ${busy ? "disabled" : ""}>${pending ? "核对原保存" : "保存设置"}</button></div>
+        <div class="perception-settings-heading-actions">${refreshButton("刷新")}${draft.stale ? `<button class="button small" type="button" data-native-action="rebase" data-native-section="${sourceSection}" ${busy ? "disabled" : ""}>采用最新版本</button>` : ""}<button class="button primary small" type="submit" ${busy ? "disabled" : ""}>${pending ? "核对原保存" : "保存设置"}</button></div></div>
       ${sourceSection === "model" ? modelLayerBanner(section) : ""}
       <fieldset class="perception-settings-grid native-perception-fieldset" ${pending || busy ? "disabled" : ""}>${specs.map(spec => field(sourceSection, spec, draft)).join("")}</fieldset>
       <p class="perception-save-status ${draft.stale ? "native-perception-warning" : ""}" role="status" aria-live="polite">${esc(message)}</p>
-      <div class="native-perception-actions">${refreshButton("刷新")}${draft.stale ? `<button class="button small" type="button" data-native-action="rebase" data-native-section="${sourceSection}" ${busy ? "disabled" : ""}>采用最新版本</button>` : ""}</div>
     </form>`;
     node.innerHTML = `${context(section)}<details class="perception-settings-disclosure" open><summary><span>${title}</span></summary>${formMarkup}</details>`;
   }
@@ -580,6 +636,15 @@ window.CompanionNativePerceptionPage = (() => {
       node.addEventListener("click", event => {
         const resetField = event.target.closest("[data-native-reset-field]")?.dataset.nativeResetField;
         if (resetField && section === "model") { event.preventDefault(); resetWindow([resetField]); return; }
+        const feedToggleKey = event.target?.closest?.("[data-native-feed-toggle]")?.dataset?.nativeFeedToggle || "";
+        if (feedToggleKey && section === "news") {
+          if (expandedFeedItems.has(feedToggleKey)) expandedFeedItems.delete(feedToggleKey);
+          else expandedFeedItems.add(feedToggleKey);
+          renderSection("news");
+          const safeKey = feedToggleKey.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+          node.querySelector?.(`[data-native-feed-toggle="${safeKey}"]`)?.focus?.({preventScroll:true});
+          return;
+        }
         const action = event.target.closest("[data-native-action]")?.dataset.nativeAction;
         if (action === "refresh") load({manual: true});
         if (action === "rebase") rebase(section);
@@ -615,6 +680,7 @@ window.CompanionNativePerceptionPage = (() => {
       refreshTimer = null;
     }
     nodes = null; path = ""; scope = ""; status = null; drafts = {}; notices = {}; busy = false; loading = false; refreshing = false; refreshedAt = "";
+    expandedFeedItems.clear();
     publishStatus();
   }
   /* 页面级未保存守卫（page-guards.js）用：只要有一段还有改过但没提交的字段就算脏。
