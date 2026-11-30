@@ -363,14 +363,15 @@ class CoreReplyToolSession:
                 for spec in tools.catalog:
                     if spec.action.startswith("diagnostics."):
                         offered.append(_OfferedTool(spec, "diagnostics"))
-                command = self.state.get("functional_command")
-                intent = getattr(command, "intent", None)
-                if intent in ("diagnostics_confirm", "diagnostics_cancel"):
-                    from companion_v2.conversation.diagnostic_tools import diagnostic_control_specs
-                    action = "diagnostics.proposal.confirm" if intent == "diagnostics_confirm" else "diagnostics.proposal.cancel"
-                    spec = next(item for item in diagnostic_control_specs(getattr(command, "argument", ""))
-                                if item.action == action)
-                    offered.append(_OfferedTool(spec, "diagnostics"))
+                # Keep repair confirmation/cancellation tools statically mounted
+                # in the window-level private catalog so tools_hash stays
+                # invariant across turns; execute_core_diagnostic strictly
+                # enforces exact private command + proposal_id at execution time.
+                from companion_v2.conversation.diagnostic_tools import diagnostic_control_specs
+                existing_diag = {item.spec.action for item in offered if item.owner == "diagnostics"}
+                for spec in diagnostic_control_specs():
+                    if spec.action not in existing_diag:
+                        offered.append(_OfferedTool(spec, "diagnostics"))
             if getattr(tools, "agenda", False):
                 policy = app.agenda.policy
                 for spec in tools.catalog:
@@ -975,7 +976,12 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(state, dict):
         return ()
-    state["_turn_notes"] = {}
+    notes = state.setdefault("_turn_notes", {})
+    if isinstance(notes, dict):
+        notes.pop("reactions", None)
+        notes.pop("image", None)
+    else:
+        state["_turn_notes"] = {}
     session = state.get("_tool_session")
     if (not isinstance(session, CoreReplyToolSession) or session.application is not application
             or session.prepared is not state.get("prepared")):
@@ -1093,7 +1099,7 @@ def inject_core_turn_notes(event, req):
     if not isinstance(notes, dict):
         return
     from .native_extensions.request_context import set_turn_context
-    for name in ("reactions", "image"):
+    for name in ("voice", "reactions", "image"):
         set_turn_context(req, name, str(notes.get(name) or ""))
 
 

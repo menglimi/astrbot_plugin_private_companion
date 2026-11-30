@@ -90,14 +90,22 @@ class RealityHostEvents:
             self.schedule(self.runtime._maybe_handle_wakeup_feedback, event, user_id, user,
                           str(getattr(event, "message_str", "") or ""))
         command = private_command(event)
+        # Keep private Reality tools statically mounted in canonical sorted
+        # order for eligible private windows so tools_hash never flips when a
+        # turn happens to mention wakeup/audio keywords; RealityAudioCommandTool
+        # enforces exact command authorization at execution time.
+        tools = list(getattr(getattr(req, "func_tool", None), "tools", ()) or ())
+        existing_names = {getattr(item, "name", None) for item in tools}
+        audio_tool = RealityAudioCommandTool(self, event, command)
+        manager_tool = RealityPrivateManagerTool(self, event)
+        for static_tool in (audio_tool, manager_tool):
+            if static_tool.name not in existing_names:
+                tools.append(static_tool)
+                existing_names.add(static_tool.name)
+        req.func_tool = ToolSet(tools=sorted(tools, key=lambda item: str(getattr(item, "name", "") or "")))
         if command is not None or private_management_requested(event):
-            tools = list(getattr(getattr(req, "func_tool", None), "tools", ()) or ())
-            tool = (RealityAudioCommandTool(self, event, command) if command is not None
-                    else RealityPrivateManagerTool(self, event))
-            if not any(getattr(item, "name", None) == tool.name for item in tools):
-                tools.append(tool)
-            req.func_tool = ToolSet(tools=tools)
-            set_turn_context(req, "reality_management", "本轮可使用 " + tool.name + " 管理发言者本人的 V2 现实触及。"
+            active_name = audio_tool.name if command is not None else manager_tool.name
+            set_turn_context(req, "reality_management", "本轮可使用 " + active_name + " 管理发言者本人的 V2 现实触及。"
                 "仅根据本轮明确请求操作；涉及设置或确认时先调用工具，依据实际结果用原人格自然回应。"
                 "本人音频授权须先阅读风险说明，再单独发送确认文字；不得替用户确认或虚构成功。"
                 "普通回复继续由当前 AstrBot 核心对话完成。")

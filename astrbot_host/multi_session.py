@@ -1516,6 +1516,8 @@ class MultiHostSession:
                         logger.warning("[CompanionV2] 表情回复准备降级 error_type=%s", type(error).__name__)
                 voice_policy, configured_voice_policy = None, None
                 singsing_enabled = False
+                configured_singsing_enabled = False
+                voice_primary_mention = False
                 is_group_repeat = group_admission and group_admission.get("reason") == "repeat"
                 if not is_group_repeat:
                     from companion_v2.conversation.voice_reply import eligible, voice_policy_for_turn
@@ -1531,6 +1533,14 @@ class MultiHostSession:
                         admin_override = admin_voice_override(
                             configured_voice_policy, captured.text,
                             tts_provider_catalog(self.bridge.context))
+                    if configured_voice_policy is not None and (
+                            getattr(self.settings.common, "voice_singsing_enabled", False)
+                            and configured_voice_policy.uses_model_tags
+                            and configured_voice_policy.direction_mode != "off"):
+                        configured_singsing_enabled = await singsing_route_available(
+                            self.bridge.context, event.unified_msg_origin,
+                            configured_voice_policy.provider_for_language(channel),
+                            config_umo=singsing_config_origin(event))
                     if admin_override is not None:
                         configured_voice_policy = configured_voice_policy or admin_override
                         voice_policy = admin_override
@@ -1545,11 +1555,16 @@ class MultiHostSession:
                         if allow_singing and (voice_eligible or eligible(
                                 candidate, input_text=captured.text, kind=channel, batch_id=turn_id,
                                 primary_mention=primary_mention, allow_singing=True)):
-                            singsing_enabled = await singsing_route_available(
-                                self.bridge.context, event.unified_msg_origin,
-                                candidate.provider_for_language(channel), config_umo=singsing_config_origin(event))
+                            if (candidate.provider_for_language(channel)
+                                    == configured_voice_policy.provider_for_language(channel)):
+                                singsing_enabled = configured_singsing_enabled
+                            else:
+                                singsing_enabled = await singsing_route_available(
+                                    self.bridge.context, event.unified_msg_origin,
+                                    candidate.provider_for_language(channel), config_umo=singsing_config_origin(event))
                         if voice_eligible or singsing_enabled:
                             if primary_mention:
+                                voice_primary_mention = True
                                 mention_prompt = "主要用户的已认证账号在本轮原生消息中被提及，且正文命中定向语音词。"
                                 extra_prompt = "\n".join(part for part in (
                                     candidate.extra_prompt.strip(), mention_prompt,
@@ -1560,6 +1575,13 @@ class MultiHostSession:
                             voice_policy = candidate
                 from .fish_audio import provider_direction
                 voice_direction = await provider_direction(self.bridge.context, voice_policy, event.unified_msg_origin, channel)
+                if configured_voice_policy is None:
+                    configured_voice_direction = ""
+                elif voice_policy == configured_voice_policy:
+                    configured_voice_direction = voice_direction
+                else:
+                    configured_voice_direction = await provider_direction(
+                        self.bridge.context, configured_voice_policy, event.unified_msg_origin, channel)
                 source_future = None
                 if self.core_reply_observations is not None:
                     try:
@@ -1610,6 +1632,9 @@ class MultiHostSession:
                     "voice_reply_policy": voice_policy,
                     "voice_singsing_enabled": singsing_enabled,
                     "configured_voice_reply_policy": configured_voice_policy,
+                    "configured_voice_singsing_enabled": configured_singsing_enabled,
+                    "configured_voice_provider_instruction": configured_voice_direction,
+                    "voice_primary_mention": voice_primary_mention,
                     "voice_provider_instruction": voice_direction,
                     "reaction_reply_enabled": reaction_reply_enabled,
                 })
