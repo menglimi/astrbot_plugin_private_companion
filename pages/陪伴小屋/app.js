@@ -501,6 +501,7 @@ function updateRailBrand(){
     brand.classList.remove('rail-outfit');
     brand.innerHTML=`<span class="brand-symbol">${I('house')}</span><span>陪伴小屋</span>`;
     icons();
+    window.CompanionBrandIcon?.applyToDom?.();
     return;
   }
   brand.classList.add('rail-outfit');
@@ -517,6 +518,7 @@ function integrationStateCopy(id){
 }
 async function probeHost(){
   await product.connect(onProductChanged);
+  void window.CompanionBrandIcon?.load?.({force:true});
   /* 旧版配置识别不应要求用户先找到「开始使用」。接入主页面后先只读检查；
      需要迁移时用统一弹窗把用户直接带到接续页，确认仍由用户主动完成。 */
   void window.CompanionSetup?.promptUpgradeAtStartup?.(async upgrade=>{
@@ -6590,6 +6592,7 @@ const searchIndex=[
   ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone',{aliases:['ADB','手机操作','安卓']}],
   ['手机端连接','陪伴终端配对、网关与上报','link-2','manage','mobile',{aliases:['陪伴终端','配对','网关','手机上报']}],
   ['外观与设置','主题、密度、圆角、字号与动效','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式']}],
+  ['自定义左上角图标','上传、裁剪并更换陪伴小屋左上角品牌图标，支持一键恢复默认','image-plus','manage','appearance',{openBrandIcon:true,aliases:['自定义图标','左上角图标','面板图标','陪伴小屋图标','更换图标','brand icon','zdytb','zsjtb']}],
   ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
 ];
 const configSearchLocations={
@@ -7239,6 +7242,7 @@ async function openSearchPage(data){
       else waitAndFocusTarget({root:'#memoryWorkspace',selector:`#memory-area-${opts.memoryArea}`,highlight:true},jump);
     }
     if(opts.roomEditor&&typeof openRoomEditor==='function')openRoomEditor();
+    if(opts.openBrandIcon)window.CompanionBrandIcon?.openModal?.();
   });
   return true;
 }

@@ -24,6 +24,7 @@ from .group_memory_api import GroupMemoryWebAPI
 from .group_model_api import GroupModelWebAPI
 from .group_reply_api import GroupReplyWebAPI
 from .page_api import PageWebAPI
+from .brand_icon_api import BrandIconWebAPI
 from .log_api import LogWebAPI
 from .acquaintance_api import AcquaintanceWebAPI
 from .integration_api import IntegrationWebAPI
@@ -348,7 +349,7 @@ class MultiHostWebAPI:
         if lite_mode:
             self._register_routes(register, routes)
             return
-        routes += PageWebAPI(self.controller).routes() + IntegrationWebAPI(self.controller).routes() + AcquaintanceWebAPI(self.controller).routes()
+        routes += PageWebAPI(self.controller).routes() + BrandIconWebAPI(self.controller).routes() + IntegrationWebAPI(self.controller).routes() + AcquaintanceWebAPI(self.controller).routes()
         routes += SemanticWebAPI(self.controller).routes()
         if self.setup is None:
             self.setup = SetupWebAPI(self.controller)
