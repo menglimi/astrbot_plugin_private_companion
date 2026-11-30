@@ -275,8 +275,8 @@ def _base_instruction(command: FunctionalCommand | None) -> str:
                 "若本回合没有独立回执，说明没有执行：只说明「没有重置任何数据」，不要声称已重置，"
                 "也不要调用工具自行清除记忆。")
     if intent == "open_loop_delete":
-        return ("用户要求删除一条未完话头或便签。先用本轮授权的 companion_v2_memo_list（purpose=open_loop）"
-                "按用户给的线索找到唯一原件，再用 companion_v2_memo_delete 带上 memo_id 与 expected_revision；"
+        return ("用户要求删除一条未完话头或便签。先用本轮授权的 companion_v2_agenda_memo（action=list，purpose=open_loop）"
+                "按用户给的线索找到唯一原件，再用 companion_v2_agenda_memo（action=delete）带上 memo_id 与 expected_revision；"
                 "只有成功回执才能说已删除。找不到、匹配多条、未授权或工具不可用时，如实说明没有删除并给出"
                 "「陪伴小屋 → 关系与记忆」入口，不要凭标题直接断言已删。")
     if intent in {"dates_list", "dates_add", "dates_remove"}:

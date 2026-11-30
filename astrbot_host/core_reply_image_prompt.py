@@ -56,49 +56,59 @@ _DELIVERY = (
 )
 
 
+_COMPACT_TOOL_PURPOSES = {
+    "image.generate": "从零生成全新图片（无底图/参考图时用；修改已有图或附图不要使用此工具）。",
+    "image.edit": "修改已有图片（附图/引用图/最近生成的图/产物）或按参考图一致生图；改本轮或刚生成的图只需传 prompt。",
+    "image.mask_edit": "按底图与蒙版做局部编辑。",
+}
+
+
 def core_image_tool_contract(action, description, parameters, *, reference_limit=None):
     """Annotate only the request-local schema; leave the provider catalog intact."""
-    if action not in _PURPOSES:
+    if action not in _COMPACT_TOOL_PURPOSES:
         return description, parameters
-    description = _PURPOSES[action] + "；返回图片原件与操作回执，生成成功本身不代表已发送。"
-    if action == "image.edit" and type(reference_limit) is int and reference_limit > 0:
-        description += (f"当前生图路线最多接收 {reference_limit} 张参考图；"
-                        "达到上限时优先保留用户明确指向的本轮附图，其次保留 identity，"
-                        "把其余服装、姿态或场景要求写入 prompt，不要为同时满足多个用途盲目提交更多图片。")
+    description = _COMPACT_TOOL_PURPOSES[action]
+    has_limit = action == "image.edit" and type(reference_limit) is int and reference_limit > 0
+    if has_limit:
+        description += f"最多接收 {reference_limit} 张参考图。"
     properties = parameters.get("properties", {})
     prompt = properties.get("prompt")
     if isinstance(prompt, dict):
-        prompt["description"] = ("本次画面或修改要求，按图片调用偏好的格式书写；"
-                                  "有身份参考图时只写动作、镜头、场景、光线和用户明确要求的变化，"
-                                  "不要重复或改写参考图已有的固定外貌；自拍写明 selfie。"
-                                  "多张参考图按实际上传顺序写明图一、图二等用途；"
-                                  "模仿用户附图姿势时必须实际选择该图并赋予 pose，不能只转述姿势后省略图片。")
+        if action == "image.edit":
+            prompt["description"] = (
+                "画面或修改描述；多参考图按顺序写明图一、图二等用途；"
+                "模仿附图姿势时实际选择该图并赋予 pose，不能只转述姿势后省略图片。"
+            )
+        else:
+            prompt["description"] = "画面或局部修改描述（规则见系统提示）。"
     if action == "image.edit" and isinstance(properties.get("reference_indices"), dict):
         properties["reference_indices"]["description"] = (
-            "可选：按 0 起始编号精确选择本轮附图或引用图；省略时自动选用本轮附图/引用图，"
-            "本轮无附图时自动回退当前会话最近生成的图；仅使用 reference_ids 时才填写 []。"
+            "0 起始本轮附图/引用图索引；省略自动选本轮图，无附图时自动回退当前会话最近生成的图；仅用 reference_ids 时传 []。"
         )
-    if action == "image.edit" and type(reference_limit) is int and reference_limit > 0:
-        for name in ("reference_ids", "reference_indices", "reference_roles"):
-            reference = properties.get(name)
-            if isinstance(reference, dict):
-                reference["description"] = (str(reference.get("description") or "").rstrip("。")
-                                             + f"；当前路线最多选择 {reference_limit} 张，优先用户指向的附图与 identity")
+    if action == "image.edit" and isinstance(properties.get("reference_ids"), dict):
+        if has_limit:
+            properties["reference_ids"]["description"] = (
+                f"角色参考素材 ID 列表（最多 {reference_limit} 张，优先用户指向的附图与 identity）。"
+            )
+        else:
+            properties["reference_ids"]["description"] = "角色参考素材 ID 列表。"
+    elif action == "image.mask_edit" and isinstance(properties.get("reference_ids"), dict):
+        properties["reference_ids"]["description"] = "角色素材 ID（须声明 edit_source/edit_mask）。"
+    if action == "image.edit" and isinstance(properties.get("reference_roles"), dict):
+        properties["reference_roles"]["description"] = "按 reference_indices 后接 reference_ids 顺序声明用途。"
     if action == "image.edit" and isinstance(properties.get("artifact_id"), dict):
-        properties["artifact_id"]["description"] = (
-            "仅编辑已保存生成产物时填写真实的非空 ID；使用本轮附图、最近生成图或 reference_ids 时省略此字段，不要传空字符串。")
+        properties["artifact_id"]["description"] = "已保存产物非空 ID；非产物编辑时省略，不要传空字符串。"
     if isinstance(properties.get("aspect_ratio"), dict):
-        properties["aspect_ratio"]["description"] = (
-            "可选：画面宽高比（留空使用默认画布；改图留空时默认保持原图比例）。"
-            "横版/宽屏选 3:2 或 16:9，竖版选 2:3 或 9:16，方图选 1:1。"
-        )
+        properties["aspect_ratio"]["description"] = "宽高比（留空默认；横 3:2/16:9，竖 2:3/9:16，方 1:1）。"
     if isinstance(properties.get("subject_mode"), dict):
         properties["subject_mode"]["description"] = (
-            "可选：明确画面主体模式。"
-            "角色本人入镜/自拍/合照传 character；"
-            "纯风景、纯物品、海报等不含角色传 scene_only（跳过角色固定提示词与自动角色参考）；"
-            "基于已有图片做局部修改/换风格且保持原图主体传 edit_preserve。"
+            "主体模式：character=角色入镜，scene_only=无角色纯景物，edit_preserve=保留原图主体。"
         )
+    if action == "image.mask_edit":
+        if isinstance(properties.get("source_index"), dict):
+            properties["source_index"]["description"] = "底图序号（先本轮图后 reference_ids）。"
+        if isinstance(properties.get("mask_index"), dict):
+            properties["mask_index"]["description"] = "蒙版序号（先本轮图后 reference_ids）。"
     return description, parameters
 
 

@@ -38,7 +38,7 @@ class ToolCatalogTests(MessageFixture):
         registry, external = self.tool_registry()
         self.assertGreater(len(registry.catalog), MAX_TOOL_CATALOG)
         catalog = registry.catalog_for(self.context)
-        self.assertEqual({tool.action for tool in catalog}, {*TOOL_FIELDS, "source.read"})
+        self.assertEqual({tool.action for tool in catalog}, {"agenda.memo", "agenda.reminder", "source.read"})
         self.assertTrue(external.actions.isdisjoint(tool.action for tool in catalog))
 
     def test_context_catalog_preserves_all_authorized_extension_tools(self):
@@ -83,7 +83,10 @@ class ToolCatalogTests(MessageFixture):
                           audience=replace(self.context.audience, recipients=(self.standard.subject,)))
         self.assertEqual([tool.action for tool in registry.catalog_for(context)], ["source.read"])
         grant = self.grant(self.standard, context.scope, "memo.list")
-        self.assertEqual({tool.action for tool in registry.catalog_for(context)}, {"memo.list", "source.read"})
+        granted_catalog = registry.catalog_for(context)
+        self.assertEqual({tool.action for tool in granted_catalog}, {"agenda.memo", "source.read"})
+        memo_spec = next(tool for tool in granted_catalog if tool.action == "agenda.memo")
+        self.assertEqual(json.loads(memo_spec.parameters_json)["properties"]["action"]["enum"], ["list"])
         self.identity.revoke_grant(grant.grant_id, expected_revision=self.identity.revision,
                                    revoked_at=self.clock.now())
         self.assertEqual([tool.action for tool in registry.catalog_for(context)], ["source.read"])

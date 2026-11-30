@@ -129,8 +129,9 @@ class FunctionalCommandParsingTests(unittest.TestCase):
 
     def test_open_loop_delete_uses_the_memo_tools(self):
         instruction = command_instruction(parse_functional_command("陪伴 删除话头 午饭", channel="private"))
-        self.assertIn("companion_v2_memo_list", instruction)
-        self.assertIn("companion_v2_memo_delete", instruction)
+        self.assertIn("companion_v2_agenda_memo", instruction)
+        self.assertIn("action=list", instruction)
+        self.assertIn("action=delete", instruction)
         self.assertIn("expected_revision", instruction)
 
     def test_repair_confirmation_is_an_exact_private_command(self):
