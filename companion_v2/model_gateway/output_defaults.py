@@ -2,10 +2,17 @@
 
 ``model.max_output_tokens`` is a single island-wide number, and it was written
 for a conversational reply. Structured tasks (learning, review, reflection,
-planning, writing, ...) spend a large part of that same budget on reasoning
-before they emit their JSON or body, so every structured kind now registers a
-flat 30000-token ceiling instead of a per-kind multiplier. Short tasks — replies,
-pokes, verdicts, ID selection — keep their small budgets.
+planning, writing, ...) spend part of that same budget on reasoning before they
+emit their JSON or body, so structured kinds register realistic tiered defaults
+instead of a blanket 30000-token reservation:
+
+- Compact structured JSON tasks (state maintenance, proactive compose/plan,
+  style reviews, calendar planning, screen/phone/reality actions) default to
+  8192 tokens.
+- Heavier multi-item or long-form structured tasks (expression learning,
+  self-review, memory reflection, diaries, dreams, reading, authoring drafts)
+  default to 16384 tokens.
+- Short tasks — replies, pokes, verdicts, ID selection — keep their small budgets.
 
 The result is only a registry default: a value the user saved explicitly always
 wins, and routing clamps the default to the selected provider's declared
@@ -21,29 +28,41 @@ from types import MappingProxyType
 from .models import MAX_MODEL_OUTPUT_TOKENS, ModelTaskProfile
 
 
-# 结构化任务统一 30000 输出上限。Provider 或产品上限更低时按低的算；用户把全局
-# 上限显式设得更高时沿用用户的值。
-STRUCTURED_OUTPUT_TOKENS = 30_000
+# Realistic tiered defaults for structured tasks; provider or product ceilings
+# clamp lower, and any larger explicit host or per-task user config still wins.
+COMPACT_STRUCTURED_OUTPUT_TOKENS = 8_192
+HEAVY_STRUCTURED_OUTPUT_TOKENS = 16_384
+STRUCTURED_OUTPUT_TOKENS = HEAVY_STRUCTURED_OUTPUT_TOKENS
 
-STRUCTURED_KINDS = frozenset({
-    "role.expression.learn",
-    "role.self_review",
-    "memory.reflect",
-    "content.authoring.draft",
+COMPACT_STRUCTURED_KINDS = frozenset({
     "role.expression.review",
     "role.expression.contact_review",
     "role.state.maintain",
     "proactive.compose",
     "proactive.plan",
-    "role.journal.diary",
-    "role.journal.dream",
     "role.journal.derive",
     "role.growth.progress",
-    "role.reading.consume",
     "calendar.plan",
     "screen.interpretation",
     "reality.text",
     "phone.act",
+})
+
+HEAVY_STRUCTURED_KINDS = frozenset({
+    "role.expression.learn",
+    "role.self_review",
+    "memory.reflect",
+    "content.authoring.draft",
+    "role.journal.diary",
+    "role.journal.dream",
+    "role.reading.consume",
+})
+
+STRUCTURED_KINDS = COMPACT_STRUCTURED_KINDS | HEAVY_STRUCTURED_KINDS
+
+STRUCTURED_TASK_BUDGETS = MappingProxyType({
+    **{kind: COMPACT_STRUCTURED_OUTPUT_TOKENS for kind in sorted(COMPACT_STRUCTURED_KINDS)},
+    **{kind: HEAVY_STRUCTURED_OUTPUT_TOKENS for kind in sorted(HEAVY_STRUCTURED_KINDS)},
 })
 
 # kind -> (thinking factor, absolute floor). Short tasks keep the host default
@@ -66,7 +85,7 @@ SHORT_TASK_BUDGETS = MappingProxyType({
 # tests compare this set with the live profiles so a new task cannot quietly
 # inherit the reply budget.
 THINKING_MARGIN = MappingProxyType({
-    **{kind: (1, STRUCTURED_OUTPUT_TOKENS) for kind in sorted(STRUCTURED_KINDS)},
+    **{kind: (1, budget) for kind, budget in sorted(STRUCTURED_TASK_BUDGETS.items())},
     **SHORT_TASK_BUDGETS,
 })
 
@@ -76,11 +95,11 @@ def default_output_tokens(kind: str, base: int, *, maximum: int = MAX_MODEL_OUTP
 
     ``base`` is the host-wide default (``model.max_output_tokens``); the product
     ceiling bounds every result, so a task default can never exceed it. A larger
-    explicit host value is kept rather than lowered back to 30000.
+    explicit host value is kept rather than lowered back to the tier floor.
     """
     base = int(base) if isinstance(base, int) and not isinstance(base, bool) else 0
-    if kind in STRUCTURED_KINDS:
-        return max(1, min(maximum, max(base, STRUCTURED_OUTPUT_TOKENS)))
+    if kind in STRUCTURED_TASK_BUDGETS:
+        return max(1, min(maximum, max(base, STRUCTURED_TASK_BUDGETS[kind])))
     factor, floor = SHORT_TASK_BUDGETS.get(kind, (1, 0))
     return max(1, min(maximum, max(floor, base * factor)))
 

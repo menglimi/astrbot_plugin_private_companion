@@ -75,6 +75,15 @@ JUDGE_TIMEOUT_SECONDS = 90
 CONTACT_SLOT_WAIT_SECONDS = 20.0
 _CONTACT_SLOT_POLL_SECONDS = 0.2
 CONTACT_LANE_BUSY = "proactive_lane_busy"
+PRE_COMPOSE_SKIP_REPEAT_THRESHOLD = 2
+PRE_COMPOSE_SKIP_COOLDOWN_MINUTES = 120
+_PRE_COMPOSE_VOLUNTARY_PURPOSES = frozenset({
+    "chat", "care", "affection", "play", "invitation", "repair",
+})
+_PRE_COMPOSE_REPEATABLE_SKIP_REASONS = frozenset({
+    "model_decision", "persona_review", "low_confidence",
+    "duplicate", "continuation_after_silence",
+})
 _SEGMENTATION_DEFAULTS = asdict(SegmentationPolicy())
 _SEGMENTATION_KEYS = frozenset(_SEGMENTATION_DEFAULTS)
 _SEGMENTATION_SETTINGS_KEYS = _SEGMENTATION_KEYS | frozenset((
@@ -999,11 +1008,137 @@ class ProactiveContacts:
         raise TaskError("contact_model_profile_exceeded",
                         "contact request exceeds the selected model's input or output limit", details=detail)
 
+    def _has_user_input_after(self, context, since_stamp: str) -> bool:
+        """True if this window received any non-withdrawn user message strictly after ``since_stamp``."""
+        from companion_v2.storage.runtime import table_exists
+
+        row = self.runtime.read_one(
+            """SELECT 1 FROM conversation_inputs i
+               JOIN conversation_batches b USING(batch_id)
+               WHERE b.origin_key = ? AND i.withdrawn = 0
+                 AND json_extract(i.event_json, '$.received_at') > ?
+               LIMIT 1""",
+            (context.key, since_stamp),
+        )
+        if row is not None:
+            return True
+        if table_exists(self.runtime, "conversation_native_observations"):
+            native_row = self.runtime.read_one(
+                """SELECT 1 FROM conversation_native_observations
+                   WHERE context_key = ? AND kind = 'input'
+                     AND delivery_state = 'input_observed'
+                     AND observed_at > ?
+                   LIMIT 1""",
+                (context.key, since_stamp),
+            )
+            if native_row is not None:
+                return True
+        return False
+
+    def _pre_compose_skip_reason(self, job, preferences, at):
+        """Cheap deterministic eligibility gate run BEFORE full ``proactive.compose`` generation.
+
+        Eliminates avoidable post-compose skips without extra model calls while
+        keeping administrator diagnostics and all post-compose safety nets intact.
+        """
+        if job.administrator_test:
+            return None
+        from companion_v2.conversation.native_turns import foreground_busy
+        if foreground_busy(self.runtime, job.context):
+            return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
+        deadline = job.deadline_at or job.intent.thought.opportunity.expires_at
+        if deadline <= at:
+            return {"gate": "opportunity_expired", "skip_reason": "opportunity_expired"}
+        values = preferences.values
+        if (values.get("enable_llm_proactive_persona_judge")
+                and job.intent.purpose not in exempt_purposes(preferences)):
+            if JUDGE_KIND not in self.gateway.router.profiles:
+                pre_sig = signature_for(job.intent.purpose, "", review_context={
+                    "role_instruction": job.role_instruction,
+                    "preference_token": job.preference_token,
+                    "thought": job.intent.thought.summary,
+                })
+                return {
+                    "gate": "judge_profile_unavailable",
+                    "skip_reason": "persona_review",
+                    "presentation_reason": "persona_judge",
+                    "judge": PersonaJudge.denied(
+                        pre_sig, "judge_profile_unavailable",
+                        reason="主动人格判定模型档未注册，本次不发送",
+                    ),
+                }
+            judge_deadline = min(job.intent.thought.opportunity.expires_at,
+                                 at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS))
+            if judge_deadline <= at:
+                pre_sig = signature_for(job.intent.purpose, "", review_context={
+                    "role_instruction": job.role_instruction,
+                    "preference_token": job.preference_token,
+                    "thought": job.intent.thought.summary,
+                })
+                return {
+                    "gate": "judge_window_closed",
+                    "skip_reason": "persona_review",
+                    "presentation_reason": "persona_judge",
+                    "judge": PersonaJudge.denied(
+                        pre_sig, "judge_window_closed",
+                        reason="本次机会已无可判定时间，不发送未判定的正文",
+                    ),
+                }
+        origin = job.automatic_origin
+        has_event_trigger = isinstance(origin, dict) and any(
+            isinstance(key, str) and key.endswith("_event") and value is not None
+            for key, value in origin.items()
+        )
+        if (origin is not None
+                and not has_event_trigger
+                and job.intent.purpose in _PRE_COMPOSE_VOLUNTARY_PURPOSES):
+            cutoff = stamp(at - timedelta(minutes=PRE_COMPOSE_SKIP_COOLDOWN_MINUTES))
+            recent_rows = self.runtime.read_all(
+                """SELECT record_json, created_at FROM proactive_contacts
+                   WHERE origin_key = ?
+                     AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
+                     AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
+                   ORDER BY created_at DESC LIMIT ?""",
+                (job.context.key, PRE_COMPOSE_SKIP_REPEAT_THRESHOLD),
+            )
+            if len(recent_rows) >= PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
+                matched_stamps = []
+                for row in recent_rows:
+                    try:
+                        doc = json.loads(row["record_json"])
+                    except (TypeError, ValueError):
+                        break
+                    if (isinstance(doc, dict)
+                            and doc.get("purpose") == job.intent.purpose
+                            and doc.get("decision") == "skip"
+                            and doc.get("skip_reason") in _PRE_COMPOSE_REPEATABLE_SKIP_REASONS
+                            and row["created_at"] >= cutoff):
+                        matched_stamps.append(row["created_at"])
+                if (len(matched_stamps) == PRE_COMPOSE_SKIP_REPEAT_THRESHOLD
+                        and not self._has_user_input_after(job.context, matched_stamps[0])):
+                    return {
+                        "gate": "recent_skip_cooldown",
+                        "skip_reason": "pre_compose_skip_cooldown",
+                    }
+        return None
+
     async def _plan_generate(self, run):
         job = self._pending[run.task.task_id]
         at = self.tasks.now()
         preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
                                    administrator_test=job.administrator_test)
+        pre_skip = self._pre_compose_skip_reason(job, preferences, at)
+        if pre_skip is not None:
+            run.validate()
+            self._plan_results[run.task.task_id] = {
+                "brief": {"decision": "skip", "decision_confidence": 1.0, "skip_reason": "other",
+                          "_pre_compose_skip": pre_skip},
+                "call_id": None,
+                "usage_known": False,
+            }
+            logger.info("[CompanionV2] 主动联系前置门控跳过规划 task=%s purpose=%s gate=%s",
+                        run.task.task_id, job.intent.purpose, pre_skip["gate"])
+            return TaskResult("succeeded", result_ref="pre-compose-skip:" + pre_skip["gate"])
         prompt_overrides = self.system_prompts.overrides(job.context)
         history_count = preferences.values["planning_history_material_limit"]
         records = self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
@@ -1070,6 +1205,78 @@ class ProactiveContacts:
         source_origin = job.automatic_origin or job.diagnostic_origin
         outfit_event = (source_origin or {}).get("outfit_event")
         contact_id = "contact-" + digest(run.task.task_id)
+        pre_skip = (
+            job.plan.get("_pre_compose_skip")
+            if isinstance(job.plan, dict) and isinstance(job.plan.get("_pre_compose_skip"), dict)
+            else self._pre_compose_skip_reason(job, preferences, at)
+        )
+        if pre_skip is not None:
+            run.validate()
+            logger.info("[CompanionV2] 主动联系前置门控跳过生成 task=%s purpose=%s gate=%s",
+                        run.task.task_id, job.intent.purpose, pre_skip["gate"])
+            judge = pre_skip.get("judge")
+            operation = OperationRef("save-" + contact_id, GROUP, job.context.scope, VersionRef(contact_id, 1), contact_id)
+            document = {
+                "decision": "skip",
+                "purpose": job.intent.purpose, "preference_token": job.preference_token,
+                "sources": job.intent.thought.evidence.sources, "source_hashes": job.source_hashes,
+                "administrator_test": job.administrator_test,
+                "diagnostic_allow_linked_accounts": job.diagnostic_allow_linked_accounts,
+                "diagnostic_image": job.diagnostic_image_intent is not None,
+                "diagnostic_generated_image": job.diagnostic_generated_image,
+                "opened_at": job.intent.thought.opportunity.opened_at,
+                "input_checked_at": job.intent.thought.evidence.captured_at,
+                "expires_at": job.deadline_at or job.intent.thought.opportunity.expires_at,
+                "thought_id": job.intent.thought.thought_id, "feasible_count": job.feasible_count,
+                "thought_summary": job.intent.thought.summary,
+                "weight_used": job.weight_used, "call_id": None,
+                "generation_mode": "two_stage" if job.plan is not None else "single",
+                "plan_task_id": run.task.task_id + "-plan" if job.plan is not None else None,
+                "plan_call_id": job.plan_call_id,
+                "plan": ({k: v for k, v in job.plan.items() if k != "_pre_compose_skip"}
+                         if isinstance(job.plan, dict) else job.plan),
+                "history": job.history, "interaction": job.interaction, "automatic_origin": job.automatic_origin,
+                "dialogue_history": job.dialogue_history,
+                "diagnostic_origin": job.diagnostic_origin,
+                "diagnostic_role_instruction": (job.role_instruction if job.diagnostic_origin is not None
+                    and (job.diagnostic_origin.get("_diagnostic") or {}).get("source_mode") == "no_conversation"
+                    else None),
+                "last_reply": job.last_reply, "dedup_reason": None,
+                "skip_reason": pre_skip["skip_reason"], "model_skip_reason": None,
+                "pre_compose_gate": pre_skip["gate"],
+                "decision_confidence": 1.0,
+                "silence_threshold": preferences.values["silence_min_confidence"],
+                "judge": judge.document() if judge is not None else None,
+                "silence_feedback": {"confident_skip": False},
+                "silence_reason": None,
+                "presentation_settings": job.presentation_settings,
+                "segmentation_settings": job.segmentation_settings,
+                "voice_language": job.voice_policy.language if job.voice_policy is not None else "zh",
+                "expression_style": job.expression_style,
+                "presentation_reason": pre_skip.get("presentation_reason"),
+            }
+            with self.runtime.transaction() as connection:
+                run.validate()
+                payload_hash = self._seal_parts(document, None, (), generated=None, reaction=None)
+                if run.validate().effect != "unknown":
+                    run.begin_effect()
+                parameters = [job.request_hash, payload_hash]
+                require(self.operations.reserve(operation, parameter_hash=digest(parameters), observed_at=self.tasks.now()))
+                connection.execute("INSERT INTO proactive_contacts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (contact_id, run.task.task_id, job.context.key, encode(document), "", payload_hash,
+                     operation.operation_id, stamp(self.tasks.now())))
+                if isinstance(job.automatic_origin, dict):
+                    open_loop = job.automatic_origin.get("open_loop_event")
+                    if isinstance(open_loop, dict) and isinstance(open_loop.get("memo_id"), str):
+                        connection.execute("""UPDATE agenda_open_loop_activity
+                            SET followup_count = MAX(0, followup_count - 1)
+                            WHERE memo_id = ?""", (open_loop["memo_id"],))
+                require(self.operations.transition(operation.operation_id, expected_state=OperationState.ACCEPTED,
+                    next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
+                run.record_operation(operation.operation_id)
+            self.notify()
+            return TaskResult("succeeded", effect="committed", result_ref="contact-skipped:" + contact_id,
+                              operation_id=operation.operation_id, receipt_ref=operation.operation_id)
         try:
             reactions_available = self._reaction_available(job.context, contact_id,
                 diagnostic=job.diagnostic_image_intent is not None)

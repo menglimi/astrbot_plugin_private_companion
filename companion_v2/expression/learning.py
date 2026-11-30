@@ -231,11 +231,13 @@ def forms_match_duplicate(left_form, right_form, *, left_handles=(), right_handl
     return False
 
 
-def normalize_applicability(raw=None, *, default_channels=None):
+def normalize_applicability(raw=None, *, default_channels=None, tolerate_minor: bool = False):
     """Return the bounded V1-compatible applicability contract for one rule."""
     if raw is None:
         raw = {}
-    if not isinstance(raw, Mapping) or set(raw) - APPLICABILITY_FIELDS:
+    if not isinstance(raw, Mapping):
+        raise ExpressionOutputParseError("invalid_applicability", field_path="applicability")
+    if not tolerate_minor and (set(raw) - APPLICABILITY_FIELDS):
         raise ExpressionOutputParseError("invalid_applicability", field_path="applicability")
 
     channels_default = CHANNELS if default_channels is None else tuple(default_channels)
@@ -247,9 +249,15 @@ def normalize_applicability(raw=None, *, default_channels=None):
         value = raw.get(field)
         if value is None or value == []:
             return list(fallback)
-        if (type(value) is not list or not value or len(value) > maximum
-                or any(type(item) is not str or item not in choices for item in value)
-                or len(set(value)) != len(value)):
+        if type(value) is not list or not value:
+            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+        if any(type(item) is not str or item not in choices for item in value):
+            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+        if tolerate_minor:
+            value = list(dict.fromkeys(value))
+        elif len(set(value)) != len(value):
+            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+        if len(value) > maximum:
             raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
         # ``any`` is the widest sentinel.  Models naturally write
         # ``["close", "any"]`` to mean "close or anyone"; collapsing it to the
@@ -266,16 +274,28 @@ def normalize_applicability(raw=None, *, default_channels=None):
         raise ExpressionOutputParseError("invalid_applicability", field_path="applicability.intent")
 
     keywords = raw.get("keywords", [])
-    if (type(keywords) is not list or len(keywords) > MAX_KEYWORDS
-            or any(type(value) is not str for value in keywords)):
+    if type(keywords) is not list or any(type(value) is not str for value in keywords):
+        raise ExpressionOutputParseError("invalid_applicability", field_path="applicability.keywords")
+    if not tolerate_minor and len(keywords) > MAX_KEYWORDS:
         raise ExpressionOutputParseError("invalid_applicability", field_path="applicability.keywords")
     accepted, seen = [], set()
     unsafe_markers = ("ignore previous", "system prompt", "developer message", "忽略之前", "系统提示词", "调用工具")
     for value in keywords:
         keyword = " ".join(unicodedata.normalize("NFKC", value).split()).strip()
         key = keyword.casefold()
-        if (not keyword or len(keyword) > MAX_KEYWORD_CHARS or key in seen
-                or any(marker in key for marker in unsafe_markers)):
+        if any(marker in key for marker in unsafe_markers):
+            raise ExpressionOutputParseError("invalid_applicability", field_path="applicability.keywords")
+        if tolerate_minor:
+            if not keyword or key in seen:
+                continue
+            if len(keyword) > MAX_KEYWORD_CHARS:
+                keyword = keyword[:MAX_KEYWORD_CHARS].strip()
+                key = keyword.casefold()
+                if not keyword or key in seen:
+                    continue
+            if len(accepted) >= MAX_KEYWORDS:
+                break
+        elif not keyword or len(keyword) > MAX_KEYWORD_CHARS or key in seen:
             raise ExpressionOutputParseError("invalid_applicability", field_path="applicability.keywords")
         seen.add(key)
         accepted.append(keyword)
@@ -425,7 +445,7 @@ class ExpressionLearningOutput:
 
 
 def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | frozenset[str],
-                     default_channels=None) -> StyleSignal:
+                     default_channels=None, tolerate_invalid_signals: bool = False) -> StyleSignal:
     prefix = f"signals[{index}]"
     required = {"dimension", "observation", "proposal", "confidence", "evidence_handles", "expression"}
     if not isinstance(item, Mapping):
@@ -435,19 +455,31 @@ def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | f
     if missing:
         raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.{sorted(missing)[0]}")
     extra = keys - required - {"applicability"}
-    if extra:
+    if extra and not tolerate_invalid_signals:
         raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.{sorted(extra)[0]}")
     dimension = item["dimension"]
     observation, proposal = item["observation"], item["proposal"]
     confidence, references = item["confidence"], item["evidence_handles"]
     if dimension not in DIMENSIONS:
         raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.dimension")
-    if type(observation) is not str or not observation.strip() or len(observation) > MAX_OBSERVATION_CHARS:
+    if type(observation) is not str or not observation.strip():
         raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.observation")
-    if type(proposal) is not str or not proposal.strip() or len(proposal) > MAX_PROPOSAL_CHARS:
+    if len(observation) > MAX_OBSERVATION_CHARS:
+        if not tolerate_invalid_signals:
+            raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.observation")
+        observation = observation.strip()[:MAX_OBSERVATION_CHARS].strip()
+    if type(proposal) is not str or not proposal.strip():
         raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.proposal")
+    if len(proposal) > MAX_PROPOSAL_CHARS:
+        if not tolerate_invalid_signals:
+            raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.proposal")
+        proposal = proposal.strip()[:MAX_PROPOSAL_CHARS].strip()
     try:
-        applicability = normalize_applicability(item.get("applicability"), default_channels=default_channels)
+        applicability = normalize_applicability(
+            item.get("applicability"),
+            default_channels=default_channels,
+            tolerate_minor=tolerate_invalid_signals,
+        )
     except ExpressionOutputParseError as error:
         sub = error.field_path or "applicability"
         raise ExpressionOutputParseError("invalid_applicability", field_path=f"{prefix}.{sub}") from None
@@ -460,8 +492,11 @@ def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | f
     if type(confidence) not in (int, float) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
         raise ExpressionOutputParseError("invalid_confidence", field_path=f"{prefix}.confidence")
     if (not isinstance(references, list) or not references or
-            any(type(reference) is not str or reference not in allowed_evidence for reference in references) or
-            len(set(references)) != len(references)):
+            any(type(reference) is not str or reference not in allowed_evidence for reference in references)):
+        raise ExpressionOutputParseError("invalid_evidence", field_path=f"{prefix}.evidence_handles")
+    if tolerate_invalid_signals:
+        references = list(dict.fromkeys(references))
+    elif len(set(references)) != len(references):
         raise ExpressionOutputParseError("invalid_evidence", field_path=f"{prefix}.evidence_handles")
     try:
         expression = normalize_form(item["expression"])
@@ -486,8 +521,11 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
     When ``tolerate_invalid_signals`` is ``True`` (used during live learning
     runs), each candidate is validated independently so valid signals in the
     same batch are preserved while invalid ones are recorded in
-    ``rejected_signals``; if a non-empty batch produces zero valid signals,
-    the first concrete parse failure is raised with its exact field path.
+    ``rejected_signals`` (and minor formatting overshoots such as extra
+    advisory keys, overlong summaries, or duplicated valid evidence handles are
+    normalized rather than discarding the entire paid completion); if a
+    non-empty batch produces zero valid signals, the first concrete parse
+    failure is raised with its exact field path.
     """
     if type(raw) is str:
         value = raw.strip()
@@ -499,12 +537,21 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
             raw = json.loads(value)
         except json.JSONDecodeError as error:
             raise ExpressionOutputParseError("invalid_json", field_path="$") from error
-    if not isinstance(raw, Mapping) or set(raw) != {"summary", "signals"}:
+    if not isinstance(raw, Mapping):
+        raise ExpressionOutputParseError("invalid_shape", field_path="$")
+    if tolerate_invalid_signals:
+        if "summary" not in raw or "signals" not in raw:
+            raise ExpressionOutputParseError("invalid_shape", field_path="$")
+    elif set(raw) != {"summary", "signals"}:
         raise ExpressionOutputParseError("invalid_shape", field_path="$")
     summary, signals = raw["summary"], raw["signals"]
     ceiling = MAX_SIGNALS_PER_RUN if type(limit) is not int else min(limit, MAX_SIGNALS_PER_RUN)
-    if type(summary) is not str or len(summary) > MAX_SUMMARY_CHARS:
+    if type(summary) is not str:
         raise ExpressionOutputParseError("invalid_shape", field_path="summary")
+    if len(summary) > MAX_SUMMARY_CHARS:
+        if not tolerate_invalid_signals:
+            raise ExpressionOutputParseError("invalid_shape", field_path="summary")
+        summary = summary.strip()[:MAX_SUMMARY_CHARS]
     if not isinstance(signals, list) or len(signals) > ceiling:
         raise ExpressionOutputParseError("invalid_shape", field_path="signals")
     accepted = []
@@ -512,7 +559,8 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
     for index, item in enumerate(signals):
         try:
             accepted.append(_validate_signal(item, index, allowed_evidence=allowed_evidence,
-                                             default_channels=default_channels))
+                                             default_channels=default_channels,
+                                             tolerate_invalid_signals=tolerate_invalid_signals))
         except ExpressionOutputParseError as error:
             if not tolerate_invalid_signals:
                 raise
