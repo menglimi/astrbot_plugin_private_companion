@@ -811,6 +811,104 @@ class TelegramWireTests(unittest.IsolatedAsyncioTestCase):
         for value in (request.prompt, request.contexts, request.extra_user_content_parts, request.image_urls):
             self.assertNotIn(event.client.token, str(value))
 
+    async def test_credentials_left_in_the_provider_request_are_removed(self):
+        from astrbot.core.agent.message import ImageURLPart, TextPart, ThinkPart, ToolCall
+        from astrbot.core.provider.entities import ProviderRequest
+        from tests.test_telegram_platform import TelegramPlatform
+        from tests.test_main_no_reply import ENTRY
+
+        event = telegram_event(TelegramPlatform())
+        token = event.client.token
+        url = f"https://api.telegram.org/file/bot{token}/media/v1"
+        inline = ImageURLPart(image_url=ImageURLPart.ImageURL(url="data:image/png;base64,AAAA", id=url))
+        signed = ThinkPart(think="thinking", encrypted=url)
+        # A signed block whose reasoning text names the token: editing it would break the signature.
+        reasoned = ThinkPart(think=f"detail {url}", encrypted="sig")
+        call = ToolCall(id="c1", function=ToolCall.FunctionBody(name="look", arguments=json.dumps({"url": url})),
+                        extra_content={"refs": (url,)})
+        history = [{"role": "user", "content": url},
+                   {"role": "assistant", "content": "", "tool_calls": [call, {
+                       "id": "c2", "type": "function", "function": {"name": "look", "arguments": "{}"},
+                       "extra_content": {url: True}}]},
+                   # Serialized parts: a turn-only image and a signed thinking block.
+                   {"role": "user", "content": [
+                       {"type": "text", "text": "hi"},
+                       {"type": "image_url", "image_url": {"url": url}, "_no_save": True},
+                       {"type": "think", "think": f"detail {url}", "encrypted": "sig"}]}]
+        request = ProviderRequest(prompt=url, contexts=history, image_urls=[url],
+                                  extra_user_content_parts=[TextPart(text=url), ImageURLPart(
+                                      image_url=ImageURLPart.ImageURL(url=url)), inline, signed, reasoned])
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        for _ in range(2):
+            await plugin.protect_companion_telegram_request(event, request)
+        texts = [part.text for part in request.extra_user_content_parts if isinstance(part, TextPart)]
+        # The image fetched by URL and both signed thinking parts are each replaced once, whole.
+        self.assertEqual(texts.count("[附件不可用]"), 3)
+        self.assertFalse(any(isinstance(part, ThinkPart) for part in request.extra_user_content_parts))
+        self.assertEqual(request.contexts[2]["content"][1:], [
+            {"type": "text", "text": "[附件不可用]", "_no_save": True}, {"type": "text", "text": "[附件不可用]"}])
+        self.assertEqual(request.image_urls, [])
+        self.assertIn(inline, request.extra_user_content_parts)
+        self.assertIsInstance(request.contexts[1]["tool_calls"][0], ToolCall)
+        self.assertNotIn(token, request.contexts[1]["tool_calls"][0].model_dump_json())
+        for value in (request.prompt, request.contexts, request.extra_user_content_parts,
+                      (await request.assemble_context())["content"]):
+            self.assertNotIn(token, repr(value))
+
+    async def test_messages_assembled_after_the_request_hooks_are_cleaned(self):
+        from astrbot.core.agent.message import Message, TextPart, ThinkPart, dump_messages_with_checkpoints
+        from tests.test_telegram_platform import TelegramPlatform
+        from tests.test_main_no_reply import ENTRY
+
+        event = telegram_event(TelegramPlatform())
+        token = event.client.token
+        # A local-mode Bot API server keeps files under a directory named by the token; AstrBot
+        # rebuilds its image notice from that cached path after every request hook has run.
+        notice = f"[Image Attachment: original path /srv/telegram-bot-api/{token}/photos/f.jpg; not included]"
+        turn_only = TextPart(text="<companion_v2_native_memory>this turn only</companion_v2_native_memory>")
+        user = Message(role="user", content=[TextPart(text="hello"), turn_only.mark_as_temp(),
+                                             TextPart(text=notice).mark_as_temp()])
+        signed = Message(role="assistant", content=[ThinkPart(think="ok", encrypted=f"sig-{token}")])
+        run_context = NS(messages=[Message(role="system", content="be kind"), user, signed])
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        await plugin.protect_companion_telegram_messages(event, run_context)
+        self.assertEqual(run_context.messages[0].content, "be kind")
+        for value in (run_context.messages, [message.model_dump_json() for message in run_context.messages]):
+            self.assertNotIn(token, repr(value))
+        # Cleaned in place: AstrBot's turn-only marks still keep this turn's context out of history.
+        self.assertIs(run_context.messages[1], user)
+        self.assertEqual([getattr(part, "_no_save", False) for part in user.content], [False, True, True])
+        saved = json.dumps(dump_messages_with_checkpoints(run_context.messages), ensure_ascii=False)
+        self.assertNotIn("this turn only", saved)
+        self.assertEqual([type(part).__name__ for part in run_context.messages[2].content], ["TextPart"])
+
+    async def test_failed_ogg_conversion_sends_the_original_recording(self):
+        from astrbot.core.message.message_event_result import MessageChain
+        from astrbot_host.core_reply_media_delivery import native_wire_message
+        from tests.test_telegram_platform import TelegramPlatform
+
+        platform = TelegramPlatform()
+        event = telegram_event(platform)
+        platform.client.send_chat_action = AsyncMock()
+        platform.client.send_voice = AsyncMock()
+        with TemporaryDirectory() as temp:
+            path = Path(temp, "record.wav")
+            path.write_bytes(audio_bytes())
+            with patch("companion_v2.adapters.astrbot.telegram_wire.convert_audio_format",
+                       AsyncMock(side_effect=RuntimeError("no ffmpeg"))):
+                await event.send(await native_wire_message(event, MessageChain(chain=[Record(file=str(path))])))
+            sent = Path(platform.client.send_voice.await_args.kwargs["voice"]).read_bytes()
+        self.assertEqual(sent[:4], b"RIFF")
+
+    async def test_background_voice_goes_out_as_one_telegram_voice(self):
+        from companion_v2.adapters.astrbot.platform_sender import AstrBotPlatformSender
+        from companion_v2.adapters.astrbot.telegram_wire import TelegramVoice
+
+        plan = NS(components=[NS(kind="voice", value={"data": {"file": "/tmp/voice.wav"}})])
+        chain = AstrBotPlatformSender._chain(plan, platform_name="telegram").chain
+        self.assertEqual([type(part) for part in chain], [TelegramVoice])
+        self.assertEqual(chain[0].file, "/tmp/voice.wav")
+
     async def test_reply_face_and_voice_reach_telegram(self):
         from astrbot.core.message.components import Face, At
         from astrbot.core.message.message_event_result import MessageChain

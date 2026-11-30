@@ -186,6 +186,24 @@ class TelegramQuoteTests(TelegramHostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(heard, recorded)
         self.assertFalse(any(Path(path).exists() for path in paths))
 
+    async def test_forwarded_updates_do_not_cut_off_the_reply_being_sent(self):
+        from companion_v2.adapters.astrbot.native import event_session_id
+        from companion_v2.conversation.native_turns import watch_private_window_input
+
+        plugin = self.started_plugin()
+        target = self.controller.settings.target("tg-owner")
+        forward = await self.event(number=93, text="forwarded words", forward_origin={
+            "type": "hidden_user", "sender_user_name": "Ada", "date": 1700000000})
+        # The signal an earlier reply watches while it sends its segments in this window.
+        sending = watch_private_window_input(self.controller.runtime, NS(
+            platform=target.platform_id, account_id=target.account_id, bot_id=target.bot_id,
+            session_id=event_session_id(forward)))
+        await plugin.receive_companion_message(forward)
+        self.assertFalse(sending.is_set())
+        # The user's own new words still end the unsent tail.
+        await plugin.receive_companion_message(await self.event(number=94, text="what do you think?"))
+        self.assertTrue(sending.is_set())
+
     async def test_comment_folded_into_a_pending_forward_stays_the_senders_words(self):
         from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, inject_core_reply_prompt
 
