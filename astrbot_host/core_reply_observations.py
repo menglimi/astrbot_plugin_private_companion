@@ -83,7 +83,7 @@ class CoreReplyObservations:
                     except Exception as error:
                         logger.debug("[CompanionV2] 私聊输入状态刷新标记跳过 error_type=%s", type(error).__name__)
             if expression_signal_ids:
-                from companion_v2.execution.models import digest
+                from companion_v2.execution.models import digest, stamp
                 from companion_v2.expression.feedback import stage_injection
                 expression = self.session.application.messages.expression_style_context
                 try:
@@ -93,7 +93,10 @@ class CoreReplyObservations:
                             stage_injection(self.session.runtime, batch_id=turn_id,
                                 owner_key=digest(expression.catalog.role_owner(context)), scope_key=digest(context.scope),
                                 signal_ids=expression_signal_ids, at=native_input.at)
-                            connection.execute("INSERT INTO runtime_metadata VALUES (?, ?)", (stage_key, "true"))
+                            connection.execute(
+                                "INSERT INTO runtime_metadata VALUES (?, ?)",
+                                (stage_key, stamp(native_input.at)),
+                            )
                 except Exception as error:
                     logger.warning("[CompanionV2] 核心表达注入观察降级 error_type=%s", type(error).__name__)
             return reference

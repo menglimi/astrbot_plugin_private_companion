@@ -17,6 +17,7 @@ from companion_v2.execution.runner import TaskRun
 from companion_v2.execution.service import TaskSupervisor, outcome
 from companion_v2.role_profile.task_reference import TaskRoleReference
 from companion_v2.sources.repositories import SourceRepository
+from companion_v2.sources.dependencies import validation_batch
 
 from .budget import BudgetDeferral, BudgetLedger
 from .failures import ModelFailure
@@ -489,18 +490,20 @@ class LocalModelGateway:
                               begin_round=None, retry_round=False,
                               on_reply_prefix=None, reply_prefix_ready=None):
         def before_dispatch():
-            run.validate()
-            self.router.validate_plan(plan)
-            # Recheck explicit original references in the cached envelope, too:
-            # task input validation need not include later tool materials.
-            sources = SourceRepository(self.runtime)
-            references = {material.source for material in envelope.original.context.materials
-                          if material.source is not None}
-            reference = getattr(envelope.original.event, "source", None)
-            if reference is not None:
-                references.add(reference)
-            for reference in references:
-                require(sources.validate_reference(reference, observed_at=self.tasks.now()))
+            at = self.tasks.now()
+            with validation_batch(self.runtime, at):
+                run.validate()
+                self.router.validate_plan(plan)
+                # Recheck explicit original references in the cached envelope, too:
+                # task input validation need not include later tool materials.
+                sources = SourceRepository(self.runtime)
+                references = {material.source for material in envelope.original.context.materials
+                              if material.source is not None}
+                reference = getattr(envelope.original.event, "source", None)
+                if reference is not None:
+                    references.add(reference)
+                for reference in references:
+                    require(sources.validate_reference(reference, observed_at=at))
 
         contract_fallback_used = False
         not_started_attempts: list[dict] = []
@@ -510,7 +513,7 @@ class LocalModelGateway:
                 provider_capabilities=provider.capabilities,
                 image_history_budget=self.image_history_budget)
             position = round_no * 2 + provider_position
-            before_dispatch()
+            await asyncio.to_thread(before_dispatch)
             logger.debug("[CompanionV2][开发者追踪] 模型网关回合开始 task=%s round=%d provider=%s position=%d output_format=%s",
                          run.task.task_id, round_no, provider.binding, position, envelope.original.output_format)
             try:
@@ -537,21 +540,26 @@ class LocalModelGateway:
             if amount.tokens < envelope.max_output_tokens:
                 raise TaskError("model_estimation_failed", "reservation must cover the declared output ceiling")
             call_id = "model-call-" + uuid4().hex
-            try:
-                with self.runtime.transaction():
-                    self.router.validate_plan(plan)
-                    if begin_round is not None:
-                        # 回合行先于任何预算 hold 落库，并且和 hold 在同一个事务里：
-                        # 之后 run.validate()/validate_plan/reserve/dispatch 任何一步
-                        # 失败，回滚后既没有 hold，也不会留下"已派发但没有 settle/
-                        # discard"的 model_calls 行。回合行本身也因此不会单独残留。
-                        begin_round()
-                    self.ledger.reserve(run, call_id=call_id, position=position, provider=provider.binding, amount=amount)
-                    self.ledger.dispatch(run, call_id)
-            except BudgetDeferral as error:
-                if record_deferral:
-                    self.ledger.record_deferral(run, error)
-                raise
+
+            def _reserve_and_dispatch(round_starter=begin_round, binding=provider.binding,
+                                      call_identifier=call_id, pos=position, amt=amount):
+                try:
+                    with self.runtime.transaction():
+                        self.router.validate_plan(plan)
+                        if round_starter is not None:
+                            # 回合行先于任何预算 hold 落库，并且和 hold 在同一个事务里：
+                            # 之后 run.validate()/validate_plan/reserve/dispatch 任何一步
+                            # 失败，回滚后既没有 hold，也不会留下"已派发但没有 settle/
+                            # discard"的 model_calls 行。回合行本身也因此不会单独残留。
+                            round_starter()
+                        self.ledger.reserve(run, call_id=call_identifier, position=pos, provider=binding, amount=amt)
+                        self.ledger.dispatch(run, call_identifier)
+                except BudgetDeferral as error:
+                    if record_deferral:
+                        self.ledger.record_deferral(run, error)
+                    raise
+
+            await asyncio.to_thread(_reserve_and_dispatch)
             begin_round = None
 
             def record_cache_signature(signature):
@@ -561,7 +569,7 @@ class LocalModelGateway:
 
             async def publish_prefix(draft):
                 nonlocal prefix_committed
-                before_dispatch()
+                await asyncio.to_thread(before_dispatch)
                 committed = await on_reply_prefix(call_id, draft)
                 prefix_committed = prefix_committed or committed
                 return committed
@@ -598,14 +606,20 @@ class LocalModelGateway:
             except TimeoutError as error:
                 logger.debug("[CompanionV2][开发者追踪] 模型网关超时 task=%s round=%d provider=%s",
                              run.task.task_id, round_no, provider.binding, exc_info=True)
-                self.ledger.settle(call_id, provider.binding, ProviderResponse("unknown", failure=ModelFailure.TIMEOUT),
-                                   observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000)
+                await asyncio.to_thread(
+                    self.ledger.settle, call_id, provider.binding,
+                    ProviderResponse("unknown", failure=ModelFailure.TIMEOUT),
+                    observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
+                )
                 raise TaskError("model_timeout", "provider wait timed out; original result is unknown") from error
             except asyncio.CancelledError:
                 logger.debug("[CompanionV2][开发者追踪] 模型网关取消 task=%s round=%d provider=%s",
                              run.task.task_id, round_no, provider.binding, exc_info=True)
-                self.ledger.settle(call_id, provider.binding, ProviderResponse("unknown", failure=ModelFailure.INTERRUPTED),
-                                   observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000)
+                await asyncio.to_thread(
+                    self.ledger.settle, call_id, provider.binding,
+                    ProviderResponse("unknown", failure=ModelFailure.INTERRUPTED),
+                    observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
+                )
                 raise
             except TaskError:
                 # A trusted provider may return a structured product error (for
@@ -616,23 +630,36 @@ class LocalModelGateway:
                 # an adapter failure and never expose the private reason text.
                 logger.debug("[CompanionV2][开发者追踪] 模型网关任务错误 task=%s round=%d provider=%s",
                              run.task.task_id, round_no, provider.binding, exc_info=True)
-                self.ledger.settle(call_id, provider.binding, ProviderResponse("unknown", failure=ModelFailure.ADAPTER),
-                                   observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000)
+                await asyncio.to_thread(
+                    self.ledger.settle, call_id, provider.binding,
+                    ProviderResponse("unknown", failure=ModelFailure.ADAPTER),
+                    observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
+                )
                 raise
             except Exception as error:
                 logger.debug("[CompanionV2][开发者追踪] 模型网关传输异常 task=%s round=%d provider=%s error_type=%s",
                              run.task.task_id, round_no, provider.binding, type(error).__name__, exc_info=True)
-                self.ledger.settle(call_id, provider.binding, ProviderResponse("unknown", failure=ModelFailure.ADAPTER),
-                                   observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000)
+                await asyncio.to_thread(
+                    self.ledger.settle, call_id, provider.binding,
+                    ProviderResponse("unknown", failure=ModelFailure.ADAPTER),
+                    observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
+                )
                 raise TaskError("model_transport_failed", "local provider failed; private details omitted") from error
-            usage_known = self.ledger.settle(call_id, provider.binding, response, observed_at=self.tasks.now(),
-                                            latency_ms=(perf_counter() - started) * 1000)
-            try:
-                with self.runtime.read_snapshot():
-                    before_dispatch()
-            except TaskError:
-                self.ledger.discard(call_id, failure=ModelFailure.GATEWAY_RECHECK, observed_at=self.tasks.now())
-                raise
+
+            def _settle_and_recheck(call_identifier=call_id, binding=provider.binding, resp=response,
+                                    elapsed_ms=(perf_counter() - started) * 1000):
+                known = self.ledger.settle(call_identifier, binding, resp, observed_at=self.tasks.now(),
+                                           latency_ms=elapsed_ms)
+                try:
+                    with self.runtime.read_snapshot():
+                        before_dispatch()
+                except TaskError:
+                    self.ledger.discard(call_identifier, failure=ModelFailure.GATEWAY_RECHECK,
+                                        observed_at=self.tasks.now())
+                    raise
+                return known
+
+            usage_known = await asyncio.to_thread(_settle_and_recheck)
             if response.status == "generated":
                 provider_refusal = (response.captured_output is not None
                                     and response.captured_output.finish_reason == "refusal")
@@ -640,7 +667,9 @@ class LocalModelGateway:
                                 and matches_refusal_text(response.draft.text, envelope.refusal_terms))
                 if ((provider_refusal and (envelope.original.output_format != "memory_reflection"
                                            or plan.audit["fallback_on_refusal"])) or text_refusal):
-                    self.ledger.discard(call_id, failure=ModelFailure.REFUSAL, observed_at=self.tasks.now())
+                    await asyncio.to_thread(
+                        self.ledger.discard, call_id, failure=ModelFailure.REFUSAL, observed_at=self.tasks.now()
+                    )
                     if not prefix_committed and allow_fallback and plan.audit["fallback_on_refusal"] and provider_position + 1 < len(plan.providers):
                         continue
                     raise TaskError("model_refused", "provider explicitly refused the request")
@@ -648,7 +677,7 @@ class LocalModelGateway:
                 draft = response.draft
                 if captured is not None and envelope.original.output_format != "memory_reflection":
                     if captured.finish_reason != "length":
-                        self.ledger.discard(call_id)
+                        await asyncio.to_thread(self.ledger.discard, call_id)
                         raise TaskError("model_capture_unavailable", "unvalidated output requires its private memory owner")
                     if envelope.original.output_format not in CEILING_BODY_FORMATS:
                         # The ceiling cut this body and the format needs a whole
@@ -659,7 +688,9 @@ class LocalModelGateway:
                                        run.task.task_id, plan.audit["profile"]["kind"],
                                        envelope.original.output_format, envelope.max_output_tokens,
                                        provider.binding.provider, len(captured.text))
-                        self.ledger.discard(call_id, failure=ModelFailure.WIRE_DECODE, observed_at=self.tasks.now())
+                        await asyncio.to_thread(
+                            self.ledger.discard, call_id, failure=ModelFailure.WIRE_DECODE, observed_at=self.tasks.now()
+                        )
                         retry = (self._ceiling_retry_plan(
                             run, plan, envelope, round_no, provider, provider_position, captured,
                             usage_known=usage_known, prefix_committed=prefix_committed,
@@ -683,20 +714,26 @@ class LocalModelGateway:
                     logger.warning("[CompanionV2] 升限重试带回工具调用，按原截断结论失败 "
                                    "task=%s round=%d provider=%s tool_calls=%d",
                                    run.task.task_id, round_no, provider.binding.provider, len(response.tool_calls))
-                    self.ledger.discard(call_id, failure=ModelFailure.WIRE_DECODE, observed_at=self.tasks.now())
+                    await asyncio.to_thread(
+                        self.ledger.discard, call_id, failure=ModelFailure.WIRE_DECODE, observed_at=self.tasks.now()
+                    )
                     raise TaskError("model_output_truncated",
                                     "the raised ceiling produced a tool round; the retry cannot continue")
                 if response.tool_calls and not envelope.tools:
-                    self.ledger.discard(call_id)
+                    await asyncio.to_thread(self.ledger.discard, call_id)
                     raise TaskError("model_tools_unavailable", "no tool dispatch is allowed for this model round")
                 if prefix_committed and response.tool_calls:
-                    self.ledger.discard(call_id)
+                    await asyncio.to_thread(self.ledger.discard, call_id)
                     raise TaskError("model_stream_changed", "a published reply cannot become a tool round")
-                with self.runtime.transaction() as connection:
-                    connection.execute("""UPDATE model_rounds SET state = ?, call_id = ?, tool_calls_json = ?
-                        WHERE task_id = ? AND round_no = ?""", (
-                        "tools" if response.tool_calls else "final", call_id, encode(response.tool_calls),
-                        run.task.task_id, round_no))
+
+                def _complete_round_sync(call_identifier=call_id, tool_calls=response.tool_calls):
+                    with self.runtime.transaction() as connection:
+                        connection.execute("""UPDATE model_rounds SET state = ?, call_id = ?, tool_calls_json = ?
+                            WHERE task_id = ? AND round_no = ?""", (
+                            "tools" if tool_calls else "final", call_identifier, encode(tool_calls),
+                            run.task.task_id, round_no))
+
+                await asyncio.to_thread(_complete_round_sync)
                 return ModelCompletion(call_id, draft, usage_known, response.tool_calls, captured)
             if not prefix_committed and response.status == "not_started":
                 diagnostics = response.diagnostics

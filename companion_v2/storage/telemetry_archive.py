@@ -38,7 +38,14 @@ from companion_v2.storage.runtime import table_exists
 from companion_v2.storage.sqlite_tuning import active_sqlite_tuning_profile, apply_sidecar_pragmas
 
 DEFAULT_TELEMETRY_TTL_DAYS = 14
+DEFAULT_SAMPLE_PENDING_TTL_DAYS = 30
+DEFAULT_LEGACY_EXPRESSION_STAGE_KEEP = 500
 ARCHIVE_FILENAME = "telemetry-archive.sqlite3"
+
+_FEEDBACK_INJECTION_PREFIX = "role.expression.feedback.injection.v1:"
+_FEEDBACK_PENDING_PREFIX = "role.expression.feedback.pending.v1:"
+_CORE_EXPRESSION_STAGE_PREFIX = "astrbot.core-expression-stage."
+_SAMPLE_REVIEW_PREFIX = "expression.sample_review.v1:"
 
 _ARCHIVE_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS archived_core_reply_observations (
@@ -797,4 +804,160 @@ def archive_cold_telemetry(
                 stats["laya_payloads_archived"] += int(updated or 0)
                 stats["laya_bytes_reclaimed_estimate"] += reclaimed_bytes
 
+    return stats
+
+
+def _prefix_upper_bound(prefix: str) -> str:
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
+def _parse_utc_timestamp(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _delete_metadata_keys_in_batches(runtime: Any, keys: list[str], *, batch_size: int = 256) -> int:
+    if not keys:
+        return 0
+    deleted = 0
+    step = max(16, min(500, int(batch_size)))
+    for offset in range(0, len(keys), step):
+        chunk = keys[offset : offset + step]
+        marks = ",".join("?" for _ in chunk)
+        with runtime.transaction() as connection:
+            cursor = connection.execute(
+                f"DELETE FROM runtime_metadata WHERE key IN ({marks})",
+                tuple(chunk),
+            )
+            deleted += max(0, int(cursor.rowcount or 0))
+    return deleted
+
+
+def prune_expired_runtime_metadata(
+    runtime: Any,
+    *,
+    ttl_days: int = DEFAULT_TELEMETRY_TTL_DAYS,
+    sample_pending_ttl_days: int = DEFAULT_SAMPLE_PENDING_TTL_DAYS,
+    legacy_stage_keep: int = DEFAULT_LEGACY_EXPRESSION_STAGE_KEEP,
+    now: datetime | None = None,
+    batch_size: int = 256,
+) -> dict[str, Any]:
+    """Safely prune expired ephemeral entries from ``runtime_metadata``.
+
+    Strictly limited to four verified ephemeral namespaces (all scanned via primary-key
+    prefix ranges ``key >= prefix AND key < upper``):
+
+    1. ``role.expression.feedback.injection.v1:*`` whose JSON ``staged_at`` is older
+       than ``ttl_days`` (live feedback window is 10 minutes; undelivered/aborted turns
+       can otherwise leak rows indefinitely).
+    2. ``role.expression.feedback.pending.v1:*`` whose JSON ``delivered_at`` is older
+       than ``ttl_days``.
+    3. ``astrbot.core-expression-stage.*`` whose ISO timestamp is older than ``ttl_days``,
+       plus legacy ``"true"`` markers beyond the most recent ``legacy_stage_keep`` rows.
+    4. ``expression.sample_review.v1:*`` ONLY when ``state == "pending"``, ``decided_at``
+       is ``None``, and ``seen_at`` is older than ``sample_pending_ttl_days`` (default 30d).
+
+    Permanent user decisions (``approved`` / ``rejected`` sample reviews), usage counters,
+    and ``astrbot.core-tool.native-tool-*`` album projection entries are NEVER deleted.
+    """
+    effective_ttl = max(1, min(3650, int(ttl_days)))
+    effective_sample_ttl = max(1, min(3650, int(sample_pending_ttl_days)))
+    keep_legacy = max(0, int(legacy_stage_keep))
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cutoff_dt = now_utc - timedelta(days=effective_ttl)
+    sample_cutoff_dt = now_utc - timedelta(days=effective_sample_ttl)
+
+    stats: dict[str, Any] = {
+        "ttl_days": effective_ttl,
+        "sample_pending_ttl_days": effective_sample_ttl,
+        "cutoff_iso": cutoff_dt.isoformat(),
+        "sample_cutoff_iso": sample_cutoff_dt.isoformat(),
+        "feedback_injection_pruned": 0,
+        "feedback_pending_pruned": 0,
+        "expression_stage_pruned": 0,
+        "sample_review_pending_pruned": 0,
+        "total_pruned": 0,
+    }
+    if not table_exists(runtime, "runtime_metadata"):
+        return stats
+
+    def _collect_json_expired(prefix: str, field: str, cutoff: datetime, *, pending_only: bool = False) -> list[str]:
+        rows = runtime.read_all(
+            "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ?",
+            (prefix, _prefix_upper_bound(prefix)),
+        )
+        expired: list[str] = []
+        for row in rows:
+            try:
+                doc = json.loads(row["value"])
+            except (TypeError, ValueError):
+                continue
+            if type(doc) is not dict:
+                continue
+            if pending_only and (doc.get("state") != "pending" or doc.get("decided_at") is not None):
+                continue
+            ts = _parse_utc_timestamp(doc.get(field))
+            if ts is not None and ts < cutoff:
+                expired.append(str(row["key"]))
+        return expired
+
+    expired_injection = _collect_json_expired(_FEEDBACK_INJECTION_PREFIX, "staged_at", cutoff_dt)
+    stats["feedback_injection_pruned"] = _delete_metadata_keys_in_batches(
+        runtime, expired_injection, batch_size=batch_size
+    )
+
+    expired_pending = _collect_json_expired(_FEEDBACK_PENDING_PREFIX, "delivered_at", cutoff_dt)
+    stats["feedback_pending_pruned"] = _delete_metadata_keys_in_batches(
+        runtime, expired_pending, batch_size=batch_size
+    )
+
+    stage_rows = runtime.read_all(
+        "SELECT rowid, key, value FROM runtime_metadata WHERE key >= ? AND key < ?",
+        (_CORE_EXPRESSION_STAGE_PREFIX, _prefix_upper_bound(_CORE_EXPRESSION_STAGE_PREFIX)),
+    )
+    expired_stage: list[str] = []
+    legacy_stage: list[tuple[int, str]] = []
+    for row in stage_rows:
+        raw_val = str(row["value"] or "").strip()
+        if raw_val == "true":
+            legacy_stage.append((int(row["rowid"]), str(row["key"])))
+            continue
+        ts = _parse_utc_timestamp(raw_val)
+        if ts is not None and ts < cutoff_dt:
+            expired_stage.append(str(row["key"]))
+    if len(legacy_stage) > keep_legacy:
+        legacy_stage.sort(key=lambda item: item[0], reverse=True)
+        expired_stage.extend(key for _, key in legacy_stage[keep_legacy:])
+    stats["expression_stage_pruned"] = _delete_metadata_keys_in_batches(
+        runtime, expired_stage, batch_size=batch_size
+    )
+
+    expired_sample_pending = _collect_json_expired(
+        _SAMPLE_REVIEW_PREFIX,
+        "seen_at",
+        sample_cutoff_dt,
+        pending_only=True,
+    )
+    stats["sample_review_pending_pruned"] = _delete_metadata_keys_in_batches(
+        runtime, expired_sample_pending, batch_size=batch_size
+    )
+
+    stats["total_pruned"] = (
+        stats["feedback_injection_pruned"]
+        + stats["feedback_pending_pruned"]
+        + stats["expression_stage_pruned"]
+        + stats["sample_review_pending_pruned"]
+    )
     return stats

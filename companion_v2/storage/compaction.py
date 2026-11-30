@@ -38,6 +38,7 @@ from companion_v2.storage.telemetry_archive import (
     ARCHIVE_FILENAME,
     DEFAULT_TELEMETRY_TTL_DAYS,
     archive_cold_telemetry,
+    prune_expired_runtime_metadata,
 )
 from companion_v2.storage.tuning_config import active_telemetry_ttl_days
 
@@ -496,6 +497,7 @@ def compact_and_slim_databases(
     vacuum: bool = False,
     enable_incremental_vacuum: bool = False,
     archive_telemetry: bool = True,
+    prune_metadata: bool = True,
     dedup_native: bool = True,
     offload_media: bool = True,
     now: datetime | None = None,
@@ -536,6 +538,14 @@ def compact_and_slim_databases(
     # 2. Cold telemetry archiving + pre-aggregated daily rollups.
     if archive_telemetry:
         steps["archive"] = archive_cold_telemetry(runtime, ttl_days=effective_ttl_days, now=now)
+
+    # 2b. Safe TTL pruning of leaked/expired ephemeral runtime_metadata entries.
+    if prune_metadata:
+        steps["metadata_prune"] = prune_expired_runtime_metadata(
+            runtime,
+            ttl_days=effective_ttl_days,
+            now=now,
+        )
 
     # 3. Media filesystem offload (conversation images, reactions, native images).
     if offload_media:
