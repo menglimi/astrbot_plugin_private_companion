@@ -38,8 +38,9 @@ def self_hosted(client):
     A local-mode server answers ``getFile`` (``telegram_api_base_url``) with
     paths on a shared disk, so either endpoint being self-hosted counts.
     """
-    base, api = getattr(client, "base_file_url", None), getattr(client, "base_url", None)
-    return not _telegram_hosted(base) or isinstance(api, str) and not _telegram_hosted(api)
+    endpoints = (getattr(client, "base_file_url", None), getattr(client, "base_url", None))
+    # An unset endpoint is not a server the operator runs.
+    return any(isinstance(url, str) and url and not _telegram_hosted(url) for url in endpoints)
 
 
 def _local_path(value):

@@ -758,6 +758,26 @@ class TelegramFileEndpointTests(TelegramHostFixture, unittest.IsolatedAsyncioTes
                     read.assert_not_called()
                     self.assertEqual(server.requests, [])
 
+    async def test_an_unset_file_endpoint_grants_no_local_reads(self):
+        from companion_v2.adapters.astrbot.native import NativeVideoLocator
+        from companion_v2.adapters.astrbot.telegram_media import TelegramFile, freeze_attachment
+        from companion_v2.execution.models import TaskError
+
+        self.event.message_obj.message = [Plain("hello")]
+        token_url = f"https://api.telegram.org/file/bot{self.token}/media/v1"
+        for base in (None, ""):
+            for api, local in ((None, False), (f"https://api.telegram.org/bot{self.token}", False),
+                               (f"http://127.0.0.1:8081/bot{self.token}", True)):
+                self.bot.base_file_url, self.bot.base_url = base, api
+                with self.subTest(base=base, api=api):
+                    frozen = freeze_attachment(self.event, NativeVideoLocator(0, "/srv/files/v1")).locator
+                    self.assertEqual(isinstance(frozen, TelegramFile) and frozen.local, local)
+                    self.assertEqual(freeze_attachment(self.event, NativeVideoLocator(0, "https://cdn.example/v1")).locator,
+                                     "https://cdn.example/v1")
+                    with self.assertRaises(TaskError) as raised:
+                        freeze_attachment(self.event, NativeVideoLocator(0, token_url))
+                    self.assertEqual(raised.exception.code, "host_media_location_invalid")
+
     async def test_only_a_file_endpoint_with_the_token_in_its_path_is_trusted(self):
         from companion_v2.adapters.astrbot.native import NativeVideoLocator
         from companion_v2.adapters.astrbot.telegram_media import freeze_attachment
