@@ -20,10 +20,20 @@ from companion_v2.role_work.state.ownership import role_schedule_key
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
 from companion_v2.storage.versioned_records import owner_key
-from .planning_config import SCHEDULE_MODE_ORCHESTRATED, configured_weather_location, planning_values
+from .planning_config import (
+    PLANNING_DENSITY_SPARSE,
+    SCHEDULE_MODE_ORCHESTRATED,
+    configured_weather_location,
+    planning_values,
+)
 from .planning_inputs import capture, validate
 from . import planning_observation
-from .planning_output import INSTRUCTION, INTERVENTION_INSTRUCTION, MODE_INSTRUCTIONS, parse_output
+from .planning_output import (
+    INSTRUCTION,
+    INTERVENTION_INSTRUCTION,
+    mode_instruction,
+    parse_output,
+)
 from .models import AgendaError
 logger = logging.getLogger(__name__)
 
@@ -32,7 +42,7 @@ KIND = "calendar.plan"
 OWNER = "calendar.planning"
 
 
-def planning_profile(provider, *, max_output_tokens=2048):
+def planning_profile(provider, *, max_output_tokens=4096):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
         "沿原人格安排自己的生活；保留长期目标、当天小步和未完成事项，计划不是完成记录。",
         max_output_tokens=max_output_tokens)
@@ -362,7 +372,8 @@ class CalendarPlanning:
         await self.guard(context, job["instruction"])
         run.validate()
         trigger = BackgroundPromptTrigger(job["slot"], context.actor.principal, context.scope, at)
-        mode_note = MODE_INSTRUCTIONS.get(job["mode"], "")
+        density = job["settings"].get("planning_density", PLANNING_DENSITY_SPARSE)
+        mode_note = mode_instruction(job["mode"], density=density)
         prompt_instruction = (INTERVENTION_INSTRUCTION if job.get("intervention")
                               else INSTRUCTION + ("\n" + mode_note if mode_note else ""))
         outfit = None
@@ -581,6 +592,7 @@ class CalendarPlanning:
             next_review = None
         return {"enabled": settings["planning_enabled"], "calendar_enabled": settings["calendar_enabled"],
             "schedule_simulation_mode": settings["schedule_simulation_mode"],
+            "planning_density": settings["planning_density"],
             "running": role_key in self.workers,
             "last_result": last_result,
             "daily_result": daily_result, "next_review_at": next_review.isoformat() if next_review else None,

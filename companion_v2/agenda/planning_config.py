@@ -16,10 +16,19 @@ WEATHER_MAX_AGE_MINIMUM = 5
 SCHEDULE_MODE_CONTINUOUS = "continuous"
 SCHEDULE_MODE_ORCHESTRATED = "orchestrated"
 SCHEDULE_MODES = (SCHEDULE_MODE_CONTINUOUS, SCHEDULE_MODE_ORCHESTRATED)
+PLANNING_DENSITY_SPARSE = "sparse"
+PLANNING_DENSITY_BALANCED = "balanced"
+PLANNING_DENSITY_FULL_DAY = "full_day"
+PLANNING_DENSITIES = (
+    PLANNING_DENSITY_SPARSE,
+    PLANNING_DENSITY_BALANCED,
+    PLANNING_DENSITY_FULL_DAY,
+)
 
 DEFAULTS = {
     "schedule_simulation_mode": SCHEDULE_MODE_ORCHESTRATED,
     "planning_enabled": False,
+    "planning_density": PLANNING_DENSITY_SPARSE,
     "planning_timezone": "Asia/Shanghai",
     "planning_horizon_days": 90,
     "planning_refine_minutes": 15,
@@ -103,6 +112,9 @@ def validate_settings(values):
     mode = values.get("schedule_simulation_mode", SCHEDULE_MODE_ORCHESTRATED)
     if mode not in SCHEDULE_MODES:
         raise ConfigurationError("schedule_simulation_mode_invalid", "choose a supported schedule simulation mode")
+    density = values.get("planning_density", PLANNING_DENSITY_SPARSE)
+    if type(density) is not str or density not in PLANNING_DENSITIES:
+        raise ConfigurationError("planning_density_invalid", "choose a supported planning density")
     try:
         ZoneInfo(values["planning_timezone"])
     except (ZoneInfoNotFoundError, ValueError, TypeError) as error:
@@ -130,4 +142,6 @@ def configured_weather_max_age(values):
 
 
 def planning_values(values):
-    return {name: values[name] for name in (*DEFAULTS, "calendar_enabled")}
+    result = {name: values.get(name, default) for name, default in DEFAULTS.items()}
+    result["calendar_enabled"] = values["calendar_enabled"]
+    return result

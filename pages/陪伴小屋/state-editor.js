@@ -32,6 +32,7 @@ window.CompanionStateEditor = (() => {
     state_target_changed:"当前对象或角色绑定已变化，请重新读取。",
     cycle_configuration_invalid:"请核对周期模式、时区、阶段时长与各阶段的精力偏移和表达引导。",
     planning_prompt_invalid:"规划偏好最多 4096 个字，请核对后保存。",
+    planning_density_invalid:"请选择有效的日程密度（简约留白 / 均衡日常 / 充实全天）。",
     invalid_contact_preference:"请核对免打扰时段、时区、暂停时间和联系偏好。",
     contact_configuration_invalid:"请核对当前对象的联系设置，刷新后再保存。",
     invalid_configuration_value:"请核对设置的类型与范围。",invalid_weight:"联系权重必须大于 0。",invalid_precision:"联系权重最多保留 6 位小数。",
@@ -152,8 +153,8 @@ window.CompanionStateEditor = (() => {
       } else if(configKinds.has(kind)) {
         const token=kind==="settings"&&windowSelected()?status.edit_token:status.role_edit_token;
         if(typeof token!=="string")return;
-        if(kind!=="settings"&&!maintenance?.fields(kind).every(key=>maintenance.validField(key,status.settings?.[key])))return;
-        const base=Object.fromEntries(editableFields(kind).map(key=>[key,key==="presence_priority"?(status.settings?.[key]??"custom_first"):status.settings[key]]));
+        if(kind!=="settings"&&!maintenance?.fields(kind).every(key=>key==="planning_density"&&status.settings?.[key]===undefined?true:maintenance.validField(key,status.settings?.[key])))return;
+        const base=Object.fromEntries(editableFields(kind).map(key=>[key,key==="presence_priority"?(status.settings?.[key]??"custom_first"):key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings[key]]));
         draft={kind,base,token,windowToken:status.edit_token,roleToken:status.role_edit_token,
           values:{...base},implicit:!notify,currentPhase:status.state?.cycle_timeline?.phase,
           ...(kind==="weather"?{weatherLocationParts:maintenance.weatherLocationParts(base.planning_weather_location)}:{}),stale:false};
