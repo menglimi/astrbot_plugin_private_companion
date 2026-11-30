@@ -9,6 +9,7 @@ from companion_v2.execution.models import require, stamp
 from companion_v2.foundation.refs import ScopeKind
 
 from .native_history import dialogue
+from .turn_dedup import INTRA_TURN_DUPLICATE_MIN_CHARS, collapse_turn_assistant_items
 
 
 logger = logging.getLogger(__name__)
@@ -37,7 +38,6 @@ AFTER_TURNS = 12
 # SegmentationPolicy accepts at most 64 bubbles in one reply turn.
 MAX_BUBBLES_PER_TURN = 64
 # Read-side repetition guard thresholds (sources are never mutated or deduplicated).
-INTRA_TURN_DUPLICATE_MIN_CHARS = 16
 REPEAT_SUPPRESS_MIN_CHARS = 24
 REPEAT_SUPPRESS_SIMILARITY = 0.85
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -198,20 +198,18 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
                 turn_bubbles.append(None)
             elif (entry["speaker"] == previous_speaker == "assistant" and entry["turn_id"]
                     and result[-1]["turn_id"] == entry["turn_id"]):
-                incoming_stripped = entry["text"].strip()
-                seen_bubbles = turn_bubbles[-1]
-                if (len(incoming_stripped) >= INTRA_TURN_DUPLICATE_MIN_CHARS
-                        and seen_bubbles is not None and incoming_stripped in seen_bubbles):
-                    result[-1]["at"] = entry["at"]
-                else:
-                    result[-1]["text"] += "\n" + entry["text"]
-                    result[-1]["at"] = entry["at"]
-                    if seen_bubbles is not None and incoming_stripped:
-                        seen_bubbles.add(incoming_stripped)
+                bubbles = turn_bubbles[-1]
+                bubbles.append(entry["text"])
+                collapsed = collapse_turn_assistant_items(
+                    bubbles,
+                    text_of=lambda text: text,
+                    min_exact_chars=INTRA_TURN_DUPLICATE_MIN_CHARS,
+                )
+                result[-1]["text"] = "\n".join(collapsed)
+                result[-1]["at"] = entry["at"]
             else:
                 result.append(entry)
-                stripped = entry["text"].strip()
-                turn_bubbles.append({stripped} if stripped else set())
+                turn_bubbles.append([entry["text"]])
             previous_speaker = entry["speaker"]
         return _slice_recent_turns(result, limit)
 
