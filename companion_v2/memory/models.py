@@ -14,6 +14,38 @@ from companion_v2.execution.models import TaskContext, TaskError, digest
 from companion_v2.foundation.refs import SourceRef, normalize_utc
 
 
+DISCOURSE_BASES = (
+    "direct_fact",
+    "stable_preference",
+    "explicit_plan",
+    "temporary_state",
+    "joke_or_banter",
+    "roleplay_or_fiction",
+    "hypothetical",
+    "venting",
+)
+NON_DURABLE_DISCOURSE_BASES = frozenset((
+    "joke_or_banter",
+    "roleplay_or_fiction",
+    "hypothetical",
+    "venting",
+))
+PREDICATE_DOMAINS = (
+    "identity",
+    "preference",
+    "habit",
+    "relationship",
+    "work_study",
+    "health",
+    "schedule",
+    "boundary",
+    "other",
+)
+MIN_DURABLE_CONFIDENCE = 0.65
+TEMPORARY_STATE_TTL_DAYS = 14
+MAX_SUPERSEDES_TARGETS = 8
+
+
 def text(value, name, maximum=4096, *, empty=False):
     if type(value) is not str or (not empty and not value.strip()) or len(value) > maximum:
         raise ValueError(f"{name} must be bounded text")
@@ -88,6 +120,9 @@ class Proposal:
     visibility: str = "private"
     dependencies: tuple[AtomRef, ...] = ()
     context_mode: str = "relevant"
+    discourse_basis: str = ""
+    predicate_domain: str = ""
+    supersedes_targets: tuple[AtomRef, ...] = ()
 
     def __post_init__(self):
         if self.operation not in ("add", "correct", "retract", "no_op"):
@@ -100,6 +135,10 @@ class Proposal:
             raise ValueError("unsupported retention")
         if self.context_mode not in ("relevant", "pinned"):
             raise ValueError("context mode must be relevant or pinned")
+        if self.discourse_basis and self.discourse_basis not in DISCOURSE_BASES:
+            raise ValueError("unsupported discourse_basis")
+        if self.predicate_domain and self.predicate_domain not in PREDICATE_DOMAINS:
+            raise ValueError("unsupported predicate_domain")
         if self.polarity not in ("positive", "negative", "uncertain"):
             raise ValueError("unsupported polarity")
         if self.attribution not in ("user", "third_party", "bot", "unknown", "observed"):
@@ -119,6 +158,14 @@ class Proposal:
             raise ValueError("evidence must be a bounded tuple")
         if not isinstance(self.dependencies, tuple) or len(self.dependencies) > 32 or any(not isinstance(r, AtomRef) for r in self.dependencies):
             raise ValueError("dependencies must be original atom revisions")
+        if (not isinstance(self.supersedes_targets, tuple)
+                or len(self.supersedes_targets) > MAX_SUPERSEDES_TARGETS
+                or any(not isinstance(r, AtomRef) for r in self.supersedes_targets)):
+            raise ValueError("supersedes_targets must be a bounded tuple of atom revisions")
+        if self.supersedes_targets and self.operation not in ("add", "correct"):
+            raise ValueError("supersedes_targets is only valid for add or correct")
+        if self.target is not None and self.target in self.supersedes_targets:
+            raise ValueError("supersedes_targets must not duplicate target")
         if self.operation != "no_op" and not self.evidence:
             raise ValueError("a mutation must name actual evidence")
         if self.operation in ("correct", "retract") and not isinstance(self.target, AtomRef):
