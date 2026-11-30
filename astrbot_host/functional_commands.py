@@ -9,7 +9,7 @@ import logging
 import re
 
 from .binding import message_text
-from .native_extensions.request_context import set_system_instruction
+from .native_extensions.request_context import set_turn_context
 
 
 logger = logging.getLogger(__name__)
@@ -695,9 +695,9 @@ def inject_functional_command_instruction(event, request, *, channel: str, own_m
     _store_core_functional_command(event, command)
     if command is not None:
         logger.info("[CompanionV2] 功能指令识别 surface=%s intent=%s", command.surface, command.intent)
-    set_system_instruction(request, "functional_command", command_instruction(command))
-    set_system_instruction(request, "functional_command_receipt",
-                           functional_command_receipt(event, command, application=application, context=context))
+    set_turn_context(request, "functional_command", command_instruction(command))
+    set_turn_context(request, "functional_command_receipt",
+                     functional_command_receipt(event, command, application=application, context=context))
     return command
 
 

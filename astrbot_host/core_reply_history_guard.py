@@ -168,10 +168,28 @@ def _trim_history_reasoning(messages, event, *, where):
                     where, trimmed, _event_ref(event))
 
 
+def canonicalize_request_tools(req: Any) -> bool:
+    """Sort ``req.func_tool.tools`` canonically by ``tool.name`` after all plugins ran."""
+    tool_set = getattr(req, "func_tool", None)
+    tools = getattr(tool_set, "tools", None)
+    if not isinstance(tools, (list, tuple)) or len(tools) < 2:
+        return False
+    ordered = sorted(tools, key=lambda tool: str(getattr(tool, "name", "") or ""))
+    if list(tools) == ordered:
+        return False
+    if isinstance(tools, list):
+        tools[:] = ordered
+    else:
+        from astrbot.core.agent.tool import ToolSet
+        req.func_tool = ToolSet(tools=ordered)
+    return True
+
+
 def repair_request_history(event: Any, req: Any) -> ToolPairingRepair:
     """Repair ``req.contexts`` before the SDK converts it into agent messages."""
     if not _is_companion_turn(event):
         return ToolPairingRepair()
+    canonicalize_request_tools(req)
     messages = getattr(req, "contexts", None)
     _trim_history_reasoning(messages, event, where="request")
     report = _repair(messages, event, where="request")

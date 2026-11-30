@@ -52,6 +52,86 @@ _SINGSING_INSTRUCTION = (
 )
 
 
+_LANGUAGE_LABELS = {"zh": "中文", "ja": "日语", "en": "英语"}
+_PRIMARY_MENTION_NOTE = "主要用户的已认证账号在本轮原生消息中被提及，且正文命中定向语音词。"
+
+
+def static_voice_reply_policy(prepared):
+    """Window-level voice policy for the cached system prompt.
+
+    Keying the static voice protocol on ``configured_voice_reply_policy`` keeps
+    ``sys_hash`` invariant across voice-eligible and cooldown/untriggered turns.
+    Falls back to ``voice_reply_policy`` when a caller only supplies the active
+    policy.
+    """
+    if not isinstance(prepared, Mapping):
+        return None
+    if "configured_voice_reply_policy" in prepared:
+        return prepared.get("configured_voice_reply_policy")
+    return prepared.get("voice_reply_policy")
+
+
+def static_voice_provider_instruction(prepared):
+    """Window-level TTS performance guidance paired with ``static_voice_reply_policy``."""
+    if not isinstance(prepared, Mapping):
+        return ""
+    if "configured_voice_provider_instruction" in prepared:
+        return str(prepared.get("configured_voice_provider_instruction") or "")
+    return str(prepared.get("voice_provider_instruction") or "")
+
+
+def static_voice_singsing_enabled(prepared):
+    """Window-level singing capability paired with ``static_voice_reply_policy``."""
+    if not isinstance(prepared, Mapping):
+        return False
+    if "configured_voice_singsing_enabled" in prepared:
+        return bool(prepared.get("configured_voice_singsing_enabled"))
+    return bool(prepared.get("voice_singsing_enabled"))
+
+
+def voice_turn_note(prepared):
+    """Per-turn voice eligibility and overrides carried in the uncached user tail."""
+    static_policy = static_voice_reply_policy(prepared)
+    if not isinstance(static_policy, VoiceReplyPolicy):
+        return ""
+    active_policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
+    if not isinstance(active_policy, VoiceReplyPolicy):
+        return ("本轮不使用语音回复：不要输出 <pc_tts> 或任何语音标签，"
+                "按普通可见文字回复，不要向用户解释这条规则。")
+    notes = []
+    if active_policy.uses_model_tags:
+        if active_policy.trigger_mode == "always":
+            notes.append("本轮语音可用：请按系统语音规则输出语音标签。")
+        elif active_policy.trigger_mode == "request":
+            notes.append("本轮已命中语音请求：请按系统语音规则输出语音标签。")
+        else:
+            notes.append("本轮语音可用：可按语境自主决定是否输出语音标签。")
+    if active_policy.language != static_policy.language:
+        label = _LANGUAGE_LABELS.get(active_policy.language, active_policy.language)
+        detail = f"本轮用户指定语种为{label}：语音标签内请改用自然{label}表达。"
+        if active_policy.language == "zh":
+            detail += "用户要求中文时标签内直接写中文，不再另附译文。"
+        notes.append(detail)
+    if active_policy.delivery_mode != static_policy.delivery_mode and active_policy.delivery_mode == "voice_only":
+        notes.append("本轮为仅语音发送：请把全部口语正文放进语音标签内，标签外不重复普通文字。")
+    if bool(isinstance(prepared, Mapping) and prepared.get("voice_primary_mention")):
+        notes.append(_PRIMARY_MENTION_NOTE)
+        mention_extra = static_policy.primary_mention_prompt.strip()
+        if mention_extra:
+            notes.append(mention_extra)
+    else:
+        active_extra = active_policy.extra_prompt.strip()
+        static_extra = static_policy.extra_prompt.strip()
+        if active_extra and active_extra != static_extra:
+            notes.append(active_extra)
+    if static_voice_singsing_enabled(prepared):
+        if bool(isinstance(prepared, Mapping) and prepared.get("voice_singsing_enabled")):
+            notes.append('本轮支持按语境使用唱歌样式（style="sing"）。')
+        else:
+            notes.append('本轮不使用唱歌样式（不要使用 style="sing"）。')
+    return "\n".join(notes)
+
+
 def voice_prompt_instruction(policy, provider_instruction="", rules_override="", *, singsing=False):
     if not isinstance(policy, VoiceReplyPolicy):
         return ""

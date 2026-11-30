@@ -188,6 +188,36 @@ def _reference_date(session):
     return at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
 
 
+def _identity_reference_guidance_static(reference_limit=None):
+    """Static conditional identity guidance that stays invariant across turns."""
+    if reference_limit == 1:
+        attachment_route = (
+            "当前改图路线只有一张参考图额度：用户指向本轮附图时，"
+            "用 reference_indices 选中该附图，reference_roles 写附图用途，把角色固定外貌写进 prompt；"
+            "用户没有指向附图、只要求角色自拍或穿搭时，才用 reference_ids 的 identity。"
+        )
+    else:
+        attachment_route = (
+            "用户本轮附了图，并说“这个/这张/照这个/同款/按这张来”时，附图本身也是改图依据："
+            "用 reference_indices 选中对应附图，reference_roles 先写附图的用途"
+            "（scene、style、pose、outfit 等），再按顺序追加 reference_ids 的 identity；"
+            "不要用 reference_indices=[] 把本轮附图排除。"
+            "只有用户没有指向本轮附图、或明确只要角色自己的新图时，"
+            "才用 reference_indices=[] 只选身份参考。"
+        )
+    return (
+        "当 companion_v2_context.image_reference_material 提供可用的 identity 身份参考时，"
+        "其中标注 base_identity 的素材应作为主身份锚点。"
+        "角色本人自拍、穿搭照或需要保持人物一致时，"
+        "优先调用 image.edit，使用 companion_v2_context 中对应的 reference_ids，"
+        "并按所选顺序填写 reference_roles，省略 artifact_id。"
+        + attachment_route +
+        "只有没有可用身份参考，或用户明确要求全新角色时才使用 image.generate。"
+        "选用身份参考后，prompt 只写动作、镜头、场景、光线和用户明确要求的变化；"
+        "不要重复发色、眼睛、脸型、发饰等已由参考图提供的固定外貌，也不要无故换脸。"
+    )
+
+
 def _identity_reference_guidance(material, reference_limit=None):
     """Tell the model when an identity anchor is available without copying IDs."""
     if not isinstance(material, Mapping):
@@ -206,31 +236,7 @@ def _identity_reference_guidance(material, reference_limit=None):
         has_identity = True
     if not has_identity:
         return ""
-    if reference_limit == 1:
-        attachment_route = (
-            "当前改图路线只有一张参考图额度：用户指向本轮附图时，"
-            "用 reference_indices 选中该附图，reference_roles 写附图用途，把角色固定外貌写进 prompt；"
-            "用户没有指向附图、只要求角色自拍或穿搭时，才用 reference_ids 的 identity。"
-        )
-    else:
-        attachment_route = (
-            "用户本轮附了图，并说“这个/这张/照这个/同款/按这张来”时，附图本身也是改图依据："
-            "用 reference_indices 选中对应附图，reference_roles 先写附图的用途"
-            "（scene、style、pose、outfit 等），再按顺序追加 reference_ids 的 identity；"
-            "不要用 reference_indices=[] 把本轮附图排除。"
-            "只有用户没有指向本轮附图、或明确只要角色自己的新图时，"
-            "才用 reference_indices=[] 只选身份参考。"
-        )
-    return (
-        "当前参考材料有可用的 identity 身份参考；其中标注 base_identity 的素材应作为主身份锚点。"
-        "角色本人自拍、穿搭照或需要保持人物一致时，"
-        "优先调用 image.edit，使用 companion_v2_context 中对应的 reference_ids，"
-        "并按所选顺序填写 reference_roles，省略 artifact_id。"
-        + attachment_route +
-        "只有没有可用身份参考，或用户明确要求全新角色时才使用 image.generate。"
-        "选用身份参考后，prompt 只写动作、镜头、场景、光线和用户明确要求的变化；"
-        "不要重复发色、眼睛、脸型、发饰等已由参考图提供的固定外貌，也不要无故换脸。"
-    )
+    return _identity_reference_guidance_static(reference_limit)
 
 
 def _attachment_guidance(session):
@@ -318,6 +324,9 @@ def inject_core_image_prompt(session, request, offered, values):
     has_edit = "image.edit" in actions
     has_generate = "image.generate" in actions
     if has_edit:
+        # Hoist conditional identity and daily-outfit reference rules whenever
+        # image.edit is mounted so sys_hash never flips when daily outfits or
+        # reference rows appear, rotate, or fail to load on a single turn.
         instruction += (
             "\n本轮参考素材位于 companion_v2_context.image_reference_material。"
             "角色自拍有可用身份锚点时，可通过改图工具的 reference_ids 与 reference_roles 保持人物一致；"
@@ -326,7 +335,15 @@ def inject_core_image_prompt(session, request, offered, values):
             "只有用户没有指向本轮附图、仅采用已存素材时才用 reference_indices=[]；"
             "使用参考图时省略 artifact_id，避免误走产物编辑。"
             "没有可用身份图时，依照已知角色外观使用生成工具；只有改图工具可用且没有任何参考图时，"
-            "简短说明需要图片参考，不猜素材 ID。\n" + IMAGE_REFERENCE_INSTRUCTION
+            "简短说明需要图片参考，不猜素材 ID。\n"
+            + IMAGE_REFERENCE_INSTRUCTION + "\n"
+            + _identity_reference_guidance_static(reference_limit) + "\n"
+            + DAILY_OUTFIT_REFERENCE_INSTRUCTION
+        )
+    elif has_generate:
+        instruction += (
+            "\n当 companion_v2_context.image_reference_material 提供文字衣柜与每日穿搭参考时：\n"
+            + TEXT_WARDROBE_INSTRUCTION
         )
     if has_edit or has_generate:
         owner = getattr(session.application.messages, "reference_materials", None)
@@ -338,19 +355,10 @@ def inject_core_image_prompt(session, request, offered, values):
                         material.get("references") or material.get("wardrobe") or material.get("daily_outfit")
                     ):
                         session.state["_image_reference_material"] = material
-                        route_guidance = _identity_reference_guidance(material, reference_limit)
-                        if route_guidance:
-                            instruction += "\n" + route_guidance
-                        if material.get("daily_outfit_photo"):
-                            instruction += "\n" + DAILY_OUTFIT_REFERENCE_INSTRUCTION
                 else:
                     text_only = text_wardrobe_material(material)
                     if text_only is not None:
                         session.state["_image_reference_material"] = text_only
-                        instruction += (
-                            "\n本轮文字衣柜与每日穿搭参考位于 companion_v2_context.image_reference_material。\n"
-                            + TEXT_WARDROBE_INSTRUCTION
-                        )
             except Exception as error:
                 code = getattr(error, "code", "unknown")
                 if isinstance(error, TaskError) and code in _EXPECTED_REFERENCE_DISABLED_CODES:

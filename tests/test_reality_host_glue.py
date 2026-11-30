@@ -235,15 +235,45 @@ class RealityHostGlueTests(unittest.IsolatedAsyncioTestCase):
         return event
 
     async def private_tool(self, text, *, event_id="reality-command"):
+        from astrbot_host.native_extensions.reality.host_tools import private_command
+
         event = self.private_event(text, event_id=event_id)
         owner = RealityHostEvents(self.runtime, lambda: True)
         req = ProviderRequest(system_prompt="原人格")
         owner.request(event, req)
         await self.drain()
         self.assertEqual(req.system_prompt, "原人格")
-        self.assertIn(req.func_tool.tools[-1].name,
-                      "\n".join(part.text for part in req.extra_user_content_parts))
-        return event, owner, req.func_tool.tools[-1], NS(context=NS(event=event))
+        names = [tool.name for tool in req.func_tool.tools]
+        self.assertEqual(names, ["pc_reality_audio_command", "pc_reality_private_manage"])
+        expected_name = ("pc_reality_audio_command" if private_command(event) is not None
+                         else "pc_reality_private_manage")
+        tool = req.func_tool.get_tool(expected_name)
+        self.assertIsNotNone(tool)
+        self.assertIn(expected_name, "\n".join(part.text for part in req.extra_user_content_parts))
+        return event, owner, tool, NS(context=NS(event=event))
+
+    async def test_private_reality_tools_stay_static_sorted_and_refuse_uncommanded_audio_calls(self):
+        owner = RealityHostEvents(self.runtime, lambda: True)
+        signatures = []
+        ordinary_event = ordinary_req = None
+        for idx, text in enumerate(("今天天气真不错", "明早用音箱叫醒我", "陪伴 现实触及 授权")):
+            event = self.private_event(text, event_id=f"reality-kv-{idx}")
+            req = ProviderRequest(system_prompt="原人格")
+            owner.request(event, req)
+            await self.drain()
+            names = [tool.name for tool in req.func_tool.tools]
+            self.assertEqual(names, ["pc_reality_audio_command", "pc_reality_private_manage"])
+            signatures.append(tuple(names))
+            if idx == 0:
+                ordinary_event, ordinary_req = event, req
+                self.assertEqual(req.extra_user_content_parts, [])
+            else:
+                self.assertTrue(req.extra_user_content_parts)
+        self.assertEqual(len(set(signatures)), 1)
+        audio_tool = ordinary_req.func_tool.get_tool("pc_reality_audio_command")
+        with self.assertRaises(TaskError) as caught:
+            await audio_tool.call(NS(context=NS(event=ordinary_event)))
+        self.assertEqual(caught.exception.code, "reality_audio_command_required")
 
     async def test_private_command_uses_received_confirmation_and_preserves_core_reply(self):
         self.user.pop("reality_touch_consent")
