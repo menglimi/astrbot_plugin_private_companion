@@ -639,7 +639,7 @@ class MultiHostSession:
             # 核心不反向导入宿主包。写入端口复用同一条发现路径：日记、梦境与主动
             # 消息完成后推给当前对外表达记忆的一方，失败不影响已完成的领域动作。
             memory_owner=memory_owner_provider(native_context),
-            memory_push=memory_push_provider(native_context),
+            memory_push=memory_push_provider(native_context, identity_resolver=self._memory_push_identity),
             weather_port=weather_port,
             weather_alert_port=weather_alert_port,
             balance_port=balance_port,
@@ -698,6 +698,56 @@ class MultiHostSession:
         return ScopeRef(self.runtime.installation_id, target.platform_id, ScopeKind.PRIVATE, target.participant_id,
                         target.bot_id, target.account_id, conversation_id, self.bridge.private_session_id(
                             self.bridge.accounts[(target.platform_id, target.account_id)], target.participant_id))
+
+    def _memory_push_identity(self, context):
+        """Resolve AstrBot persona, bot, and private user display identity for external memory pushes."""
+        from companion_v2.capabilities.memory_push import (
+            resolve_push_user_name,
+            sanitize_memory_push_id,
+            sanitize_memory_push_name,
+        )
+
+        scope = getattr(context, "scope", None)
+        role = getattr(getattr(context, "role_binding", None), "role", None)
+        role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
+        bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
+        account_id = sanitize_memory_push_id(getattr(scope, "account_id", None))
+        persona_id = ""
+        for projection in tuple(getattr(self.bridge, "personas", {}).values()):
+            proj_role = getattr(getattr(projection, "role", None), "subject_id", "")
+            proj_bot = getattr(projection, "bot_id", "")
+            candidate = sanitize_memory_push_id(getattr(projection, "persona_id", None), limit=96)
+            if proj_role == role_id and (not bot_id or proj_bot == bot_id) and candidate and candidate != "[%None]":
+                persona_id = candidate
+                break
+        if not persona_id:
+            for item in tuple(getattr(self.settings, "personas", ()) or ()):
+                candidate = sanitize_memory_push_id(getattr(item, "persona_id", None), limit=96)
+                if (getattr(item, "role_id", "") == role_id
+                        and (not bot_id or getattr(item, "bot_id", "") == bot_id)
+                        and candidate and candidate != "[%None]"):
+                    persona_id = candidate
+                    break
+        bot_name = (
+            sanitize_memory_push_name(persona_id)
+            if persona_id and persona_id.casefold() not in {"default", "[%none]"}
+            else ""
+        )
+        user_name = resolve_push_user_name(self.runtime, context, at=self.now())
+        info = {}
+        if account_id or bot_id:
+            info["owner_bot_id"] = account_id or bot_id
+        if bot_id:
+            info["bot_id"] = bot_id
+        if role_id:
+            info["role_id"] = role_id
+        if persona_id:
+            info["persona_id"] = persona_id
+        if bot_name:
+            info["bot_name"] = bot_name
+        if user_name:
+            info["user_name"] = user_name
+        return info
 
     def _wake_snapshot(self, context):
         """Read the Reality wake signals for this exact private target.

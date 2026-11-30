@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from companion_v2.agenda.planning_config import configured_annual_calendars
 from companion_v2.capabilities.memory_push import (DEFAULT_MEMORY_PUSH, PUSH_PROACTIVE_MESSAGE, MemoryPushRecord,
-    push_memory, push_memory_id)
+    push_memory, push_memory_id, resolve_push_user_name, sanitize_memory_push_id)
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.conversation.foreground import (
     BackgroundPromptTrigger, ModelDraft, PromptMaterial, PromptRequest, SealedForegroundContext,
@@ -37,7 +37,7 @@ from companion_v2.execution.runner import CAPACITY_REFUSALS, ExactTaskRunner, Ru
 from companion_v2.execution.service import outcome
 from companion_v2.expression.configuration import read_settings as expression_settings
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import OperationRef, VersionRef, normalize_utc
+from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef, normalize_utc
 from companion_v2.model_gateway.models import ModelCompletion, ModelTaskProfile, is_released
 from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.state import humanized
@@ -2116,29 +2116,56 @@ class ProactiveContacts:
         """
 
         scope = context.scope
+        now = self.tasks.now()
+        synthetic_session_id = "private_companion_v2:proactive:" + (
+            scope.native_scope_id or scope.conversation_id or "role"
+        )
+        is_private = scope.kind is ScopeKind.PRIVATE
+        is_group = scope.kind is ScopeKind.GROUP
+        owner_bot_id = sanitize_memory_push_id(scope.account_id or scope.bot_id)
+        bot_id = sanitize_memory_push_id(scope.bot_id)
+        role_id = sanitize_memory_push_id(getattr(getattr(context.role_binding, "role", None), "subject_id", None))
+        user_id = sanitize_memory_push_id(scope.native_scope_id) if is_private else ""
+        group_id = sanitize_memory_push_id(scope.native_scope_id) if is_group else ""
+        user_name = resolve_push_user_name(self.runtime, context, at=now) if is_private else ""
+        metadata = [
+            ("event_type", "proactive_message"),
+            ("action_label", "主动群聊" if is_group else "主动私聊"),
+            ("purpose", purpose or ""),
+            ("contact_id", contact_id),
+            ("synthetic_session_id", synthetic_session_id),
+            # 牢插件用这段正文写它自己的可见时间线，必须是真正发出去的那句话。
+            ("clean_visible_text", body),
+            ("query_anchors", ["主动消息", "主动私聊", "刚才主动说了什么", "最近主动联系"]),
+        ]
+        if owner_bot_id:
+            metadata.append(("owner_bot_id", owner_bot_id))
+        if bot_id:
+            metadata.append(("bot_id", bot_id))
+        if role_id:
+            metadata.append(("role_id", role_id))
+        if user_id:
+            metadata.append(("user_id", user_id))
+        if user_name:
+            metadata.append(("user_name", user_name))
+        if group_id:
+            metadata.append(("group_id", group_id))
         record = MemoryPushRecord(
             memory_id=push_memory_id(PUSH_PROACTIVE_MESSAGE, "proactive", contact_id),
             content=f"我主动说过：{body}",
             kind=PUSH_PROACTIVE_MESSAGE,
             scope=_push_scope(scope.kind),
-            # V2 的核心没有平台会话 id，只有 ScopeRef；用 V2 自己的稳定命名空间，
-            # 并且带上这一轮的原生会话，避免不同窗口的主动消息互相覆盖。
-            session_id="private_companion_v2:proactive:" + (scope.native_scope_id or scope.conversation_id or "role"),
+            # 领域层保留合成会话标识作为审计退路；宿主适配层（AstrBotMemoryPush）会按
+            # ScopeRef 自动规范化为真实原生 UMO（{platform}:FriendMessage:{session_id}）。
+            session_id=synthetic_session_id,
             platform=scope.platform,
-            occurred_at=self.tasks.now().isoformat(),
+            occurred_at=now.isoformat(),
             tags=("proactive", "proactive_message", "bot_action"),
-            metadata=(
-                ("event_type", "proactive_message"),
-                ("action_label", "主动私聊"),
-                ("purpose", purpose or ""),
-                ("contact_id", contact_id),
-                # 牢插件用这段正文写它自己的可见时间线，必须是真正发出去的那句话。
-                ("clean_visible_text", body),
-                ("query_anchors", ["主动消息", "主动私聊", "刚才主动说了什么", "最近主动联系"]),
-            ),
+            metadata=tuple(metadata),
             confidence=0.92,
             importance=0.58,
             context=context,
+            visibility="private_pair" if is_private else "",
         )
         await push_memory(self.memory_push, record)
 

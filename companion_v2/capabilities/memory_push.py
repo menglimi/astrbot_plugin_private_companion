@@ -26,10 +26,12 @@ V2 与「我会牢牢记住你」（下称牢插件）同处一个进程时，V2
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import logging
 from typing import Protocol
 
 from companion_v2.execution.models import TaskContext, digest
+from companion_v2.foundation.refs import ScopeKind
 
 
 logger = logging.getLogger(__name__)
@@ -50,6 +52,72 @@ MEMORY_PUSH_ID_PREFIX = "companion_v2"
 
 MEMORY_ID_LIMIT = 120
 """接收方对 ``memory_id`` 的截断上限；超长的 id 会被截短后失去唯一性。"""
+
+_UNKNOWN_NAME_SENTINELS = frozenset({"unknown", "none", "null", "n/a", "未知", "未知用户"})
+_UNKNOWN_ID_SENTINELS = frozenset({"unknown", "none", "null", "n/a"})
+
+
+def sanitize_memory_push_name(value, *, limit: int = 80) -> str:
+    """Normalize a display name for external memory metadata; never emit literal 'unknown'."""
+
+    if not isinstance(value, str):
+        return ""
+    cleaned = " ".join(value.split())
+    if not cleaned or cleaned.casefold() in _UNKNOWN_NAME_SENTINELS:
+        return ""
+    return cleaned[:limit].strip()
+
+
+def sanitize_memory_push_id(value, *, limit: int = 120) -> str:
+    """Normalize an opaque identifier for external memory metadata; strip 'unknown' sentinels."""
+
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    if not cleaned or cleaned.casefold() in _UNKNOWN_ID_SENTINELS:
+        return ""
+    return cleaned[:limit]
+
+
+def resolve_push_user_name(runtime, context, *, at=None) -> str:
+    """Resolve the private contact's preferred address or observed display name; never return 'unknown'."""
+
+    if runtime is None or context is None:
+        return ""
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
+        return ""
+    try:
+        from companion_v2.relationships.profile import ConversationRelationshipProfileContext
+
+        snapshot = ConversationRelationshipProfileContext(runtime).capture(context, at)
+        if isinstance(snapshot, dict):
+            fields = snapshot.get("fields")
+            if isinstance(fields, dict):
+                preferred = sanitize_memory_push_name(fields.get("default_nickname"))
+                if preferred:
+                    return preferred
+    except Exception:
+        pass
+    try:
+        from companion_v2.memory.person.access import card_id, owner_key
+        from companion_v2.memory.person.models import KIND as PERSON_CARD_KIND, display_name, legacy_nickname
+
+        owner = owner_key(context)
+        row = runtime.read_one(
+            "SELECT state, document_json FROM memory_views WHERE view_id = ? AND owner_key = ? AND kind = ?",
+            (card_id(owner), owner, PERSON_CARD_KIND),
+        )
+        if row is not None and row["state"] == "active":
+            document = json.loads(row["document_json"])
+            if isinstance(document, dict):
+                observed, _ = display_name(document, scope)
+                resolved = sanitize_memory_push_name(observed) or sanitize_memory_push_name(legacy_nickname(document))
+                if resolved:
+                    return resolved
+    except Exception:
+        pass
+    return ""
 
 
 @dataclass(frozen=True)
@@ -182,4 +250,7 @@ __all__ = [
     "PUSH_SHARED_EXPERIENCE",
     "push_memory",
     "push_memory_id",
+    "resolve_push_user_name",
+    "sanitize_memory_push_id",
+    "sanitize_memory_push_name",
 ]

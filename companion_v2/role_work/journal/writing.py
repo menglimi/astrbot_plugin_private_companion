@@ -11,7 +11,7 @@ from datetime import timedelta
 import logging
 
 from companion_v2.capabilities.memory_push import (DEFAULT_MEMORY_PUSH, PUSH_PERSONA_LIFE, MemoryPushRecord,
-    push_memory, push_memory_id)
+    push_memory, push_memory_id, sanitize_memory_push_id)
 from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDefinition, TaskError,
     TaskRegistration, TaskResult, TaskSpec, digest, require)
 from companion_v2.execution.runner import ExactTaskRunner, RunResult
@@ -442,7 +442,13 @@ class RoleJournalWriter:
         content = persona_life_content(material, key.local_date)
         if not content:
             return
-        metadata = (
+        scope = getattr(job.context, "scope", None)
+        role = getattr(getattr(job.context, "role_binding", None), "role", None)
+        platform = sanitize_memory_push_id(getattr(scope, "platform", None), limit=80)
+        owner_bot_id = sanitize_memory_push_id(getattr(scope, "account_id", None) or getattr(scope, "bot_id", None))
+        bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
+        role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
+        metadata = [
             ("journal_kind", key.kind.value),
             ("local_date", key.local_date),
             ("journal_revision", head.revision),
@@ -452,7 +458,13 @@ class RoleJournalWriter:
             ("event_type", "dream" if dream else "diary"),
             ("action_label", "做梦" if dream else "写日记"),
             ("query_anchors", list(DREAM_ANCHORS if dream else DIARY_ANCHORS)),
-        )
+        ]
+        if owner_bot_id:
+            metadata.append(("owner_bot_id", owner_bot_id))
+        if bot_id:
+            metadata.append(("bot_id", bot_id))
+        if role_id:
+            metadata.append(("role_id", role_id))
         record = MemoryPushRecord(
             # 身份只取持久身份（角色/日期/种类 + 修订号）：重复推送同一次书写时
             # 牢插件按 memory_id 更新同一条记忆，而改写过的那一版是另一条修订。
@@ -460,15 +472,17 @@ class RoleJournalWriter:
             content=content,
             kind=PUSH_PERSONA_LIFE,
             scope="unknown",
-            # V2 的核心只有 ScopeRef，没有平台会话 id；角色日记本来也不属于某一个
-            # 聊天窗口，所以用 V2 自己的稳定命名空间，不伪造平台 umo。
+            # 角色日记本来也不属于某一个聊天窗口，保留角色级稳定命名空间，
+            # 同时通过 platform / owner_bot_id / role_id 补齐归属。
             session_id="private_companion_v2:journal:" + key.kind.value,
+            platform=platform,
             occurred_at=head.updated_at.isoformat() if head.updated_at is not None else "",
             tags=("journal", key.kind.value, "persona_life"),
-            metadata=metadata,
+            metadata=tuple(metadata),
             confidence=0.82 if dream else 0.86,
             importance=0.5 if dream else 0.52,
             context=job.context,
+            visibility="bot_self",
         )
         await push_memory(self.memory_push, record)
 
