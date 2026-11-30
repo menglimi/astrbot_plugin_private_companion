@@ -15,8 +15,8 @@ from mcp.types import CallToolResult, ImageContent, TextContent
 
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 
-from companion_v2.agenda.models import AgendaTarget, MemoCursor
-from companion_v2.conversation.agenda_tools import AgendaRoleSession
+from companion_v2.agenda.models import AgendaError, AgendaTarget, MemoCursor
+from companion_v2.conversation.agenda_tools import AgendaRoleSession, TOOL_FIELDS, resolve_agenda_action
 from companion_v2.conversation.interaction_tools import POKE_ACTION, POKE_SPEC
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
 from companion_v2.conversation.relay_tools import RELAY_ACTIONS
@@ -26,7 +26,7 @@ from companion_v2.conversation.reply_settings import (
     PRIVATE_TOOL_PROFILES,
     private_tool_groups_set,
 )
-from companion_v2.conversation.tool_loop import READ_ACTIONS
+from companion_v2.conversation.tool_loop import READ_ACTIONS, consolidated_agenda_specs, specification
 from companion_v2.conversation.native_tool_media import native_image_data
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
 from companion_v2.foundation.outcome import Outcome
@@ -34,6 +34,13 @@ from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.model_gateway.models import ToolSpec, portable_tool_schema
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+from .core_reply_tool_consolidation import (
+    active_game_kinds_for_session,
+    authorized_game_kinds,
+    game_kind_for_action,
+    gate_game_tools,
+    resolve_game_open_call,
+)
 from .core_reply_tool_execution import executor_for, supports_native_external
 
 
@@ -48,7 +55,7 @@ GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query
 # Stable window-level manifests.  The order is part of the cached tool prefix:
 # append new actions at the end and bump TOOL_MANIFEST_VERSION when the schema
 # changes, never splice a tool in because one message looks special.
-TOOL_MANIFEST_VERSION = "2026-11-27.1"
+TOOL_MANIFEST_VERSION = "2026-11-30.1"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
                          "reaction.search", "slang.search")
@@ -350,7 +357,22 @@ class CoreReplyToolSession:
             semantic.reaction_preferences.prepare_native(self.context, self.turn_id,
                 event_id=original.event_id, text=original.text, at=original.at)
 
-    def catalog(self):
+    def _legacy_agenda_allowed(self, action: str) -> bool:
+        if self.context.scope.kind is not ScopeKind.PRIVATE:
+            return False
+        app = self.application
+        if not getattr(app.tools, "agenda", False):
+            return False
+        if self.private_tool_profile == "none":
+            return False
+        if self.private_tool_profile == "custom" and "agenda" not in self.private_tool_groups:
+            return False
+        return app.agenda.policy.feature_access(
+            self.context.actor, scope=self.context.scope,
+            action=action, observed_at=app.tasks.now(),
+        ).is_success
+
+    def catalog(self, *, include_gated_games: bool = False):
         app, context = self.application, self.context
         app.require_running()
         tools = app.tools
@@ -373,10 +395,18 @@ class CoreReplyToolSession:
                     offered.append(_OfferedTool(spec, "diagnostics"))
             if getattr(tools, "agenda", False):
                 policy = app.agenda.policy
-                for spec in tools.catalog:
-                    if (spec.action.startswith(("memo.", "reminder.")) or spec.action == "operation.lookup") and policy.feature_access(context.actor, scope=context.scope,
-                            action=spec.action, observed_at=app.tasks.now()).is_success:
-                        offered.append(_OfferedTool(spec, "agenda"))
+                now = app.tasks.now()
+                authorized_agenda = tuple(
+                    action_name for action_name in TOOL_FIELDS
+                    if policy.feature_access(
+                        context.actor, scope=context.scope,
+                        action=action_name, observed_at=now,
+                    ).is_success
+                )
+                offered.extend(
+                    _OfferedTool(spec, "agenda")
+                    for spec in consolidated_agenda_specs(authorized_agenda)
+                )
             phone = getattr(app, "phone_actions", None)
             if phone is not None and phone.available(context):
                 offered.append(_OfferedTool(PHONE_TASK_SPEC, "phone"))
@@ -445,6 +475,12 @@ class CoreReplyToolSession:
             # Execution-time admission strictly enforces core-admin permission.
             allow_camera = any(item.spec.action == "reality.camera.observe" for item in offered)
             return group_tool_manifest(offered, self.group_tool_profile, allow_camera=allow_camera)
+        if not include_gated_games:
+            offered = gate_game_tools(
+                offered,
+                active_kinds=active_game_kinds_for_session(self),
+                wrap_offered=_OfferedTool,
+            )
         if self.context.scope.kind is ScopeKind.PRIVATE:
             offered = self._prune_disabled_private_relay(offered)
             if self.private_tool_profile != "full":
@@ -742,6 +778,17 @@ class CoreReplyToolSession:
                 raise TaskError("group_participation_skipped", "this group turn chose to keep listening")
             offered = next((item for item in self.catalog() if item.spec.action == action), None)
             if offered is None:
+                if action in TOOL_FIELDS and self._legacy_agenda_allowed(action):
+                    offered = _OfferedTool(specification(action, *TOOL_FIELDS[action]), "agenda")
+                else:
+                    gated_kind = game_kind_for_action(action)
+                    if gated_kind is not None and gated_kind in active_game_kinds_for_session(self):
+                        offered = next(
+                            (item for item in self.catalog(include_gated_games=True)
+                             if item.spec.action == action),
+                            None,
+                        )
+            if offered is None:
                 raise TaskError("core_tool_unavailable", "this tool is no longer authorized for this event")
             schema = json.loads(offered.spec.parameters_json)
             from jsonschema import validate
@@ -761,6 +808,39 @@ class CoreReplyToolSession:
                 result = self._phone_task(action, arguments)
             elif offered.owner == "interaction":
                 result = await self.poke(arguments)
+            elif offered.owner == "game_launcher":
+                full_offered = self.catalog(include_gated_games=True)
+                create_action, create_args = resolve_game_open_call(
+                    arguments,
+                    authorized_kinds=frozenset(authorized_game_kinds(full_offered)),
+                )
+                external = getattr(self.application.tools, "external", None)
+                provider = external.providers.get(create_action) if external is not None else None
+                if provider is not None:
+                    external.admit(provider.descriptor, self.context, self.application.tasks.now())
+                call_id = native_call_id(wrapper, action, arguments)
+                result = await executor_for(self.application).execute(self, call_id, create_action, create_args)
+                if isinstance(result, dict) and result.get("state") == "succeeded":
+                    active_kinds = self.state.setdefault("_active_game_kinds", set())
+                    if isinstance(active_kinds, set):
+                        active_kinds.add(arguments["game_type"])
+            elif offered.owner == "agenda":
+                try:
+                    canonical_action, canonical_args = resolve_agenda_action(action, arguments)
+                except AgendaError as error:
+                    raise TaskError(error.code, str(error)) from error
+                require(self.application.agenda.policy.feature_access(
+                    self.context.actor, scope=self.context.scope,
+                    action=canonical_action, observed_at=self.application.tasks.now(),
+                ))
+                if canonical_action in READ_ACTIONS:
+                    result = self._read("agenda", canonical_action, canonical_args)
+                else:
+                    call_id = native_call_id(wrapper, action, arguments)
+                    result = executor_for(self.application).local(
+                        self, call_id, canonical_action, canonical_args,
+                        lambda identifier: self._command("agenda", canonical_action, canonical_args, call_id, identifier),
+                    )
             elif offered.owner == "external":
                 external = getattr(self.application.tools, "external", None)
                 provider = external.providers.get(action) if external is not None else None
@@ -831,8 +911,7 @@ class CoreReplyToolSession:
                         self.context, self.turn_id, call_id, result["payload"])
                     from .core_reply_reactions import offer_core_reactions
                     offer_core_reactions(self.event, self, call_id, result["payload"], result["_images"])
-            elif ((offered.owner == "agenda" and action not in READ_ACTIONS)
-                    or (offered.owner == "memory" and action not in MEMORY_READ_ACTIONS)
+            elif ((offered.owner == "memory" and action not in MEMORY_READ_ACTIONS)
                     or action in ("calendar.command", "role.growth.propose", "role.growth.revise",
                                   "relationship.memory.propose", "group.memory.remember", "group.memory.retract")):
                 call_id = native_call_id(wrapper, action, arguments)

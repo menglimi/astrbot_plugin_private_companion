@@ -46,7 +46,7 @@ class SegmentedStreamDeliveryTests(StreamingFixture, unittest.IsolatedAsyncioTes
         async def respond(payload):
             if not any(m["role"] == "tool" for m in payload["messages"]):
                 return [chunk(tools=[dict(index=0, id="read", type="function",
-                    function=dict(name=tool_alias("memo.list"), arguments="{"))]),
+                    function=dict(name=tool_alias("agenda.memo"), arguments='{"action":"list"'))]),
                     chunk(tools=[dict(index=0, function=dict(arguments="}"))]),
                     chunk(finish="tool_calls"), chunk(usage=USAGE)]
             tool_result = next(message for message in payload["messages"] if message["role"] == "tool")
@@ -237,7 +237,7 @@ class SegmentedStreamDeliveryTests(StreamingFixture, unittest.IsolatedAsyncioTes
         async def respond(payload):
             if not any(message["role"] == "tool" for message in payload["messages"]):
                 return [chunk(tools=[dict(index=0, id="read", type="function",
-                    function=dict(name=tool_alias("memo.list"), arguments="{}"))]),
+                    function=dict(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))]),
                     chunk(finish="tool_calls"), chunk(usage=USAGE)]
             value = json.loads(final_text(text))
             value["images"] = offered_images(payload)
@@ -298,7 +298,7 @@ class SegmentedStreamDeliveryTests(StreamingFixture, unittest.IsolatedAsyncioTes
         async def respond(payload):
             if not any(message["role"] == "tool" for message in payload["messages"]):
                 return [chunk(tools=[dict(index=0, id="read", type="function",
-                    function=dict(name=tool_alias("memo.list"), arguments="{}"))]),
+                    function=dict(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))]),
                     chunk(finish="tool_calls"), chunk(usage=USAGE)]
             value = json.loads(final_text(text))
             value["images"] = list(reversed(offered_images(payload)))
