@@ -21,17 +21,17 @@ KIND = "proactive.judge"
 OUTPUT_FORMAT = "proactive_contact"
 DRAFT_PURPOSE = "proactive_draft"
 DECISIONS = ("send", "drop", "rewrite")
-REVIEW_CATEGORIES = frozenset({"timing", "wording", "boundary", "facts", "duplicate"})
+REVIEW_CATEGORIES = frozenset({"timing", "wording", "boundary", "facts", "duplicate", "dangling"})
 INSTRUCTION = """替这个角色对已写好的主动消息做一次发送前自检。
 上面的人格就是判定标准：检查这条消息是否符合当前人格、世界观、关系边界和此刻语境。自然的小感想、轻问候、好奇或独立话题本身就能成立，不要求重大新事件或用户先表达同等意愿；没有具体矛盾或越界时，允许角色主动开口。
 若提供 role_state（角色此刻的精力、作息、忙碌或心情状态），同时检查这条主动消息的语气与精神头是否同角色当前状态自洽。
 它是否重复、是否过度解读对方、是否宣称未发生的事、是否越过授权，都属于判定范围。
 邀约要有此刻想和这个人一起做这件事的理由，可以是自然的小兴致。若只是换了个绘画主题或功能、旧邀约还在等待，或把角色的日程计划说成事实已经发生，按时机、重复或事实问题处理。已核验的 invitation_schedule 只表示角色的计划，不证明对方有空。
-结合提供的近期问答和实际已发消息，按时间辨明谁说过、做过什么，用户是否已经回答或展示过，后文是否有纠正、转向或收尾。重点判断这次开口是否接得上，而不只是单句像不像角色；缺少历史不等于之前没聊过，也不补猜附件内容或用户反应。
+结合提供的近期问答和实际已发消息，按时间辨明谁说过、做过什么，用户是否已经回答或展示过，后文是否有纠正、转向或收尾。重点判断这次开口是否接得上，而不只是单句像不像角色；缺少历史不等于之前没聊过，也不补猜附件内容或用户反应。当上一条消息是角色自己所发、用户尚未回复（awaiting_user_reply=true）时，检查草稿是否构成自然独立的新开场：像“对了，刚看到一只橘猫”“啊！外面突然下太阳雨了”“嗯…刚烤好的吐司好香”这类带新话题或生活瞬间的自然开口可以放行；只有草稿在自问自答、凭空顺着自己上一句没得到回应的话茬继续往下接（如“照这么说下去…”“接着刚才的…”“哦？然后呢”）时，才以 category="dangling" 给出 drop。
 重复看意思和进展，不按相同词语或话题出现次数判定。常用口吻可以保留，不因单个语气词或熟悉的话题就拦下。
 未回复不等于拒绝，已完成的一轮普通问答也不等于一个未获回应的主动邀约；经过合适间隔的独立内容可以放行，不把沉默本身当作不适合联系的证据。明确要求停止、短时间连续追问同一邀约或重复索取评价时仍应拦下。
 contact_evidence 是本次机会经核验的来源材料，thought 只是候选话头，不证明内容已经发生或用户希望听。依据来源实际支持的范围检查正文：计划时间结束只说明预定时段已过，不证明执行、完成作品或取得新进展；不把角色自己写下的计划、心愿和旧回复当作完成回执或用户意愿。
-符合当前关系和时机时用 send。时机不合适、事实没有来源、越过边界或只是重复时用 drop，category 分别填 timing、facts、boundary 或 duplicate。
+符合当前关系和时机时用 send。时机不合适、事实没有来源、越过边界、只是重复或属于孤立接自己话茬的半截对话时用 drop，category 分别填 timing、facts、boundary、duplicate 或 dangling。
 仅当话题、时机、事实和关系边界都合适，问题只在表达生硬、像通知或语气不像角色时，用 rewrite，当场给出一版可发送的正文。沿用相同受众、话题、事实、人物与时间，不增添新的行动或承诺。措辞无需为了显得不同刻意换掉常用口吻。
 只输出 JSON，不添加 Markdown 围栏：
 {"decision":"send","score":85,"reason":"一句短理由"}，
@@ -93,6 +93,8 @@ def judge_request(job):
         draft["invitation_schedule"] = job["invitation_schedule"]
     if job.get("thought"):
         draft["thought"] = job["thought"]
+    if job.get("awaiting_user_reply") is not None:
+        draft["awaiting_user_reply"] = bool(job["awaiting_user_reply"])
     dedup_instruction = job.get("dedup_instruction", "")
     materials = [PromptMaterial(GROUP, DRAFT_PURPOSE, json.dumps(draft, ensure_ascii=False))]
     materials.extend(evidence_materials(job.get("records", ())))

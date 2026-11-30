@@ -426,10 +426,13 @@ class CalendarPlanning:
                     for index, change in enumerate(items):
                         if change["action"] == "create":
                             identifier = "planned-intervention-" + digest([run.task.task_id, index])
+                            planning_meta = {"mode": "intervention", "slot": job["slot"]}
+                            if change.get("interruptibility"):
+                                planning_meta["interruptibility"] = change["interruptibility"]
                             self.app.calendar.command(context, identifier=identifier, action="create",
                                 expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
                                 data=change["data"], sources=job["sources"],
-                                planning={"mode": "intervention", "slot": job["slot"]})
+                                planning=planning_meta)
                         else:
                             self.app.calendar.command(context, identifier=change["id"],
                                 action={"move": "exception", "refine": "refine", "cancel": "cancel"}[change["action"]],

@@ -332,7 +332,11 @@ def _busy_interval(item, now, settings):
     raw_detail = details.get(str(matched_sequence), item.get("detail"))
     detail = _single_line(raw_detail, 1024)
     presence = _single_line(item.get("presence"), 8)
-    if not is_busy_text(f"{title} {detail} {presence}", settings):
+    planning = item.get("planning") if type(item.get("planning")) is dict else {}
+    interruptibility = str(planning.get("interruptibility") or "").strip().lower()
+    if interruptibility == "free":
+        return None
+    if interruptibility != "busy" and not is_busy_text(f"{title} {detail} {presence}", settings):
         return None
     label = " ".join(part for part in (title, presence) if part) or detail
     return matched_start + duration, _single_line(label, 220) or "role_plan"
