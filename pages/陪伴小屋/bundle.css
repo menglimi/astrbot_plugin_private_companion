@@ -14019,6 +14019,14 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
   border-color: color-mix(in srgb, var(--t-accent) 36%, var(--t-line));
 }
 
+.qw-sub-strip.has-window-alert {
+  border-color: color-mix(in srgb, var(--t-risk) 34%, var(--t-line));
+}
+
+.qw-sub-strip.has-window-alert:hover {
+  border-color: color-mix(in srgb, var(--t-risk) 48%, var(--t-line));
+}
+
 .qw-subs-summary-btn {
   display: grid;
   gap: var(--sp-1);
@@ -14094,6 +14102,30 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.qw-sub-alert-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 1px var(--sp-2);
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in srgb, var(--t-risk) 38%, var(--t-line));
+  background: var(--t-risk-quiet);
+  color: var(--t-risk-ink);
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.qw-sub-alert-pill::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--t-risk);
+  flex: none;
 }
 
 .qw-subs-chevron {
@@ -14193,12 +14225,31 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
   min-width: 0;
 }
 
+.qw-sub-item.has-windows {
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+}
+
+.qw-sub-item.is-alert {
+  border-color: color-mix(in srgb, var(--t-risk) 36%, var(--t-line));
+  border-left: 3px solid var(--t-risk);
+}
+
 .qw-sub-item-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-2);
+  flex-wrap: wrap;
   min-width: 0;
+}
+
+.qw-sub-item-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .qw-sub-item-name {
@@ -14209,6 +14260,109 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.qw-sub-exhausted-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--sp-2);
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in srgb, var(--t-risk) 38%, var(--t-line));
+  background: var(--t-risk-quiet);
+  color: var(--t-risk-ink);
+  font-size: var(--fs-micro);
+  font-weight: 650;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.qw-sub-exhausted-pill.is-compact {
+  padding: 0 var(--sp-2);
+}
+
+.qw-sub-windows {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.qw-sub-window {
+  display: grid;
+  gap: var(--sp-1);
+  padding: var(--sp-2);
+  border: 1px solid color-mix(in srgb, var(--t-accent) 18%, var(--t-line));
+  border-radius: var(--r-xs);
+  background: var(--t-surface-soft);
+  min-width: 0;
+}
+
+.qw-sub-window.is-exhausted {
+  border-color: color-mix(in srgb, var(--t-risk) 36%, var(--t-line));
+  background: color-mix(in srgb, var(--t-risk-quiet) 58%, var(--t-surface));
+}
+
+.qw-sub-window-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.qw-sub-window-label-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.qw-sub-window-label {
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  color: var(--t-text-strong);
+  white-space: nowrap;
+}
+
+.qw-sub-window-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.qw-sub-reset {
+  font-size: var(--fs-micro);
+  color: var(--t-text-soft);
+  white-space: nowrap;
+}
+
+.qw-sub-reset.is-risk {
+  color: var(--t-risk-ink);
+  font-weight: 600;
+}
+
+.qw-sub-total-section {
+  display: grid;
+  gap: var(--sp-1);
+  padding-top: var(--sp-2);
+  border-top: 1px dashed var(--t-line);
+  min-width: 0;
+}
+
+.qw-sub-total-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.qw-sub-total-label {
+  font-size: var(--fs-micro);
+  font-weight: 550;
+  color: var(--t-text-soft);
 }
 
 .qw-sub-item-tags {
@@ -14264,6 +14418,15 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
   overflow: hidden;
 }
 
+.qw-sub-bar-track.is-secondary {
+  height: 5px;
+}
+
+.qw-sub-bar-track.is-exhausted {
+  background: var(--t-risk-quiet);
+  border: 1px solid color-mix(in srgb, var(--t-risk) 38%, transparent);
+}
+
 .qw-sub-bar-fill {
   display: block;
   height: 100%;
@@ -14278,6 +14441,16 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
 
 .qw-sub-bar-fill.is-critical {
   background: var(--t-risk);
+}
+
+.qw-sub-bar-fill.is-exhausted {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--t-risk),
+    var(--t-risk) 6px,
+    color-mix(in srgb, var(--t-risk) 72%, var(--t-risk-quiet)) 6px,
+    color-mix(in srgb, var(--t-risk) 72%, var(--t-risk-quiet)) 12px
+  );
 }
 
 .qw-sub-item-foot {
@@ -14976,6 +15149,187 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--sp-3);
+  align-items: start;
+}
+
+.qw-field-grid > .qw-field:only-child {
+  grid-column: 1 / -1;
+}
+
+/* 新手友好三段式「币种与法币换算」卡 */
+.qw-conv-card {
+  display: grid;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  border: 1px solid color-mix(in srgb, var(--t-accent) 24%, var(--t-line));
+  border-radius: var(--r-sm);
+  background: var(--t-surface-soft);
+  min-width: 0;
+}
+
+.qw-conv-summary {
+  display: grid;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid color-mix(in srgb, var(--t-accent) 20%, var(--t-line));
+  border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--t-accent-quiet) 36%, var(--t-surface));
+  min-width: 0;
+}
+
+.qw-conv-summary-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.qw-conv-summary-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.qw-conv-summary-title {
+  font-size: var(--fs-tiny);
+  font-weight: 600;
+  color: var(--t-text-strong);
+  line-height: 1.45;
+}
+
+.qw-conv-summary-facts {
+  font-size: var(--fs-micro);
+  color: var(--t-text-soft);
+}
+
+.qw-conv-controls {
+  display: grid;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.qw-conv-fiat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.qw-conv-row-label {
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  color: var(--t-text-soft);
+}
+
+.qw-conv-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+  background: var(--t-surface);
+}
+
+.qw-conv-segment button {
+  appearance: none;
+  min-height: 28px;
+  padding: 0 var(--sp-2);
+  border: 1px solid transparent;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--t-text-soft);
+  font: inherit;
+  font-size: var(--fs-micro);
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.qw-conv-segment button:hover {
+  color: var(--t-text-strong);
+  background: color-mix(in srgb, var(--t-accent-quiet) 45%, transparent);
+}
+
+.qw-conv-segment button.is-active {
+  background: var(--t-accent-quiet);
+  color: var(--t-accent-ink);
+  border-color: color-mix(in srgb, var(--t-accent) 32%, var(--t-line));
+  font-weight: 650;
+}
+
+.qw-conv-segment button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.qw-conv-preview {
+  display: grid;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px dashed color-mix(in srgb, var(--t-accent) 34%, var(--t-line));
+  border-radius: var(--r-xs);
+  background: var(--t-surface);
+  font-size: var(--fs-micro);
+  color: var(--t-text-soft);
+  line-height: 1.5;
+}
+
+.qw-conv-preview-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.qw-conv-preview-line.is-warn {
+  color: var(--t-risk-ink);
+  font-weight: 600;
+}
+
+.qw-conv-preview-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--sp-2);
+  border-radius: var(--r-pill);
+  background: var(--t-accent-quiet);
+  color: var(--t-accent-ink);
+  font-weight: 650;
+  flex: none;
+}
+
+.qw-conv-preview strong {
+  color: var(--t-accent-ink);
+  font-weight: 700;
+}
+
+.qw-conv-preview-sub {
+  color: var(--t-text-faint);
+}
+
+.qw-details-nested {
+  background: var(--t-surface);
+  border-style: dashed;
+}
+
+.qw-details-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.qw-details-meta {
+  font-size: var(--fs-micro);
+  font-weight: 500;
+  color: var(--t-text-faint);
 }
 
 .qw-check-row {
@@ -15166,6 +15520,18 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
   .qw-threshold-inputs {
     grid-template-columns: minmax(0, 1fr);
   }
+  .qw-conv-fiat-row {
+    align-items: flex-start;
+  }
+  .qw-conv-segment {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .qw-conv-segment button {
+    min-height: 34px;
+    padding: 0 var(--sp-1);
+  }
   .qw-preset-chip {
     min-height: 32px;
     display: inline-flex;
@@ -15244,6 +15610,7 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
   .qw-subs-drawer,
   .qw-progress-fill,
   .qw-unit-switch button,
+  .qw-conv-segment button,
   .qw-kpi-value.is-unit-updated,
   .qw-balance-value.is-unit-updated,
   .qw-balance-subline.is-unit-updated,
@@ -15268,6 +15635,7 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
 :root[data-motion="off"] .qw-subs-drawer,
 :root[data-motion="off"] .qw-progress-fill,
 :root[data-motion="off"] .qw-unit-switch button,
+:root[data-motion="off"] .qw-conv-segment button,
 :root[data-motion="off"] .qw-kpi-value.is-unit-updated,
 :root[data-motion="off"] .qw-balance-value.is-unit-updated,
 :root[data-motion="off"] .qw-balance-subline.is-unit-updated,
