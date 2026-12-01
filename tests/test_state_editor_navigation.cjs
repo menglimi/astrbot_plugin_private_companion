@@ -257,7 +257,7 @@ test("Telegram typing settings round-trip through the selected window command", 
   assert.match(markup(),/data-state-field="typing_refresh_seconds" value="9"/);
   editor.click({target:{dataset:{stateEdit:"cancel"},closest(selector){return selector==="[data-state-edit]"?this:null;}}});
   editor.setStatus({...status,edit_token:null});
-  assert.equal(editor.open("settings"),undefined);
+  assert.equal(editor.open("settings"),false);
   assert.doesNotMatch(markup(),/id="state-edit-form"/);
   assert.match(markup(),/data-state-edit="settings" disabled/);
   editor.destroy();
