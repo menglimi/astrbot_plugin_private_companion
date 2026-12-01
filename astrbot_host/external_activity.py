@@ -9,7 +9,6 @@ import re
 from companion_v2.adapters.astrbot.activity_providers import (
     ACTIVITY_API_VERSION, activity_provider_registry,
 )
-from companion_v2.adapters.astrbot.memory_push import canonical_astrbot_session_id
 from companion_v2.capabilities.memory_push import MemoryPushRecord, PUSH_PERSONA_LIFE, push_memory, push_memory_id
 from companion_v2.execution.models import TaskError, digest, encode, encode_prompt
 from companion_v2.persona_craft.json_extract import extract_json_object
@@ -30,6 +29,12 @@ def activity_context_document(context):
         "role": context.role_binding.role,
         "role_binding_revision": context.role_binding.revision,
     }))
+
+
+def _private_origin(scope):
+    if scope.kind is ScopeKind.PRIVATE and scope.session_id:
+        return f"{scope.platform}:FriendMessage:{scope.session_id}"
+    return None
 
 
 def _bounded_inputs(value):
@@ -83,8 +88,9 @@ class ExternalActivityHost:
         session.application.require_running()
         routines = session.application.life_runtime.active_private_routines()
         if unified_msg_origin is not None:
+            # Memory display limits must never shorten a native routing identity.
             routines = {routine for routine in routines
-                        if canonical_astrbot_session_id(routine.context.scope) == unified_msg_origin}
+                        if _private_origin(routine.context.scope) == unified_msg_origin}
         if len(routines) != 1:
             raise TaskError("external_activity_owner_unavailable", "a single matching private window is required")
         return session, routines.pop()

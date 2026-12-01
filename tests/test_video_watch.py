@@ -9,10 +9,11 @@ from unittest.mock import AsyncMock, patch
 from tests.multi_host_support import MultiFixture, multi_config
 from tests.test_memory_linkage import FakeModule, FakeStar, RecordingBridge
 from tests.test_qzone_life_publish import _patch_role_config
+from astrbot_host.external_activity import _private_origin
 from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
 from astrbot_host.management_identity import dashboard_operator
 from companion_v2.execution.models import TaskError
-from companion_v2.foundation.refs import RoleOwnerRef
+from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind, ScopeRef
 from companion_v2.memory.activity_receipts import RoleReceiptReader
 from companion_v2.role_work.life.management import RoleLifeManagement
 from companion_v2.role_work.models import RoleActivityState
@@ -221,3 +222,12 @@ class SameRoleWindowTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stored.scope, contexts[1].scope)
         self.assertEqual(stored.work.context_key, contexts[1].key)
         bridge.only("record_persona_life")
+
+
+class WatchRoutingTests(unittest.TestCase):
+    def test_private_origin_keeps_complete_native_identifiers(self):
+        platform, session = "p" * 81, "s" * 161
+        scope = ScopeRef("install", platform, ScopeKind.PRIVATE, "participant",
+                         "bot", "account", "conversation", session)
+        self.assertEqual(_private_origin(scope), f"{platform}:FriendMessage:{session}")
+        self.assertNotEqual(_private_origin(scope), f"{platform[:80]}:FriendMessage:{session[:160]}")
