@@ -192,7 +192,10 @@ class ExternalActivityHost:
         reaction = raw.get("reaction")
         if not isinstance(reaction, str) or not 0 < len(reaction.strip()) <= MAX_SUMMARY_CHARS:
             raise TaskError("video_watch_reaction_invalid", "the role did not return a bounded reaction")
-        return {"reaction": reaction.strip(), **{key: raw.get(key) is True for key in ("like", "favorite", "follow")}}
+        decisions = {key: raw.get(key) for key in ("like", "favorite", "follow")}
+        if any(type(value) is not bool for value in decisions.values()):
+            raise TaskError("video_watch_reaction_invalid", "the role must decide each Watch action")
+        return {"reaction": reaction.strip(), **decisions}
 
     def available_provider(self, purpose="life"):
         registry = activity_provider_registry(self.controller.context)

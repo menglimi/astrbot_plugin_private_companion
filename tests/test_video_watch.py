@@ -157,13 +157,23 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             watches = self.app.role_life.activities_for_role(self.life_manager.owner)
             self.assertIn(f"看完了《{expected}》第 {page} P", [watch.description for watch in watches])
 
-    async def test_unsuccessful_reaction_can_be_retried_and_only_true_authorizes_an_action(self):
-        self.chat.side_effect = [NS(completion_text='{"reaction": "  ", "like": true}'),
-                                 NS(completion_text='{"reaction": "更喜欢收尾。", "like": "true", "follow": 1}')]
-        with self.assertRaises(TaskError):
-            await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
-        self.assertEqual(await self.api.react(NOTES, META, unified_msg_origin=ORIGIN),
-                         {"reaction": "更喜欢收尾。", "like": False, "favorite": False, "follow": False})
+    async def test_only_a_complete_verdict_records_a_watch_and_reaches_memory(self):
+        bridge = RecordingBridge()
+        malformed = [
+            {**VERDICT, "reaction": "  "},
+            {"reaction": "OK", "like": True},
+            {**VERDICT, "like": "true", "follow": 1},
+        ]
+        self.chat.side_effect = [NS(completion_text=json.dumps(reply)) for reply in [*malformed, VERDICT]]
+        with patch.object(self.native, "get_all_stars", return_value=[FakeStar(FakeModule(bridge))], create=True):
+            for reply in malformed:
+                with self.subTest(reply=reply), self.assertRaises(TaskError) as raised:
+                    await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
+                self.assertEqual(raised.exception.code, "video_watch_reaction_invalid")
+                self.assertEqual(self.app.role_life.activities_for_role(self.life_manager.owner), ())
+                self.assertEqual(bridge.calls, [])
+            self.assertEqual(await self.api.react(NOTES, META, unified_msg_origin=ORIGIN), VERDICT)
+            self.assertIn(VERDICT["reaction"], bridge.only("record_persona_life")["content"])
 
     async def test_invalid_or_timed_out_model_response_leaves_watch_unrecorded(self):
         cases = (
