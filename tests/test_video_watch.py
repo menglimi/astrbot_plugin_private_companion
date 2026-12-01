@@ -13,6 +13,7 @@ from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
 from astrbot_host.management_identity import dashboard_operator
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import RoleOwnerRef
+from companion_v2.memory.activity_receipts import RoleReceiptReader
 from companion_v2.role_work.life.management import RoleLifeManagement
 from companion_v2.role_work.models import RoleActivityState
 from companion_v2.role_profile.configuration import GROUP, OWNER, target_for
@@ -36,11 +37,35 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.app = await self.start_host()
         session = self.controller.session
         self.context, _ = await session.synchronize(session.settings.target("first"))
+        self.life_manager = RoleLifeManagement(self.app, self.context)
+        self.operator = dashboard_operator(self.controller.runtime, "admin", at=self.clock.now())
+        self.configure_life(True)
         self.api = UnifiedCompanionExtensionAPI(self.controller)
         self.chat = AsyncMock(return_value=NS(completion_text=json.dumps(VERDICT, ensure_ascii=False)))
         provider_patch = patch.object(self.native.provider, "text_chat", self.chat)
         provider_patch.start()
         self.addCleanup(provider_patch.stop)
+
+    def configure_life(self, enabled):
+        status = self.life_manager.status(self.operator)
+        self.life_manager.configure(self.operator, {"changes": {"enabled": enabled},
+            "edit_token": status["edit_token"], "operation_key": f"watch-life-{enabled}"})
+
+    async def test_revoking_role_life_while_model_runs_prevents_recording_and_push(self):
+        async def revoke(**kwargs):
+            self.configure_life(False)
+            return NS(completion_text=json.dumps(VERDICT))
+
+        self.chat.side_effect = revoke
+        bridge = RecordingBridge()
+        with patch.object(self.native, "get_all_stars", return_value=[FakeStar(FakeModule(bridge))], create=True):
+            with self.assertRaises(TaskError):
+                await self.api.react(NOTES, META)
+            with self.assertRaises(TaskError):
+                await self.api.react(NOTES, META)
+        self.chat.assert_awaited_once()
+        self.assertEqual(bridge.calls, [])
+        self.assertEqual(self.app.role_life.activities_for_role(self.life_manager.owner), ())
 
     async def test_reaction_uses_selected_role_voice_and_neutral_video_material(self):
         at = self.clock.now()
@@ -79,6 +104,14 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             dashboard_operator(self.controller.runtime, "admin", at=self.clock.now()))
         watch, = [row for row in history["activities"] if row["kind"] == "video_watch"]
         self.assertEqual(watch["reflection"], VERDICT["reaction"])
+        receipt = RoleReceiptReader(self.app.life_context).read(self.context, "activity",
+            watch["activity_id"] + ":completed", self.clock.now())
+        self.assertIn("观看后的主观感想：" + VERDICT["reaction"], receipt.text)
+        self.assertNotIn("进度说明", receipt.text)
+        candidates = self.app.life_context.candidates(self.context, self.clock.now())
+        material = next(item for variant in candidates.variants for item in variant
+                        if item.reference.get("activity_id") == watch["activity_id"])
+        self.assertEqual(json.loads(material.payload)["subjective_reflection"], VERDICT["reaction"])
 
     async def test_queued_report_cannot_move_to_a_new_persona_while_waiting_for_the_model(self):
         entered, release = asyncio.Event(), asyncio.Event()
@@ -116,9 +149,14 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
     async def test_memory_companion_receives_one_bot_self_experience_after_completion(self):
         bridge = RecordingBridge(fail=("record_persona_life",))
         with patch.object(self.native, "get_all_stars", return_value=[FakeStar(FakeModule(bridge))], create=True):
-            for _ in range(2):
-                self.assertEqual(await self.api.react(NOTES, META), VERDICT)
-        record = bridge.only("record_persona_life")
+            self.assertEqual(await self.api.react(NOTES, META), VERDICT)
+            first = bridge.only("record_persona_life")
+        recovered = RecordingBridge()
+        with patch.object(self.native, "get_all_stars", return_value=[FakeStar(FakeModule(recovered))], create=True):
+            self.assertEqual(await self.api.react(NOTES, META), VERDICT)
+        record = recovered.only("record_persona_life")
+        self.assertEqual(record, first)
+        self.chat.assert_awaited_once()
         self.assertIn(META["title"], record["content"])
         self.assertIn(VERDICT["reaction"], record["content"])
         self.assertNotIn(NOTES, record["content"])

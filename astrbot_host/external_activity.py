@@ -83,8 +83,7 @@ class ExternalActivityHost:
         return session, session.application.life_runtime.external_routine()
 
     async def _verify_watch_role(self, session, routine, context):
-        if routine.guard:
-            await routine.guard(context.scope, context.role_binding, routine.instruction)
+        await routine.preflight()
         if self._watch_role() != (session, routine) or not routine.context.same_window(context):
             raise TaskError("external_activity_role_changed", "the Watch's original role is no longer current")
 
@@ -102,36 +101,43 @@ class ExternalActivityHost:
             request_id = f"{bvid}:p{page}"
             activity_id = "video-watch-" + digest([routine.owner, request_id])
             try:
-                return app.role_life.activity(activity_id, owner=routine.owner).reply()
+                completed = app.role_life.activity(activity_id, owner=routine.owner)
+            except KeyError:
+                reply = await self._generate_reaction(session, routine, watch_notes, meta)
+                await self._verify_watch_role(session, routine, context)
+                completed = self._seal_watch(app, routine.owner, context, activity_id, request_id, meta, reply)
+                app.notify()
+        # An explicit re-report can repair a missed push. Preserve the original window
+        # and memory ID even if another window of this role also reports this Watch.
+        if completed.scope == context.scope and completed.work.context_key == context.key:
+            await push_memory(app.memory_push, MemoryPushRecord(
+                memory_id=push_memory_id(PUSH_PERSONA_LIFE, "video_watch", activity_id),
+                content=f"{completed.description}。观看后的感想：{completed.subjective_reflection}",
+                kind=PUSH_PERSONA_LIFE, session_id="private_companion_v2:video_watch",
+                context=context, visibility="bot_self", occurred_at=completed.updated_at.isoformat(),
+                tags=("video_watch", PUSH_PERSONA_LIFE),
+                metadata=(("event_type", "video_watch"), ("bvid", bvid), ("page", page)),
+            ))
+        return completed.reply()
+
+    @staticmethod
+    def _seal_watch(app, owner, context, activity_id, request_id, meta, reply):
+        # Another facade may have finished the same report during generation.
+        with app.runtime.transaction():
+            try:
+                return app.role_life.activity(activity_id, owner=owner)
             except KeyError:
                 pass
-            reply = await self._generate_reaction(session, routine, watch_notes, meta)
-            await self._verify_watch_role(session, routine, context)
             at = app.now()
-            # Another facade may have sealed the same report while the model was answering.
-            with app.runtime.transaction():
-                try:
-                    return app.role_life.activity(activity_id, owner=routine.owner).reply()
-                except KeyError:
-                    pass
-                activity = VideoWatchActivity(activity_id, routine.owner.persona_id, context.scope,
-                    at, RoleActivityState.ACTIVE, description=f"看完了《{meta.get('title') or bvid}》第 {page} P",
-                    work=RoleWorkSpec("video_watch", context.key, request_id),
-                    like=reply["like"], favorite=reply["favorite"], follow=reply["follow"])
-                app.role_life.add_activity(activity)
-                completed = app.role_life.transition_activity(activity_id, owner=routine.owner, expected_revision=1,
-                    state=RoleActivityState.COMPLETED, operation_id=activity_id + ":completed",
-                    checkpoint=reply["reaction"], observed_at=at)
-            app.notify()
-        await push_memory(app.memory_push, MemoryPushRecord(
-            memory_id=push_memory_id(PUSH_PERSONA_LIFE, "video_watch", activity_id),
-            content=f"{completed.description}。观看后的感想：{completed.checkpoint}",
-            kind=PUSH_PERSONA_LIFE, session_id="private_companion_v2:video_watch",
-            context=context, visibility="bot_self", occurred_at=completed.updated_at.isoformat(),
-            tags=("video_watch", PUSH_PERSONA_LIFE),
-            metadata=(("event_type", "video_watch"), ("bvid", bvid), ("page", page)),
-        ))
-        return reply
+            label = meta.get("title") or meta["bvid"]
+            activity = VideoWatchActivity(activity_id, owner.persona_id, context.scope,
+                at, RoleActivityState.ACTIVE, description=f"看完了《{label}》第 {meta['page']} P",
+                work=RoleWorkSpec("video_watch", context.key, request_id),
+                like=reply["like"], favorite=reply["favorite"], follow=reply["follow"])
+            app.role_life.add_activity(activity)
+            return app.role_life.transition_activity(activity_id, owner=owner, expected_revision=1,
+                state=RoleActivityState.COMPLETED, operation_id=activity_id + ":completed",
+                checkpoint=reply["reaction"], observed_at=at)
 
     async def _generate_reaction(self, session, routine, watch_notes, video_meta):
         from .persona_workshop_api import _session_provider_id
