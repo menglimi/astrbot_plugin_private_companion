@@ -156,6 +156,20 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.api.react(NOTES, META, unified_msg_origin=ORIGIN),
                          {"reaction": "更喜欢收尾。", "like": False, "favorite": False, "follow": False})
 
+    async def test_invalid_or_timed_out_model_response_leaves_watch_unrecorded(self):
+        cases = (
+            (NS(completion_text="plain text"), "video_watch_reaction_invalid"),
+            (NS(role="tool", completion_text=json.dumps(VERDICT)), "video_watch_reaction_invalid"),
+            (NS(tools_call_name=["tool"], completion_text=json.dumps(VERDICT)), "video_watch_reaction_invalid"),
+            (asyncio.TimeoutError(), "external_activity_model_timeout"),
+        )
+        self.chat.side_effect = [result for result, _ in cases]
+        for _, code in cases:
+            with self.subTest(code=code), self.assertRaises(TaskError) as raised:
+                await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
+            self.assertEqual(raised.exception.code, code)
+        self.assertEqual(self.app.role_life.activities_for_role(self.life_manager.owner), ())
+
     async def test_memory_companion_receives_one_bot_self_experience_after_completion(self):
         bridge = RecordingBridge(fail=("record_persona_life",))
         with patch.object(self.native, "get_all_stars", return_value=[FakeStar(FakeModule(bridge))], create=True):
