@@ -14,8 +14,8 @@ from uuid import uuid4
 
 from companion_v2.adapters.astrbot.native import (
     HostPersona, NativePrivateBridge, bounded_native_lookup, event_account_id, event_peer_id,
-    native_client_connected, persona_instruction, platform_client_matches, supported_platform_name,
-    event_session_id, event_native_client,
+    native_client_connected, persona_instruction, platform_client_matches, safe_platform_client,
+    supported_platform_name, event_session_id, event_native_client,
 )
 from companion_v2.adapters.astrbot.connections import NativeAccountConnections
 from companion_v2.adapters.astrbot.group import group_event_route
@@ -269,7 +269,8 @@ class AstrBotMultiController:
             for platform_id, (platform, client) in platforms.items():
                 try:
                     current = self.context.get_platform_inst(platform_id)
-                    if current is not platform or current.get_client() is not client:
+                    current_client, _ = safe_platform_client(current)
+                    if current is not platform or current_client is not client:
                         return False
                 except Exception:
                     return False
@@ -318,8 +319,8 @@ class AstrBotMultiController:
                 current = self.context.get_platform_inst(account.platform_id)
                 if current is None:
                     continue
-                client = current.get_client()
-                if client is not None and native_client_connected(current, account.self_id, client):
+                client, has_getter = safe_platform_client(current)
+                if (client is not None or not has_getter) and native_client_connected(current, account.self_id, client):
                     return True
             except Exception:
                 continue
@@ -339,7 +340,8 @@ class AstrBotMultiController:
             for platform_id, (platform, client) in platforms.items():
                 try:
                     current = self.context.get_platform_inst(platform_id)
-                    if current is not platform or current.get_client() is not client:
+                    current_client, _ = safe_platform_client(current)
+                    if current is not platform or current_client is not client:
                         return False
                 except Exception:
                     return False
@@ -886,12 +888,20 @@ class AstrBotMultiController:
                 if allow_unavailable_accounts:
                     continue
                 platform = self.context.get_platform_inst(account.platform_id)
-                logger.warning("[CompanionV2] 账号校验未通过 platform=%r account=%r client_present=%s code=%s",
-                               account.platform_id, account.self_id,
-                               platform is not None and platform.get_client() is not None, error.code)
-                raise TaskError("host_account_unavailable",
-                    f"配置的 Bot 账号 {account.platform_id}:{account.self_id} 当前未连接 AstrBot；"
-                    "请确认这个账号已登录，再重试初始化。") from error
+                client, has_client_getter = safe_platform_client(platform)
+                logger.warning(
+                    "[CompanionV2] 账号校验未通过 platform=%r account=%r client_present=%s client_getter=%s code=%s",
+                    account.platform_id, account.self_id,
+                    client is not None, has_client_getter, error.code,
+                )
+                hint = (
+                    f"配置的 Bot 账号 {account.platform_id}:{account.self_id} 所在适配器未提供标准 get_client() 连接接口或尚未就绪；"
+                    "请确认该平台适配器已启动在线，再重试初始化。"
+                    if platform is not None and not has_client_getter
+                    else f"配置的 Bot 账号 {account.platform_id}:{account.self_id} 当前未连接 AstrBot；"
+                    "请确认这个账号已登录，再重试初始化。"
+                )
+                raise TaskError("host_account_unavailable", hint) from error
             available.add((account.platform_id, account.self_id))
         for target in (settings.all_targets if include_conversations else ()):
             if (target.platform_id, target.account_id) not in available:
@@ -1582,7 +1592,8 @@ class AstrBotMultiController:
                     manifest, _ = await self._probe(include_conversations=False, include_window_personas=False)
                     for platform_id, (platform, client) in previous_session.native_bridge_pairs[0].items():
                         current = self.context.get_platform_inst(platform_id)
-                        if current is platform and current.get_client() is client:
+                        current_client, _ = safe_platform_client(current)
+                        if current is platform and current_client is client:
                             continue
                         for account in self.settings.accounts:
                             if account.platform_id != platform_id:
@@ -1693,7 +1704,8 @@ class AstrBotMultiController:
                 route = group_event_route(event)
                 target = self.settings.group_target(route.platform_id, route.account_id, route.group_id)
                 platform = self.context.get_platform_inst(meta.id)
-                if (target is None or platform is None or platform.get_client() is not event_native_client(platform, event)
+                platform_client, _ = safe_platform_client(platform)
+                if (target is None or platform is None or platform_client is not event_native_client(platform, event)
                         or (connected and not native_client_connected(
                             platform, route.account_id, event_native_client(platform, event)))):
                     return None
