@@ -54,6 +54,21 @@ async def terminate(self):
 
 完整字段、回调返回值、选择优先级和失败语义见[外部记忆 Provider 接口](external-memory-provider.md)。
 
+## 实验接口：记录 B 站分 P 观看
+
+`await extension_api.react(watch_notes, video_meta)` 由 B 站扩展在看完整个分 P 后调用。这个接口仍在试用，暂不在版本兼容承诺范围内。
+
+`watch_notes` 是第三方视频的客观观看笔记。`video_meta` 包含 BV 号 `bvid`、从 1 开始的分 P 号 `page`、标题 `title`、作者 `uploader` 和 `uploader_mid`、以秒计的 `duration`、标签列表 `tags`、视频页 `url` 和来源 `source`（`browse` 或 `chat`）。
+
+```python
+reply = await api.react(watch_notes, video_meta)
+# {"reaction": "我想把最后那段雨声留给下个晴天。", "like": True, "favorite": True, "follow": False}
+```
+
+陪伴插件用当前角色的档案写第一人称感想，三个布尔值分别表示她是否想点赞、收藏和关注作者。B 站扩展负责执行。每个角色按 BV 号和分 P 号记录一次已完成的 `video_watch`，重复上报返回原感想和决定。角色感想作为自己的生活事件经 `persona_life` 推送给已接入的记忆插件。
+
+该调用没有指定角色的参数，需要正在运行的宿主能从已绑定的私聊中确定唯一的角色归属（安装、机器人、角色）。角色归属不明确或模型无法给出感想时，调用方可保留客观观看笔记并跳过账号操作。
+
 ## 数据与身份
 
 - 读取请求包含 `context.scope`、`context.role`、`role_binding_revision`、`context.user`、`principal` 与 `audience`。把这些字段作为归属边界使用，不能仅凭昵称、查询文本或单个平台用户 ID 合并数据。

@@ -6,7 +6,7 @@ import json
 from companion_v2.foundation.refs import AssetRef, RoleOwnerRef, ScopeRef, SourceRef, VersionRef
 
 from .models import (RoleActivity, RoleActivityState, RoleArtifact, RoleArtifactJournalMeaning,
-                     RoleArtifactKind, RoleReadingReceipt, RoleSleepReceipt)
+                     RoleArtifactKind, RoleReadingReceipt, RoleSleepReceipt, VideoWatchActivity)
 from .work_models import RoleWorkSpec
 
 
@@ -30,7 +30,8 @@ def activity_from_json(payload: str) -> RoleActivity:
     if sleep is not None:
         sleep = RoleSleepReceipt(**{**sleep,
             "wake_until": datetime.fromisoformat(sleep["wake_until"]) if sleep.get("wake_until") else None})
-    return RoleActivity(**{**data, "scope": ScopeRef.restore(data["scope"]),
+    activity_type = VideoWatchActivity if work and work.kind == "video_watch" else RoleActivity
+    return activity_type(**{**data, "scope": ScopeRef.restore(data["scope"]),
         "state": RoleActivityState(data["state"]), "started_at": datetime.fromisoformat(data["started_at"]),
         "updated_at": datetime.fromisoformat(data["updated_at"]) if data.get("updated_at") else None,
         "reading": reading, "work": work, "sleep": sleep})

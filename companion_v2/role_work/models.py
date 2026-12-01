@@ -148,10 +148,30 @@ class RoleActivity:
             raise ReferenceValidationError("sleep receipt must belong to a sleep activity")
 
     @property
+    def subjective_reflection(self):
+        return self.reading.reflection if self.reading is not None else None
+
+    @property
     def owner(self) -> RoleOwnerRef:
         if self.scope.bot_id is None:
             raise ReferenceValidationError("role activity requires a resolved bot owner")
         return RoleOwnerRef(self.scope.installation_id, self.scope.bot_id, self.role_id)
+
+
+@dataclass(frozen=True)
+class VideoWatchActivity(RoleActivity):
+    """Keep her decision with the Watch so that a report can replay the original answer."""
+
+    like: bool = False
+    favorite: bool = False
+    follow: bool = False
+
+    @property
+    def subjective_reflection(self):
+        return self.checkpoint if self.state is RoleActivityState.COMPLETED else None
+
+    def reply(self):
+        return {"reaction": self.subjective_reflection, "like": self.like, "favorite": self.favorite, "follow": self.follow}
 
 
 @dataclass(frozen=True)

@@ -18,7 +18,7 @@ class RoleWorkSpec:
     due_at: datetime | None = None
 
     def __post_init__(self):
-        if self.kind not in ("reading", "sleep"):
+        if self.kind not in ("reading", "sleep", "external", "video_watch"):
             raise ValueError("unknown role execution kind")
         for value in (self.context_key, self.request_id):
             if not isinstance(value, str) or not value.strip() or len(value) > 256:
@@ -29,7 +29,9 @@ class RoleWorkSpec:
                     or not 0 <= self.start_offset < self.end_offset):
                 raise ValueError("reading execution must identify an original text span")
         elif (self.source is not None or self.content_hash is not None or self.start_offset is not None
-              or self.end_offset is not None or self.due_at is None):
-            raise ValueError("sleep execution needs an explicit wake time")
+              or self.end_offset is not None):
+            raise ValueError("only reading execution can identify a text span")
+        if (self.kind == "sleep") != (self.due_at is not None):
+            raise ValueError("only sleep execution requires a wake time")
         if self.due_at is not None:
             object.__setattr__(self, "due_at", normalize_utc(self.due_at, field="planned wake time"))

@@ -1,0 +1,140 @@
+"""The Bilibili Companion's two-argument Watch report against a running private host."""
+
+import asyncio
+import json
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from tests.multi_host_support import MultiFixture, multi_config
+from tests.test_memory_linkage import FakeModule, FakeStar, RecordingBridge
+from tests.test_qzone_life_publish import _patch_role_config
+from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
+from astrbot_host.management_identity import dashboard_operator
+from companion_v2.execution.models import TaskError
+from companion_v2.foundation.refs import RoleOwnerRef
+from companion_v2.role_work.life.management import RoleLifeManagement
+from companion_v2.role_work.models import RoleActivityState
+from companion_v2.role_profile.configuration import GROUP, OWNER, target_for
+
+
+META = {"bvid": "BV1xx411c7mD", "page": 2, "title": "雨声采样", "uploader": "小溪",
+        "uploader_mid": 123, "duration": 86, "tags": ["音乐"], "source": "chat",
+        "url": "https://www.bilibili.com/video/BV1xx411c7mD?p=2"}
+NOTES = "最后八秒只剩雨声。"
+VERDICT = {"reaction": "我想把最后那段雨声留给下个晴天。", "like": True, "favorite": True, "follow": False}
+
+
+class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
+    def make_controller(self, config=None):
+        config = multi_config()
+        config["multi_host"]["targets"] = config["multi_host"]["targets"][:1]
+        config["multi_host"]["personas"] = config["multi_host"]["personas"][:2]
+        return super().make_controller(config)
+
+    async def asyncSetUp(self):
+        self.app = await self.start_host()
+        session = self.controller.session
+        self.context, _ = await session.synchronize(session.settings.target("first"))
+        self.api = UnifiedCompanionExtensionAPI(self.controller)
+        self.chat = AsyncMock(return_value=NS(completion_text=json.dumps(VERDICT, ensure_ascii=False)))
+        provider_patch = patch.object(self.native.provider, "text_chat", self.chat)
+        provider_patch.start()
+        self.addCleanup(provider_patch.stop)
+
+    async def test_reaction_uses_selected_role_voice_and_neutral_video_material(self):
+        at = self.clock.now()
+        _patch_role_config(self.app, dashboard_operator(self.controller.runtime, "admin", at=at),
+            target_for(self.context), GROUP, OWNER, {GROUP + ".speech_style": "用声音的细节讲心情"},
+            at=at, key="watch-voice")
+        reply = await self.api.react(NOTES, META)
+        self.assertEqual(reply, VERDICT)
+        sent = self.chat.await_args.kwargs
+        self.assertIn("用声音的细节讲心情", sent["system_prompt"])
+        for value in (NOTES, META["title"], META["uploader"]):
+            self.assertIn(value, sent["prompt"])
+            self.assertNotIn(value, sent["system_prompt"])
+
+    async def test_reports_for_one_part_replay_one_completed_watch_and_its_verdict(self):
+        concurrent = await asyncio.gather(self.api.react(NOTES, META), self.api.react(NOTES, META))
+        self.assertEqual(concurrent, [VERDICT, VERDICT])
+        reopened = UnifiedCompanionExtensionAPI(self.controller)
+        replay = await reopened.react("另一份笔记", {**META, "source": "browse"})
+        self.assertEqual(replay, VERDICT)
+        self.chat.assert_awaited_once()
+        await reopened.react(NOTES, {**META, "page": 3})
+        owner = RoleOwnerRef(self.context.scope.installation_id, self.context.scope.bot_id,
+                             self.context.role_binding.role.subject_id)
+        watches = self.app.role_life.activities_for_role(owner, state=RoleActivityState.COMPLETED)
+        self.assertEqual(len(watches), 2)
+        for activity in watches:
+            self.assertEqual(activity.work.kind, "video_watch")
+            self.assertEqual(activity.scope, self.context.scope)
+            self.assertEqual(activity.checkpoint, VERDICT["reaction"])
+            self.assertIn(META["title"], activity.description)
+
+    async def test_role_life_history_shows_the_watch_reaction_as_her_reflection(self):
+        await self.api.react(NOTES, META)
+        history = RoleLifeManagement(self.app, self.context).status(
+            dashboard_operator(self.controller.runtime, "admin", at=self.clock.now()))
+        watch, = [row for row in history["activities"] if row["kind"] == "video_watch"]
+        self.assertEqual(watch["reflection"], VERDICT["reaction"])
+
+    async def test_queued_report_cannot_move_to_a_new_persona_while_waiting_for_the_model(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(**kwargs):
+            entered.set()
+            await release.wait()
+            return NS(completion_text=json.dumps(VERDICT))
+
+        self.chat.side_effect = delayed
+        first = asyncio.create_task(self.api.react(NOTES, META))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        queued = asyncio.create_task(self.api.react(NOTES, {**META, "page": 3}))
+        await asyncio.sleep(0)
+        try:
+            self.window_personas["qq-main:FriendMessage:200"] = "second"
+            self.native.selections["qq-main"] = "second"
+            session = self.controller.session
+            context, instruction = await session.synchronize(session.settings.target("first"))
+            self.app.life_runtime.bind(context, instruction, guard=session.bridge.verify_role)
+        finally:
+            release.set()
+        outcomes = await asyncio.gather(first, queued, return_exceptions=True)
+        self.assertTrue(all(isinstance(result, TaskError) for result in outcomes), outcomes)
+        self.chat.assert_awaited_once()
+
+    async def test_unsuccessful_reaction_can_be_retried_and_only_true_authorizes_an_action(self):
+        self.chat.side_effect = [NS(completion_text='{"reaction": "  ", "like": true}'),
+                                 NS(completion_text='{"reaction": "更喜欢收尾。", "like": "true", "follow": 1}')]
+        with self.assertRaises(TaskError):
+            await self.api.react(NOTES, META)
+        self.assertEqual(await self.api.react(NOTES, META),
+                         {"reaction": "更喜欢收尾。", "like": False, "favorite": False, "follow": False})
+
+    async def test_memory_companion_receives_one_bot_self_experience_after_completion(self):
+        bridge = RecordingBridge(fail=("record_persona_life",))
+        with patch.object(self.native, "get_all_stars", return_value=[FakeStar(FakeModule(bridge))], create=True):
+            for _ in range(2):
+                self.assertEqual(await self.api.react(NOTES, META), VERDICT)
+        record = bridge.only("record_persona_life")
+        self.assertIn(META["title"], record["content"])
+        self.assertIn(VERDICT["reaction"], record["content"])
+        self.assertNotIn(NOTES, record["content"])
+        fields = record["kwargs"]
+        self.assertEqual(fields["visibility"], "bot_self")
+        self.assertEqual(fields["metadata"]["role_id"], self.context.role_binding.role.subject_id)
+        self.assertEqual(fields["metadata"]["event_type"], "video_watch")
+        self.assertNotIn("object", fields)
+
+
+class AmbiguousVideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_an_unaddressed_watch_cannot_select_between_two_role_owners(self):
+        await self.start_host()
+        api = UnifiedCompanionExtensionAPI(self.controller)
+        with patch.object(self.native.provider, "text_chat", new_callable=AsyncMock) as chat:
+            with self.assertRaises(TaskError) as error:
+                await api.react(NOTES, META)
+            self.assertEqual(error.exception.code, "external_activity_owner_unavailable")
+            chat.assert_not_awaited()
