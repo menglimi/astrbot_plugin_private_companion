@@ -115,6 +115,8 @@ class StateMaintenancePendingGuardTests(unittest.TestCase):
 
 class JapaneseMediaPromptExampleTests(unittest.TestCase):
     def test_japanese_translation_voice_and_reaction_example_restored_stably(self):
+        from astrbot_host.core_reply_reaction_delivery import inject_core_reaction_instruction
+
         policy = VoiceReplyPolicy(
             generation_mode="model_tag",
             language="ja",
@@ -126,21 +128,34 @@ class JapaneseMediaPromptExampleTests(unittest.TestCase):
             {
                 "prepared": {
                     "event_ref": "priv-1",
+                    "context": NS(),
                     "configured_voice_reply_policy": policy,
                     "voice_reply_policy": policy,
                 },
-                "_reaction_reply": {"capable": True, "enabled": False},
             },
         )
-        run = NS(messages=[Message(role="system", content="人设")])
-        finalize_core_reply_media_prompt(event, run)
-        content = run.messages[0].content
-        self.assertIn("<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>", content)
-        self.assertIn("<pc_reaction_expression>", content)
-        # Re-running with enabled=True produces identical system block (cache stability)
-        event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_reaction_reply"]["enabled"] = True
-        finalize_core_reply_media_prompt(event, run)
-        self.assertEqual(run.messages[0].content, content)
+        # Reaction disabled: system prompt stays clean without <pc_reaction_expression>
+        semantic_off = NS(reaction_capable=lambda _ctx: True, reaction_available=lambda _ctx, _t: False)
+        req_off = NS(system_prompt="人设")
+        inject_core_reaction_instruction(event, req_off, semantic_off, "turn-off")
+        note_off = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_turn_notes"]["reactions"]
+        self.assertNotIn("<pc_reaction_expression>", note_off)
+        run_off = NS(messages=[Message(role="system", content=req_off.system_prompt)])
+        finalize_core_reply_media_prompt(event, run_off)
+        sys_off = run_off.messages[0].content
+        self.assertNotIn("<pc_reaction_expression>", sys_off)
+
+        # Reaction enabled: combined Japanese <pc_tts> + <pc_reaction_expression> example rides per-turn note,
+        # while the system prompt stays byte-identical (zero KV-cache invalidation).
+        semantic_on = NS(reaction_capable=lambda _ctx: True, reaction_available=lambda _ctx, _t: True)
+        req_on = NS(system_prompt="人设")
+        inject_core_reaction_instruction(event, req_on, semantic_on, "turn-on")
+        note_on = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_turn_notes"]["reactions"]
+        self.assertIn("<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>", note_on)
+        self.assertIn("<pc_reaction_expression>", note_on)
+        run_on = NS(messages=[Message(role="system", content=req_on.system_prompt)])
+        finalize_core_reply_media_prompt(event, run_on)
+        self.assertEqual(run_on.messages[0].content, sys_off)
 
 
 class NativeTurnsInterruptOpenTests(unittest.TestCase):
