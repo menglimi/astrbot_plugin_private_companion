@@ -26,7 +26,9 @@ MODE_MODELS = {"local": "multilingual", "remote": "multilingual", "jev": "jev-la
                # Cloudflare's own decision model draws on the daily Workers AI
                # neuron allowance; third-party models such as typesafe/jev are
                # billed separately and need an override here.
-               "workers_ai": "@cf/cloudflare/clef"}
+               "workers_ai": "@cf/cloudflare/clef",
+               # AstrBot 4.29.4+ native Decision Provider (model managed by AstrBot).
+               "astrbot": ""}
 
 # The settings layer and the HTTP client give the same correction for an
 # address that belongs to another protocol, so operators see one instruction
@@ -52,6 +54,9 @@ DEFAULTS = {
     # Named apart from the historical `model` key, which older settings files
     # carried without any effect; adopting it would silently retarget a server.
     "remote_model": "",
+    # Optional AstrBot 4.29.4+ native Decision Provider ID when mode == "astrbot"
+    # (empty string = follow AstrBot's default enabled Decision Provider).
+    "astrbot_provider_id": "",
     # Optional per-request proxy for Laya's remote transports. It stays separate
     # from AstrBot's process-wide proxy settings, which other plugins also use.
     "proxy": "",
@@ -242,10 +247,11 @@ class LayaSettingsStore:
                                     "mode 必须是 " + "、".join(MODE_MODELS))
         if values.get("request_format", "native") not in {"native", "cloudflare"}:
             raise LayaSettingsError("laya_config_invalid", "request_format 必须是 native 或 cloudflare")
-        for key in ("endpoint", "api_key", "local_model_path", "remote_model"):
-            limit = 256 if key == "remote_model" else 4096
+        for key in ("endpoint", "api_key", "local_model_path", "remote_model", "astrbot_provider_id"):
+            limit = 256 if key in {"remote_model", "astrbot_provider_id"} else 4096
             if type(values[key]) is not str or len(values[key]) > limit:
                 raise LayaSettingsError("laya_config_invalid", f"{key} 配置无效")
+        values["astrbot_provider_id"] = values["astrbot_provider_id"].strip()
         # An empty address is valid and means "no proxy": the Laya client then
         # falls back to a direct connection, exactly like leaving it unset.
         proxy = values["proxy"]
@@ -299,6 +305,7 @@ class LayaSettingsStore:
             "local_model_path": values["local_model_path"],
             "endpoint": values["endpoint"],
             "remote_model": values["remote_model"],
+            "astrbot_provider_id": values.get("astrbot_provider_id", ""),
             "default_model": values["remote_model"] or MODE_MODELS[values["mode"]],
             "api_key_set": bool(values["api_key"]),
             # The page prefills the saved address so the operator can see whether

@@ -248,7 +248,7 @@ def _onnx_readiness(config, *, onnx_classifier=None) -> dict:
     return {"ready": True, "reason": "ready"}
 
 
-def _laya_readiness(data_root) -> dict:
+def _laya_readiness(data_root, *, context=None) -> dict:
     if data_root is None:
         return {"ready": False, "mode": "", "model": "", "reason": "config_unreadable"}
     try:
@@ -273,14 +273,35 @@ def _laya_readiness(data_root) -> dict:
         if not info.get("model_cache_ready"):
             return {"ready": False, "mode": mode, "model": model, "reason": "model_missing"}
         return {"ready": True, "mode": mode, "model": model, "reason": "ready"}
+    if mode == "astrbot":
+        if context is not None:
+            try:
+                from .laya_client import astrbot_decision_catalog
+                catalog = astrbot_decision_catalog(context)
+                if not catalog.get("supported"):
+                    return {"ready": False, "mode": mode, "model": model, "reason": "astrbot_decision_unsupported"}
+                selected = str(info.get("astrbot_provider_id") or "").strip()
+                providers = catalog.get("providers") or []
+                if not providers:
+                    return {"ready": False, "mode": mode, "model": model, "reason": "astrbot_provider_missing"}
+                if selected and not any(item.get("id") == selected for item in providers):
+                    return {"ready": False, "mode": mode, "model": model, "reason": "astrbot_provider_missing"}
+                matched = next(
+                    (item for item in providers if item.get("id") == (selected or catalog.get("default_provider_id"))),
+                    providers[0],
+                )
+                return {"ready": True, "mode": mode, "model": str(matched.get("model") or model), "reason": "ready"}
+            except Exception:
+                return {"ready": False, "mode": mode, "model": model, "reason": "astrbot_decision_unsupported"}
+        return {"ready": True, "mode": mode, "model": str(info.get("astrbot_provider_id") or model), "reason": "ready"}
     if not str(info.get("endpoint") or "").strip():
         return {"ready": False, "mode": mode, "model": model, "reason": "endpoint_missing"}
     return {"ready": True, "mode": mode, "model": model, "reason": "ready"}
 
 
-def semantic_debounce_status(config, *, data_root=None, onnx_classifier=None) -> dict:
+def semantic_debounce_status(config, *, data_root=None, onnx_classifier=None, context=None) -> dict:
     """Return secret-free, URL-free readiness metadata for ONNX and Laya debounce backends."""
     return {
         "onnx": _onnx_readiness(config, onnx_classifier=onnx_classifier),
-        "laya": _laya_readiness(data_root),
+        "laya": _laya_readiness(data_root, context=context),
     }

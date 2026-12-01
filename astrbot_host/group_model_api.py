@@ -16,7 +16,7 @@ from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from companion_v2.model_gateway.management import ModelManagement
 
 from .group_settings import GroupTarget
-from .laya_client import LayaDecisionClient
+from .laya_client import LayaDecisionClient, astrbot_decision_catalog
 from .management_identity import dashboard_operator
 from .model_api import (
     PREFIX as MODEL_PREFIX,
@@ -64,7 +64,8 @@ class GroupModelWebAPI:
         origin_key = getattr(context, "key", None) or scope_key
         return LayaDecisionService(LayaSettingsStore(Path(self.controller.data_root)),
                                    runtime=runtime, origin_key=origin_key, scope=scope,
-                                   client_factory=LayaDecisionClient)
+                                   client_factory=LayaDecisionClient,
+                                   astrbot_context=getattr(self.controller, "context", None))
 
     @staticmethod
     def _laya_failure(error):
@@ -90,7 +91,9 @@ class GroupModelWebAPI:
         try:
             async with self.controller._control_lock:
                 _operator, manager = await self._laya_authorized()
-                return outcome_response(Outcome.success(self._laya_service(manager).status()))
+                payload = self._laya_service(manager).status()
+                payload.setdefault("astrbot_decision", astrbot_decision_catalog(getattr(self.controller, "context", None)))
+                return outcome_response(Outcome.success(payload))
         except (TaskError, LayaSettingsError, OSError, ValueError) as error:
             return self._laya_failure(error)
 
@@ -103,7 +106,9 @@ class GroupModelWebAPI:
                 _operator, manager = await self._laya_authorized()
                 service = self._laya_service(manager)
                 service.save(data["revision"], data["changes"])
-                return outcome_response(Outcome.success(service.status()))
+                payload = service.status()
+                payload.setdefault("astrbot_decision", astrbot_decision_catalog(getattr(self.controller, "context", None)))
+                return outcome_response(Outcome.success(payload))
         except (TaskError, LayaSettingsError, ValueError, TypeError, KeyError, UnicodeError,
                 RecursionError, OverflowError) as error:
             return self._laya_failure(error)

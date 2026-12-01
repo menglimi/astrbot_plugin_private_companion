@@ -562,7 +562,8 @@ class AstrBotStagingController:
         from .laya_client import LayaDecisionClient
         def laya_for_context(context):
             return LayaDecisionService(LayaSettingsStore(self.data_root),
-                runtime=self.session.application.runtime, origin_key=context.key, client_factory=LayaDecisionClient)
+                runtime=self.session.application.runtime, origin_key=context.key,
+                client_factory=LayaDecisionClient, astrbot_context=self.context)
 
         self.session.application.attach_laya_decision(laya_for_context)
         return self.session
