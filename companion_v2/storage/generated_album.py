@@ -17,6 +17,7 @@ import re
 import tempfile
 from threading import Lock
 
+from .fs_paths import atomic_write_bytes, path_stat
 from .image_payloads import image_extension
 
 
@@ -200,22 +201,16 @@ def materialize_album_image(
         raise ValueError("album image target escapes album directory")
     if target.is_symlink():
         raise ValueError("album image target cannot be a symlink")
-    if target.exists():
+    if path_stat(target) is not None:
         return False
 
-    handle, temporary = tempfile.mkstemp(prefix=".album-", suffix=".tmp", dir=base)
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if target.exists() or target.is_symlink():
-            return False
-        os.replace(temporary, target)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-    return True
+    return atomic_write_bytes(
+        target,
+        content,
+        prefix=".album-",
+        suffix=".tmp",
+        skip_if_same_size=False,
+    )
 
 
 def sync_generated_album_folder(
