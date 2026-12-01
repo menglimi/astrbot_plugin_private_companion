@@ -487,6 +487,13 @@ def resolve_platform(config):
     return "openai"
 
 
+def _prompt_with_exclusions(prompt, negative_prompt):
+    negative = str(negative_prompt or "").strip()
+    if not negative:
+        return prompt
+    return prompt.rstrip() + "\nAvoid: " + negative
+
+
 _REFERENCE_ROLE_INSTRUCTIONS = {
     "identity": "character identity and fixed appearance only",
     "outfit": "clothing and outfit reference only",
@@ -603,8 +610,9 @@ class OnlineImageBackend:
             accepted = accepted_request_fields(platform, config.get("model", ""),
                                                quality=config.get("quality", ""),
                                                response_format=config.get("response_format", ""))
-            request_prompt = (_prompt_with_reference_roles(invocation.prompt, references)
-                              if invocation.operation == "edit" else invocation.prompt)
+            prompt_with_exclusions = _prompt_with_exclusions(invocation.prompt, invocation.negative_prompt)
+            request_prompt = (_prompt_with_reference_roles(prompt_with_exclusions, references)
+                              if invocation.operation == "edit" else prompt_with_exclusions)
             body = {"model": config["model"], "prompt": request_prompt, "n": 1}
             if platform == XAI_PLATFORM:
                 # Grok Imagine rejects OpenAI's ``size`` field.  Generation takes a
@@ -629,7 +637,7 @@ class OnlineImageBackend:
                 else:
                     divisor = math.gcd(config["width"], config["height"])
                     ratio = config.get("ratio") or f"{config['width'] // divisor}:{config['height'] // divisor}"
-                body = {"model": config["model"], "prompt": invocation.prompt,
+                body = {"model": config["model"], "prompt": prompt_with_exclusions,
                         "n": 1, "aspect_ratio": ratio,
                         "response_format": "base64"}
             elif accepted["quality"]:
@@ -682,6 +690,18 @@ class OnlineImageBackend:
                     else:
                         body["images"] = [{"file_id": file_id} for file_id in uploaded]
                 await checked(before_dispatch)
+                from ..image_prompt_capture import write_submission
+                if platform == "bailian":
+                    final_prompts = {key: body["input"].get(key) for key in ("messages", "negative_prompt")
+                                     if key in body.get("input", {})}
+                    parameters = dict(body.get("parameters", {}))
+                else:
+                    final_prompts = {"prompt": body.get("prompt", "")}
+                    parameters = {key: body[key] for key in
+                                  ("size", "quality", "aspect_ratio", "resolution", "n") if key in body}
+                write_submission("online:" + platform, final_prompts, model=config.get("model", ""),
+                                 parameters=parameters, reference_roles=[ref.role for ref in references],
+                                 boundary="http_request_body")
                 request_started = True
                 async with session.post(url, headers=headers, allow_redirects=False, **kwargs) as response:
                     if response.status >= 300:

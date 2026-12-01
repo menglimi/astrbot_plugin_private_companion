@@ -47,6 +47,7 @@ window.CompanionOutputPage=(()=>{
     nai_generation_interrupted:"NAI 调用已中断，结果未知，未重复生成",
     nai_output_unavailable:"NAI 返回的图片暂不可读取"};
   let root=null,abort=null,ticket=0,scope="",base=null,draft=null,revision="",busy="",notice="",bad=false,hostRegistered=false,expanded=new Set(),tests=new Map(),testKeys=new Map(),observation=null,observationBusy=false,observationError="",observationSeq=0,observationRefreshedAt="",sceneEditorOpen=false,sceneDraft=null,sceneError="",sceneSaving=false;
+  let promptCaptures=null,promptCaptureDetail=null,promptCaptureBusy=false,promptCaptureError="",promptCaptureNotice="",promptCaptureSeq=0;
   const formatClock=(date=new Date())=>`${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}:${String(date.getSeconds()).padStart(2,"0")}`;
   let albumSources=[],albumItems=[],albumCursor=null,albumTotal=null,albumLoaded=false,albumLoading=false,albumBatchLoading=false,albumBatchStep=0,albumBatchTotal=0,albumError="",albumSelected=-1,albumSelectedId="",albumSelectedIds=new Set(),albumNotice="",albumBusy="";
   let albumPageSize=24,albumFilter="all",albumOrigin="all",albumOriginScope="",albumKnownGroupScopes=new Set(),albumAutoLoad=true,albumObserver=null,albumAutoLoader=null,albumZoomed=false,albumCopyFeedback="",albumCopyTimer=null,albumStandaloneItem=null;
@@ -76,6 +77,7 @@ window.CompanionOutputPage=(()=>{
   const dirty=()=>!!draft&&JSON.stringify(draft)!==JSON.stringify(base);
   const endpoint=()=>product().relative(product().role().model_api)+"/image/output";
   const observationEndpoint=()=>product().relative(product().role().model_api)+"/image/observability";
+  const promptCaptureEndpoint=()=>product().relative(product().role().model_api)+"/image/prompts";
   const albumEndpoint=()=>{
     const endpoint=product()?.role?.()?.image_material_api;
     if(typeof endpoint!=="string"||!endpoint)throw Object.assign(new Error("当前角色尚无可读取的图片相册"),{code:"image_material_unavailable"});
@@ -1139,6 +1141,61 @@ window.CompanionOutputPage=(()=>{
       return `<section class="output-local-editor"><header><h3>${BACKENDS[name]}</h3></header><div class="output-endpoint-address">${field("API 地址",name+".base_url",item.base_url||"","url")}${keyField(name,item)}</div><div class="output-local-grid">${field("等待秒数",name+".timeout_seconds",item.timeout_seconds||300,"number",'min="1" max="1800"')}</div><label class="output-native-field"><span>${name==="comfyui"?"文生图、普通改图与蒙版局部改图工作流（JSON）":"通用参数（JSON）"}</span><textarea rows="3" spellcheck="false" data-output-native-field="${name}.${name==="comfyui"?"workflows":"parameters"}"${busy?" disabled":""}>${esc(typeof item[name==="comfyui"?"workflows":"parameters"]==="string"?item[name==="comfyui"?"workflows":"parameters"]:JSON.stringify(item[name==="comfyui"?"workflows":"parameters"]||{},null,2))}</textarea>${name==="sd_webui"?'<small class="output-native-help">通用参数可在这里维护；文生图和改图的专属参数可在模型页分别覆盖。</small>':""}</label></section>`;
     }).join("")}${actions()}</section>`;
   }
+  function captureStages(item){
+    const rows=[["工具生成的画面描述",item.model_prompt||""]];
+    if(item.negative_prompt)rows.push(["排除要求",item.negative_prompt]);
+    for(const [index,sub] of (item.submissions||[]).entries())rows.push([`第 ${index+1} 次提交 · ${sub.backend} · ${sub.boundary||""}`,sub.prompts]);
+    return rows;
+  }
+  function renderPromptCaptures(){
+    const host=root?.querySelector("#outputPromptCaptureWorkspace");if(!host)return;
+    const items=promptCaptures?.items||[];
+    const sections=promptCaptureDetail?captureStages(promptCaptureDetail):[];
+    host.innerHTML=`<header><h2>完整提示词对照</h2><button class="button small" type="button" data-output-native-action="capture-refresh"${promptCaptureBusy?" disabled":""}>刷新记录</button></header>
+      <p class="output-native-help">开启后仅记录当前角色后续生图请求的完整提示词，保留最近 ${promptCaptures?.retention||40} 份。记录会脱敏且不保存图片载荷；提示词可能包含个人内容，请按需开启。</p>
+      <div class="output-native-actions"><button class="button small${promptCaptures?.enabled?"":" primary"}" type="button" data-output-native-action="capture-toggle"${promptCaptureBusy||!promptCaptures?" disabled":""}>${promptCaptures?.enabled?"关闭抓取":"开启抓取"}</button>${items.length?'<button class="button small" type="button" data-output-native-action="capture-clear"'+(promptCaptureBusy?' disabled':'')+'>清空当前角色记录</button>':''}<span>${promptCaptures?promptCaptures.enabled?"抓取已开启":"抓取已关闭":"正在读取抓取状态"}</span><span role="status">${esc(promptCaptureError||promptCaptureNotice)}</span></div>
+      <div class="output-capture-list">${items.map(item=>`<button class="button small" type="button" data-output-native-action="capture-open" data-capture-id="${esc(item.id)}" aria-pressed="${promptCaptureDetail?.id===item.id}"${promptCaptureBusy?" disabled":""}>${esc(formatClock(new Date(item.captured_at)))} · ${esc(item.backend||item.operation||"生图")} · ${item.submissions||0} 次提交</button>`).join("")||'<p class="output-native-help">还没有记录。开启抓取后执行一次生图，再刷新记录。</p>'}</div>
+      ${promptCaptureDetail?`<div class="output-native-actions"><button class="button small" type="button" data-output-native-action="capture-copy">复制完整对照</button><button class="button small" type="button" data-output-native-action="capture-download">下载 JSON</button></div>${sections.map(([label,value],index)=>`<details class="output-capture-section"${index===sections.length-1?" open":""}><summary>${esc(label)}</summary><textarea readonly rows="8" spellcheck="false" aria-label="${esc(label)}">${esc(typeof value==="string"?value:JSON.stringify(value,null,2))}</textarea></details>`).join("")}`:""}`;
+  }
+  async function loadPromptCaptures(){
+    if(promptCaptureBusy||!product()?.role()?.model_api)return;
+    const id=ticket,seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";renderPromptCaptures();
+    try{const data=await product().request("GET",promptCaptureEndpoint());if(!live(id)||seq!==promptCaptureSeq)return;promptCaptures=data;if(promptCaptureDetail&&!data.items?.some(item=>item.id===promptCaptureDetail.id))promptCaptureDetail=null;}
+    catch{if(live(id)&&seq===promptCaptureSeq)promptCaptureError="抓取入口不可用，请检查插件版本并刷新。";}
+    finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}
+  }
+  async function togglePromptCapture(){
+    if(promptCaptureBusy||!promptCaptures)return;
+    const id=ticket,seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";renderPromptCaptures();
+    try{const data=await product().request("POST",promptCaptureEndpoint()+"/settings",{enabled:!promptCaptures.enabled});if(!live(id)||seq!==promptCaptureSeq)return;promptCaptures={...promptCaptures,...data};promptCaptureNotice=data.enabled?"已开启；后续生图会记录完整提示词":"已关闭；已有记录仍可查看";}
+    catch{if(live(id)&&seq===promptCaptureSeq)promptCaptureError="抓取开关未保存，请刷新核对。";}
+    finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}
+  }
+  async function openPromptCapture(identifier){
+    if(promptCaptureBusy)return;
+    const id=ticket,seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";promptCaptureDetail=null;renderPromptCaptures();
+    try{const data=await product().request("POST",promptCaptureEndpoint()+"/detail",{id:identifier});if(live(id)&&seq===promptCaptureSeq)promptCaptureDetail=data;}
+    catch{if(live(id)&&seq===promptCaptureSeq)promptCaptureError="记录已过期或不属于当前角色，请刷新。";}
+    finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}
+  }
+  async function clearPromptCaptures(){
+    if(promptCaptureBusy||!window.confirm("清空当前角色的所有提示词记录？此操作不可撤销。"))return;
+    const id=ticket,seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";renderPromptCaptures();
+    try{await product().request("POST",promptCaptureEndpoint()+"/clear",{});if(!live(id)||seq!==promptCaptureSeq)return;promptCaptureDetail=null;promptCaptureNotice="当前角色的抓取记录已清空";promptCaptures=await product().request("GET",promptCaptureEndpoint());}
+    catch{if(live(id)&&seq===promptCaptureSeq)promptCaptureError="记录未清除，请刷新核对。";}
+    finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}
+  }
+  async function copyPromptCapture(){
+    if(!promptCaptureDetail)return;
+    const text=captureStages(promptCaptureDetail).map(([label,value])=>label+"\n"+(typeof value==="string"?value:JSON.stringify(value,null,2))).join("\n\n");
+    try{await navigator.clipboard.writeText(text);promptCaptureNotice="已复制完整对照";}catch{promptCaptureNotice="无法访问剪贴板，可下载 JSON";}
+    renderPromptCaptures();
+  }
+  function downloadPromptCapture(){
+    if(!promptCaptureDetail)return;
+    const blob=new Blob([JSON.stringify(promptCaptureDetail,null,2)],{type:"application/json;charset=utf-8"}),url=URL.createObjectURL(blob),link=document.createElement("a");
+    link.href=url;link.download=`image-prompt-${promptCaptureDetail.id}.json`;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }
   function render(){
     if(!root?.isConnected)return;
     selector();
@@ -1149,6 +1206,7 @@ window.CompanionOutputPage=(()=>{
     }
     if(queueHost)queueHost.innerHTML=queue();
     if(localHost)localHost.innerHTML=local();
+    renderPromptCaptures();
     root.querySelectorAll("[data-output-native-notice]").forEach(host=>{host.textContent=notice;host.hidden=!notice;host.classList.toggle("is-error",bad);});
     renderScenePresets();
     renderAlbum();
@@ -1296,6 +1354,12 @@ window.CompanionOutputPage=(()=>{
     const action=target.dataset.outputNativeAction,identifier=target.dataset.outputEndpoint;
     if(busy&&!action.startsWith("album-")&&!['works-refresh','work-preview','work-head','work-candidate','work-adopt'].includes(action))return;
     if(action==="refresh"){refresh();return;}
+    if(action==="capture-refresh"){void loadPromptCaptures();return;}
+    if(action==="capture-toggle"){void togglePromptCapture();return;}
+    if(action==="capture-clear"){void clearPromptCaptures();return;}
+    if(action==="capture-open"){void openPromptCapture(target.dataset.captureId);return;}
+    if(action==="capture-copy"){void copyPromptCapture();return;}
+    if(action==="capture-download"){downloadPromptCapture();return;}
     if(action==="save"){save();return;}
     if(action==="test"){testEndpoint(identifier);return;}
     if(action==="reconnect"){reconnect();return;}
@@ -1450,7 +1514,7 @@ window.CompanionOutputPage=(()=>{
     root=null;draft=base=null;naiStatus=null;busy="";scope="";observation=null;observationBusy=false;observationSeq++;observationRefreshedAt="";sceneEditorOpen=false;sceneDraft=null;sceneSaving=false;
     albumSources=[];albumItems=[];albumCursor=null;albumTotal=null;albumLoaded=false;albumLoading=false;albumBatchLoading=false;albumBatchStep=0;albumBatchTotal=0;albumError="";albumStandaloneItem=null;albumSelected=-1;albumSelectedId="";albumSelectedIds=new Set();albumNotice="";albumBusy="";albumFilter="all";albumOrigin="all";albumOriginScope="";albumKnownGroupScopes=new Set();albumZoomed=false;albumCopyFeedback="";
     albumReferenceOpen=false;albumReferenceImageId="";albumReferenceLabel="";albumReferenceRoles=new Set(["identity"]);albumReferenceError="";
-    authoringStatus=null;
+    authoringStatus=null;promptCaptures=null;promptCaptureDetail=null;promptCaptureBusy=false;promptCaptureError="";promptCaptureNotice="";promptCaptureSeq++;
   }
   function mount(node){
     unmount();root=node;scope=product()?.scopeKey?.()||"";albumAutoLoad=window.CompanionAutoScroll?window.CompanionAutoScroll.isEnabled():true;works=[];worksLoaded=false;worksBusy=false;workSelection=null;authoringStatus=null;expanded=new Set();tests=new Map();testKeys=new Map();notice="";bad=false;observation=null;observationError="";observationRefreshedAt="";sceneError="";
@@ -1461,6 +1525,7 @@ window.CompanionOutputPage=(()=>{
     root.addEventListener("click",click,{signal:abort.signal});
     if(typeof window.addEventListener==="function")window.addEventListener("keydown",keydown,{signal:abort.signal});
     refresh();
+    void loadPromptCaptures();
     loadAlbum(false);
     refreshObservability();
     if(!root.querySelector("#output-panel-creation")?.hidden)showWorks();

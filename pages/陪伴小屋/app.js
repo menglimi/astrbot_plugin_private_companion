@@ -4226,6 +4226,7 @@ function renderOutputCapabilitiesPanel(){
     </section>
     <div id="outputNaiWorkspace"></div>
     <div id="outputBackendWorkspace"></div>
+    <section class="output-derived-card output-prompt-capture" id="outputPromptCaptureWorkspace" aria-label="完整提示词对照"></section>
     <div class="output-capability-columns">
       <div id="outputLocalWorkspace"></div>
       <section class="output-capability-card output-prompt-card"><header><h2>画面风格与提示词</h2><button type="button" class="output-icon-button" data-output-native-action="refresh-preferences" aria-label="重新读取提示词配置" title="重新读取提示词配置">${I('refresh-cw')}</button></header><div id="outputPromptHost"></div></section>
