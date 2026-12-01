@@ -600,14 +600,31 @@ def publish_request(credential, text, images=()):
                         credential=credential)
 
 
-def clean_text(value, *, limit, field="text"):
-    """One line of plain text, no control characters, bounded before it is sent."""
+def clean_text(value, *, limit, field="text", allow_newlines=False):
+    """Plain text, no control characters, bounded before it is sent.
+
+    When ``allow_newlines=True`` (used for Zone posts), preserves natural line
+    breaks up to 2 newlines (3 lines) while collapsing consecutive empty lines
+    and rejecting all other control/surrogate characters.
+    """
     if type(value) is not str:
         raise TaskError("qzone_text_invalid", f"{field} must be text")
-    text = re.sub(r"\s+", " ", value).strip()
+    if allow_newlines:
+        normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+        lines = []
+        for raw_line in normalized.split("\n"):
+            cleaned_line = re.sub(r"[ \t\f\v]+", " ", raw_line).strip()
+            if cleaned_line:
+                lines.append(cleaned_line)
+        if len(lines) > 3:
+            lines = lines[:2] + [" ".join(lines[2:])]
+        text = "\n".join(lines).strip()
+    else:
+        text = re.sub(r"\s+", " ", value).strip()
     if not text:
         raise TaskError("qzone_text_invalid", f"{field} must not be empty")
-    if any(ord(character) < 32 or 0xD800 <= ord(character) <= 0xDFFF for character in text):
+    if any((ord(character) < 32 and not (allow_newlines and character == "\n"))
+           or 0xD800 <= ord(character) <= 0xDFFF for character in text):
         raise TaskError("qzone_text_invalid", f"{field} must not contain control characters")
     if len(text) > limit:
         raise TaskError("qzone_text_invalid", f"{field} must stay within {limit} characters")

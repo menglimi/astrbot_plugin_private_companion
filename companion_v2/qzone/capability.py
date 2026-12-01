@@ -138,7 +138,7 @@ def tool_descriptors():
             "发布是公开动作，未确认结果不会重发，并且受主题级每日上限、冷却与最小间隔约束；"
             "主题是否放行、置信度门槛和是否需要人工确认都由设置决定，被拒时按返回的原因处理，不要反复重试。\n"
             + _topic_catalogue(),
-            _schema({"text": {"type": "string", "description": "要说说的正文。"},
+            _schema({"text": {"type": "string", "description": "要发布的说说正文（宜简短自然、避免长篇日记体；附带 image_ids 时可传空字符串 \"\" 发纯图说说）。"},
                      "topic": {"type": "string", "enum": [item.topic.value for item in TOPIC_SPECS],
                                "description": "这条动态的主题。"},
                      "scene": {"type": "string", "enum": sorted(SCENES),

@@ -182,7 +182,9 @@ class QzoneToolPort:
                                           arguments.get("image_ids") or ())
                 source_refs = list(arguments.get("source_refs", ()))
                 source_refs.extend(image.source_id for image in images if image.source_id)
-                result = await service.publish(invocation.context, text=arguments["text"],
+                raw_text = arguments.get("text")
+                text_value = raw_text if isinstance(raw_text, str) else ("" if raw_text is None else str(raw_text))
+                result = await service.publish(invocation.context, text=text_value,
                                               topic=arguments["topic"], scene=arguments["scene"],
                                               confidence=arguments["confidence"], topic_confirmed=False,
                                               source_refs=source_refs, images=images,
