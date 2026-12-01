@@ -1,10 +1,8 @@
 """Formal, path-free Memory Page API published by the V2 companion facade.
 
-The memory companion already knows how to consume this contract.  V2 does not
-have the V1 plugin internals its one-release legacy adapter requires, so this
-adapter provides a small, truthful snapshot surface instead: the bridge is
-available, while empty plans/photos/diaries are represented as empty.  The
-snapshot contains no filesystem paths, provider objects or host sessions.
+The adapter projects bounded calendar, state, journal and photo data into the
+memory companion contract. Photo references are opaque and generation-bound.
+Snapshots contain no filesystem paths, provider objects or host sessions.
 """
 
 from __future__ import annotations
@@ -189,7 +187,11 @@ class MemoryPageUnavailable(ValueError):
 
 
 def _local_today() -> str:
-    return datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    return _local_now().date().isoformat()
+
+
+def _local_now() -> datetime:
+    return datetime.now(_SHANGHAI_TZ)
 
 
 def _date(value: Any, *, allow_empty: bool = True) -> str:
@@ -311,7 +313,9 @@ def _anchor_item(record: dict[str, Any], schedule: Schedule) -> dict[str, Any]:
     return _plan_item(record, clock=clock, detail=record.get("detail"))
 
 
-def _day_occurrences(record: dict[str, Any], schedule: Schedule, day: str) -> list[dict[str, Any]]:
+def _day_occurrence_entries(
+    record: dict[str, Any], schedule: Schedule, day: str
+) -> list[dict[str, Any]]:
     """Expand one recurrence into the selected local day, exceptions included.
 
     The memory page must show the occurrence the chat prompt is working from,
@@ -329,10 +333,10 @@ def _day_occurrences(record: dict[str, Any], schedule: Schedule, day: str) -> li
         duration = timedelta(0)
     exceptions = record.get("exceptions") if isinstance(record.get("exceptions"), dict) else {}
     details = record.get("details") if isinstance(record.get("details"), dict) else {}
-    items: list[dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
     try:
         sequence = schedule.first_at_or_after(start - duration)
-        while sequence is not None and len(items) < 32:
+        while sequence is not None and len(entries) < 32:
             due = schedule.at(sequence)
             if due is None:
                 break
@@ -348,13 +352,23 @@ def _day_occurrences(record: dict[str, Any], schedule: Schedule, day: str) -> li
             if due >= end:
                 break
             if due + duration > start:
-                items.append(_plan_item(
-                    record, clock=due.astimezone(schedule.zone()).strftime("%H:%M"),
-                    detail=details.get(str(sequence)) or record.get("detail")))
+                refinement = details.get(str(sequence))
+                entries.append({
+                    "item": _plan_item(
+                        record,
+                        clock=due.astimezone(schedule.zone()).strftime("%H:%M"),
+                        detail=refinement or record.get("detail"),
+                    ),
+                    "record_id": _short(record.get("id"), 160),
+                    "sequence": sequence,
+                    "starts_at": due,
+                    "duration": duration,
+                    "refinement": refinement,
+                })
             sequence += 1
     except (AgendaError, ValueError, TypeError, OverflowError):
         return []
-    return items
+    return entries
 
 
 def _restore_schedule(record: dict[str, Any]) -> Schedule | None:
@@ -372,8 +386,10 @@ def _restore_schedule(record: dict[str, Any]) -> Schedule | None:
         return None
 
 
-def _calendar_plans(records: Any, selected_date: str = "") -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
-    plans: dict[str, list[dict[str, Any]]] = {}
+def _calendar_entries(
+    records: Any, selected_date: str = ""
+) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+    entries_by_date: dict[str, list[dict[str, Any]]] = {}
     dates: set[str] = set()
     for row in records:
         try:
@@ -396,18 +412,93 @@ def _calendar_plans(records: Any, selected_date: str = "") -> tuple[dict[str, li
         if schedule is None:
             continue
         if selected_date:
-            items = _day_occurrences(record, schedule, selected_date)
-            if items:
-                plans.setdefault(selected_date, []).extend(items)
+            entries = _day_occurrence_entries(record, schedule, selected_date)
+            if entries:
+                entries_by_date.setdefault(selected_date, []).extend(entries)
                 dates.add(selected_date)
         elif day:
-            plans.setdefault(day, []).append(_anchor_item(record, schedule))
-    for items in plans.values():
-        items.sort(key=lambda item: (item["time"], item["activity"]))
-        for index, item in enumerate(items):
-            item["index"] = index
-        del items[18:]
+            entries_by_date.setdefault(day, []).append({
+                "item": _anchor_item(record, schedule),
+                "record_id": _short(record.get("id"), 160),
+                "sequence": None,
+                "starts_at": None,
+                "duration": timedelta(0),
+                "refinement": None,
+            })
+    for entries in entries_by_date.values():
+        entries.sort(key=lambda entry: (
+            entry["item"]["time"], entry["item"]["activity"]
+        ))
+        for index, entry in enumerate(entries):
+            entry["index"] = index
+            entry["item"]["index"] = index
+        del entries[18:]
+    return entries_by_date, dates
+
+
+def _calendar_plans(
+    records: Any, selected_date: str = ""
+) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+    entries_by_date, dates = _calendar_entries(records, selected_date)
+    plans = {
+        day: [entry["item"] for entry in entries]
+        for day, entries in entries_by_date.items()
+    }
     return plans, dates
+
+
+def _current_plan_item(
+    entries: list[dict[str, Any]], selected_date: str, today: str, now: datetime
+) -> dict[str, Any]:
+    empty = {
+        "index": None,
+        "time": "",
+        "activity": "",
+        "mood": "",
+        "message_seed": "",
+    }
+    if selected_date != today:
+        return empty
+    for entry in entries:
+        starts_at = entry.get("starts_at")
+        duration = entry.get("duration")
+        if not isinstance(starts_at, datetime) or not isinstance(duration, timedelta):
+            continue
+        if duration <= timedelta(0):
+            continue
+        local_now = now.astimezone(starts_at.tzinfo)
+        if starts_at <= local_now < starts_at + duration:
+            return entry["item"]
+    return empty
+
+
+def _refinement_details(
+    entries: list[dict[str, Any]], selected_date: str, secret: bytes
+) -> list[dict[str, Any]]:
+    details: list[dict[str, Any]] = []
+    for entry in entries:
+        summary = _short(entry.get("refinement"), 180)
+        if not summary:
+            continue
+        item = entry["item"]
+        identifier = "detail_" + _opaque_token(
+            secret,
+            "id",
+            f"{selected_date}:{entry.get('record_id', '')}:{entry.get('sequence')}:{summary}",
+        )
+        details.append({
+            "id": identifier,
+            "index": entry["index"],
+            "status": "ready",
+            "time": item["time"],
+            "summary": summary,
+            "today_events": [],
+            "proactive_events": [],
+            "state_variables": [],
+        })
+        if len(details) >= 18:
+            break
+    return details
 
 
 def _daily_state(states: Any, selected_date: str) -> dict[str, Any]:
@@ -914,6 +1005,40 @@ class MemoryPageAPI:
             while len(self._photos) > _PHOTO_REF_CACHE_MAX:
                 self._photos.popitem(last=False)
 
+    @staticmethod
+    def _detail_enhancement_enabled(runtime: Any) -> bool:
+        """Read whether any role has enabled V2 role-state detail enhancement."""
+        try:
+            from companion_v2.configuration.store import open_configuration_store
+
+            store = open_configuration_store(runtime) or runtime
+            rows = store.read_all(
+                """SELECT v.value_json, t.target_json
+                   FROM configuration_values AS v
+                   JOIN configuration_targets AS t USING (target_key)
+                   WHERE v.field_id = ?
+                   ORDER BY t.updated_at DESC, t.target_key""",
+                ("role.state.enabled",),
+            )
+            installation_id = str(getattr(runtime, "installation_id", "") or "")
+            for row in rows:
+                try:
+                    target = json.loads(row["target_json"])
+                    enabled = json.loads(row["value_json"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not isinstance(target, dict) or target.get("layer") != "role":
+                    continue
+                if installation_id and target.get("installation_id") != installation_id:
+                    continue
+                if enabled is True or (
+                    isinstance(enabled, str) and enabled.strip().lower() == "true"
+                ):
+                    return True
+        except Exception:
+            return False
+        return False
+
     def _export_snapshot_sync(self, runtime: Any, requested: str) -> dict[str, Any]:
         try:
             records = runtime.read_all("SELECT record_json FROM calendar_records", ())
@@ -922,7 +1047,8 @@ class MemoryPageAPI:
             journal_dates = runtime.read_all(
                 "SELECT DISTINCT local_date FROM role_journals WHERE state = 'active'", ())
             plans, dates = _calendar_plans(records, "")
-            today = _local_today()
+            now = _local_now()
+            today = now.date().isoformat()
             today_items = _calendar_plans(records, today)[0].get(today, []) if today else []
             if today_items:
                 dates.add(today)
@@ -937,15 +1063,21 @@ class MemoryPageAPI:
             # 无指定日期时，selected_date 必须落在 available_dates 内，并与最新
             # 可用日期一致；否则记忆插件会以 memory_page_snapshot_malformed 拒绝。
             selected = requested or (max(dates) if dates else "")
-            plans, selected_dates = _calendar_plans(records, selected) if selected else ({}, set())
+            entries_by_date, selected_dates = (
+                _calendar_entries(records, selected) if selected else ({}, set())
+            )
             dates.update(selected_dates)
-            items = plans.get(selected, [])
+            entries = entries_by_date.get(selected, [])
+            items = [entry["item"] for entry in entries]
             if items:
                 dates.add(selected)
             journals = runtime.read_all(
                 "SELECT content_json, kind, local_date FROM role_journals "
                 "WHERE local_date = ? AND state = 'active'", (selected,))
             day_photos, staged_photos = self._stage_day_photos(runtime, photo_candidates, selected)
+            details = _refinement_details(entries, selected, self._secret)
+            detail_enhancement_enabled = self._detail_enhancement_enabled(runtime)
+            current_item = _current_plan_item(entries, selected, today, now)
         except Exception as error:
             raise MemoryPageUnavailable("memory_page_snapshot_state_unavailable") from error
         self._commit_photo_refs(staged_photos)
@@ -960,7 +1092,7 @@ class MemoryPageAPI:
             "available_dates": available_dates,
             "features": {
                 "daily_plan_enabled": True,
-                "detail_enhancement_enabled": False,
+                "detail_enhancement_enabled": detail_enhancement_enabled,
             },
             "coordination": {
                 "available": True,
@@ -972,18 +1104,16 @@ class MemoryPageAPI:
                 "bot_name": "",
                 "plan": {
                     "date": selected if items else "",
-                    "source": "history" if items else "none",
+                    "source": (
+                        "live" if current_item["index"] is not None
+                        else "history" if items
+                        else "none"
+                    ),
                     "items": items,
                 },
-                "current_item": {
-                    "index": None,
-                    "time": "",
-                    "activity": "",
-                    "mood": "",
-                    "message_seed": "",
-                },
+                "current_item": current_item,
                 "daily_state": state,
-                "details": [],
+                "details": details,
                 "photos": day_photos,
                 "diaries": diaries,
             },
