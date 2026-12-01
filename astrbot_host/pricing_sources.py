@@ -47,6 +47,7 @@ from companion_v2.model_gateway.pricing_catalog import (
     adapt_openrouter,
     extract_newapi_pricing_meta,
     infer_newapi_cluster_group,
+    official_vendor_for_api_base,
     parse_newapi_status,
     parse_newapi_topup_info,
     resolve_newapi_currency_params,
@@ -1345,6 +1346,24 @@ class PricingCatalogService:
                 "url": None,
                 "error": "该供应商未配置有效的 HTTP(S) 接口地址",
             }
+        official_vendor = official_vendor_for_api_base(api_base)
+        if official_vendor:
+            logger.debug(
+                "[CompanionV2] 跳过官方直连域名 New API 探测 provider=%s origin=%s vendor=%s",
+                provider_id, safe_origin_label(target_url), official_vendor,
+            )
+            return {
+                "ok": False,
+                "skipped": True,
+                "official_host": True,
+                "official_vendor": official_vendor,
+                "source_id": None,
+                "deduplicated": False,
+                "models": 0,
+                "needs_key": False,
+                "url": target_url,
+                "error": f"该供应商为已知官方直连域名（{official_vendor}），无需探测 New API /api/pricing 接口",
+            }
 
         async with self._get_lock():
             settings = self.settings_store.read_safe()
@@ -1486,9 +1505,10 @@ class PricingCatalogService:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                logger.warning(
-                    "[CompanionV2] New API 探测失败 provider=%s origin=%s error_type=%s",
-                    provider_id, safe_origin_label(target_url), type(error).__name__,
+                status_part = error.status if isinstance(error, _HttpStatusError) else None
+                logger.info(
+                    "[CompanionV2] New API 探测未命中 provider=%s origin=%s status=%s error_type=%s",
+                    provider_id, safe_origin_label(target_url), status_part, type(error).__name__,
                 )
                 return {
                     "ok": False,

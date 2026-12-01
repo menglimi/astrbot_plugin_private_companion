@@ -33,7 +33,9 @@ from companion_v2.model_gateway.pricing_catalog import (
     PUBLIC_SOURCE_SPECS,
     catalog_presets,
     find_candidates,
+    lookup_catalog_price,
     match_builtin_tariff,
+    official_vendor_for_api_base,
     select_auto_candidate,
 )
 from companion_v2.model_gateway.pricing_schedule import COMMON_TIMEZONES, schedule_is_active
@@ -179,6 +181,7 @@ def collect_provider_inventory(
         api_key = _resolve_secret_key(merged.get("key", merged.get("api_key")))
         proxy = str(merged.get("proxy") or "").strip()
         pricing_url = newapi_pricing_url(api_base)
+        official_vendor = official_vendor_for_api_base(api_base)
 
         connections[pid] = {
             "api_base": api_base,
@@ -186,6 +189,7 @@ def collect_provider_inventory(
             "proxy": proxy,
             "supplier_name": supplier_name,
             "cluster_id": cluster_id,
+            "official_vendor": official_vendor,
         }
         providers_by_id[pid] = {
             "id": pid,
@@ -199,6 +203,8 @@ def collect_provider_inventory(
             "candidates": candidates,
             "has_api_base": bool(pricing_url),
             "api_origin": safe_origin_label(api_base) if pricing_url else None,
+            "official_vendor": official_vendor or None,
+            "is_official_host": bool(official_vendor),
         }
 
     # 2. Loaded V2 router providers
@@ -295,16 +301,21 @@ def collect_provider_inventory(
                         api_base = str(native_cfg.get("api_base") or native_cfg.get("base_url") or "").strip()
                         if api_base:
                             pricing_url = newapi_pricing_url(api_base)
+                            official_vendor = official_vendor_for_api_base(api_base)
                             connections[pid] = {
                                 "api_base": api_base,
                                 "api_key": _resolve_secret_key(native_cfg.get("key", native_cfg.get("api_key"))),
                                 "proxy": str(native_cfg.get("proxy") or "").strip(),
                                 "supplier_name": providers_by_id[pid]["supplier_name"],
                                 "cluster_id": providers_by_id[pid]["cluster_id"],
+                                "official_vendor": official_vendor,
                             }
                             if pricing_url:
                                 providers_by_id[pid]["has_api_base"] = True
                                 providers_by_id[pid]["api_origin"] = safe_origin_label(api_base)
+                            if official_vendor:
+                                providers_by_id[pid]["official_vendor"] = official_vendor
+                                providers_by_id[pid]["is_official_host"] = True
         except Exception:
             pass
 
@@ -325,6 +336,7 @@ def build_provider_metadata_map(
             "model": info.get("model") or "",
             "cluster_id": info.get("cluster_id") or pid,
             "own_source_ids": own_ids,
+            "official_vendor": str(info.get("official_vendor") or ""),
         }
     return meta
 
@@ -657,7 +669,6 @@ def build_pricing_payload(
         for sid, cfg in (settings.get("price_sources") or {}).items()
         if isinstance(cfg, dict) and cfg.get("enabled", True) is True
     }
-    catalog_prices = catalog.get("prices") if isinstance(catalog.get("prices"), dict) else {}
 
     # Collect all known provider IDs across configured, usage, and settings overrides
     all_pids: set[str] = set(providers_by_id) | set(usage_by_provider) | set(provider_tariffs)
@@ -720,6 +731,7 @@ def build_pricing_payload(
 
         effective_model = primary_model or (model_list[0] if model_list else "")
         own_source_ids = _own_source_ids_for_provider(pid, connections.get(pid), settings)
+        official_vendor = str((info or {}).get("official_vendor") or "")
         linked_newapi_source_id = next(
             (sid for sid in own_source_ids if sid in (settings.get("price_sources") or {})),
             None,
@@ -729,6 +741,7 @@ def build_pricing_payload(
         p_cands: dict[str, list[dict[str, Any]]] = {}
         p_auto: dict[str, dict[str, Any] | None] = {}
         p_sels: dict[str, dict[str, Any] | None] = {}
+        include_builtin = bool(settings.get("use_builtin_presets", True))
         for m in model_list:
             cands = find_candidates(
                 m,
@@ -736,18 +749,21 @@ def build_pricing_payload(
                 provider_id=pid,
                 own_source_ids=own_source_ids,
                 enabled_sources=enabled_sources,
+                official_vendor=official_vendor,
+                include_builtin=include_builtin,
             )
             p_cands[m] = [c.to_dict() for c in cands]
             auto_c = select_auto_candidate(cands)
             p_auto[m] = auto_c.to_dict() if auto_c is not None else None
             sel_key = (price_selections.get(pid) or {}).get(m)
-            if sel_key and isinstance(catalog_prices.get(sel_key), dict):
-                entry = catalog_prices[sel_key]
+            entry = lookup_catalog_price(catalog, sel_key) if sel_key else None
+            if entry is not None:
                 p_sels[m] = {
                     "price_key": sel_key,
                     "source_id": str(entry.get("source_id") or ""),
                     "source_label": str(entry.get("source_label") or entry.get("source_id") or ""),
                     "model_id": str(entry.get("model_id") or ""),
+                    "vendor": str(entry.get("vendor") or ""),
                     "rule": deepcopy(entry.get("rule") or {}),
                 }
             else:
@@ -767,6 +783,7 @@ def build_pricing_payload(
             catalog=catalog,
             cluster_id=cluster_id,
             own_source_ids=own_source_ids,
+            official_vendor=official_vendor,
         )
         v1_resolved = resolve_tariff(
             pid,
@@ -775,6 +792,7 @@ def build_pricing_payload(
             catalog=catalog,
             cluster_id=cluster_id,
             own_source_ids=own_source_ids,
+            official_vendor=official_vendor,
         )
         preset = match_builtin_tariff(effective_model) if effective_model else match_builtin_tariff(pid)
         effective_tariff = None
@@ -821,6 +839,7 @@ def build_pricing_payload(
                         catalog=catalog,
                         cluster_id=cluster_id,
                         own_source_ids=own_source_ids,
+                        official_vendor=official_vendor,
                     )
                     if m_eff is None:
                         unpriced_models.append({
@@ -861,6 +880,8 @@ def build_pricing_payload(
             "supplier_name": supplier_name,
             "has_api_base": info["has_api_base"] if info else False,
             "api_origin": info["api_origin"] if info else None,
+            "official_vendor": official_vendor or None,
+            "is_official_host": bool(official_vendor),
             "newapi_source_id": linked_newapi_source_id,
             "total_tokens": usage["total_tokens"],
             "calls": usage["calls"],
