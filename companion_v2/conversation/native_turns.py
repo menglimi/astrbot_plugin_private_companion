@@ -458,10 +458,16 @@ class NativeConversationTurns:
     def interrupt_open(self, *, at):
         """Close runs whose host runner disappeared; never retry model or send."""
         clear_inflight_turns(self.runtime)
+        stamped_at = stamp(at)
         with self.runtime.transaction() as connection:
-            return connection.execute("""UPDATE conversation_native_turns
+            completed = connection.execute("""UPDATE conversation_native_turns
+                SET generation_state = 'completed', phase_at = ?
+                WHERE generation_state IN ('prepared', 'running')
+                  AND last_sent_at IS NOT NULL AND trim(last_sent_at) <> ''""", (stamped_at,)).rowcount
+            failed = connection.execute("""UPDATE conversation_native_turns
                 SET generation_state = 'failed', phase_at = ?
-                WHERE generation_state IN ('prepared', 'running')""", (stamp(at),)).rowcount
+                WHERE generation_state IN ('prepared', 'running')""", (stamped_at,)).rowcount
+            return completed + failed
 
     def admit(self, context, native_input, turn_id, input_reference):
         at = stamp(native_input.at)
