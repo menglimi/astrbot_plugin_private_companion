@@ -286,7 +286,11 @@ class RealityHostGlueTests(unittest.IsolatedAsyncioTestCase):
         req = ProviderRequest(system_prompt="原人格")
         owner.request(event, req)
         await self.drain()
-        self.assertFalse(getattr(getattr(req, "func_tool", None), "tools", ()))
+        self.assertEqual(req.extra_user_content_parts, [])
+        audio_tool = req.func_tool.get_tool("pc_reality_audio_command")
+        with self.assertRaises(TaskError) as caught:
+            await audio_tool.call(NS(context=NS(event=event)))
+        self.assertEqual(caught.exception.code, "reality_audio_command_required")
         self.assertFalse(self.runtime._reality_touch_audio_consented(self.user))
 
     async def test_own_telegram_words_include_debounced_text_and_transcripts(self):
