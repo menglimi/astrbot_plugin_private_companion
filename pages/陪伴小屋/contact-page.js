@@ -342,7 +342,7 @@ window.CompanionContactPage = (() => {
     enabled:"center", automatic_enabled:"center",
     proactive_intensity_preset:"tier",
   };
-  let root = null, bridge = null, version = 0, data = null, pendingFocus = null;
+  let root = null, bridge = null, version = 0, data = null, pendingFocus = null, pendingView = "";
   /* 联系设置有不少页面内筛选与未保存草稿。路由切换会卸载本页，按安装
      和管理账号在内存保留这些普通字段；令牌不进入缓存，回来后由真实接口
      重新读取。 */
@@ -1184,22 +1184,37 @@ window.CompanionContactPage = (() => {
       ${fieldBlock("强度档位 · 三圈", [
         tierPicker(tier),
         `<div class="ct-tier-effective" role="status" aria-live="polite">
-          <span>当前生效</span>
-          <strong>${effectiveInterval === null ? "—" : e(fmtDuration(effectiveInterval))}</strong>
-          <small>两次联系至少间隔</small>
-          <strong>${effectiveIdle === null ? "—" : e(fmtDuration(effectiveIdle))}</strong>
-          <small>对话结束后至少等候</small>
+          <div class="ct-tier-status-head">
+            <span class="ct-tier-status-kicker">当前生效</span>
+            <em class="ct-tier-status-badge">${e(tier.label)}</em>
+          </div>
+          <div class="ct-tier-metrics">
+            <div class="ct-tier-metric">
+              <strong>${effectiveInterval === null ? "—" : e(fmtDuration(effectiveInterval))}</strong>
+              <small>两次联系至少间隔</small>
+            </div>
+            <div class="ct-tier-metric">
+              <strong>${effectiveIdle === null ? "—" : e(fmtDuration(effectiveIdle))}</strong>
+              <small>对话结束后至少等候</small>
+            </div>
+          </div>
         </div>`,
-        numberRow("interval_seconds", "两次联系至少间隔（基础值）", "秒", 60, 604800,
-          interval ? "当前档位实际约 " + fmtDuration(effectiveInterval) : ""),
-        numberRow("idle_seconds", "对话结束后至少等候（基础值）", "秒", 0, 86400,
-          idle !== undefined && Number.isFinite(idle) ? "当前档位实际约 " + fmtDuration(effectiveIdle) : ""),
+        `<div class="ct-tier-inputs">
+          ${numberRow("interval_seconds", "两次联系至少间隔（基础值）", "秒", 60, 604800,
+            interval ? "当前档位实际约 " + fmtDuration(effectiveInterval) : "")}
+          ${numberRow("idle_seconds", "对话结束后至少等候（基础值）", "秒", 0, 86400,
+            idle !== undefined && Number.isFinite(idle) ? "当前档位实际约 " + fmtDuration(effectiveIdle) : "")}
+        </div>`,
       ], "is-ring-tier")}
       ${fieldBlock("问候窗口 · 内圈", [
         toggle("enable_daily_greetings", "启用每日问候", "三个窗口必须当天内结束，不能跨午夜。"),
-        ...ANCHORS.map(([name, , from, to]) => textRow("greeting_" + name + "_window",
-          {morning:"早间", noon:"午间", evening:"晚间"}[name], from + "-" + to, "形如 " + from + "-" + to, {muted: !greetingsOn})),
-        toggle("allow_insomnia_night_message", "允许深夜一条", "深夜窗口显式有界，并按日限额。"),
+        `<div class="ct-greet-windows">
+          ${ANCHORS.map(([name, , from, to]) => textRow("greeting_" + name + "_window",
+            {morning:"早间", noon:"午间", evening:"晚间"}[name], from + "-" + to, "形如 " + from + "-" + to, {muted: !greetingsOn})).join("")}
+        </div>`,
+        `<div class="ct-greet-night">
+          ${toggle("allow_insomnia_night_message", "允许深夜一条", "深夜窗口显式有界，并按日限额。")}
+        </div>`,
       ], "is-ring-greet")}
     </div>`;
   }
@@ -1455,8 +1470,8 @@ window.CompanionContactPage = (() => {
         min="${min}" max="${max}" step="${step}" inputmode="decimal">
       ${help ? `<small class="ct-field-help">${e(help)}</small>` : ""}</label>`;
   }
-  /* 强度档位是一个**控件**，不是下拉：五档的差别是「更快 / 更多」，而这句话
-     只有并排画出来才成立。选中的档位给一条随档位变长的底条。 */
+  /* 强度档位是一个**控件**，不是下拉：六档按 3×2（窄屏 2×3）均衡排布，
+     各带倍率、换算预览与按 (1 − interval_factor) 变长的底条，「更快 / 更多」一目了然。 */
   function tierPicker(tier) {
     const interval = Number(value("interval_seconds"));
     const idle = Number(value("idle_seconds"));
@@ -1469,11 +1484,15 @@ window.CompanionContactPage = (() => {
         const effectiveIdle = Number.isFinite(idle)
           ? fmtDuration(Math.max(0, Math.round(idle * t.idle))) : "—";
         return `<button type="button" role="radio" aria-checked="${on}" data-tier="${t.key}"
-          class="ct-tier${on ? " is-on" : ""}${dirty("proactive_intensity_preset") ? " is-dirty" : ""}"
+          class="ct-tier${on ? " is-on" : ""}${off ? " is-off" : ""}${dirty("proactive_intensity_preset") ? " is-dirty" : ""}"
           title="${off ? "关闭自动联系" : `间隔 ×${t.interval}　等候 ×${t.idle}`}">
           <span class="ct-tier-bar" style="--fill:${(1 - t.interval) * 100}%"></span>
-          <span class="ct-tier-label">${e(t.label)}</span>
-          ${off ? `<span class="ct-tier-meta">停发自动消息</span>` :
+          <span class="ct-tier-head">
+            <span class="ct-tier-label">${e(t.label)}</span>
+            <span class="ct-tier-indicator" aria-hidden="true">${on ? ICON.check : ""}</span>
+          </span>
+          ${off ? `<span class="ct-tier-meta">停发自动消息</span>
+             <span class="ct-tier-effective">仅保留被动回应</span>` :
             `<span class="ct-tier-meta">间隔 ×${t.interval}</span>
              <span class="ct-tier-effective">约 ${e(effectiveInterval)} · 等候 ${e(effectiveIdle)}</span>`}
         </button>`;
@@ -2343,6 +2362,7 @@ window.CompanionContactPage = (() => {
     return typeof item.trace_window_id === "string" && item.trace_window_id
       ? item.trace_window_id : "legacy:" + JSON.stringify([item.trace_target || "", item.trace_role || ""]);
   }
+  const expandedMaterialCards = new Set();
   function materialCard(item) {
     const records = Array.isArray(item.usage?.records) ? item.usage.records : [];
     const search = [item.category, item.purpose, item.title, item.detail, item.note, item.source, item.url,
@@ -2386,18 +2406,34 @@ window.CompanionContactPage = (() => {
       ${usageHistory.length ? `<ol>${usageHistory.map(record => `<li><time datetime="${e(record.delivered_at || "")}">
         第 ${e(Number.isInteger(record.sequence) ? record.sequence + 1 : "-")} 段 · ${e(materialTime(record.delivered_at))}</time><span>${e(record.text || "")}</span></li>`).join("")}</ol>` : ""}
     </div>` : "";
+    const rawDetail = String(item.detail || "").trim();
+    const rawFull = String(item.full_text || item.body || "").trim();
+    const hasRicherFull = Boolean(rawFull && (rawFull.length > rawDetail.length || rawFull.includes("\n")));
+    const fullBody = hasRicherFull ? rawFull : rawDetail;
+    const canExpand = Boolean(fullBody && (hasRicherFull || rawDetail.length > 220));
+    const cardKey = String(item.id || item.url || item.title || "");
+    const expanded = canExpand && expandedMaterialCards.has(cardKey);
+    const collapsedDetail = rawDetail.length > 220 ? `${rawDetail.slice(0, 220).trimEnd()}…` : rawDetail;
+    const detailMarkup = !fullBody ? ""
+      : expanded
+        ? `<div class="ct-material-fulltext">${e(fullBody)}</div>`
+        : `<p class="ct-material-detail">${e(collapsedDetail)}</p>`;
+    const expandButton = canExpand
+      ? `<button type="button" class="ct-material-expand" data-material-expand="${e(cardKey)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起 ▴" : "展开全文 ▾"}</button>`
+      : "";
     return `<article class="ct-material-card" data-material-card data-scope="${e(item.scope || "role")}"
       data-window-id="${e(item.scope === "window" ? materialWindowKey(item) : "")}"
       data-category="${e(item.category || "")}" data-search="${e(search)}">
       <header class="ct-material-card-head"><span class="ct-material-category">${e(item.category || "素材")}</span>
         <span class="ct-material-purpose">${e(item.purpose || "")}</span></header>
       <h3>${e(item.title || "主动念头")}</h3>
-      ${item.detail ? `<p class="ct-material-detail">${e(item.detail)}</p>` : ""}
+      ${detailMarkup}
       ${contextMarkup}
       ${usageMarkup}
       ${note ? `<p class="ct-material-note">${e(note)}</p>` : ""}
       <footer><span>${e(source)}</span><span>${usage ? "生成于 " : "采集于 "}${e(materialTime(item.captured_at))}</span>
         <span>${usage ? "发送轨迹" : item.expires_at ? "有效至 " + e(materialTime(item.expires_at)) : "有效期未设"}</span>
+        ${expandButton}
         ${href ? `<a class="ct-material-source-link" href="${e(href)}" target="_blank" rel="noopener noreferrer">查看来源</a>` : ""}</footer>
     </article>`;
   }
@@ -2430,8 +2466,11 @@ window.CompanionContactPage = (() => {
       content = `<div class="ct-material-empty${data.materialsState === "failed" ? " is-error" : ""}">${ICON.source}<strong>${e(message)}</strong>
         ${data.materialsError ? `<p>${e(data.materialsError)}</p>` : ""}</div>`;
     } else {
+      const emptyFilterMsg = data.materialKind === "window" && traceCount === 0
+        ? `当天（${e(data.materialDay)}）暂无主动记录，可切换上方「主动记录日期」查看前几日记录`
+        : "当前筛选没有匹配记录";
       content = `<div class="ct-material-grid">${items.map(materialCard).join("")}</div>
-        <p class="ct-material-filter-empty" hidden>当前筛选没有匹配记录</p>`;
+        <p class="ct-material-filter-empty" hidden>${emptyFilterMsg}</p>`;
     }
     const refreshed = data.materialsCheckedAt ? `最近巡视 ${e(materialTime(data.materialsCheckedAt))}` : "";
     const stale = data.materialsState === "stale" ? "最近一次资讯巡视未成功，仍显示已采集的有效外部素材"
@@ -2822,8 +2861,29 @@ window.CompanionContactPage = (() => {
     requestAnimationFrame(() => locate());
     return true;
   }
+  function selectView(viewId) {
+    if (!viewId || !VIEWS.some(([id]) => id === viewId)) return false;
+    if (!root || !data) {
+      pendingView = viewId;
+      return true;
+    }
+    pendingView = "";
+    if (data.view !== viewId) {
+      switchView(viewId);
+      render();
+      if (viewId === "materials") void loadMaterials();
+      if (viewId === "tests") void loadRecipients();
+    } else {
+      const gateSettingsArea = document.getElementById("contact-gate-settings-area");
+      if (gateSettingsArea) gateSettingsArea.hidden = data.view !== "gates";
+    }
+    return true;
+  }
   function openGateSettingsView() {
-    if (!root || !data) return false;
+    if (!root || !data) {
+      pendingView = "gates";
+      return false;
+    }
     if (data.view !== "gates") { switchView("gates"); render(); }
     return focusGateSettings();
   }
@@ -2841,6 +2901,15 @@ window.CompanionContactPage = (() => {
     if (view) {
       switchView(view.dataset.view); render();
       if (view.dataset.view === "materials") void loadMaterials();
+      return;
+    }
+    const expandKey = event.target?.closest?.("[data-material-expand]")?.dataset?.materialExpand || "";
+    if (expandKey) {
+      if (expandedMaterialCards.has(expandKey)) expandedMaterialCards.delete(expandKey);
+      else expandedMaterialCards.add(expandKey);
+      render();
+      const safeKey = expandKey.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      root?.querySelector?.(`[data-material-expand="${safeKey}"]`)?.focus?.({preventScroll:true});
       return;
     }
     const materialKind = event.target.closest("[data-material-kind-filter]")?.dataset.materialKindFilter;
@@ -3240,6 +3309,10 @@ window.CompanionContactPage = (() => {
     }
     /* 页面切换只缓存草稿和筛选，不把旧的网络错误带回新的读取周期。 */
     if (data.error) { data.notice = ""; data.error = false; }
+    if (pendingView && VIEWS.some(([id]) => id === pendingView)) {
+      data.view = pendingView;
+      pendingView = "";
+    }
     const ticket = ++version;
     root.addEventListener("click", clicked);
     root.addEventListener("change", changed);
@@ -3270,6 +3343,7 @@ window.CompanionContactPage = (() => {
   function unmount() {
     window.CompanionScreenObservation?.unmount();
     ++version;
+    expandedMaterialCards.clear();
     pendingFocus = null;
     clearTimeout(testDialogCloseTimer);
     testDialogCloseTimer = null;
@@ -3296,7 +3370,7 @@ window.CompanionContactPage = (() => {
   }
   /* `state` 只为测试驱动而暴露：这一页的 data 是模块私有的，
      测试要断言环的几何与阈值时没有别的入口。 */
-  return {mount, unmount, openGateSettingsView, focusField, viewForField,
+  return {mount, unmount, selectView, openGateSettingsView, focusField, viewForField,
     get state() { return {data}; },
     _internals:{minutes, hm, angle, point, curveOf, curveText, tierOf, arc, quietSpan}};
 })();

@@ -278,7 +278,7 @@ class IncrementalReplyDeliveryTests(StreamingFixture, unittest.IsolatedAsyncioTe
             count += 1
             if count == 1:
                 return [chunk(tools=[dict(index=0, id="read", type="function",
-                    function=dict(name=tool_alias("memo.list"), arguments="{}"))]),
+                    function=dict(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))]),
                     chunk(finish="tool_calls"), chunk(usage=USAGE)]
             return text_chunks(ordered_text(text), size=1)
 

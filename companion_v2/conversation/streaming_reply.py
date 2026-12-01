@@ -9,6 +9,7 @@ from logging import getLogger
 from companion_v2.delivery.media import payload_hash
 from companion_v2.execution.models import TaskError, digest, require, stamp
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.sources.dependencies import validation_batch
 from .foreground import GroundedDraftReviewer
 from .media.reply import reply_manifest
 from .reply_preparation import observed_statements, prepare_reply
@@ -52,6 +53,7 @@ class StreamingReply:
         self.parts = []
         self.reviewer = GroundedDraftReviewer()
         self.finished = False
+        self._db_stream_open = False
         self.sender = None
         self.sent_count = 0
         self.failure = asyncio.Event()
@@ -131,6 +133,58 @@ class StreamingReply:
                 return None
             raise TaskError("message_parts_invalid", "stream presentation produced invalid reply text") from error
 
+    def _validate_draft_sync(self, draft):
+        # Keep ``messages.request`` outside ``validation_batch`` because it may
+        # open a write transaction to record open-item exposure after its own read snapshot.
+        current = self.messages.request(self.run)
+        at = self.messages.tasks.now()
+        with validation_batch(self.messages.runtime, at):
+            return self.reviewer.review(draft, current.context, observed_at=at).approved
+
+    def _append_part_sync(self, call_id, text, *, final=False):
+        batch_id = self.run.task.spec.request_ref
+        context = self.run.task.spec.context
+        published = self.published
+        prior_parts = tuple(self.parts)
+        with self.messages.runtime.transaction() as connection:
+            at = self.messages.tasks.now()
+            with validation_batch(self.messages.runtime, at):
+                self.run.validate()
+                batch = self.messages.batch(batch_id)
+                if not published:
+                    if batch["state"] != "sealed" or batch["call_id"] is not None:
+                        raise TaskError("message_manifest_exists", "original stream cannot be published twice")
+                    connection.execute("INSERT INTO conversation_reply_streams VALUES (?, ?, 'open', ?)",
+                                       (batch_id, call_id, stamp(at)))
+                else:
+                    validate_stream(self.messages, batch, context, at, final=final)
+                sequence = len(prior_parts) + 1
+                part_id = "part-" + digest([batch_id, sequence])
+                connection.execute("""INSERT INTO conversation_parts
+                    (part_id, batch_id, sequence, text, payload_hash, state) VALUES (?, ?, ?, ?, ?, 'pending')""",
+                    (part_id, batch_id, sequence, text, payload_hash(text)))
+                connection.execute("""INSERT INTO conversation_voice_diagnostics
+                    (part_id, candidate_reason, render_state, component_order_json, text_hidden)
+                    VALUES (?, 'voice_disabled', 'not_applicable', '[]', 0)""", (part_id,))
+                parts = (*prior_parts, text)
+                if sum(map(len, parts)) > 65536:
+                    raise TaskError("message_parts_invalid", "stream presentation exceeds the reply limit")
+                connection.execute("""UPDATE conversation_batches SET state = 'ready', revision = revision + 1,
+                    call_id = ?, manifest_hash = ?, part_count = ?, presentation_action = 'text' WHERE batch_id = ?""",
+                    (call_id, reply_manifest(batch_id, call_id, parts), len(parts), batch_id))
+        if not published:
+            self._db_stream_open = True
+        return part_id, sequence, call_id
+
+    def _mark_stream_state_sync(self, state, *, validate=False):
+        with self.messages.runtime.transaction() as connection:
+            if validate:
+                self.run.validate()
+            connection.execute(
+                "UPDATE conversation_reply_streams SET state = ?, observed_at = ? WHERE batch_id = ?",
+                (state, stamp(self.messages.tasks.now()), self.run.task.spec.request_ref),
+            )
+
     async def observe(self, call_id, draft):
         if self.sender is not None and self.sender.done():
             self.sender.result()
@@ -143,8 +197,7 @@ class StreamingReply:
         self.observed_call = call_id
         if not draft.text.startswith(self.source):
             raise TaskError("message_stream_changed", "reply prefix changed after publication")
-        current = self.messages.request(self.run)
-        if not self.reviewer.review(draft, current.context, observed_at=self.messages.tasks.now()).approved:
+        if not await asyncio.to_thread(self._validate_draft_sync, draft):
             raise TaskError("draft_not_grounded", "stream evidence is outside the sealed materials")
         self.source = draft.text
         if self.presentation.forbidden_word_guard(self.source,
@@ -161,32 +214,11 @@ class StreamingReply:
 
     async def _append(self, call_id, text, *, final=False):
         batch_id = self.run.task.spec.request_ref
-        context = self.run.task.spec.context
-        with self.messages.runtime.transaction() as connection:
-            self.run.validate()
-            batch = self.messages.batch(batch_id)
-            if not self.published:
-                if batch["state"] != "sealed" or batch["call_id"] is not None:
-                    raise TaskError("message_manifest_exists", "original stream cannot be published twice")
-                connection.execute("INSERT INTO conversation_reply_streams VALUES (?, ?, 'open', ?)",
-                                   (batch_id, call_id, stamp(self.messages.tasks.now())))
-                self.call_id = call_id
-            else:
-                validate_stream(self.messages, batch, context, self.messages.tasks.now(), final=final)
-            sequence = len(self.parts) + 1
-            part_id = "part-" + digest([batch_id, sequence])
-            connection.execute("""INSERT INTO conversation_parts
-                (part_id, batch_id, sequence, text, payload_hash, state) VALUES (?, ?, ?, ?, ?, 'pending')""",
-                (part_id, batch_id, sequence, text, payload_hash(text)))
-            connection.execute("""INSERT INTO conversation_voice_diagnostics
-                (part_id, candidate_reason, render_state, component_order_json, text_hidden)
-                VALUES (?, 'voice_disabled', 'not_applicable', '[]', 0)""", (part_id,))
-            parts = (*self.parts, text)
-            if sum(map(len, parts)) > 65536:
-                raise TaskError("message_parts_invalid", "stream presentation exceeds the reply limit")
-            connection.execute("""UPDATE conversation_batches SET state = 'ready', revision = revision + 1,
-                call_id = ?, manifest_hash = ?, part_count = ?, presentation_action = 'text' WHERE batch_id = ?""",
-                (call_id, reply_manifest(batch_id, call_id, parts), len(parts), batch_id))
+        part_id, sequence, committed_call_id = await asyncio.to_thread(
+            self._append_part_sync, call_id, text, final=final
+        )
+        if not self.published:
+            self.call_id = committed_call_id
         self.parts.append(text)
         logger.info("[CompanionV2] 流式回复分段已校验 batch=%s part=%s sequence=%d 正文=%r",
                     batch_id, part_id, sequence, text)
@@ -212,8 +244,7 @@ class StreamingReply:
             return False
         if call_id != self.call_id or draft.action != "text" or getattr(draft, "images", ()) or not draft.text.startswith(self.source):
             raise TaskError("message_stream_changed", "final response changed its published prefix or action")
-        current = self.messages.request(self.run)
-        if not self.reviewer.review(draft, current.context, observed_at=self.messages.tasks.now()).approved:
+        if not await asyncio.to_thread(self._validate_draft_sync, draft):
             raise TaskError("draft_not_grounded", "final stream evidence is no longer authorized")
         if self.presentation.forbidden_word_guard(draft.text,
                 scope_kind=self.run.task.spec.context.scope.kind.value) is not None:
@@ -228,10 +259,7 @@ class StreamingReply:
             text = self._prepare(tail, draft)
             if text is not None:
                 await self._append(call_id, text, final=True)
-        with self.messages.runtime.transaction() as connection:
-            self.run.validate()
-            connection.execute("UPDATE conversation_reply_streams SET state = 'complete', observed_at = ? WHERE batch_id = ?",
-                               (stamp(self.messages.tasks.now()), self.run.task.spec.request_ref))
+        await asyncio.to_thread(self._mark_stream_state_sync, "complete", validate=True)
         self.finished = True
         return True
 
@@ -240,13 +268,11 @@ class StreamingReply:
             if not self.sender.done():
                 self.sender.cancel()
             await asyncio.gather(self.sender, return_exceptions=True)
-        if self.published and not self.finished:
-            with self.messages.runtime.transaction() as connection:
-                connection.execute("UPDATE conversation_reply_streams SET state = 'interrupted', observed_at = ? WHERE batch_id = ?",
-                                   (stamp(self.messages.tasks.now()), self.run.task.spec.request_ref))
+        if (self.published or self._db_stream_open) and not self.finished:
+            await asyncio.to_thread(self._mark_stream_state_sync, "interrupted", validate=False)
 
 
-async def send_stream_part(delivery, runner, run, part_id, settings):
+def _prepare_stream_part_sync(delivery, run, part_id, settings):
     run.validate()
     part = delivery._part(part_id)
     previous = delivery.runtime.read_one("""SELECT * FROM conversation_parts
@@ -261,10 +287,16 @@ async def send_stream_part(delivery, runner, run, part_id, settings):
         raise TaskError("conversation_delivery_deadline", "stream spacing exceeds the original deadline")
     task = require(delivery.queue_next(run.task.spec.context, part["batch_id"],
                                      deadline_at=run.task.spec.deadline_at, not_before=due)).task
+    return task, due
+
+
+async def send_stream_part(delivery, runner, run, part_id, settings):
+    task, due = await asyncio.to_thread(_prepare_stream_part_sync, delivery, run, part_id, settings)
     while due > delivery.tasks.now():
         await asyncio.sleep(min(0.1, (due - delivery.tasks.now()).total_seconds()))
-        run.validate()
-    run.validate()
+        await asyncio.to_thread(run.validate)
+    await asyncio.to_thread(run.validate)
     result = require(await runner.run(run.task.spec.context, task.task_id))
-    if result.task is None or result.task.state != "succeeded" or delivery._part(part_id)["state"] != "delivered":
+    delivered = await asyncio.to_thread(lambda: delivery._part(part_id)["state"] == "delivered")
+    if result.task is None or result.task.state != "succeeded" or not delivered:
         raise TaskError("message_delivery_unresolved", "incremental reply needs a confirmed original receipt")

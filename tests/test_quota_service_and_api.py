@@ -1280,6 +1280,182 @@ class QuotaWebApiIntegrationTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_transient_subscription_failure_preserves_cached_subscriptions_while_confirmed_empty_clears(self):
+        from datetime import timedelta
+
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                now_box = [datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)]
+                mode = ["ok_with_plan"]
+                balance_raw = [25_000_000]  # 500 🍪 / ¥50
+
+                def router(method, url, _kw):
+                    now_ts = int(now_box[0].timestamp())
+                    if url.endswith("/api/status"):
+                        return _FakeResponse(
+                            200,
+                            {
+                                "success": True,
+                                "data": {
+                                    "system_name": "Resilient Relay",
+                                    "server_address": "https://resilient.example.test",
+                                    "quota_display_type": "CUSTOM",
+                                    "quota_per_unit": 500000,
+                                    "custom_currency_symbol": "🍪",
+                                    "custom_currency_exchange_rate": 10,
+                                    "price": 1,
+                                },
+                            },
+                        )
+                    if url.endswith("/api/user/self"):
+                        return _FakeResponse(
+                            200,
+                            {"success": True, "data": {"id": 7, "quota": balance_raw[0], "used_quota": 5_000_000}},
+                        )
+                    if url.endswith("/api/user/topup/info"):
+                        return _FakeResponse(200, {"success": True, "data": {"price": 1, "pay_methods": [{"type": "alipay"}]}})
+                    if "/api/log/self" in url:
+                        return _FakeResponse(200, {"success": True, "data": {"items": []}})
+                    if url.endswith("/api/subscription/self"):
+                        if mode[0] == "ok_with_plan":
+                            return _FakeResponse(
+                                200,
+                                {
+                                    "success": True,
+                                    "data": {
+                                        "subscriptions": [
+                                            {
+                                                "plan": {"title": "Pro"},
+                                                "subscription": {
+                                                    "status": "active",
+                                                    "amount_total": 50_000_000,
+                                                    "amount_used": 10_000_000,
+                                                    "end_time": now_ts + 86400 * 20,
+                                                    "quota_limits": [
+                                                        {
+                                                            "period_seconds": 604800,
+                                                            "amount_total": 15_000_000,
+                                                            "amount_used": 5_000_000,
+                                                            "last_reset_time": now_ts - 86400,
+                                                        }
+                                                    ],
+                                                },
+                                            }
+                                        ]
+                                    },
+                                },
+                            )
+                        if mode[0] == "timeout":
+                            raise asyncio.TimeoutError()
+                        if mode[0] == "http_503":
+                            return _FakeResponse(503, b"service temporarily unavailable")
+                        if mode[0] == "confirmed_empty":
+                            return _FakeResponse(200, {"success": True, "data": {"subscriptions": []}})
+                    return _FakeResponse(404, b"")
+
+                ctrl = _make_controller(tmp)
+                ctrl.now = lambda: now_box[0]
+                svc = get_quota_watch_service(
+                    ctrl,
+                    Path(tmp),
+                    session_factory=_mock_factory(router)[0],
+                )
+                svc.manual_cooldown_seconds = 0.0
+                _, _, tok = svc.store.read()
+                svc.store.upsert_station(
+                    tok,
+                    {
+                        "id": "resilient-st",
+                        "name": "Resilient Relay",
+                        "adapter_id": "newapi",
+                        "base_url": "https://resilient.example.test",
+                        "auth_token": "tok-resilient",
+                        "participate_in_awareness": True,
+                    },
+                )
+
+                # 1) Initial healthy refresh caches Pro subscription with 7-day rolling window
+                snap1 = await svc.refresh_station("resilient-st")
+                self.assertTrue(snap1.ok)
+                self.assertAlmostEqual(snap1.remaining, 500.0, places=2)
+                self.assertFalse(snap1.subscriptions_stale)
+                self.assertEqual(snap1.subscriptions_error, "")
+                self.assertEqual(len(snap1.subscriptions), 1)
+                self.assertEqual(snap1.subscriptions[0]["name"], "Pro")
+                self.assertEqual(snap1.subscriptions[0]["windows"][0]["label"], "每7天额度")
+
+                # 2) Slow refresh: /api/user/self updates balance to 480 🍪, /api/subscription/self times out ->
+                #    cached Pro subscription + rolling window MUST be preserved (never wiped to [])!
+                balance_raw[0] = 24_000_000
+                mode[0] = "timeout"
+                snap2 = await svc.refresh_station("resilient-st")
+                self.assertTrue(snap2.ok)
+                self.assertAlmostEqual(snap2.remaining, 480.0, places=2)
+                self.assertTrue(snap2.subscriptions_stale)
+                self.assertIn("超时", snap2.subscriptions_error)
+                self.assertIn("已沿用上次缓存", snap2.subscriptions_error)
+                self.assertEqual(len(snap2.subscriptions), 1)
+                self.assertEqual(snap2.subscriptions[0]["name"], "Pro")
+                self.assertEqual(snap2.subscriptions[0]["windows"][0]["label"], "每7天额度")
+
+                # 3) refresh_all with HTTP 503 on /api/subscription/self ALSO preserves cached subscriptions
+                balance_raw[0] = 23_000_000
+                mode[0] = "http_503"
+                snaps_all = await svc.refresh_all(force=True)
+                snap3 = snaps_all["resilient-st"]
+                self.assertTrue(snap3.ok)
+                self.assertAlmostEqual(snap3.remaining, 460.0, places=2)
+                self.assertTrue(snap3.subscriptions_stale)
+                self.assertIn("503", snap3.subscriptions_error)
+                self.assertIn("已沿用上次缓存", snap3.subscriptions_error)
+                self.assertEqual(len(snap3.subscriptions), 1)
+                self.assertEqual(snap3.subscriptions[0]["name"], "Pro")
+
+                # 4) refresh_for_awareness on stale snapshot with timeout ALSO preserves cached subscriptions
+                now_box[0] = now_box[0] + timedelta(minutes=10)
+                mode[0] = "timeout"
+                specs, _, _, _ = svc._effective_stations()
+                aw_snaps = await svc.refresh_for_awareness(specs)
+                snap_aw = aw_snaps["resilient-st"]
+                self.assertTrue(snap_aw.subscriptions_stale)
+                self.assertEqual(len(snap_aw.subscriptions), 1)
+                self.assertEqual(snap_aw.subscriptions[0]["name"], "Pro")
+
+                # 5) Confirmed HTTP 200 empty [] clears cached subscriptions & resets stale flags!
+                mode[0] = "confirmed_empty"
+                snap_cleared = await svc.refresh_station("resilient-st")
+                self.assertTrue(snap_cleared.ok)
+                self.assertEqual(snap_cleared.subscriptions, ())
+                self.assertFalse(snap_cleared.subscriptions_stale)
+                self.assertEqual(snap_cleared.subscriptions_error, "")
+
+                # 6) Cross-origin safety guard: never carry cached subscriptions across different server_address origins
+                from companion_v2.model_gateway.quota import QuotaSnapshot
+
+                foreign_prev = QuotaSnapshot(
+                    station_id="resilient-st",
+                    ok=True,
+                    remaining=10.0,
+                    server_address="https://old-host.example.test",
+                    subscriptions=snap1.subscriptions,
+                )
+                transient_new = QuotaSnapshot(
+                    station_id="resilient-st",
+                    ok=True,
+                    remaining=20.0,
+                    server_address="https://new-host.example.test",
+                    subscriptions=(),
+                    subscriptions_stale=True,
+                    subscriptions_error="订阅接口请求超时",
+                )
+                merged_cross = svc._merge_transient_subscriptions(transient_new, foreign_prev)
+                self.assertEqual(merged_cross.subscriptions, ())
+                self.assertTrue(merged_cross.subscriptions_stale)
+
+                await close_quota_watch_services(ctrl)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -482,6 +482,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
         generated_images = getattr(getattr(application, "messages", None), "generated_images", None)
         if generated_images is not None:
             generated_images.read_qzone_life_image = self.read_qzone_life_image
+            generated_images.read_qzone_life_image_prompt = self.read_qzone_life_image_prompt
         proactive_images = getattr(getattr(application, "proactive", None), "images", None)
         if proactive_images is not None:
             proactive_images.port = self
@@ -632,7 +633,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
         from companion_v2.qzone.life_images import CALL_ID
 
         for declaration, lease in self._entries.values():
-            if declaration.descriptor.tool.action != "image.generate":
+            if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
                 continue
             read = getattr(lease.port, "read_background_original", None)
             if callable(read):
@@ -640,6 +641,58 @@ class NativeExtensionRegistry(AstrBotToolPort):
                             task_id=spec.task_id, invocation_id=spec.request_ref, call_id=CALL_ID,
                             operation_id=operation_id, receipt_ref=receipt_ref, load_content=load_content)
         return None
+
+    @staticmethod
+    def _extract_background_prompt(operation) -> str:
+        """Read the original generation prompt from a settled background image operation."""
+        request = operation.get("request") if isinstance(operation, dict) else None
+        if isinstance(request, dict):
+            envelope = request.get("envelope")
+            if isinstance(envelope, dict):
+                arguments = envelope.get("arguments")
+                if isinstance(arguments, dict) and isinstance(arguments.get("prompt"), str):
+                    prompt = arguments["prompt"].strip()
+                    if prompt:
+                        return prompt
+            if isinstance(request.get("prompt"), str) and request["prompt"].strip():
+                return request["prompt"].strip()
+        receipt = operation.get("receipt") if isinstance(operation, dict) else None
+        backend = receipt.get("backend") if isinstance(receipt, dict) else None
+        gen_prompt = backend.get("generation_prompt") if isinstance(backend, dict) else None
+        if isinstance(gen_prompt, dict) and isinstance(gen_prompt.get("positive"), str):
+            return gen_prompt["positive"].strip()
+        return ""
+
+    def read_qzone_life_image_prompt(self, spec, operation_id, receipt_ref) -> str:
+        from companion_v2.qzone.life_images import CALL_ID
+
+        context_doc = json.loads(encode(spec.context))
+        for declaration, lease in self._entries.values():
+            if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
+                continue
+            read = getattr(lease.port, "read_background_prompt", None)
+            if callable(read):
+                try:
+                    value = read(context_doc, origin_key=spec.context.key,
+                                 task_id=spec.task_id, invocation_id=spec.request_ref, call_id=CALL_ID,
+                                 operation_id=operation_id, receipt_ref=receipt_ref)
+                    if isinstance(value, str) and value.strip():
+                        return value
+                except (NativeImageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError, IndexError):
+                    continue
+            read_op = getattr(lease.port, "_read_background_operation", None)
+            if callable(read_op):
+                try:
+                    operation, _artifact = read_op(
+                        context_doc, origin_key=spec.context.key,
+                        task_id=spec.task_id, invocation_id=spec.request_ref, call_id=CALL_ID,
+                        operation_id=operation_id, receipt_ref=receipt_ref)
+                    value = self._extract_background_prompt(operation)
+                    if value:
+                        return value
+                except (NativeImageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError, IndexError):
+                    continue
+        return ""
 
     def role_image_route(self, context, identity=None):
         external = self.application.external if self.application else None

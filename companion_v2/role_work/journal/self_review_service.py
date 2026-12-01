@@ -21,6 +21,7 @@ from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, Ta
     TaskRegistration, TaskResult, TaskSpec, digest, encode, require, stamp)
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.service import outcome
+from companion_v2.expression import feedback as expression_feedback
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.memory.activity_receipts import RoleReceiptReader
 from companion_v2.model_gateway.models import ModelTaskProfile
@@ -81,10 +82,13 @@ def self_review_profile(provider, *, max_output_tokens=1024):
         max_output_tokens=max_output_tokens)
 
 
-def parse_output(raw, *, allowed_evidence, now):
+def parse_output(raw, *, allowed_evidence, now, allowed_signal_ids=None):
     """Bridge the candidate contract onto this service's error vocabulary."""
     try:
-        return self_review.parse_output(raw, allowed_evidence=allowed_evidence, now=now)
+        return self_review.parse_output(
+            raw, allowed_evidence=allowed_evidence, now=now,
+            allowed_signal_ids=allowed_signal_ids,
+        )
     except ValueError as error:
         raise TaskError("self_review_output_invalid", str(error) or "self-review output is invalid") from error
 
@@ -240,28 +244,45 @@ class SelfReviewService:
         context = job["context"]
         await self.guard(context, job["instruction"])
         run.validate()
+        owner_key = digest(self.evidence.receipts.life.owner(context))
+        scope_key = digest(context.scope)
+        active_rules = expression_feedback.recent_adopted_rules(
+            self.runtime, owner_key=owner_key, scope_key=scope_key, at=self.tasks.now(),
+        )
         material = {"review_window": job["window_document"], "evidence": job["catalogue"]}
+        prompt_text = PROMPT
+        if active_rules:
+            material["active_expression_rules"] = active_rules
+            prompt_text = (
+                PROMPT
+                + "\n若 active_expression_rules 中有规则在对话证据里获得用户针对角色说话方式的明确正/负反馈"
+                + "（注意排除用户吐槽同事、影视角色等第三方语境），可在可选字段 rule_feedback 中返回 "
+                + "[{\"signal_id\":\"...\",\"verdict\":\"positive|negative|neutral\",\"evidence_handle\":\"...\"}]；无明确证据则省略。"
+            )
         request = PromptRequest(BackgroundPromptTrigger(job["request_key"], context.actor.principal,
             context.scope, job["at"]), job["instruction"], SealedForegroundContext(
                 (PromptMaterial(OWNER, "role_self_review_evidence", encode(material)),), (), ()),
-            PROMPT, context.role_binding, output_format=OUTPUT_FORMAT,
+            prompt_text, context.role_binding, output_format=OUTPUT_FORMAT,
             response_format="json_object")
         completion = await self.gateway.generate(run, request)
         try:
             if completion.draft is None:
                 raise TaskError("self_review_output_invalid", "self-review needs a complete response")
+            allowed_signals = {item["signal_id"] for item in active_rules} if active_rules else set()
             output = parse_output(completion.draft.text,
-                allowed_evidence=evidence_handles(job["window"]), now=self.tasks.now())
+                allowed_evidence=evidence_handles(job["window"]), now=self.tasks.now(),
+                allowed_signal_ids=allowed_signals)
             await self.guard(context, job["instruction"])
             with self.runtime.transaction() as connection:
                 run.validate()
                 run.begin_effect()
                 run_id = "self-review:" + digest([context.key, job["request_key"]])
-                at = stamp(self.tasks.now())
+                now = self.tasks.now()
+                at = stamp(now)
                 has_questions = any(item.kind == "ask_user" for item in output.guidance)
                 connection.execute("""INSERT INTO role_self_review_runs VALUES
                     (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (run_id, digest(self.evidence.receipts.life.owner(context)), digest(context.scope),
+                    (run_id, owner_key, scope_key,
                      encode(job["window_document"]), job["material_hash"], output.summary,
                      "pending" if has_questions else "decided", at, None if has_questions else at))
                 for ordinal, item in enumerate(output.guidance):
@@ -274,12 +295,17 @@ class SelfReviewService:
                     decision_key = digest([run_id, ordinal, "automatic"]) if automatic else None
                     connection.execute("""INSERT INTO role_self_review_items VALUES
                         (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (run_id + ":item:" + str(ordinal), run_id, digest(self.evidence.receipts.life.owner(context)),
-                         digest(context.scope), item.kind, item.observation, item.next_action,
+                        (run_id + ":item:" + str(ordinal), run_id, owner_key,
+                         scope_key, item.kind, item.observation, item.next_action,
                          item.confidence, encode(sorted(item.evidence_handles)), stamp(item.expires_at),
                          state, at, decided_at, decided_by, decision_key, ordinal))
+                if output.rule_feedback:
+                    expression_feedback.apply_structured_feedback(
+                        connection, owner_key=owner_key, scope_key=scope_key,
+                        verdicts=output.rule_feedback, source_run_id=run_id, at=now,
+                    )
                 require(self.operations.transition(run.task.task_id, expected_state=OperationState.ACCEPTED,
-                    next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
+                    next_state=OperationState.COMPLETED, observed_at=now))
                 self.committed.add(run.task.task_id)
                 run.record_operation(run.task.task_id)
             self.app.notify()

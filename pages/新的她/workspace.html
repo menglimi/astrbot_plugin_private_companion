@@ -57,7 +57,8 @@
           <div id="source-editor-body" class="source-editor-body" hidden>
             <p class="source-editor-hint muted">可直接修改下方起点文本；这里仅作优化起点，不会改动 AstrBot 线上人设。</p>
             <label class="sr-only" for="source-text">原人设文本</label>
-            <textarea id="source-text" rows="7" maxlength="30000" placeholder="把想优化的人设粘贴在这里，或点右上角「切换人设」一键载入。"></textarea>
+            <textarea id="source-text" rows="7" placeholder="把想优化的人设粘贴在这里，或点右上角「切换人设」一键载入。"></textarea>
+            <p id="source-limit-hint" class="field-limit-hint" role="alert" hidden></p>
           </div>
         </section>
         <section class="card dialogue">
@@ -74,7 +75,8 @@
         <details class="card confirmed-panel" open><summary>已确认的设定 <small>可编辑</small></summary><div class="card-body"><label class="sr-only" for="confirmed">已确认的设定</label><textarea id="confirmed" rows="5" maxlength="16000" placeholder="聊清楚的设定会汇集在这里，你也可以直接修改。"></textarea></div></details>
         <section class="card manuscript">
           <div class="section-heading"><div><h2>人设稿</h2><small class="draft-hint">先聊清楚方向，再整理成稿；也可以直接手写。</small></div><button id="generate-draft" class="button small" type="button">整理成稿</button></div>
-          <label class="sr-only" for="draft-text">可编辑的人设正文</label><textarea id="draft-text" rows="17" maxlength="65536" placeholder="确认方向后，点击“整理成稿”。也可以在这里手动写下初稿。"></textarea>
+          <label class="sr-only" for="draft-text">可编辑的人设正文</label><textarea id="draft-text" rows="17" placeholder="确认方向后，点击“整理成稿”。也可以在这里手动写下初稿。"></textarea>
+          <p id="draft-limit-hint" class="field-limit-hint" role="alert" hidden></p>
           <div class="draft-foot">
             <small id="draft-count" class="muted">0 字</small>
             <div class="actions">

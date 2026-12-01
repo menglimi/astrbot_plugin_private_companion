@@ -17,13 +17,28 @@ from companion_v2.execution.models import digest, stamp
 logger = logging.getLogger(__name__)
 INJECTION_PREFIX = "role.expression.feedback.injection.v1:"
 PENDING_PREFIX = "role.expression.feedback.pending.v1:"
+CANDIDATE_PREFIX = "role.expression.feedback.candidate.v1:"
 USAGE_PREFIX = "role.expression.feedback.usage.v1:"
 FEEDBACK_WINDOW = timedelta(minutes=10)
+CANDIDATE_WINDOW = timedelta(hours=36)
 NEGATIVE_REVIEW_THRESHOLD = 2
 
+# Deterministic fast path: only match direct second-person or style-targeted
+# complaints. Bare third-party sentiment words ("尴尬", "油腻", "好尬", "吵死")
+# no longer fire instant strikes on stories about coworkers or movies; they are
+# captured as soft candidates for background self-review evaluation.
 _NEGATIVE = re.compile(
-    r"(别这么说|别这样说|别学|不像你|正常说话|好尬|尴尬|油腻|别夹|别装|"
-    r"这个语气.{0,6}(?:怪|烦|恶心|不喜欢)|你怎么说话|说话怎么.{0,6}怪|闭嘴|吵死)",
+    r"(?:(?<![他她它])(?:别这么说|别这样说)|"
+    r"别学(?:我|着|这样|这么|这种|这个|说话|人说话)|"
+    r"不像你|正常说话|别夹|别装|"
+    r"(?:你|这个语气|这样说话|这么说话|你这样|你这么|这话|^说话)[^他她它]{0,6}"
+    r"(?:好尬|太尬|尴尬|油腻|怪|烦|恶心|不喜欢)|"
+    r"你怎么说话|(?:^|你)说话怎么.{0,6}怪|"
+    r"(?:你|快|给我)闭嘴|^闭嘴[！!。.~～]*$|(?:你|^说话)吵死)",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_NEGATIVE = re.compile(
+    r"(?:好尬|太尬|尴尬|油腻|闭嘴|吵死|说话(?:怎么)?.{0,6}怪)",
     re.IGNORECASE,
 )
 _POSITIVE = re.compile(
@@ -44,6 +59,10 @@ def injection_key(batch_id):
 
 def pending_key(owner_key, scope_key):
     return PENDING_PREFIX + digest([owner_key, scope_key])
+
+
+def candidate_key(owner_key, scope_key):
+    return CANDIDATE_PREFIX + digest([owner_key, scope_key])
 
 
 def _usage_prefix(owner_key, scope_key):
@@ -187,6 +206,16 @@ def classify(text):
     return "positive" if _POSITIVE.search(cleaned) else ""
 
 
+def is_ambiguous_negative(text):
+    """True when text contains bare style/cringe words without clear 2nd-person target."""
+    if type(text) is not str:
+        return False
+    cleaned = " ".join(text.strip().split())[:260]
+    if not cleaned or _NEGATIVE.search(cleaned) or _POSITIVE.search(cleaned):
+        return False
+    return bool(_AMBIGUOUS_NEGATIVE.search(cleaned))
+
+
 def _usage_entry(value, signal_id):
     try:
         entry = json.loads(value)
@@ -260,6 +289,11 @@ def consume_feedback(connection, *, owner_key, scope_key, channel, text, receive
     signal = classify(text)
     seen_after = pending["seen_after"] + 1
     if not signal:
+        if is_ambiguous_negative(text):
+            _record_soft_candidate(
+                connection, owner_key=owner_key, scope_key=scope_key,
+                signal_ids=pending["signal_ids"], at=received_at,
+            )
         max_unmatched = 3 if channel == "group" else 1
         if seen_after >= max_unmatched:
             connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (key,))
@@ -267,8 +301,36 @@ def consume_feedback(connection, *, owner_key, scope_key, channel, text, receive
             _write(connection, key, {**pending, "seen_after": seen_after})
         return {}
 
+    updated, demoted = _apply_signal_delta(
+        connection,
+        owner_key=owner_key,
+        signal_ids=tuple(dict.fromkeys(pending["signal_ids"])),
+        signal=signal,
+        source_id=pending["batch_id"],
+        at=received_at,
+        reason_text="收到两次以上明确负向反馈，已退回复审",
+    )
+    connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (key,))
+    return {"signal": signal, "updated_rules": updated, "demoted_rules": demoted}
+
+
+def _record_soft_candidate(connection, *, owner_key, scope_key, signal_ids, at):
+    key = candidate_key(owner_key, scope_key)
+    existing = _read(connection, key)
+    prior_ids = list(existing.get("signal_ids", ())) if isinstance(existing, dict) else []
+    merged = list(dict.fromkeys([*signal_ids, *prior_ids]))[:16]
+    _write(connection, key, {
+        "owner_key": owner_key,
+        "scope_key": scope_key,
+        "signal_ids": merged,
+        "observed_at": stamp(at),
+    })
+
+
+def _apply_signal_delta(connection, *, owner_key, signal_ids, signal, source_id, at,
+                        reason_text, restrict_scope=None):
     updated, demoted = 0, 0
-    for signal_id in dict.fromkeys(pending["signal_ids"]):
+    for signal_id in signal_ids:
         if type(signal_id) is not str or not signal_id or len(signal_id) > 512:
             continue
         row = connection.execute("""SELECT scope_key, state FROM expression_style_signals
@@ -277,6 +339,8 @@ def consume_feedback(connection, *, owner_key, scope_key, channel, text, receive
         if row is None or row["state"] != "adopted":
             continue
         source_scope = row["scope_key"]
+        if restrict_scope is not None and source_scope != restrict_scope:
+            continue
         metadata_key = _usage_prefix(owner_key, source_scope) + digest(signal_id)
         stored = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (metadata_key,)).fetchone()
         previous = _usage_entry(stored["value"], signal_id) if stored is not None else None
@@ -285,20 +349,105 @@ def consume_feedback(connection, *, owner_key, scope_key, channel, text, receive
         count_field = "positive_count" if signal == "positive" else "negative_count"
         previous[count_field] += 1
         previous["last_feedback"] = signal
-        previous["last_feedback_at"] = stamp(received_at)
+        previous["last_feedback_at"] = stamp(at)
         updated += 1
         if (signal == "negative" and previous["negative_count"] >= NEGATIVE_REVIEW_THRESHOLD
                 and previous["negative_count"] > previous["positive_count"]):
-            reason = "收到两次以上明确负向反馈，已退回复审"
-            decision_key = digest(["expression-style-feedback.v1", pending["batch_id"], signal_id,
+            decision_key = digest(["expression-style-feedback.v1", source_id, signal_id,
                                    previous["negative_count"], previous["positive_count"]])
             changed = connection.execute("""UPDATE expression_style_signals
                 SET state = 'pending', decided_at = ?, decided_by = 'expression_feedback', decision_key = ?
                 WHERE signal_id = ? AND owner_key = ? AND scope_key = ? AND state = 'adopted'""",
-                (stamp(received_at), decision_key, signal_id, owner_key, source_scope))
+                (stamp(at), decision_key, signal_id, owner_key, source_scope))
             if changed.rowcount:
-                previous["review_reason"] = reason
+                previous["review_reason"] = reason_text
                 demoted += 1
         _write(connection, metadata_key, previous)
-    connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (key,))
-    return {"signal": signal, "updated_rules": updated, "demoted_rules": demoted}
+    return updated, demoted
+
+
+def _within_window(saved, field, at, window):
+    if at is None:
+        return True
+    raw = saved.get(field)
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        observed = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if (observed.tzinfo is None or observed.utcoffset() is None
+            or at.tzinfo is None or at.utcoffset() is None):
+        return False
+    return at - observed <= window
+
+
+def recent_adopted_rules(runtime, *, owner_key, scope_key, limit=12, at=None):
+    """Return bounded active expression rules for background self-review evaluation."""
+    rows = runtime.read_all("""SELECT signal_id, dimension, observation, proposal
+        FROM expression_style_signals
+        WHERE owner_key = ? AND scope_key = ? AND state = 'adopted'
+        ORDER BY COALESCE(decided_at, created_at) DESC, signal_id DESC
+        LIMIT ?""", (owner_key, scope_key, max(1, min(int(limit), 24))))
+    if not rows:
+        return []
+    priority = []
+    cand_key = candidate_key(owner_key, scope_key)
+    pend_key = pending_key(owner_key, scope_key)
+    with runtime.transaction() as connection:
+        saved_cand = _read(connection, cand_key)
+        if isinstance(saved_cand, dict):
+            if _within_window(saved_cand, "observed_at", at, CANDIDATE_WINDOW):
+                for sid in saved_cand.get("signal_ids") or ():
+                    if isinstance(sid, str) and sid not in priority:
+                        priority.append(sid)
+            else:
+                connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (cand_key,))
+        saved_pend = _read(connection, pend_key)
+        if isinstance(saved_pend, dict) and _within_window(saved_pend, "delivered_at", at, CANDIDATE_WINDOW):
+            for sid in saved_pend.get("signal_ids") or ():
+                if isinstance(sid, str) and sid not in priority:
+                    priority.append(sid)
+    order = {sid: idx for idx, sid in enumerate(priority)}
+    items = [
+        {
+            "signal_id": row["signal_id"],
+            "dimension": row["dimension"],
+            "observation": str(row["observation"] or "")[:160],
+            "proposal": str(row["proposal"] or "")[:160],
+        }
+        for row in rows
+    ]
+    items.sort(key=lambda item: (0 if item["signal_id"] in order else 1, order.get(item["signal_id"], 999)))
+    return items[:limit]
+
+
+def apply_structured_feedback(connection, *, owner_key, scope_key, verdicts, source_run_id, at):
+    """Apply validated LLM self-review verdicts to adopted rules inside one transaction."""
+    total_updated, total_demoted = 0, 0
+    seen = set()
+    for entry in (verdicts or ())[:16]:
+        if isinstance(entry, dict):
+            signal_id = entry.get("signal_id")
+            verdict = entry.get("verdict")
+        else:
+            signal_id = getattr(entry, "signal_id", None)
+            verdict = getattr(entry, "verdict", None)
+        if (type(signal_id) is not str or not signal_id or signal_id in seen
+                or verdict not in ("positive", "negative")):
+            continue
+        seen.add(signal_id)
+        updated, demoted = _apply_signal_delta(
+            connection,
+            owner_key=owner_key,
+            signal_ids=(signal_id,),
+            signal=verdict,
+            source_id=source_run_id,
+            at=at,
+            reason_text="复盘确认多次负向风格反馈，已退回复审",
+            restrict_scope=scope_key,
+        )
+        total_updated += updated
+        total_demoted += demoted
+    connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (candidate_key(owner_key, scope_key),))
+    return {"updated_rules": total_updated, "demoted_rules": total_demoted}

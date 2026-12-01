@@ -18,7 +18,8 @@ from companion_v2.storage.models import OperationState
 from . import codec
 from .operation_receipts import resolved as resolved_receipt
 from .access import MemoryAccess
-from .models import AtomRef, Proposal, MemoryPolicy, owner_key, text, timestamp
+from .models import (AtomRef, MIN_DURABLE_CONFIDENCE, NON_DURABLE_DISCOURSE_BASES,
+                     Proposal, MemoryPolicy, owner_key, text, timestamp)
 
 
 DEGRADED_READ_CODES = frozenset({
@@ -152,6 +153,13 @@ class MemoryWriter:
                 raise TaskError("conversation_context_reset", "temporary memory evidence precedes its window's reset")
         if item.retention == "protected":
             self.access.check(context, "memory.protect")
+        if item.operation in ("add", "correct") and item.retention in ("durable", "protected"):
+            if item.discourse_basis in NON_DURABLE_DISCOURSE_BASES:
+                raise TaskError("memory_epistemic_non_durable",
+                                "joke, roleplay, hypothetical or venting speech cannot be saved as durable memory")
+            if item.confidence < MIN_DURABLE_CONFIDENCE:
+                raise TaskError("memory_epistemic_low_confidence",
+                                "durable memory requires sufficient confidence")
         for evidence in item.evidence:
             if evidence.source.owner.startswith("memory."):
                 raise TaskError("memory_derived_evidence", "derived memory cannot certify another fact; use its original evidence")
@@ -167,6 +175,15 @@ class MemoryWriter:
             raise TaskError("memory_role_owner_required", "role self-interpretation belongs to the role or relationship owner")
         for dependency in item.dependencies:
             require(self.read(context, dependency))
+        if item.supersedes_targets:
+            self.access.check(context, "memory.retract")
+            for superseded in item.supersedes_targets:
+                prev_row = self._head(context, superseded)
+                if prev_row["namespace"] != item.namespace:
+                    raise TaskError("memory_target_mismatch", "superseded fact must stay in the same namespace")
+                prev_proposal = codec.proposal(json.loads(prev_row["record_json"])["proposal"])
+                if prev_proposal.retention == "protected":
+                    self.access.check(context, "memory.protect")
         if item.operation in ("add", "correct"):
             keys = {digest(e.source) for e in item.evidence}
             guards = self.runtime.read_all("SELECT evidence_key FROM memory_guards WHERE owner_key = ? AND fact_key = ?",
@@ -315,8 +332,24 @@ class MemoryWriter:
             self._revoke(codec.source(json.loads(target["source_json"])))
         atom_id, revision = (target["atom_id"], target["revision"] + 1) if target else ("memory-" + digest(identifier), 1)
         state = "skipped" if item.operation == "no_op" else "persisted"
+        superseded_rows = [self._head(context, ref) for ref in item.supersedes_targets] if item.operation in ("add", "correct") else []
         with self.runtime.transaction() as connection:
             if item.operation in ("add", "correct"):
+                for prev_row in superseded_rows:
+                    prev_proposal = codec.proposal(json.loads(prev_row["record_json"])["proposal"])
+                    self._guard(context, prev_proposal, prev_row["atom_id"], "superseded")
+                    self._revoke(codec.source(json.loads(prev_row["source_json"])))
+                    prev_next_rev = prev_row["revision"] + 1
+                    prev_doc = encode({**json.loads(prev_row["record_json"]), "superseded_by": atom_id,
+                                       "change_token": uuid4().hex})
+                    connection.execute("UPDATE memory_atoms SET state = 'invalidated', revision = ?, record_json = ?, updated_at = ? WHERE atom_id = ?",
+                                       (prev_next_rev, prev_doc, stamp(now), prev_row["atom_id"]))
+                    connection.execute("UPDATE memory_revisions SET state = 'superseded' WHERE atom_id = ? AND revision = ?",
+                                       (prev_row["atom_id"], prev_row["revision"]))
+                    connection.execute("INSERT INTO memory_revisions VALUES (?, ?, 'invalidated', ?, ?)",
+                                       (prev_row["atom_id"], prev_next_rev, prev_doc, prev_row["source_json"]))
+                    connection.execute("INSERT INTO memory_changes(owner_key, namespace, atom_id, revision, kind, occurred_at) VALUES (?, ?, ?, ?, 'retracted', ?)",
+                                       (owner, prev_row["namespace"], prev_row["atom_id"], prev_next_rev, stamp(now)))
                 others = connection.execute("SELECT atom_id, single_value FROM memory_atoms WHERE owner_key = ? AND fact_key = ? AND state = 'active' AND atom_id != ?",
                     (owner, item.fact_key, atom_id)).fetchall()
                 if any(item.single_value or other["single_value"] for other in others):

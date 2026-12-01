@@ -7,6 +7,7 @@ current persona; interrupted model work is never silently replayed.
 import asyncio
 from dataclasses import asdict, replace
 from datetime import datetime, time, timedelta, timezone
+from difflib import SequenceMatcher
 import json
 import logging
 import re
@@ -14,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from companion_v2.agenda.planning_config import configured_annual_calendars
 from companion_v2.capabilities.memory_push import (DEFAULT_MEMORY_PUSH, PUSH_PROACTIVE_MESSAGE, MemoryPushRecord,
-    push_memory, push_memory_id)
+    push_memory, push_memory_id, resolve_push_user_name, sanitize_memory_push_id)
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.conversation.foreground import (
     BackgroundPromptTrigger, ModelDraft, PromptMaterial, PromptRequest, SealedForegroundContext,
@@ -36,12 +37,14 @@ from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, Ta
 from companion_v2.execution.runner import CAPACITY_REFUSALS, ExactTaskRunner, RunResult
 from companion_v2.execution.service import outcome
 from companion_v2.expression.configuration import read_settings as expression_settings
+from companion_v2.expression.review import reviewed_text
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import OperationRef, VersionRef, normalize_utc
+from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef, normalize_utc
 from companion_v2.model_gateway.models import ModelCompletion, ModelTaskProfile, is_released
 from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.state import humanized
 from companion_v2.sources.repositories import SourceRepository
+from companion_v2.sources.dependencies import validation_batch
 from companion_v2.storage.models import OperationState
 from companion_v2.system_prompts.context import SystemPromptContext
 from companion_v2.storage.repositories import OperationRepository
@@ -75,12 +78,74 @@ JUDGE_TIMEOUT_SECONDS = 90
 CONTACT_SLOT_WAIT_SECONDS = 20.0
 _CONTACT_SLOT_POLL_SECONDS = 0.2
 CONTACT_LANE_BUSY = "proactive_lane_busy"
+PRE_COMPOSE_SKIP_REPEAT_THRESHOLD = 2
+PRE_COMPOSE_SKIP_COOLDOWN_MINUTES = 120
+_PRE_COMPOSE_VOLUNTARY_PURPOSES = frozenset({
+    "chat", "care", "affection", "play", "invitation", "repair",
+})
+_PRE_COMPOSE_REPEATABLE_SKIP_REASONS = frozenset({
+    "model_decision", "persona_review", "low_confidence",
+    "duplicate", "continuation_after_silence",
+})
 _SEGMENTATION_DEFAULTS = asdict(SegmentationPolicy())
 _SEGMENTATION_KEYS = frozenset(_SEGMENTATION_DEFAULTS)
 _SEGMENTATION_SETTINGS_KEYS = _SEGMENTATION_KEYS | frozenset((
     "part_gap_ms", "part_gap_mode", "part_gap_min_ms", "part_gap_max_ms", "part_gap_log_base",
     "state_pacing_factor", "role_energy", "role_sleepy"))
+_DEDUP_PUNCT_RE = re.compile(r"[\s。！？!?…~～、，,.;；:：\"'“”‘’（）()【】\[\]·—\-]+")
+NEAR_DEDUP_MIN_CHARS = 18
+NEAR_DEDUP_LENGTH_RATIO = 0.65
+NEAR_DEDUP_SEQUENCE_RATIO = 0.78
+NEAR_DEDUP_BIGRAM_JACCARD = 0.72
+NEAR_DEDUP_COMBINED_JACCARD = 0.65
+NEAR_DEDUP_COMBINED_SEQUENCE = 0.62
 logger = logging.getLogger(__name__)
+
+
+def _normalize_dedup_text(text):
+    if not isinstance(text, str):
+        return ""
+    return _DEDUP_PUNCT_RE.sub("", text).lower()
+
+
+def _char_bigrams(text):
+    if len(text) < 2:
+        return frozenset((text,)) if text else frozenset()
+    return frozenset(text[index:index + 2] for index in range(len(text) - 1))
+
+
+def _duplicate_match_reason(candidate, existing, *, allow_approximate=True):
+    """Return ``exact_repeat``, ``near_repeat``, or ``None`` for two proactive bodies."""
+    if not isinstance(candidate, str) or not isinstance(existing, str):
+        return None
+    if " ".join(candidate.split()) == " ".join(existing.split()):
+        return "exact_repeat"
+    if not allow_approximate:
+        return None
+    first = _normalize_dedup_text(candidate)
+    second = _normalize_dedup_text(existing)
+    if not first or not second:
+        return None
+    if first == second:
+        return "near_repeat"
+    if len(first) < NEAR_DEDUP_MIN_CHARS or len(second) < NEAR_DEDUP_MIN_CHARS:
+        return None
+    shorter, longer = (len(first), len(second)) if len(first) <= len(second) else (len(second), len(first))
+    if shorter / longer < NEAR_DEDUP_LENGTH_RATIO:
+        return None
+    seq_ratio = SequenceMatcher(None, first, second).ratio()
+    if seq_ratio >= NEAR_DEDUP_SEQUENCE_RATIO:
+        return "near_repeat"
+    first_bg, second_bg = _char_bigrams(first), _char_bigrams(second)
+    union = len(first_bg | second_bg)
+    if not union:
+        return None
+    jaccard = len(first_bg & second_bg) / union
+    if jaccard >= NEAR_DEDUP_BIGRAM_JACCARD or (
+        jaccard >= NEAR_DEDUP_COMBINED_JACCARD and seq_ratio >= NEAR_DEDUP_COMBINED_SEQUENCE
+    ):
+        return "near_repeat"
+    return None
 
 
 def role_state_for_prompt(summary, purpose):
@@ -552,46 +617,48 @@ class ProactiveContacts:
             raise TaskError("contact_source_changed", "contact evidence changed after selection")
         return tuple(records)
 
-    @staticmethod
-    def _dangling_after_own_reply(job, segments):
-        """True when a proactive turn only continues the role's own last reply.
+    _UNAMBIGUOUS_DANGLING = re.compile(
+        r"^(?:(?:嗯|哦|噢|那|所以)[，,、\s]*)?"
+        r"(?:照这么|这么说来|这么说的话|接着刚才|按你刚才|按刚才|顺着刚才|那照这样)"
+        r"|^(?:所以呢|然后呢|接着说|继续说|照这么说|这么说|是嘛)$"
+    )
 
-        ``contacts_since_last_input`` counts proactive contacts, not passive
-        replies.  After the role spoke last and the user stayed silent, a new
-        slot can therefore open immediately; starting it with ``哦？/那/照这么``
-        reads as the role answering itself instead of opening a new turn.
-        Such a message is skipped rather than sent as a dangling half-dialogue.
-        """
-        if not segments:
-            return False
-        last = job.last_reply or {}
-        interaction = job.interaction or {}
+    @classmethod
+    def _awaiting_user_reply(cls, last_reply, interaction):
+        last = last_reply or {}
+        interaction = interaction or {}
         try:
             replied_at = datetime.fromisoformat(last["observed_at"])
             input_at = datetime.fromisoformat(interaction["last_input_at"])
         except (KeyError, TypeError, ValueError):
             return False
-        if replied_at <= input_at:
+        return replied_at > input_at
+
+    @classmethod
+    def _dangling_after_own_reply(cls, job, segments):
+        """True when a proactive turn unambiguously continues the role's own last reply.
+
+        Natural standalone openers such as "对了，刚看到一只橘猫" or "啊！外面下太阳雨了"
+        are left to proactive.judge (category="dangling"); this deterministic fallback
+        only blocks strictly unambiguous self-continuation phrases.
+        """
+        if not segments or not cls._awaiting_user_reply(job.last_reply, job.interaction):
             return False
-        openers = ("哦", "噢", "嗯", "啊", "唉", "那", "所以", "照这么", "这么说",
-                   "然后", "不过", "可是", "而且", "说到", "接着", "对", "是嘛",
-                   "真的", "确实", "也是", "还有")
         for part in segments[:2]:
             text = part.strip().strip("。，！？!?…~～、,.;:： ")
-            if not text or len(text) > 12:
+            if not text or len(text) > 16:
                 continue
-            if any(text == opener or text.startswith(opener) for opener in openers):
+            if cls._UNAMBIGUOUS_DANGLING.search(text):
                 return True
         return False
 
-    def _duplicate(self, context, body, preferences, at, *, purpose, contact_id="", origin=None,
-                   administrator_test=False):
+    def _duplicate_reason(self, context, body, preferences, at, *, purpose, contact_id="", origin=None,
+                          administrator_test=False):
         if not body or (not administrator_test and not preferences.dedup_applies(purpose, origin)) or self.history is None:
-            return False
+            return None
         weather = origin is not None and any(key in origin for key in
             ("weather_event", "weather_change_event", "official_alert_event"))
         minutes = preferences.values["dedup_weather_window_minutes" if weather else "dedup_sent_window_minutes"]
-        normalized = " ".join(body.split())
         cutoff = stamp(at - timedelta(minutes=minutes)) if minutes else ""
         current = self.runtime.read_one("SELECT created_at FROM proactive_contacts WHERE contact_id = ?", (contact_id,))
         rows = self.runtime.read_all("""SELECT c.contact_id, c.body, c.created_at, d.*
@@ -602,13 +669,15 @@ class ProactiveContacts:
               OR (d.state IN ('pending', 'dispatched', 'accepted', 'unknown') AND c.created_at >= ?))
             ORDER BY c.created_at DESC, c.contact_id DESC""",
             (context.key, contact_id, GROUP, cutoff, stamp(at), cutoff))
+        allow_approximate = not administrator_test
         for row in rows:
-            if " ".join(row["body"].split()) != normalized:
+            match_reason = _duplicate_match_reason(body, row["body"], allow_approximate=allow_approximate)
+            if match_reason is None:
                 continue
             if row["state"] != "delivered":
                 # A test may repeat confirmed delivery, but never an unresolved wire effect.
                 if current is None or (row["created_at"], row["contact_id"]) < (current["created_at"], contact_id):
-                    return True
+                    return match_reason
                 continue
             if administrator_test:
                 continue
@@ -616,16 +685,24 @@ class ProactiveContacts:
                         "references": [self.history.reference(row)]}
             try:
                 if self.history.read(snapshot, context, at, action=GROUP)[0]["text"] == row["body"]:
-                    return True
+                    return match_reason
             except TaskError:
                 continue
         if administrator_test:
-            return False
+            return None
         if preferences.values["dedup_last_message_enabled"]:
             last = self.history.latest_reply(context, at,
                 within_minutes=preferences.values["dedup_last_message_window_minutes"], action=GROUP)
-            return last is not None and " ".join(last["text"].split()) == normalized
-        return False
+            if last is not None:
+                return _duplicate_match_reason(body, last["text"], allow_approximate=True)
+        return None
+
+    def _duplicate(self, context, body, preferences, at, *, purpose, contact_id="", origin=None,
+                   administrator_test=False):
+        return self._duplicate_reason(
+            context, body, preferences, at, purpose=purpose, contact_id=contact_id,
+            origin=origin, administrator_test=administrator_test,
+        ) is not None
 
     async def contact(self, context, opportunity, intents, *, role_instruction, selection_seed,
                       automatic_origin=None, administrator_test=False, diagnostic_source_backed=False,
@@ -695,116 +772,126 @@ class ProactiveContacts:
             plan_task_id = task_id + "-plan" if two_stage else None
             if two_stage and PLAN_KIND not in self.gateway.router.profiles:
                 raise TaskError("model_task_unregistered", "two-stage contact requires its planning model profile")
-            invocation = None
-            registered = False
-            try:
+            invocation = asyncio.current_task()
+            admitted_pending_key = None
+
+            def _admit_contact_sync():
+                nonlocal admitted_pending_key
                 # Keep per-window quota checks and task admission atomic so
                 # concurrent opportunities cannot reserve the same allowance.
-                with self.runtime.transaction():
-                    require(self.tasks.authorize_context(context, action=GROUP, observed_at=self.tasks.now()))
-                    prior = self.runtime.read_one("SELECT task_id FROM execution_tasks WHERE task_id = ?", (task_id,))
-                    if prior is not None:
-                        task = require(self.tasks.read(context, task_id))
-                        if task.spec.kind != CONTACT_KIND or task.spec.request_ref != request_hash:
-                            raise TaskError("contact_request_conflict", "opportunity cannot change its original inputs or authority")
-                        return Outcome.success(RunResult(task))
-                    if plan_task_id is not None and self.runtime.read_one(
-                            "SELECT 1 FROM execution_tasks WHERE task_id = ?", (plan_task_id,)):
-                        raise TaskError("contact_request_retired", "original planning attempt cannot be replayed")
-                    if self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,)):
-                        raise TaskError("contact_request_retired", "original contact remains archived and cannot be regenerated")
-                    at = self.tasks.now()
-                    if not opportunity.opened_at <= at < opportunity.expires_at:
-                        raise TaskError("opportunity_not_current", "opportunity is not currently open")
-                    preferences = require(self.preferences.read(context, observed_at=at))
-                    if preferences.snapshot.resolution_token != initial_preferences.snapshot.resolution_token:
-                        raise TaskError("contact_preferences_changed", "contact policy changed before task admission")
-                    if not administrator_test:
-                        self.budget.contacts(context, preferences, at)
-                    if automatic_origin is not None and automatic_origin.get("role_hash") != digest(role_instruction):
-                        raise TaskError("contact_persona_changed", "automatic contact must keep its original role instruction")
-                    history = (self.history.capture(context, at, action=GROUP,
-                                limit=preferences.values["generation_history_limit"],
-                                max_chars=preferences.values["history_max_chars"])
-                               if self.history is not None and not administrator_test else None)
-                    interaction = (self.history.interaction(context, at, action=GROUP)
-                                   if self.history is not None and not administrator_test else None)
-                    if diagnostic_origin is not None:
-                        self.schedule.validate_diagnostic_origin(context, diagnostic_origin, at,
-                            purpose=intents[0].purpose, role_instruction=role_instruction)
-                    else:
-                        self._continuity(context, history, interaction, automatic_origin, at)
-                    feasible, originals, records_by_id = [], {}, {}
-                    for intent in intents:
-                        if preferences.reason(intent.purpose, ignore_time_restrictions=administrator_test,
-                                              ignore_master_switch=administrator_test):
-                            continue
-                        try:
-                            records = self._records(context, intent.thought.evidence.sources, at)
-                        except TaskError:
-                            continue
-                        if intent.thought.evidence.captured_at > at:
-                            continue
-                        # Preference weights affect this competition only, never rights or scheduling.
-                        weight = preferences.weight(intent.purpose)
-                        if automatic_origin is not None:
-                            prior = self.runtime.read_one("""SELECT record_json FROM proactive_contacts
-                                WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = ?
-                                ORDER BY created_at DESC LIMIT 1""", (context.key, intent.purpose))
+                pending_key = plan_task_id or task_id
+                pending_registered = False
+                try:
+                    with self.runtime.transaction():
+                        at = self.tasks.now()
+                        with validation_batch(self.runtime, at):
+                            require(self.tasks.authorize_context(context, action=GROUP, observed_at=at))
+                            prior = self.runtime.read_one("SELECT task_id FROM execution_tasks WHERE task_id = ?", (task_id,))
                             if prior is not None:
-                                previous = json.loads(prior["record_json"])
-                                feedback = previous.get("silence_feedback", {})
-                                if (previous.get("purpose") == intent.purpose and feedback.get("confident_skip")):
-                                    penalty = preferences.values["silence_feedback_penalty"]
-                                    weight *= max(0.25, 1.0 - penalty)
-                        thought = replace(intent.thought, weight=weight * intent.thought.weight)
-                        feasible.append(thought)
-                        originals[thought.thought_id], records_by_id[thought.thought_id] = intent, records
-                    selection = require(ProactivePlanner().select(opportunity, tuple(feasible),
-                        observed_at=at, selection_seed=selection_seed))
-                    intent = originals[selection.selected.thought_id]
-                    records = records_by_id[intent.thought.thought_id]
-                    selected_origin = self._origin_for_selected_intent(automatic_origin, intent.purpose)
-                    job = ContactJob(context, intent, role_instruction, request_hash,
-                        preferences.snapshot.resolution_token, tuple(record.content_hash for record in records),
-                        selection.feasible_count, selection.weight_used, history, interaction, selected_origin,
-                        administrator_test=administrator_test,
-                        diagnostic_source_backed=diagnostic_source_backed, diagnostic_origin=diagnostic_origin,
-                        diagnostic_image_intent=diagnostic_image_intent,
-                        diagnostic_generated_image=diagnostic_generated_image,
-                        diagnostic_allow_linked_accounts=diagnostic_allow_linked_accounts)
-                    presentation = ReplySettings(self.configuration).capture(context, at)["settings"]
-                    segmentation_settings = {key: presentation[key]
-                                             for key in _SEGMENTATION_SETTINGS_KEYS if key in presentation}
-                    if not administrator_test:
-                        state_summary = self._role_state_summary(context, at)
-                        if state_summary is not None:
-                            if "energy" in state_summary and "role_energy" not in segmentation_settings:
-                                segmentation_settings["role_energy"] = state_summary["energy"]
-                            if humanized.is_sleepy(state_summary):
-                                segmentation_settings.setdefault("role_sleepy", True)
-                    task_deadline = min(opportunity.expires_at, at + timedelta(days=7))
-                    job = replace(job, presentation_settings={key: presentation[key] for key in TEXT_DEFAULTS},
-                                  voice_policy=voice_policy({**presentation, "voice_enabled": True}),
-                                  segmentation_settings=segmentation_settings,
-                                  deadline_at=task_deadline)
-                    if not administrator_test:
-                        job = replace(job, expression_style=self._capture_expression(context, at))
-                    self._pending[plan_task_id or task_id] = job
-                    invocation = asyncio.current_task()
-                    self._invocations.add(invocation)
-                    registered = True
-                    require(self.tasks.submit(TaskSpec(plan_task_id or task_id, context,
-                        PLAN_KIND if two_stage else CONTACT_KIND, request_hash, task_id,
-                        opportunity.opened_at, task_deadline)))
-            except BaseException:
-                if registered:
-                    self._pending.pop(task_id, None)
-                    if plan_task_id is not None:
-                        self._pending.pop(plan_task_id, None)
-                    self._invocations.discard(invocation)
-                raise
+                                task = require(self.tasks.read(context, task_id))
+                                if task.spec.kind != CONTACT_KIND or task.spec.request_ref != request_hash:
+                                    raise TaskError("contact_request_conflict", "opportunity cannot change its original inputs or authority")
+                                return ("existing", Outcome.success(RunResult(task)), None)
+                            if plan_task_id is not None and self.runtime.read_one(
+                                    "SELECT 1 FROM execution_tasks WHERE task_id = ?", (plan_task_id,)):
+                                raise TaskError("contact_request_retired", "original planning attempt cannot be replayed")
+                            if self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,)):
+                                raise TaskError("contact_request_retired", "original contact remains archived and cannot be regenerated")
+                            if not opportunity.opened_at <= at < opportunity.expires_at:
+                                raise TaskError("opportunity_not_current", "opportunity is not currently open")
+                            preferences = require(self.preferences.read(context, observed_at=at))
+                            if preferences.snapshot.resolution_token != initial_preferences.snapshot.resolution_token:
+                                raise TaskError("contact_preferences_changed", "contact policy changed before task admission")
+                            if not administrator_test:
+                                self.budget.contacts(context, preferences, at)
+                            if automatic_origin is not None and automatic_origin.get("role_hash") != digest(role_instruction):
+                                raise TaskError("contact_persona_changed", "automatic contact must keep its original role instruction")
+                            history = (self.history.capture(context, at, action=GROUP,
+                                        limit=preferences.values["generation_history_limit"],
+                                        max_chars=preferences.values["history_max_chars"])
+                                       if self.history is not None and not administrator_test else None)
+                            interaction = (self.history.interaction(context, at, action=GROUP)
+                                           if self.history is not None and not administrator_test else None)
+                            if diagnostic_origin is not None:
+                                self.schedule.validate_diagnostic_origin(context, diagnostic_origin, at,
+                                    purpose=intents[0].purpose, role_instruction=role_instruction)
+                            else:
+                                self._continuity(context, history, interaction, automatic_origin, at)
+                            feasible, originals, records_by_id = [], {}, {}
+                            for intent in intents:
+                                if preferences.reason(intent.purpose, ignore_time_restrictions=administrator_test,
+                                                      ignore_master_switch=administrator_test):
+                                    continue
+                                try:
+                                    records = self._records(context, intent.thought.evidence.sources, at)
+                                except TaskError:
+                                    continue
+                                if intent.thought.evidence.captured_at > at:
+                                    continue
+                                # Preference weights affect this competition only, never rights or scheduling.
+                                weight = preferences.weight(intent.purpose)
+                                if automatic_origin is not None:
+                                    prior = self.runtime.read_one("""SELECT record_json FROM proactive_contacts
+                                        WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = ?
+                                        ORDER BY created_at DESC LIMIT 1""", (context.key, intent.purpose))
+                                    if prior is not None:
+                                        previous = json.loads(prior["record_json"])
+                                        feedback = previous.get("silence_feedback", {})
+                                        if (previous.get("purpose") == intent.purpose and feedback.get("confident_skip")):
+                                            penalty = preferences.values["silence_feedback_penalty"]
+                                            weight *= max(0.25, 1.0 - penalty)
+                                thought = replace(intent.thought, weight=weight * intent.thought.weight)
+                                feasible.append(thought)
+                                originals[thought.thought_id], records_by_id[thought.thought_id] = intent, records
+                            selection = require(ProactivePlanner().select(opportunity, tuple(feasible),
+                                observed_at=at, selection_seed=selection_seed))
+                            intent = originals[selection.selected.thought_id]
+                            records = records_by_id[intent.thought.thought_id]
+                            selected_origin = self._origin_for_selected_intent(automatic_origin, intent.purpose)
+                            job = ContactJob(context, intent, role_instruction, request_hash,
+                                preferences.snapshot.resolution_token, tuple(record.content_hash for record in records),
+                                selection.feasible_count, selection.weight_used, history, interaction, selected_origin,
+                                administrator_test=administrator_test,
+                                diagnostic_source_backed=diagnostic_source_backed, diagnostic_origin=diagnostic_origin,
+                                diagnostic_image_intent=diagnostic_image_intent,
+                                diagnostic_generated_image=diagnostic_generated_image,
+                                diagnostic_allow_linked_accounts=diagnostic_allow_linked_accounts)
+                            presentation = ReplySettings(self.configuration).capture(context, at)["settings"]
+                            segmentation_settings = {key: presentation[key]
+                                                     for key in _SEGMENTATION_SETTINGS_KEYS if key in presentation}
+                            if not administrator_test:
+                                state_summary = self._role_state_summary(context, at)
+                                if state_summary is not None:
+                                    if "energy" in state_summary and "role_energy" not in segmentation_settings:
+                                        segmentation_settings["role_energy"] = state_summary["energy"]
+                                    if humanized.is_sleepy(state_summary):
+                                        segmentation_settings.setdefault("role_sleepy", True)
+                            deadline = min(opportunity.expires_at, at + timedelta(days=7))
+                            job = replace(job, presentation_settings={key: presentation[key] for key in TEXT_DEFAULTS},
+                                          voice_policy=voice_policy({**presentation, "voice_enabled": True}),
+                                          segmentation_settings=segmentation_settings,
+                                          deadline_at=deadline)
+                            if not administrator_test:
+                                job = replace(job, expression_style=self._capture_expression(context, at))
+                            self._pending[pending_key] = job
+                            pending_registered = True
+                            admitted_pending_key = pending_key
+                            require(self.tasks.submit(TaskSpec(pending_key, context,
+                                PLAN_KIND if two_stage else CONTACT_KIND, request_hash, task_id,
+                                opportunity.opened_at, deadline)))
+                            return ("admitted", None, deadline)
+                except BaseException:
+                    if pending_registered:
+                        self._pending.pop(pending_key, None)
+                        admitted_pending_key = None
+                    raise
+
+            self._invocations.add(invocation)
             try:
+                status, existing_outcome, task_deadline = await self._admit_off_loop(
+                    _admit_contact_sync, plan_task_id or task_id)
+                if status == "existing":
+                    return existing_outcome
                 if plan_task_id is not None:
                     planning = await self._run_exact(self.plan_runner, context, plan_task_id, task_deadline,
                         wait_seconds=CONTACT_SLOT_WAIT_SECONDS if administrator_test else 0.0)
@@ -818,15 +905,22 @@ class ProactiveContacts:
                         return Outcome.failed("contact_plan_unavailable", "completed planning brief is unavailable")
                     planned_job = replace(self._pending[plan_task_id], plan=result_data["brief"],
                         plan_call_id=result_data["call_id"], plan_usage_known=result_data["usage_known"])
-                    with self.runtime.transaction():
-                        self._policy(context, planned_job.intent.purpose, self.tasks.now(),
-                                     token=planned_job.preference_token,
-                                     administrator_test=administrator_test)
-                        self._records(context, planned_job.intent.thought.evidence.sources, self.tasks.now(),
-                                      hashes=planned_job.source_hashes)
-                        self._pending[task_id] = planned_job
-                        require(self.tasks.submit(TaskSpec(task_id, context, CONTACT_KIND, request_hash, task_id,
-                            opportunity.opened_at, task_deadline)))
+
+                    def _admit_planned_contact_sync():
+                        with self.runtime.transaction():
+                            now_at = self.tasks.now()
+                            with validation_batch(self.runtime, now_at):
+                                self._policy(context, planned_job.intent.purpose, now_at,
+                                             token=planned_job.preference_token,
+                                             administrator_test=administrator_test)
+                                self._records(context, planned_job.intent.thought.evidence.sources, now_at,
+                                              hashes=planned_job.source_hashes)
+                                self._pending[task_id] = planned_job
+                                require(self.tasks.submit(TaskSpec(task_id, context, CONTACT_KIND, request_hash, task_id,
+                                    opportunity.opened_at, task_deadline)))
+                        return ("admitted", None, task_deadline)
+
+                    await self._admit_off_loop(_admit_planned_contact_sync, task_id)
                 result = await self._run_exact(self.runner, context, task_id, task_deadline,
                     wait_seconds=CONTACT_SLOT_WAIT_SECONDS if administrator_test else 0.0)
                 if result.failure is not None:
@@ -835,17 +929,34 @@ class ProactiveContacts:
                     return Outcome.failed(result.unwrap().failure_code,
                                           "administrator diagnostic task failed before delivery")
                 if result.is_success and (result.unwrap().task is None or result.unwrap().task.state in ("created", "retry_scheduled")):
-                    task = require(self.tasks.discard_queued(task_id, reason="owner_unavailable"))
+                    task = require(await asyncio.to_thread(self.tasks.discard_queued, task_id, reason="owner_unavailable"))
                     return Outcome.success(RunResult(task))
                 return result
             finally:
-                self._pending.pop(task_id, None)
-                if plan_task_id is not None:
-                    self._pending.pop(plan_task_id, None)
-                    self._plan_results.pop(plan_task_id, None)
+                if admitted_pending_key is not None:
+                    self._pending.pop(task_id, None)
+                    if plan_task_id is not None:
+                        self._pending.pop(plan_task_id, None)
+                        self._plan_results.pop(plan_task_id, None)
                 self._invocations.discard(invocation)
         except (TaskError, ConfigurationError) as error:
             return Outcome.failed(error.code, str(error))
+
+    async def _admit_off_loop(self, admit, task_id):
+        worker = asyncio.create_task(asyncio.to_thread(admit))
+
+        async def retire_after_admission():
+            result, = await asyncio.gather(worker, return_exceptions=True)
+            if isinstance(result, tuple) and result[0] == "admitted":
+                self._pending.pop(task_id, None)
+                await asyncio.to_thread(self.tasks.discard_queued, task_id, reason="owner_unavailable")
+
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # The thread can still commit after its caller is cancelled.
+            await asyncio.shield(retire_after_admission())
+            raise
 
     async def _run_exact(self, runner, context, task_id, deadline, *, wait_seconds):
         """Run one exact task, waiting for a free shared background slot.
@@ -999,11 +1110,137 @@ class ProactiveContacts:
         raise TaskError("contact_model_profile_exceeded",
                         "contact request exceeds the selected model's input or output limit", details=detail)
 
+    def _has_user_input_after(self, context, since_stamp: str) -> bool:
+        """True if this window received any non-withdrawn user message strictly after ``since_stamp``."""
+        from companion_v2.storage.runtime import table_exists
+
+        row = self.runtime.read_one(
+            """SELECT 1 FROM conversation_inputs i
+               JOIN conversation_batches b USING(batch_id)
+               WHERE b.origin_key = ? AND i.withdrawn = 0
+                 AND json_extract(i.event_json, '$.received_at') > ?
+               LIMIT 1""",
+            (context.key, since_stamp),
+        )
+        if row is not None:
+            return True
+        if table_exists(self.runtime, "conversation_native_observations"):
+            native_row = self.runtime.read_one(
+                """SELECT 1 FROM conversation_native_observations
+                   WHERE context_key = ? AND kind = 'input'
+                     AND delivery_state = 'input_observed'
+                     AND observed_at > ?
+                   LIMIT 1""",
+                (context.key, since_stamp),
+            )
+            if native_row is not None:
+                return True
+        return False
+
+    def _pre_compose_skip_reason(self, job, preferences, at):
+        """Cheap deterministic eligibility gate run BEFORE full ``proactive.compose`` generation.
+
+        Eliminates avoidable post-compose skips without extra model calls while
+        keeping administrator diagnostics and all post-compose safety nets intact.
+        """
+        if job.administrator_test:
+            return None
+        from companion_v2.conversation.native_turns import foreground_busy
+        if foreground_busy(self.runtime, job.context):
+            return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
+        deadline = job.deadline_at or job.intent.thought.opportunity.expires_at
+        if deadline <= at:
+            return {"gate": "opportunity_expired", "skip_reason": "opportunity_expired"}
+        values = preferences.values
+        if (values.get("enable_llm_proactive_persona_judge")
+                and job.intent.purpose not in exempt_purposes(preferences)):
+            if JUDGE_KIND not in self.gateway.router.profiles:
+                pre_sig = signature_for(job.intent.purpose, "", review_context={
+                    "role_instruction": job.role_instruction,
+                    "preference_token": job.preference_token,
+                    "thought": job.intent.thought.summary,
+                })
+                return {
+                    "gate": "judge_profile_unavailable",
+                    "skip_reason": "persona_review",
+                    "presentation_reason": "persona_judge",
+                    "judge": PersonaJudge.denied(
+                        pre_sig, "judge_profile_unavailable",
+                        reason="主动人格判定模型档未注册，本次不发送",
+                    ),
+                }
+            judge_deadline = min(job.intent.thought.opportunity.expires_at,
+                                 at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS))
+            if judge_deadline <= at:
+                pre_sig = signature_for(job.intent.purpose, "", review_context={
+                    "role_instruction": job.role_instruction,
+                    "preference_token": job.preference_token,
+                    "thought": job.intent.thought.summary,
+                })
+                return {
+                    "gate": "judge_window_closed",
+                    "skip_reason": "persona_review",
+                    "presentation_reason": "persona_judge",
+                    "judge": PersonaJudge.denied(
+                        pre_sig, "judge_window_closed",
+                        reason="本次机会已无可判定时间，不发送未判定的正文",
+                    ),
+                }
+        origin = job.automatic_origin
+        has_event_trigger = isinstance(origin, dict) and any(
+            isinstance(key, str) and key.endswith("_event") and value is not None
+            for key, value in origin.items()
+        )
+        if (origin is not None
+                and not has_event_trigger
+                and job.intent.purpose in _PRE_COMPOSE_VOLUNTARY_PURPOSES):
+            cutoff = stamp(at - timedelta(minutes=PRE_COMPOSE_SKIP_COOLDOWN_MINUTES))
+            recent_rows = self.runtime.read_all(
+                """SELECT record_json, created_at FROM proactive_contacts
+                   WHERE origin_key = ?
+                     AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
+                     AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
+                   ORDER BY created_at DESC LIMIT ?""",
+                (job.context.key, PRE_COMPOSE_SKIP_REPEAT_THRESHOLD),
+            )
+            if len(recent_rows) >= PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
+                matched_stamps = []
+                for row in recent_rows:
+                    try:
+                        doc = json.loads(row["record_json"])
+                    except (TypeError, ValueError):
+                        break
+                    if (isinstance(doc, dict)
+                            and doc.get("purpose") == job.intent.purpose
+                            and doc.get("decision") == "skip"
+                            and doc.get("skip_reason") in _PRE_COMPOSE_REPEATABLE_SKIP_REASONS
+                            and row["created_at"] >= cutoff):
+                        matched_stamps.append(row["created_at"])
+                if (len(matched_stamps) == PRE_COMPOSE_SKIP_REPEAT_THRESHOLD
+                        and not self._has_user_input_after(job.context, matched_stamps[0])):
+                    return {
+                        "gate": "recent_skip_cooldown",
+                        "skip_reason": "pre_compose_skip_cooldown",
+                    }
+        return None
+
     async def _plan_generate(self, run):
         job = self._pending[run.task.task_id]
         at = self.tasks.now()
         preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
                                    administrator_test=job.administrator_test)
+        pre_skip = self._pre_compose_skip_reason(job, preferences, at)
+        if pre_skip is not None:
+            run.validate()
+            self._plan_results[run.task.task_id] = {
+                "brief": {"decision": "skip", "decision_confidence": 1.0, "skip_reason": "other",
+                          "_pre_compose_skip": pre_skip},
+                "call_id": None,
+                "usage_known": False,
+            }
+            logger.info("[CompanionV2] 主动联系前置门控跳过规划 task=%s purpose=%s gate=%s",
+                        run.task.task_id, job.intent.purpose, pre_skip["gate"])
+            return TaskResult("succeeded", result_ref="pre-compose-skip:" + pre_skip["gate"])
         prompt_overrides = self.system_prompts.overrides(job.context)
         history_count = preferences.values["planning_history_material_limit"]
         records = self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
@@ -1070,6 +1307,78 @@ class ProactiveContacts:
         source_origin = job.automatic_origin or job.diagnostic_origin
         outfit_event = (source_origin or {}).get("outfit_event")
         contact_id = "contact-" + digest(run.task.task_id)
+        pre_skip = (
+            job.plan.get("_pre_compose_skip")
+            if isinstance(job.plan, dict) and isinstance(job.plan.get("_pre_compose_skip"), dict)
+            else self._pre_compose_skip_reason(job, preferences, at)
+        )
+        if pre_skip is not None:
+            run.validate()
+            logger.info("[CompanionV2] 主动联系前置门控跳过生成 task=%s purpose=%s gate=%s",
+                        run.task.task_id, job.intent.purpose, pre_skip["gate"])
+            judge = pre_skip.get("judge")
+            operation = OperationRef("save-" + contact_id, GROUP, job.context.scope, VersionRef(contact_id, 1), contact_id)
+            document = {
+                "decision": "skip",
+                "purpose": job.intent.purpose, "preference_token": job.preference_token,
+                "sources": job.intent.thought.evidence.sources, "source_hashes": job.source_hashes,
+                "administrator_test": job.administrator_test,
+                "diagnostic_allow_linked_accounts": job.diagnostic_allow_linked_accounts,
+                "diagnostic_image": job.diagnostic_image_intent is not None,
+                "diagnostic_generated_image": job.diagnostic_generated_image,
+                "opened_at": job.intent.thought.opportunity.opened_at,
+                "input_checked_at": job.intent.thought.evidence.captured_at,
+                "expires_at": job.deadline_at or job.intent.thought.opportunity.expires_at,
+                "thought_id": job.intent.thought.thought_id, "feasible_count": job.feasible_count,
+                "thought_summary": job.intent.thought.summary,
+                "weight_used": job.weight_used, "call_id": None,
+                "generation_mode": "two_stage" if job.plan is not None else "single",
+                "plan_task_id": run.task.task_id + "-plan" if job.plan is not None else None,
+                "plan_call_id": job.plan_call_id,
+                "plan": ({k: v for k, v in job.plan.items() if k != "_pre_compose_skip"}
+                         if isinstance(job.plan, dict) else job.plan),
+                "history": job.history, "interaction": job.interaction, "automatic_origin": job.automatic_origin,
+                "dialogue_history": job.dialogue_history,
+                "diagnostic_origin": job.diagnostic_origin,
+                "diagnostic_role_instruction": (job.role_instruction if job.diagnostic_origin is not None
+                    and (job.diagnostic_origin.get("_diagnostic") or {}).get("source_mode") == "no_conversation"
+                    else None),
+                "last_reply": job.last_reply, "dedup_reason": None,
+                "skip_reason": pre_skip["skip_reason"], "model_skip_reason": None,
+                "pre_compose_gate": pre_skip["gate"],
+                "decision_confidence": 1.0,
+                "silence_threshold": preferences.values["silence_min_confidence"],
+                "judge": judge.document() if judge is not None else None,
+                "silence_feedback": {"confident_skip": False},
+                "silence_reason": None,
+                "presentation_settings": job.presentation_settings,
+                "segmentation_settings": job.segmentation_settings,
+                "voice_language": job.voice_policy.language if job.voice_policy is not None else "zh",
+                "expression_style": job.expression_style,
+                "presentation_reason": pre_skip.get("presentation_reason"),
+            }
+            with self.runtime.transaction() as connection:
+                run.validate()
+                payload_hash = self._seal_parts(document, None, (), generated=None, reaction=None)
+                if run.validate().effect != "unknown":
+                    run.begin_effect()
+                parameters = [job.request_hash, payload_hash]
+                require(self.operations.reserve(operation, parameter_hash=digest(parameters), observed_at=self.tasks.now()))
+                connection.execute("INSERT INTO proactive_contacts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (contact_id, run.task.task_id, job.context.key, encode(document), "", payload_hash,
+                     operation.operation_id, stamp(self.tasks.now())))
+                if isinstance(job.automatic_origin, dict):
+                    open_loop = job.automatic_origin.get("open_loop_event")
+                    if isinstance(open_loop, dict) and isinstance(open_loop.get("memo_id"), str):
+                        connection.execute("""UPDATE agenda_open_loop_activity
+                            SET followup_count = MAX(0, followup_count - 1)
+                            WHERE memo_id = ?""", (open_loop["memo_id"],))
+                require(self.operations.transition(operation.operation_id, expected_state=OperationState.ACCEPTED,
+                    next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
+                run.record_operation(operation.operation_id)
+            self.notify()
+            return TaskResult("succeeded", effect="committed", result_ref="contact-skipped:" + contact_id,
+                              operation_id=operation.operation_id, receipt_ref=operation.operation_id)
         try:
             reactions_available = self._reaction_available(job.context, contact_id,
                 diagnostic=job.diagnostic_image_intent is not None)
@@ -1334,12 +1643,16 @@ class ProactiveContacts:
                 segments = ()
                 dangling_reason = "continuation_after_silence"
             dedup_reason = None
-            if body is not None and self._duplicate(job.context, body, preferences, self.tasks.now(),
+            if body is not None:
+                matched_dedup = self._duplicate_reason(
+                    job.context, body, preferences, self.tasks.now(),
                     purpose=job.intent.purpose, origin=source_origin,
-                    administrator_test=job.administrator_test):
-                body, reaction_intent = None, None
-                segments = ()
-                dedup_reason = "exact_repeat"
+                    administrator_test=job.administrator_test,
+                )
+                if matched_dedup is not None:
+                    body, reaction_intent = None, None
+                    segments = ()
+                    dedup_reason = matched_dedup
             judge, judge_task = None, None
             if body is not None:
                 judge, judge_task = self._judge_plan(job, body, preferences, self.tasks.now())
@@ -1387,7 +1700,11 @@ class ProactiveContacts:
                 elif confidence_skip:
                     skip_reason = "low_confidence"
                 elif presentation_reason == "persona_judge":
-                    skip_reason = "persona_review"
+                    skip_reason = (
+                        "duplicate"
+                        if judge is not None and judge.decision == "send" and judge.category == "duplicate"
+                        else "persona_review"
+                    )
                 elif presentation_reason:
                     skip_reason = presentation_reason
                 elif decision_data["decision"] == "skip":
@@ -1473,78 +1790,91 @@ class ProactiveContacts:
             if provenance is not None:
                 document["news_provenance"] = provenance
                 document["request_hash"] = job.request_hash
-            with self.runtime.transaction() as connection:
-                run.validate()
-                if body is not None and self._duplicate(job.context, body, preferences, self.tasks.now(),
-                        purpose=job.intent.purpose, origin=source_origin,
-                        administrator_test=job.administrator_test):
-                    body, offered = None, None
-                    segments = ()
-                    document["decision"] = "skip"
-                    document["dedup_reason"] = "exact_repeat"
-                    document["skip_reason"] = "duplicate"
-                    generated = None
-                reaction = None
-                if offered is not None:
-                    try:
-                        if self._reaction_available(job.context, contact_id,
-                                diagnostic=job.diagnostic_image_intent is not None):
-                            with self.runtime.transaction():
-                                issued_at = self.tasks.now()
-                                image = self.semantics.reactions.contact_image(job.context, contact_id, offered, issued_at,
-                                    publish=True, evidence=job.intent.thought.evidence.sources)
-                                reaction = {**offered, "intent": reaction_intent, "issued_at": issued_at,
-                                            "manifest": image_manifest(image)}
-                    except (TaskError, ValueError, OSError):
+            def _commit_generated_contact_sync():
+                nonlocal body, offered, segments, generated, judge_task
+                with self.runtime.transaction() as connection:
+                    now_at = self.tasks.now()
+                    with validation_batch(self.runtime, now_at):
+                        run.validate()
+                        if body is not None:
+                            matched_dedup = self._duplicate_reason(
+                                job.context, body, preferences, self.tasks.now(),
+                                purpose=job.intent.purpose, origin=source_origin,
+                                administrator_test=job.administrator_test,
+                            )
+                            if matched_dedup is not None:
+                                body, offered = None, None
+                                segments = ()
+                                judge_task = None
+                                if judge is not None and judge.pending:
+                                    document["judge"] = None
+                                document["decision"] = "skip"
+                                document["dedup_reason"] = matched_dedup
+                                document["skip_reason"] = "duplicate"
+                                generated = None
                         reaction = None
-                if job.diagnostic_image_intent is not None and reaction is None:
-                    raise TaskError("proactive_diagnostic_image_unavailable",
-                                    "the authorized image changed or could not be sealed for delivery")
-                voice, poke = self._expression_plans(job.context, preferences, body, decision_data, self.tasks.now(),
-                                                     policy=job.voice_policy)
-                payload_hash = self._seal_parts(document, body, segments, generated=generated, reaction=reaction)
-                if body is not None:
-                    if deferred_reaction_intent is not None:
-                        document["pending_reaction_intent"] = deferred_reaction_intent
-                    if pending_image_prompt is not None:
-                        document["pending_image_prompt"] = pending_image_prompt
-                        document["image_selection_seed"] = job.request_hash
-                    if deferred_expression_review is not None:
-                        document["pending_expression_review"] = deferred_expression_review
-                    if judge_task is not None:
-                        document["judge_rewrite_guard"] = {"statements": statements, "suffix": suffix}
-                if generation is not None:
-                    document["image_generation"] = generation
-                if voice is not None:
-                    document["voice"] = voice.document()
-                if poke is not None:
-                    document["poke"] = poke.document()
-                if run.validate().effect != "unknown":
-                    run.begin_effect()
-                parameters = [job.request_hash, payload_hash]
-                if provenance is not None:
-                    parameters.extend((provenance, document["sources"], document["source_hashes"]))
-                require(self.operations.reserve(operation, parameter_hash=digest(parameters), observed_at=self.tasks.now()))
-                connection.execute("INSERT INTO proactive_contacts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (contact_id, run.task.task_id, job.context.key, encode(document), body or "", payload_hash,
-                     operation.operation_id, stamp(self.tasks.now())))
-                if body is None and judge_task is None and isinstance(job.automatic_origin, dict):
-                    open_loop = job.automatic_origin.get("open_loop_event")
-                    if isinstance(open_loop, dict) and isinstance(open_loop.get("memo_id"), str):
-                        connection.execute("""UPDATE agenda_open_loop_activity
-                            SET followup_count = MAX(0, followup_count - 1)
-                            WHERE memo_id = ?""", (open_loop["memo_id"],))
-                require(self.operations.transition(operation.operation_id, expected_state=OperationState.ACCEPTED,
-                    next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
-                if judge_task is not None:
-                    # The sealed draft is committed first; the judgement runs as its own
-                    # background task and is the only path that may queue this delivery.
-                    require(self.tasks.submit(TaskSpec(judge_task["task_id"], job.context, JUDGE_KIND,
-                        judge_task["request_hash"], contact_id, self.tasks.now(), judge_task["deadline"])))
-                elif body is not None:
-                    require(self.delivery.queue(self._part_request(contact_id, job.context, document, 0,
-                        job.intent.thought.opportunity.opened_at)))
-                run.record_operation(operation.operation_id)
+                        if offered is not None:
+                            try:
+                                if self._reaction_available(job.context, contact_id,
+                                        diagnostic=job.diagnostic_image_intent is not None):
+                                    with self.runtime.transaction():
+                                        issued_at = self.tasks.now()
+                                        image = self.semantics.reactions.contact_image(job.context, contact_id, offered, issued_at,
+                                            publish=True, evidence=job.intent.thought.evidence.sources)
+                                        reaction = {**offered, "intent": reaction_intent, "issued_at": issued_at,
+                                                    "manifest": image_manifest(image)}
+                            except (TaskError, ValueError, OSError):
+                                reaction = None
+                        if job.diagnostic_image_intent is not None and reaction is None:
+                            raise TaskError("proactive_diagnostic_image_unavailable",
+                                            "the authorized image changed or could not be sealed for delivery")
+                        voice, poke = self._expression_plans(job.context, preferences, body, decision_data, self.tasks.now(),
+                                                             policy=job.voice_policy)
+                        payload_hash = self._seal_parts(document, body, segments, generated=generated, reaction=reaction)
+                        if body is not None:
+                            if deferred_reaction_intent is not None:
+                                document["pending_reaction_intent"] = deferred_reaction_intent
+                            if pending_image_prompt is not None:
+                                document["pending_image_prompt"] = pending_image_prompt
+                                document["image_selection_seed"] = job.request_hash
+                            if deferred_expression_review is not None:
+                                document["pending_expression_review"] = deferred_expression_review
+                            if judge_task is not None:
+                                document["judge_rewrite_guard"] = {"statements": statements, "suffix": suffix}
+                        if generation is not None:
+                            document["image_generation"] = generation
+                        if voice is not None:
+                            document["voice"] = voice.document()
+                        if poke is not None:
+                            document["poke"] = poke.document()
+                        if run.validate().effect != "unknown":
+                            run.begin_effect()
+                        parameters = [job.request_hash, payload_hash]
+                        if provenance is not None:
+                            parameters.extend((provenance, document["sources"], document["source_hashes"]))
+                        require(self.operations.reserve(operation, parameter_hash=digest(parameters), observed_at=self.tasks.now()))
+                        connection.execute("INSERT INTO proactive_contacts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (contact_id, run.task.task_id, job.context.key, encode(document), body or "", payload_hash,
+                             operation.operation_id, stamp(self.tasks.now())))
+                        if body is None and judge_task is None and isinstance(job.automatic_origin, dict):
+                            open_loop = job.automatic_origin.get("open_loop_event")
+                            if isinstance(open_loop, dict) and isinstance(open_loop.get("memo_id"), str):
+                                connection.execute("""UPDATE agenda_open_loop_activity
+                                    SET followup_count = MAX(0, followup_count - 1)
+                                    WHERE memo_id = ?""", (open_loop["memo_id"],))
+                        require(self.operations.transition(operation.operation_id, expected_state=OperationState.ACCEPTED,
+                            next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
+                        if judge_task is not None:
+                            # The sealed draft is committed first; the judgement runs as its own
+                            # background task and is the only path that may queue this delivery.
+                            require(self.tasks.submit(TaskSpec(judge_task["task_id"], job.context, JUDGE_KIND,
+                                judge_task["request_hash"], contact_id, self.tasks.now(), judge_task["deadline"])))
+                        elif body is not None:
+                            require(self.delivery.queue(self._part_request(contact_id, job.context, document, 0,
+                                job.intent.thought.opportunity.opened_at)))
+                        run.record_operation(operation.operation_id)
+
+            await asyncio.to_thread(_commit_generated_contact_sync)
             self.notify()
             # ``body is not None and judge_task is None`` 恰好就是「事务里刚把这条消息
             # 排进投递」：待判定的分支只提交草稿，而重复检查一旦命中就把 body 置空。
@@ -1555,7 +1885,7 @@ class ProactiveContacts:
                               operation_id=operation.operation_id, receipt_ref=operation.operation_id)
         except BaseException:
             if completion is not None:
-                self.gateway.ledger.discard(completion.call_id)
+                await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
             raise
 
     @staticmethod
@@ -1887,72 +2217,95 @@ class ProactiveContacts:
                                              self._annual_calendars(context)),
                  "records": records, "thought": data.get("thought_summary"),
                  "cause_id": run.task.task_id, "history": history, "dialogue": dialogue, "last_reply": last_reply,
+                 "awaiting_user_reply": self._awaiting_user_reply(last_reply, data.get("interaction")),
                  "dedup_instruction": dedup_instruction, "dedup_cutoff": dedup_cutoff,
                  "role_state": role_state_for_prompt(
                      self._role_state_summary(context, at), data["purpose"])}
+        pending_review = data.get("pending_expression_review")
+        guard = data.get("judge_rewrite_guard") or {}
+        expression_review_rules = ()
+        expression_protected = ()
+        expression_alert_suffix = ""
+        if (isinstance(pending_review, dict) and pending_review.get("rules")
+                and self.expression_review is not None
+                and expression_settings(self.runtime, context).style_review_enabled):
+            expression_review_rules = tuple(
+                str(payload) for payload in pending_review["rules"]
+                if isinstance(payload, str) and payload
+            )
+            if expression_review_rules:
+                expression_protected = tuple(
+                    item for item in (pending_review.get("protected_statements") or ())
+                    if isinstance(item, str) and item
+                )
+                expression_alert_suffix = str(pending_review.get("alert_suffix") or "")
+        guard_statements = tuple(
+            item for item in (guard.get("statements") or ()) if isinstance(item, str) and item
+        )
+        effective_suffix = str(guard.get("suffix") or "") or expression_alert_suffix
+        combined_protected = tuple(dict.fromkeys((*guard_statements, *expression_protected)))
         if data["purpose"] == "invitation" and not data.get("administrator_test"):
             entry["invitation_schedule"] = self._invitation_schedule(context, at, preferences.values["quiet_timezone"])
-        completion = await self.gateway.generate(run, judge_request(entry))
+        if expression_review_rules:
+            entry["expression_rules"] = expression_review_rules
+            if combined_protected:
+                entry["protected_statements"] = combined_protected
+        prompt_overrides = self.system_prompts.overrides(context)
+        completion = await self.gateway.generate(run, judge_request(entry, prompt_overrides=prompt_overrides))
         if completion.draft is None:
             raise ValueError("persona judgement requires a final decision")
         try:
             decision, score, reason, category, revision = judge_output(completion.draft.text)
         except (TypeError, ValueError):
-            self.gateway.ledger.discard(completion.call_id)
+            await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
             raise
         threshold = preferences.values["proactive_persona_judge_threshold"]
-        judge_allowed = decision in ("send", "rewrite") and score >= threshold
+        judge_allowed = (
+            decision in ("send", "rewrite")
+            and score >= threshold
+            and category != "duplicate"
+        )
         allowed = judge_allowed
         reviewed_final = None
+        rewrite_applied = False
         review_failure = None
-        post_review_skip_reason = None
+        post_review_skip_reason = (
+            "duplicate" if (decision in ("send", "rewrite") and category == "duplicate") else None
+        )
         post_review_dedup_reason = None
         if allowed and revision is not None:
-            guard = data.get("judge_rewrite_guard") or {}
-            statements = tuple(guard.get("statements") or ())
-            suffix = str(guard.get("suffix") or "")
-            reviewed_final = self._finalize_reviewed_body(
-                strip_voice_markup(strip_internal_expression_protocol(revision)),
-                presentation=text_policy(data.get("presentation_settings") or {}),
-                segmentation=_segmentation_policy(data.get("segmentation_settings")),
-                statements=statements, suffix=suffix, scope_kind=context.scope.kind.value)
-            if reviewed_final is None:
+            cleaned_revision = strip_voice_markup(strip_internal_expression_protocol(revision))
+            if not cleaned_revision.strip():
                 allowed = False
                 review_failure = "judge_rewrite_rejected"
-        pending_review = data.get("pending_expression_review")
-        if (allowed and revision is None and isinstance(pending_review, dict) and pending_review.get("rules")
-                and self.expression_review is not None
-                and expression_settings(self.runtime, context).style_review_enabled):
-            raw_body = row["body"] or ""
-            alert_suffix = str(pending_review.get("alert_suffix") or "")
-            body_for_review = (raw_body[:-len(alert_suffix)]
-                               if alert_suffix and raw_body.endswith(alert_suffix) else raw_body)
-            review_materials = tuple(
-                PromptMaterial("role.expression", "expression_style_rule", str(payload))
-                for payload in pending_review["rules"] if isinstance(payload, str) and payload
-            )
-            if review_materials and body_for_review.strip():
-                review_request = PromptRequest(
-                    BackgroundPromptTrigger(digest([run.task.task_id, "contact-review"]),
-                                            context.actor.principal, context.scope, self.tasks.now()),
-                    batch["role_instruction"],
-                    SealedForegroundContext(review_materials, (), ()),
-                    "",
-                    context.role_binding,
+            else:
+                raw_body = row["body"] or ""
+                original_for_guard = (raw_body[:-len(effective_suffix)]
+                                      if effective_suffix and raw_body.endswith(effective_suffix) else raw_body)
+                candidate_for_guard = (cleaned_revision[:-len(effective_suffix)]
+                                       if effective_suffix and cleaned_revision.endswith(effective_suffix)
+                                       else cleaned_revision)
+                guarded_revision = reviewed_text(
+                    json.dumps({"decision": "rewrite", "text": candidate_for_guard}, ensure_ascii=False),
+                    original_for_guard,
+                    (),
+                    protected_statements=combined_protected,
                 )
-                protected = tuple(item for item in (pending_review.get("protected_statements") or ())
-                                  if isinstance(item, str) and item)
-                reviewed = await self.expression_review.review(
-                    run, review_request, ModelDraft(body_for_review, ()),
-                    protected_statements=protected)
-                reviewed = strip_voice_markup(strip_internal_expression_protocol(reviewed))
-                if reviewed != body_for_review:
-                    presentation = text_policy(data.get("presentation_settings") or {})
-                    segmentation = _segmentation_policy(data.get("segmentation_settings"))
+                if guarded_revision != original_for_guard:
                     reviewed_final = self._finalize_reviewed_body(
-                        reviewed, presentation=presentation, segmentation=segmentation,
-                        statements=protected, suffix=alert_suffix,
+                        guarded_revision,
+                        presentation=text_policy(data.get("presentation_settings") or {}),
+                        segmentation=_segmentation_policy(data.get("segmentation_settings")),
+                        statements=combined_protected, suffix=effective_suffix,
                         scope_kind=context.scope.kind.value)
+                    if reviewed_final is None:
+                        allowed = False
+                        review_failure = "judge_rewrite_rejected"
+                    else:
+                        rewrite_applied = True
+                # When reviewed_text() reverts a rewrite that dropped any
+                # protected statement or exceeded its length ceiling, keep the
+                # already-sealed body intact without spending another LLM call.
         if allowed and reviewed_final is not None:
             reviewed_body, reviewed_segments = reviewed_final
             review_job = type("_ReviewedJob", (), {
@@ -1962,15 +2315,17 @@ class ProactiveContacts:
             if self._dangling_after_own_reply(review_job, reviewed_segments):
                 allowed = False
                 post_review_skip_reason = "continuation_after_silence"
-            elif self._duplicate(
-                context, reviewed_body, preferences, self.tasks.now(),
-                purpose=data.get("purpose"), contact_id=contact_id,
-                origin=origin or diagnostic_origin,
-                administrator_test=data.get("administrator_test") is True,
-            ):
-                allowed = False
-                post_review_skip_reason = "duplicate"
-                post_review_dedup_reason = "exact_repeat"
+            else:
+                matched_dedup = self._duplicate_reason(
+                    context, reviewed_body, preferences, self.tasks.now(),
+                    purpose=data.get("purpose"), contact_id=contact_id,
+                    origin=origin or diagnostic_origin,
+                    administrator_test=data.get("administrator_test") is True,
+                )
+                if matched_dedup is not None:
+                    allowed = False
+                    post_review_skip_reason = "duplicate"
+                    post_review_dedup_reason = matched_dedup
         pending_reaction_intent = data.get("pending_reaction_intent") if isinstance(data.get("pending_reaction_intent"), str) else None
         diagnostic_image = data.get("diagnostic_image") is True
         offered = None
@@ -1996,109 +2351,129 @@ class ProactiveContacts:
         operation = OperationRef("save-" + run.task.task_id, JUDGE_KIND, context.scope,
                                  VersionRef(contact_id, 1), run.task.task_id)
         final_body = row["body"] or ""
-        with self.runtime.transaction() as connection:
-            run.validate()
-            current = connection.execute("""SELECT body, payload_hash, record_json, operation_id FROM proactive_contacts
-                WHERE contact_id = ?""", (contact_id,)).fetchone()
-            document = json.loads(current["record_json"])
-            if (document.get("decision") != "judge_pending"
-                    or (document.get("judge") or {}).get("task_id") != run.task.task_id):
-                raise TaskError("contact_judge_unavailable", "draft already has a resolved judgement")
-            document.pop("pending_reaction_intent", None)
-            document.pop("pending_expression_review", None)
-            document.pop("pending_image_prompt", None)
-            document.pop("image_selection_seed", None)
-            document.pop("judge_rewrite_guard", None)
-            reaction = None
-            if allowed and offered is not None and pending_reaction_intent:
-                try:
-                    if self._reaction_available(context, contact_id, diagnostic=diagnostic_image):
-                        with self.runtime.transaction():
-                            issued_at = self.tasks.now()
-                            evidence = tuple(source_from_document(ref) for ref in document.get("sources", ()))
-                            image = self.semantics.reactions.contact_image(context, contact_id, offered, issued_at,
-                                publish=True, evidence=evidence)
-                            reaction = {**offered, "intent": pending_reaction_intent, "issued_at": issued_at,
-                                        "manifest": image_manifest(image)}
-                except (TaskError, ValueError, OSError):
+
+        def _commit_judged_contact_sync():
+            nonlocal allowed, send, final_body, post_review_skip_reason, post_review_dedup_reason
+            with self.runtime.transaction() as connection:
+                now_at = self.tasks.now()
+                with validation_batch(self.runtime, now_at):
+                    run.validate()
+                    current = connection.execute("""SELECT body, payload_hash, record_json, operation_id FROM proactive_contacts
+                        WHERE contact_id = ?""", (contact_id,)).fetchone()
+                    document = json.loads(current["record_json"])
+                    if (document.get("decision") != "judge_pending"
+                            or (document.get("judge") or {}).get("task_id") != run.task.task_id):
+                        raise TaskError("contact_judge_unavailable", "draft already has a resolved judgement")
+                    document.pop("pending_reaction_intent", None)
+                    document.pop("pending_expression_review", None)
+                    document.pop("pending_image_prompt", None)
+                    document.pop("image_selection_seed", None)
+                    document.pop("judge_rewrite_guard", None)
                     reaction = None
-            if allowed and diagnostic_image and pending_reaction_intent and reaction is None:
-                raise TaskError("proactive_diagnostic_image_unavailable",
-                                "the authorized image changed or could not be sealed for delivery")
-            body_text = current["body"] or ""
-            payload_hash = current["payload_hash"]
-            if allowed and reviewed_final is not None:
-                body_text, reviewed_segments = reviewed_final
-                if self._duplicate(
-                    context, body_text, preferences, self.tasks.now(),
-                    purpose=document.get("purpose"), contact_id=contact_id,
-                    origin=origin or diagnostic_origin,
-                    administrator_test=document.get("administrator_test") is True,
-                ):
-                    allowed = False
-                    post_review_skip_reason = "duplicate"
-                    post_review_dedup_reason = "exact_repeat"
-                    reaction = None
-                else:
-                    document["parts"] = [{"text": text, "payload_hash": manifest_hash(text, ())}
-                                         for text in reviewed_segments]
-                    payload_hash = manifest_hash(body_text, ())
-                    if isinstance(document.get("voice"), dict) and document.get("voice_language", "zh") == "zh":
-                        speech = re.sub(r"\s+", " ",
-                            strip_voice_markup(strip_internal_expression_protocol(body_text))).strip()
-                        if speech and len(speech) <= 2000:
-                            document["voice"] = {**document["voice"], "speech": speech}
+                    if allowed and offered is not None and pending_reaction_intent:
+                        try:
+                            if self._reaction_available(context, contact_id, diagnostic=diagnostic_image):
+                                with self.runtime.transaction():
+                                    issued_at = self.tasks.now()
+                                    evidence = tuple(source_from_document(ref) for ref in document.get("sources", ()))
+                                    image = self.semantics.reactions.contact_image(context, contact_id, offered, issued_at,
+                                        publish=True, evidence=evidence)
+                                    reaction = {**offered, "intent": pending_reaction_intent, "issued_at": issued_at,
+                                                "manifest": image_manifest(image)}
+                        except (TaskError, ValueError, OSError):
+                            reaction = None
+                    if allowed and diagnostic_image and pending_reaction_intent and reaction is None:
+                        raise TaskError("proactive_diagnostic_image_unavailable",
+                                        "the authorized image changed or could not be sealed for delivery")
+                    body_text = current["body"] or ""
+                    payload_hash = current["payload_hash"]
+                    if allowed and reviewed_final is not None:
+                        body_text, reviewed_segments = reviewed_final
+                        matched_dedup = self._duplicate_reason(
+                            context, body_text, preferences, self.tasks.now(),
+                            purpose=document.get("purpose"), contact_id=contact_id,
+                            origin=origin or diagnostic_origin,
+                            administrator_test=document.get("administrator_test") is True,
+                        )
+                        if matched_dedup is not None:
+                            allowed = False
+                            post_review_skip_reason = "duplicate"
+                            post_review_dedup_reason = matched_dedup
+                            reaction = None
                         else:
-                            document.pop("voice", None)
-            if not allowed and post_review_skip_reason is not None:
-                send = False
-                body_text = ""
-                payload_hash = manifest_hash("", ())
-                document["parts"] = []
-                document.pop("voice", None)
-                document.pop("reaction", None)
-                reaction = None
-                if post_review_dedup_reason is not None:
-                    document["dedup_reason"] = post_review_dedup_reason
-            final_body = body_text
-            if send and (generated is not None or reaction is not None):
-                original_parts = self._part_documents({"body": body_text, "payload_hash": payload_hash}, document)
-                segments = tuple(part["text"] for part in original_parts)
-                payload_hash = self._seal_parts(document, body_text, segments, generated=generated, reaction=reaction)
-            if generation is not None:
-                document["image_generation"] = generation
-            document["decision"] = "send" if send else "skip"
-            document["judge"] = {**judge, "state": "resolved", "decision": decision, "score": score,
-                                 "reason": reason, "allowed": judge_allowed and review_failure is None, "cached": False,
-                                 "category": category, "rewritten": bool(allowed and revision is not None),
-                                 "attempt_id": run.claim.attempt_id,
-                                 "model_call_id": completion.call_id, "failure": review_failure}
-            document["skip_reason"] = ((post_review_skip_reason or "persona_review") if not allowed else
-                                       generation["code"] if not send and generation is not None else None)
-            if run.validate().effect != "unknown":
-                run.begin_effect()
-            provenance = document.get("news_provenance")
-            parameters = ([document["request_hash"], payload_hash, provenance, document["sources"],
-                           document["source_hashes"]] if provenance is not None
-                          else [run.task.spec.request_ref, judge["signature"]])
-            require(self.operations.reserve(operation,
-                parameter_hash=digest(parameters), observed_at=self.tasks.now()))
-            connection.execute("""UPDATE proactive_contacts
-                SET body=?, record_json=?, payload_hash=?, operation_id=? WHERE contact_id=?""",
-                (body_text, encode(document), payload_hash,
-                 operation.operation_id if provenance is not None else current["operation_id"], contact_id))
-            if not send and isinstance(origin, dict):
-                open_loop = origin.get("open_loop_event")
-                if isinstance(open_loop, dict) and isinstance(open_loop.get("memo_id"), str):
-                    connection.execute("""UPDATE agenda_open_loop_activity
-                        SET followup_count = MAX(0, followup_count - 1)
-                        WHERE memo_id = ?""", (open_loop["memo_id"],))
-            if send:
-                require(self.delivery.queue(self._part_request(contact_id, context, document, 0,
-                    datetime.fromisoformat(document["opened_at"]))))
-            require(self.operations.transition(operation.operation_id, expected_state=OperationState.ACCEPTED,
-                next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
-            run.record_operation(operation.operation_id)
+                            document["parts"] = [{"text": text, "payload_hash": manifest_hash(text, ())}
+                                                 for text in reviewed_segments]
+                            payload_hash = manifest_hash(body_text, ())
+                            if isinstance(document.get("voice"), dict) and document.get("voice_language", "zh") == "zh":
+                                speech = re.sub(r"\s+", " ",
+                                    strip_voice_markup(strip_internal_expression_protocol(body_text))).strip()
+                                if speech and len(speech) <= 2000:
+                                    document["voice"] = {**document["voice"], "speech": speech}
+                                else:
+                                    document.pop("voice", None)
+                    elif allowed and body_text:
+                        matched_dedup = self._duplicate_reason(
+                            context, body_text, preferences, self.tasks.now(),
+                            purpose=document.get("purpose"), contact_id=contact_id,
+                            origin=origin or diagnostic_origin,
+                            administrator_test=document.get("administrator_test") is True,
+                        )
+                        if matched_dedup is not None:
+                            allowed = False
+                            post_review_skip_reason = "duplicate"
+                            post_review_dedup_reason = matched_dedup
+                            reaction = None
+                    if not allowed and post_review_skip_reason is not None:
+                        send = False
+                        body_text = ""
+                        payload_hash = manifest_hash("", ())
+                        document["parts"] = []
+                        document.pop("voice", None)
+                        document.pop("reaction", None)
+                        reaction = None
+                        if post_review_dedup_reason is not None:
+                            document["dedup_reason"] = post_review_dedup_reason
+                    final_body = body_text
+                    if send and (generated is not None or reaction is not None):
+                        original_parts = self._part_documents({"body": body_text, "payload_hash": payload_hash}, document)
+                        segments = tuple(part["text"] for part in original_parts)
+                        payload_hash = self._seal_parts(document, body_text, segments, generated=generated, reaction=reaction)
+                    if generation is not None:
+                        document["image_generation"] = generation
+                    document["decision"] = "send" if send else "skip"
+                    document["judge"] = {**judge, "state": "resolved", "decision": decision, "score": score,
+                                         "reason": reason, "allowed": judge_allowed and review_failure is None, "cached": False,
+                                         "category": category, "rewritten": bool(allowed and rewrite_applied),
+                                         "attempt_id": run.claim.attempt_id,
+                                         "model_call_id": completion.call_id, "failure": review_failure}
+                    document["skip_reason"] = ((post_review_skip_reason or "persona_review") if not allowed else
+                                               generation["code"] if not send and generation is not None else None)
+                    if run.validate().effect != "unknown":
+                        run.begin_effect()
+                    provenance = document.get("news_provenance")
+                    parameters = ([document["request_hash"], payload_hash, provenance, document["sources"],
+                                   document["source_hashes"]] if provenance is not None
+                                  else [run.task.spec.request_ref, judge["signature"]])
+                    require(self.operations.reserve(operation,
+                        parameter_hash=digest(parameters), observed_at=self.tasks.now()))
+                    connection.execute("""UPDATE proactive_contacts
+                        SET body=?, record_json=?, payload_hash=?, operation_id=? WHERE contact_id=?""",
+                        (body_text, encode(document), payload_hash,
+                         operation.operation_id if provenance is not None else current["operation_id"], contact_id))
+                    if not send and isinstance(origin, dict):
+                        open_loop = origin.get("open_loop_event")
+                        if isinstance(open_loop, dict) and isinstance(open_loop.get("memo_id"), str):
+                            connection.execute("""UPDATE agenda_open_loop_activity
+                                SET followup_count = MAX(0, followup_count - 1)
+                                WHERE memo_id = ?""", (open_loop["memo_id"],))
+                    if send:
+                        require(self.delivery.queue(self._part_request(contact_id, context, document, 0,
+                            datetime.fromisoformat(document["opened_at"]))))
+                    require(self.operations.transition(operation.operation_id, expected_state=OperationState.ACCEPTED,
+                        next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
+                    run.record_operation(operation.operation_id)
+
+        await asyncio.to_thread(_commit_judged_contact_sync)
         self.notify()
         if send:
             # 判定放行与直接发送是同一件事的两条互斥分支：草稿在此之前一直压着不发，
@@ -2116,29 +2491,56 @@ class ProactiveContacts:
         """
 
         scope = context.scope
+        now = self.tasks.now()
+        synthetic_session_id = "private_companion_v2:proactive:" + (
+            scope.native_scope_id or scope.conversation_id or "role"
+        )
+        is_private = scope.kind is ScopeKind.PRIVATE
+        is_group = scope.kind is ScopeKind.GROUP
+        owner_bot_id = sanitize_memory_push_id(scope.account_id or scope.bot_id)
+        bot_id = sanitize_memory_push_id(scope.bot_id)
+        role_id = sanitize_memory_push_id(getattr(getattr(context.role_binding, "role", None), "subject_id", None))
+        user_id = sanitize_memory_push_id(scope.native_scope_id) if is_private else ""
+        group_id = sanitize_memory_push_id(scope.native_scope_id) if is_group else ""
+        user_name = resolve_push_user_name(self.runtime, context, at=now) if is_private else ""
+        metadata = [
+            ("event_type", "proactive_message"),
+            ("action_label", "主动群聊" if is_group else "主动私聊"),
+            ("purpose", purpose or ""),
+            ("contact_id", contact_id),
+            ("synthetic_session_id", synthetic_session_id),
+            # 牢插件用这段正文写它自己的可见时间线，必须是真正发出去的那句话。
+            ("clean_visible_text", body),
+            ("query_anchors", ["主动消息", "主动私聊", "刚才主动说了什么", "最近主动联系"]),
+        ]
+        if owner_bot_id:
+            metadata.append(("owner_bot_id", owner_bot_id))
+        if bot_id:
+            metadata.append(("bot_id", bot_id))
+        if role_id:
+            metadata.append(("role_id", role_id))
+        if user_id:
+            metadata.append(("user_id", user_id))
+        if user_name:
+            metadata.append(("user_name", user_name))
+        if group_id:
+            metadata.append(("group_id", group_id))
         record = MemoryPushRecord(
             memory_id=push_memory_id(PUSH_PROACTIVE_MESSAGE, "proactive", contact_id),
             content=f"我主动说过：{body}",
             kind=PUSH_PROACTIVE_MESSAGE,
             scope=_push_scope(scope.kind),
-            # V2 的核心没有平台会话 id，只有 ScopeRef；用 V2 自己的稳定命名空间，
-            # 并且带上这一轮的原生会话，避免不同窗口的主动消息互相覆盖。
-            session_id="private_companion_v2:proactive:" + (scope.native_scope_id or scope.conversation_id or "role"),
+            # 领域层保留合成会话标识作为审计退路；宿主适配层（AstrBotMemoryPush）会按
+            # ScopeRef 自动规范化为真实原生 UMO（{platform}:FriendMessage:{session_id}）。
+            session_id=synthetic_session_id,
             platform=scope.platform,
-            occurred_at=self.tasks.now().isoformat(),
+            occurred_at=now.isoformat(),
             tags=("proactive", "proactive_message", "bot_action"),
-            metadata=(
-                ("event_type", "proactive_message"),
-                ("action_label", "主动私聊"),
-                ("purpose", purpose or ""),
-                ("contact_id", contact_id),
-                # 牢插件用这段正文写它自己的可见时间线，必须是真正发出去的那句话。
-                ("clean_visible_text", body),
-                ("query_anchors", ["主动消息", "主动私聊", "刚才主动说了什么", "最近主动联系"]),
-            ),
+            metadata=tuple(metadata),
             confidence=0.92,
             importance=0.58,
             context=context,
+            visibility="private_pair" if is_private else "",
         )
         await push_memory(self.memory_push, record)
 

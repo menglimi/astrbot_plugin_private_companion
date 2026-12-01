@@ -71,9 +71,11 @@ class GameAccessTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         prepare_core_reply_event(event, prepared, authorize=authorize)
         request = ProviderRequest(system_prompt=self.native.persona["prompt"])
         inject_core_reply_tools(event, request, application=app)
-        tool = request.func_tool.get_tool(native_tool_name("game.gomoku.create"))
+        self.assertIsNone(request.func_tool.get_tool(native_tool_name("game.gomoku.create")))
+        self.assertIsNone(request.func_tool.get_tool(native_tool_name(GOMOKU_READ)))
+        tool = request.func_tool.get_tool(native_tool_name("game.open"))
         self.assertIsNotNone(tool)
-        arguments = {"difficulty":"normal", "human_side":"white"}
+        arguments = {"game_type": "gomoku", "difficulty": "normal", "human_side": "white"}
         call = ToolCall(id="real-game-create", function=ToolCall.FunctionBody(
             name=tool.name, arguments=json.dumps(arguments)))
         wrapper = NS(context=NS(event=event), messages=[Message(role="assistant", tool_calls=[call])])
@@ -85,7 +87,11 @@ class GameAccessTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await service._native_provider.web_state(ticket))["game"]["moves"], [[7, 7, 1]])
         moved = await service._native_provider.web_action(ticket, {"action":"move", "row":7, "column":8})
         self.assertEqual(moved["game"]["moves"][1], [7, 8, 2])
-        read_tool = request.func_tool.get_tool(native_tool_name(GOMOKU_READ))
+        # Once a room is active, subsequent turns mount that active game's play/snapshot tools.
+        next_request = ProviderRequest(system_prompt=self.native.persona["prompt"])
+        inject_core_reply_tools(event, next_request, application=app)
+        read_tool = next_request.func_tool.get_tool(native_tool_name(GOMOKU_READ))
+        self.assertIsNotNone(read_tool)
         read_call = ToolCall(id="read-same-game", function=ToolCall.FunctionBody(name=read_tool.name, arguments="{}"))
         read_wrapper = NS(context=NS(event=event), messages=[Message(role="assistant", tool_calls=[read_call])])
         read = json.loads(await read_tool.call(read_wrapper))

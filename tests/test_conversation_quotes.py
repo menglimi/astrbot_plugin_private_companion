@@ -134,7 +134,8 @@ class ConversationQuoteTests(QuoteFixture, unittest.IsolatedAsyncioTestCase):
             evidence = next(m["evidence"] for m in json.loads(content[0]["text"])["materials"]
                             if m["owner"] == "conversation.image")
             if not any(m["role"] == "tool" for m in payload["messages"]):
-                return completion(tools=[NS(id="quote-memos", type="function", function=NS(name=tool_alias("memo.list"), arguments='{}'))])
+                return completion(tools=[NS(id="quote-memos", type="function",
+                    function=NS(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))])
             return completion(final_text("引用图片里是一片红色。", evidence=evidence))
         self.native.provider.client.state.behavior = respond
         host = await self.setup_host()

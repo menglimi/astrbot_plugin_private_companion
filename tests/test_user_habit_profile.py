@@ -84,13 +84,15 @@ class HabitConfigurationTests(unittest.TestCase):
 class HabitClassificationTests(unittest.TestCase):
     def test_utterances_are_not_rewritten_into_user_state_or_habit_facts(self):
         for text in ("我还没吃饭，晚点再聊", "刚吃完，好饱", "我没吃饱", "我准备睡了，晚安",
-                     "睡得很好，一点也不困", "我在看番", "晚安", "你吃饭了吗", "他还没吃饭",
+                     "睡得很好，一点也不困", "我在看番", "你吃饭了吗", "他还没吃饭",
                      "我转发了一段聊天记录，你看看里面在说什么", "碗都洗好啦"):
             with self.subTest(text=text):
                 category, topic, _signature = classify_message(text)
                 self.assertEqual(category, "原话线索")
                 self.assertEqual(topic, text)
-        self.assertEqual(classify_message(""), ("", "", ""))
+        for noise in ("", "晚安", "早安", "拜拜", "嗯嗯", "好的", "哈哈哈", "😂😂"):
+            with self.subTest(noise=noise):
+                self.assertEqual(classify_message(noise), ("", "", ""))
 
     def test_opposite_statements_do_not_share_a_derived_completion_label(self):
         self.assertNotEqual(classify_message("我吃饱了")[2], classify_message("我没吃饱")[2])

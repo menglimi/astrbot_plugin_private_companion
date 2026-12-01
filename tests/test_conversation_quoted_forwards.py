@@ -224,7 +224,7 @@ class ConversationQuotedForwardTests(ForwardFixture, unittest.IsolatedAsyncioTes
                                            and m["owner"].startswith("conversation.")]))
             if not any(m["role"] == "tool" for m in payload["messages"]):
                 return completion(tools=[NS(id="quoted-record-memo", type="function",
-                    function=NS(name=tool_alias("memo.list"), arguments='{}'))])
+                    function=NS(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))])
             evidence = json.loads(content[1]["text"])["image_evidence"]
             return completion(final_text("这份引用记录的首帧是一片红色。", evidence=evidence))
         self.native.provider.client.state.behavior = respond

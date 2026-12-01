@@ -95,9 +95,12 @@ class CoreReplyDiagnosticToolsTests(NativeOwnerCalls, MultiFixture, unittest.Iso
         inject_core_reply_tools(event, request, application=self.app)
         tool = request.func_tool.get_tool(native_tool_name("diagnostics.proposal.confirm"))
         self.assertIsNotNone(tool)
-        self.assertEqual(tool.parameters["properties"]["proposal_id"]["const"], "repair-123")
+        # Schema stays static across turns (no per-turn const mutation); exact
+        # proposal_id and private-command binding are enforced at execution time.
+        self.assertNotIn("const", tool.parameters["properties"]["proposal_id"])
         wrong = await self.call(event, request, "diagnostics.proposal.confirm", {"proposal_id": "repair-other"})
-        self.assertEqual(wrong["code"], "invalid_tool_arguments", wrong)
+        self.assertEqual((wrong["state"], wrong["effect"], wrong["code"]),
+                         ("failed", "none", "explicit_confirmation_required"), wrong)
         missing = await self.call(event, request, "diagnostics.proposal.confirm", {"proposal_id": "repair-123"})
         self.assertEqual(missing["code"], "repair_proposal_unavailable", missing)
         self.assert_no_reply_work()
@@ -118,12 +121,29 @@ class CoreReplyDiagnosticToolsTests(NativeOwnerCalls, MultiFixture, unittest.Iso
         self.assert_no_reply_work()
 
     async def test_confirmation_tool_is_not_offered_for_natural_language(self):
-        event = self.event(identifier="native-diagnostic-natural-confirm", text="请确认一下建议 repair-123")
-        _, request = await self.bind(event)
-        classify_functional_command(event, channel="private")
-        self.assertIsNone(event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["functional_command"])
-        inject_core_reply_tools(event, request, application=self.app)
-        self.assertIsNone(request.func_tool.get_tool(native_tool_name("diagnostics.proposal.confirm")))
+        from astrbot_host.core_reply_telemetry import _request_signature
+
+        natural_event = self.event(identifier="native-diagnostic-natural-confirm", text="请确认一下建议 repair-123")
+        _, natural_request = await self.bind(natural_event)
+        classify_functional_command(natural_event, channel="private")
+        self.assertIsNone(natural_event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["functional_command"])
+        inject_core_reply_tools(natural_event, natural_request, application=self.app)
+        # Confirmation tools stay statically mounted for KV-cache prefix
+        # stability, and natural language is strictly refused at execution time.
+        self.assertIsNotNone(natural_request.func_tool.get_tool(native_tool_name("diagnostics.proposal.confirm")))
+        refused = await self.call(natural_event, natural_request, "diagnostics.proposal.confirm",
+                                  {"proposal_id": "repair-123"})
+        self.assertEqual((refused["state"], refused["effect"], refused["code"]),
+                         ("failed", "none", "explicit_confirmation_required"), refused)
+
+        command_event = self.event(identifier="native-diagnostic-exact-confirm", text="陪伴 答疑确认 repair-123")
+        _, command_request = await self.bind(command_event)
+        classify_functional_command(command_event, channel="private")
+        inject_core_reply_tools(command_event, command_request, application=self.app)
+        self.assertEqual(
+            _request_signature(natural_request)["tools_hash"],
+            _request_signature(command_request)["tools_hash"],
+        )
         self.assert_no_reply_work()
 
     async def test_repair_proposal_is_cancelled_or_confirmed_only_by_its_exact_private_command(self):

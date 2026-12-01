@@ -190,12 +190,38 @@ class StorageWebAPI:
                 options[key] = document[key]
         return options
 
+    def _resolve_native_image_dir(self, runtime) -> Path | None:
+        controller = self.controller
+        candidates: list[Path] = []
+        session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+        image_api = getattr(session, "image_extension", None) or getattr(controller, "image_extension", None)
+        if image_api is not None:
+            provider = getattr(image_api, "_native_v2_provider", None)
+            store = getattr(getattr(provider, "owner", None), "store", None)
+            store_dir = getattr(store, "directory", None)
+            if store_dir is not None:
+                candidates.append(Path(store_dir))
+            api_dir = getattr(image_api, "data_dir", None)
+            if api_dir is not None:
+                candidates.append(Path(api_dir) / "native_v2")
+        runtime_root = getattr(runtime, "data_root", None)
+        if runtime_root is not None:
+            candidates.append(Path(runtime_root) / "extensions" / "image" / "native_v2")
+        for candidate in candidates:
+            if (candidate / "native_image.sqlite3").is_file():
+                return candidate
+        return None
+
     def _health(self, runtime):
-        return database_health_report(runtime)
+        return database_health_report(runtime, native_image_dir=self._resolve_native_image_dir(runtime))
 
     def _compact(self, runtime, options: dict):
         with backup_operation_lock(self.controller):
-            return compact_and_slim_databases(runtime, **options)
+            return compact_and_slim_databases(
+                runtime,
+                native_image_dir=self._resolve_native_image_dir(runtime),
+                **options,
+            )
 
     async def health(self):
         from .web_api import outcome_response

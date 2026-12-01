@@ -1255,6 +1255,16 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                             (stamp(deferred_until), row["context_key"], row["next_at"], row["revision"]),
                         )
                     continue
+                if not sm._is_manual_queued(row):
+                    quiet_until = sm._dialogue_debounce_until(context, now)
+                    if quiet_until is not None:
+                        with sm.runtime.transaction() as connection:
+                            connection.execute(
+                                """UPDATE role_state_schedules SET next_at = ?
+                                WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
+                                (stamp(quiet_until), row["context_key"], row["next_at"], row["revision"]),
+                            )
+                        continue
                 context, instruction, guard = sm._conversation_anchor((context, instruction, guard), now)
                 sm._clear_preflight(context)
                 idle_reason = sm._idle_skip_reason(context, settings, token, now)

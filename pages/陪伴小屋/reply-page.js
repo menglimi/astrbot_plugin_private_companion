@@ -1569,7 +1569,7 @@ window.CompanionReplyPage = (() => {
       closePreviewModal();
       return;
     }
-    const target = event.target.closest("[data-wb-word-add], [data-wb-word-remove], [data-wb-replacement-add], [data-wb-replacement-remove], [data-wb-order-start], [data-wb-order-move], [data-wb-order-remove], [data-wb-order-add], [data-wb-order-natural], [data-wb-reset]");
+    const target = event.target.closest("[data-wb-word-add], [data-wb-word-remove], [data-wb-replacement-add], [data-wb-replacement-remove], [data-wb-order-start], [data-wb-order-move], [data-wb-order-remove], [data-wb-order-add], [data-wb-order-natural], [data-wb-reset], [data-wb-reset-window]");
     if (target) schedulePreview();
     if (previewAction === "preview") void preview();
   }
@@ -1736,7 +1736,19 @@ window.CompanionReplyPage = (() => {
         + '<p>请从 AstrBot 打开陪伴小屋并连接 V2 运行实例，以加载和保存回复与语音配置。</p></div>';
       return;
     }
-    const endpoint = product.role()?.reply_api;
+    const hasSelection = typeof product.selection === "function";
+    const currentSelection = hasSelection ? product.selection() : null;
+    const currentTarget = typeof product.target === "function" ? product.target() : null;
+    const concreteWindowSelected = Boolean(
+      currentSelection?.target_id
+      && currentTarget
+      && currentTarget.target_id === currentSelection.target_id
+      && currentTarget.participant_id !== "*"
+      && currentTarget.group_id !== "*"
+    );
+    const activeLayer = hasSelection ? (concreteWindowSelected ? "window" : "role") : null;
+    const endpoint = (concreteWindowSelected && currentTarget?.scope_kind === "private"
+      ? product.windowRole?.()?.reply_api : null) || product.role()?.reply_api;
     const identity = product.identity?.() || {};
     /* 端点会成为请求路径的一部分，所以除了前缀还要求它是干净的路径段：
        不含查询串、百分号、反斜杠与 . / .. 段。 */
@@ -1806,7 +1818,10 @@ window.CompanionReplyPage = (() => {
       listFields: spec.listFields,
       order: pageSpec.order,
       endpoint: PREFIX + route,
+      query: activeLayer ? {layer: activeLayer} : null,
+      saveLayer: activeLayer,
       resetKey: "reset_to_inherit",
+      resetWindowPath: "/reset-window",
       normalizeDraft: normalizeReplyDraft,
       fieldNotes: {
         private_debounce_semantic_mode: (value, wbState) =>

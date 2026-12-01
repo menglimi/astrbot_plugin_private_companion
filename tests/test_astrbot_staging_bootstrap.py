@@ -279,6 +279,26 @@ class StagingBootstrapTests(BootstrapFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.bootstrap.initialize()).failure.code, "staging_provider_mismatch")
         self.assertEqual(database_contents(self.runtime), before)
 
+    async def test_deleted_provider_is_reported_as_missing_not_as_fingerprint_mismatch(self):
+        """被删掉的模型要直说“不存在”，而不是报指纹不匹配。
+
+        宿主里删掉/改名一个模型后，旧的 staging 配置仍指着它。此时
+        get_provider_by_id 返回 None：这不是“模型变了”，而是“模型没了”。
+        如果继续报 staging_provider_mismatch，排查会去比对指纹，找不到原因。
+        """
+        before = database_contents(self.runtime)
+        with patch.object(self.native, "get_provider_by_id", return_value=None):
+            failure = (await self.bootstrap.initialize()).failure
+            self.assertEqual(failure.code, "staging_provider_missing")
+            self.assertIn("native-model", failure.reason)
+        self.assertEqual(database_contents(self.runtime), before)
+        # 同样的缺失在 load 路径上也要明确报出来。
+        (await self.bootstrap.initialize()).unwrap()
+        with patch.object(self.native, "get_provider_by_id", return_value=None):
+            failure = self.bootstrap.load(runtime_instance_id="new").failure
+            self.assertEqual(failure.code, "staging_provider_missing")
+            self.assertIn("native-model", failure.reason)
+
     async def test_expired_and_future_configuration_cannot_initialize(self):
         before = database_contents(self.runtime)
         for config in (replace(self.config, valid_from=NOW + timedelta(seconds=1)),

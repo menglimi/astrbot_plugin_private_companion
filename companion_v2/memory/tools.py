@@ -7,7 +7,8 @@ from companion_v2.execution.models import TaskError, encode, require
 from companion_v2.model_gateway.models import ToolSpec
 
 from . import codec
-from .models import AtomRef, Proposal, owner_key
+from .models import (AtomRef, DISCOURSE_BASES, MAX_SUPERSEDES_TARGETS, PREDICATE_DOMAINS,
+                     Proposal, owner_key)
 from .prompts import MEMORY_INSTRUCTION
 
 
@@ -24,16 +25,31 @@ ACTIONS = {
 MUTATIONS = frozenset({"memory.proposal.submit", "memory.forget", "memory.experience.save"})
 
 PROPOSAL_PROPERTIES = {
-    **{k: {"type": "string"} for k in ("operation", "namespace", "subject", "predicate", "object", "representation", "polarity", "attribution", "retention", "reason", "stability_estimate", "purpose", "visibility", "context_mode")},
+    **{k: {"type": "string"} for k in ("operation", "namespace", "subject", "predicate", "object", "representation", "polarity", "attribution", "retention", "reason", "stability_estimate", "purpose", "visibility", "context_mode", "discourse_basis", "predicate_domain")},
     "evidence_handles": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
     "qualifiers": {"type": "object", "additionalProperties": {"type": "string"}},
     "target_atom_id": {"type": "string"}, "expected_revision": {"type": "integer", "minimum": 1},
     "valid_from": {"type": ["string", "null"]}, "valid_to": {"type": ["string", "null"]},
     "confidence": {"type": "number", "minimum": 0, "maximum": 1},
     "single_value": {"type": "boolean"}, "defer_until_boundary": {"type": "boolean"},
+    "supersedes_targets": {
+        "type": "array",
+        "maxItems": MAX_SUPERSEDES_TARGETS,
+        "items": {
+            "type": "object",
+            "properties": {
+                "atom_id": {"type": "string"},
+                "revision": {"type": "integer", "minimum": 1},
+            },
+            "required": ["atom_id", "revision"],
+            "additionalProperties": False,
+        },
+    },
 }
 PROPOSAL_PROPERTIES["operation"] = {"enum": ["add", "correct", "retract", "no_op"]}
 PROPOSAL_PROPERTIES["context_mode"] = {"enum": ["relevant", "pinned"]}
+PROPOSAL_PROPERTIES["discourse_basis"] = {"enum": list(DISCOURSE_BASES)}
+PROPOSAL_PROPERTIES["predicate_domain"] = {"enum": list(PREDICATE_DOMAINS)}
 PROPOSAL_SCHEMA = {"type": "object", "properties": PROPOSAL_PROPERTIES, "required": ["operation", "evidence_handles"], "additionalProperties": False}
 
 
@@ -48,7 +64,19 @@ def decode_proposal(query, context, session_id, value):
     revision = data.pop("expected_revision", None)
     if (target is None) != (revision is None):
         raise ValueError("target requires both ID and revision")
+    raw_supersedes = data.pop("supersedes_targets", None)
+    supersedes = []
+    if raw_supersedes is not None:
+        if not isinstance(raw_supersedes, list) or len(raw_supersedes) > MAX_SUPERSEDES_TARGETS:
+            raise ValueError("supersedes_targets must be a bounded list")
+        for ref in raw_supersedes:
+            if type(ref) is not dict or set(ref) != {"atom_id", "revision"}:
+                raise ValueError("each supersedes_targets entry requires atom_id and revision")
+            atom_ref = AtomRef(ref["atom_id"], ref["revision"])
+            if atom_ref not in supersedes:
+                supersedes.append(atom_ref)
     return Proposal(**data, target=AtomRef(target, revision) if target else None,
+                    supersedes_targets=tuple(supersedes),
                     evidence=tuple(query.resolve(context, session_id, h) for h in dict.fromkeys(handles)))
 
 

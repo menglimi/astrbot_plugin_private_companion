@@ -16,4 +16,5 @@ def evidence(value):
 def proposal(value):
     return Proposal(**{**value, "evidence": tuple(evidence(e) for e in value.get("evidence", ())),
         "target": AtomRef(**value["target"]) if value.get("target") else None,
-        "dependencies": tuple(AtomRef(**r) for r in value.get("dependencies", ()))})
+        "dependencies": tuple(AtomRef(**r) for r in value.get("dependencies", ())),
+        "supersedes_targets": tuple(AtomRef(**r) for r in value.get("supersedes_targets", ()))})

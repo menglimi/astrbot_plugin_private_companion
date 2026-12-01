@@ -41,11 +41,11 @@
 }
 .action-page .button.small svg{width:14px;height:14px;flex:none}
 
-/* QQ 空间操作区与结构化状态摘要卡。 */
+/* QQ 空间操作区与结构化状态摘要卡：二层编辑排版，消除多层套娃框。 */
 .action-qzone{
   display:grid;
   min-width:0;
-  gap:var(--sp-4);
+  gap:var(--sp-5);
   padding:0 0 var(--sp-6);
   border:0;
   border-bottom:1px solid var(--t-line-firm);
@@ -53,13 +53,13 @@
   background:transparent;
   box-shadow:none;
 }
-.action-qzone-body{display:grid;min-width:0;gap:var(--sp-4)}
+.action-qzone-body{display:grid;min-width:0;gap:var(--sp-5)}
 .action-qzone-status{
   container:qzone-status / inline-size;
   display:grid;
   min-width:0;
   gap:var(--sp-4);
-  padding:var(--sp-4);
+  padding:var(--sp-4) var(--sp-5);
   border:1px solid var(--t-line);
   border-radius:var(--r-md);
   background:var(--t-surface-soft);
@@ -76,7 +76,7 @@
 }
 .action-qzone-head-main{
   display:grid;
-  grid-template-columns:44px minmax(0,1fr);
+  grid-template-columns:42px minmax(0,1fr);
   gap:var(--sp-3);
   align-items:center;
   flex:1 1 280px;
@@ -84,8 +84,8 @@
 }
 .action-qzone-mark{
   display:grid;
-  width:44px;
-  height:44px;
+  width:42px;
+  height:42px;
   place-items:center;
   border:1px solid color-mix(in srgb,var(--t-accent) 26%,transparent);
   border-radius:var(--r-sm);
@@ -141,16 +141,16 @@
 }
 .action-qzone-badge.is-ok,
 .action-qzone-indicator.is-ok{
-  border-color:color-mix(in srgb,var(--t-ok) 32%,transparent);
-  background:var(--t-ok-quiet);
+  border-color:color-mix(in srgb,var(--t-ok) 30%,var(--t-line));
+  background:color-mix(in srgb,var(--t-ok-quiet) 76%,var(--t-surface));
   color:var(--t-ok-ink);
 }
 .action-qzone-badge.is-ok i,
 .action-qzone-indicator.is-ok i{background:var(--t-ok)}
 .action-qzone-badge.is-warn,
 .action-qzone-indicator.is-warn{
-  border-color:color-mix(in srgb,var(--t-warn) 36%,transparent);
-  background:var(--t-warn-quiet);
+  border-color:color-mix(in srgb,var(--t-warn) 34%,var(--t-line));
+  background:color-mix(in srgb,var(--t-warn-quiet) 72%,var(--t-surface));
   color:var(--t-warn-ink);
 }
 .action-qzone-badge.is-warn i,
@@ -165,6 +165,7 @@
   font-style:normal;
   font-weight:400;
   color:var(--t-text-faint);
+  opacity:.88;
 }
 
 /* 2×2 等高结构化信息轻卡网格。 */
@@ -179,12 +180,13 @@
 .action-qzone-tile{
   display:flex;
   flex-direction:column;
-  gap:var(--sp-2);
+  gap:var(--sp-3);
   min-width:0;
-  padding:var(--sp-3);
+  padding:var(--sp-3) var(--sp-4);
   border:1px solid var(--t-line);
   border-radius:var(--r-sm);
-  background:var(--t-surface);
+  background:var(--t-surface-raised);
+  box-shadow:var(--t-shadow);
 }
 .action-qzone-tile-head{
   display:flex;
@@ -193,20 +195,22 @@
   justify-content:space-between;
   gap:var(--sp-2);
   min-width:0;
+  min-height:28px;
 }
 .action-qzone-tile-title{
   display:inline-flex;
   align-items:center;
-  gap:var(--sp-1);
+  gap:var(--sp-2);
   color:var(--t-text-strong);
   font-size:var(--fs-tiny);
-  font-weight:600;
+  font-weight:650;
   line-height:1.4;
 }
 .action-qzone-tile-title svg{width:14px;height:14px;flex:none;color:var(--t-accent-ink)}
 .action-qzone-tile-metric{
   display:inline-flex;
   align-items:center;
+  gap:var(--sp-1);
   padding:2px var(--sp-2);
   border:1px solid var(--t-line);
   border-radius:var(--r-xs);
@@ -217,15 +221,39 @@
   white-space:nowrap;
 }
 .action-qzone-tile-metric.is-ok{
-  border-color:color-mix(in srgb,var(--t-ok) 30%,transparent);
-  background:var(--t-ok-quiet);
+  border-color:color-mix(in srgb,var(--t-ok) 30%,var(--t-line));
+  background:color-mix(in srgb,var(--t-ok-quiet) 76%,var(--t-surface));
   color:var(--t-ok-ink);
 }
 .action-qzone-tile-metric.is-warn{
-  border-color:color-mix(in srgb,var(--t-warn) 34%,transparent);
-  background:var(--t-warn-quiet);
+  border-color:color-mix(in srgb,var(--t-warn) 34%,var(--t-line));
+  background:color-mix(in srgb,var(--t-warn-quiet) 74%,var(--t-surface));
   color:var(--t-warn-ink);
 }
+.action-qzone-tile-metric.is-interactive{
+  appearance:none;
+  cursor:pointer;
+  transition:border-color var(--dur-fast) ease,background-color var(--dur-fast) ease,color var(--dur-fast) ease,transform var(--dur-fast) ease,box-shadow var(--dur-fast) ease;
+}
+.action-qzone-tile-metric.is-interactive svg{
+  width:12px;
+  height:12px;
+  flex:none;
+  opacity:.72;
+  transition:transform var(--dur-fast) ease,opacity var(--dur-fast) ease;
+}
+.action-qzone-tile-metric.is-interactive:hover{
+  border-color:color-mix(in srgb,var(--t-accent) 44%,var(--t-line-firm));
+  box-shadow:var(--t-shadow);
+  transform:translateY(-1px);
+}
+.action-qzone-tile-metric.is-interactive:hover svg{
+  opacity:1;
+  transform:translate(1px,-1px);
+}
+.action-qzone-tile-metric.is-interactive:active{transform:translateY(0)}
+.action-qzone-tile-metric.is-interactive:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
+
 .action-qzone-tile-body{
   display:flex;
   flex-direction:column;
@@ -262,6 +290,44 @@
   line-height:1.55;
   overflow-wrap:anywhere;
 }
+.action-qzone-tile-foot--action{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-2);
+}
+.action-qzone-tile-foot--action>span{min-width:0;flex:1 1 150px}
+.action-qzone-inline-link{
+  appearance:none;
+  display:inline-flex;
+  align-items:center;
+  gap:var(--sp-1);
+  flex:none;
+  padding:2px var(--sp-2);
+  border:1px solid color-mix(in srgb,var(--t-accent) 26%,var(--t-line));
+  border-radius:var(--r-xs);
+  background:color-mix(in srgb,var(--t-accent-quiet) 58%,var(--t-surface));
+  color:var(--t-accent-ink);
+  font:600 var(--fs-micro)/1.45 inherit;
+  cursor:pointer;
+  white-space:nowrap;
+  transition:border-color var(--dur-fast) ease,background-color var(--dur-fast) ease,transform var(--dur-fast) ease;
+}
+.action-qzone-inline-link svg{
+  width:12px;
+  height:12px;
+  flex:none;
+  transition:transform var(--dur-fast) ease;
+}
+.action-qzone-inline-link:hover:not(:disabled){
+  border-color:color-mix(in srgb,var(--t-accent) 46%,var(--t-line-firm));
+  background:var(--t-accent-quiet);
+  transform:translateY(-1px);
+}
+.action-qzone-inline-link:hover:not(:disabled) svg{transform:translate(1px,-1px)}
+.action-qzone-inline-link:active:not(:disabled){transform:translateY(0)}
+.action-qzone-inline-link:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
 .action-qzone-tile-reason{
   margin:0;
   color:var(--t-text-soft);
@@ -301,7 +367,7 @@
 .action-qzone-checks li.is-ok i{background:var(--t-ok)}
 .action-qzone-checks li span{min-width:0;overflow-wrap:anywhere}
 
-/* 能力开关 2×2 键值轻格。 */
+/* 能力开关 2×2 可点击定位轻格。 */
 .action-qzone-switch-grid{
   display:grid;
   grid-template-columns:repeat(2,minmax(0,1fr));
@@ -309,20 +375,34 @@
   min-width:0;
 }
 .action-qzone-switch-item{
+  appearance:none;
   display:flex;
   align-items:center;
   justify-content:space-between;
   gap:var(--sp-2);
+  width:100%;
   min-width:0;
-  padding:var(--sp-1) var(--sp-2);
+  min-height:36px;
+  padding:var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-3);
   border:1px solid var(--t-line);
   border-radius:var(--r-xs);
   background:var(--t-surface-soft);
+  color:var(--t-text-soft);
+  font:inherit;
   font-size:var(--fs-micro);
-  line-height:1.5;
+  line-height:1.45;
+  text-align:left;
+  cursor:pointer;
+  transition:border-color var(--dur-fast) ease,background-color var(--dur-fast) ease,color var(--dur-fast) ease,transform var(--dur-fast) ease,box-shadow var(--dur-fast) ease;
 }
-.action-qzone-switch-item>span{color:var(--t-text-soft);min-width:0;overflow-wrap:anywhere}
-.action-qzone-switch-item>strong{
+.action-qzone-switch-name{color:var(--t-text);font-weight:500;min-width:0;overflow-wrap:anywhere}
+.action-qzone-switch-state{
+  display:inline-flex;
+  align-items:center;
+  gap:var(--sp-1);
+  flex:none;
+}
+.action-qzone-switch-item strong{
   display:inline-flex;
   align-items:center;
   gap:var(--sp-1);
@@ -330,29 +410,90 @@
   color:var(--t-text-faint);
   font-weight:600;
 }
-.action-qzone-switch-item>strong i{
+.action-qzone-switch-item strong i{
   width:6px;
   height:6px;
   border-radius:50%;
   background:var(--t-line-firm);
 }
-.action-qzone-switch-item.is-ok{border-color:color-mix(in srgb,var(--t-ok) 22%,var(--t-line))}
-.action-qzone-switch-item.is-ok>strong{color:var(--t-ok-ink)}
-.action-qzone-switch-item.is-ok>strong i{background:var(--t-ok)}
+.action-qzone-switch-item.is-ok{
+  border-color:color-mix(in srgb,var(--t-ok) 24%,var(--t-line));
+  background:color-mix(in srgb,var(--t-ok-quiet) 32%,var(--t-surface-soft));
+}
+.action-qzone-switch-item.is-ok strong{color:var(--t-ok-ink)}
+.action-qzone-switch-item.is-ok strong i{background:var(--t-ok)}
+.action-qzone-jump-cue{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  color:var(--t-text-faint);
+  opacity:.55;
+  transition:transform var(--dur-fast) ease,color var(--dur-fast) ease,opacity var(--dur-fast) ease;
+}
+.action-qzone-jump-cue svg{width:13px;height:13px;flex:none}
+.action-qzone-switch-item.is-interactive:hover{
+  border-color:color-mix(in srgb,var(--t-accent) 42%,var(--t-line-firm));
+  background:var(--t-surface-raised);
+  box-shadow:var(--t-shadow);
+  transform:translateY(-1px);
+}
+.action-qzone-switch-item.is-interactive:hover .action-qzone-switch-name{color:var(--t-text-strong)}
+.action-qzone-switch-item.is-interactive:hover .action-qzone-jump-cue{
+  color:var(--t-accent-ink);
+  opacity:1;
+  transform:translateX(2px);
+}
+.action-qzone-switch-item.is-interactive:active{transform:translateY(0)}
+.action-qzone-switch-item.is-interactive:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
 
-/* 主题策略与频控条。 */
-.action-qzone-policy-list{display:grid;gap:var(--sp-1);min-width:0}
+/* 主题策略与原子频控芯片条：每项均可直接定位到下方精确配置项。 */
+.action-qzone-policy-list{display:grid;gap:var(--sp-2);min-width:0}
 .action-qzone-policy-item{
+  appearance:none;
   display:flex;
   flex-wrap:wrap;
   align-items:center;
   justify-content:space-between;
   gap:var(--sp-1) var(--sp-2);
+  width:100%;
   min-width:0;
+  min-height:36px;
+  padding:var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-3);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-xs);
+  background:var(--t-surface-soft);
+  color:var(--t-text);
+  font:inherit;
   font-size:var(--fs-micro);
-  line-height:1.5;
+  line-height:1.45;
+  text-align:left;
+  cursor:pointer;
+  transition:border-color var(--dur-fast) ease,background-color var(--dur-fast) ease,transform var(--dur-fast) ease,box-shadow var(--dur-fast) ease;
 }
-.action-qzone-policy-item>span:first-child{color:var(--t-text-soft)}
+.action-qzone-policy-label{color:var(--t-text);font-weight:500;min-width:0}
+.action-qzone-policy-val{
+  display:inline-flex;
+  align-items:center;
+  gap:var(--sp-1);
+  flex:0 1 auto;
+  min-width:0;
+  margin-left:auto;
+}
+.action-qzone-policy-item.is-interactive:hover{
+  border-color:color-mix(in srgb,var(--t-accent) 42%,var(--t-line-firm));
+  background:var(--t-surface-raised);
+  box-shadow:var(--t-shadow);
+  transform:translateY(-1px);
+}
+.action-qzone-policy-item.is-interactive:hover .action-qzone-policy-label{color:var(--t-text-strong)}
+.action-qzone-policy-item.is-interactive:hover .action-qzone-jump-cue{
+  color:var(--t-accent-ink);
+  opacity:1;
+  transform:translateX(2px);
+}
+.action-qzone-policy-item.is-interactive:active{transform:translateY(0)}
+.action-qzone-policy-item.is-interactive:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
+
 .action-qzone-limits{
   display:flex;
   gap:var(--sp-2);
@@ -360,18 +501,92 @@
   margin:auto 0 0;
   padding-top:var(--sp-2);
   border-top:1px solid var(--t-line);
-  color:var(--t-text-faint);
-  font:500 var(--fs-micro)/1.6 var(--numeric-font);
-  font-variant-numeric:tabular-nums;
+  min-width:0;
 }
-.action-qzone-limits>svg{width:13px;height:13px;flex:none;margin-top:3px;color:var(--t-text-faint)}
-.action-qzone-limits span{min-width:0;overflow-wrap:anywhere}
+.action-qzone-limits>svg{width:13px;height:13px;flex:none;margin-top:var(--sp-1);color:var(--t-text-faint)}
+.action-qzone-limit-chips{
+  display:flex;
+  flex-wrap:wrap;
+  gap:var(--sp-1);
+  flex:1 1 auto;
+  min-width:0;
+}
+.action-qzone-limit-chip{
+  appearance:none;
+  display:inline-flex;
+  align-items:center;
+  max-width:100%;
+  min-height:26px;
+  padding:2px var(--sp-2);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-xs);
+  background:var(--t-surface-soft);
+  color:var(--t-text-soft);
+  font:500 var(--fs-micro)/1.4 var(--numeric-font);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+  cursor:pointer;
+  transition:border-color var(--dur-fast) ease,background-color var(--dur-fast) ease,color var(--dur-fast) ease,transform var(--dur-fast) ease;
+}
+.action-qzone-limit-chip:hover{
+  border-color:color-mix(in srgb,var(--t-accent) 40%,var(--t-line-firm));
+  background:var(--t-accent-quiet);
+  color:var(--t-accent-ink);
+  transform:translateY(-1px);
+}
+.action-qzone-limit-chip:active{transform:translateY(0)}
+.action-qzone-limit-chip:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
 
-/* 仅放宽 QQ 空间配置区的说明段宽，消除半屏留白；不触碰共享 workbench.css。 */
+/* QQ 空间配置区：扁平化无框容器，消除外层套娃边框；全部工作台微调严格收束在本作用域内。 */
+.action-qzone-config{
+  display:grid;
+  min-width:0;
+  gap:var(--sp-3);
+  padding:var(--sp-1) 0 0;
+  border:0;
+  border-radius:0;
+  background:transparent;
+}
+.action-qzone #qzoneConfigWorkspace .wb-card-head{margin:0 0 var(--sp-3);gap:var(--sp-2)}
 .action-qzone #qzoneConfigWorkspace .wb-card-copy{flex:1 1 auto;min-width:0;max-width:none}
 .action-qzone #qzoneConfigWorkspace .wb-card-copy p,
 .action-qzone #qzoneConfigWorkspace .wb-section-panel .wb-group>.wb-help{max-width:none}
+.action-qzone #qzoneConfigWorkspace .wb-section-sidebar{
+  border-radius:var(--r-md);
+  background:var(--t-surface-soft);
+}
+.action-qzone #qzoneConfigWorkspace .wb-section-tab{min-height:42px;border-radius:var(--r-xs)}
+.action-qzone #qzoneConfigWorkspace .wb-section-tab[aria-selected="true"]{
+  border-color:color-mix(in srgb,var(--t-accent) 32%,var(--t-line));
+}
+.action-qzone #qzoneConfigWorkspace .wb-field{
+  scroll-margin-top:var(--sp-6);
+  scroll-margin-bottom:calc(var(--sp-6) + var(--shell-pip-h, 0px));
+}
+.action-qzone #qzoneConfigWorkspace .wb-group{
+  scroll-margin-top:var(--sp-5);
+  scroll-margin-bottom:calc(var(--sp-6) + var(--shell-pip-h, 0px));
+}
+.action-qzone #qzoneConfigWorkspace .wb-field:hover{
+  border-color:color-mix(in srgb,var(--t-accent) 26%,var(--t-line-firm));
+}
 .action-qzone #qzoneConfigWorkspace .wb-actions{background:var(--t-surface-soft)}
+.action-qzone #qzoneConfigWorkspace .wb-actions.is-dirty{background:var(--t-surface-raised)}
+
+/* 离家态画中画底部留白：防止右下角缩略小屋压住底部开关、按钮与定位高亮目标。 */
+#homeShell[data-away="true"] .action-page{
+  padding-bottom:calc(var(--sp-6) + var(--shell-pip-h, 0px));
+  scroll-padding-bottom:calc(var(--sp-6) + var(--shell-pip-h, 0px));
+}
+#homeShell[data-away="true"][data-pip-collapsed="true"] .action-page,
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) .action-page{
+  padding-bottom:var(--sp-5);
+  scroll-padding-bottom:var(--sp-5);
+}
+#homeShell[data-away="true"] .action-qzone #qzoneConfigWorkspace .wb-field,
+#homeShell[data-away="true"] .action-qzone #qzoneConfigWorkspace .wb-group{
+  scroll-margin-bottom:calc(var(--sp-6) + var(--shell-pip-h, 0px) + var(--sp-4));
+}
 
 /* 动态列表上的轻徽章。 */
 .action-qzone-chip{display:inline-flex;align-items:center;gap:var(--sp-1);padding:2px var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface);color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.45;white-space:nowrap}
@@ -561,14 +776,27 @@
   .action-capability-actions{grid-column:2/-1;justify-content:flex-start}
 }
 @media(max-width:700px){
-  .action-page{gap:var(--sp-5)}
+  .action-page{gap:var(--sp-5);padding-bottom:calc(var(--sp-6) + env(safe-area-inset-bottom, 0px))}
   .action-page .button.small{min-height:40px}
-  .action-qzone{padding-bottom:var(--sp-5)}
+  .action-qzone{gap:var(--sp-4);padding-bottom:var(--sp-5)}
+  .action-qzone-body{gap:var(--sp-4)}
   .action-qzone-status{padding:var(--sp-3);gap:var(--sp-3)}
   .action-qzone-head-main{grid-template-columns:40px minmax(0,1fr)}
   .action-qzone-mark{width:38px;height:38px}
   .action-qzone-head-actions{width:100%;justify-content:flex-start}
   .action-qzone-grid{grid-template-columns:minmax(0,1fr);gap:var(--sp-2)}
+  .action-qzone-tile{padding:var(--sp-3);gap:var(--sp-2)}
+  .action-qzone-tile-metric.is-interactive{min-height:38px;padding:var(--sp-1) var(--sp-3)}
+  .action-qzone-switch-item{min-height:40px;padding:var(--sp-2) var(--sp-3)}
+  .action-qzone-policy-item{min-height:40px;padding:var(--sp-2) var(--sp-3)}
+  .action-qzone-limit-chips{gap:var(--sp-2)}
+  .action-qzone-limit-chip{min-height:38px;padding:var(--sp-1) var(--sp-3)}
+  .action-qzone-inline-link{min-height:38px;padding:var(--sp-1) var(--sp-3)}
+  .action-qzone #qzoneConfigWorkspace .wb-section-nav{
+    -webkit-overflow-scrolling:touch;
+    scroll-snap-type:x proximity;
+  }
+  .action-qzone #qzoneConfigWorkspace .wb-section-tab{scroll-snap-align:start}
   .action-qzone-block{padding:var(--sp-3)}
   .action-qzone-feed{grid-template-columns:minmax(0,1fr)}
   .action-capabilities-heading{align-items:center}
@@ -581,6 +809,9 @@
   .action-qzone-mark{width:34px;height:34px}
   .action-qzone-head-actions .button{flex:1 1 auto}
   .action-qzone-tile{padding:var(--sp-2)}
+  .action-qzone-switch-item{padding:var(--sp-2)}
+  .action-qzone-policy-item{padding:var(--sp-2)}
+  .action-qzone-limit-chip{white-space:normal;text-align:left;padding:var(--sp-1) var(--sp-2)}
   .action-qzone-block{padding:var(--sp-2)}
   .action-qzone-post{padding:var(--sp-2)}
   .action-qzone-suggestion{padding:var(--sp-2)}
@@ -593,10 +824,16 @@
 }
 @media(prefers-reduced-motion:reduce){
   .action-page *,.action-page *::before,.action-page *::after{animation:none!important;scroll-behavior:auto!important;transition-duration:.01ms!important}
+  .action-qzone :is(.action-qzone-switch-item,.action-qzone-policy-item,.action-qzone-limit-chip,.action-qzone-tile-metric,.action-qzone-inline-link,.action-qzone-jump-cue,.action-qzone-tile-metric svg,.action-qzone-inline-link svg){transform:none!important}
 }
 :root[data-motion="off"] .action-page *,
 :root[data-motion="off"] .action-page *::before,
 :root[data-motion="off"] .action-page *::after,
+:root[data-motion="low"] .action-page *,
+:root[data-motion="low"] .action-page *::before,
+:root[data-motion="low"] .action-page *::after,
 body.reduce-motion .action-page *,
 body.reduce-motion .action-page *::before,
 body.reduce-motion .action-page *::after{animation:none!important;transition-duration:.01ms!important}
+:root:is([data-motion="off"],[data-motion="low"]) .action-qzone :is(.action-qzone-switch-item,.action-qzone-policy-item,.action-qzone-limit-chip,.action-qzone-tile-metric,.action-qzone-inline-link,.action-qzone-jump-cue,.action-qzone-tile-metric svg,.action-qzone-inline-link svg),
+body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-policy-item,.action-qzone-limit-chip,.action-qzone-tile-metric,.action-qzone-inline-link,.action-qzone-jump-cue,.action-qzone-tile-metric svg,.action-qzone-inline-link svg){transform:none!important}

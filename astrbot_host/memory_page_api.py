@@ -10,14 +10,27 @@ snapshot contains no filesystem paths, provider objects or host sessions.
 from __future__ import annotations
 
 import asyncio
+import base64
+from collections import OrderedDict
+from dataclasses import dataclass
 import hashlib
+import hmac
 import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import threading
+import time as time_mod
 import uuid
 from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.agenda.models import AgendaError, Schedule
+from companion_v2.storage.image_payloads import MARKER_PREFIX, image_root, is_marker
 
 
 COMPANION_PLUGIN_ID = "astrbot_plugin_private_companion"
@@ -26,6 +39,24 @@ MEMORY_PAGE_API_FAMILY = "companion.memory-page"
 MEMORY_PAGE_API_VERSION = "companion.memory-page-api.v1"
 MEMORY_PAGE_SNAPSHOT_VERSION = "companion.memory-page-snapshot.v1"
 MEMORY_PAGE_PHOTO_VERSION = "companion.memory-page-photo.v1"
+MEMORY_PAGE_PHOTO_MAX_BYTES = 8 * 1024 * 1024
+MEMORY_PAGE_MAX_DAY_PHOTOS = 8
+MEMORY_PAGE_MAX_AVAILABLE_DATES = 180
+_PHOTO_REF_TTL_SECONDS = 900.0
+_PHOTO_REF_CACHE_MAX = 128
+_PHOTO_REF_RE = re.compile(r"^mphoto_([0-9a-f]{12})_([A-Za-z0-9_-]{22})$")
+_LOCAL_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_MARKER_NAME_RE = re.compile(r"^[0-9a-f]{64}\.(?:png|jpg|webp|gif|bin)$")
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_DAILY_OUTFIT_PREFIX = "daily-outfit-photo.v1:"
+_DAILY_OUTFIT_END = "daily-outfit-photo.v1;"
+_EXTERNAL_ALBUM_PREFIX = "external-generated-album.v1:"
+_EXTERNAL_ALBUM_END = "external-generated-album.v1;"
+_NATIVE_CORE_TOOL_PREFIX = "astrbot.core-tool."
+_NATIVE_CORE_TOOL_END = "astrbot.core-tool/"
+_IMAGE_ACTIONS = ("image.generate", "image.edit", "image.mask_edit")
+_PHOTO_KIND_PRIORITY = {"daily_outfit": 0, "life_photo": 1, "recent_photo": 2}
 MEMORY_PAGE_CAPABILITIES = (
     "memory.page.snapshot.export",
     "memory.page.snapshot.path-free",
@@ -42,6 +73,111 @@ _SNAPSHOT_HASHED_FIELDS = (
     "coordination",
     "day",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _ExportedPhoto:
+    source_kind: str  # "file" | "payload_row" | "qzone_task"
+    root: Path | None
+    rel_name: str
+    locator: tuple[Any, ...]
+    size: int
+    sha256: str
+    mime_type: str
+    expires_at: float
+
+
+def _detect_photo_mime(content: bytes) -> str:
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(content) >= 12 and content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return "image/webp"
+    if content.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if content.startswith(b"BM"):
+        return "image/bmp"
+    if (len(content) >= 12 and content[4:8] == b"ftyp"
+            and content[8:12] in {b"avif", b"avis"}):
+        return "image/avif"
+    return ""
+
+
+def _parse_iso_timestamp(value: Any) -> tuple[str, int]:
+    """Return ``(local_YYYY_MM_DD, unix_seconds)`` in Asia/Shanghai or ``('', 0)``."""
+    if type(value) is not str or not value.strip():
+        return "", 0
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError:
+        return "", 0
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=_SHANGHAI_TZ)
+    local = moment.astimezone(_SHANGHAI_TZ)
+    ts = int(moment.timestamp())
+    if not 0 <= ts <= 10**10:
+        ts = 0
+    return local.date().isoformat(), ts
+
+
+def _safe_marker_name(raw_marker: Any) -> str:
+    if isinstance(raw_marker, str):
+        try:
+            raw_bytes = raw_marker.encode("ascii")
+        except UnicodeEncodeError:
+            return ""
+    elif isinstance(raw_marker, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(raw_marker)
+    else:
+        return ""
+    if not is_marker(raw_bytes):
+        return ""
+    try:
+        name = raw_bytes[len(MARKER_PREFIX):].decode("ascii", errors="strict")
+    except UnicodeDecodeError:
+        return ""
+    return name if _MARKER_NAME_RE.fullmatch(name) is not None else ""
+
+
+def _read_safe_file(root: Path, rel_name: str, *, max_bytes: int = MEMORY_PAGE_PHOTO_MAX_BYTES) -> bytes:
+    """Safely read one validated filename directly beneath ``root`` without symlinks."""
+    if not rel_name or _MARKER_NAME_RE.fullmatch(rel_name) is None:
+        raise MemoryPageUnavailable("memory_page_photo_unavailable")
+    try:
+        resolved_root = root.resolve(strict=True)
+        if not resolved_root.is_dir():
+            raise MemoryPageUnavailable("memory_page_photo_unavailable")
+        candidate = resolved_root / rel_name
+        linfo = candidate.lstat()
+        if stat.S_ISLNK(linfo.st_mode) or not stat.S_ISREG(linfo.st_mode):
+            raise MemoryPageUnavailable("memory_page_photo_unavailable")
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(resolved_root) or resolved.parent != resolved_root:
+            raise MemoryPageUnavailable("memory_page_photo_unavailable")
+        if linfo.st_size <= 0:
+            raise MemoryPageUnavailable("memory_page_photo_unavailable")
+        if linfo.st_size > max_bytes:
+            raise MemoryPageUnavailable("memory_page_photo_too_large")
+        with open(resolved, "rb") as stream:
+            content = stream.read(max_bytes + 1)
+    except MemoryPageUnavailable:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise MemoryPageUnavailable("memory_page_photo_unavailable") from error
+    if not content:
+        raise MemoryPageUnavailable("memory_page_photo_unavailable")
+    if len(content) > max_bytes:
+        raise MemoryPageUnavailable("memory_page_photo_too_large")
+    return content
+
+
+def _opaque_token(secret: bytes, namespace: str, material: str) -> str:
+    raw = hmac.new(secret, f"{namespace}:{material}".encode("utf-8"), hashlib.sha256).digest()[:16]
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
 class MemoryPageUnavailable(ValueError):
@@ -333,6 +469,9 @@ class MemoryPageAPI:
     def __init__(self, controller: Any) -> None:
         self.controller = controller
         self.instance_generation = uuid.uuid4().hex
+        self._secret = secrets.token_bytes(32)
+        self._lock = threading.RLock()
+        self._photos: OrderedDict[str, _ExportedPhoto] = OrderedDict()
 
     def capabilities(self) -> dict[str, Any]:
         return {
@@ -348,6 +487,432 @@ class MemoryPageAPI:
             "lifecycle_state": "ready",
             "degraded_reasons": [],
         }
+
+    def _qzone_reader(self):
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        application = getattr(session, "application", None)
+        generated = getattr(getattr(application, "messages", None), "generated_images", None)
+        reader = getattr(generated, "read_qzone_life_image", None)
+        return reader if callable(reader) else None
+
+    def _collect_photo_candidates(self, runtime: Any) -> list[dict[str, Any]]:
+        """Discover valid role-owned photo metadata without leaking filesystem paths."""
+        raw_root = getattr(runtime, "data_root", None)
+        if not isinstance(raw_root, (str, os.PathLike)):
+            return []
+        data_root = Path(raw_root)
+        try:
+            if not data_root.is_dir():
+                return []
+        except OSError:
+            return []
+        media_root = image_root(data_root)
+        candidates: list[dict[str, Any]] = []
+
+        # 1. Daily outfit photos (runtime_metadata: daily-outfit-photo.v1:<owner>:<YYYY-MM-DD>)
+        try:
+            outfit_rows = runtime.read_all(
+                "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ?",
+                (_DAILY_OUTFIT_PREFIX, _DAILY_OUTFIT_END),
+            )
+        except Exception:
+            outfit_rows = ()
+        for row in outfit_rows:
+            try:
+                key = str(row["key"] or "")
+                local_date = key.rsplit(":", 1)[-1]
+                if _LOCAL_DATE_RE.fullmatch(local_date) is None:
+                    continue
+                doc = json.loads(row["value"])
+                photo = doc.get("photo") if isinstance(doc, dict) else None
+                if not isinstance(photo, dict):
+                    continue
+                rel_name = _safe_marker_name(photo.get("marker"))
+                expected_hash = str(photo.get("content_hash") or "").lower()
+                if not rel_name or _HEX64_RE.fullmatch(expected_hash) is None:
+                    continue
+                if not (media_root / rel_name).is_file():
+                    continue
+                _, ts = _parse_iso_timestamp(photo.get("created_at"))
+                candidates.append({
+                    "date": local_date,
+                    "kind": "daily_outfit",
+                    "generated_at": ts,
+                    "expected_hash": expected_hash,
+                    "source_kind": "file",
+                    "root": media_root,
+                    "rel_name": rel_name,
+                    "locator": (),
+                    "dedup_key": expected_hash,
+                })
+            except Exception:
+                continue
+
+        # 2. External generated album photos (runtime_metadata: external-generated-album.v1:*)
+        try:
+            external_rows = runtime.read_all(
+                "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ?",
+                (_EXTERNAL_ALBUM_PREFIX, _EXTERNAL_ALBUM_END),
+            )
+        except Exception:
+            external_rows = ()
+        for row in external_rows:
+            try:
+                doc = json.loads(row["value"])
+                if not isinstance(doc, dict):
+                    continue
+                rel_name = _safe_marker_name(doc.get("marker"))
+                expected_hash = str(doc.get("content_hash") or "").lower()
+                local_date, ts = _parse_iso_timestamp(doc.get("created_at"))
+                if (not rel_name or not local_date
+                        or _HEX64_RE.fullmatch(expected_hash) is None):
+                    continue
+                if not (media_root / rel_name).is_file():
+                    continue
+                candidates.append({
+                    "date": local_date,
+                    "kind": "recent_photo",
+                    "generated_at": ts,
+                    "expected_hash": expected_hash,
+                    "source_kind": "file",
+                    "root": media_root,
+                    "rel_name": rel_name,
+                    "locator": (),
+                    "dedup_key": expected_hash,
+                })
+            except Exception:
+                continue
+
+        # 3. Native & conversation generated images (astrbot.core-tool.* -> conversation_image_payloads)
+        try:
+            native_rows = runtime.read_all(
+                """SELECT json_extract(m.value, '$.created_at') AS created_at,
+                          json_extract(m.value, '$.source.source_id') AS parent_id,
+                          json_extract(m.value, '$.source.version.lineage_id') AS parent_lineage,
+                          json_extract(m.value, '$.source.version.revision') AS parent_revision,
+                          p.position AS position,
+                          p.descriptor_json AS descriptor_json,
+                          p.content AS content
+                   FROM runtime_metadata m
+                   JOIN sources ps
+                     ON ps.source_id = json_extract(m.value, '$.source.source_id')
+                    AND ps.lineage_id = json_extract(m.value, '$.source.version.lineage_id')
+                    AND ps.source_revision = json_extract(m.value, '$.source.version.revision')
+                    AND ps.state = 'active'
+                   JOIN conversation_image_payloads p
+                     ON p.parent_id = ps.source_id
+                    AND p.parent_lineage = ps.lineage_id
+                    AND p.parent_revision = ps.source_revision
+                   JOIN sources s
+                     ON s.source_id = p.source_id
+                    AND s.lineage_id = p.source_lineage
+                    AND s.source_revision = p.source_revision
+                    AND s.state = 'active'
+                   JOIN assets a
+                     ON a.asset_id = p.asset_id
+                    AND a.lineage_id = p.asset_lineage
+                    AND a.asset_revision = p.asset_revision
+                    AND a.state = 'active'
+                   WHERE m.key >= ? AND m.key < ?
+                     AND json_extract(m.value, '$.state') = 'succeeded'
+                     AND json_extract(m.value, '$.action') IN (?,?,?)""",
+                (_NATIVE_CORE_TOOL_PREFIX, _NATIVE_CORE_TOOL_END, *_IMAGE_ACTIONS),
+            )
+        except Exception:
+            native_rows = ()
+        for row in native_rows:
+            try:
+                local_date, ts = _parse_iso_timestamp(row["created_at"])
+                if not local_date:
+                    continue
+                descriptor = json.loads(row["descriptor_json"])
+                expected_hash = str(descriptor.get("content_hash") or "").lower() if isinstance(descriptor, dict) else ""
+                if _HEX64_RE.fullmatch(expected_hash) is None:
+                    expected_hash = ""
+                raw_content = row["content"]
+                rel_name = _safe_marker_name(raw_content)
+                if rel_name:
+                    if not (media_root / rel_name).is_file():
+                        continue
+                    candidates.append({
+                        "date": local_date,
+                        "kind": "recent_photo",
+                        "generated_at": ts,
+                        "expected_hash": expected_hash,
+                        "source_kind": "file",
+                        "root": media_root,
+                        "rel_name": rel_name,
+                        "locator": (),
+                        "dedup_key": expected_hash or f"file:{rel_name}",
+                    })
+                elif isinstance(raw_content, (bytes, bytearray, memoryview)) and bytes(raw_content):
+                    locator = (
+                        str(row["parent_id"]),
+                        str(row["parent_lineage"]),
+                        int(row["parent_revision"]),
+                        int(row["position"]),
+                    )
+                    candidates.append({
+                        "date": local_date,
+                        "kind": "recent_photo",
+                        "generated_at": ts,
+                        "expected_hash": expected_hash,
+                        "source_kind": "payload_row",
+                        "root": None,
+                        "rel_name": "",
+                        "locator": locator,
+                        "dedup_key": expected_hash or f"row:{locator}",
+                    })
+            except Exception:
+                continue
+
+        # 4. QZone life photos (execution_tasks: qzone.life_image -> native_image store via live reader)
+        qzone_reader = self._qzone_reader()
+        if qzone_reader is not None:
+            try:
+                qzone_rows = runtime.read_all(
+                    "SELECT task_id, created_at, record_json FROM execution_tasks "
+                    "WHERE kind = 'qzone.life_image' AND state = 'succeeded'",
+                    (),
+                )
+            except Exception:
+                qzone_rows = ()
+            for row in qzone_rows:
+                try:
+                    local_date, ts = _parse_iso_timestamp(row["created_at"])
+                    if not local_date:
+                        continue
+                    record = json.loads(row["record_json"])
+                    if (not isinstance(record, dict)
+                            or record.get("effect") != "committed"
+                            or not record.get("operation_id")
+                            or not record.get("receipt_ref")):
+                        continue
+                    from companion_v2.execution.models import TaskSpec
+                    spec = TaskSpec.restore(record["spec"])
+                    meta_only = qzone_reader(
+                        spec, record["operation_id"], record["receipt_ref"], load_content=False,
+                    )
+                    if meta_only is None:
+                        continue
+                    metadata, _ = meta_only
+                    expected_hash = str(metadata.get("sha256") or "").lower() if isinstance(metadata, dict) else ""
+                    candidates.append({
+                        "date": local_date,
+                        "kind": "life_photo",
+                        "generated_at": ts,
+                        "expected_hash": expected_hash if _HEX64_RE.fullmatch(expected_hash) else "",
+                        "source_kind": "qzone_task",
+                        "root": None,
+                        "rel_name": "",
+                        "locator": (str(row["task_id"]),),
+                        "dedup_key": expected_hash or f"qzone:{row['task_id']}",
+                    })
+                except Exception:
+                    continue
+
+        return candidates
+
+    def _load_candidate_bytes(self, runtime: Any, source_kind: str, root: Path | None,
+                              rel_name: str, locator: tuple[Any, ...]) -> bytes:
+        if source_kind == "file":
+            if root is None:
+                raise MemoryPageUnavailable("memory_page_photo_unavailable")
+            return _read_safe_file(root, rel_name, max_bytes=MEMORY_PAGE_PHOTO_MAX_BYTES)
+        if source_kind == "payload_row":
+            if len(locator) != 4:
+                raise MemoryPageUnavailable("memory_page_photo_unavailable")
+            read_one = getattr(runtime, "read_one", None)
+            if not callable(read_one):
+                raise MemoryPageUnavailable("memory_page_photo_unavailable")
+            try:
+                row = read_one(
+                    """SELECT p.content FROM conversation_image_payloads p
+                       JOIN sources ps
+                         ON ps.source_id = p.parent_id
+                        AND ps.lineage_id = p.parent_lineage
+                        AND ps.source_revision = p.parent_revision
+                        AND ps.state = 'active'
+                       JOIN sources s
+                         ON s.source_id = p.source_id
+                        AND s.lineage_id = p.source_lineage
+                        AND s.source_revision = p.source_revision
+                        AND s.state = 'active'
+                       JOIN assets a
+                         ON a.asset_id = p.asset_id
+                        AND a.lineage_id = p.asset_lineage
+                        AND a.asset_revision = p.asset_revision
+                        AND a.state = 'active'
+                       WHERE p.parent_id = ? AND p.parent_lineage = ?
+                         AND p.parent_revision = ? AND p.position = ?""",
+                    locator,
+                )
+            except sqlite3.Error as error:
+                raise MemoryPageUnavailable("memory_page_photo_read_failed") from error
+            if row is None:
+                raise MemoryPageUnavailable("memory_page_photo_unavailable")
+            raw = row["content"]
+            marker_name = _safe_marker_name(raw)
+            if marker_name:
+                raw_root = getattr(runtime, "data_root", None)
+                if not isinstance(raw_root, (str, os.PathLike)):
+                    raise MemoryPageUnavailable("memory_page_photo_unavailable")
+                return _read_safe_file(image_root(Path(raw_root)), marker_name,
+                                       max_bytes=MEMORY_PAGE_PHOTO_MAX_BYTES)
+            if isinstance(raw, memoryview):
+                content = raw.tobytes()
+            elif isinstance(raw, (bytes, bytearray)):
+                content = bytes(raw)
+            else:
+                raise MemoryPageUnavailable("memory_page_photo_unavailable")
+            if not content:
+                raise MemoryPageUnavailable("memory_page_photo_unavailable")
+            if len(content) > MEMORY_PAGE_PHOTO_MAX_BYTES:
+                raise MemoryPageUnavailable("memory_page_photo_too_large")
+            return content
+        if source_kind == "qzone_task":
+            qzone_reader = self._qzone_reader()
+            read_one = getattr(runtime, "read_one", None)
+            if qzone_reader is None or not callable(read_one) or len(locator) != 1:
+                raise MemoryPageUnavailable("memory_page_photo_unavailable")
+            try:
+                row = read_one(
+                    "SELECT record_json FROM execution_tasks "
+                    "WHERE task_id = ? AND kind = 'qzone.life_image' AND state = 'succeeded'",
+                    locator,
+                )
+                if row is None:
+                    raise MemoryPageUnavailable("memory_page_photo_unavailable")
+                record = json.loads(row["record_json"])
+                from companion_v2.execution.models import TaskSpec
+                spec = TaskSpec.restore(record["spec"])
+                loaded = qzone_reader(
+                    spec, record["operation_id"], record["receipt_ref"], load_content=True,
+                )
+            except MemoryPageUnavailable:
+                raise
+            except Exception as error:
+                raise MemoryPageUnavailable("memory_page_photo_unavailable") from error
+            if loaded is None:
+                raise MemoryPageUnavailable("memory_page_photo_unavailable")
+            _meta, content = loaded
+            if not isinstance(content, bytes) or not content:
+                raise MemoryPageUnavailable("memory_page_photo_unavailable")
+            if len(content) > MEMORY_PAGE_PHOTO_MAX_BYTES:
+                raise MemoryPageUnavailable("memory_page_photo_too_large")
+            return content
+        raise MemoryPageUnavailable("memory_page_photo_unavailable")
+
+    def _stage_day_photos(
+        self,
+        runtime: Any,
+        candidates: list[dict[str, Any]],
+        selected_date: str,
+    ) -> tuple[list[dict[str, Any]], list[tuple[str, _ExportedPhoto]]]:
+        if not selected_date or not candidates:
+            return [], []
+        matching = [item for item in candidates if item["date"] == selected_date]
+        if not matching:
+            return [], []
+        # Deduplicate by content hash while keeping highest-priority photo kind & newest timestamp.
+        by_key: dict[str, dict[str, Any]] = {}
+        for item in matching:
+            key = item["dedup_key"]
+            prior = by_key.get(key)
+            if prior is None:
+                by_key[key] = item
+                continue
+            if (_PHOTO_KIND_PRIORITY.get(item["kind"], 9), -item["generated_at"]) < (
+                    _PHOTO_KIND_PRIORITY.get(prior["kind"], 9), -prior["generated_at"]):
+                by_key[key] = item
+        ordered = sorted(
+            by_key.values(),
+            key=lambda item: (-item["generated_at"], _PHOTO_KIND_PRIORITY.get(item["kind"], 9), item["dedup_key"]),
+        )[:MEMORY_PAGE_MAX_DAY_PHOTOS]
+
+        photos: list[dict[str, Any]] = []
+        staged: list[tuple[str, _ExportedPhoto]] = []
+        seen_ids: set[str] = set()
+        for item in ordered:
+            try:
+                content = self._load_candidate_bytes(
+                    runtime, item["source_kind"], item["root"], item["rel_name"], item["locator"],
+                )
+                mime_type = _detect_photo_mime(content)
+                if not mime_type:
+                    raise MemoryPageUnavailable("memory_page_photo_unsupported")
+                digest = hashlib.sha256(content).hexdigest()
+                if item["expected_hash"] and not hmac.compare_digest(digest, item["expected_hash"]):
+                    raise MemoryPageUnavailable("memory_page_photo_changed")
+                photo_id = "photo_" + _opaque_token(
+                    self._secret, "id", f"{selected_date}:{item['kind']}:{digest}",
+                )
+                if photo_id in seen_ids:
+                    continue
+                seen_ids.add(photo_id)
+                ref_token = _opaque_token(
+                    self._secret,
+                    "ref",
+                    f"{self.instance_generation}:{item['source_kind']}:{item['rel_name']}:{item['locator']}:{digest}",
+                )
+                photo_ref = f"mphoto_{self.instance_generation[:12]}_{ref_token}"
+                record = _ExportedPhoto(
+                    source_kind=item["source_kind"],
+                    root=item["root"],
+                    rel_name=item["rel_name"],
+                    locator=item["locator"],
+                    size=len(content),
+                    sha256=digest,
+                    mime_type=mime_type,
+                    expires_at=0.0,
+                )
+                staged.append((photo_ref, record))
+                photos.append({
+                    "id": photo_id,
+                    "date": selected_date,
+                    "kind": item["kind"],
+                    "generated_at": item["generated_at"],
+                    "available": True,
+                    "error_code": "",
+                    "photo_ref": photo_ref,
+                })
+            except MemoryPageUnavailable as error:
+                photo_id = "photo_" + _opaque_token(
+                    self._secret, "id", f"{selected_date}:{item['kind']}:{item['dedup_key']}",
+                )
+                if photo_id in seen_ids:
+                    continue
+                seen_ids.add(photo_id)
+                photos.append({
+                    "id": photo_id,
+                    "date": selected_date,
+                    "kind": item["kind"],
+                    "generated_at": item["generated_at"],
+                    "available": False,
+                    "error_code": error.code,
+                    "photo_ref": "",
+                })
+        return photos, staged
+
+    def _commit_photo_refs(self, staged: list[tuple[str, _ExportedPhoto]]) -> None:
+        if not staged:
+            return
+        expires_at = time_mod.monotonic() + _PHOTO_REF_TTL_SECONDS
+        with self._lock:
+            for photo_ref, record in staged:
+                self._photos[photo_ref] = _ExportedPhoto(
+                    source_kind=record.source_kind,
+                    root=record.root,
+                    rel_name=record.rel_name,
+                    locator=record.locator,
+                    size=record.size,
+                    sha256=record.sha256,
+                    mime_type=record.mime_type,
+                    expires_at=expires_at,
+                )
+                self._photos.move_to_end(photo_ref)
+            while len(self._photos) > _PHOTO_REF_CACHE_MAX:
+                self._photos.popitem(last=False)
 
     def _export_snapshot_sync(self, runtime: Any, requested: str) -> dict[str, Any]:
         try:
@@ -365,6 +930,10 @@ class MemoryPageAPI:
                 text = str(row["local_date"] or "")
                 if len(text) == 10:
                     dates.add(text)
+            photo_candidates = self._collect_photo_candidates(runtime)
+            for candidate in photo_candidates:
+                if candidate["date"]:
+                    dates.add(candidate["date"])
             # 无指定日期时，selected_date 必须落在 available_dates 内，并与最新
             # 可用日期一致；否则记忆插件会以 memory_page_snapshot_malformed 拒绝。
             selected = requested or (max(dates) if dates else "")
@@ -376,16 +945,19 @@ class MemoryPageAPI:
             journals = runtime.read_all(
                 "SELECT content_json, kind, local_date FROM role_journals "
                 "WHERE local_date = ? AND state = 'active'", (selected,))
+            day_photos, staged_photos = self._stage_day_photos(runtime, photo_candidates, selected)
         except Exception as error:
             raise MemoryPageUnavailable("memory_page_snapshot_state_unavailable") from error
+        self._commit_photo_refs(staged_photos)
         state = _daily_state(states, selected)
         diaries = _diaries(journals)
+        available_dates = sorted(dates, reverse=True)[:MEMORY_PAGE_MAX_AVAILABLE_DATES]
         payload = {
             "version": MEMORY_PAGE_SNAPSHOT_VERSION,
             "source_plugin_id": COMPANION_PLUGIN_ID,
             "instance_generation": self.instance_generation,
             "selected_date": selected,
-            "available_dates": sorted(dates, reverse=True),
+            "available_dates": available_dates,
             "features": {
                 "daily_plan_enabled": True,
                 "detail_enhancement_enabled": False,
@@ -412,7 +984,7 @@ class MemoryPageAPI:
                 },
                 "daily_state": state,
                 "details": [],
-                "photos": [],
+                "photos": day_photos,
                 "diaries": diaries,
             },
         }
@@ -433,6 +1005,31 @@ class MemoryPageAPI:
                                    selected_date=requested or _local_today())
         return await asyncio.to_thread(self._export_snapshot_sync, runtime, requested)
 
+    def _read_photo_sync(self, runtime: Any, photo_ref: str, record: _ExportedPhoto) -> dict[str, Any]:
+        if time_mod.monotonic() >= record.expires_at:
+            raise MemoryPageUnavailable("memory_page_photo_ref_expired")
+        content = self._load_candidate_bytes(
+            runtime, record.source_kind, record.root, record.rel_name, record.locator,
+        )
+        mime_type = _detect_photo_mime(content)
+        if not mime_type:
+            raise MemoryPageUnavailable("memory_page_photo_unsupported")
+        digest = hashlib.sha256(content).hexdigest()
+        if (len(content) != record.size
+                or mime_type != record.mime_type
+                or not hmac.compare_digest(digest, record.sha256)):
+            raise MemoryPageUnavailable("memory_page_photo_changed")
+        return {
+            "version": MEMORY_PAGE_PHOTO_VERSION,
+            "source_plugin_id": COMPANION_PLUGIN_ID,
+            "instance_generation": self.instance_generation,
+            "photo_ref": photo_ref,
+            "mime_type": mime_type,
+            "size": len(content),
+            "sha256": digest,
+            "content_base64": base64.b64encode(content).decode("ascii"),
+        }
+
     async def read_photo(
         self,
         *,
@@ -441,13 +1038,32 @@ class MemoryPageAPI:
     ) -> dict[str, Any]:
         if target_plugin_id != MEMORY_PLUGIN_ID:
             raise MemoryPageUnavailable("memory_page_photo_unavailable")
-        raise MemoryPageUnavailable("memory_page_photo_unavailable")
+        runtime = getattr(self.controller, "runtime", None)
+        if runtime is None:
+            raise MemoryPageUnavailable("memory_page_photo_unavailable")
+        if type(photo_ref) is not str or len(photo_ref) > 48:
+            raise MemoryPageUnavailable("memory_page_photo_ref_invalid")
+        match = _PHOTO_REF_RE.fullmatch(photo_ref)
+        if match is None:
+            raise MemoryPageUnavailable("memory_page_photo_ref_invalid")
+        if match.group(1) != self.instance_generation[:12]:
+            raise MemoryPageUnavailable("memory_page_photo_ref_stale")
+        with self._lock:
+            record = self._photos.get(photo_ref)
+            if record is None:
+                raise MemoryPageUnavailable("memory_page_photo_ref_expired")
+            if time_mod.monotonic() >= record.expires_at:
+                self._photos.pop(photo_ref, None)
+                raise MemoryPageUnavailable("memory_page_photo_ref_expired")
+            self._photos.move_to_end(photo_ref)
+        return await asyncio.to_thread(self._read_photo_sync, runtime, photo_ref, record)
 
 
 __all__ = [
     "MEMORY_PAGE_API_FAMILY",
     "MEMORY_PAGE_API_VERSION",
     "MEMORY_PAGE_CAPABILITIES",
+    "MEMORY_PAGE_PHOTO_VERSION",
     "MEMORY_PAGE_SNAPSHOT_VERSION",
     "MemoryPageAPI",
     "MemoryPageUnavailable",

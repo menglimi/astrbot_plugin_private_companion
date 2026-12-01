@@ -570,6 +570,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         MEMORY_INSTRUCTION if memory_materials else "",
         EXPRESSION_STYLE_INSTRUCTION if expression_materials else "",
         DIALOGUE_INSTRUCTION if dialogue else "",
+        TIMING_ANCHOR_INSTRUCTION if recent_timing else "",
         diagnostic_instruction.strip(),
     ]
     variable_instruction = "\n".join(part for part in variable_parts if part)
@@ -579,44 +580,71 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
                           user_instruction=variable_instruction)
 
 
-def _recent_timing(dialogue, history, last_reply, now):
-    messages = []
-    for item in dialogue:
-        role = item.get("role")
-        field = "delivered_at" if role == "assistant" else "received_at" if role == "user" else None
-        if field is not None:
-            messages.append((role, item.get(field)))
-    messages.extend(("assistant", item.get("delivered_at")) for item in history)
-    if last_reply is not None:
-        messages.append(("assistant", last_reply.get("delivered_at")))
+TIMING_ANCHOR_INSTRUCTION = (
+    "核对时间间隔时区分 recent_timing 中的真实私聊时间（latest_dialogue_at / minutes_since_latest_dialogue）"
+    "与上次主动联系时间（latest_proactive_at / minutes_since_latest_proactive），"
+    "不要把刚刚发出的主动气泡误当成刚结束的一轮双向对话；"
+    "若真实私聊中的进展比 role_state 更新，以 recent_private_dialogue 中的最新互动为准，不复述已过时的旧状态。"
+)
 
+
+def _parse_timing_entries(raw):
     parsed = []
-    for role, value in messages:
+    for role, value in raw:
         try:
             at = value if isinstance(value, datetime) else datetime.fromisoformat(value)
             if at.tzinfo is not None and at.utcoffset() is not None:
                 parsed.append((role, at))
         except (TypeError, ValueError):
             continue
-    if not parsed or now.tzinfo is None or now.utcoffset() is None:
+    return parsed
+
+
+def _recent_timing(dialogue, history, last_reply, now):
+    if now.tzinfo is None or now.utcoffset() is None:
+        return None
+    dialogue_raw = []
+    for item in dialogue:
+        role = item.get("role")
+        field = "delivered_at" if role == "assistant" else "received_at" if role == "user" else None
+        if field is not None:
+            dialogue_raw.append((role, item.get(field)))
+    if last_reply is not None:
+        dialogue_raw.append(("assistant", last_reply.get("delivered_at")))
+    proactive_raw = [("assistant", item.get("delivered_at")) for item in history]
+
+    dialogue_parsed = _parse_timing_entries(dialogue_raw)
+    proactive_parsed = _parse_timing_entries(proactive_raw)
+    all_parsed = dialogue_parsed + proactive_parsed
+    if not all_parsed:
         return None
 
-    def latest(role=None):
-        candidates = [item for item in parsed if role is None or item[0] == role]
+    def latest(entries, role=None):
+        candidates = [item for item in entries if role is None or item[0] == role]
         return max(candidates, key=lambda item: item[1].astimezone(timezone.utc)) if candidates else None
 
     def age_minutes(item):
         elapsed = now.astimezone(timezone.utc) - item[1].astimezone(timezone.utc)
         return max(0, int(elapsed.total_seconds() // 60))
 
-    most_recent = latest()
-    latest_assistant = latest("assistant")
+    most_recent = latest(all_parsed)
+    latest_assistant = latest(all_parsed, "assistant")
+    latest_dialogue = latest(dialogue_parsed)
+    latest_user = latest(dialogue_parsed, "user")
+    latest_proactive = latest(proactive_parsed)
     return {
         "latest_message_role": most_recent[0],
         "latest_message_at": most_recent[1].isoformat(),
         "minutes_since_latest_message": age_minutes(most_recent),
         "latest_assistant_message_at": latest_assistant[1].isoformat() if latest_assistant else None,
         "minutes_since_latest_assistant_message": age_minutes(latest_assistant) if latest_assistant else None,
+        "latest_dialogue_role": latest_dialogue[0] if latest_dialogue else None,
+        "latest_dialogue_at": latest_dialogue[1].isoformat() if latest_dialogue else None,
+        "minutes_since_latest_dialogue": age_minutes(latest_dialogue) if latest_dialogue else None,
+        "latest_user_message_at": latest_user[1].isoformat() if latest_user else None,
+        "minutes_since_latest_user_message": age_minutes(latest_user) if latest_user else None,
+        "latest_proactive_at": latest_proactive[1].isoformat() if latest_proactive else None,
+        "minutes_since_latest_proactive": age_minutes(latest_proactive) if latest_proactive else None,
     }
 
 

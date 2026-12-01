@@ -619,7 +619,7 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
         scope = target.scope
         if (not field_ids or target.layer is not ConfigLayer.WINDOW or scope is None
                 or scope.kind is not ScopeKind.GROUP or target.role is None):
-            return
+            return ()
         rows = self.store.read_all("""SELECT target_key FROM configuration_targets
             WHERE json_extract(target_json, '$.layer') = 'window'
               AND json_extract(target_json, '$.role_id') = ?
@@ -633,15 +633,22 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
             (target.role.subject_id, scope.platform, scope.native_scope_id, scope.bot_id,
              scope.account_id, scope.session_id, scope.conversation_id))
         placeholders = ",".join("?" for _ in field_ids)
+        cleared = set()
         with self.store.transaction() as connection:
             for row in rows:
-                cursor = connection.execute(
+                existing = connection.execute(
+                    f"SELECT field_id FROM configuration_values WHERE target_key = ? AND field_id IN ({placeholders})",
+                    (row["target_key"], *field_ids)).fetchall()
+                if not existing:
+                    continue
+                cleared.update(item["field_id"] for item in existing)
+                connection.execute(
                     f"DELETE FROM configuration_values WHERE target_key = ? AND field_id IN ({placeholders})",
                     (row["target_key"], *field_ids))
-                if cursor.rowcount:
-                    connection.execute(
-                        "UPDATE configuration_targets SET revision = revision + 1 WHERE target_key = ?",
-                        (row["target_key"],))
+                connection.execute(
+                    "UPDATE configuration_targets SET revision = revision + 1 WHERE target_key = ?",
+                    (row["target_key"],))
+        return tuple(sorted(cleared))
 
     def __init__(self, runtime, voice=None):
         super().__init__(runtime)
@@ -737,7 +744,9 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
         with self.store.transaction():
             result = super().write(target, fields, changes=normalized, reset=reset_fields,
                 expected_revision=expected_revision, observed_at=observed_at)
-            self._clear_legacy_group_values(target, reset_fields)
+            legacy_cleared = self._clear_legacy_group_values(target, reset_fields)
+            if legacy_cleared:
+                result = replace(result, changed_fields=tuple(sorted(set(result.changed_fields) | set(legacy_cleared))))
             validate({key.removeprefix(GROUP + "."): item.value for key, item in self.read(target, fields).fields.items()})
             return result
 

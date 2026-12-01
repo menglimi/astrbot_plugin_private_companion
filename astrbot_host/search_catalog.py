@@ -114,6 +114,16 @@ def _live_group(key: str) -> tuple[str, str]:
     return "connection", "连接与基本设置"
 
 
+# Sections marked `invisible: true` in `_conf_schema.json` only so AstrBot's generic
+# plugin settings form hides them in favour of Companion Cottage's dedicated WebUI
+# editors (`storage-page.js`, `weather-source-page.js`, `perception-overview.js`).
+WEBUI_EXPOSED_SECTIONS: frozenset[str] = frozenset({
+    "storage",
+    "weather",
+    "service_balance",
+})
+
+
 def _walk_schema_leaves(
     schema: dict[str, Any],
     *,
@@ -121,6 +131,7 @@ def _walk_schema_leaves(
     section: str = "",
     section_title: str = "",
     section_hint: str = "",
+    expose_invisible_sections: frozenset[str] = WEBUI_EXPOSED_SECTIONS,
     out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     if out is None:
@@ -129,9 +140,13 @@ def _walk_schema_leaves(
         if not isinstance(raw, dict):
             continue
         path = f"{prefix}.{key}" if prefix else key
+        current_section = section or key
+        expose_hidden = current_section in expose_invisible_sections
+        if raw.get("invisible") is True and not expose_hidden:
+            continue
         field_type = raw.get("type")
         if field_type == "object" and isinstance(raw.get("items"), dict):
-            child_section = section or key
+            child_section = current_section
             child_title = str(raw.get("description") or raw.get("title") or key)
             child_hint = str(raw.get("hint") or section_hint or "")
             _walk_schema_leaves(
@@ -140,14 +155,13 @@ def _walk_schema_leaves(
                 section=child_section,
                 section_title=child_title,
                 section_hint=child_hint,
+                expose_invisible_sections=expose_invisible_sections,
                 out=out,
             )
             continue
-        if raw.get("invisible") is True:
-            continue
         out.append({
             "path": path,
-            "section": section or key,
+            "section": current_section,
             "section_title": section_title or str(raw.get("description") or key),
             "section_hint": section_hint,
             "field": key,
@@ -193,13 +207,15 @@ def _walk_extension_items(ext_id: str, schema: dict[str, Any]) -> list[dict[str,
             if not isinstance(raw, dict):
                 continue
             path = f"{prefix}.{key}" if prefix else key
+            if raw.get("invisible") is True:
+                continue
             field_type = raw.get("type")
             if field_type == "object" and isinstance(raw.get("items"), dict):
                 next_group = group_id or key
                 next_title = str(raw.get("description") or raw.get("title") or key)
                 visit(raw["items"], path, next_group, next_title)
                 continue
-            if raw.get("invisible") is True or "type" not in raw:
+            if "type" not in raw:
                 continue
             if not group_id:
                 gid, gtitle = _live_group(key) if ext_id == "live" else ("general", "基本设置")

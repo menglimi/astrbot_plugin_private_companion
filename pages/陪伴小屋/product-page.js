@@ -516,7 +516,7 @@ window.CompanionProduct = (() => {
     // role defaults, and group config routes expose role-owned system prompts.
     if (!target() && ownerTarget.scope_kind === "group")
       return {...owner, reply_api:null, group_memory_api:null};
-    if (target()?.scope_kind !== "group" || owner === current) return owner;
+    if (target()?.scope_kind !== "group" || target()?.group_id === "*" || owner === current) return owner;
     return {...owner, reply_api:current?.reply_api || null, model_api:current?.model_api || null,
       role_config_api:current?.role_config_api || null, group_memory_api:current?.group_memory_api || null};
   };
@@ -1027,8 +1027,13 @@ window.CompanionProduct = (() => {
     return scoped() || hosted() && !catalog && Boolean(loading || notice);
   }
   function targetLabel(item) {
-    const kind = item.scope_kind === "group" || item.group_id ? "群聊" : "私聊";
-    const id = nativeId(item.group_id || item.participant_id);
+    const isGroup = item.scope_kind === "group" || Boolean(item.group_id);
+    const rawId = isGroup ? item.group_id : item.participant_id;
+    if (rawId === "*") {
+      return isGroup ? "全部群聊（通配路由）" : "全部私聊（通配路由）";
+    }
+    const kind = isGroup ? "群聊" : "私聊";
+    const id = nativeId(rawId);
     return `${kind} ${item.display_name ? item.display_name + (id ? `（${id}）` : "") : id || "当前对象"}`;
   }
   const nativeId = value => /^\d+$/.test(String(value || "")) ? String(value) : "";
@@ -1400,6 +1405,44 @@ window.CompanionProduct = (() => {
     workspaceFrames.set(owner,context);
     startWorkspace(owner,context);
   });
+  function findWorkspaceScrollContainer(el) {
+    for (let parent = el?.parentElement; parent; parent = parent.parentElement) {
+      if (parent === document.body || parent === document.documentElement) break;
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(parent) : null;
+      const overflowY = style?.overflowY || "";
+      if ((overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay")
+          && (parent.scrollHeight || 0) > (parent.clientHeight || 0) + 2) {
+        return parent;
+      }
+    }
+    return null;
+  }
+  function scrollWorkspaceOffsetIntoView(owner, offsetTop, targetHeight, reduced) {
+    if (!owner || !Number.isFinite(offsetTop)) return false;
+    const frameRect = owner.getBoundingClientRect?.();
+    if (!frameRect || !Number.isFinite(frameRect.top)) return false;
+    const h = Number.isFinite(targetHeight) ? Math.max(0, targetHeight) : 0;
+    const behavior = reduced ? "instant" : "smooth";
+    const container = findWorkspaceScrollContainer(owner);
+    if (container && typeof container.getBoundingClientRect === "function") {
+      const containerRect = container.getBoundingClientRect();
+      const desiredTop = Math.max(
+        0,
+        (container.scrollTop || 0) + (frameRect.top - containerRect.top) + offsetTop - Math.max(0, (containerRect.height - h) / 2),
+      );
+      if (typeof container.scrollTo === "function") container.scrollTo({top: desiredTop, behavior});
+      else container.scrollTop = desiredTop;
+      return true;
+    }
+    const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 800;
+    const pageScrollY = Number.isFinite(window.scrollY) ? window.scrollY : (document.documentElement?.scrollTop || 0);
+    const desiredY = Math.max(0, pageScrollY + frameRect.top + offsetTop - Math.max(0, (viewportHeight - h) / 2));
+    if (typeof window.scrollTo === "function") {
+      window.scrollTo({top: desiredY, behavior});
+      return true;
+    }
+    return false;
+  }
   window.addEventListener("message",async event=>{
     const message=event.data;
     if(message?.channel!=="companion-workspace")return;
@@ -1435,6 +1478,16 @@ window.CompanionProduct = (() => {
       return;
     }
     if(message.kind==="resize"){if(Number.isFinite(message.height)&&message.height>0)owner.style.height=Math.max(420,Math.min(16000,Math.ceil(message.height)+16))+"px";return;}
+    if(message.kind==="focus-scroll"){
+      const reduced=Boolean(
+        message.reduced
+        || document.body?.classList?.contains?.("reduce-motion")
+        || ["low","off"].includes(document.documentElement?.dataset?.motion)
+        || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+      );
+      scrollWorkspaceOffsetIntoView(owner,Number(message.top),Number(message.height),reduced);
+      return;
+    }
     /* 工作区是 opaque origin 的 sandbox iframe，开不出能盖住插件视口的模态层；
        确认由宿主这一层代开，工作区只等结论。没有 CompanionConfirm 时回
        unavailable，工作区据此退回自己的内联确认框。 */
@@ -1462,7 +1515,7 @@ window.CompanionProduct = (() => {
       if(context.kind!=="designer"||typeof message.text!=="string"||!message.text.trim())return;
       try{ valid(); }catch{ return; }
       pendingWorkshopHandoff={
-        text:message.text.slice(0,30000),
+        text:message.text,
         personaId:typeof message.personaId==="string"?message.personaId.slice(0,200):"",
         at:Date.now(),
       };
@@ -1603,7 +1656,7 @@ window.CompanionProduct = (() => {
       } else {
         const name=context.kind;
         const personaModelCall=name==="persona"&&method==="POST"
-          &&["persona/standardize","persona/tryouts","persona/style-rules"].includes(path);
+          &&["persona/standardize","persona/tryouts","persona/style-rules","persona/cancel"].includes(path);
         if(!personaModelCall&&((path!==name&&path!==name+"/command")||(method==="GET")!==(path===name)))
           throw fail("invalid_response");
         mapped=relative(roleApi)+(personaModelCall?path.slice(name.length):path===name?"":"/command");

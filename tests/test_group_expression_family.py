@@ -20,16 +20,18 @@ import unittest
 from datetime import timedelta
 
 from astrbot_host.management_identity import dashboard_operator
-from companion_v2.conversation.scope_family import group_identity_scope, scope_family_keys
+from companion_v2.conversation.scope_family import (
+    group_identity_scope, same_stable_group_scope, scope_family_keys,
+)
 from companion_v2.conversation.style_context import MAX_POOL_SCAN
 from companion_v2.execution.models import TaskContext, digest, encode, stamp
 from companion_v2.expression import rule_details, style_rotation
 from companion_v2.expression.configuration import read_settings
 from companion_v2.expression.sharing import build_pack
-from companion_v2.expression.style_evidence import sample_document
+from companion_v2.expression.style_evidence import sample_document, sample_snapshot
 from companion_v2.expression.style_management import ExpressionStyleManagement
-from companion_v2.expression.window_scope import rule_scope_counts
-from companion_v2.foundation.refs import RoleOwnerRef, SubjectKind, SubjectRef
+from companion_v2.expression.window_scope import rule_scope_counts, window_rotated
+from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind, ScopeRef, SubjectKind, SubjectRef
 from tests.group_host_support import GroupFixture
 from tests.staging_bootstrap_support import wait_for_batch
 
@@ -166,7 +168,7 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
                                     "decided_at": at, "decided_by": "tester",
                                     "decision_key": "reject:" + handle})
 
-    async def test_a_rotated_group_dialogue_rule_is_listed_but_not_counted(self):
+    async def test_a_rotated_group_dialogue_rule_continues_injecting_and_counting(self):
         await self.start_host()
         first = await self.turn()
         app = self.controller.session.application
@@ -189,34 +191,176 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         self.assertEqual([item["signal_id"] for item in before_capture["references"]],
                          [DIALOGUE_SIGNAL])
 
-        # AstrBot rotates the group session's conversation id.
+        # AstrBot rotates the group session's conversation id (e.g. via /new).
         self.native.conversations["qq-main:GroupMessage:300"] = "conversation-rotated"
         second = await self.turn()
         self.assertNotEqual(digest(first.scope), digest(second.scope))
+        self.assertTrue(same_stable_group_scope(
+            first.scope, second.scope,
+            left_role=first.role_binding.role, right_role=second.role_binding.role,
+        ))
 
         after = manager.list(operator=self.operator(app), context=second, state="adopted")
         self.assertTrue(after.is_success, after.failure)
         data = after.unwrap()
         self.assertEqual([item["signal_id"] for item in data["items"]], [DIALOGUE_SIGNAL],
-                         "the review page still lists the rotated rule")
-        self.assertEqual(data["items"][0]["unavailable_reason"], "expression_rule_window_rotated",
-                         "a rotated window is not unreadable evidence")
-        self.assertEqual(data["items"][0]["expression"], DIALOGUE_FORM,
-                         "the reviewed rule stays visible even though it no longer injects")
+                         "the review page keeps the pre-/new group rule visible")
+        self.assertIsNone(data["items"][0]["unavailable_reason"],
+                          "same-group /new rotation must not mark the rule rotated or unreadable")
+        self.assertEqual(data["items"][0]["expression"], DIALOGUE_FORM)
+        self.assertTrue(data["items"][0]["evidence"],
+                        "durable group evidence remains readable across /new")
         self.assertEqual(data["items"][0]["actions"], ["retire"])
-        self.assertFalse(data["items"][0]["can_revise"])
-        self.assertIs(data["items"][0]["injectable"], False,
-                      "the item answers the same question as the capacity")
-        self.assertEqual(data["counts"].get("adopted"), 0,
-                         "the enabled tab counts only rules this window can inject")
-        self.assertEqual(data["rotated_rules"], 1,
-                         "the page can still say how many rules are window-bound")
-        self.assertEqual(data["capacity"]["active"], 0,
-                         "a rule that cannot be injected must not occupy the family budget")
-        self.assertEqual(app.expression_style._active_signal_count(second), 0,
-                         "the learning gate must not count an unusable rule")
-        self.assertEqual(app.expression_style.status(second)["active"], 0)
-        self.assertEqual(app.expression_style_context.capture(second, app.tasks.now())["references"], [])
+        self.assertTrue(data["items"][0]["can_revise"])
+        self.assertIs(data["items"][0]["injectable"], True,
+                      "adopted dialogue rule remains injectable after /new")
+        self.assertEqual(data["counts"].get("adopted"), 1)
+        self.assertEqual(data["rotated_rules"], 0)
+        self.assertEqual(data["capacity"]["active"], 1)
+        self.assertEqual(app.expression_style._active_signal_count(second), 1)
+        self.assertEqual(app.expression_style.status(second)["active"], 1)
+
+        at = app.tasks.now()
+        after_capture = app.expression_style_context.capture(second, at)
+        self.assertEqual([item["signal_id"] for item in after_capture["references"]],
+                         [DIALOGUE_SIGNAL])
+        materials = [item for item in app.expression_style_context.contributions(
+            after_capture, second, at, batch_id="post-new-batch")
+            if item.purpose == "expression_style_rule"]
+        self.assertEqual(len(materials), 1)
+        payload = json.loads(materials[0].payload)
+        self.assertEqual(payload["signal_id"], DIALOGUE_SIGNAL)
+        self.assertEqual(payload["basis"], "adopted_dialogue_expression")
+
+    async def test_pending_group_dialogue_rules_remain_readable_and_adoptable_after_new(self):
+        """Both legacy (no inline snapshot) and snapshot-backed pending rules survive /new."""
+        await self.start_host()
+        first = await self.turn(text="大家好呀，今天也要元气满满")
+        app = self.controller.session.application
+        at = app.tasks.now()
+        policy = app.expression_style._policy(first, at)
+        samples = app.expression_samples.collect(
+            first, at, sample_limit=policy.sample_limit, sample_chars=policy.sample_chars,
+            source_kind="conversation_input", review_enabled=policy.sample_review_enabled)
+        handles = [item.handle for item in samples.samples[:1]]
+        self.assertTrue(handles)
+
+        no_snap_window = {**sample_document(samples), "context_key": first.key}
+        snap_window = {**no_snap_window, "texts": sample_snapshot(samples, handles)}
+        no_snap_id = "expression-signal:pending-no-snap"
+        snap_id = "expression-signal:pending-with-snap"
+        revoked_id = "expression-signal:pending-revoked-before-new"
+
+        self.write_rule(app, scope=first.scope, role=first.role_binding.role,
+                        signal_id=no_snap_id, run_id="expression-run:pending-no-snap",
+                        window=no_snap_window, evidence=handles, state="pending")
+        self.write_rule(app, scope=first.scope, role=first.role_binding.role,
+                        signal_id=snap_id, run_id="expression-run:pending-with-snap",
+                        window=snap_window, evidence=handles, state="pending")
+        rule_details.write(app.runtime, no_snap_id, DIALOGUE_FORM, at=at,
+                           actor="learning_model", operation_key="op-no-snap")
+        rule_details.write(app.runtime, snap_id, {**DIALOGUE_FORM, "pattern": "先冲为敬"},
+                           at=at, actor="learning_model", operation_key="op-snap")
+
+        # Rotate the group's conversation_id via /new.
+        self.native.conversations["qq-main:GroupMessage:300"] = "conversation-after-new"
+        second = await self.turn(text="开个新窗口继续聊")
+        self.assertNotEqual(digest(first.scope), digest(second.scope))
+
+        manager = ExpressionStyleManagement(app)
+        pending_page = manager.list(operator=self.operator(app), context=second, state="pending")
+        self.assertTrue(pending_page.is_success, pending_page.failure)
+        by_id = {item["signal_id"]: item for item in pending_page.unwrap()["items"]}
+        self.assertEqual(set(by_id), {no_snap_id, snap_id})
+        for signal_id in (no_snap_id, snap_id):
+            item = by_id[signal_id]
+            self.assertIsNone(item["unavailable_reason"], f"{signal_id} must stay readable after /new")
+            self.assertEqual(item["actions"], ["adopt", "reject"])
+            self.assertTrue(item["evidence"], f"{signal_id} must expose original evidence after /new")
+            self.assertIs(item["injectable"], True)
+
+        # Adopt both pending rules directly from the post-/new window.
+        for signal_id in (no_snap_id, snap_id):
+            adopted = self.adopt(app, second, signal_id)
+            self.assertEqual(adopted["state"], "adopted")
+
+        # Verify both newly adopted rules actually inject into post-/new replies.
+        now = app.tasks.now()
+        capture = app.expression_style_context.capture(second, now)
+        self.assertEqual(sorted(item["signal_id"] for item in capture["references"]),
+                         sorted([no_snap_id, snap_id]))
+        injected = [json.loads(item.payload)["signal_id"] for item in
+                    app.expression_style_context.contributions(capture, second, now, batch_id="adopt-post-new")
+                    if item.purpose == "expression_style_rule"]
+        self.assertEqual(sorted(injected), sorted([no_snap_id, snap_id]))
+
+        # Revocation safety: rejecting the sample in the pre-/new window still revokes
+        # rules after /new (both live-evidence and snapshot-backed).
+        self.write_rule(app, scope=first.scope, role=first.role_binding.role,
+                        signal_id=revoked_id, run_id="expression-run:pending-revoked-before-new",
+                        window=snap_window, evidence=handles, state="pending")
+        self.reject_samples(app, first, handles)
+
+        after_revoke = manager.list(operator=self.operator(app), context=second, state="pending").unwrap()
+        revoked_item = next(item for item in after_revoke["items"] if item["signal_id"] == revoked_id)
+        self.assertEqual(revoked_item["unavailable_reason"], "expression_rule_review_revoked")
+        self.assertEqual(revoked_item["actions"], ["reject"])
+        self.assertIs(revoked_item["injectable"], False)
+        self.assertEqual(app.expression_style_context.capture(second, app.tasks.now())["references"], [],
+                         "withdrawn pre-/new sample approval must stop injecting across /new")
+
+    async def test_same_stable_group_scope_isolation_and_window_rotated_helper(self):
+        base = ScopeRef("inst-a", "qq-main", ScopeKind.GROUP, "300", "bot-a", "100", "conv-1", "300")
+        rotated = ScopeRef("inst-a", "qq-main", ScopeKind.GROUP, "300", "bot-a", "100", "conv-2", "300")
+        other_group = ScopeRef("inst-a", "qq-main", ScopeKind.GROUP, "301", "bot-a", "100", "conv-1", "301")
+        other_bot = ScopeRef("inst-a", "qq-main", ScopeKind.GROUP, "300", "bot-b", "100", "conv-1", "300")
+        other_platform = ScopeRef("inst-a", "qq-second", ScopeKind.GROUP, "300", "bot-a", "100", "conv-1", "300")
+        isolated_member = ScopeRef("inst-a", "qq-main", ScopeKind.GROUP, "300", "bot-a", "100", "conv-1", "200_300")
+        private = ScopeRef("inst-a", "qq-main", ScopeKind.PRIVATE, "200", "bot-a", "100", "conv-1", "200")
+        role_a = SubjectRef("inst-a", SubjectKind.BOT, "role-a")
+        role_b = SubjectRef("inst-a", SubjectKind.BOT, "role-b")
+
+        self.assertTrue(same_stable_group_scope(base, rotated, left_role=role_a, right_role=role_a))
+        self.assertFalse(same_stable_group_scope(base, rotated, left_role=role_a, right_role=role_b))
+        for foreign in (other_group, other_bot, other_platform, isolated_member, private):
+            with self.subTest(foreign=foreign):
+                self.assertFalse(same_stable_group_scope(base, foreign, left_role=role_a, right_role=role_a))
+
+        await self.start_host()
+        shared_first = await self.turn(target="group-a", text="群里的共享消息")
+        app = self.controller.session.application
+        window, handles = self.dialogue_window(app, shared_first)
+        self.write_rule(app, scope=shared_first.scope, role=shared_first.role_binding.role,
+                        signal_id=DIALOGUE_SIGNAL, run_id=DIALOGUE_RUN, window=window,
+                        evidence=handles, state="adopted")
+
+        # Rotate shared group -> NOT rotated.
+        self.native.conversations["qq-main:GroupMessage:300"] = "conversation-rotated"
+        shared_second = await self.turn(target="group-a", text="轮换后的共享消息")
+        family = scope_family_keys(app.runtime, shared_second)
+        self.assertFalse(window_rotated(shared_second, digest(shared_first.scope),
+                                        "conversation_input", family_keys=family))
+        self.assertFalse(window_rotated(shared_second, digest(shared_first.scope),
+                                        "conversation_input", source_scope=shared_first.scope))
+
+        # Foreign group scope key -> STILL marked rotated and isolated.
+        other_ctx = await self.turn(target="group-b", text="另一个群")
+        other_family = scope_family_keys(app.runtime, other_ctx)
+        self.assertTrue(window_rotated(other_ctx, digest(shared_first.scope),
+                                       "conversation_input", family_keys=other_family))
+        self.assertTrue(window_rotated(other_ctx, digest(shared_first.scope),
+                                       "conversation_input", source_scope=shared_first.scope))
+
+        # Per-member isolated group session must NOT inherit shared group dialogue rules.
+        self.sequence += 1
+        isolated_event = self.group_event(target="group-a", identifier="isolated-1",
+                                          sender="200", unique=True, text="隔离会话消息")
+        isolated_batch = (await self.controller.receive_claimed(isolated_event)).unwrap()
+        await wait_for_batch(self.controller.session, isolated_batch)
+        isolated_ctx = TaskContext.restore(json.loads(app.messages.batch(isolated_batch)["context_json"]))
+        self.assertNotEqual(isolated_ctx.scope.session_id, shared_first.scope.session_id)
+        self.assertFalse(same_stable_group_scope(shared_first.scope, isolated_ctx.scope))
+        self.assertEqual(app.expression_style_context.capture(isolated_ctx, app.tasks.now())["references"], [])
 
     async def test_damaged_evidence_keeps_the_unreadable_reason(self):
         """Rotation is a separate reason; genuinely damaged evidence is not.
@@ -302,7 +446,7 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
                          "injection already dropped the rule; the count now agrees")
 
     async def test_capacity_equals_the_rules_reply_injection_really_uses(self):
-        """Mixed family: one injectable, one rotated, one with a withdrawn approval.
+        """Mixed family: one shared, one pre-/new dialogue rule, one with a withdrawn approval.
 
         The capacity is pinned to the injected set itself rather than to a
         hand-counted number, so any future precondition the two sides disagree
@@ -315,7 +459,7 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         window, handles = shared_window(app.tasks.now().isoformat())
         self.write_rule(app, scope=first.scope, role=first.role_binding.role,
                         signal_id=SHARED_SIGNAL, run_id=SHARED_RUN, window=window, evidence=handles)
-        # A dialogue rule stays bound to the window that captured it.
+        # A dialogue rule also follows the same stable group across /new rotations.
         window, handles = self.dialogue_window(app, first)
         self.write_rule(app, scope=first.scope, role=first.role_binding.role,
                         signal_id=DIALOGUE_SIGNAL, run_id=DIALOGUE_RUN, window=window,
@@ -336,23 +480,23 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         page = manager.list(operator=self.operator(app), context=second, state="adopted").unwrap()
         injected = [item["signal_id"] for item in
                     app.expression_style_context.capture(second, app.tasks.now())["references"]]
-        self.assertEqual(injected, [SHARED_SIGNAL],
-                         "only the self-contained rule can still be injected here")
+        self.assertEqual(sorted(injected), sorted([SHARED_SIGNAL, DIALOGUE_SIGNAL]),
+                         "both shared and same-group pre-/new dialogue rules keep injecting")
         self.assertEqual(page["capacity"]["active"], len(injected),
                          "capacity is exactly the injected set, not a guess")
-        self.assertEqual(page["capacity"]["active"], 1)
-        self.assertEqual([item["signal_id"] for item in page["items"] if item["injectable"]],
-                         injected, "the item-level answer matches the injected set")
+        self.assertEqual(page["capacity"]["active"], 2)
+        self.assertEqual(sorted(item["signal_id"] for item in page["items"] if item["injectable"]),
+                         sorted(injected), "the item-level answer matches the injected set")
         reasons = {item["signal_id"]: item["unavailable_reason"] for item in page["items"]}
         self.assertEqual(reasons, {SHARED_SIGNAL: None,
-                                   DIALOGUE_SIGNAL: "expression_rule_window_rotated",
+                                   DIALOGUE_SIGNAL: None,
                                    REVOKED_SIGNAL: "expression_rule_review_revoked"},
-                         "each unusable rule keeps its own reason")
-        self.assertEqual(page["counts"].get("adopted"), 1)
+                         "each rule reports its true usability status")
+        self.assertEqual(page["counts"].get("adopted"), 2)
         self.assertEqual(page["counts"].get("pending", 0) + page["counts"].get("adopted", 0),
                          page["capacity"]["active"],
                          "the state tabs count the same injectable set as the capacity")
-        self.assertEqual(page["rotated_rules"], 1)
+        self.assertEqual(page["rotated_rules"], 0)
         self.assertEqual(app.expression_style._active_signal_count(second), len(injected))
         self.assertEqual(app.expression_style.status(second)["active"], len(injected))
 
@@ -423,7 +567,7 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(data["capacity"]["active"], 1)
         self.assertEqual(data["counts"].get("adopted"), 1)
 
-    async def test_a_rotated_group_dialogue_backlog_does_not_block_the_budget(self):
+    async def test_a_rotated_group_dialogue_backlog_holds_its_family_budget_while_revoked_frees_it(self):
         await self.start_host()
         first = await self.turn()
         app = self.controller.session.application
@@ -437,17 +581,21 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         second = await self.turn()
         self.assertNotEqual(digest(first.scope), digest(second.scope))
 
-        self.assertEqual(service._active_signal_count(second), 0,
-                         "a rotated window's dialogue rules are not injectable there")
-        self.assertEqual(service.status(second)["active"], 0)
+        # Active pre-/new group dialogue rules still inject after /new, so they
+        # continue counting toward the family budget.
+        self.assertEqual(service._active_signal_count(second), limit)
+        self.assertEqual(service.status(second)["active"], limit)
         service.next_checks.clear()
         self.assertFalse(service._scan(second, "", app.tasks.now()))
-        self.assertNotEqual(service.results.get(service._work_key(second), {}).get("state"),
-                            "capacity_reached",
-                            "unusable rules must not close the learning budget")
+        self.assertEqual(service.results.get(service._work_key(second), {}).get("state"),
+                         "capacity_reached")
 
-        # A rule this window can actually use must be restorable even though the
-        # family still holds the previous window's unusable dialogue backlog.
+        # Once their sample approval is withdrawn, they stop injecting and free
+        # the budget immediately so restoring a usable rule succeeds.
+        self.reject_samples(app, first, handles)
+        self.assertEqual(service._active_signal_count(second), 0)
+        self.assertEqual(service.status(second)["active"], 0)
+
         window, handles = shared_window(app.tasks.now().isoformat())
         self.write_rule(app, scope=second.scope, role=second.role_binding.role,
                         signal_id=RESTORE_SIGNAL, run_id=RESTORE_RUN, window=window,
@@ -463,8 +611,8 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         self.assertTrue(restored.is_success, restored.failure)
         self.assertEqual(restored.unwrap()["state"], "adopted")
 
-    async def test_import_capacity_ignores_a_rotated_group_dialogue_rule(self):
-        """A rule the new window cannot inject must not fill the import budget."""
+    async def test_import_capacity_counts_rotated_group_dialogue_rule(self):
+        """A pre-/new group dialogue rule still injects, so it holds its import budget slot."""
         await self.start_host()
         first = await self.turn()
         app = self.controller.session.application
@@ -477,14 +625,14 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         second = await self.turn()
         self.assertNotEqual(digest(first.scope), digest(second.scope))
         limit = read_settings(app.runtime, second).active_signal_limit
-        pack = build_pack([{"dimension": "diction", "observation": "旧版群规则",
-                            "proposal": PROPOSAL}], title="导入容量")
+        pack = build_pack([{"dimension": "diction", "observation": "全新的一条导入观察",
+                            "proposal": "自然收尾的新导入建议"}], title="导入容量")
         manager = ExpressionStyleManagement(app)
 
         preview = manager.preview_import(operator=self.operator(app), context=second,
                                          raw_pack=pack).unwrap()
-        self.assertEqual(preview["capacity"], {"active": 0, "limit": limit},
-                         "a rotated dialogue rule must not spend the import budget")
+        self.assertEqual(preview["capacity"], {"active": 1, "limit": limit},
+                         "the surviving pre-/new dialogue rule occupies one active slot")
         self.assertEqual((preview["importable_rule_count"], preview["duplicate_rule_count"],
                           preview["capacity_blocked_count"]), (1, 0, 0))
 
@@ -492,16 +640,10 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
             preview_token=preview["preview_token"],
             operation_key="import-rotated-dialogue-capacity").unwrap()
         self.assertEqual((imported["imported_count"], imported["capacity"]),
-                         (1, {"active": 1, "limit": limit}),
-                         "the imported self-contained rule takes the freed slot")
+                         (1, {"active": 2, "limit": limit}))
 
     async def test_import_capacity_counts_usable_family_rules_and_replays_them(self):
-        """The import budget is the family's injectable set, not this window's rows.
-
-        A share-pack rule imported in an earlier window is still injectable after
-        AstrBot rotates the conversation, so it has to spend one slot. A rotated
-        dialogue rule in the same family does not.
-        """
+        """The import budget is the family's injectable set across /new rotations."""
         await self.start_host()
         first = await self.turn()
         app = self.controller.session.application
@@ -524,21 +666,21 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
 
         preview = manager.preview_import(operator=self.operator(app), context=second,
                                          raw_pack=pack).unwrap()
-        self.assertEqual(preview["capacity"], {"active": 1, "limit": limit},
-                         "the earlier window's share-pack rule still injects here")
+        self.assertEqual(preview["capacity"], {"active": 2, "limit": limit},
+                         "both share-pack and dialogue rules from the earlier window still inject")
         self.assertEqual(preview["importable_rule_count"], 1)
 
         imported = manager.import_pack(operator=self.operator(app), context=second, raw_pack=pack,
             preview_token=preview["preview_token"],
             operation_key="import-family-injectable-capacity").unwrap()
         self.assertEqual((imported["imported_count"], imported["capacity"]),
-                         (1, {"active": 2, "limit": limit}))
+                         (1, {"active": 3, "limit": limit}))
 
         replayed = manager.import_pack(operator=self.operator(app), context=second, raw_pack=pack,
             preview_token="stale-but-the-same-operation-replays",
             operation_key="import-family-injectable-capacity").unwrap()
         self.assertTrue(replayed["replayed"])
-        self.assertEqual(replayed["capacity"], {"active": 2, "limit": limit},
+        self.assertEqual(replayed["capacity"], {"active": 3, "limit": limit},
                          "replay reports the same family + injectable capacity")
 
     async def test_a_legacy_group_rule_is_listed_injected_and_counted(self):

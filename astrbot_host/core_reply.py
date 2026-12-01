@@ -931,16 +931,26 @@ def inject_core_reply_prompt(event: Any, req: Any) -> None:
                              if system_prompt.strip() else instruction)
         state["_stable_prompt_instruction"] = instruction
     req.system_prompt = system_prompt
-    from .core_reply_voice import prepare_core_reply_voice, voice_prompt_instruction
+    from .core_reply_voice import (
+        prepare_core_reply_voice,
+        static_voice_provider_instruction,
+        static_voice_reply_policy,
+        static_voice_singsing_enabled,
+        voice_prompt_instruction,
+        voice_turn_note,
+    )
     voice_instruction = voice_prompt_instruction(
-        prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None,
-        prepared.get("voice_provider_instruction", "") if isinstance(prepared, Mapping) else "",
+        static_voice_reply_policy(prepared),
+        static_voice_provider_instruction(prepared),
         prepared.get("voice_rules_instruction", "") if isinstance(prepared, Mapping) else "",
-        singsing=bool(isinstance(prepared, Mapping) and prepared.get("voice_singsing_enabled")))
+        singsing=static_voice_singsing_enabled(prepared))
     previous_voice = state.pop("_voice_prompt_instruction", None)
     if previous_voice and previous_voice in req.system_prompt:
         req.system_prompt = req.system_prompt.replace(previous_voice, "", 1).rstrip()
     if voice_instruction:
         req.system_prompt = (req.system_prompt.rstrip() + "\n\n" + voice_instruction).lstrip()
         state["_voice_prompt_instruction"] = voice_instruction
+    notes = state.setdefault("_turn_notes", {})
+    if isinstance(notes, dict):
+        notes["voice"] = voice_turn_note(prepared)
     prepare_core_reply_voice(event)

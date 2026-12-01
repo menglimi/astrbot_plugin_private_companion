@@ -13,7 +13,10 @@ class ContactScheduleOffloadTests(unittest.IsolatedAsyncioTestCase):
         scheduler = object.__new__(ContactSchedule)
         scheduler._closed = False
         scheduler._advancing = False
+        scheduler._planning = None
         scheduler._workers = {}
+        scheduler._judges = {}
+        scheduler._maintenance_contexts = {}
         scheduler.tasks = SimpleNamespace(now=lambda: object())
         scheduler._cursor = 1
         scheduler._native_cursor = 1
@@ -22,7 +25,8 @@ class ContactScheduleOffloadTests(unittest.IsolatedAsyncioTestCase):
 
         seen = {}
         loop_thread = threading.get_ident()
-        scheduler._begin_tick = lambda: (object(), (row,), 1, 1, 0)
+        scheduler._begin_tick_offload = lambda *_: ("ready", (object(), (row,), 1, 1, 0), ())
+        scheduler._row_available = lambda *_: True
         scheduler._row_cursor = lambda current: seen.setdefault("cursor", current)
 
         def plan_one(current, now):
@@ -50,7 +54,7 @@ class ContactScheduleOffloadTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(ticker(), scheduler.advance_async())
         self.assertNotEqual(seen["plan_thread"], loop_thread)
         self.assertEqual(seen["activate_thread"], loop_thread)
-        self.assertEqual(seen["coordinator_thread"], loop_thread)
+        self.assertNotEqual(seen["coordinator_thread"], loop_thread)
         self.assertEqual(seen["plan"], plan)
         self.assertGreater(ticks, 0, "event loop must keep running while candidate sources are evaluated")
 

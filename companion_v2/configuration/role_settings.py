@@ -1,9 +1,22 @@
 """Configuration owners that share selected fields across a role's windows."""
 
 from dataclasses import replace
+import json
 
 from .models import ConfigLayer, ConfigTarget, ConfigurationError, EffectiveValue
 from .owners import OwnerSnapshot, OwnerWrite, SparseConfigurationOwner
+
+
+def _scope_summary(document):
+    """Extract (scope_kind, native_scope_id, bot_id) from a stored target JSON document."""
+    scope = document.get("scope")
+    if isinstance(scope, dict):
+        return (scope.get("kind"), scope.get("native_scope_id"),
+                document.get("bot_id") or scope.get("bot_id"),
+                scope.get("platform"), scope.get("account_id"))
+    if isinstance(scope, list) and len(scope) >= 3:
+        return (scope[1], scope[2], document.get("bot_id"), scope[0], None)
+    return None, None, document.get("bot_id"), None, None
 
 
 class RoleSharedSettingsOwner(SparseConfigurationOwner):
@@ -113,3 +126,84 @@ class RoleSharedSettingsOwner(SparseConfigurationOwner):
                 OwnerWrite(local.revision, ()))
             return OwnerWrite(saved_role.revision + saved_window.revision,
                 tuple(sorted(set(saved_role.changed_fields) | set(saved_window.changed_fields))))
+
+    def shadowed_window_overrides(self, target, fields, *, current_scope=None):
+        """Return window-layer overrides currently shadowing role-layer values.
+
+        Only shared fields where the window layer takes precedence over the role
+        layer can be shadowed. Synthetic wildcard scopes (``native_scope_id == '*'``)
+        are excluded because no concrete runtime conversation matches them.
+        """
+        if target.role is None:
+            return [], []
+        shadowable = {
+            field.field_id: field.field_id.removeprefix(field.group_id + ".")
+            for field in fields
+            if (self.is_shared(field)
+                and not self.role_value_overrides_window(field)
+                and not self.role_explicit_value_overrides_window(field))
+        }
+        if not shadowable:
+            return [], []
+        field_ids = tuple(sorted(shadowable))
+        placeholders = ",".join("?" for _ in field_ids)
+        rows = self.store.read_all(
+            f"""SELECT v.field_id, t.target_json
+                FROM configuration_values v
+                JOIN configuration_targets t USING (target_key)
+                WHERE v.field_id IN ({placeholders})
+                  AND json_extract(t.target_json, '$.installation_id') = ?
+                  AND json_extract(t.target_json, '$.layer') = 'window'
+                  AND json_extract(t.target_json, '$.role_id') = ?""",
+            (*field_ids, target.installation_id, target.role.subject_id),
+        )
+        per_window = {}
+        all_fields = set()
+        for row in rows:
+            try:
+                document = json.loads(row["target_json"])
+            except (TypeError, ValueError):
+                continue
+            scope_kind, native_scope_id, row_bot_id, platform, account_id = _scope_summary(document)
+            if not scope_kind or not native_scope_id or native_scope_id == "*":
+                continue
+            if target.bot_id is not None and row_bot_id is not None and row_bot_id != target.bot_id:
+                continue
+            short_name = shadowable.get(row["field_id"])
+            if not short_name:
+                continue
+            all_fields.add(short_name)
+            is_current = bool(
+                current_scope is not None
+                and scope_kind == current_scope.kind.value
+                and native_scope_id == current_scope.native_scope_id
+                and (platform is None or platform == current_scope.platform)
+                and (account_id is None or current_scope.account_id is None or account_id == current_scope.account_id)
+            )
+            bucket = per_window.setdefault(
+                (scope_kind, native_scope_id),
+                {"scope_kind": scope_kind, "native_scope_id": native_scope_id,
+                 "is_current_window": False, "fields": set()},
+            )
+            bucket["is_current_window"] = bucket["is_current_window"] or is_current
+            bucket["fields"].add(short_name)
+        windows = [
+            {
+                "scope_kind": item["scope_kind"],
+                "native_scope_id": item["native_scope_id"],
+                "is_current_window": item["is_current_window"],
+                "fields": sorted(item["fields"]),
+            }
+            for item in per_window.values()
+        ]
+        windows.sort(key=lambda item: (not item["is_current_window"], item["scope_kind"], item["native_scope_id"]))
+        return sorted(all_fields), windows
+
+
+def shadowed_window_report(configuration, target, group_id, *, current_scope=None):
+    """Inspect window overrides shadowing role defaults for one configuration group."""
+    definitions = configuration.registry.group(group_id)
+    owner = configuration._owners[definitions[0].owner_id]
+    if not isinstance(owner, RoleSharedSettingsOwner):
+        return [], []
+    return owner.shadowed_window_overrides(target, definitions, current_scope=current_scope)

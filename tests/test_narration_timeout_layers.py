@@ -14,7 +14,8 @@ attribute. All providers, sources and conversations are synthetic.
 """
 
 import asyncio
-from dataclasses import dataclass
+import base64
+from dataclasses import dataclass, replace
 from datetime import datetime
 from types import SimpleNamespace
 import unittest
@@ -29,7 +30,10 @@ from companion_v2.conversation.media.image_narration import (
     image_narration_layers,
     image_narration_profile,
 )
-from companion_v2.conversation.media.models import OWNER as IMAGE_OWNER
+from astrbot_host.media import inspect_image
+from companion_v2.adapters.astrbot.model_wire import build_wire
+from companion_v2.conversation.media.animation import PromptAnimation
+from companion_v2.conversation.media.models import OWNER as IMAGE_OWNER, PromptImage
 from companion_v2.conversation.media.understanding import DEFAULTS as UNDERSTANDING_DEFAULTS
 from companion_v2.conversation.media.video import narration as video_module
 from companion_v2.conversation.media.video.narration import (
@@ -40,12 +44,15 @@ from companion_v2.conversation.media.video.narration import (
     video_narration_layers,
     video_narration_profile,
 )
-from companion_v2.conversation.foreground import PromptMaterial
+from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
 from companion_v2.conversation.reply_settings import IMAGE_NARRATION_DEFAULTS
 from companion_v2.execution.models import TaskError, TaskResult
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import SourceRef, VersionRef
+from companion_v2.model_gateway.models import ModelEnvelope
+from tests.animation_support import animation_bytes
+from tests.test_conversation_images import image_bytes
 from tests.test_execution import ExecutionFixture
 from tests.test_management_access import NOW, SCOPE
 
@@ -123,6 +130,7 @@ class _NarrationFixture(ExecutionFixture):
         super().setUp()
         self.slow_round = True
         self.rounds = 0
+        self.model_requests = []
         self.round_text = "图片类型：表情包；可见内容：一只猫。"
         self.service = self.make_service()
         self.registrations = self.service.registrations
@@ -163,8 +171,9 @@ class _NarrationFixture(ExecutionFixture):
         router.profiles[self.kind] = object()
         router.configuration = SimpleNamespace(read=Router.read)
 
-        async def generate(_run, _request):
+        async def generate(_run, request):
             self.rounds += 1
+            self.model_requests.append(request)
             if not self.slow_round:
                 return SimpleNamespace(draft=SimpleNamespace(text=self.round_text), call_id="call-fast")
             # The gateway's own contract: it owns the innermost budget, settles the
@@ -176,6 +185,7 @@ class _NarrationFixture(ExecutionFixture):
             return SimpleNamespace(draft=SimpleNamespace(text="never returned"), call_id="call-late")
 
         return SimpleNamespace(router=router, generate=generate,
+                               role_reference=SimpleNamespace(instruction=lambda context, at: ""),
                                ledger=SimpleNamespace(discard=lambda _call_id: None))
 
     async def caption(self):
@@ -219,20 +229,62 @@ class ImageNarrationRoundTests(_NarrationFixture, unittest.IsolatedAsyncioTestCa
                 "image_understanding_private_enabled": True,
                 "enable_private_image_vision_cache": False}
 
-    def payload(self):
-        return SimpleNamespace(images=(SimpleNamespace(
-            source=_source("image-source", IMAGE_OWNER),
-            parent=_source("image-parent", "conversation.host_input"),
-            descriptor=_Descriptor(0, "a" * 64)),), event=None)
+    async def submit_caption(self, batch_id="batch-1", *, text="这是什么？", role="原角色人格提示",
+                             context=None, content=None, settings=None):
+        context = context or self.context
+        parent = replace(_source(batch_id, "conversation.host_input"), scope=context.scope)
+        source = replace(_source(batch_id + "-image", IMAGE_OWNER), scope=context.scope)
+        captured = inspect_image(content or image_bytes(), 0)
+        payload = base64.b64encode(captured.content).decode("ascii")
+        if hasattr(captured, "frames"):
+            frames = tuple(PromptImage(replace(_source(f"{batch_id}-frame-{i}", IMAGE_OWNER), scope=context.scope),
+                                       source, frame.descriptor, base64.b64encode(frame.content).decode("ascii"))
+                           for i, frame in enumerate(captured.frames))
+            image = PromptAnimation(source, parent, captured.descriptor, payload, frames)
+        else:
+            image = PromptImage(source, parent, captured.descriptor, payload)
+        materials = (PromptMaterial(parent.owner, "current_source", text, parent),)
+        request = SimpleNamespace(images=(image,), event=SimpleNamespace(source=parent),
+                                  context=SealedForegroundContext(materials, (), ()), role_instruction=role)
+        parent_run = SimpleNamespace(task=SimpleNamespace(spec=SimpleNamespace(context=context)))
+        self.service.app.messages = SimpleNamespace(request=lambda _run, **_options: request)
+        return await self.service.summarize(parent_run, batch_id, self.settings() | (settings or {}))
 
-    async def submit_caption(self):
-        parent_run = SimpleNamespace(task=SimpleNamespace(spec=SimpleNamespace(context=self.context)))
-        request = self.payload()
-        self.service.app.messages = SimpleNamespace(
-            request=lambda _run: request,
-            batch=lambda _identifier: {"role_instruction": "原角色人格提示"})
-        with patch.object(image_module, "PromptRequest", lambda *args, **kwargs: SimpleNamespace(**kwargs)):
-            return await self.service.summarize(parent_run, "batch-1", self.settings())
+    async def test_cache_reuses_only_matching_authorized_inputs_and_honors_zero_limit(self):
+        self.slow_round = False
+        cache = {"enable_private_image_vision_cache": True}
+        first = await self.submit_caption("first", settings=cache)
+        self.round_text = "新转述。"
+        self.assertEqual(await self.submit_caption("repeat", settings=cache), first)
+        self.assertEqual(self.rounds, 1)
+
+        await self.submit_caption("different-text", text="图里有几只猫？", settings=cache)
+        self.assertEqual(self.rounds, 2)
+        await self.submit_caption("different-persona", role="另一份人格提示", settings=cache)
+        self.assertEqual(self.rounds, 3)
+        self.service.gateway.role_reference.instruction = lambda context, at: "新版角色自我描述"
+        await self.submit_caption("different-profile", settings=cache)
+        self.assertEqual(self.rounds, 4)
+
+        other_scope = replace(self.context.scope, conversation_id="conversation-b", session_id="session-b")
+        other_window = self.context_for(self.important, other_scope)
+        self.grant(self.important, other_scope, "text")
+        await self.submit_caption("other-window", context=other_window, settings=cache)
+        self.assertEqual(self.rounds, 5)
+        zero = cache | {"private_image_vision_cache_max_items": 0}
+        self.round_text = "关闭缓存后的转述。"
+        self.assertEqual(await self.submit_caption("zero-limit", settings=zero), self.round_text)
+        self.assertEqual(self.rounds, 6)
+
+    async def test_caption_provider_receives_the_question_and_all_selected_animation_frames(self):
+        self.slow_round = False
+        question = "这个表情在做什么？"
+        self.assertTrue(await self.submit_caption(text=question, content=animation_bytes()))
+        request, = self.model_requests
+        wire = build_wire(ModelEnvelope(request, "", 100, "fixture"))
+        user = next(message["content"] for message in wire.messages if message["role"] == "user")
+        self.assertIn(question, user[0]["text"])
+        self.assertEqual(sum(part["type"] == "image_url" for part in user), 3)
 
     async def test_a_round_that_outlives_its_provider_budget_is_reported_by_the_model_layer(self):
         with self.assertLogs(self.logger_name, level="INFO") as captured:

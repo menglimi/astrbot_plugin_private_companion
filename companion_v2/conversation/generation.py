@@ -25,6 +25,7 @@ from .voice_reply import (VoiceReplyPolicy, capability_instruction as voice_capa
                           detected_speech_language, eligible, voice_policy_for_turn)
 from companion_v2.delivery.media import payload_hash
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.sources.dependencies import validation_batch
 
 
 logger = getLogger(__name__)
@@ -322,25 +323,10 @@ class LocalReplyGenerator:
                            + ("\n" + voice.instruction if voice.instruction else "")).strip()
         return replace(request, instruction=instruction + "\n" + request.instruction) if instruction else request
 
-    async def generate(self, run, *, attention_note: str = ""):
-        if run.supervisor is not self.messages.tasks:
-            raise ValueError("reply generation must use the original supervisor")
-        started = perf_counter()
-        sealed = json.loads(self.messages.batch(run.task.spec.request_ref)["contributions_json"])
-        captured = sealed.get("reply_settings")
-        segmentation = validate_settings(captured["settings"]) if captured is not None else self.segmentation
-        presentation = text_policy(captured["settings"] if captured is not None else {})
-        streaming = (captured["settings"]["streaming"]
-                     if captured is not None and captured.get("streaming_explicit", True) else None)
-        image_position = captured["settings"].get("image_position", "after_text") if captured is not None else "after_text"
-        voice = (captured_voice_policy(captured["settings"])
-                 if captured is not None and "voice_enabled" in captured["settings"] else self.voice_policy)
-        logger.info("[CompanionV2] 开始生成回复 batch=%s segmentation=%s llm_segmenting=%s mode=%s min_chars=%d max_parts=%d",
-                    run.task.spec.request_ref, segmentation.enabled, segmentation.llm_controlled,
-                    segmentation.rule_mode, segmentation.min_segment_chars, segmentation.max_segments)
-        semantic = getattr(self.messages, "semantics", None)
-        if semantic is not None:
-            await semantic.prepare_turn(run)
+    def _prepare_turn_request_sync(self, run, segmentation, streaming, voice, presentation, sealed):
+        # ``messages.request(run)`` runs its read phase in its own read_snapshot
+        # and persists open-item exposure in a write transaction afterwards, so
+        # it must not be wrapped inside an outer read-only validation_batch.
         base_request = self.messages.request(run)
         from companion_v2.expression.configuration import read_settings as expression_settings
         expression_policy = expression_settings(self.messages.runtime, run.task.spec.context)
@@ -357,11 +343,132 @@ class LocalReplyGenerator:
         image_output = effective_settings(self.messages.runtime, run.task.spec.context)
         request = self._request(run, segmentation, streaming, voice, presentation, base_request,
                                 image_output=image_output)
+        return base_request, expression_policy, expression_review, streaming_before_style, streaming, input_text, voice, image_output, request
+
+    def _open_session_sync(self, run, request, tools):
+        at = self.messages.tasks.now()
+        with validation_batch(self.messages.runtime, at):
+            tool_catalog, tool_filters = (tools.catalog_for_with_diagnostics(
+                run.task.spec.context, run.task.spec.request_ref) if tools else ((), ()))
+        return self.gateway.open_session(run, request, tools=tool_catalog, tool_filters=tool_filters)
+
+    def _stage_round_sync(self, run, current, tools, history):
+        at = self.messages.tasks.now()
+        if tools is not None:
+            with validation_batch(self.messages.runtime, at):
+                history = tools.refresh_history(self.messages.batch(run.task.spec.request_ref), run.task.spec.context,
+                                                current, history, at)
+        expression_context = self.messages.expression_style_context
+        if expression_context is not None:
+            try:
+                expression_context.stage_request(current, run.task.spec.context,
+                    batch_id=run.task.spec.request_ref, at=at)
+            except Exception as error:
+                logger.warning("[CompanionV2] 表达使用记录暂未写入 error_type=%s", type(error).__name__)
+        return history
+
+    def _commit_reply_manifest_sync(self, *, run, completion, action, parts, speech, candidate_reasons,
+                                    image_only, image_position, voice, semantic, started):
+        with self.messages.runtime.transaction() as connection:
+            at = self.messages.tasks.now()
+            with validation_batch(self.messages.runtime, at):
+                current = self.messages.request(run)
+                if not self.reviewer.review(completion.draft, current.context,
+                                            observed_at=at).approved:
+                    raise TaskError("draft_not_grounded", "declared evidence was not in the original sealed materials")
+                batch_id = run.task.spec.request_ref
+                row = self.messages.batch(batch_id)
+                if row["state"] != "sealed" or row["call_id"] is not None:
+                    raise TaskError("message_manifest_exists", "original reply cannot be generated twice")
+                if action not in current.reply_actions:
+                    raise TaskError("reply_action_unavailable", "the selected expression action is no longer available")
+                images = (() if action in ("silent", "poke", "voice_only")
+                          else self.messages.reply_images.select(completion.draft, current))
+                if image_only and not images:
+                    raise TaskError("reply_images_unavailable", "image-only replies require an authorized image")
+                if action == "voice_only" and images:
+                    raise TaskError("reply_action_invalid", "voice-only replies cannot include images")
+                image_sequence = len(parts)
+                if semantic is not None and images and not image_only and len(parts) < 64:
+                    mode = semantic.reactions.delivery_mode(run.task.spec.context, batch_id, images)
+                    if mode == "separate_before":
+                        parts = ("",) + parts
+                        speech = ("",) + speech
+                        candidate_reasons = ("empty_part",) + candidate_reasons
+                        image_sequence = 1
+                    elif mode == "separate_after":
+                        parts = parts + ("",)
+                        speech = speech + ("",)
+                        candidate_reasons = candidate_reasons + ("empty_part",)
+                        image_sequence = len(parts)
+                manifest = reply_manifest(batch_id, completion.call_id, parts, images,
+                                          image_position=image_position, action=action)
+                visible_parts = tuple(part for part in parts if part.strip())
+                logger.info("[CompanionV2] 回复正文已通过校验 batch=%s action=%s parts=%d elapsed_ms=%d 分段正文=%r",
+                            batch_id, action, len(visible_parts), round((perf_counter() - started) * 1000), visible_parts)
+                for sequence, text in enumerate(parts, 1):
+                    part_id = "part-" + digest([batch_id, sequence])
+                    connection.execute("""INSERT INTO conversation_parts
+                        (part_id, batch_id, sequence, text, payload_hash, state)
+                        VALUES (?, ?, ?, ?, ?, 'pending')""", (part_id, batch_id, sequence, text,
+                            payload_hash(text, images if sequence == image_sequence else (), image_position=image_position)))
+                    reason = candidate_reasons[sequence - 1]
+                    connection.execute("""INSERT INTO conversation_voice_diagnostics
+                        (part_id, candidate_reason, render_state, component_order_json, text_hidden)
+                        VALUES (?, ?, ?, '[]', 0)""", (part_id, reason,
+                            "pending" if reason == "planned" else "not_applicable"))
+                    if speech and speech[sequence - 1]:
+                        policy = voice
+                        spoken = speech[sequence - 1]
+                        connection.execute("""INSERT INTO conversation_voice_parts
+                            (part_id, speech, provider_id, delivery_mode, position, timeout_seconds, cooldown_seconds)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)""", (part_id, spoken,
+                            policy.provider_for_language(run.task.spec.context.scope.kind.value,
+                                                         language=detected_speech_language(spoken) or None),
+                            "voice_only" if action == "voice_only" else policy.delivery_mode,
+                            policy.position,
+                            policy.timeout_seconds, policy.cooldown(run.task.spec.context.scope.kind.value)))
+                if images:
+                    image_part_id = "part-" + digest([batch_id, image_sequence])
+                    self.messages.reply_images.publish(row, run.task.spec.context, image_part_id, images,
+                                                       at, image_position=image_position)
+                    # A group image is reviewed before it may reach the collective
+                    # audience. The verdict is registered with the sealed manifest.
+                    self.messages.image_review.register(run.task.spec.context, batch_id, image_part_id, images,
+                                                        image_position=image_position)
+                connection.execute("""UPDATE conversation_batches SET state = 'ready', revision = revision + 1,
+                    call_id = ?, manifest_hash = ?, part_count = ?, presentation_action = ? WHERE batch_id = ?""",
+                    (completion.call_id, manifest, len(parts), action, batch_id))
+        return batch_id
+
+    async def generate(self, run, *, attention_note: str = ""):
+        if run.supervisor is not self.messages.tasks:
+            raise ValueError("reply generation must use the original supervisor")
+        started = perf_counter()
+        sealed = json.loads((await asyncio.to_thread(self.messages.batch, run.task.spec.request_ref))["contributions_json"])
+        captured = sealed.get("reply_settings")
+        segmentation = validate_settings(captured["settings"]) if captured is not None else self.segmentation
+        presentation = text_policy(captured["settings"] if captured is not None else {})
+        streaming = (captured["settings"]["streaming"]
+                     if captured is not None and captured.get("streaming_explicit", True) else None)
+        image_position = captured["settings"].get("image_position", "after_text") if captured is not None else "after_text"
+        voice = (captured_voice_policy(captured["settings"])
+                 if captured is not None and "voice_enabled" in captured["settings"] else self.voice_policy)
+        logger.info("[CompanionV2] 开始生成回复 batch=%s segmentation=%s llm_segmenting=%s mode=%s min_chars=%d max_parts=%d",
+                    run.task.spec.request_ref, segmentation.enabled, segmentation.llm_controlled,
+                    segmentation.rule_mode, segmentation.min_segment_chars, segmentation.max_segments)
+        semantic = getattr(self.messages, "semantics", None)
+        if semantic is not None:
+            await semantic.prepare_turn(run)
+        (base_request, expression_policy, expression_review, streaming_before_style,
+         streaming, input_text, voice, image_output, request) = await asyncio.to_thread(
+            self._prepare_turn_request_sync, run, segmentation, streaming, voice, presentation, sealed
+        )
         laya = await self._laya_decision(run, _without_expression_style_materials(request))
         decision = laya.get("decision") if isinstance(laya, dict) and isinstance(laya.get("decision"), dict) else {}
         laya_action = decision.get("action")
         if laya_action in ("silent", "wait"):
-            silent_result = self._commit_laya_silence(run, action=laya_action)
+            silent_result = await asyncio.to_thread(self._commit_laya_silence, run, action=laya_action)
             if silent_result is not None:
                 return silent_result
             laya = None
@@ -511,8 +618,6 @@ class LocalReplyGenerator:
         request = replace(request, streaming=streaming, streaming_mode=segmentation.streaming_mode)
         tools = self.messages.tools
         participation = getattr(tools, "group_participation", None)
-        tool_catalog, tool_filters = (tools.catalog_for_with_diagnostics(
-            run.task.spec.context, run.task.spec.request_ref) if tools else ((), ()))
         # Pass the catalog unchanged.  ``gateway.open_session()`` is the single
         # authority on whether this round may offer tools: it decides from the
         # authoritative resolved plan (not a second route prediction), records
@@ -530,9 +635,9 @@ class LocalReplyGenerator:
         turn_request = request
         try:
             try:
-                session = self.gateway.open_session(run, request, tools=tool_catalog, tool_filters=tool_filters)
+                session = await asyncio.to_thread(self._open_session_sync, run, request, tools)
             except (TaskError, sqlite3.IntegrityError) as error:
-                completion = self._private_failure_notice(run, error, stream_reply)
+                completion = await asyncio.to_thread(self._private_failure_notice, run, error, stream_reply)
                 if completion is None:
                     raise
                 local_failure_notice = True
@@ -550,8 +655,10 @@ class LocalReplyGenerator:
                     state_owner = getattr(self.messages, "role_state_context", None)
                     if state_owner is not None:
                         try:
-                            simulation = state_owner.service.read(run.task.spec.context,
-                                at=self.messages.tasks.now(), injection=True)
+                            simulation = await asyncio.to_thread(
+                                state_owner.service.read, run.task.spec.context,
+                                at=self.messages.tasks.now(), injection=True
+                            )
                             from companion_v2.role_work.state import humanized
                             values = simulation.get("values") if isinstance(simulation.get("values"), dict) else {}
                             if isinstance(values.get("energy"), int):
@@ -563,8 +670,10 @@ class LocalReplyGenerator:
                 stream_reply = StreamingReply(self.messages, run, segmentation, presentation,
                                               stream_settings, self.send_stream_part)
             while not local_failure_notice:
-                current = self._request(run, segmentation, streaming, voice, presentation,
-                                        image_output=image_output)
+                current = await asyncio.to_thread(
+                    self._request, run, segmentation, streaming, voice, presentation,
+                    image_output=image_output,
+                )
                 if caption_material is not None:
                     current = _add_materials_before_tool_results(current, (caption_material,))
                     current = replace(current,
@@ -601,16 +710,7 @@ class LocalReplyGenerator:
                 if session.round_no == 8:
                     current = replace(current, instruction=current.instruction +
                         "\n本轮工具已结束。按已有实际结果自然回复，说明未完成部分；不要声称未执行的操作已成功。")
-                if tools is not None:
-                    history = tools.refresh_history(self.messages.batch(run.task.spec.request_ref), run.task.spec.context,
-                                                    current, history, self.messages.tasks.now())
-                expression_context = self.messages.expression_style_context
-                if expression_context is not None:
-                    try:
-                        expression_context.stage_request(current, run.task.spec.context,
-                            batch_id=run.task.spec.request_ref, at=self.messages.tasks.now())
-                    except Exception as error:
-                        logger.warning("[CompanionV2] 表达使用记录暂未写入 error_type=%s", type(error).__name__)
+                history = await asyncio.to_thread(self._stage_round_sync, run, current, tools, history)
                 model_started = perf_counter()
                 round_no = session.round_no + 1
                 logger.debug("[CompanionV2][开发者追踪] 回复提示词 batch=%s round=%d role_instruction=%r instruction=%r materials=%r history=%r",
@@ -629,7 +729,7 @@ class LocalReplyGenerator:
                 try:
                     completion = await stream_reply.generate(generating) if stream_reply is not None else await generating
                 except (TaskError, sqlite3.IntegrityError) as error:
-                    completion = self._private_failure_notice(run, error, stream_reply)
+                    completion = await asyncio.to_thread(self._private_failure_notice, run, error, stream_reply)
                     if completion is None:
                         raise
                     local_failure_notice = True
@@ -648,7 +748,7 @@ class LocalReplyGenerator:
                              completion.tool_calls)
                 # Validate the exact materials used for this round again before
                 # another owner command or a sendable manifest can be created.
-                current = self.messages.request(run)
+                current = await asyncio.to_thread(self.messages.request, run)
                 if completion.draft is not None:
                     if participation is not None and participation.finish_if_skipped(
                             run.task.spec.context, run.task.spec.request_ref):
@@ -757,74 +857,20 @@ class LocalReplyGenerator:
                         for part in parts) or
                     sum(map(len, parts)) > 65536):
                 raise TaskError("message_parts_invalid", "reply presentation must produce bounded visible parts")
-            with self.messages.runtime.transaction() as connection:
-                current = self.messages.request(run)
-                if not self.reviewer.review(completion.draft, current.context,
-                                            observed_at=self.messages.tasks.now()).approved:
-                    raise TaskError("draft_not_grounded", "declared evidence was not in the original sealed materials")
-                batch_id = run.task.spec.request_ref
-                row = self.messages.batch(batch_id)
-                if row["state"] != "sealed" or row["call_id"] is not None:
-                    raise TaskError("message_manifest_exists", "original reply cannot be generated twice")
-                if action not in current.reply_actions:
-                    raise TaskError("reply_action_unavailable", "the selected expression action is no longer available")
-                images = (() if action in ("silent", "poke", "voice_only")
-                          else self.messages.reply_images.select(completion.draft, current))
-                if image_only and not images:
-                    raise TaskError("reply_images_unavailable", "image-only replies require an authorized image")
-                if action == "voice_only" and images:
-                    raise TaskError("reply_action_invalid", "voice-only replies cannot include images")
-                image_sequence = len(parts)
-                if semantic is not None and images and not image_only and len(parts) < 64:
-                    mode = semantic.reactions.delivery_mode(run.task.spec.context, batch_id, images)
-                    if mode == "separate_before":
-                        parts = ("",) + parts
-                        speech = ("",) + speech
-                        candidate_reasons = ("empty_part",) + candidate_reasons
-                        image_sequence = 1
-                    elif mode == "separate_after":
-                        parts = parts + ("",)
-                        speech = speech + ("",)
-                        candidate_reasons = candidate_reasons + ("empty_part",)
-                        image_sequence = len(parts)
-                manifest = reply_manifest(batch_id, completion.call_id, parts, images,
-                                          image_position=image_position, action=action)
-                visible_parts = tuple(part for part in parts if part.strip())
-                logger.info("[CompanionV2] 回复正文已通过校验 batch=%s action=%s parts=%d elapsed_ms=%d 分段正文=%r",
-                            batch_id, action, len(visible_parts), round((perf_counter() - started) * 1000), visible_parts)
-                for sequence, text in enumerate(parts, 1):
-                    part_id = "part-" + digest([batch_id, sequence])
-                    connection.execute("""INSERT INTO conversation_parts
-                        (part_id, batch_id, sequence, text, payload_hash, state)
-                        VALUES (?, ?, ?, ?, ?, 'pending')""", (part_id, batch_id, sequence, text,
-                            payload_hash(text, images if sequence == image_sequence else (), image_position=image_position)))
-                    reason = candidate_reasons[sequence - 1]
-                    connection.execute("""INSERT INTO conversation_voice_diagnostics
-                        (part_id, candidate_reason, render_state, component_order_json, text_hidden)
-                        VALUES (?, ?, ?, '[]', 0)""", (part_id, reason,
-                            "pending" if reason == "planned" else "not_applicable"))
-                    if speech and speech[sequence - 1]:
-                        policy = voice
-                        spoken = speech[sequence - 1]
-                        connection.execute("""INSERT INTO conversation_voice_parts
-                            (part_id, speech, provider_id, delivery_mode, position, timeout_seconds, cooldown_seconds)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)""", (part_id, spoken,
-                            policy.provider_for_language(run.task.spec.context.scope.kind.value,
-                                                         language=detected_speech_language(spoken) or None),
-                            "voice_only" if action == "voice_only" else policy.delivery_mode,
-                            policy.position,
-                            policy.timeout_seconds, policy.cooldown(run.task.spec.context.scope.kind.value)))
-                if images:
-                    image_part_id = "part-" + digest([batch_id, image_sequence])
-                    self.messages.reply_images.publish(row, run.task.spec.context, image_part_id, images,
-                                                       self.messages.tasks.now(), image_position=image_position)
-                    # A group image is reviewed before it may reach the collective
-                    # audience. The verdict is registered with the sealed manifest.
-                    self.messages.image_review.register(run.task.spec.context, batch_id, image_part_id, images,
-                                                        image_position=image_position)
-                connection.execute("""UPDATE conversation_batches SET state = 'ready', revision = revision + 1,
-                    call_id = ?, manifest_hash = ?, part_count = ?, presentation_action = ? WHERE batch_id = ?""",
-                    (completion.call_id, manifest, len(parts), action, batch_id))
+            batch_id = await asyncio.to_thread(
+                self._commit_reply_manifest_sync,
+                run=run,
+                completion=completion,
+                action=action,
+                parts=parts,
+                speech=speech,
+                candidate_reasons=candidate_reasons,
+                image_only=image_only,
+                image_position=image_position,
+                voice=voice,
+                semantic=semantic,
+                started=started,
+            )
             return TaskResult("succeeded", result_ref=batch_id)
         except BaseException as error:
             logger.debug("[CompanionV2][开发者追踪] 回复处理失败 batch=%s error_type=%s",
@@ -832,5 +878,5 @@ class LocalReplyGenerator:
             if stream_reply is not None:
                 await stream_reply.interrupt()
             if completion is not None and completion.call_id:
-                self.gateway.ledger.discard(completion.call_id)
+                await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
             raise

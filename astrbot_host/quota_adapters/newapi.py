@@ -24,7 +24,10 @@ import aiohttp
 from companion_v2.model_gateway.quota import (
     QuotaSnapshot,
     QuotaStationSpec,
+    format_subscription_window_label,
     normalize_currency_symbol,
+    normalize_subscription_item,
+    normalize_subscription_window,
     redact_quota_text,
 )
 
@@ -527,6 +530,120 @@ def _parse_timestamp_iso(raw_ts: Any) -> tuple[float | None, str]:
     return None, ""
 
 
+@dataclass(frozen=True)
+class SubscriptionFetchResult:
+    """Structured outcome for optional GET /api/subscription/self probes.
+
+    ``status`` distinguishes authoritative responses (``"ok"`` including confirmed empty lists,
+    and ``"unsupported"`` for 404/405/501) from ``"transient_error"`` (timeouts, network resets,
+    HTTP 408/429/5xx, malformed non-JSON gateway pages) so callers never wipe cached subscriptions
+    on slow or flaky refreshes.
+    """
+
+    items: tuple[dict[str, Any], ...] = ()
+    status: str = "ok"  # "ok" | "unsupported" | "transient_error"
+    error: str = ""
+
+
+_TRANSIENT_SUBSCRIPTION_MSG_HINTS = (
+    "timeout",
+    "timed out",
+    "too many",
+    "rate limit",
+    "busy",
+    "temporarily",
+    "overloaded",
+    "unavailable",
+    "超时",
+    "繁忙",
+    "频繁",
+    "限流",
+)
+
+
+async def fetch_newapi_subscriptions_detailed(
+    root: str,
+    *,
+    token: str,
+    user_id: str = "",
+    user_id_header: str = "New-Api-User",
+    allow_http: bool = False,
+    proxy_url: str = "",
+    timeout_seconds: float = 8.0,
+    max_retries: int = 1,
+    session_factory: Any = None,
+) -> SubscriptionFetchResult:
+    """Read optional GET /api/subscription/self with bounded retry and transient-error classification."""
+    if not token:
+        return SubscriptionFetchResult(items=(), status="unsupported", error="")
+    headers = {"Authorization": f"Bearer {token}"}
+    if user_id:
+        headers[_safe_user_id_header(user_id_header)] = user_id
+
+    budget = max(1.0, float(timeout_seconds))
+    attempts = 1 + max(0, min(int(max_retries), 2))
+    last_error = ""
+
+    for attempt in range(attempts):
+        attempt_timeout = min(budget, 8.0) if attempt == 0 else max(1.0, min(budget * 0.5, 4.0))
+        if attempt > 0 and session_factory is None:
+            await asyncio.sleep(0.15)
+        try:
+            status, _h, payload, _p = await http_request_json(
+                "GET",
+                f"{root}/api/subscription/self",
+                headers=headers,
+                allow_http=allow_http,
+                proxy_url=proxy_url,
+                timeout_seconds=attempt_timeout,
+                secrets=(token,),
+                session_factory=session_factory,
+            )
+        except QuotaHttpError as exc:
+            if exc.code in ("timeout", "network_error"):
+                last_error = "订阅接口请求超时" if exc.code == "timeout" else "订阅接口网络波动"
+                continue
+            return SubscriptionFetchResult(items=(), status="unsupported", error="")
+
+        if status in (404, 405, 501):
+            return SubscriptionFetchResult(items=(), status="unsupported", error="")
+        if status in (408, 429) or (500 <= status <= 599):
+            last_error = f"订阅接口暂时不可用 (HTTP {status})"
+            continue
+        if status != 200:
+            return SubscriptionFetchResult(items=(), status="unsupported", error="")
+        if not isinstance(payload, dict):
+            last_error = "订阅接口响应格式异常"
+            continue
+        if payload.get("success") is not True:
+            msg_lower = str(payload.get("message") or payload.get("error") or "").strip().lower()
+            if any(hint in msg_lower for hint in _TRANSIENT_SUBSCRIPTION_MSG_HINTS):
+                last_error = "订阅接口暂时繁忙"
+                continue
+            return SubscriptionFetchResult(items=(), status="unsupported", error="")
+
+        data = payload.get("data")
+        raw_items: list[Any] = []
+        if isinstance(data, list):
+            raw_items = data
+        elif isinstance(data, dict):
+            for key in ("subscriptions", "items", "list", "active_subscriptions"):
+                if isinstance(data.get(key), list):
+                    raw_items = data[key]
+                    break
+        return SubscriptionFetchResult(
+            items=tuple(item for item in raw_items if isinstance(item, dict)),
+            status="ok",
+            error="",
+        )
+
+    return SubscriptionFetchResult(
+        items=(),
+        status="transient_error",
+        error=last_error or "订阅接口暂时不可用",
+    )
+
+
 async def fetch_newapi_subscriptions(
     root: str,
     *,
@@ -535,40 +652,474 @@ async def fetch_newapi_subscriptions(
     user_id_header: str = "New-Api-User",
     allow_http: bool = False,
     proxy_url: str = "",
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float = 8.0,
     session_factory: Any = None,
 ) -> list[dict[str, Any]]:
-    """Read optional GET /api/subscription/self; silently returns [] when unsupported (e.g. 404)."""
-    if not token:
-        return []
-    headers = {"Authorization": f"Bearer {token}"}
+    """Read optional GET /api/subscription/self; returns [] when unsupported or transiently unavailable."""
+    res = await fetch_newapi_subscriptions_detailed(
+        root,
+        token=token,
+        user_id=user_id,
+        user_id_header=user_id_header,
+        allow_http=allow_http,
+        proxy_url=proxy_url,
+        timeout_seconds=timeout_seconds,
+        session_factory=session_factory,
+    )
+    return list(res.items)
+
+
+_SUBSCRIPTION_INACTIVE_STATES = frozenset(
+    {"expired", "cancelled", "canceled", "inactive", "disabled", "revoked", "0", "false"}
+)
+_NAMED_RESET_PERIODS: dict[str, tuple[str, int | None, int | None]] = {
+    "daily": ("每日额度", 86_400, 1),
+    "day": ("每日额度", 86_400, 1),
+    "1d": ("每日额度", 86_400, 1),
+    "weekly": ("每7天额度", 604_800, 7),
+    "week": ("每7天额度", 604_800, 7),
+    "7d": ("每7天额度", 604_800, 7),
+    "monthly": ("月额度", 2_592_000, 30),
+    "month": ("月额度", 2_592_000, 30),
+    "30d": ("月额度", 2_592_000, 30),
+    "hourly": ("每小时额度", 3_600, None),
+    "hour": ("每小时额度", 3_600, None),
+    "1h": ("每小时额度", 3_600, None),
+}
+
+
+def _normalize_plan_id(raw_id: Any) -> str:
+    if raw_id is None or isinstance(raw_id, bool):
+        return ""
+    if isinstance(raw_id, (int, float)):
+        if not math.isfinite(raw_id) or raw_id <= 0:
+            return ""
+        return str(int(raw_id)) if float(raw_id).is_integer() else str(raw_id)
+    text = str(raw_id).strip()
+    if not text or text == "0":
+        return ""
+    return text
+
+
+async def fetch_newapi_subscription_plans(
+    root: str,
+    *,
+    token: str = "",
+    user_id: str = "",
+    user_id_header: str = "New-Api-User",
+    allow_http: bool = False,
+    proxy_url: str = "",
+    timeout_seconds: float = 4.0,
+    session_factory: Any = None,
+) -> dict[str, str]:
+    """Read optional GET /api/subscription/plans catalog to map ``plan_id`` -> real plan title."""
+    headers: dict[str, str] = {}
+    secrets: tuple[str, ...] = ()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        secrets = (token,)
     if user_id:
         headers[_safe_user_id_header(user_id_header)] = user_id
     try:
         status, _h, payload, _p = await http_request_json(
             "GET",
-            f"{root}/api/subscription/self",
-            headers=headers,
+            f"{root}/api/subscription/plans",
+            headers=headers or None,
             allow_http=allow_http,
             proxy_url=proxy_url,
-            timeout_seconds=min(timeout_seconds, 5.0),
-            secrets=(token,),
+            timeout_seconds=min(timeout_seconds, 4.0),
+            secrets=secrets,
             session_factory=session_factory,
         )
     except QuotaHttpError:
-        return []
+        return {}
     if status != 200 or not isinstance(payload, dict) or payload.get("success") is not True:
-        return []
+        return {}
+
     data = payload.get("data")
-    raw_items: list[Any] = []
+    raw_entries: list[Any] = []
     if isinstance(data, list):
-        raw_items = data
+        raw_entries = data
     elif isinstance(data, dict):
-        for key in ("subscriptions", "items", "list", "active_subscriptions"):
+        for key in ("plans", "items", "list"):
             if isinstance(data.get(key), list):
-                raw_items = data[key]
+                raw_entries = data[key]
                 break
-    return [item for item in raw_items if isinstance(item, dict)]
+
+    titles: dict[str, str] = {}
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        plan_obj = entry.get("plan") if isinstance(entry.get("plan"), dict) else entry
+        pid = _normalize_plan_id(plan_obj.get("id") if plan_obj.get("id") is not None else entry.get("id"))
+        if not pid:
+            continue
+        title = str(
+            plan_obj.get("title")
+            or plan_obj.get("name")
+            or plan_obj.get("display_name")
+            or entry.get("title")
+            or entry.get("name")
+            or ""
+        ).strip()[:80]
+        if title:
+            titles[pid] = title
+    return titles
+
+
+def _extract_inline_subscription_name(item: dict[str, Any], sub_obj: dict[str, Any], plan_obj: dict[str, Any]) -> str:
+    for candidate in (
+        plan_obj.get("title"),
+        plan_obj.get("name"),
+        plan_obj.get("display_name"),
+        item.get("plan_title"),
+        item.get("plan_name"),
+        item.get("display_name"),
+        item.get("title"),
+        item.get("name"),
+        sub_obj.get("plan_title"),
+        sub_obj.get("plan_name"),
+        sub_obj.get("display_name"),
+        sub_obj.get("title"),
+        sub_obj.get("name"),
+    ):
+        text = str(candidate or "").strip()
+        if text:
+            return text[:80]
+
+    tier = str(sub_obj.get("membership_tier_name") or item.get("membership_tier_name") or "").strip()
+    if tier:
+        src = str(sub_obj.get("source") or item.get("source") or "").strip().lower()
+        if src == "membership" and not tier.startswith("会员"):
+            return f"会员·{tier}"[:80]
+        return tier[:80]
+    return ""
+
+
+def _subscription_needs_plan_catalog(raw_items: list[dict[str, Any]], *, now_ts: float) -> bool:
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        sub_obj = item.get("subscription") if isinstance(item.get("subscription"), dict) else item
+        plan_obj = item.get("plan") if isinstance(item.get("plan"), dict) else {}
+        status_raw = sub_obj.get("status")
+        if status_raw is not None and str(status_raw).strip().lower() in _SUBSCRIPTION_INACTIVE_STATES:
+            continue
+        if sub_obj.get("is_active") is False or sub_obj.get("active") is False:
+            continue
+        end_ts, _ = _parse_timestamp_iso(
+            sub_obj.get("end_time") or sub_obj.get("expired_time") or sub_obj.get("expires_at")
+        )
+        if end_ts is not None and end_ts > 0 and end_ts < now_ts:
+            continue
+        if _extract_inline_subscription_name(item, sub_obj, plan_obj):
+            continue
+        pid = _normalize_plan_id(sub_obj.get("plan_id") if sub_obj.get("plan_id") is not None else item.get("plan_id"))
+        if pid:
+            return True
+    return False
+
+
+def _resolve_period_meta(
+    *,
+    period_seconds: float | None = None,
+    reset_period: object = "",
+    custom_seconds: float | None = None,
+    period_days: float | None = None,
+    explicit_label: object = "",
+) -> tuple[str, int | None, int | float | None]:
+    clean_label = str(explicit_label or "").strip()[:48]
+    if period_seconds is not None and period_seconds > 0:
+        sec = int(round(period_seconds))
+        days: int | float | None = None
+        if sec >= 86_400:
+            d = sec / 86_400.0
+            days = int(round(d)) if abs(d - round(d)) < 1e-6 else round(d, 2)
+        return (
+            clean_label or format_subscription_window_label(period_seconds=sec, period_days=days),
+            sec,
+            days,
+        )
+
+    period_key = str(reset_period or "").strip().lower()
+    if period_key in _NAMED_RESET_PERIODS:
+        lbl, sec, days = _NAMED_RESET_PERIODS[period_key]
+        return (clean_label or lbl, sec, days)
+
+    # Only read quota_reset_custom_seconds when quota_reset_period is "custom" or empty;
+    # named periods like "monthly" often carry a non-zero default stub (e.g. 86400).
+    if period_key in ("", "custom") and custom_seconds is not None and custom_seconds > 0:
+        sec = int(round(custom_seconds))
+        days = None
+        if sec >= 86_400:
+            d = sec / 86_400.0
+            days = int(round(d)) if abs(d - round(d)) < 1e-6 else round(d, 2)
+        return (
+            clean_label or format_subscription_window_label(period_seconds=sec, period_days=days),
+            sec,
+            days,
+        )
+
+    if period_days is not None and period_days > 0:
+        d_val = int(round(period_days)) if abs(period_days - round(period_days)) < 1e-6 else round(period_days, 2)
+        sec = int(round(period_days * 86_400))
+        return (
+            clean_label or format_subscription_window_label(period_seconds=sec, period_days=d_val),
+            sec,
+            d_val,
+        )
+
+    return (clean_label or format_subscription_window_label(period_key=period_key), None, None)
+
+
+def _extract_newapi_windows(
+    item: dict[str, Any],
+    sub_obj: dict[str, Any],
+    *,
+    per_unit: float,
+    display_type: str,
+    display_multiplier: float,
+    effective_fiat_pbu: float | None,
+) -> list[dict[str, Any]]:
+    """Extract rolling/periodic quota windows from NewAPI-family subscription payloads."""
+
+    def _build_window(
+        *,
+        raw_total: float | None,
+        raw_used: float | None,
+        raw_rem: float | None,
+        label: str,
+        period_seconds: int | None,
+        period_days: int | float | None,
+        reset_at: str,
+        explicit_exhausted: bool = False,
+    ) -> dict[str, Any] | None:
+        if raw_total is None and raw_rem is None:
+            return None
+        if raw_total is not None and raw_total <= 0 and (raw_rem is None or raw_rem <= 0):
+            return None
+        used_raw = raw_used
+        rem_raw = raw_rem
+        if used_raw is None and raw_total is not None and rem_raw is not None:
+            used_raw = max(0.0, raw_total - rem_raw)
+        if rem_raw is None and raw_total is not None:
+            rem_raw = max(0.0, raw_total - (used_raw or 0.0))
+        exhausted = bool(
+            explicit_exhausted
+            or (
+                raw_total is not None
+                and raw_total > 0
+                and ((rem_raw is not None and rem_raw <= 0) or (used_raw is not None and used_raw >= raw_total))
+            )
+        )
+        if exhausted and raw_total is not None and raw_total > 0:
+            rem_raw = 0.0
+
+        rem_disp = convert_newapi_quota(rem_raw, per_unit=per_unit, display_type=display_type, display_multiplier=display_multiplier)
+        used_disp = convert_newapi_quota(used_raw, per_unit=per_unit, display_type=display_type, display_multiplier=display_multiplier)
+        total_disp = convert_newapi_quota(raw_total, per_unit=per_unit, display_type=display_type, display_multiplier=display_multiplier)
+
+        fiat_rem = None
+        fiat_used = None
+        fiat_total = None
+        if display_type in ("CNY", "USD"):
+            fiat_rem = rem_disp
+            fiat_used = used_disp
+            fiat_total = total_disp
+        elif effective_fiat_pbu is not None and effective_fiat_pbu > 0 and per_unit > 0 and display_type != "TOKENS":
+            fiat_rem = max(0.0, (rem_raw / per_unit) * effective_fiat_pbu) if rem_raw is not None else None
+            fiat_used = max(0.0, (used_raw / per_unit) * effective_fiat_pbu) if used_raw is not None else None
+            fiat_total = max(0.0, (raw_total / per_unit) * effective_fiat_pbu) if raw_total is not None else None
+
+        return normalize_subscription_window({
+            "label": label,
+            "period_seconds": period_seconds,
+            "period_days": period_days,
+            "used": used_disp,
+            "total": total_disp,
+            "remaining": rem_disp,
+            "fiat_remaining": fiat_rem,
+            "fiat_used": fiat_used,
+            "fiat_total": fiat_total,
+            "reset_at": reset_at,
+            "exhausted": exhausted,
+        })
+
+    windows: list[dict[str, Any]] = []
+
+    # 1) Multi-window rolling limits array (e.g. `quota_limits` with `period_seconds`, `amount_total`, `amount_used`, `last_reset_time`)
+    raw_limits = sub_obj.get("quota_limits")
+    if not isinstance(raw_limits, list):
+        raw_limits = item.get("quota_limits")
+    if isinstance(raw_limits, list) and raw_limits:
+        _, sub_next_quota_reset = _parse_timestamp_iso(
+            sub_obj.get("next_quota_reset_time") or sub_obj.get("next_reset_time")
+        )
+        dict_limits = [entry for entry in raw_limits if isinstance(entry, dict)]
+        for entry in dict_limits:
+            w_total = None
+            for k in ("amount_total", "total_amount", "total_quota", "limit", "total"):
+                w_total = safe_number(entry.get(k))
+                if w_total is not None:
+                    break
+            w_used = None
+            for k in ("amount_used", "used_amount", "used_quota", "used"):
+                w_used = safe_number(entry.get(k))
+                if w_used is not None:
+                    break
+            w_rem = None
+            for k in ("amount_remaining", "remaining_quota", "remain_quota", "remaining"):
+                w_rem = safe_number(entry.get(k))
+                if w_rem is not None:
+                    break
+            p_sec = safe_number(entry.get("period_seconds") or entry.get("window_seconds") or entry.get("reset_seconds"))
+            p_days = safe_number(entry.get("period_days") or entry.get("window_days") or entry.get("cycle_days"))
+            lbl, sec_int, days_val = _resolve_period_meta(
+                period_seconds=p_sec,
+                reset_period=entry.get("period") or entry.get("reset_period") or "",
+                period_days=p_days,
+                explicit_label=entry.get("label") or entry.get("name") or entry.get("title") or "",
+            )
+            _, reset_iso = _parse_timestamp_iso(
+                entry.get("next_reset_time")
+                or entry.get("next_quota_reset_time")
+                or entry.get("reset_at")
+                or entry.get("reset_time")
+            )
+            if not reset_iso and len(dict_limits) == 1 and sub_next_quota_reset:
+                reset_iso = sub_next_quota_reset
+            if not reset_iso and sec_int:
+                last_ts, _ = _parse_timestamp_iso(entry.get("last_reset_time"))
+                if last_ts is not None and last_ts > 0:
+                    _, reset_iso = _parse_timestamp_iso(last_ts + sec_int)
+
+            built = _build_window(
+                raw_total=w_total,
+                raw_used=w_used,
+                raw_rem=w_rem,
+                label=lbl,
+                period_seconds=sec_int,
+                period_days=days_val,
+                reset_at=reset_iso,
+                explicit_exhausted=entry.get("exhausted") is True or entry.get("is_exhausted") is True,
+            )
+            if built is not None:
+                windows.append(built)
+
+    # 2) Single periodic window fields on subscription (e.g. `period_amount`, `period_used`, `quota_reset_period`, `next_reset_time`)
+    if not windows:
+        p_total = None
+        for k in ("period_amount", "period_quota", "period_limit", "cycle_quota", "window_quota"):
+            p_total = safe_number(sub_obj.get(k))
+            if p_total is not None:
+                break
+        if p_total is not None and p_total > 0:
+            p_used = None
+            for k in ("period_used", "period_used_amount", "cycle_used", "window_used"):
+                p_used = safe_number(sub_obj.get(k))
+                if p_used is not None:
+                    break
+            p_rem = None
+            for k in ("period_remaining", "period_remain", "window_remaining"):
+                p_rem = safe_number(sub_obj.get(k))
+                if p_rem is not None:
+                    break
+            if p_used is None and p_rem is None:
+                p_used = 0.0
+            reset_period_raw = (
+                sub_obj.get("quota_reset_period")
+                or sub_obj.get("reset_period")
+                or sub_obj.get("period_type")
+                or ""
+            )
+            custom_sec = safe_number(
+                sub_obj.get("quota_reset_custom_seconds")
+                or sub_obj.get("period_seconds")
+                or sub_obj.get("window_seconds")
+            )
+            p_days = safe_number(sub_obj.get("period_days") or sub_obj.get("window_days") or sub_obj.get("cycle_days"))
+            lbl, sec_int, days_val = _resolve_period_meta(
+                reset_period=reset_period_raw,
+                custom_seconds=custom_sec,
+                period_days=p_days,
+            )
+            _, reset_iso = _parse_timestamp_iso(
+                sub_obj.get("next_reset_time")
+                or sub_obj.get("next_quota_reset_time")
+                or sub_obj.get("period_reset_time")
+                or sub_obj.get("reset_at")
+            )
+            if not reset_iso and sec_int:
+                last_ts, _ = _parse_timestamp_iso(sub_obj.get("last_reset_time"))
+                if last_ts is not None and last_ts > 0:
+                    _, reset_iso = _parse_timestamp_iso(last_ts + sec_int)
+
+            built = _build_window(
+                raw_total=p_total,
+                raw_used=p_used,
+                raw_rem=p_rem,
+                label=lbl,
+                period_seconds=sec_int,
+                period_days=days_val,
+                reset_at=reset_iso,
+                explicit_exhausted=sub_obj.get("period_exhausted") is True,
+            )
+            if built is not None:
+                windows.append(built)
+
+    # 3) Generic derivative window arrays (`windows`, `usage_windows`, `sub_quotas`)
+    if not windows:
+        for list_key in ("windows", "usage_windows", "sub_quotas"):
+            raw_list = sub_obj.get(list_key)
+            if not isinstance(raw_list, list):
+                raw_list = item.get(list_key)
+            if not isinstance(raw_list, list) or not raw_list:
+                continue
+            for entry in raw_list:
+                if not isinstance(entry, dict):
+                    continue
+                w_total = None
+                for k in ("amount_total", "total_amount", "total_quota", "limit", "total"):
+                    w_total = safe_number(entry.get(k))
+                    if w_total is not None:
+                        break
+                w_used = None
+                for k in ("amount_used", "used_amount", "used_quota", "used"):
+                    w_used = safe_number(entry.get(k))
+                    if w_used is not None:
+                        break
+                w_rem = None
+                for k in ("amount_remaining", "remaining_quota", "remain_quota", "remaining"):
+                    w_rem = safe_number(entry.get(k))
+                    if w_rem is not None:
+                        break
+                p_sec = safe_number(entry.get("period_seconds") or entry.get("window_seconds"))
+                p_days = safe_number(entry.get("period_days") or entry.get("window_days") or entry.get("cycle_days"))
+                lbl, sec_int, days_val = _resolve_period_meta(
+                    period_seconds=p_sec,
+                    reset_period=entry.get("period") or entry.get("reset_period") or "",
+                    period_days=p_days,
+                    explicit_label=entry.get("label") or entry.get("name") or entry.get("title") or "",
+                )
+                _, reset_iso = _parse_timestamp_iso(
+                    entry.get("reset_at") or entry.get("next_reset_time") or entry.get("reset_time")
+                )
+                built = _build_window(
+                    raw_total=w_total,
+                    raw_used=w_used,
+                    raw_rem=w_rem,
+                    label=lbl,
+                    period_seconds=sec_int,
+                    period_days=days_val,
+                    reset_at=reset_iso,
+                    explicit_exhausted=entry.get("exhausted") is True or entry.get("is_exhausted") is True,
+                )
+                if built is not None:
+                    windows.append(built)
+            if windows:
+                break
+
+    return windows
 
 
 def _normalize_subscriptions(
@@ -581,16 +1132,17 @@ def _normalize_subscriptions(
     effective_fiat_pbu: float | None,
     symbol: str = "",
     inferred_fiat_currency: str = "",
+    plan_titles: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], ...]:
     normalized: list[dict[str, Any]] = []
-    inactive_states = frozenset({"expired", "cancelled", "canceled", "inactive", "disabled", "revoked", "0", "false"})
     fiat_cur = display_type if display_type in ("CNY", "USD") else inferred_fiat_currency
+    catalog = plan_titles or {}
     for item in raw_items:
         sub_obj = item.get("subscription") if isinstance(item.get("subscription"), dict) else item
         plan_obj = item.get("plan") if isinstance(item.get("plan"), dict) else {}
 
         status_raw = sub_obj.get("status")
-        if status_raw is not None and str(status_raw).strip().lower() in inactive_states:
+        if status_raw is not None and str(status_raw).strip().lower() in _SUBSCRIPTION_INACTIVE_STATES:
             continue
         if sub_obj.get("is_active") is False or sub_obj.get("active") is False:
             continue
@@ -620,19 +1172,36 @@ def _normalize_subscriptions(
             raw_rem = max(0.0, raw_total - (raw_used or 0.0))
         if raw_used is None and raw_total is not None and raw_rem is not None:
             raw_used = max(0.0, raw_total - raw_rem)
-        if raw_rem is None and raw_total is None:
-            continue
-        if raw_rem is not None and raw_rem <= 0 and (raw_total is None or raw_total > 0):
+
+        windows = _extract_newapi_windows(
+            item,
+            sub_obj,
+            per_unit=per_unit,
+            display_type=display_type,
+            display_multiplier=display_multiplier,
+            effective_fiat_pbu=effective_fiat_pbu,
+        )
+        if raw_rem is None and raw_total is None and not windows:
             continue
 
-        name = str(
-            plan_obj.get("title")
-            or plan_obj.get("name")
-            or sub_obj.get("plan_name")
-            or sub_obj.get("title")
-            or sub_obj.get("name")
-            or "订阅套餐"
-        ).strip()[:80]
+        total_exhausted = bool(
+            (raw_rem is not None and raw_rem <= 0 and (raw_total is None or raw_total > 0))
+            or (raw_total is not None and raw_total > 0 and raw_used is not None and raw_used >= raw_total)
+        )
+        if total_exhausted and raw_total is not None and raw_total > 0:
+            raw_rem = 0.0
+        window_exhausted = any(w["exhausted"] for w in windows)
+
+        inline_name = _extract_inline_subscription_name(item, sub_obj, plan_obj)
+        if inline_name:
+            name = inline_name
+        else:
+            pid = _normalize_plan_id(sub_obj.get("plan_id") if sub_obj.get("plan_id") is not None else item.get("plan_id"))
+            name = (
+                (catalog.get(pid) if pid else "")
+                or str(sub_obj.get("upgrade_group") or plan_obj.get("upgrade_group") or "").strip()[:80]
+                or "订阅套餐"
+            )
 
         rem_disp = convert_newapi_quota(raw_rem, per_unit=per_unit, display_type=display_type, display_multiplier=display_multiplier)
         used_disp = convert_newapi_quota(raw_used, per_unit=per_unit, display_type=display_type, display_multiplier=display_multiplier)
@@ -655,23 +1224,35 @@ def _normalize_subscriptions(
             if (rem_disp is not None and total_disp is not None and total_disp > 0)
             else None
         )
+        explicit_status = "exhausted" if total_exhausted else ("window_exhausted" if window_exhausted else "")
 
-        normalized.append({
-            "name": name,
-            "remaining": round(rem_disp, 6) if rem_disp is not None else None,
-            "used": round(used_disp, 6) if used_disp is not None else None,
-            "total": round(total_disp, 6) if total_disp is not None else None,
-            "remaining_percent": pct,
-            "display_type": display_type,
-            "currency": display_type,
-            "symbol": symbol,
-            "fiat_remaining": round(fiat_rem, 6) if fiat_rem is not None else None,
-            "fiat_used": round(fiat_used, 6) if fiat_used is not None else None,
-            "fiat_total": round(fiat_total, 6) if fiat_total is not None else None,
-            "fiat_currency": fiat_cur,
-            "expires_at": end_iso,
-            "source": "newapi_subscription",
-        })
+        norm_item = normalize_subscription_item(
+            {
+                "name": name,
+                "remaining": round(rem_disp, 6) if rem_disp is not None else None,
+                "used": round(used_disp, 6) if used_disp is not None else None,
+                "total": round(total_disp, 6) if total_disp is not None else None,
+                "remaining_percent": pct,
+                "display_type": display_type,
+                "currency": display_type,
+                "symbol": symbol,
+                "fiat_remaining": round(fiat_rem, 6) if fiat_rem is not None else None,
+                "fiat_used": round(fiat_used, 6) if fiat_used is not None else None,
+                "fiat_total": round(fiat_total, 6) if fiat_total is not None else None,
+                "fiat_currency": fiat_cur,
+                "expires_at": end_iso,
+                "status": explicit_status,
+                "window_exhausted": window_exhausted,
+                "windows": windows,
+                "source": "newapi_subscription",
+            },
+            default_display_type=display_type,
+            default_symbol=symbol,
+            default_fiat_currency=fiat_cur,
+            default_source="newapi_subscription",
+        )
+        if norm_item is not None:
+            normalized.append(norm_item)
     return tuple(normalized[:12])
 
 
@@ -953,20 +1534,20 @@ def _common_newapi_advanced_fields() -> tuple[FieldSpec, ...]:
     return (
         FieldSpec(
             name="display_type",
-            label="显示币种（可选覆盖）",
+            label="底层币种类型覆写",
             kind="select",
             group="advanced",
             default="",
-            options=(("", "自动从站点读取"), ("CNY", "人民币 (CNY)"), ("USD", "美元 (USD)"), ("CREDIT", "积分 (CREDIT)"), ("TOKENS", "原始 Token")),
-            hint="留空自动读取 /api/status 返回的币种单位。",
+            options=(("", "自动从站点读取"), ("CNY", "人民币 (CNY)"), ("USD", "美元 (USD)"), ("CREDIT", "站内自定义单位 (CREDIT)"), ("TOKENS", "原始 Token")),
+            hint="正常站点请留空自动读取；强制覆盖币种类型会关闭自动汇率识别。",
         ),
         FieldSpec(
             name="quota_per_unit",
-            label="每单位额度换算（可选）",
+            label="底层额度除数（quota_per_unit）",
             kind="number",
             group="advanced",
             placeholder="留空自动读取（常见 500000）",
-            hint="为 0 或留空时自动取站点 quota_per_unit，取不到时默认 500000。",
+            hint="仅当站点 /api/status 返回的除数异常时手动覆写，正常留空即可。",
         ),
     )
 
@@ -1137,14 +1718,14 @@ class _BaseNewApiAdapter(QuotaAdapter):
             )
         )
         sub_task = asyncio.create_task(
-            fetch_newapi_subscriptions(
+            fetch_newapi_subscriptions_detailed(
                 active_root,
                 token=token,
                 user_id=user_id,
                 user_id_header=user_id_header,
                 allow_http=ctx.allow_http,
                 proxy_url=ctx.proxy_url,
-                timeout_seconds=min(ctx.timeout_seconds, 5.0),
+                timeout_seconds=ctx.timeout_seconds,
                 session_factory=ctx.session_factory,
             )
         )
@@ -1169,7 +1750,7 @@ class _BaseNewApiAdapter(QuotaAdapter):
         (
             (user_data, bal_err),
             (last_at, last_model, last_cost, last_raw_quota, last_err),
-            raw_subs,
+            sub_res,
             topup_info,
         ) = await asyncio.gather(
             balance_task,
@@ -1280,15 +1861,32 @@ class _BaseNewApiAdapter(QuotaAdapter):
         now_dt = ctx.now()
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_ts = now_dt.timestamp()
+        raw_subs = list(sub_res.items)
+        subscriptions_stale = sub_res.status == "transient_error"
+        subscriptions_error = sub_res.error if subscriptions_stale else ""
+        plan_titles: dict[str, str] = {}
+        if raw_subs and _subscription_needs_plan_catalog(raw_subs, now_ts=now_ts):
+            plan_titles = await fetch_newapi_subscription_plans(
+                active_root,
+                token=token,
+                user_id=user_id,
+                user_id_header=user_id_header,
+                allow_http=ctx.allow_http,
+                proxy_url=ctx.proxy_url,
+                timeout_seconds=min(ctx.timeout_seconds, 6.0),
+                session_factory=ctx.session_factory,
+            )
         subscriptions = _normalize_subscriptions(
             raw_subs,
-            now_ts=now_dt.timestamp(),
+            now_ts=now_ts,
             per_unit=per_unit,
             display_type=display_type,
             display_multiplier=display_multiplier,
             effective_fiat_pbu=effective_fiat_pbu,
             symbol=symbol,
             inferred_fiat_currency=inferred_fiat_cur,
+            plan_titles=plan_titles,
         )
 
         account_name = str(user_data.get("display_name") or user_data.get("username") or "").strip()
@@ -1318,6 +1916,8 @@ class _BaseNewApiAdapter(QuotaAdapter):
             fiat_total=fiat_total,
             fiat_last_used_cost=round(fiat_last_cost, 6) if fiat_last_cost is not None else None,
             subscriptions=subscriptions,
+            subscriptions_stale=subscriptions_stale,
+            subscriptions_error=subscriptions_error,
             server_address=server_address,
             account_name=account_name,
             group_name=group_name,

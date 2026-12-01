@@ -49,7 +49,7 @@ async def bound(owner, event, wrapper):
 
 
 class RealityAudioCommandTool(FunctionTool):
-    def __init__(self, owner, event, command):
+    def __init__(self, owner, event, command=None):
         super().__init__(name="pc_reality_audio_command",
             description="执行本轮本人发来的现实触及命令或授权确认，内容以收到的原消息为准；返回实际结果。",
             parameters={"type": "object", "properties": {}, "additionalProperties": False})
@@ -57,6 +57,10 @@ class RealityAudioCommandTool(FunctionTool):
 
     async def call(self, context, **kwargs):
         _contexts, _original, user_id = await bound(self.owner, self.event, context)
+        command = self.command if self.command is not None else private_command(self.event)
+        if command is None:
+            raise TaskError("reality_audio_command_required",
+                            "Reality audio command requires an explicit private command or consent confirmation")
         cached = self.event.get_extra("companion_v2_reality_audio_command_result")
         if cached is not None:
             return cached
@@ -64,12 +68,12 @@ class RealityAudioCommandTool(FunctionTool):
         async with runtime._data_lock:
             user = runtime._user(user_id)
             user["umo"] = str(self.event.unified_msg_origin)
-            if self.command == "__confirm__":
+            if command == "__confirm__":
                 reply = runtime.extension_api.apply_pending_confirmation(user_id, sender_text(self.event))
                 reply = reply or "请先发送“陪伴 现实触及 授权”阅读本次设备能力的风险说明，再确认。"
                 play = False
             else:
-                reply, play = runtime.extension_api.audio_command(user_id, self.command,
+                reply, play = runtime.extension_api.audio_command(user_id, command,
                     umo=str(self.event.unified_msg_origin))
             result = encode({"text": reply, "test_scheduled": bool(play)})
             self.event.set_extra("companion_v2_reality_audio_command_result", result)

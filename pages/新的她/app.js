@@ -93,13 +93,30 @@
     if (className) el.className = className;
     return el;
   };
-  let bridge, root = fresh(), options = {models: [], personas: [], persona_summaries: {}}, loaded = false, disposed = false;
+  const DEFAULT_LIMITS = {
+    provider_id: 200,
+    source_persona_id: 200,
+    source_text: 65536,
+    confirmed: 16000,
+    draft: 65536,
+    lorebook: 20000,
+    input: 8000,
+  };
+  let bridge, root = fresh(), options = {models: [], personas: [], persona_summaries: {}, limits: {...DEFAULT_LIMITS}}, loaded = false, disposed = false;
   let working = false, nextBefore = null, pollTimer, loadingDrafts = false, polling = false;
   let pendingPersonaId = "", entryMode = "", pickerFilter = "", autoPreloading = false;
   let sourceExpandedOverride = null;
   const session = () => root.sessions[root.activeMode];
   const doc = () => session().document;
   const generating = () => Object.values(root.sessions).some(s => s.pending);
+  const limitOf = key => {
+    const val = options?.limits?.[key];
+    return Number.isInteger(val) && val > 0 ? val : DEFAULT_LIMITS[key];
+  };
+  const charCount = value => Array.from(String(value || "")).length;
+  const formatLimitCount = (used, max) => used > max
+    ? `${used.toLocaleString("zh-CN")} / ${max.toLocaleString("zh-CN")} 字 · 超出 ${(used - max).toLocaleString("zh-CN")} 字`
+    : `${used.toLocaleString("zh-CN")} / ${max.toLocaleString("zh-CN")} 字`;
   const errorText = error => errors[error?.code] || errors[error?.message]
     || "这次操作没有完成，当前编辑内容仍保留，请稍后重试。";
 
@@ -107,9 +124,11 @@
     const base = newDocument(mode);
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     base.stage = STAGES.includes(raw.stage) ? raw.stage : "positioning";
-    for (const [key, max] of [["provider_id", 200], ["source_persona_id", 200], ["source_text", 30000],
-      ["confirmed", 16000], ["draft", 65536], ["lorebook", 20000], ["input", 8000]]) {
-      base[key] = typeof raw[key] === "string" ? raw[key].slice(0, max) : "";
+    for (const key of ["provider_id", "source_persona_id"]) {
+      base[key] = typeof raw[key] === "string" ? raw[key].slice(0, DEFAULT_LIMITS[key]) : "";
+    }
+    for (const key of ["source_text", "confirmed", "draft", "lorebook", "input"]) {
+      base[key] = typeof raw[key] === "string" ? raw[key] : "";
     }
     if (Array.isArray(raw.messages)) {
       base.messages = raw.messages.filter(m => m && typeof m === "object"
@@ -178,10 +197,46 @@
       notice("页面内的进度暂未同步，请先保存草稿，再切换其他页面。", true);
     });
   }
+  function overLimitField(d) {
+    const checks = [
+      ["source_text", "起点人设文本", d.mode === "optimize"],
+      ["draft", "人设稿正文", true],
+      ["confirmed", "已确认的设定", true],
+      ["lorebook", "单独保留的背景", true],
+      ["input", "当前输入内容", true],
+    ];
+    for (const [key, label, active] of checks) {
+      if (!active) continue;
+      const used = charCount(d[key]), max = limitOf(key);
+      if (used > max) return {key, label, used, max};
+    }
+    return null;
+  }
+  function paintFieldCounter(countId, inputId, hintId, value, max, label) {
+    const used = charCount(value), over = used > max, near = !over && used >= Math.floor(max * 0.85);
+    const countEl = $(countId), inputEl = $(inputId), hintEl = $(hintId);
+    if (countEl) {
+      countEl.textContent = formatLimitCount(used, max);
+      countEl.classList.toggle("is-near-limit", near);
+      countEl.classList.toggle("is-over-limit", over);
+    }
+    if (inputEl) inputEl.setAttribute("aria-invalid", over ? "true" : "false");
+    if (hintEl) {
+      hintEl.hidden = !over;
+      hintEl.textContent = over
+        ? `${label}已超出 ${max.toLocaleString("zh-CN")} 字上限（当前 ${used.toLocaleString("zh-CN")} 字，超出 ${(used - max).toLocaleString("zh-CN")} 字）。内容已完整保留，请精简后再发送或保存。`
+        : "";
+    }
+    return over;
+  }
   function controls() {
     const d = doc(), ownBusy = !!session().pending, anyBusy = generating();
     const modelAvailable = options.models.some(m => m.id === d.provider_id);
-    $("send-turn").disabled = !loaded || anyBusy || working || !modelAvailable;
+    const sourceOver = paintFieldCounter("source-count", "source-text", "source-limit-hint", d.source_text, limitOf("source_text"), "起点人设文本");
+    const draftOver = paintFieldCounter("draft-count", "draft-text", "draft-limit-hint", d.draft, limitOf("draft"), "人设稿正文");
+    const limitIssue = overLimitField(d);
+    const blockedByLimit = Boolean(limitIssue);
+    $("send-turn").disabled = !loaded || anyBusy || working || !modelAvailable || blockedByLimit;
     $("send-turn").textContent = ownBusy ? "正在共创…" : d.input.trim() ? "发送想法" : d.messages.length ? "继续共创" : "开始共创";
     $("stop-turn").hidden = !ownBusy;
     $("retry-turn").hidden = !session().retry || anyBusy;
@@ -191,21 +246,20 @@
     });
     $("choose-persona").disabled ||= anyBusy || !!root.pendingSave;
     if ($("quick-reset")) $("quick-reset").disabled ||= anyBusy || !!root.pendingSave;
-    ["generate-draft", "tryout"].forEach(id => $(id).disabled = !loaded || anyBusy || working || !modelAvailable);
+    ["generate-draft", "tryout"].forEach(id => $(id).disabled = !loaded || anyBusy || working || !modelAvailable || blockedByLimit);
     $("tryout").disabled ||= !d.draft.trim();
     $("generate-draft").textContent = d.draft.trim() ? "重新整理成稿" : "整理成稿";
     const hasContent = hasDocumentContent(d);
-    $("save-draft").disabled = !loaded || !!root.pendingSave || anyBusy || working || !hasContent;
+    $("save-draft").disabled = !loaded || !!root.pendingSave || anyBusy || working || !hasContent || blockedByLimit;
     $("retry-save").hidden = !root.retrySave;
     $("retry-save").disabled = !!root.pendingSave || anyBusy || working;
     $("compare").disabled = root.activeMode !== "optimize" || !d.source_text;
     $("copy-draft").disabled = !d.draft;
     $("copy-lorebook").disabled = !d.lorebook;
     if ($("send-to-workshop")) $("send-to-workshop").disabled = !(d.draft.trim() || d.source_text.trim());
-    $("source-count").textContent = Array.from(d.source_text).length.toLocaleString("zh-CN") + " 字";
-    $("draft-count").textContent = Array.from(d.draft).length.toLocaleString("zh-CN") + " 字";
     document.querySelectorAll("[data-stage]").forEach(el => el.disabled = ownBusy);
-    document.querySelectorAll("#suggestions button").forEach(el => el.disabled = anyBusy || working || !modelAvailable);
+    document.querySelectorAll("#suggestions button").forEach(el => el.disabled = anyBusy || working || !modelAvailable || blockedByLimit);
+    void sourceOver; void draftOver;
   }
   function isSourceExpanded(d) {
     if (sourceExpandedOverride !== null) return sourceExpandedOverride;
@@ -489,7 +543,7 @@
       const next = await api("GET", "designer/options", {});
       if (disposed || seq !== optionsSeq) return;
       if (!Array.isArray(next.models) || !Array.isArray(next.personas)) throw new Error("persona_designer_response_invalid");
-      options = Object.assign({persona_summaries: {}}, next);
+      options = Object.assign({persona_summaries: {}, limits: {...DEFAULT_LIMITS}}, next);
       loaded = true;
       const modelAutoPicked = ensureDefaultModelSelected();
       const selectedPersona = doc().source_persona_id || options.default_persona_id || options.personas[0]?.id || "";
@@ -517,13 +571,20 @@
   function validReply(value) {
     return value && typeof value.reply === "string" && value.reply.trim() && value.reply.length <= 16000
       && ["confirmed", "draft", "lorebook"].every(key => typeof value[key] === "string")
-      && value.confirmed.length <= 16000 && value.draft.length <= 65536 && value.lorebook.length <= 20000
+      && value.confirmed.length <= limitOf("confirmed") && value.draft.length <= limitOf("draft")
+      && value.lorebook.length <= limitOf("lorebook")
       && STAGES.includes(value.stage) && Array.isArray(value.options) && value.options.length <= 3
       && value.options.every(value => typeof value === "string" && value.length <= 300);
   }
   async function sendTurn(action, text, retry) {
     if (generating() || working) return;
     const current = session(), d = doc();
+    const limitIssue = overLimitField(d);
+    if (limitIssue) {
+      if (limitIssue.key === "source_text") { sourceExpandedOverride = true; render(); }
+      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再继续。`, true);
+      return;
+    }
     if (!options.models.some(m => m.id === d.provider_id)) { $("model-dialog").showModal(); return; }
     if (d.mode === "optimize" && !d.source_text.trim()) {
       sourceExpandedOverride = true;
@@ -602,6 +663,11 @@
     catch (error) { notice(errorText(error), true); }
   }
   function openSave() {
+    const limitIssue = overLimitField(doc());
+    if (limitIssue) {
+      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再保存草稿。`, true);
+      return;
+    }
     $("draft-title").value = LABELS[root.activeMode] + " · " + new Date().toLocaleString("zh-CN", {hour12: false});
     $("save-dialog").showModal();
   }

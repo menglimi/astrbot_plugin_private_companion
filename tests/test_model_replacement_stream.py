@@ -46,7 +46,8 @@ class NativeReplacementStreamTests(StreamingFixture, unittest.IsolatedAsyncioTes
             providers=(self.native_model.local_provider(), backup_model.local_provider()),
             sender=self.native_sender.local_sender(),
             budget=BudgetPolicy(*(Amount(10**8, 10**9) for _ in range(5))),
-            policy=ConversationPolicy(0, 0, 180, 0), segmentation=SegmentationPolicy(enabled=True)))
+            policy=ConversationPolicy(0, 0, 180, 0),
+            segmentation=SegmentationPolicy(enabled=True, llm_controlled=True)))
         return host, backup
 
     def sent_texts(self):
@@ -64,7 +65,7 @@ class NativeReplacementStreamTests(StreamingFixture, unittest.IsolatedAsyncioTes
         async def respond(payload):
             if not any(message["role"] == "tool" for message in payload["messages"]):
                 return [chunk(tools=[dict(index=0, id="read", type="function",
-                    function=dict(name=tool_alias("memo.list"), arguments="{}"))]),
+                    function=dict(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))]),
                     chunk(finish="tool_calls"), chunk(usage=USAGE)]
             pieces = text_chunks(final_text(f"甲。\n{LLM_SEGMENT_MARKER}\n乙。"))
             return pieces[:-2] + [pause] + pieces[-2:]
@@ -78,7 +79,7 @@ class NativeReplacementStreamTests(StreamingFixture, unittest.IsolatedAsyncioTes
         self.assertEqual(app.runtime.read_all("SELECT * FROM conversation_parts WHERE batch_id = ?", (batch,)), ())
         release.set()
         self.assertEqual((await self.done(app, batch))["state"], "complete")
-        self.assertEqual(self.sent_texts(), ["甲。\n", "乙。"])
+        self.assertEqual(self.sent_texts(), ["甲。", "乙。"])
         self.assertEqual([call["model"] for call in backup.client.state.calls], ["creative", "creative"])
         self.assertTrue(all(call["stream"] for call in backup.client.state.calls))
         self.assertEqual(primary_calls := self.native.provider.client.state.calls, [])

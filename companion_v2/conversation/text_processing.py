@@ -19,6 +19,20 @@ REGEX_SECONDS = 0.05
 _PROTOCOL_LT = VOICE_PROTOCOL_LT
 _PROTOCOL_GT = VOICE_PROTOCOL_GT
 REACTION_EXPRESSION_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*reaction[\s._-]*expression"
+CLOSING_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*closing"
+BOUNDARY_FLAG_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*(?:boundary|harassment)[\s._-]*flag"
+_CLOSING_PROTOCOL_TAG = re.compile(
+    rf"(?is){_PROTOCOL_LT}\s*/?\s*{CLOSING_TAG_NAME}\b[^>]*?/?\s*{_PROTOCOL_GT}"
+    rf"(?:\s*{_PROTOCOL_LT}\s*/\s*{CLOSING_TAG_NAME}\s*{_PROTOCOL_GT})?"
+)
+_BOUNDARY_FLAG_BLOCK = re.compile(
+    rf"(?is){_PROTOCOL_LT}\s*{BOUNDARY_FLAG_TAG_NAME}\b(?P<attrs>[^>]*?)(?P<self_close>/?)\s*{_PROTOCOL_GT}"
+    rf"(?:(?P<body>.*?){_PROTOCOL_LT}\s*/\s*{BOUNDARY_FLAG_TAG_NAME}\s*{_PROTOCOL_GT})?"
+)
+_BOUNDARY_FLAG_STRAY = re.compile(
+    rf"(?is){_PROTOCOL_LT}\s*/?\s*{BOUNDARY_FLAG_TAG_NAME}\b[^>]*?{_PROTOCOL_GT}"
+)
+_REASON_ATTR = re.compile(r"""(?:^|\s)reason\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))""", re.I)
 _LITERALS = re.compile(
     r"(?P<url>(?:https?://|www\.)[^\s<>。！？，]+)"
     r"|<(?P<tag>image|img|video|audio|voice|record|file)\b[^>]*>.*?</(?P=tag)\s*>"
@@ -634,6 +648,60 @@ def unwrap_text_emit_calls(text):
     return visible
 
 
+def has_closing_tag(text):
+    """Return True when prose outside markdown code carries a model-authored <pc_closing/> tag."""
+    if type(text) is not str or not text:
+        return False
+    masked, _restore = _mask_control_code_spans(text)
+    return _CLOSING_PROTOCOL_TAG.search(masked) is not None
+
+
+def strip_closing_protocol(text):
+    """Strip invisible <pc_closing/> tags outside markdown code spans."""
+    if type(text) is not str or not text:
+        return text
+    masked, restore = _mask_control_code_spans(text)
+    if _CLOSING_PROTOCOL_TAG.search(masked) is None:
+        return text
+    cleaned = _CLOSING_PROTOCOL_TAG.sub("", masked)
+    return _restore_control_code_spans(cleaned, restore)
+
+
+def extract_boundary_flag(text):
+    """Extract and remove an optional invisible <pc_boundary_flag reason="..."/> tag.
+
+    Returns ``(clean_text, flag_or_none)`` where ``flag`` is ``{"reason": str}``
+    (redacted and bounded to 120 chars). Code spans are preserved verbatim.
+    """
+    if type(text) is not str or not text:
+        return text, None
+    masked, restore = _mask_control_code_spans(text)
+    match = _BOUNDARY_FLAG_BLOCK.search(masked)
+    if match is None:
+        if _BOUNDARY_FLAG_STRAY.search(masked) is None:
+            return text, None
+        cleaned = _BOUNDARY_FLAG_STRAY.sub("", masked)
+        return _restore_control_code_spans(cleaned, restore), None
+    attrs = match.group("attrs") or ""
+    body = match.group("body") or ""
+    raw_reason = ""
+    attr_match = _REASON_ATTR.search(attrs)
+    if attr_match is not None:
+        raw_reason = attr_match.group(1) or attr_match.group(2) or attr_match.group(3) or ""
+    elif body.strip():
+        raw_reason = body.strip()
+    from companion_v2.sources.privacy import redact_text
+    reason = " ".join(redact_text(str(raw_reason)).split())[:120]
+    cleaned = _BOUNDARY_FLAG_STRAY.sub("", _BOUNDARY_FLAG_BLOCK.sub("", masked))
+    return _restore_control_code_spans(cleaned, restore), {"reason": reason}
+
+
+def strip_boundary_flag_protocol(text):
+    """Remove invisible <pc_boundary_flag .../> tags outside markdown code spans."""
+    clean, _ = extract_boundary_flag(text)
+    return clean
+
+
 def strip_internal_expression_protocol(text):
     """Remove internal control blocks and unparsed tool-call syntax."""
     if type(text) is str and "end" in text:
@@ -647,7 +715,8 @@ def strip_internal_expression_protocol(text):
         text = _BARE_DRAFT_BLOCK.sub(
             lambda match: match[0] if any(start < match.end() and match.start() < end
                                         for start, end in literals) else "", text)
-    return strip_tool_call_protocol(strip_paired_control_blocks(unwrap_text_emit_calls(text)))
+    cleaned = strip_tool_call_protocol(strip_paired_control_blocks(unwrap_text_emit_calls(text)))
+    return strip_boundary_flag_protocol(strip_closing_protocol(cleaned))
 
 
 def _partial_protocol_match(pattern, text):

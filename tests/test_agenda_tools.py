@@ -293,5 +293,5 @@ class AgendaToolSchemaTests(unittest.TestCase):
     def test_reminder_instruction_forbids_memo_substitution(self):
         from companion_v2.conversation.tool_loop import TOOL_INSTRUCTION
 
-        self.assertIn("reminder.create", TOOL_INSTRUCTION)
-        self.assertIn("memo.create", TOOL_INSTRUCTION)
+        self.assertIn("agenda.reminder(action=create", TOOL_INSTRUCTION)
+        self.assertIn("agenda.memo(action=create)", TOOL_INSTRUCTION)
