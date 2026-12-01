@@ -431,6 +431,10 @@ async def apply_deferred_core_t2i(event: Any, part: Any) -> Any:
             image = Image.fromURL(f"{intent['callback_api_base']}/api/file/{token}")
         else:
             image = Image.fromFileSystem(url)
+        try:
+            object.__setattr__(image, "_companion_v2_t2i_card", True)
+        except Exception:
+            pass
     except asyncio.CancelledError:
         raise
     except Exception as error:
