@@ -56,7 +56,7 @@ async def terminate(self):
 
 ## 实验接口：记录 B 站分 P 观看
 
-`await extension_api.react(watch_notes, video_meta)` 由 B 站扩展在看完整个分 P 后调用。这个接口仍在试用，暂不在版本兼容承诺范围内。
+`await extension_api.react(watch_notes, video_meta)` 由 B 站扩展在看完整个分 P 后调用。观看笔记上限为 65,536 个字符，标题合并空白后最多保留 200 个字符，缺失时使用 BV 号。这个接口仍在试用，暂不在版本兼容承诺范围内。
 
 `watch_notes` 是第三方视频的客观观看笔记。`video_meta` 包含 BV 号 `bvid`、从 1 开始的分 P 号 `page`、标题 `title`、作者 `uploader` 和 `uploader_mid`、以秒计的 `duration`、标签列表 `tags`、视频页 `url` 和来源 `source`（`browse` 或 `chat`）。
 

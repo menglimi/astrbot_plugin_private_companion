@@ -116,7 +116,7 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(watch["reflection"], VERDICT["reaction"])
         receipt = RoleReceiptReader(self.app.life_context).read(self.context, "activity",
             watch["activity_id"] + ":completed", self.clock.now())
-        self.assertIn("观看后的主观感想：" + VERDICT["reaction"], receipt.text)
+        self.assertIn("观看后的主观感想（不作为用户事实）：" + VERDICT["reaction"], receipt.text)
         self.assertNotIn("进度说明", receipt.text)
         candidates = self.app.life_context.candidates(self.context, self.clock.now())
         material = next(item for variant in candidates.variants for item in variant
@@ -148,6 +148,15 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(isinstance(result, TaskError) for result in outcomes), outcomes)
         self.chat.assert_awaited_once()
 
+    async def test_watch_notes_limit_and_normalized_title(self):
+        with self.assertRaises(TaskError):
+            await self.api.react("x" * 65537, META, unified_msg_origin=ORIGIN)
+        self.chat.assert_not_awaited()
+        for page, title, expected in ((1, " a \n" * 150, ("a " * 100).strip()), (2, None, META["bvid"])):
+            await self.api.react(NOTES, {**META, "page": page, "title": title}, unified_msg_origin=ORIGIN)
+            watches = self.app.role_life.activities_for_role(self.life_manager.owner)
+            self.assertIn(f"看完了《{expected}》第 {page} P", [watch.description for watch in watches])
+
     async def test_unsuccessful_reaction_can_be_retried_and_only_true_authorizes_an_action(self):
         self.chat.side_effect = [NS(completion_text='{"reaction": "  ", "like": true}'),
                                  NS(completion_text='{"reaction": "更喜欢收尾。", "like": "true", "follow": 1}')]
@@ -158,6 +167,8 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_or_timed_out_model_response_leaves_watch_unrecorded(self):
         cases = (
+            (NS(completion_text='{"result":{"reaction":"OK","like":true}'), "video_watch_reaction_invalid"),
+            (NS(completion_text="[]"), "video_watch_reaction_invalid"),
             (NS(completion_text="plain text"), "video_watch_reaction_invalid"),
             (NS(role="tool", completion_text=json.dumps(VERDICT)), "video_watch_reaction_invalid"),
             (NS(tools_call_name=["tool"], completion_text=json.dumps(VERDICT)), "video_watch_reaction_invalid"),

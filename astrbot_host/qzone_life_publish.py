@@ -517,6 +517,9 @@ class QzoneLifePublisher:
                 }
                 if activity.reading is not None and activity.reading.reflection:
                     entry["reflection"] = activity.reading.reflection
+                elif activity.work is not None and activity.work.kind == "video_watch":
+                    entry.pop("checkpoint")
+                    entry["reflection"] = activity.subjective_reflection
                 items.append(entry)
             return tuple(items)
         except Exception:  # noqa: BLE001 - optional life context

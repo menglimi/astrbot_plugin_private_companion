@@ -71,6 +71,8 @@ class RoleActivityJournalMaterialProducer:
                 extent = ("本次提供的原文" if receipt.covers_source else
                           f"原文第 {receipt.start_offset + 1} 至 {receipt.end_offset} 个字符的片段")
                 detail = f"已完成一次阅读，实际读过{extent}；只证明该范围已读，不推断整本书读完或已经理解。"
+            elif activity.work is not None and activity.work.kind == "video_watch":
+                detail = activity.description
             if not detail:
                 continue
             kind = (MaterialKind.PLAN if activity.state in

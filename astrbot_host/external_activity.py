@@ -11,13 +11,14 @@ from companion_v2.adapters.astrbot.activity_providers import (
 )
 from companion_v2.capabilities.memory_push import MemoryPushRecord, PUSH_PERSONA_LIFE, push_memory, push_memory_id
 from companion_v2.execution.models import TaskError, digest, encode, encode_prompt
-from companion_v2.persona_craft.json_extract import extract_json_object
+from companion_v2.adapters.astrbot.model_wire import strict_json, unwrap_code_fence
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind
 from companion_v2.role_work.models import RoleActivity, RoleActivityState, VideoWatchActivity
 from companion_v2.role_work.work_models import RoleWorkSpec
 
 
 MAX_INPUT_CHARS = 8192
+MAX_WATCH_NOTES_CHARS = 65536
 MAX_SUMMARY_CHARS = 4000
 MAX_ITEMS = 20
 
@@ -104,9 +105,12 @@ class ExternalActivityHost:
         meta = _bounded_inputs(video_meta)
         bvid, page = meta.get("bvid"), meta.get("page")
         if (not isinstance(bvid, str) or not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid)
-                or type(page) is not int or page < 1 or not isinstance(meta.get("title", ""), str)
-                or not isinstance(watch_notes, str) or not watch_notes.strip()):
+                or type(page) is not int or page < 1
+                or (meta.get("title") is not None and not isinstance(meta["title"], str))
+                or not isinstance(watch_notes, str) or len(watch_notes) > MAX_WATCH_NOTES_CHARS
+                or not watch_notes.strip()):
             raise TaskError("video_watch_invalid", "provide Watch Notes, a BV ID and a positive part number")
+        meta = {**meta, "title": " ".join((meta.get("title") or "").split())[:200].rstrip() or bvid}
         if meta.get("source") == "chat":
             if not isinstance(unified_msg_origin, str) or not unified_msg_origin:
                 raise TaskError("video_watch_origin_unavailable", "a chat Watch requires its original private window")
@@ -180,8 +184,10 @@ class ExternalActivityHost:
         if getattr(response, "role", "assistant") != "assistant" or getattr(response, "tools_call_name", ()):
             raise TaskError("video_watch_reaction_invalid", "a Watch requires a text reaction from the role")
         try:
-            raw = extract_json_object(getattr(response, "completion_text", response))
-        except ValueError as error:
+            raw = strict_json(unwrap_code_fence(getattr(response, "completion_text", response)))
+            if not isinstance(raw, dict):
+                raise ValueError("expected a top-level object")
+        except (TypeError, ValueError, RecursionError) as error:
             raise TaskError("video_watch_reaction_invalid", "the role did not return a reaction object") from error
         reaction = raw.get("reaction")
         if not isinstance(reaction, str) or not 0 < len(reaction.strip()) <= MAX_SUMMARY_CHARS:
