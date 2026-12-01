@@ -499,3 +499,62 @@ test("衣柜默认隐藏已撤回衣物，点击切换按钮后单独分组展�
   fixture.node.click("[data-im-toggle-withdrawn-wardrobe]");
   assert.doesNotMatch(fixture.node.innerHTML, /旧版校服/);
 });
+
+test("参考图库展示可读尺寸并点击放大调用统一列表灯箱", async () => {
+  let capturedList = null;
+  let capturedIndex = -1;
+  const refs = [
+    {
+      asset_id: "asset-v1", label: "居家开衫", roles: ["identity", "outfit"], state: "active",
+      mime_type: "image/png", size_bytes: 229376, width: 1024, height: 1536, revision: 1,
+      thumbnail: "data:image/jpeg;base64,ZmFrZTE=",
+      usage: {base_identity: true, outfit_category: "home", outfit_lock: "reference", preferred_scene: "", scenes: ["客厅"], times: ["夜晚"], excluded_scenes: [], excluded_times: []},
+    },
+    {
+      asset_id: "asset-v2", label: "冬日风衣", roles: ["outfit"], state: "active",
+      mime_type: "image/jpeg", size_bytes: 153600, width: 1024, height: 1536, revision: 1,
+      thumbnail: "data:image/jpeg;base64,ZmFrZTI=",
+    },
+  ];
+  const bridge = {
+    apiGet(pathname) {
+      if (pathname.endsWith("/album")) return Promise.resolve(ok({items: [], next_cursor: null}));
+      if (pathname.endsWith("/daily-outfit/photo")) return Promise.resolve(ok(emptyOutfit));
+      return Promise.resolve(ok(inventory({enabled: true, references: refs})));
+    },
+    apiPost: () => Promise.resolve(ok({})),
+  };
+  const context = {
+    window: {
+      CompanionProduct: {
+        scopeKey: () => "scope-a",
+        role: () => ({image_material_api: "image-materials"}),
+        relative: value => value,
+        bridgeNow: () => bridge,
+      },
+      CompanionOutputPage: {
+        openLightboxList(items, startIndex) { capturedList = items; capturedIndex = startIndex; return true; },
+      },
+      crypto: {randomUUID: () => "uuid-ref-lb"},
+    },
+    console, AbortController, setTimeout, clearTimeout, Promise, Math, Date, Error,
+    Object, String, Array, Set, JSON, Number,
+  };
+  vm.runInNewContext(SOURCE, context, {filename: "image-materials-page.js"});
+  const node = makeNode();
+  context.window.CompanionImageMaterialsPage.mount(node);
+  await tick();
+
+  assert.match(node.innerHTML, /PNG · 1024 × 1536 · 224 KB/);
+  assert.doesNotMatch(node.innerHTML, /229376 B/);
+  assert.match(node.innerHTML, /data-im-open-ref="asset-v1"/);
+
+  node.click("[data-im-open-ref]", {imOpenRef: "asset-v2"});
+  assert.equal(capturedIndex, 1);
+  assert.equal(capturedList.length, 2);
+  assert.equal(capturedList[1]._kind, "reference");
+  assert.equal(capturedList[1]._imageEndpoint, "image-materials/references/image");
+  assert.equal(capturedList[1]._imageQueryParam, "asset_id");
+  assert.equal(capturedList[1]._queryId, "asset-v2");
+  assert.equal(typeof capturedList[1]._onEdit, "function");
+});

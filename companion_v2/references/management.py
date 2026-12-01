@@ -77,7 +77,9 @@ ALBUM_THUMBNAIL_MEMORY_CAP = 512
 ALBUM_THUMBNAIL_DISK_CAP = 1024
 ALBUM_THUMBNAIL_DIRNAME = "album-thumbnails"
 THUMBNAIL_BYTES = 160 * 1024
-REFERENCE_THUMBNAIL_BYTES = 64 * 1024
+REFERENCE_THUMBNAIL_BYTES = 96 * 1024
+REFERENCE_THUMBNAIL_SIZE = 360
+REFERENCE_THUMBNAIL_QUALITY = 76
 THUMBNAIL_CACHE_MAX_ENTRIES = 256
 UPLOAD_MAX_BYTES = 12 * 1024 * 1024
 IMAGE_ROLES = tuple(role.value for role in ReferenceRole)
@@ -307,6 +309,31 @@ def _clear_album_thumbnail_memory_cache() -> None:
 
 _THUMBNAIL_CACHE_LOCK = Lock()
 _THUMBNAIL_CACHE: OrderedDict[tuple[bytes, int, int, int, str | None], str] = OrderedDict()
+_DIMENSION_CACHE: OrderedDict[bytes, tuple[int, int]] = OrderedDict()
+
+
+def _image_dimensions(payload: bytes) -> tuple[int | None, int | None]:
+    """Return EXIF-oriented (width, height) for an image payload, LRU-cached by SHA-256."""
+    digest_bytes = sha256(payload).digest()
+    with _THUMBNAIL_CACHE_LOCK:
+        cached = _DIMENSION_CACHE.get(digest_bytes)
+        if cached is not None:
+            _DIMENSION_CACHE.move_to_end(digest_bytes)
+            return cached
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(payload)) as source:
+                oriented = ImageOps.exif_transpose(source)
+                width, height = int(oriented.width), int(oriented.height)
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning, OSError, ValueError):
+        return (None, None)
+    with _THUMBNAIL_CACHE_LOCK:
+        _DIMENSION_CACHE[digest_bytes] = (width, height)
+        _DIMENSION_CACHE.move_to_end(digest_bytes)
+        while len(_DIMENSION_CACHE) > THUMBNAIL_CACHE_MAX_ENTRIES:
+            _DIMENSION_CACHE.popitem(last=False)
+    return (width, height)
 
 
 def _cached_thumbnail(
@@ -437,6 +464,10 @@ class ReferenceMaterialManagement:
             if asset.state is ReferenceState.ACTIVE:
                 payload = self.repository.get_payload(owner, asset.asset_id)
                 if payload is not None:
+                    width, height = _image_dimensions(payload)
+                    if width is not None and height is not None:
+                        view["width"] = width
+                        view["height"] = height
                     try:
                         view["thumbnail"] = self._thumbnail(payload, byte_limit=REFERENCE_THUMBNAIL_BYTES)
                     except TaskError as error:
@@ -465,16 +496,29 @@ class ReferenceMaterialManagement:
         }
 
     @staticmethod
-    def _thumbnail(payload, *, byte_limit, size=256):
-        return _cached_thumbnail(
-            payload,
-            size=size,
-            quality=68,
-            byte_limit=byte_limit,
-            alpha_bg="#f3f4f4",
-            error_code="reference_thumbnail_invalid",
-            error_message="a reference preview exceeds its image budget",
-        )
+    def _thumbnail(payload, *, byte_limit, size=REFERENCE_THUMBNAIL_SIZE):
+        try:
+            return _cached_thumbnail(
+                payload,
+                size=size,
+                quality=REFERENCE_THUMBNAIL_QUALITY,
+                byte_limit=byte_limit,
+                alpha_bg="#f3f4f4",
+                error_code="reference_thumbnail_invalid",
+                error_message="a reference preview exceeds its image budget",
+            )
+        except TaskError as error:
+            if error.code != "reference_thumbnail_invalid" or size <= 256:
+                raise
+            return _cached_thumbnail(
+                payload,
+                size=256,
+                quality=68,
+                byte_limit=byte_limit,
+                alpha_bg="#f3f4f4",
+                error_code="reference_thumbnail_invalid",
+                error_message="a reference preview exceeds its image budget",
+            )
 
     @staticmethod
     def _validate_upload(payload, declared_mime):
@@ -1026,6 +1070,43 @@ class ReferenceMaterialManagement:
         if isinstance(generation_prompt, dict):
             response["generation_prompt"] = generation_prompt
         return response
+
+    def reference_image(self, operator, context, *, at, asset_id):
+        """Read one full-resolution role-owned reference image for the Lightbox viewer."""
+        owner = self._admit(operator, context, at)
+        if type(asset_id) is not str or not 1 <= len(asset_id) <= 180:
+            raise TaskError("reference_asset_missing", "select one active reference image from this role")
+        asset = self.repository.get(owner, asset_id)
+        if asset is None or asset.state is not ReferenceState.ACTIVE:
+            raise TaskError("reference_asset_missing", "the selected reference image is unavailable")
+        payload = self.repository.get_payload(owner, asset.asset_id)
+        if not isinstance(payload, bytes) or not payload or len(payload) > MAX_ASSET_BYTES:
+            raise TaskError("reference_asset_missing", "the selected reference image is unavailable")
+        mime_type = self._resolve_album_mime_type(payload, asset.mime_type)
+        width, height = _image_dimensions(payload)
+        ext = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }.get(mime_type, ".png")
+        safe_label = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", (asset.label or "").strip()).strip(" .")[:80]
+        filename = f"{safe_label or asset.asset_id}{ext}"
+        return {
+            "asset_id": asset.asset_id,
+            "label": asset.label,
+            "filename": filename,
+            "mime_type": mime_type,
+            "width": width,
+            "height": height,
+            "size_bytes": len(payload),
+            "roles": self.repository.roles_of(owner, asset.asset_id),
+            "usage": self.repository.usage_of(owner, asset.asset_id),
+            "revision": asset.revision,
+            "created_at": asset.created_at.isoformat() if asset.created_at else None,
+            "updated_at": asset.updated_at.isoformat() if asset.updated_at else None,
+            "data_url": f"data:{mime_type};base64," + base64.b64encode(payload).decode("ascii"),
+        }
 
     @staticmethod
     def _operation_key(value):

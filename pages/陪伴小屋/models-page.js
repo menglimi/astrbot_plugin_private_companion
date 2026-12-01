@@ -2953,9 +2953,12 @@ window.CompanionModelsPage = (() => {
     const diag = (item.state === "unsupported"
       ? [["已加载", item.loaded], ["队列可用", false]]
       : [["已加载", item.loaded], ["声明一致", item.current], ["已注册", item.registered]])
-      .map(([label, ok]) => `<span class="model-diag ${ok ? "ok" : "no"}><i>${ok ? "✓" : "—"}</i>${label}</span>`).join("");
+      .map(([label, ok]) => `<span class="model-diag ${ok ? "ok" : "no"}"><i>${ok ? "✓" : "—"}</i>${label}</span>`).join("");
+    const unsupportedText = action === "image.mask_edit" && item.diagnostic_code === "native_image_operation_unavailable"
+      ? "当前生图模型队列未提供此操作（目前支持 SD WebUI、已配蒙版工作流的 ComfyUI，或支持 mask 的 OpenAI 改图模型；暂不需要时可关闭右侧开关）"
+      : imageDiagnostic(item.diagnostic_code);
     const route = !enabled ? "V2 不会调用此动作" : item.state === "ready" ? "可调用 · 每次调用前校验授权"
-      : item.state === "unsupported" ? imageDiagnostic(item.diagnostic_code)
+      : item.state === "unsupported" ? unsupportedText
       : item.loaded ? `声明与注册不一致 · ${imageDiagnostic(item.diagnostic_code)}`
       : `扩展未加载 · ${imageDiagnostic(item.diagnostic_code)}`;
     return `<li class="model-pv${enabled && item.state === "ready" ? " main" : ""}${enabled ? "" : " off"}"><span class="ix">${index + 1}</span><span class="nm"><strong>${esc(IMAGE_LABELS[action])}</strong><small>${esc(action)} · ${esc(item.owner || "尚无扩展提供")}${item.provider_id ? " · " + esc(item.provider_id) : ""}</small><span class="caps"><span class="model-tag ${enabled && item.state === "ready" ? "g" : enabled ? "a" : "n"}">${esc(stateLabel)}${changed ? " · 待保存" : ""}</span>${diag}</span><small class="rt">${esc(route)}</small></span><span class="mt"><label class="model-switch"><input type="checkbox" data-img-toggle="${esc(action)}"${enabled ? " checked" : ""}${i.loading || i.busy ? " disabled" : ""} aria-label="启用${esc(IMAGE_LABELS[action])}"><i></i></label><button type="button" class="button small" data-img-test="${esc(action)}"${i.testing ? " disabled" : ""}>${i.testing === action ? "检查中…" : "检查注册"}</button></span></li>`;
@@ -3132,20 +3135,102 @@ window.CompanionModelsPage = (() => {
   function semanticBanner() {
     return `<div class="model-note cfg"><span>向量嵌入、候选重排和视觉分析不在任务路由里，而在「学习与反思 → 语义目录」统一配置；列表为空时先在 AstrBot 模型服务中加载对应模型。</span><button type="button" class="button small" data-go="manage" data-manage="learning" data-manage-subtab="semantic">打开向量模型配置</button></div>`;
   }
+  function layaDotState(s, badges) {
+    const layaBadge = badges?.laya && typeof badges.laya === "object" ? badges.laya : null;
+    if (s.laya.data) {
+      if (!s.laya.data.enabled) return "";
+      const recentEvents = Array.isArray(s.laya.logs) ? s.laya.logs.slice(0, 3) : [];
+      const allRecentFailed = recentEvents.length >= 2 && recentEvents.every(ev => ev && (ev.ok === false || ev.error || ev.status === "failed" || ev.status === "error"));
+      const badgeUnhealthy = layaBadge ? (layaBadge.healthy === false || layaBadge.status === "degraded") : badges?.laya_healthy === false;
+      const unhealthy = s.laya.data.healthy === false
+        || Boolean(s.laya.data.recent_error)
+        || (s.laya.test && s.laya.test.ok === false)
+        || allRecentFailed
+        || (badgeUnhealthy && !s.laya.test?.ok);
+      return unhealthy
+        ? { label: "Laya 决策已开启，但近期连接异常", tone: "warn" }
+        : { label: "Laya 决策已开启（运行正常）", tone: "ok" };
+    }
+    if (layaBadge) {
+      if (!layaBadge.enabled || layaBadge.status === "off") return "";
+      const unhealthy = layaBadge.healthy === false || layaBadge.status === "degraded";
+      return unhealthy
+        ? { label: layaBadge.label || "Laya 决策已开启，但近期连接异常", tone: "warn" }
+        : { label: layaBadge.label || "Laya 决策已开启（运行正常）", tone: "ok" };
+    }
+    if (badges?.laya_enabled === true) {
+      return badges.laya_healthy === false
+        ? { label: "Laya 决策已开启，但近期连接异常", tone: "warn" }
+        : { label: "Laya 决策已开启（运行正常）", tone: "ok" };
+    }
+    return "";
+  }
+  function badgeCount(nested, flatVal) {
+    if (typeof nested === "number") return nested;
+    if (nested && typeof nested === "object") {
+      if (typeof nested.count === "number") return nested.count;
+      if (typeof nested.providers === "number") return nested.providers;
+      if (typeof nested.actions === "number") return nested.actions;
+      if (typeof nested.ready === "number") return nested.ready;
+    }
+    return typeof flatVal === "number" ? flatVal : "";
+  }
+  function statusDotBadge(nested, flatBool, okLabel, warnLabel) {
+    if (nested && typeof nested === "object") {
+      if (nested.status === "off" || (nested.enabled === false && nested.bound !== true)) return "";
+      if (nested.healthy === false || nested.status === "degraded") {
+        return { kind: "dot", label: nested.label || warnLabel, tone: "warn" };
+      }
+      if (nested.enabled === true || nested.bound === true || nested.status === "ok") {
+        return { kind: "dot", label: nested.label || okLabel, tone: "ok" };
+      }
+      return "";
+    }
+    if (nested === true || flatBool === true) {
+      return { kind: "dot", label: okLabel, tone: "ok" };
+    }
+    return "";
+  }
+  function countOrStatusBadge(nested, flatCount, okLabel, warnLabel) {
+    const count = badgeCount(nested, flatCount);
+    if (count !== "") return count;
+    return statusDotBadge(nested, false, okLabel, warnLabel);
+  }
   function tabBar(s) {
+    const badges = s.status?.tab_badges && typeof s.status.tab_badges === "object" ? s.status.tab_badges : null;
+    const voiceBadge = s.voice.data
+      ? s.voice.data.providers.length
+      : countOrStatusBadge(badges?.voice, badges?.voice_providers, "语音模型已就绪", "语音模型近期异常");
+    const imageBadge = s.image.data
+      ? s.image.data.actions.length
+      : countOrStatusBadge(badges?.image, badges?.image_actions, "生图模型已就绪", "生图模型暂不可用");
+    const searchBadge = s.search?.data
+      ? (s.search.data.deepseek_provider_id ? { kind: "dot", label: "已绑定", tone: "ok" } : "")
+      : statusDotBadge(badges?.search, badges?.search_bound, "已绑定", "搜索 Provider 不可用");
+    const layaBadge = layaDotState(s, badges);
     const primaryTabs = [
       ["fn", "功能模型", ICONS.fn, snapshot(s).length, false],
-      ["voice", "语音模型", ICONS.voice, s.voice.data ? s.voice.data.providers.length : "", false],
-      ["image", "生图模型", ICONS.image, s.image.data ? s.image.data.actions.length : "", false],
-      ["search", "搜索服务", ICONS.search, s.search?.data?.deepseek_provider_id ? "已绑定" : "", true],
-      ["laya", "Laya 决策", ICONS.decision, s.laya.data ? (s.laya.data.enabled ? "启用" : "") : "", true],
+      ["voice", "语音模型", ICONS.voice, voiceBadge, false],
+      ["image", "生图模型", ICONS.image, imageBadge, false],
+      ["search", "搜索服务", ICONS.search, searchBadge, true],
+      ["laya", "Laya 决策", ICONS.decision, layaBadge, true],
     ];
     const opsTabs = [
       ["pricing", "计价与汇率", ICONS.pricing, pricingWorkbench()?.tabBadge?.(s.pricing) || "", false],
       ["quota", "额度看板", ICONS.quota, quotaWorkbench()?.tabBadge?.(s.quota) || "", false],
     ];
-    const renderTab = ([id, label, ic, count, isDot]) =>
-      `<button type="button" role="tab" data-model-tab="${id}" aria-selected="${s.tab === id}" class="${s.tab === id ? "on" : ""}">${icon(ic)}<span>${label}</span>${count !== "" ? (isDot ? `<span class="c-dot" title="${esc(count)}" aria-label="${esc(count)}"></span>` : `<span class="c">${esc(count)}</span>`) : ""}</button>`;
+    const renderTab = ([id, label, ic, count, isDot]) => {
+      let badgeHtml = "";
+      const asDot = Boolean(count) && (isDot || (typeof count === "object" && count.kind === "dot"));
+      if (asDot) {
+        const dotLabel = typeof count === "object" ? count.label : count;
+        const dotTone = typeof count === "object" && count.tone === "warn" ? " is-warn" : "";
+        badgeHtml = `<span class="c-dot${dotTone}" title="${esc(dotLabel)}" aria-label="${esc(dotLabel)}"></span>`;
+      } else if (!isDot && count !== "" && count != null) {
+        badgeHtml = `<span class="c">${esc(count)}</span>`;
+      }
+      return `<button type="button" role="tab" data-model-tab="${id}" aria-selected="${s.tab === id}" class="${s.tab === id ? "on" : ""}">${icon(ic)}<span>${label}</span>${badgeHtml}</button>`;
+    };
     return `<div class="model-tabs-wrap" data-model-tabs-wrap><div class="model-tabs" role="tablist" aria-label="模型配置分类"><div class="model-tabs-group is-primary">${primaryTabs.map(renderTab).join("")}</div><div class="model-tabs-group is-ops">${opsTabs.map(renderTab).join("")}</div></div></div>`;
   }
   function syncModelTabsOverflow() {

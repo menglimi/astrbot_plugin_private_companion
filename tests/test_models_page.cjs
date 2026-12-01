@@ -3732,4 +3732,108 @@ test('models-page.css pins narrow-screen routing row edit button to top-right an
   assert.match(css, /\.model-collapse-shell\s*\{[^}]*grid-template-rows:\s*0fr/);
   assert.match(css, /\.model-adv-shell\s*\{[^}]*grid-template-rows:\s*0fr/);
   assert.match(css, /\.model-adv\.is-open:not\(\.is-animating\)\s*>\s*\.model-adv-shell\s*>\s*\.model-adv-inner[^}]*overflow:\s*visible/);
+  assert.match(css, /\.model-tabs\s+\.c-dot\.is-warn\s*\{[^}]*var\(--t-warn\)/);
+});
+
+test('imageActionRow closes class attribute quote on model-diag badges and explains mask_edit clearly', async () => {
+  const h = harness();
+  const node = h.root();
+  h.page.mount(node);
+  h.requests[0].resolve(status());
+  await flush();
+  node.click('[data-model-tab]', {modelTab: 'image'});
+  const imgReq = h.requests.find(r => r.method === 'GET' && r.route.endsWith('/image'));
+  const imgCfgReq = h.requests.find(r => r.method === 'GET' && r.route.endsWith('/image/config'));
+  if (imgCfgReq) imgCfgReq.resolve({});
+  imgReq.resolve({
+    actions: [
+      {action: 'image.generate', enabled: true, owner: 'image-plugin', provider_id: 'native-image', loaded: true, current: true, registered: true, state: 'ready'},
+      {action: 'image.edit', enabled: true, owner: 'image-plugin', provider_id: 'native-image', loaded: true, current: true, registered: true, state: 'ready'},
+      {action: 'image.mask_edit', enabled: true, owner: 'image-plugin', provider_id: 'native-image', loaded: true, current: false, registered: false, state: 'unsupported', diagnostic_code: 'native_image_operation_unavailable'},
+    ],
+    enabled: {'image.generate': true, 'image.edit': true, 'image.mask_edit': true},
+    authorization: 'checked_for_each_invocation',
+    module: {state: 'running'},
+  });
+  await flush();
+  node.click('[data-img-view]', {imgView: 'edit'});
+  assert.match(node.innerHTML, /<span class="model-diag ok"><i>✓<\/i>已加载<\/span>/);
+  assert.match(node.innerHTML, /<span class="model-diag no"><i>—<\/i>队列可用<\/span>/);
+  assert.doesNotMatch(node.innerHTML, /class="model-diag (?:ok|no)>/);
+  assert.match(node.innerHTML, /SD WebUI/);
+  h.page.unmount();
+});
+
+test('tabBar renders eager tab_badges immediately and distinguishes healthy vs unhealthy Laya dot', async () => {
+  const h = harness();
+  const node = h.root();
+  h.page.mount(node);
+  const data = status();
+  data.tab_badges = {
+    voice_providers: 3,
+    image_actions: 2,
+    search_bound: true,
+    laya_enabled: true,
+    laya_healthy: true,
+  };
+  h.requests[0].resolve(data);
+  await flush();
+  assert.match(node.innerHTML, /data-model-tab="voice"[\s\S]*?<span class="c">3<\/span>/);
+  assert.match(node.innerHTML, /data-model-tab="image"[\s\S]*?<span class="c">2<\/span>/);
+  assert.match(node.innerHTML, /data-model-tab="search"[\s\S]*?<span class="c-dot" title="已绑定"/);
+  assert.match(node.innerHTML, /data-model-tab="laya"[\s\S]*?<span class="c-dot" title="Laya 决策已开启（运行正常）"/);
+  h.page.unmount();
+
+  const h2 = harness();
+  const node2 = h2.root();
+  h2.page.mount(node2);
+  const statusWarn = status();
+  statusWarn.tab_badges = {
+    voice_providers: 0,
+    image_actions: 3,
+    search_bound: false,
+    laya_enabled: true,
+    laya_healthy: false,
+  };
+  h2.requests[0].resolve(statusWarn);
+  await flush();
+  assert.match(node2.innerHTML, /data-model-tab="laya"[\s\S]*?<span class="c-dot is-warn" title="Laya 决策已开启，但近期连接异常"/);
+  h2.page.unmount();
+
+  const h3 = harness();
+  const node3 = h3.root();
+  h3.page.mount(node3);
+  const nestedStatus = status();
+  nestedStatus.tab_badges = {
+    voice: { count: 4 },
+    image: { count: 3 },
+    search: { bound: true },
+    laya: { enabled: true, healthy: false, status: 'degraded', label: 'Laya 决策近期异常（2 次）', error_count: 2 },
+  };
+  h3.requests[0].resolve(nestedStatus);
+  await flush();
+  assert.match(node3.innerHTML, /data-model-tab="voice"[\s\S]*?<span class="c">4<\/span>/);
+  assert.match(node3.innerHTML, /data-model-tab="image"[\s\S]*?<span class="c">3<\/span>/);
+  assert.match(node3.innerHTML, /data-model-tab="search"[\s\S]*?<span class="c-dot" title="已绑定"/);
+  assert.match(node3.innerHTML, /data-model-tab="laya"[\s\S]*?<span class="c-dot is-warn" title="Laya 决策近期异常（2 次）"/);
+  h3.page.unmount();
+
+  // Exact backend contract: {enabled, healthy, status: "ok"|"degraded"|"off", label, error_count} on all 4 tabs
+  const h4 = harness();
+  const node4 = h4.root();
+  h4.page.mount(node4);
+  const contractStatus = status();
+  contractStatus.tab_badges = {
+    voice: { enabled: true, healthy: true, status: 'ok', label: '语音模型已启用（2 个提供方）', error_count: 0 },
+    image: { enabled: true, healthy: false, status: 'degraded', label: '生图后端近期异常', error_count: 1 },
+    search: { enabled: true, healthy: false, status: 'degraded', label: 'Provider 不可用', error_count: 1 },
+    laya: { enabled: false, healthy: true, status: 'off', label: '未启用', error_count: 0 },
+  };
+  h4.requests[0].resolve(contractStatus);
+  await flush();
+  assert.match(node4.innerHTML, /data-model-tab="voice"[\s\S]*?<span class="c-dot" title="语音模型已启用（2 个提供方）"/);
+  assert.match(node4.innerHTML, /data-model-tab="image"[\s\S]*?<span class="c-dot is-warn" title="生图后端近期异常"/);
+  assert.match(node4.innerHTML, /data-model-tab="search"[\s\S]*?<span class="c-dot is-warn" title="Provider 不可用"/);
+  assert.doesNotMatch(node4.innerHTML, /data-model-tab="laya"[\s\S]*?c-dot/);
+  h4.page.unmount();
 });

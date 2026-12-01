@@ -50,7 +50,7 @@ window.CompanionOutputPage=(()=>{
   let promptCaptures=null,promptCaptureDetail=null,promptCaptureBusy=false,promptCaptureError="",promptCaptureNotice="",promptCaptureSeq=0;
   const formatClock=(date=new Date())=>`${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}:${String(date.getSeconds()).padStart(2,"0")}`;
   let albumSources=[],albumItems=[],albumCursor=null,albumTotal=null,albumLoaded=false,albumLoading=false,albumBatchLoading=false,albumBatchStep=0,albumBatchTotal=0,albumError="",albumSelected=-1,albumSelectedId="",albumSelectedIds=new Set(),albumNotice="",albumBusy="";
-  let albumPageSize=24,albumFilter="all",albumOrigin="all",albumOriginScope="",albumKnownGroupScopes=new Set(),albumAutoLoad=true,albumObserver=null,albumAutoLoader=null,albumZoomed=false,albumCopyFeedback="",albumCopyTimer=null,albumStandaloneItem=null;
+  let albumPageSize=24,albumFilter="all",albumOrigin="all",albumOriginScope="",albumKnownGroupScopes=new Set(),albumAutoLoad=true,albumObserver=null,albumAutoLoader=null,albumZoomed=false,albumCopyFeedback="",albumCopyTimer=null,externalLightboxItems=[];
   const fullImageCache=new Map(),fullImagePending=new Map(),albumFullError=new Map();
   let albumReferenceOpen=false,albumReferenceImageId="",albumReferenceLabel="",albumReferenceRoles=new Set(["identity"]),albumReferenceError="";
   let naiStatus=null;
@@ -353,7 +353,10 @@ window.CompanionOutputPage=(()=>{
     return host;
   }
   function currentLightboxItem(){
-    if(albumStandaloneItem&&(!albumSelectedId||albumStandaloneItem.image_id===albumSelectedId))return albumStandaloneItem;
+    if(externalLightboxItems.length){
+      if(!albumSelectedId)return externalLightboxItems[0]||null;
+      return externalLightboxItems.find(candidate=>candidate.image_id===albumSelectedId)||externalLightboxItems[0]||null;
+    }
     if(!albumSelectedId)return null;
     const visible=filteredAlbumItems();
     return visible.find(candidate=>candidate.image_id===albumSelectedId)
@@ -536,12 +539,15 @@ window.CompanionOutputPage=(()=>{
       if(cached)return cached;
     }
     if(fullImagePending.has(item.image_id))return fullImagePending.get(item.image_id);
-    const id=ticket,imageId=item.image_id,endpoint=item._albumEndpoint;
+    const id=ticket,imageId=item.image_id;
+    const endpoint=item._imageEndpoint||(item._albumEndpoint?item._albumEndpoint+"/image":"");
+    const queryParam=item._imageQueryParam||"image_id";
+    const queryValue=item._queryId||imageId;
     if(!endpoint)return null;
     albumFullError.delete(imageId);
     const task=(async()=>{
       try{
-        const data=await product().request("GET",endpoint+"/image",{image_id:imageId},{timeoutMs:45000});
+        const data=await product().request("GET",endpoint,{[queryParam]:queryValue},{timeoutMs:45000});
         if(!live(id))return null;
         if(typeof data?.data_url!=="string"||!data.data_url.startsWith("data:")){
           throw new Error("原图返回格式不完整");
@@ -549,6 +555,10 @@ window.CompanionOutputPage=(()=>{
         const viewer=dataUrlToViewerUrl(data.data_url,data.mime_type||item.mime_type);
         return putCachedFullImage(imageId,{
           image_id:imageId,
+          asset_id:data.asset_id||item.asset_id||"",
+          label:data.label||item.label||"",
+          roles:Array.isArray(data.roles)?data.roles:(Array.isArray(item.roles)?item.roles:[]),
+          usage:data.usage||item.usage||null,
           filename:data.filename||item.filename||fallbackAlbumFilename(item),
           mime_type:data.mime_type||item.mime_type||"",
           width:data.width??item.width,
@@ -612,7 +622,7 @@ window.CompanionOutputPage=(()=>{
       downloadDataUrl(entry.url,entry.filename||item.filename||fallbackAlbumFilename(item));
       return;
     }
-    if(!item._albumEndpoint&&item.thumbnail){
+    if(!item._albumEndpoint&&!item._imageEndpoint&&item.thumbnail){
       downloadDataUrl(item.thumbnail,item.filename||fallbackAlbumFilename(item));
     }
   }
@@ -629,7 +639,7 @@ window.CompanionOutputPage=(()=>{
   }
   function closeAlbumLightbox(){
     if(albumLightboxCloseTimer)return;
-    albumStandaloneItem=null;albumSelectedId="";albumSelected=-1;albumZoomed=false;albumCopyFeedback="";
+    externalLightboxItems=[];albumSelectedId="";albumSelected=-1;albumZoomed=false;albumCopyFeedback="";
     clearTimeout(albumCopyTimer);
     const host=ensureLightboxHost();
     if(!host)return;
@@ -665,16 +675,17 @@ window.CompanionOutputPage=(()=>{
     }
     clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;
     const wasClosed=host.hidden||!host.classList?.contains?.("is-open");
-    const standalone=!!(albumStandaloneItem&&item===albumStandaloneItem);
+    const isExternal=externalLightboxItems.length>0;
     const visible=filteredAlbumItems();
-    const list=standalone?[item]:(visible.some(candidate=>candidate.image_id===item.image_id)?visible:albumItems);
-    const position=standalone?0:list.findIndex(candidate=>candidate.image_id===item.image_id);
+    const list=isExternal?externalLightboxItems:(visible.some(candidate=>candidate.image_id===item.image_id)?visible:albumItems);
+    const position=Math.max(0,list.findIndex(candidate=>candidate.image_id===item.image_id));
     albumSelected=position;
     const fullEntry=getCachedFullImage(item.image_id);
     const isLoadingFull=fullImagePending.has(item.image_id);
     const fullError=albumFullError.get(item.image_id)||"";
     const meta=fullEntry||item;
-    const isOutfit=meta.action==="wardrobe.outfit";
+    const isReference=item._kind==="reference";
+    const isOutfit=!isReference&&meta.action==="wardrobe.outfit";
     const generationPrompt=meta.generation_prompt||item.generation_prompt;
     const filename=meta.filename||item.filename||fallbackAlbumFilename(item);
     const imageSrc=fullEntry?.url||item.thumbnail;
@@ -682,12 +693,25 @@ window.CompanionOutputPage=(()=>{
     const localDate=meta.local_date||item.local_date||"";
     const activities=Array.isArray(meta.activities)&&meta.activities.length
       ?meta.activities:(Array.isArray(item.activities)?item.activities:[]);
+    const refRoles=isReference?(Array.isArray(meta.roles)&&meta.roles.length?meta.roles:(Array.isArray(item.roles)?item.roles:[])):[];
+    const refUsage=isReference?(meta.usage||item.usage||null):null;
+    const refRoleLabels=Object.fromEntries(REFERENCE_ROLES);
+    const refOutfitLabels={home:"居家服",daily:"日常服",uniform:"制服",formal:"正式礼服",swim:"泳装",custom:"其他"};
+    const refRoleTags=isReference?[
+      ...(refUsage?.base_identity?['<span class="output-album-lightbox-tag is-role">基础身份</span>']:[]),
+      ...refRoles.map(role=>`<span class="output-album-lightbox-tag">${esc(refRoleLabels[role]||role)}</span>`),
+    ].join(""):"";
+    const refContextParts=isReference?[
+      refUsage?.outfit_category&&refOutfitLabels[refUsage.outfit_category]?`服装：${refOutfitLabels[refUsage.outfit_category]}`:"",
+      Array.isArray(refUsage?.scenes)&&refUsage.scenes.length?`适用场景：${refUsage.scenes.join("、")}`:"",
+      Array.isArray(refUsage?.times)&&refUsage.times.length?`适用时间：${refUsage.times.join("、")}`:"",
+    ].filter(Boolean):[];
     const specs=[
       meta.width&&meta.height?`${meta.width} × ${meta.height}`:"",
       formatMimeLabel(meta.mime_type),
       formatBytes(meta.size_bytes),
       localDate||"",
-      meta.created_at?formatTime(meta.created_at):"",
+      !isReference&&meta.created_at?formatTime(meta.created_at):"",
       weatherText,
     ].filter(Boolean).join(" · ");
     const badge=isLoadingFull
@@ -695,25 +719,31 @@ window.CompanionOutputPage=(()=>{
       :fullEntry?'<span class="output-album-full-badge is-ready">高清原图</span>'
       :fullError?`<button type="button" class="output-album-full-badge is-error" data-output-native-action="album-retry-full" title="${esc(fullError)}">预览图 · 重试加载原图</button>`
       :"";
+    const hasRemoteFull=Boolean(item._imageEndpoint||item._albumEndpoint);
     const downloadControl=fullEntry?.url
       ?`<a class="button small primary output-album-download" href="${esc(fullEntry.url)}" download="${esc(filename)}" rel="noopener" data-output-album-download>${icon("download")}<span>下载原图</span></a>`
-      :!item._albumEndpoint&&item.thumbnail
+      :!hasRemoteFull&&item.thumbnail
       ?`<a class="button small primary output-album-download" href="${esc(item.thumbnail)}" download="${esc(filename)}" rel="noopener" data-output-album-download>${icon("download")}<span>下载原图</span></a>`
       :`<button type="button" class="button small primary output-album-download" data-output-native-action="album-download"${isLoadingFull?" disabled":""}>${icon("download")}<span>${isLoadingFull?"加载原图中…":"下载原图"}</span></button>`;
-    const showNav=!standalone&&list.length>1;
+    const editRefControl=isReference&&typeof item._onEdit==="function"
+      ?`<button type="button" class="button small" data-output-native-action="album-edit-ref">${icon("sliders-horizontal")}<span>配置使用方式</span></button>`
+      :"";
+    const showNav=list.length>1;
     const posChip=showNav?`<span class="output-album-lightbox-pos">${position+1} / ${list.length}</span>`
       :(localDate?`<span class="output-album-lightbox-pos">${esc(localDate)}</span>`:`<span class="output-album-lightbox-pos">1 / 1</span>`);
+    const headingTitle=isReference?(meta.label||item.label||"未命名参考图"):(isOutfit?"每日穿搭图":"产出图片");
+    const ariaTitle=isReference?`参考原图预览：${headingTitle}`:(isOutfit?"每日穿搭原图预览":"产出原图预览");
     host.hidden=false;
     host.removeAttribute?.("inert");
     host.classList?.remove?.("is-closing");
     host.innerHTML=`<button type="button" class="output-album-lightbox-mask" data-output-native-action="album-close" aria-label="关闭"></button>
-      <section class="output-album-lightbox-card" role="dialog" aria-modal="true" aria-label="${isOutfit?"每日穿搭原图预览":"产出原图预览"}">
+      <section class="output-album-lightbox-card" role="dialog" aria-modal="true" aria-label="${esc(ariaTitle)}">
         <header>
           <div class="output-album-lightbox-head-copy">
-            <strong>${isOutfit?"每日穿搭图":"产出图片"}</strong>
+            <strong>${esc(headingTitle)}</strong>
             ${posChip}
-            ${(meta.origin_kind==="group"||meta.origin_kind==="qzone")?`<span class="output-album-lightbox-origin is-${esc(meta.origin_kind)}">${esc(meta.origin_kind==="group"&&meta.origin_scope_id?groupScopeDisplayName(meta.origin_scope_id):albumOriginLabel(meta))}</span>`:""}
-            <span class="output-album-lightbox-tag">${esc(albumActionLabel(meta.action))}</span>
+            ${isReference?refRoleTags:`${(meta.origin_kind==="group"||meta.origin_kind==="qzone")?`<span class="output-album-lightbox-origin is-${esc(meta.origin_kind)}">${esc(meta.origin_kind==="group"&&meta.origin_scope_id?groupScopeDisplayName(meta.origin_scope_id):albumOriginLabel(meta))}</span>`:""}
+            <span class="output-album-lightbox-tag">${esc(albumActionLabel(meta.action))}</span>`}
           </div>
           <div class="output-album-lightbox-head-actions">
             <button type="button" class="button small" data-output-native-action="album-zoom" aria-pressed="${albumZoomed}">${icon(albumZoomed?"minimize-2":"maximize-2")}<span>${albumZoomed?"适应画面":"1:1 细节"}</span></button>
@@ -734,7 +764,8 @@ window.CompanionOutputPage=(()=>{
               <code class="output-album-filename" title="${esc(filename)}">${esc(filename)}</code>
               <button type="button" class="output-album-copy" data-output-native-action="album-copy-name" data-output-filename="${esc(filename)}" aria-label="复制文件名">${icon(albumCopyFeedback==="已复制"?"check":"copy")}<span>${esc(albumCopyFeedback||"复制文件名")}</span></button>
             </div>
-            <small class="output-album-specs">${esc(specs||albumActionLabel(meta.action))}</small>
+            <small class="output-album-specs">${esc(specs||(isReference?"参考图":albumActionLabel(meta.action)))}</small>
+            ${refContextParts.length?`<small class="output-album-outfit-context">${esc(refContextParts.join(" · "))}</small>`:""}
             ${activities.length?`<small class="output-album-outfit-context">当日安排：${esc(activities.join("、"))}</small>`:""}
             ${isOutfit&&generationPrompt?.positive?`<details class="output-album-prompt">
               <summary>生图提示词</summary>
@@ -742,7 +773,7 @@ window.CompanionOutputPage=(()=>{
               ${generationPrompt.negative?`<p>负向提示词</p><pre>${esc(generationPrompt.negative)}</pre>`:""}
             </details>`:""}
           </div>
-          <div class="output-album-lightbox-foot-actions">${downloadControl}</div>
+          <div class="output-album-lightbox-foot-actions">${editRefControl}${downloadControl}</div>
         </footer>
       </section>`;
     if(wasClosed&&canAnimateLightbox(host)){
@@ -757,24 +788,47 @@ window.CompanionOutputPage=(()=>{
     const visible=filteredAlbumItems();
     if(!Number.isInteger(index)||index<0||index>=visible.length)return;
     const item=visible[index];
-    albumStandaloneItem=null;albumSelectedId=item.image_id;albumSelected=index;albumZoomed=false;albumCopyFeedback="";
+    externalLightboxItems=[];albumSelectedId=item.image_id;albumSelected=index;albumZoomed=false;albumCopyFeedback="";
     clearTimeout(albumCopyTimer);
     if(!getCachedFullImage(item.image_id))void loadFullAlbumImage(item);
     renderAlbumLightbox();
   }
-  function openLightbox(item){
-    if(!root?.isConnected||!item?.thumbnail)return false;
-    const imageId=typeof item.image_id==="string"&&item.image_id?item.image_id:`preview:${item.local_date||Date.now()}`;
-    const normalized={...item,image_id:imageId};
-    albumStandaloneItem=normalized;
-    albumSelectedId=imageId;albumSelected=0;albumZoomed=false;albumCopyFeedback="";
+  function normalizeExternalLightboxItem(item,index){
+    const imageId=typeof item.image_id==="string"&&item.image_id
+      ?item.image_id
+      :(item.asset_id?`ref:${item.asset_id}`:`preview:${item.local_date||Date.now()}-${index}`);
+    return {...item,image_id:imageId};
+  }
+  function openLightboxList(items,startIndex=0){
+    if(!root?.isConnected||!Array.isArray(items)||!items.length)return false;
+    const normalized=items.filter(item=>item&&item.thumbnail).map(normalizeExternalLightboxItem);
+    if(!normalized.length)return false;
+    const idx=Number.isInteger(startIndex)?Math.max(0,Math.min(normalized.length-1,startIndex)):0;
+    const active=normalized[idx];
+    externalLightboxItems=normalized;
+    albumSelectedId=active.image_id;albumSelected=idx;albumZoomed=false;albumCopyFeedback="";
     clearTimeout(albumCopyTimer);
-    if(normalized._albumEndpoint&&!getCachedFullImage(imageId))void loadFullAlbumImage(normalized);
+    if((active._imageEndpoint||active._albumEndpoint)&&!getCachedFullImage(active.image_id))void loadFullAlbumImage(active);
     renderAlbumLightbox();
     return true;
   }
+  function openLightbox(item){
+    if(!item?.thumbnail)return false;
+    return openLightboxList([item],0);
+  }
   function stepAlbum(delta){
-    if(albumStandaloneItem)return;
+    if(externalLightboxItems.length){
+      if(externalLightboxItems.length<=1)return;
+      const current=externalLightboxItems.findIndex(item=>item.image_id===albumSelectedId);
+      const next=Math.max(0,Math.min(externalLightboxItems.length-1,(current<0?0:current)+delta));
+      if(next===current)return;
+      const active=externalLightboxItems[next];
+      albumSelectedId=active.image_id;albumSelected=next;albumZoomed=false;albumCopyFeedback="";
+      clearTimeout(albumCopyTimer);
+      if((active._imageEndpoint||active._albumEndpoint)&&!getCachedFullImage(active.image_id))void loadFullAlbumImage(active);
+      renderAlbumLightbox();
+      return;
+    }
     const visible=filteredAlbumItems();
     if(!visible.length)return;
     const current=visible.findIndex(item=>item.image_id===albumSelectedId);
@@ -1480,6 +1534,14 @@ window.CompanionOutputPage=(()=>{
       if(item)void downloadFullAlbumImage(item);
       return;
     }
+    if(action==="album-edit-ref"){
+      const item=currentLightboxItem();
+      const onEdit=item?._onEdit;
+      const assetId=item?.asset_id||"";
+      closeAlbumLightbox();
+      if(typeof onEdit==="function"&&assetId)onEdit(assetId);
+      return;
+    }
     if(!draft)return;
     const index=draft.endpoints.findIndex(item=>item.id===identifier);
     if(action==="expand"){
@@ -1517,7 +1579,7 @@ window.CompanionOutputPage=(()=>{
   function unmount(){
     ticket++;abort?.abort();abort=null;disconnectAlbumObserver();destroyAlbumAutoLoader();clearFullImageCache();clearTimeout(albumCopyTimer);albumCopyTimer=null;clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;
     root=null;draft=base=null;naiStatus=null;busy="";scope="";observation=null;observationBusy=false;observationSeq++;observationRefreshedAt="";sceneEditorOpen=false;sceneDraft=null;sceneSaving=false;
-    albumSources=[];albumItems=[];albumCursor=null;albumTotal=null;albumLoaded=false;albumLoading=false;albumBatchLoading=false;albumBatchStep=0;albumBatchTotal=0;albumError="";albumStandaloneItem=null;albumSelected=-1;albumSelectedId="";albumSelectedIds=new Set();albumNotice="";albumBusy="";albumFilter="all";albumOrigin="all";albumOriginScope="";albumKnownGroupScopes=new Set();albumZoomed=false;albumCopyFeedback="";
+    albumSources=[];albumItems=[];albumCursor=null;albumTotal=null;albumLoaded=false;albumLoading=false;albumBatchLoading=false;albumBatchStep=0;albumBatchTotal=0;albumError="";externalLightboxItems=[];albumSelected=-1;albumSelectedId="";albumSelectedIds=new Set();albumNotice="";albumBusy="";albumFilter="all";albumOrigin="all";albumOriginScope="";albumKnownGroupScopes=new Set();albumZoomed=false;albumCopyFeedback="";
     albumReferenceOpen=false;albumReferenceImageId="";albumReferenceLabel="";albumReferenceRoles=new Set(["identity"]);albumReferenceError="";
     authoringStatus=null;promptCaptures=null;promptCaptureDetail=null;promptCaptureBusy=false;promptCaptureError="";promptCaptureNotice="";promptCaptureSeq++;
   }
@@ -1536,5 +1598,5 @@ window.CompanionOutputPage=(()=>{
     if(!root.querySelector("#output-panel-creation")?.hidden)showWorks();
   }
   function showWorks(){if(!worksLoaded)void loadWorks();}
-  return {mount,unmount,refresh,refreshAlbum:()=>loadAlbum(false),openLightbox,refreshObservability,showWorks,configUpdated:renderScenePresets};
+  return {mount,unmount,refresh,refreshAlbum:()=>loadAlbum(false),openLightbox,openLightboxList,refreshObservability,showWorks,configUpdated:renderScenePresets};
 })();

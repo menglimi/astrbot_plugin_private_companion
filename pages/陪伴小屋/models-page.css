@@ -42,6 +42,7 @@
 .model-tabs button.on .ic{opacity:1}
 .model-tabs .c{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 var(--sp-1);font-family:var(--numeric-font);font-size:var(--fs-micro);font-variant-numeric:tabular-nums;line-height:1;color:var(--m-ink3);background:var(--m-card2);border-radius:var(--r-pill);margin-left:2px;white-space:nowrap;flex-shrink:0}
 .model-tabs .c-dot{width:7px;height:7px;border-radius:var(--r-pill);background:var(--t-ok);box-shadow:0 0 0 2px var(--t-ok-quiet);flex:0 0 auto}
+.model-tabs .c-dot.is-warn{background:var(--t-warn);box-shadow:0 0 0 2px var(--t-warn-quiet)}
 .model-tabs button.on .c{background:color-mix(in srgb,var(--t-accent) 16%,var(--m-card));color:var(--t-tab-active-fg)}
 .model-subtabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2);border:0;margin:var(--sp-2) 0 var(--sp-3);padding:0}
 .model-subtabs button{display:grid;grid-template-columns:34px minmax(0,1fr);align-items:center;gap:var(--sp-2);min-width:0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-md);background:var(--m-card);color:var(--m-ink2);font:inherit;text-align:left;cursor:pointer;transition:background-color .16s ease,border-color .16s ease,box-shadow .16s ease}
