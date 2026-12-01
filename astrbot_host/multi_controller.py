@@ -32,6 +32,7 @@ from .multi_authority import HOST_ID, MANIFEST, MultiAuthority
 from .multi_session import MultiHostSession, persona_conversation
 from .multi_settings import MultiHostSettings, find_persona_mapping
 from .bootstrap_provider import resolve_bootstrap_provider
+from .live_provider_catalog import get_live_provider
 from .group_settings import GroupTarget
 from .native import installed_native_types, native_text_provider
 from .persona_catalog import refresh_persona_mapping_cache
@@ -963,7 +964,7 @@ class AstrBotMultiController:
                     "role_ids": (mapping.role_id,),
                 }
         provider_id = settings.common.provider_id
-        provider = self.context.get_provider_by_id(provider_id) if provider_id else None
+        provider = get_live_provider(self.context, provider_id, kind="text") if provider_id else None
         model_issue = None
         if not native_text_provider(self.native_types, provider):
             model_issue = "host_provider_unavailable" if provider_id else "host_provider_required"

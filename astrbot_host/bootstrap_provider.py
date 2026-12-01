@@ -166,11 +166,8 @@ def resolve_bootstrap_provider(context, expected_type, configured_id: str = "") 
     if configured:
         if configured in by_id:
             return BootstrapProvider(configured, by_id[configured]["name"], "configured")
-        provider = None
-        try:
-            provider = context.get_provider_by_id(configured)
-        except Exception:
-            provider = None
+        from .live_provider_catalog import get_live_provider
+        provider = get_live_provider(context, configured, kind="text")
         if provider is not None and _supported(provider, expected_type):
             return BootstrapProvider(configured, provider_name(provider, configured), "configured")
 

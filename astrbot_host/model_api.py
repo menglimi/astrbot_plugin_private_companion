@@ -2577,8 +2577,11 @@ class ModelWebAPI:
     async def image_review_providers(self):
         try:
             def load_providers(session, *_args):
+                live = (session.application.router.live_providers()
+                        if callable(getattr(session.application.router, "live_providers", None))
+                        else session.application.router.providers)
                 return [{"id": identifier, "name": identifier}
-                        for identifier, provider in session.application.router.providers.items()
+                        for identifier, provider in live.items()
                         if "image" in provider.capabilities]
 
             providers = await self._run_authorized_read(load_providers)

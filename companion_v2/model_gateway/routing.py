@@ -61,10 +61,13 @@ class ResolvedModelPlan:
 class ModelRouter:
     def __init__(self, configuration: ConfigurationService, profiles: tuple[ModelTaskProfile, ...],
                  providers: tuple[LocalProvider, ...], *, default_provider_resolver=None,
-                 provider_lookup=None):
+                 provider_lookup=None, live_provider_ids=None, catalog_signature=None):
         self.configuration = configuration
         self.default_provider_resolver = default_provider_resolver
         self.provider_lookup = provider_lookup
+        self.live_provider_ids = live_provider_ids
+        self.catalog_signature = catalog_signature
+        self._last_catalog_signature: str | None = None
         self._provider_lock = RLock()
         self.profiles = MappingProxyType({p.kind: p for p in profiles})
         self.providers = MappingProxyType({p.binding.provider: p for p in providers})
@@ -80,9 +83,73 @@ class ModelRouter:
             validate_targets(checked_rules(profile.replacement_rules), self.providers,
                              capabilities=profile.capabilities)
 
-    def provider_for(self, provider_id):
-        """Adopt a newly loaded provider through the trusted host adapter."""
+    def _current_live_ids(self) -> frozenset[str] | None:
+        if self.live_provider_ids is None:
+            return None
+        try:
+            raw = self.live_provider_ids()
+        except Exception:
+            return None
+        if raw is None:
+            return None
+        return frozenset(pid for pid in raw if isinstance(pid, str) and pid)
+
+    def sync_live_providers(self, *, register_missing: bool = False):
+        """Evict deleted/zombie providers and optionally hot-register newly added live providers."""
+        live_ids = self._current_live_ids()
+        if live_ids is None:
+            return self.providers
+        sig = None
+        if self.catalog_signature is not None:
+            try:
+                sig = self.catalog_signature()
+            except Exception:
+                sig = None
+        with self._provider_lock:
+            current = dict(self.providers)
+            changed = False
+            for cached_id in tuple(current):
+                if cached_id not in live_ids:
+                    current.pop(cached_id, None)
+                    changed = True
+            if register_missing and self.provider_lookup is not None:
+                for missing_id in sorted(live_ids - set(current)):
+                    try:
+                        loaded = self.provider_lookup(missing_id)
+                    except Exception:
+                        loaded = None
+                    if isinstance(loaded, LocalProvider) and loaded.binding.provider == missing_id:
+                        current[missing_id] = loaded
+                        changed = True
+            if changed:
+                self.providers = MappingProxyType(current)
+            if sig is not None:
+                self._last_catalog_signature = sig
+            return self.providers
+
+    def live_providers(self):
+        """Return the live, synchronized provider mapping (evicts zombies & loads new providers)."""
+        return self.sync_live_providers(register_missing=True)
+
+    def is_provider_live(self, provider_id: str) -> bool:
         if type(provider_id) is not str or not provider_id:
+            return False
+        live_ids = self._current_live_ids()
+        if live_ids is not None:
+            return provider_id in live_ids
+        return provider_id in self.providers
+
+    def provider_for(self, provider_id):
+        """Adopt a live provider through the trusted host adapter and evict deleted zombies."""
+        if type(provider_id) is not str or not provider_id:
+            return None
+        live_ids = self._current_live_ids()
+        if live_ids is not None and provider_id not in live_ids:
+            with self._provider_lock:
+                if provider_id in self.providers:
+                    updated = dict(self.providers)
+                    updated.pop(provider_id, None)
+                    self.providers = MappingProxyType(updated)
             return None
         provider = self.providers.get(provider_id)
         if provider is not None or self.provider_lookup is None:
@@ -110,7 +177,41 @@ class ModelRouter:
         # just as surely as a removed one; both are stale leftovers.
         return self._serves(profile, provider)
 
-    def _stale(self, field, profile):
+    def is_field_stale(self, field, profile, *, blank_is_stale=False) -> bool:
+        """Whether a saved provider/fallback slot points to a removed or unroutable provider."""
+        if not field.value:
+            return blank_is_stale
+        ids = fallback_ids(field.value)
+        if not ids:
+            return blank_is_stale
+        return not any(self.provider_for(pid) is not None for pid in ids)
+
+    def resolve_effective_route(self, context, kind, *, at=None) -> dict[str, str]:
+        """Resolve effective provider/fallback for ``kind`` with INSTALLATION self-heal and live checks."""
+        profile = self.profiles.get(kind)
+        if profile is None:
+            return {}
+        target = ConfigTarget(context.scope.installation_id, ConfigLayer.WINDOW,
+                              context.role_binding.role, context.scope)
+        snapshot = self.configuration.read(context.actor, target=target,
+                                           group_id=profile.group, observed_at=at)
+        if not snapshot.is_success:
+            return {}
+        current = snapshot.unwrap()
+        try:
+            default_id = self.provider_default(context, profile, current)
+        except TaskError:
+            default_id = None
+        effective = self.apply_provider_default(profile, current, default_id)
+        primary = str(effective.fields[profile.group + ".provider"].value or "").strip()
+        fallback_raw = str(effective.fields[profile.group + ".fallback"].value or "").strip()
+        live_fallbacks = [pid for pid in fallback_ids(fallback_raw) if self.provider_for(pid) is not None]
+        return {
+            "provider": primary if (primary and self.provider_for(primary) is not None) else "",
+            "fallback": "\n".join(live_fallbacks),
+        }
+
+    def _stale(self, field, profile, *, blank_is_stale=True):
         """True when a saved id no longer resolves and may be recovered.
 
         Only the installation layer is recovered. It has no editor in the model
@@ -123,6 +224,8 @@ class ModelRouter:
         """
         if field.source is None or field.source.layer is not ConfigLayer.INSTALLATION:
             return False
+        if not field.value:
+            return blank_is_stale
         return not self._resolves(field.value, profile)
 
     def provider_default(self, context, profile, snapshot=None):

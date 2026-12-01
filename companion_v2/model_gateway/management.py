@@ -485,6 +485,27 @@ class ModelManagement:
                 fields[name]["stored_value"] = raw.value
                 fields[name]["recovered_value"] = (
                     profile.default_fallback or provider_default or profile.default_provider)
+        # Flag any saved/effective provider or fallback that no longer exists in
+        # the live AstrBot provider catalog (without mutating user choices).
+        def _is_stale_provider(pid: str) -> bool:
+            try:
+                return self.app.router.provider_for(pid) is None
+            except TaskError:
+                return True
+
+        for name in ("provider", "fallback"):
+            value = fields[name]["value"]
+            if isinstance(value, str) and value.strip():
+                tokens = (
+                    [part.strip() for part in value.replace("\n", ",").split(",") if part.strip()]
+                    if name == "fallback" else [value.strip()]
+                )
+                stale_ids = [pid for pid in tokens if _is_stale_provider(pid)]
+                if stale_ids:
+                    fields[name]["stale"] = True
+                    fields[name]["stale_reason"] = "AstrBot 中已删除或停用该模型"
+                    if name == "fallback" and len(tokens) > 1:
+                        fields[name]["stale_ids"] = stale_ids
         application = require(self.app.configuration.application_status(operator,
             target=_target(self.context, layer), group_id=profile.group, observed_at=self.app.now()))
         sections = self._prompt_sections(operator, profile, layer)
@@ -623,6 +644,7 @@ class ModelManagement:
         selected_layer = ConfigLayer(layer)
         with self.app.runtime.read_snapshot():
             self._authorize(operator)
+            live_providers = self.app.router.live_providers()
             return {"configuration_layer": selected_layer.value,
                     "tasks": [self._project(operator, profile, selected_layer)
                               for profile in self.app.router.profiles.values()],
@@ -631,7 +653,7 @@ class ModelManagement:
                                    "supports_model_override": provider.supports_model_override,
                                    "supports_video_relay": provider.supports_video_relay,
                                    "model": provider.model}
-                                   for provider in self.app.router.providers.values()],
+                                   for provider in live_providers.values()],
                     "host_state": self.app.state}
 
     @outcome
