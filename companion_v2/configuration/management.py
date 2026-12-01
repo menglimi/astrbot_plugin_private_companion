@@ -68,7 +68,7 @@ from ..relationships.profile import (FIELD_LIMITS as RELATIONSHIP_PROFILE_FIELD_
     GROUP as RELATIONSHIP_PROFILE_GROUP, OWNER as RELATIONSHIP_PROFILE_OWNER,
     configuration_fields as relationship_profile_fields,
     target_for as relationship_profile_target_for)
-from ..role_work.life.configuration import (GROUP as LIFE_GROUP, OWNER as LIFE_OWNER, SLEEP_FIELDS,
+from ..role_work.life.configuration import (GROUP as LIFE_GROUP, OWNER as LIFE_OWNER, ROLE_SHARED_FIELDS,
     configuration_fields as life_fields)
 from ..screen.configuration import (GROUP as SCREEN_GROUP, OWNER as SCREEN_OWNER,
     configuration_fields as screen_fields)
@@ -860,8 +860,8 @@ class RelationshipProfileManagement(GroupEditor):
 class DiaryAndRestManagement(GroupEditor):
     """Diary and dream writing preferences, plus the rest-reply gate.
 
-    This group mixes two scopes: the five sleep fields are role-shared while the
-    rest are window settings. The private window remains the editor target because
+    Sleep preferences, reading visibility and seed interests follow the role across
+    windows. The private window remains the editor target because
     enabling diary work synchronizes that participant's grants.
 
     Named ``DiaryAndRestManagement`` rather than ``RoleLifeManagement`` because
@@ -878,9 +878,9 @@ class DiaryAndRestManagement(GroupEditor):
     def _field_contract(self):
         contract = super()._field_contract()
         for name, definition in contract.items():
-            definition["write_layer"] = (ConfigLayer.ROLE.value if name in SLEEP_FIELDS
+            definition["write_layer"] = (ConfigLayer.ROLE.value if name in ROLE_SHARED_FIELDS
                                           else ConfigLayer.WINDOW.value)
-            definition["editable_layers"] = ([ConfigLayer.ROLE.value] if name in SLEEP_FIELDS
+            definition["editable_layers"] = ([ConfigLayer.ROLE.value] if name in ROLE_SHARED_FIELDS
                                               else [ConfigLayer.WINDOW.value])
         return contract
 

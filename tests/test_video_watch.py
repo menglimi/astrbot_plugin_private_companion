@@ -1,6 +1,7 @@
-"""The Bilibili Companion's two-argument Watch report against a running private host."""
+"""The Bilibili Companion's Watch report against a running private host."""
 
 import asyncio
+from datetime import timedelta
 import json
 from types import SimpleNamespace as NS
 import unittest
@@ -9,9 +10,12 @@ from unittest.mock import AsyncMock, patch
 from tests.multi_host_support import MultiFixture, multi_config
 from tests.test_memory_linkage import FakeModule, FakeStar, RecordingBridge
 from tests.test_qzone_life_publish import _patch_role_config
+from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+from astrbot_host.core_reply_perception import inject_core_reply_perception_context
 from astrbot_host.external_activity import _private_origin
 from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
 from astrbot_host.management_identity import dashboard_operator
+from companion_v2.configuration.management import DiaryAndRestManagement
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind, ScopeRef
 from companion_v2.memory.activity_receipts import RoleReceiptReader
@@ -64,7 +68,7 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
     async def test_revoking_role_life_while_model_runs_prevents_recording_and_push(self):
         async def revoke(**kwargs):
             self.configure_life(False)
-            return NS(completion_text=json.dumps(VERDICT))
+            return NS(completion_text=json.dumps({**VERDICT, "creator_weight": 1.0}))
 
         self.chat.side_effect = revoke
         bridge = RecordingBridge()
@@ -75,7 +79,63 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                 await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
         self.chat.assert_awaited_once()
         self.assertEqual(bridge.calls, [])
+        self.assertFalse(any(item.evidence_count for item in self.app.role_interests.list(self.context, self.clock.now())))
         self.assertEqual(self.app.role_life.activities_for_role(self.life_manager.owner), ())
+
+    async def test_native_chat_knows_her_own_interests_while_memory_companion_owns_memory(self):
+        plugin = object()
+        self.native.get_all_stars = lambda: [NS(star_cls=plugin, activated=True)]
+        self.api.register_memory_provider("memory_companion", plugin=plugin, read=AsyncMock(),
+                                          handles_model_memory=True)
+        self.addCleanup(self.api.close_memory_providers)
+        self.assertEqual(self.app.memory.context.ownership()["owner"], "external")
+        self.chat.return_value = NS(completion_text=json.dumps({
+            **VERDICT, "topics": [{"name": "声音采样", "weight": 0.9}], "creator_weight": 0.8}))
+        await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
+        for identifier in ("chat-one", "chat-two"):
+            event = self.event(identifier=identifier, text="最近喜欢什么？")
+            prepared = (await self.controller.prepare_core_reply(event)).unwrap()
+            await prepared["native_source_future"]
+            event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prepared})
+            request = NS(system_prompt="", prompt="最近喜欢什么？", contexts=[], extra_user_content_parts=[])
+            await inject_core_reply_perception_context(event, request)
+            background = request.extra_user_content_parts[-1].text
+            for interest in ("日本ACGN", "VTuber", "内容创作者", "编程", "声音采样", META["uploader"]):
+                self.assertIn(interest, background)
+            self.assertNotIn(NOTES, background)
+
+    async def test_configured_seeds_belong_to_one_role_and_age_even_after_reopening(self):
+        at = self.clock.now()
+        store = self.app.role_interests
+        original = store.list(self.context, at)
+        self.assertTrue(all(item.state == "active" for item in original))
+        self.clock.advance(timedelta(weeks=1))
+        editor = DiaryAndRestManagement(self.app, self.context)
+        operator = dashboard_operator(self.controller.runtime, "admin", at=self.clock.now())
+        status = editor.status(operator).unwrap()
+        self.assertEqual(status["fields"]["interest_seeds"]["write_layer"], "role")
+        seeds = "编程\n天文\ncreator:小溪"
+        editor.configure(operator, {"changes": {"interest_seeds": seeds},
+            "edit_token": status["edit_token"], "operation_key": "seed-topics"}).unwrap()
+        self.assertEqual(editor.status(operator).unwrap()["settings"]["interest_seeds"], seeds)
+        current = {item.name: item for item in store.list(self.context, self.clock.now())}
+        self.assertEqual(set(current), {"编程", "天文", "小溪"})
+        self.assertEqual((current["小溪"].kind, current["小溪"].state), ("creator", "active"))
+        self.assertAlmostEqual(current["编程"].weight, 0.54)
+        self.assertEqual(current["编程"].last_evidence, at)
+        self.assertEqual((current["天文"].state, current["天文"].last_evidence), ("active", self.clock.now()))
+        self.window_personas["qq-main:FriendMessage:200"] = "second"
+        self.native.selections["qq-main"] = "second"
+        session = self.controller.session
+        other, _ = await session.synchronize(session.settings.target("first"))
+        self.assertEqual({item.name for item in store.list(other, self.clock.now())},
+                         {"日本ACGN", "VTuber", "内容创作者", "编程"})
+        self.clock.advance(timedelta(days=30))
+        from companion_v2.role_work.interests import RoleInterests
+        reopened = RoleInterests(self.controller.runtime)
+        aged = reopened.list(self.context, self.clock.now())
+        self.assertEqual({item.state for item in aged}, {"fading"})
+        self.assertEqual(reopened.context_block(self.context, self.clock.now()), "")
 
     async def test_reaction_uses_selected_role_voice_and_neutral_video_material(self):
         at = self.clock.now()
@@ -108,6 +168,130 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(activity.scope, self.context.scope)
             self.assertEqual(activity.checkpoint, VERDICT["reaction"])
             self.assertIn(META["title"], activity.description)
+
+    async def test_distinct_watches_strengthen_only_reaction_topics_and_the_actual_creator(self):
+        def verdict(topic_weight):
+            return NS(completion_text=json.dumps({
+                **VERDICT, "topics": [{"name": "雨声采样", "weight": topic_weight},
+                                      {"name": " 雨声采样 ", "weight": 0.1}],
+                "creator_weight": 0.7,
+            }))
+
+        def interests():
+            return {(item.kind, item.name): item for item in
+                    self.app.role_interests.list(self.context, self.clock.now())}
+
+        self.chat.return_value = verdict(0.8)
+        await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
+        reopened = UnifiedCompanionExtensionAPI(self.controller)
+        self.assertEqual(await reopened.react("另一份笔记", META, unified_msg_origin=ORIGIN), VERDICT)
+        first = interests()
+        topic, creator = first["topic", "雨声采样"], first["creator", "小溪"]
+        self.assertEqual((topic.state, topic.evidence_count, topic.weight), ("trial", 1, 0.8))
+        self.assertEqual((creator.state, creator.evidence_count), ("trial", 1))
+        self.assertNotIn(("topic", "音乐"), first)
+        self.assertEqual(topic.last_evidence, self.clock.now())
+        self.clock.advance(timedelta(weeks=1))
+        self.assertAlmostEqual(interests()["topic", "雨声采样"].weight, 0.72)
+        self.chat.return_value = verdict(0.2)
+        await self.api.react(NOTES, {**META, "page": 3}, unified_msg_origin=ORIGIN)
+        second = interests()["topic", "雨声采样"]
+        self.assertAlmostEqual(second.weight, 0.72)
+        self.assertEqual((second.evidence_count, second.state), (2, "trial"))
+        self.chat.return_value = verdict(0.95)
+        await self.api.react(NOTES, {**META, "page": 4}, unified_msg_origin=ORIGIN)
+        third = interests()["topic", "雨声采样"]
+        self.assertEqual((third.evidence_count, third.state, third.weight), (3, "active", 0.95))
+        self.clock.advance(timedelta(days=30))
+        self.assertEqual(interests()["topic", "雨声采样"].state, "fading")
+
+    async def test_two_facades_only_apply_the_winning_reaction(self):
+        other = UnifiedCompanionExtensionAPI(self.controller)
+        generating, release = asyncio.Event(), asyncio.Event()
+
+        async def generate(**kwargs):
+            if not generating.is_set():
+                generating.set()
+                await release.wait()
+                name = "losing topic"
+            else:
+                name = "winning topic"
+            return NS(completion_text=json.dumps({**VERDICT, "reaction": name,
+                "topics": [{"name": name, "weight": 0.8}], "creator_weight": 0.7}))
+
+        self.chat.side_effect = generate
+        first = asyncio.create_task(self.api.react(NOTES, META, unified_msg_origin=ORIGIN))
+        try:
+            await asyncio.wait_for(generating.wait(), timeout=5)
+            winner = await other.react(NOTES, META, unified_msg_origin=ORIGIN)
+        finally:
+            release.set()
+            replay = await first
+        self.assertEqual(self.chat.await_count, 2)
+        self.assertEqual(replay, winner)
+        self.assertEqual(winner["reaction"], "winning topic")
+        counts = {item.name: item.evidence_count for item in
+                  self.app.role_interests.list(self.context, self.clock.now()) if item.evidence_count}
+        self.assertEqual(counts, {"winning topic": 1, META["uploader"]: 1})
+
+    async def test_a_restart_replays_the_watch_without_recounting_its_topic(self):
+        topics = [{"name": "Field Recording", "weight": 0.8}, {"name": "field   recording", "weight": 0.2},
+                  {"name": "伪证据", "weight": True}, {"name": "超范围", "weight": 2}]
+        self.chat.return_value = NS(completion_text=json.dumps(
+            {**VERDICT, "topics": topics, "creator_weight": 0, "creator": "假作者"}))
+        await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
+        await self.controller.terminate()
+        self.controller = self.make_controller()
+        (await self.controller.load_existing()).unwrap()
+        (await self.controller.start()).unwrap()
+        session = self.controller.session
+        await session.account_recovery.refresh(wait=True)
+        restored_context, _ = await session.synchronize(session.settings.target("first"))
+        restarted = UnifiedCompanionExtensionAPI(self.controller)
+        self.assertEqual(await restarted.react("重启后重试", META, unified_msg_origin=ORIGIN), VERDICT)
+        items = session.application.role_interests.list(restored_context, self.clock.now())
+        learned = [(item.kind, item.name, item.weight, item.evidence_count) for item in items if item.evidence_count]
+        self.assertEqual(learned, [("topic", "Field Recording", 0.8, 1)])
+        self.chat.assert_awaited_once()
+
+    async def test_weak_and_stale_topics_leave_the_role_at_the_cap(self):
+        # Forty-two topics from seven Watches. The first six age for two weeks.
+        for page in range(7):
+            if page == 1:
+                self.clock.advance(timedelta(weeks=2))
+            topics = [{"name": f"关注{page}-{index}", "weight": 0.01 if index == 0 else 0.9}
+                      for index in range(6)]
+            self.chat.return_value = NS(completion_text=json.dumps({**VERDICT, "topics": topics}))
+            await self.api.react(NOTES, {**META, "page": page + 1}, unified_msg_origin=ORIGIN)
+        interests = self.app.role_interests.list(self.context, self.clock.now())
+        names = {item.name for item in interests}
+        self.assertEqual(len(names), 40)
+        self.assertNotIn("关注0-0", names)
+        self.assertIn("关注0-1", names)
+        self.assertIn("关注6-5", names)
+
+    async def test_an_interrupted_evidence_write_rolls_back_the_watch_and_can_be_retried(self):
+        store = self.app.role_interests
+        self.chat.return_value = NS(completion_text=json.dumps({
+            **VERDICT, "topics": [{"name": "环境声音", "weight": 0.8}]}))
+        apply_reaction = store.apply_reaction
+
+        def interrupted(*args, **kwargs):
+            apply_reaction(*args, **kwargs)
+            raise OSError("simulated write failure")
+
+        with patch.object(store, "apply_reaction", side_effect=interrupted):
+            with self.assertRaises(OSError):
+                await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
+        self.assertNotIn("环境声音", {item.name for item in store.list(self.context, self.clock.now())})
+        owner = RoleOwnerRef(self.context.scope.installation_id, self.context.scope.bot_id,
+                             self.context.role_binding.role.subject_id)
+        self.assertEqual(self.app.role_life.activities_for_role(owner, state=RoleActivityState.COMPLETED), ())
+        for _ in range(2):
+            self.assertEqual(await self.api.react(NOTES, META, unified_msg_origin=ORIGIN), VERDICT)
+        topic, = [item for item in store.list(self.context, self.clock.now()) if item.name == "环境声音"]
+        self.assertEqual(topic.evidence_count, 1)
+        self.assertEqual(self.chat.await_count, 2)
 
     async def test_role_life_history_shows_the_watch_reaction_as_her_reflection(self):
         await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)

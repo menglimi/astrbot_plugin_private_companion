@@ -767,6 +767,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 "options": tuple(settings[name] for name in (
                     "platform_enabled", "model_route_enabled", "configured_modalities_enabled"))}
 
+    interests = getattr(application, "role_interests", None)
+    if interests is not None:
+        optional("role_interests", lambda: interests.context_block(context, at))
+
     perception = optional("perception", conversation_perception, include_in_background=False)
 
     if context.scope.kind is ScopeKind.PRIVATE:

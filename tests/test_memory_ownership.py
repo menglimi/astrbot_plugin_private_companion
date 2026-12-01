@@ -200,6 +200,8 @@ class MemoryOwnershipTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse([item for item in envelope.original.context.materials if item.owner == "memory"],
                          "delegation must not inject any memory material")
         self.assertNotIn(MEMORY_INSTRUCTION, envelope.original.instruction)
+        interests, = [item for item in envelope.original.context.materials if item.owner == "role.interests"]
+        self.assertIn("编程", interests.payload)
 
         # 交给模型的那份工具清单里一个 memory.* 都没有。
         self.assertEqual([tool.action for tool in envelope.tools if tool.action.startswith("memory.")], [])

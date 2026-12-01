@@ -4940,7 +4940,7 @@ function renderConfigEditors(){
     mountSelfRelationshipEditor($('#relationshipProfileConfigWorkspace'));
   }
   if($('#lifeConfigWorkspace'))configEditorMounts.push(mountConfigEditor('lifeConfigWorkspace',['life'],{
-    life:{sectionIds:['routine','sleep','writing'],title:'生活例程与写作',note:'日记、睡眠、阅读与写作偏好在这里维护；休息时段如何回应集中放在下方的开口闸门。'}
+    life:{sectionIds:['routine','sleep','writing','interests'],title:'生活例程与写作',note:'日记、睡眠、阅读、写作偏好与角色的初始兴趣在这里维护；休息时段如何回应集中放在下方的开口闸门。'}
   }));
   if($('#libraryConfigWorkspace'))configEditorMounts.push(mountConfigEditor('libraryConfigWorkspace',['library']));
   if($('#contentAuthoringWorkspace'))configEditorMounts.push(mountConfigEditor('contentAuthoringWorkspace',['content.authoring'],{

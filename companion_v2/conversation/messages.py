@@ -81,6 +81,7 @@ from companion_v2.knowledge.context import (
     MEMBER_CLUE_PURPOSE,
     as_knowledge_context,
 )
+from companion_v2.role_work.interests import interest_block
 from companion_v2.role_profile.context import ConversationRoleProfileContext
 from companion_v2.memory.group.access import owner_key as group_owner_key
 from companion_v2.memory.group.hits import evaluate_message, persist_hits
@@ -134,7 +135,7 @@ def event_from_document(data, context):
 
 class ConversationMessages:
     def __init__(self, tasks: TaskSupervisor, *, relationships=None, memory=None, life=None, open_items=None,
-                 role_growth=None, role_state=None, knowledge=None, role_self_review=None,
+                 role_growth=None, role_state=None, knowledge=None, role_self_review=None, role_interests=None,
                  expression_style=None, reference_materials=None, timezone_name="Asia/Shanghai", solar_term_port=None,
                  calendar=None, cross_window=None):
         if relationships is not None and relationships.runtime is not tasks.runtime:
@@ -150,6 +151,7 @@ class ConversationMessages:
         self.memory_context = memory.context if memory is not None else None
         self.tasks = tasks
         self.runtime = tasks.runtime
+        self.role_interests = role_interests
         self.role_profile_context = ConversationRoleProfileContext(self.runtime)
         self.timezone_name = timezone_name
         self.solar_term_port = solar_term_port
@@ -644,6 +646,10 @@ class ConversationMessages:
                 positions.update(node_positions)
             images.extend(sorted((*direct, *quoted, *forwarded), key=lambda i: (
                 *positions.get(i.parent, ()), i.descriptor.position)))
+        interest_text = interest_block(saved.get("role_interests"), context)
+        if interest_text:
+            contributions.append(ContextContribution("role-interests", "role.interests", "recent_interests",
+                                                     ContributionState.READY, interest_text))
         sealed = self.assembler.seal(primary=primary, contributions=tuple(contributions))
         request = self.compiler.compile(event=events[0], role_instruction=row["role_instruction"],
                                         role_binding=context.role_binding, context=sealed)
@@ -843,6 +849,10 @@ class ConversationMessages:
             task_id = "generate-" + batch_id
             saved = {"inputs": [item["event_key"] for item in inputs], "materials": material_refs}
             saved["person_card"] = self.acquaintance.capture(context, self.tasks.now())
+            if self.role_interests is not None:
+                interests = self.role_interests.capture(context, self.tasks.now())
+                if interests:
+                    saved["role_interests"] = interests
             profile_snapshot = self.role_profile_context.capture(context, self.tasks.now())
             if profile_snapshot is not None:
                 saved["role_profile"] = profile_snapshot

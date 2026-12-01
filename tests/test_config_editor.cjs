@@ -167,16 +167,16 @@ const NEW_KINDS = {
     layers: ['installation', 'role', 'window'],
     editable: Object.fromEntries(['enabled', 'diary_enabled', 'diary_time', 'timezone',
       'sleep_enabled', 'sleep_time', 'sleep_timezone', 'sleep_variation_minutes', 'sleep_window_minutes', 'sleep_minutes',
-      'reading_enabled', 'derive_enabled', 'diary_style_prompt', 'dream_theme_candidates',
+      'reading_enabled', 'derive_enabled', 'interest_seeds', 'diary_style_prompt', 'dream_theme_candidates',
       'dream_mixed_themes_enabled', 'dream_intimate_theme_enabled', 'dream_afterglow_mode',
       'enable_rest_reply_simulation', 'rest_reply_mode', 'rest_reply_probability',
       'rest_reply_llm_threshold', 'rest_reply_active_windows', 'rest_reply_awake_grace_minutes',
       'enable_rest_backlog_reply', 'rest_backlog_max_messages'].map(name => [name,
-      ['sleep_enabled', 'sleep_time', 'sleep_timezone', 'sleep_variation_minutes', 'sleep_window_minutes', 'sleep_minutes'].includes(name)
+      ['sleep_enabled', 'sleep_time', 'sleep_timezone', 'sleep_variation_minutes', 'sleep_window_minutes', 'sleep_minutes','interest_seeds'].includes(name)
         ? ['role'] : ['window']])),
     settings: {enabled: false, diary_enabled: true, diary_time: '23:50', timezone: 'Asia/Shanghai',
       sleep_enabled: false, sleep_time: '00:30', sleep_timezone: 'Asia/Shanghai', sleep_variation_minutes: 20, sleep_window_minutes: 120, sleep_minutes: 480,
-      reading_enabled: false, derive_enabled: true,
+      reading_enabled: false, derive_enabled: true, interest_seeds: '日本ACGN\nVTuber\n内容创作者\n编程',
       diary_style_prompt: '', dream_theme_candidates: '', dream_mixed_themes_enabled: false,
       dream_intimate_theme_enabled: false, dream_afterglow_mode: 'auto',
       enable_rest_reply_simulation: false, rest_reply_mode: 'probability', rest_reply_probability: 18,
@@ -186,7 +186,7 @@ const NEW_KINDS = {
     fields: {enabled: ['boolean'], diary_enabled: ['boolean'], diary_time: ['text'],
       timezone: ['text'], sleep_enabled: ['boolean'], sleep_time: ['text'],
       sleep_timezone: ['text'], sleep_variation_minutes: ['integer', 0, 120], sleep_window_minutes: ['integer', 0, 360], sleep_minutes: ['integer', 1, 1440], reading_enabled: ['boolean'],
-      derive_enabled: ['boolean'],
+      derive_enabled: ['boolean'], interest_seeds: ['text'],
       diary_style_prompt: ['text'], dream_theme_candidates: ['text'],
       dream_mixed_themes_enabled: ['boolean'], dream_intimate_theme_enabled: ['boolean'],
       dream_afterglow_mode: ['text'], enable_rest_reply_simulation: ['boolean'],
@@ -569,6 +569,21 @@ test('life settings expose their role and window write layers independently', as
   assert.match(harnessed.painted.life, /data-wb-field="sleep_enabled"[^>]*>/);
   assert.match(harnessed.painted.life, /class="wb-context-tip"[^>]*>保存到：[^<]*当前角色默认/);
   assert.match(harnessed.painted.life, /class="wb-context-tip"[^>]*>保存到：[^<]*当前窗口覆盖/);
+});
+
+test('the Life workspace exposes the multiline role seed editor and submits its contents', async () => {
+  assert.match(app, /mountConfigEditor\('lifeConfigWorkspace',[^;]+?sectionIds:\[[^\]]*'interests'/);
+  const view = harness(['life'], {life:{sectionIds:['interests']}});
+  const [editor] = await loaded(view, ['life']);
+  assert.match(view.painted.life, /<textarea[^>]+data-wb-field="interest_seeds"/);
+  assert.equal(editor.state.container.fields.interest_seeds.writeLayer, 'role');
+  const changes = {interest_seeds: '编程\ncreator:小溪'};
+  const saving = editor.saveField('interest_seeds', changes.interest_seeds);
+  await drains();
+  assert.equal(view.requests[1].body.section, 'life');
+  assert.deepEqual(plain(view.requests[1].body.changes), changes);
+  view.requests[1].resolve({result:{operation_id:'save-seeds', replayed:false}, status:payload('life', changes, TOKEN('b'))});
+  assert.equal((await saving).state, 'saved');
 });
 
 test('a section the route never answered is refused instead of half-applied', async () => {
