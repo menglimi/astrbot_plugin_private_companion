@@ -16,6 +16,7 @@ import time
 from typing import Iterator
 
 from .sqlite_tuning import SqliteTuningProfile, active_sqlite_tuning_profile, tuning_profile
+from .read_cache import RevisionReadCache
 from .tuning_config import active_write_batch_window_ms
 from .write_batcher import WriteBehindBatcher
 
@@ -650,6 +651,7 @@ class StorageRuntime:
         self._transaction_rollback_epoch = 0
         self._configuration_only = False
         self._configuration_store: StorageRuntime | None = None
+        self._read_cache = RevisionReadCache(self)
         self._write_batcher = WriteBehindBatcher(
             self,
             window_seconds=active_write_batch_window_ms() / 1000.0,
@@ -662,6 +664,17 @@ class StorageRuntime:
     @property
     def reader_pool_size(self) -> int:
         return self._reader_pool_size
+
+    @property
+    def read_cache(self) -> RevisionReadCache:
+        return self._read_cache
+
+    def invalidate_read_cache(self) -> None:
+        """Drop all cached revision-keyed read projections on this runtime."""
+        self._read_cache.clear()
+        config_store = self._configuration_store
+        if config_store is not None and config_store is not self:
+            config_store.invalidate_read_cache()
 
     def apply_tuning_profile(
         self,
@@ -1099,6 +1112,7 @@ class StorageRuntime:
                 self._table_exists_cache.clear()
                 self._unhashed_context_cache.clear()
                 self._initialized_schemas.clear()
+            self._read_cache.clear()
             configuration_store = self._configuration_store
             self._configuration_store = None
         finally:

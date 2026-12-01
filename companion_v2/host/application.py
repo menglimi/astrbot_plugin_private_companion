@@ -244,6 +244,22 @@ class CompanionApplication:
     # 60 ms is far below the 1 s the runtime already calls a slow operation, and far
     # above what the rotation needs when the store is healthy.
     TICK_BUDGET_SECONDS = 0.06
+    # Maximum idle wait when no deadline is nearer.  Operators or tests may tune
+    # this cadence without altering immediate wakeups via ``notify()``.
+    IDLE_TICK_INTERVAL_SECONDS = 1.0
+    # Bounded cooperative yield when a tick overflows ``TICK_BUDGET_SECONDS`` or
+    # defers on a transient SQLite lock.  Instead of spinning with ``timeout=0``
+    # (``await asyncio.sleep(0)``) and starving sibling HTTP/WebUI handlers on the
+    # shared event loop, the driver yields via ``_wake.wait()`` with bounded
+    # exponential backoff so foreground intake still wakes immediately while
+    # deferred background slices drain smoothly without spin storms.
+    MAINTENANCE_OVERFLOW_YIELD_MIN_SECONDS = 0.02
+    MAINTENANCE_OVERFLOW_YIELD_MAX_SECONDS = 0.25
+    SQLITE_DEFERRED_YIELD_SECONDS = 0.05
+    # Cap consecutive 0 ms continuation turns even when background units report
+    # ready pages or a deadline is already due, preventing unbounded loop starvation.
+    IMMEDIATE_SPIN_BURST_LIMIT = 2
+    COOPERATIVE_SPIN_YIELD_SECONDS = 0.01
     # Names of the units whose result means "this owner has more ready pages". The
     # sleep calculation reads their results by prefix.
     BACKGROUND_UNIT_PREFIX = "background-"
@@ -1374,6 +1390,51 @@ class CompanionApplication:
         )
         return min((deadline for deadline in candidates if deadline is not None), default=None)
 
+    def _next_drive_wait(self, *, maintenance, deadline, now, overflow_streak: int, spin_streak: int):
+        """Compute ``(timeout_seconds, next_overflow_streak, next_spin_streak, force_cooperative_yield)``.
+
+        A slice that overflowed ``TICK_BUDGET_SECONDS`` or deferred on a transient
+        SQLite lock never falls into a 0 ms busy-spin loop: it returns a bounded
+        positive backoff so the shared asyncio loop can serve WebUI/HTTP I/O
+        while still waking immediately on foreground ``self.notify()``.
+        """
+        sqlite_deferred = any(
+            isinstance(value, dict) and value.get("deferred") == "sqlite_operational_error"
+            for value in maintenance.results.values()
+        )
+        has_more_pages = any(
+            bool(value) for name, value in maintenance.results.items()
+            if name.startswith(self.BACKGROUND_UNIT_PREFIX)
+        )
+        raw_deadline = max(0.0, (deadline - now).total_seconds()) if deadline is not None else None
+        deadline_due = raw_deadline is not None and raw_deadline <= 0.0
+
+        max_yield = max(0.005, float(self.MAINTENANCE_OVERFLOW_YIELD_MAX_SECONDS))
+        if not maintenance.completed:
+            next_overflow = overflow_streak + 1
+            base = (
+                float(self.SQLITE_DEFERRED_YIELD_SECONDS)
+                if sqlite_deferred
+                else float(self.MAINTENANCE_OVERFLOW_YIELD_MIN_SECONDS)
+            )
+            yield_seconds = min(max_yield, max(0.005, base) * (2 ** min(next_overflow - 1, 4)))
+            return yield_seconds, next_overflow, 0, next_overflow >= 3
+
+        if has_more_pages or deadline_due:
+            next_spin = spin_streak + 1
+            if next_spin <= int(self.IMMEDIATE_SPIN_BURST_LIMIT):
+                return 0.0, 0, next_spin, False
+            base_spin = max(0.005, float(self.COOPERATIVE_SPIN_YIELD_SECONDS))
+            yield_seconds = min(
+                max_yield,
+                base_spin * (2 ** min(next_spin - int(self.IMMEDIATE_SPIN_BURST_LIMIT) - 1, 4)),
+            )
+            return yield_seconds, 0, next_spin, next_spin >= int(self.IMMEDIATE_SPIN_BURST_LIMIT) + 3
+
+        idle_cap = max(0.05, float(self.IDLE_TICK_INTERVAL_SECONDS))
+        wait_seconds = min(raw_deadline, idle_cap) if raw_deadline is not None else idle_cap
+        return wait_seconds, 0, 0, False
+
     async def _drive(self):
         try:
             loop = asyncio.get_running_loop()
@@ -1383,6 +1444,8 @@ class CompanionApplication:
             next_wal_checkpoint = loop.time()
             next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INITIAL_DELAY_SECONDS
             next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
+            overflow_streak = 0
+            spin_streak = 0
             while self.state == "running":
                 self._wake.clear()
                 try:
@@ -1400,11 +1463,6 @@ class CompanionApplication:
                     deadline = await self._run_in_thread(
                         self._next_drive_wake, excluded, check_flow=len(self._workers) < self.worker_limit,
                     )
-                    # A slice that ran out of budget has work ready right now, and so has
-                    # a background unit that reported more pages; both mean "do not sleep".
-                    more_background = not maintenance.completed or any(
-                        bool(value) for name, value in maintenance.results.items()
-                        if name.startswith(self.BACKGROUND_UNIT_PREFIX))
                     await asyncio.sleep(0)
                     if loop.time() >= next_contact_schedule_check:
                         await self.contact_schedule.advance_async()
@@ -1443,10 +1501,20 @@ class CompanionApplication:
                     delivery_deadline = await self._run_in_thread(self.background.next_wake)
                     if delivery_deadline is not None:
                         deadline = min(deadline, delivery_deadline) if deadline else delivery_deadline
-                    timeout = max(0, (deadline - self.now()).total_seconds()) if deadline else None
-                    timeout = 0 if more_background else min(timeout, 1.0) if timeout is not None else 1.0
+                    timeout, overflow_streak, spin_streak, force_yield = self._next_drive_wait(
+                        maintenance=maintenance,
+                        deadline=deadline,
+                        now=self.now(),
+                        overflow_streak=overflow_streak,
+                        spin_streak=spin_streak,
+                    )
                     if timeout == 0:
-                        await asyncio.sleep(0)  # Bounded pages yield to intake, cancellation and other routes.
+                        await asyncio.sleep(0)  # Bounded burst pages yield to intake, cancellation and other routes.
+                        continue
+                    if force_yield and self._wake.is_set():
+                        # Even if workers keep calling notify() during sustained budget
+                        # overflow, yield a real timer slice so HTTP/WebUI handlers run.
+                        await asyncio.sleep(min(timeout, float(self.MAINTENANCE_OVERFLOW_YIELD_MIN_SECONDS)))
                         continue
                     try:
                         await asyncio.wait_for(self._wake.wait(), timeout=timeout)

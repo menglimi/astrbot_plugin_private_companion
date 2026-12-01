@@ -361,6 +361,9 @@ with StorageRuntime.open(data_root=sys.argv[1], installation_id=INSTALLATION) as
                                        (target.key, json.dumps(target.document()), NOW.isoformat()))
                     connection.executemany("INSERT INTO configuration_values VALUES (?, ?, ?, 1)",
                                            ((target.key, f"field.{i}", json.dumps(i + 1)) for i in range(total)))
+            # Measure cold SQLite read complexity apples-to-apples across table sizes
+            # without letting unchanged identity/persona caches skew the second pass.
+            self.runtime.invalidate_read_cache()
             statements = []
             with self.runtime.read_snapshot() as connection:
                 connection.set_trace_callback(statements.append)

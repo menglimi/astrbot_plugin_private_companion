@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+from types import MappingProxyType
 from typing import Mapping, Protocol
 
 from companion_v2.storage.codec import encode_timestamp
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.storage.runtime import StorageRuntime
 
 from .models import ConfigTarget, ConfigurationError, EffectiveValue, Scalar, encode
@@ -47,6 +49,9 @@ class ConfigurationOwner(Protocol):
     ) -> OwnerWrite: ...
 
 
+_SPARSE_CONFIG_TABLES = frozenset({"configuration_targets", "configuration_values"})
+
+
 class SparseConfigurationOwner:
     owner_id = "configuration"
     supports_reset = True
@@ -65,8 +70,7 @@ class SparseConfigurationOwner:
         # Contact owner merges legacy rhythm addresses before applying sharing.
         return local if self.owner_id == "proactive.contact" else overlay_snapshot(self.runtime, target, fields, local)
 
-    def read_local(self, target: ConfigTarget, fields: tuple[FieldDefinition, ...]) -> OwnerSnapshot:
-        """Original sparse values, without account-sharing projection (seeding/veto)."""
+    def _load_local(self, target: ConfigTarget, fields: tuple[FieldDefinition, ...]) -> OwnerSnapshot:
         ids = tuple(field.field_id for field in fields)
         placeholders = ",".join("?" for _ in ids)
         layers = target.chain()
@@ -93,7 +97,12 @@ class SparseConfigurationOwner:
                     value = field.validate(stored_value)
                     source = layer
             effective[field.field_id] = EffectiveValue(value, source, source == target, source_revision)
-        return OwnerSnapshot(revision, tuple(dependencies), effective)
+        return OwnerSnapshot(revision, tuple(dependencies), MappingProxyType(effective))
+
+    def read_local(self, target: ConfigTarget, fields: tuple[FieldDefinition, ...]) -> OwnerSnapshot:
+        """Original sparse values, without account-sharing projection (seeding/veto)."""
+        cache_key = ("sparse_config.read_local", target.key, fields)
+        return cached_read(self.store, cache_key, _SPARSE_CONFIG_TABLES, lambda: self._load_local(target, fields))
 
     def write(
         self, target: ConfigTarget, fields: tuple[FieldDefinition, ...], *,

@@ -15,6 +15,7 @@ from companion_v2.identity_policy.repository import PersistentIdentityDirectory
 from companion_v2.identity_policy.personas import PersonaDirectory
 from companion_v2.storage.codec import encode_timestamp
 from companion_v2.storage.models import OperationState
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.storage.repositories import OperationRepository
 from companion_v2.storage.runtime import StorageRuntime
 
@@ -110,13 +111,18 @@ class ConfigurationService:
         owner = self._owners[definitions[0].owner_id]
         owned = owner.read(target, definitions)
         from companion_v2.relationships.account_link_settings import change_keys
-        keys = change_keys(self.runtime, target, group_id)
+        keys = tuple(change_keys(self.runtime, target, group_id))
         placeholders = ",".join("?" for _ in keys)
-        sequence = self.store.read_one(
-            f"""SELECT COALESCE(MAX(sequence), 0) AS n FROM configuration_changes
-                WHERE target_key IN ({placeholders}) AND group_id = ? AND changed = 1""",
-            (*keys, group_id),
-        )["n"]
+        sequence = cached_read(
+            self.store,
+            ("configuration.change_seq", keys, group_id),
+            frozenset({"configuration_changes"}),
+            lambda: self.store.read_one(
+                f"""SELECT COALESCE(MAX(sequence), 0) AS n FROM configuration_changes
+                    WHERE target_key IN ({placeholders}) AND group_id = ? AND changed = 1""",
+                (*keys, group_id),
+            )["n"],
+        )
         effective = owned.fields
         resolution = fingerprint({
             "schema": self.registry.fingerprint, "target": target.key, "group": group_id,
