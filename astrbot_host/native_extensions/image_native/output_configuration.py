@@ -449,9 +449,16 @@ def save_configuration(plugin, revision, changes):
         if not isinstance(item, dict) or item.keys() - {"id", "name", "enabled", "platform", "model",
                 "width", "height", "size_label", "quality", "response_format", "max_reference_images",
                 "base_url", "api_key", "api_key_set", "legacy_protocol_defaults",
-                "clear_api_key", "clear_custom_headers", "timeout_seconds", "custom_headers", "custom_headers_set",
+                "clear_api_key", "clear_custom_headers", "timeout_seconds", "poll_interval_seconds",
+                "custom_headers", "custom_headers_set",
                 "custom_header_names", "ratio"}:
             raise NativeImageError("invalid_configuration")
+        if "poll_interval_seconds" in item:
+            poll_interval = item.get("poll_interval_seconds")
+            if (isinstance(poll_interval, bool)
+                    or not isinstance(poll_interval, (int, float))
+                    or not 0.5 <= float(poll_interval) <= 60.0):
+                raise NativeImageError("invalid_configuration")
         identifier = item.get("id")
         if not isinstance(identifier, str) or not identifier or len(identifier) > 128 or identifier in ids:
             raise NativeImageError("invalid_configuration")

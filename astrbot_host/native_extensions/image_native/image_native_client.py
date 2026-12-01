@@ -8,7 +8,7 @@ from typing import Callable
 
 import aiohttp
 
-from .comfyui_service import ComfyUIService
+from .comfyui_service import ComfyDownloadError, ComfyUIService
 from .comfyui_workflows import fill_workflow, validate_mapping
 from .image_operations import inspect_image
 from .image_preparation_task import PreparationError
@@ -129,18 +129,23 @@ class NativeClient:
         return await self.comfy.get_result(task_id)
 
     async def download_comfy(self, url: str) -> bytes:
-        if not url.startswith(self.config["base_url"] + "/view?"):
+        base_url = (
+            self.comfy.base_url
+            if self.comfy is not None
+            else str(self.config.get("base_url") or "").strip().rstrip("/")
+        )
+        if not base_url or not url.startswith(base_url + "/view?"):
             raise PreparationError("output_unavailable")
-        session = await self._http()
-        async with session.get(url, allow_redirects=False) as response:
-            if response.status != 200:
-                raise PreparationError("output_unavailable")
-            raw = bytearray()
-            async for chunk in response.content.iter_chunked(65536):
-                raw.extend(chunk)
-                if len(raw) > 50 * 1024 * 1024:
-                    raise PreparationError("output_size_limit")
-            return bytes(raw)
+        if self.comfy is None:
+            raise PreparationError("output_unavailable")
+        try:
+            return await self.comfy._download_bytes(url)
+        except ComfyDownloadError as exc:
+            if exc.code == "output_size_limit":
+                raise PreparationError("output_size_limit") from exc
+            if exc.code == "output_redirect_blocked":
+                raise PreparationError("output_redirect_blocked") from exc
+            raise PreparationError("output_unavailable") from exc
 
     async def cancel_comfy(self, task_id: str, output_node: str) -> dict:
         self.comfy._tasks[task_id] = output_node
