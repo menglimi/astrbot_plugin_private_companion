@@ -7,6 +7,8 @@ still passes capability installation, role enablement, per-conversation consent,
 host credentials and the generation check.
 """
 
+import re
+
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.role_settings import RoleSharedSettingsOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
@@ -45,6 +47,7 @@ DEFAULTS = {
     # V1 的「生活说说」：低频率、按概率把角色自己的生活发到空间。它不替代
     # 上面的 publish_enabled（总闸），也不绕过 policy 的间隔/每日上限/去重。
     "life_publish_enabled": False,
+    "life_publish_active_hours": "9-23",
     "life_publish_probability": 0.5,
     "life_publish_min_interval_hours": 6,
     "life_publish_max_daily": 1,
@@ -85,8 +88,22 @@ BOOLEAN_FIELDS = ("enabled", "like_enabled", "comment_enabled", "publish_enabled
 INTEGER_FIELDS = tuple(LIMITS)
 PROBABILITY_FIELDS = ("life_publish_probability",) + tuple(
     f"{item.topic.value}_min_confidence" for item in TOPIC_SPECS)
-TEXT_FIELDS = ("topic_prompt_guidance", "life_publish_style_prompt", "owner_uin") + tuple(
+TEXT_FIELDS = ("topic_prompt_guidance", "life_publish_active_hours", "life_publish_style_prompt", "owner_uin") + tuple(
     f"{item.topic.value}_scenes" for item in TOPIC_SPECS)
+_ACTIVE_HOURS_PATTERN = re.compile(r"([0-9]{1,2})(?::([0-5][0-9]))?\s*-\s*([0-9]{1,2})(?::([0-5][0-9]))?")
+
+
+def parse_life_publish_active_hours(value):
+    """Read one local time window as start and end minutes of day."""
+    match = _ACTIVE_HOURS_PATTERN.fullmatch(value.strip()) if isinstance(value, str) else None
+    if match:
+        start_hour, start_minute, end_hour, end_minute = (int(part or 0) for part in match.groups())
+        start = start_hour * 60 + start_minute
+        end = end_hour * 60 + end_minute
+        if start < 1440 and end <= 1440 and start != end:
+            return start, end
+    raise ConfigurationError("qzone_configuration_invalid",
+                             "自动发布时段请填 9-23 或 09:30-22:30，全天可填 0-24")
 
 
 def validate(values):
@@ -105,6 +122,7 @@ def validate(values):
             raise ConfigurationError("qzone_configuration_invalid", f"{name} must be a confidence from 0 to 1")
     if type(values["topic_prompt_guidance"]) is not str or len(values["topic_prompt_guidance"]) > 4000:
         raise ConfigurationError("qzone_configuration_invalid", "topic_prompt_guidance is too long")
+    parse_life_publish_active_hours(values["life_publish_active_hours"])
     if type(values["life_publish_style_prompt"]) is not str or len(values["life_publish_style_prompt"]) > 512:
         raise ConfigurationError("qzone_configuration_invalid", "life_publish_style_prompt is too long")
     owner_uin = values["owner_uin"]
@@ -138,6 +156,8 @@ def configuration_fields():
             options["decimal_places"] = 3
         if name == "topic_prompt_guidance":
             options["maximum_chars"] = 4000
+        elif name == "life_publish_active_hours":
+            options["maximum_chars"] = 16
         elif name in TEXT_FIELDS:
             options["maximum_chars"] = 512
         fields.append(FieldDefinition(GROUP + "." + name, GROUP, GROUP, kind, value,

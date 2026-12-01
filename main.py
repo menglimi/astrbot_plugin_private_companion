@@ -117,6 +117,7 @@ from .astrbot_host.functional_commands import (
     classify_functional_command, inject_functional_command_instruction, prepare_telegram_voice_language_receipt,
 )
 from .astrbot_host.group_command import receive_group_llm_command
+from .astrbot_host.diagnostic_command import receive_diagnostic_command
 from .astrbot_host.reset_command import receive_reset_command
 from .astrbot_host.phone_command import receive_phone_command
 from companion_v2.conversation.group_llm_block import GroupLLMBlock
@@ -318,6 +319,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._startup_failure_at = 0.0
             self._session_settings_warm_task = None
             self._qzone_life_publisher = None
+            self._qzone_credential_watch = None
             self.config = config if config is not None else {}
             default_data_root = resolve_data_root(Path(StarTools.get_data_dir(PLUGIN_NAME)).resolve())
             data_root = prepare_storage_root(default_data_root, self.config)
@@ -457,11 +459,32 @@ class PrivateCompanionV2StagingPlugin(Star):
             user_id = getter() if callable(getter) else ""
         return str(user_id or "")
 
+    def _laya_debounce_service(self, context=None):
+        staging = getattr(self, "staging", None)
+        session = getattr(staging, "session", None) or getattr(staging, "last_session", None)
+        application = getattr(session, "application", None)
+        resolver = getattr(application, "laya_decision_resolver", None)
+        if callable(resolver) and context is not None:
+            try:
+                return resolver(context)
+            except Exception:
+                return None
+        return None
+
     def _private_debounce_manager(self):
         manager = getattr(self, "_private_debounce", None)
         if manager is None:
-            from .astrbot_host.private_semantic_debounce import classifier_from_config
-            manager = PrivateDebounce(semantic=classifier_from_config(getattr(self, "config", None) or {}))
+            from .astrbot_host.private_semantic_debounce import (
+                LayaTurnCompleteness, classifier_from_config,
+            )
+            config = getattr(self, "config", None) or {}
+            manager = PrivateDebounce(
+                semantic=classifier_from_config(config),
+                laya_semantic=LayaTurnCompleteness(
+                    self._laya_debounce_service,
+                    options=config.get("private_debounce_semantic") if isinstance(config, dict) else None,
+                ),
+            )
             self._private_debounce = manager
         return manager
 
@@ -747,6 +770,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         return lock
 
     async def initialize(self) -> None:
+        from .astrbot_host.astrbot_compat import ensure_dashboard_registration
+
+        ensure_dashboard_registration(self)
         self._private_debounce_manager()
         if self._session_settings_warm_task is None or self._session_settings_warm_task.done():
             self._session_settings_warm_task = asyncio.create_task(
@@ -758,6 +784,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         if self._qzone_life_publisher is None:
             from .astrbot_host.qzone_life_publish import QzoneLifePublisher
             self._qzone_life_publisher = QzoneLifePublisher(self.staging).start()
+        watch = getattr(self, "config", {}).get("qzone_credential_watch", {})
+        if isinstance(watch, dict) and watch.get("enabled") is True and getattr(self, "_qzone_credential_watch", None) is None:
+            from .astrbot_host.qzone_credential_watch import QzoneCredentialWatch
+
+            self._qzone_credential_watch = QzoneCredentialWatch(
+                self.staging, notify_admin=watch.get("notify_admin", True) is True,
+            ).start()
         if self.staging.settings is None or not self.staging.settings.enabled:
             logger.info("[CompanionV2] 共享宿主已加载，等待账号与人格配置")
             return
@@ -1104,6 +1137,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 event, current, message, segment_index=segment_index)
 
         observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
+        application = getattr(getattr(self.staging, "session", None), "application", None)
         return {
             **connection_callbacks,
             "authorize": authorize_core_send,
@@ -1113,6 +1147,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             "on_reply_end": finish_core_reply_end,
             "prepare_send": prepare_core_voice,
             "media_submit": getattr(observer, "submit", None),
+            "application": application,
         }
 
     def _adopt_core_reply_delivery(self, event) -> bool:
@@ -1330,9 +1365,31 @@ class PrivateCompanionV2StagingPlugin(Star):
                 else:
                     logger.info("[CompanionV2] 全部重置由专用流程处理 event_ref=%s", event_ref)
                 return
+            # 答疑确认/取消走确定性直发快路径，免去 LLM 与 TTS 往返。
+            try:
+                diagnostic_command = await receive_diagnostic_command(self.staging, event, target=target)
+            except Exception as error:
+                diagnostic_command = None
+                logger.warning("[CompanionV2] 答疑确认指令处理异常 event_ref=%s error_type=%s",
+                               event_ref, type(error).__name__)
+            if diagnostic_command is not None:
+                suppress_default_reply(event)
+                if diagnostic_command.failure is not None:
+                    self._record_no_reply(event, diagnostic_command.failure.code, origin_key=origin_key,
+                                          channel=channel, event_ref=event_ref, stage="command")
+                else:
+                    logger.info("[CompanionV2] 答疑确认/取消由专用快路径处理 event_ref=%s", event_ref)
+                return
         is_calendar_command = (channel == "private" and not forwarded
                                and parse_calendar_command(str(getattr(event, "message_str", "") or "")))
         target_key = getattr(target, "target_id", None) if channel == "private" else None
+        if (channel == "private" and not forwarded and not is_calendar_command
+                and event_will_enter_astrbot_llm(event)):
+            # A forwarded Telegram update joins its burst; it is not a new word that
+            # should cut off the reply already being sent in this window.
+            observe_input = getattr(self.staging, "observe_private_window_input", None)
+            if callable(observe_input):
+                observe_input(event, target)
         if target_key and not is_calendar_command:
             await wait_for_quoted_forward(event, target, self._private_debounce_manager(),
                                           getattr(self.staging, "prepare_core_reply_context", None),
@@ -1551,7 +1608,11 @@ class PrivateCompanionV2StagingPlugin(Star):
                 )
                 effective_policy = forward_burst_debounce_policy(
                     policy, has_forwards=burst_has_forwards)
-                status = await debounce_manager.configure(debounce_pending, event, effective_policy)
+                status = await debounce_manager.configure(
+                    debounce_pending, event, effective_policy,
+                    context=getattr(core_reply_plan, "context", None),
+                    event_ref=event_ref,
+                )
                 if status == "configuring":
                     status = await debounce_manager.wait_for_resolution(debounce_pending, event)
                 if status == "active":
@@ -1803,6 +1864,13 @@ class PrivateCompanionV2StagingPlugin(Star):
             return
         event.is_wake = True
         event.is_at_or_wake_command = True
+        if application is not None:
+            try:
+                from .astrbot_host.core_reply_media import repair_quoted_bot_generated_images
+                await repair_quoted_bot_generated_images(event, prepared, application=application)
+            except Exception as error:
+                logger.debug("[CompanionV2] 引用自发图本地补齐跳过 event_ref=%s error_type=%s",
+                             event_ref, type(error).__name__)
         if (channel == "private" and not guard_outcome.get("had_active_turn")
                 and event_will_enter_astrbot_llm(event)
                 and (plain_text is not None or bool(str(prepared.get("text") or "").strip()))):
@@ -1944,7 +2012,11 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_waiting_llm_request(priority=-1000000)
     async def observe_companion_core_waiting_llm_request(self, event: AstrMessageEvent):
+        from .astrbot_host.qq_pre_reply_reaction import apply_pre_reply_reaction
+
         observe_core_waiting_llm_request(event, now=self.staging.now)
+        await apply_pre_reply_reaction(event, config=getattr(self, "config", {}),
+                                       core_extra_key=CORE_REPLY_CONTEXT_EXTRA)
         try:
             await self._route_core_video_to_image_provider(event)
         except Exception as error:
@@ -2380,10 +2452,15 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_agent_done()
     async def observe_companion_core_agent_done(self, event: AstrMessageEvent, run_context, response):
+        from .astrbot_host.core_reply_image_delivery import complete_generated_image_delivery
+        from .astrbot_host.core_reply_tool_dispatch import active_core_runner
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
         self._private_reply_followups().finish(event)
         restore_core_voice_authoring(event)
+        await complete_generated_image_delivery(event, response, runner=active_core_runner(event, run_context))
         await close_core_reply_turn(event, response, release=True)
+        from .astrbot_host.core_reply import track_private_reply_history
+        track_private_reply_history(event, run_context, response)
         close_core_reply_tool_guard(event, run_context)
         restore_core_tool_dispatch(event, run_context)
         observe_core_agent_done(event, run_context, response)
@@ -2432,10 +2509,14 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_using_llm_tool()
     async def observe_companion_core_tool_begin(self, event: AstrMessageEvent, tool, tool_args):
         observe_core_tool_started(event, tool)
+        from .astrbot_host.core_reply_external_images import observe_external_tool_begin
+        observe_external_tool_begin(event, tool, tool_args)
 
     @filter.on_llm_tool_respond()
     async def observe_companion_core_tool_done(self, event: AstrMessageEvent, tool, tool_args, tool_result):
         observe_core_tool_finished(event, tool)
+        from .astrbot_host.core_reply_external_images import observe_external_tool_end
+        observe_external_tool_end(event, tool, tool_args, tool_result)
 
     # The agent boundary is the last chance to make the history legal: the SDK
     # converts req.contexts into run_context.messages right after the request
@@ -2471,9 +2552,17 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.warning("[CompanionV2] 视频输入状态重写失败 error_type=%s",
                            type(error).__name__)
 
-        if getattr(getattr(event, "platform_meta", None), "name", None) == "telegram":
-            from .astrbot_host.telegram_request import protect_telegram_request
-            protect_telegram_request(event, req)
+    # Runs after every other request hook, so history and late additions are covered too.
+    @filter.on_llm_request(priority=-1000001)
+    async def protect_companion_telegram_request(self, event: AstrMessageEvent, req):
+        from .astrbot_host.telegram_request import protect_telegram_request
+        protect_telegram_request(event, req)
+
+    # AstrBot rebuilds image notices after the request hooks; the assembled messages get the same pass.
+    @filter.on_agent_begin(priority=-1000001)
+    async def protect_companion_telegram_messages(self, event: AstrMessageEvent, run_context):
+        from .astrbot_host.telegram_request import protect_telegram_messages
+        protect_telegram_messages(event, run_context)
 
     @filter.on_agent_begin(priority=-1000000)
     async def repair_companion_core_runner_history(self, event: AstrMessageEvent, run_context):
@@ -2483,6 +2572,9 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
+        from .astrbot_host.qq_pre_reply_reaction import clear_pre_reply_reaction
+
+        await clear_pre_reply_reaction(event)
         followup_guard = getattr(self, "_core_followup_guard", None)
         if followup_guard is not None:
             followup_guard.finish_turn(event)
@@ -2555,7 +2647,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         activate_core_reply_delivery_guard(event)
         activate_core_reply_tracking(event)
         activate_core_reply_segmentation(event)
-        prepare_core_result_decoration(event)
+        get_config = getattr(getattr(self, "context", None), "get_config", None)
+        astrbot_config = get_config(event.unified_msg_origin) if callable(get_config) else None
+        prepare_core_result_decoration(event, astrbot_config=astrbot_config)
 
     @filter.on_decorating_result(priority=-1000001)
     async def suppress_companion_native_tool_repeat(self, event: AstrMessageEvent):
@@ -2647,6 +2741,9 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.info("[CompanionV2] 窗口临时上下文已清理")
 
     async def terminate(self) -> None:
+        from .astrbot_host.qq_pre_reply_reaction import cancel_all_pre_reply_reactions
+
+        await cancel_all_pre_reply_reactions()
         extension_api = getattr(self, "extension_api", None)
         close_memory = getattr(extension_api, "close_memory_providers", None)
         if callable(close_memory):
@@ -2677,6 +2774,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 await settings_task
             except asyncio.CancelledError:
                 pass
+        credential_watch = getattr(self, "_qzone_credential_watch", None)
+        self._qzone_credential_watch = None
+        if credential_watch is not None:
+            await credential_watch.close()
         qzone_publisher = getattr(self, "_qzone_life_publisher", None)
         self._qzone_life_publisher = None
         if qzone_publisher is not None:

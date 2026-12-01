@@ -252,15 +252,14 @@ class ImageStore:
             db.execute("UPDATE operations SET state='succeeded',receipt=?,error='',updated=? WHERE id=?", (document(receipt), time.time(), operation_id))
             return self._decode(db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone())
 
-    def artifact(self, scope: str, artifact_id: str) -> tuple[dict, bytes]:
+    def artifact(self, scope: str, artifact_id: str, *, load_content=True) -> tuple[dict, bytes]:
         with self.read_db() as db:
             self._current(db)
-            row = db.execute("SELECT metadata,data FROM artifacts WHERE scope=? AND id=?", (scope, artifact_id)).fetchone()
+            columns = "metadata,data" if load_content else "metadata"
+            row = db.execute(f"SELECT {columns} FROM artifacts WHERE scope=? AND id=?", (scope, artifact_id)).fetchone()
             if row is None:
                 raise NativeImageError("image_artifact_not_found")
-            metadata, raw = json.loads(row["metadata"]), self._load_media_bytes(bytes(row["data"]))
-            if inspect_image(raw) != {key: metadata[key] for key in ("sha256", "size_bytes", "media_type", "width", "height", "frame_count")}:
-                raise NativeImageError("image_artifact_corrupt")
+            metadata = json.loads(row["metadata"])
             receipt = metadata["operation_receipt"]
             descriptor = {key: value for key, value in metadata.items() if key != "operation_receipt"}
             if (descriptor not in receipt.get("artifacts", ()) or metadata["artifact_id"] != artifact_id
@@ -271,6 +270,11 @@ class ImageStore:
             operation = self._decode(db.execute("SELECT * FROM operations WHERE id=? AND scope=?", (metadata["operation_id"], scope)).fetchone())
             if operation["state"] != "succeeded" or operation["receipt"] != receipt:
                 raise NativeImageError("image_receipt_corrupt")
+            raw = b""
+            if load_content:
+                raw = self._load_media_bytes(bytes(row["data"]))
+                if inspect_image(raw) != {key: metadata[key] for key in ("sha256", "size_bytes", "media_type", "width", "height", "frame_count")}:
+                    raise NativeImageError("image_artifact_corrupt")
             return metadata, raw
 
     def migrate_artifacts_to_files(self, *, batch_size: int = 64) -> dict[str, int]:

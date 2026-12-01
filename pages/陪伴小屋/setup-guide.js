@@ -2,6 +2,7 @@
 "use strict";
 window.CompanionSetup = (() => {
   const PREFIX = "setup";
+  const SETUP_CONFIG_ENDPOINT = "/astrbot_plugin_private_companion/setup/config";
   /* 八步对齐旧版引导：基础连通 → 模型 → 人格与世界知识 → 关系教学 →
      主动功能（含私聊强度） → 日程与观察 → 群聊配置 → 主动消息测试。 */
   const ORDER = ["binding", "model", "knowledge", "relationships", "proactive", "life", "group",
@@ -85,21 +86,36 @@ window.CompanionSetup = (() => {
       note: "被叫到时怎么接、平时是否观察、要不要主动插话。"}}},
   };
   let stepEditor = null;
+  let stepEditorHost = null;
+  let stepEditorKey = "";
   function stopStepEditor() {
-    stepEditor?.stop?.();
+    if (stepEditor?.unmount) stepEditor.unmount();
+    else stepEditor?.stop?.();
     stepEditor = null;
+    stepEditorHost = null;
+    stepEditorKey = "";
   }
   function mountStepEditor(step) {
     const block = STEP_EDITORS[step];
     const host = root?.querySelector("#setupStepEditor");
     if (!block || !host) return;
-    stepEditor = window.CompanionConfigEditors?.create?.(block.kinds, () => host, block.views || {});
+    const binding = state?.binding || {};
+    const scopeKey = JSON.stringify([binding.platform_id, binding.account_id, binding.participant_id, binding.role_id]);
+    const key = step + scopeKey;
+    if (stepEditor && stepEditorKey === key) {
+      if (host !== stepEditorHost) host.replaceWith(stepEditorHost);
+      return;
+    }
+    stopStepEditor();
+    const views = Object.fromEntries(block.kinds.map(kind => [kind, {...block.views[kind], scopeKey}]));
+    stepEditor = window.CompanionConfigEditors?.create?.(block.kinds, () => host, views, SETUP_CONFIG_ENDPOINT);
     if (stepEditor) {
+      stepEditorHost = host;
+      stepEditorKey = key;
       stepEditor.restore?.();
       stepEditor.paint?.();
-      void stepEditor.read?.();
     } else {
-      host.innerHTML = `<p class="setup-inline-unavailable">当前角色的设置工作台暂不可用，请重新读取后再试。</p>`;
+      host.innerHTML = `<p class="setup-inline-unavailable" role="status">暂时无法加载设置工作台。</p>${button("retry-step-editor", "重新读取")}`;
     }
   }
   function nextStepPreview(step) {
@@ -174,6 +190,7 @@ window.CompanionSetup = (() => {
       setup_model_apply_failed: "模型已通过校验，但保存或初始化没有完成。请查看 AstrBot 日志并重新读取状态。",
       setup_model_required: "请先选择一个可用的插件通用模型。",
       setup_binding_confirmation_required: "请先确认核心管理员私聊窗口。",
+      setup_steps_incomplete: "请完成或跳过前面的配置步骤，再运行主动联系测试。",
       setup_finish_failed: "完成引导检查未通过，请核对上方缺项后重试。",
       model_route_unavailable: "当前小屋角色没有可编辑的模型路由，请切换到已关联私聊的人格。",
       model_route_scope_changed: "小屋角色已经切换，请重新读取当前角色的模型路由后再保存。",
@@ -3347,13 +3364,13 @@ window.CompanionSetup = (() => {
         ? `平台已确认发送测试消息 · ${escape(test?.finished_at || "")}`
         : state?.finished_at
         ? `已通过体检确认就绪 · ${escape(state.finished_at)}`
-        : "平台已确认发送测试消息";
+        : "首次设置进度已保留";
       return `<section class="setup-stage setup-finished">
         <p class="setup-kicker">首次连接</p><h3>首次设置已完成</h3>
         <p>核心管理员窗口、模型与初始资料已记录。之后直接使用陪伴小屋和聊天窗口，不需要重新走向导。</p>
         <p class="setup-test-receipt setup-connection-state ${accepting ? "" : "is-stopped"}">${accepting ? "当前版本正在接收消息" : "首次设置已保留，当前运行实例尚未接收消息"}</p>
         <p class="setup-test-receipt">${receiptText}</p>
-        <div class="setup-actions">${accepting ? "" : button("reconnect-host", "重新连接", {primary: true})}${homeButton("进入陪伴小屋", !accepting)}</div>
+        <div class="setup-actions">${accepting ? button("open-proactive-diagnostic", "测试主动消息") : button("reconnect-host", "重新连接", {primary: true})}${homeButton("进入陪伴小屋", !accepting)}</div>
       </section>`;
     }
     const canFinishDirectly = Boolean(setupHealth ? setupHealth.can_finish : (state?.binding_confirmed && state?.model?.provider_id));
@@ -3380,7 +3397,7 @@ window.CompanionSetup = (() => {
     return `<section class="setup-stage">
       <p class="setup-kicker">第 8 步 · 约 1 分钟</p><h3>测试主动消息</h3>
       ${healthChecklistMarkup()}
-      <p>当前版本会为当前角色发起一次主动联系，完整经过主动联系模型、策略检查与真实投递。只有勾选同意后才会发送；若平台回执未知，不会重复补发。如果暂时不想发送测试消息，也可以直接完成并启动。</p>
+      <p>测试经过当前角色的模型、策略检查和真实投递。首次还没有私聊历史时，会使用一条测试情境。你可以直接完成并启动，也可以勾选同意后发送测试。</p>
       <label class="setup-opt-in"><input type="checkbox" data-setup-proactive-opt-in ${proactiveOptIn ? "checked" : ""} ${busy ? "disabled" : ""}><span>我同意当前版本向已绑定的管理员私聊发送一次主动联系测试</span></label>
       ${noticeMarkup()}
       <div class="setup-actions">${button("proactive-test", "运行主动联系测试", {primary: true, disabled: !proactiveOptIn})}${canFinishDirectly ? button("finish-setup", "跳过测试，直接完成并启动") : ""}${stepNavActions("proactive_test")}</div>
@@ -3528,6 +3545,8 @@ window.CompanionSetup = (() => {
 
   function render() {
     if (!root) return;
+    if (migrationOnly || !state?.prepared || advancedOpen || (state.ready && !wizardReopened)
+        || (state.upgrade?.present && !state.upgrade?.configured) || !STEP_EDITORS[currentStep()]) stopStepEditor();
     for (const details of root.querySelectorAll?.("[data-migration-detail]") || []) {
       if (details.open) legacyOpenDetails.add(details.dataset.migrationDetail);
       else legacyOpenDetails.delete(details.dataset.migrationDetail);
@@ -3719,7 +3738,6 @@ window.CompanionSetup = (() => {
       if (result?.proactive_test?.state === "started") void watchProactive();
     } catch (error) {
       if (ticket !== generation) return;
-      state = null;
       notice = errorText(error, "当前版本管理接口暂时没有连通。");
       render();
     }
@@ -4430,6 +4448,17 @@ window.CompanionSetup = (() => {
         if (step === "model" && action === "complete-step" && isModelDirty()) {
           await saveSelectedModel({silentNotice: true});
         }
+        if (action === "complete-step" && STEP_EDITORS[step]) {
+          if (!stepEditor?.state?.instances?.length) throw new Error("请先读取这一步的设置，或选择暂时跳过。");
+          for (const instance of stepEditor.state.instances) {
+            if (instance.dirty() || instance.state.pending) {
+              const saved = await instance.saveBeforeLeave();
+              if (saved !== true) throw new Error(saved?.error || "这一步的设置尚未保存。");
+            } else if (instance.state.loading || !instance.state.status) {
+              throw new Error("请先读取这一步的设置，或选择暂时跳过。");
+            }
+          }
+        }
         await api("POST", "/complete", {step, skipped: action === "skip-step"});
         setupHealth = null;
         if (wizardReopened) {
@@ -4529,7 +4558,7 @@ window.CompanionSetup = (() => {
         ? legacyDisplayText(errorText(error, "操作未完成，请重新读取状态。"))
         : errorText(error, "操作未完成，请重新读取状态。");
       if (!migrationOnly) {
-        try { state = await api("GET", "/status"); } catch { state = null; }
+        try { state = await api("GET", "/status"); } catch { /* Keep the current step and its unsaved fields. */ }
       }
       render();
     } finally {
@@ -4816,6 +4845,11 @@ window.CompanionSetup = (() => {
       return;
     }
     const action = event.target.closest?.("[data-setup-action]")?.dataset.setupAction;
+    if (action === "retry-step-editor") { mountStepEditor(currentStep()); return; }
+    if (action === "open-proactive-diagnostic") {
+      window.navigate?.("manage", "maintenance", "diagnostics");
+      return;
+    }
     if (action === "retry-model-routes") { void retryQuickModels(); return; }
     if (action === "reopen-wizard") {
       wizardReopened = true;
@@ -5408,6 +5442,10 @@ window.CompanionSetup = (() => {
   }
 
   function mount(node, {migration = false, onState: stateListener = null} = {}) {
+    if (root && root === node && !migration && !migrationOnly) {
+      onState = typeof stateListener === "function" ? stateListener : onState;
+      return;
+    }
     unmount();
     root = node;
     busy = false;

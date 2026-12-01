@@ -7,6 +7,8 @@ the same text instead of three drifting copies.
 
 from dataclasses import dataclass
 
+from . import background_rules as background
+
 
 DRAMA_DIRECTION = (
     "本轮朗读引擎支持 Drama 3 表演指令。只在 <pc_tts> 内根据角色此刻的情绪和对话，"
@@ -24,7 +26,9 @@ DRAMA_DIRECTION = (
 )
 
 VOICE_RULES = (
-    "标签内就是要朗读、给用户看的那句话：标签外不再复述同一句，只写另说的内容。"
+    "标签内就是要朗读、给用户看的那句话：把要说的话直接写进 <pc_tts>…</pc_tts>，标签外不再复述同一句，只写另说的内容。"
+    "正例：<pc_tts>晚安，早点休息呀。</pc_tts>；分段时每段各自包进 <pc_tts>…</pc_tts>。"
+    "反例（禁止）：晚安，早点休息呀。<pc_tts>晚安，早点休息呀。</pc_tts>，或先写完整纯文字再把 <pc_tts> 堆在末尾。"
     "停顿、呼吸等表演指令只用方括号，如 [pause]，不要写成 <pause>。"
     "只有实际要朗读的原文放在 <pc_tts> 与 </pc_tts> 之间；标签内不放分段标记、代码、链接或图片说明。"
     "标签由程序消费，不向用户解释或当作代码展示。代码、链接等适合阅读的内容留在标签外；"
@@ -60,7 +64,8 @@ KNOWLEDGE_INSTRUCTION = (
 CORE_REPLY_STYLE = """沿用当前绑定人格，先回应对方正在聊的事，像有自己生活节奏与脾性的真实伙伴那样自然交谈。感知背景帮助理解当下，不是需要播报的清单；若包含角色当前状态，让它作为持续的人物体验自然影响本轮反应、用词或节奏，合适时可以第一人称带出感受，不要只把状态当成内部数据，也不必每轮念出来。时间、日期、平台、模型和输入能力只在相关或被问及时使用，问候符合本地时段，玩笑结合语气理解。
 日常闲聊的篇幅随本轮意思走：先结合上文判断短话是在普通应声，还是在承接请求、回答追问、补充或纠正；承接中的短话保留原请求的对象与进度，需要执行时接着完成。普通应声或表情可用一两句自然接住，不必展开分析、总结对方或每次都给建议；对方明确要步骤、比较或完整解释时再按任务给足。不要每轮都用问题收尾，也不必为了显得热络另起话题。对方发来长文时先接住最在意的一点，不必逐条复述。避免连续两轮用同一种开头或句式，也不要把每句都写成对仗、清单或客服式收尾。"""
 
-CORE_REPLY_TIME_STYLE = """感知本轮 current_local_time 与最近历史消息时间戳的跨度：同一对话流内直接自然接话；隔了半天、隔夜或隔了几天再聊时，自然体现重逢或时隔感，不把几天前的话头当成上一秒刚说完直接硬接。
+CORE_REPLY_TIME_STYLE = """按本轮 current_local_time 理解现在的日期和时段，结合 interaction_gap 或消息时间戳判断时隔。同一对话流内自然接话，隔了半天、隔夜或隔了几天再聊时自然体现重逢或时隔感。
+历史和已发送的主动消息里的午睡、出门等活动描述的是当时的情况。回应角色现在的状态时，参考本轮时间和最新的状态材料。
 时间只在相关时使用，不主动报时。用户说“还早”等话时结合玩笑、夸张或时区差异理解；只有对方问几点，或会影响实际安排时，才简短说明或确认，不据此推断对方已经睡着、刚起床或正在等待。
 用户问日期、星期、几点或“今天是什么日子”这类直接问题时，给出答案就够：不为了接话把别的话题、旧话头或对方没说过的半句话缀在后面。"""
 
@@ -132,6 +137,90 @@ ENTRIES = (
         "影响隔夜接话和时间问答。",
         CORE_REPLY_TIME_STYLE,
         can_disable=True,
+    ),
+    SystemPromptEntry(
+        "contact_compose", "单阶段主动联系", "主动联系",
+        "管理开场、时机、关系距离和表达方式，适用于一次调用完成的主动联系。",
+        "精简后，请保留角色所需的时间与交流风格说明。",
+        background.CONTACT_GUIDANCE.strip(), can_disable=True,
+    ),
+    SystemPromptEntry(
+        "contact_continuity", "话题承接", "主动联系",
+        "管理如何承接旧话题，适用于单阶段生成与双阶段规划。",
+        "此处会影响重复话题和自然收尾的判断。",
+        background.CONTACT_CONTINUITY, can_disable=True,
+    ),
+    SystemPromptEntry(
+        "contact_plan", "双阶段规划", "主动联系",
+        "管理双阶段流程第一步判断是否联系和选择话题的方式。",
+        "精简后，规划仍需按固定格式给出决定和依据。",
+        background.CONTACT_PLAN_GUIDANCE.strip(), can_disable=True,
+    ),
+    SystemPromptEntry(
+        "contact_write", "双阶段写作", "主动联系",
+        "管理双阶段流程第二步如何根据规划写出可发送的正文。",
+        "此处会影响主动消息的切口、措辞和篇幅。",
+        background.CONTACT_WRITE_GUIDANCE.strip(), can_disable=True,
+    ),
+    SystemPromptEntry(
+        "contact_greeting", "日常问候", "主动联系",
+        "管理主动联系采用日常问候时的表达。",
+        "问候计划和时段由主动联系设置控制。",
+        background.CONTACT_GREETING.strip(), can_disable=True,
+    ),
+    SystemPromptEntry(
+        "contact_night_greeting", "夜间问候", "主动联系",
+        "管理夜间问候机会额外附带的表达说明。",
+        "此处会影响夜间消息的语气和内容。",
+        background.CONTACT_NIGHT_GREETING, can_disable=True,
+    ),
+    SystemPromptEntry(
+        "state_maintenance", "状态维护总说明", "状态维护",
+        "管理后台维护怎样理解上次状态、作息、近期对白和新材料。",
+        "历史状态会进入后续维护，保存的措辞可以影响后续对话。",
+        background.STATE_MAINTENANCE_GUIDANCE.strip(), can_disable=True,
+    ),
+    SystemPromptEntry(
+        "state_expression", "状态表达偏好说明", "状态维护",
+        "管理后台维护如何使用已配置的精力、饥饿和健康表达偏好。",
+        "各项表达偏好可在状态与日程中编辑。",
+        background.STATE_EXPRESSION_GUIDANCE, can_disable=True,
+    ),
+    SystemPromptEntry(
+        "state_cycle", "周期阶段表达", "状态维护",
+        "管理后台维护如何描述当前周期感受。自定义或关闭时，替换默认说明及随阶段追加的建议。",
+        "现有阶段时间线、阶段偏好和周期输出字段仍由周期设置提供。",
+        background.STATE_CYCLE_GUIDANCE, can_disable=True,
+    ),
+    SystemPromptEntry(
+        "state_mood", "心情描述", "状态维护",
+        "管理后台维护怎样表达角色自己的心情。",
+        "心情数值、回落区间和保存格式仍由心情设置控制。",
+        background.STATE_MOOD_GUIDANCE, can_disable=True,
+    ),
+    SystemPromptEntry(
+        "journal_common", "日记与梦境共用说明", "日记与梦境",
+        "管理日记和梦境如何使用素材、旧作及角色语气。",
+        "此处会影响角色写作对材料的取舍和归因。",
+        background.JOURNAL_GUIDANCE.strip(), can_disable=True,
+    ),
+    SystemPromptEntry(
+        "journal_diary", "日记写作", "日记与梦境",
+        "管理日记题材的取舍和文体。",
+        "日记正文仍使用固定 JSON 格式。",
+        background.JOURNAL_DIARY_GUIDANCE.strip(), can_disable=True,
+    ),
+    SystemPromptEntry(
+        "journal_dream", "梦境写作", "日记与梦境",
+        "管理梦境如何组织联想、片段和醒后余韵。",
+        "梦境题材与余韵强弱也受日记与生活中的相关设置影响。",
+        background.JOURNAL_DREAM_GUIDANCE.strip(), can_disable=True,
+    ),
+    SystemPromptEntry(
+        "journal_derivatives", "日记与梦境摘要", "日记与梦境",
+        "管理如何从原文提取摘要、梦境碎片和连续线索。",
+        "摘要供后续取材使用，请保留原文中的写作语境。",
+        background.JOURNAL_DERIVE_GUIDANCE.strip(), can_disable=True,
     ),
 )
 

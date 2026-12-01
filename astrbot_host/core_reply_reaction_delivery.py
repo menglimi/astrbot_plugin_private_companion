@@ -10,7 +10,7 @@ from astrbot.core.message.message_event_result import MessageChain
 from companion_v2.execution.models import TaskError
 from companion_v2.conversation.voice_reply import separate_spoken
 from companion_v2.expression.reply_intent import (
-    INSTRUCTION, authored_reply_decision, extract_reply_intent, reply_context_intent,
+    INSTRUCTION, TURN_INSTRUCTION, authored_reply_decision, extract_reply_intent, reply_context_intent,
 )
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 
@@ -32,9 +32,8 @@ def _reaction_turn_note(capable, enabled):
     if not capable:
         return ""
     if enabled:
-        return "本轮图库表情可用：需要时调用 reaction.search，或按表达需要附带一次表情意图。"
-    return ("本轮不使用图库表情：不要调用 reaction.search，也不要输出表情意图标签；"
-            "按普通文字回复，不要向用户解释这条规则。")
+        return TURN_INSTRUCTION
+    return "本轮不使用图库表情。直接给出面向用户的回复。"
 
 
 def inject_core_reaction_instruction(event, request, semantic, turn_id):

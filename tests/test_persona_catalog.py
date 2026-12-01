@@ -97,6 +97,13 @@ class EnumerationTests(unittest.TestCase):
 
 
 class ChoiceTests(unittest.TestCase):
+    def test_dashboard_catalog_includes_saved_personas_beyond_the_native_cache(self):
+        async def saved_personas():
+            return [Manager(persona_id="deepseek-girl"), Manager(persona_id="[%None]")]
+
+        manager = Manager(personas_v3=[{"name": "default"}], get_all_personas=saved_personas)
+        self.assertEqual(list_personas(Context(manager)), ["deepseek-girl", "default"])
+
     def test_astrbot_v3_personas_take_precedence_over_legacy_database_personas(self):
         manager = Manager(personas_v3=[Manager(name="默认"), Manager(name="星河")],
                           get_personas=lambda: ["legacy-only"])

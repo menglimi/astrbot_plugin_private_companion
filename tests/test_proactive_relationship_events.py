@@ -4,12 +4,13 @@ import json
 import unittest
 from datetime import timedelta
 
-from companion_v2.agenda.models import AgendaTarget
+from companion_v2.agenda.models import AgendaTarget, Schedule
 from companion_v2.conversation.flow import ConversationPolicy
-from companion_v2.execution.models import stamp
+from companion_v2.execution.models import encode, stamp
 from companion_v2.foundation.refs import OperationRef, VersionRef
 from companion_v2.storage.repositories import OperationRepository
 from tests.contact_schedule_support import ContactScheduleFixture
+from tests.test_role_state import calendar_data
 from tests.test_role_tool_loop import answered
 
 
@@ -194,6 +195,65 @@ class RelationshipContactEventTests(ContactScheduleFixture, unittest.IsolatedAsy
 
     async def test_explicit_invitation_reaches_the_contact_model_and_delivery(self):
         await self._assert_explicit_relationship_contact("下次一起去看电影吧。", "invitation")
+
+    async def test_invitation_reads_todays_role_plan_and_waits_for_the_next_user_input(self):
+        host = await self.start(self.host(policy=ConversationPolicy(0, 0, 180, 0)))
+        app = host.application
+        schedule = app.contact_schedule
+        schedule.advance = lambda: None
+        self._relationship_settings(app, "invitation")
+        self.settings(app, {"contact_followup_after_minutes": 10}).unwrap()
+        batch = host.receive(self.event("free-day", text="今晚想看看外面风大不大。")).unwrap()
+        await self.done(app, batch)
+        context = self.context(app, batch)
+        at = self.clock.now()
+        app.calendar.command(context, identifier="free-evening", action="create", expected_revision=0,
+            operation_key="create-free-evening", operator=self.core,
+            data=calendar_data(title="傍晚留一段空闲", detail="今天没有课，准备晚点走走",
+                schedule=json.loads(encode(Schedule(at + timedelta(hours=1), "Asia/Shanghai")))))
+
+        from companion_v2.role_work.state.management import StateManagement
+        manager = StateManagement(app, context)
+        status = manager.status(self.core).unwrap()
+        manager.command(self.core, dict(action="configure", operation_key="enable-invitation-calendar",
+            role_edit_token=status["role_edit_token"], changes={"calendar_enabled": True})).unwrap()
+
+        async def invite(envelope):
+            intent = next(item for item in envelope.original.context.materials if item.purpose == "contact_intent")
+            facts = json.loads(intent.payload)["invitation_schedule"]
+            self.assertEqual(facts["items"][0]["detail"], "今天没有课，准备晚点走走")
+            self.assertIn("今天为什么想和这个人一起做这件事", envelope.original.user_instruction)
+            return answered('{"decision":"send","text":"今天不用上学，傍晚想出去走走，你也想去吗？"}')
+
+        self.model_behavior = invite
+        self.advance(app, 60)
+        row = app.runtime.read_one("""SELECT f.sequence, b.* FROM conversation_flows f
+            JOIN conversation_batches b ON b.batch_id = f.batch_id WHERE f.route_key = ?""", (context.scope.key,))
+        plan = schedule._plan(row, self.clock.now())
+        self.assertEqual(plan[2][0].purpose, "invitation")
+        await schedule._run(plan)
+        await self.automatic_delivery(app)
+        self.assertEqual(self.sent[-1].text, "今天不用上学，傍晚想出去走走，你也想去吗？")
+
+        self.clock.advance(timedelta(minutes=10))
+        at = self.clock.now()
+        event = schedule._origin(context, batch, at)[2]
+        preferences = self.preferences(app, context, at)
+        interaction = app.background_history.interaction(context, at)
+        self.assertIsNone(schedule._followup_candidate(context, event, interaction, preferences, at))
+        self.assertIsNone(schedule.relationship_events.prompt_candidates(context, preferences, event, at,
+            opportunity=self.opportunity("unanswered-invite"), last_input_at=interaction["last_input_at"]))
+
+        self.model_behavior = None
+        next_batch = host.receive(self.event("after-invitation", text="风小了，傍晚正好有空。")).unwrap()
+        await self.done(app, next_batch)
+        at = self.clock.now()
+        event = schedule._origin(context, next_batch, at)[2]
+        interaction = app.background_history.interaction(context, at)
+        self.assertIsNotNone(schedule.relationship_events.prompt_candidates(context,
+            self.preferences(app, context, at), event, at, opportunity=self.opportunity("later-opportunity"),
+            last_input_at=interaction["last_input_at"]))
+        self.assertEqual(len(self.contacts(app)), 1)
 
     async def test_common_interest_is_not_forced_into_an_invitation(self):
         host = await self.start(self.host(policy=ConversationPolicy(0, 0, 180, 0)))
@@ -425,6 +485,7 @@ class OpenLoopContactEventTests(ContactScheduleFixture, unittest.IsolatedAsyncio
         self.clock.advance(timedelta(minutes=10))
         plan = app.contact_schedule._plan(self._latest_row(app, context), self.clock.now())
         self.assertIsNotNone(plan)
+        self.assertTrue(app.agenda.repository.claim_open_loop_followup(memo_id, at=self.clock.now()))
         result = await app.contact_schedule._run(plan)
         self.assertTrue(result.is_success, getattr(result, "failure", None))
         memo = app.agenda.read_memo(context.actor, target=target, memo_id=memo_id,

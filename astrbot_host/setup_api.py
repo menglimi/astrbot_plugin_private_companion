@@ -35,7 +35,7 @@ from .bootstrap_provider import (active_chat_provider_info, provider_capabilitie
 from .identity_derivation import derive_bot_id, derive_role_id, normalize_persona_id
 from .management_identity import dashboard_operator
 from .page_api import read_user_hint_preferences
-from .persona_catalog import available_personas
+from .persona_catalog import available_personas, refresh_persona_mapping_cache
 from .settings import HostControlError
 from .setup_state import SETUP_STEPS, SetupStateStore, SetupStepsIncomplete
 from .display_names import display_names
@@ -355,6 +355,10 @@ class SetupWebAPI:
     def __init__(self, controller):
         self.controller = controller
         self.progress = SetupStateStore(controller.data_root)
+        from .configuration_api import ConfigurationWebAPI
+        self.settings = ConfigurationWebAPI(controller,
+            allowed_sections=("proactive.contact", "life", "group_participation"),
+            setup_context=self._setup_context)
         from .diagnostic_recipient import DiagnosticRecipientStore
         self.diagnostic_recipient = DiagnosticRecipientStore(controller.data_root)
         self._test_lock = asyncio.Lock()
@@ -394,6 +398,8 @@ class SetupWebAPI:
             (PREFIX + "/profile", self.profile, ["GET"], "Read setup-role profile and relationship cards"),
             (PREFIX + "/profile-draft", self.profile_draft, ["POST"], "Draft role canon or relationship card from the current persona"),
             (PREFIX + "/profile/save", self.save_profile, ["POST"], "Save reviewed setup profile fields"),
+            (PREFIX + "/config", self.settings.status, ["GET"], "Read settings for the confirmed setup window"),
+            (PREFIX + "/config/configure", self.settings.configure, ["POST"], "Save settings for the confirmed setup window"),
             (PREFIX + "/host/start", self.reconnect_host, ["POST"], "Reconnect a completed Companion V2 setup"),
             (PREFIX + "/prepare", self.prepare, ["POST"], "Prepare the confirmed Companion V2 profile"),
             (PREFIX + "/complete", self.complete, ["POST"], "Record a completed Companion V2 setup section"),
@@ -767,6 +773,9 @@ class SetupWebAPI:
             selector = getattr(self.controller, "select_core_binding", None)
             if not callable(selector):
                 raise TaskError("setup_binding_unavailable", "the active host cannot select a private window directly")
+            selected_persona = data.get("persona_id", "")
+            if isinstance(selected_persona, str):
+                await refresh_persona_mapping_cache(self.controller.context, (selected_persona.strip(),))
 
             def select_sync():
                 result = selector(
@@ -1910,16 +1919,19 @@ class SetupWebAPI:
                     or len(data["operation_key"]) > 128 or type(data["edit_token"]) is not str
                     or len(data["edit_token"]) != 64 or type(changes) is not dict or not changes):
                 raise ValueError("invalid profile patch")
-            session, context, _instruction = await self._setup_context()
+            async with self.controller._lifecycle_lock:
+                session, context, _instruction = await self._setup_context()
 
-            def write_profile():
-                from companion_v2.configuration.management import RoleProfileManagement, RelationshipProfileManagement
-                editor_type = RoleProfileManagement if target == "role_profile" else RelationshipProfileManagement
-                return require(editor_type(session.application, context).configure(
-                    self._operator(self.controller, username),
-                    {key: data[key] for key in ("operation_key", "edit_token", "changes")}))
+                def write_profile():
+                    from .configuration_api import setup_session_allows_unstarted
+                    from companion_v2.configuration.management import RoleProfileManagement, RelationshipProfileManagement
+                    editor_type = RoleProfileManagement if target == "role_profile" else RelationshipProfileManagement
+                    return require(editor_type(session.application, context).configure(
+                        self._operator(self.controller, username),
+                        {key: data[key] for key in ("operation_key", "edit_token", "changes")},
+                        allow_unstarted=setup_session_allows_unstarted(self.controller, session)))
 
-            saved = await asyncio.to_thread(write_profile)
+                saved = await asyncio.to_thread(write_profile)
             return self._response(Outcome.success(saved))
         except TaskError as error:
             return self._error(error.code, str(error))
@@ -1960,16 +1972,19 @@ class SetupWebAPI:
                     raise TaskError("setup_proactive_opt_in_required",
                                     "enable private proactive contact before starting its one-time test")
                 saved = await asyncio.to_thread(self.progress.read)
-                if saved["ready"]:
-                    return self._response(Outcome.success({"state": saved["proactive_test"]["state"], "ready": True,
-                                                           "replay_allowed": False}))
                 receipt = saved["proactive_test"]
+                if saved["ready"]:
+                    return self._response(Outcome.success({"state": receipt["state"] if receipt else "skipped", "ready": True,
+                                                           "replay_allowed": False}))
                 if receipt and receipt["state"] == "started" and self._test_task is not None and not self._test_task.done():
                     return self._response(Outcome.success({"state": "started", "ready": False,
+                                                           "attempt_id": receipt["attempt_id"],
                                                            "replay_allowed": False}))
                 if receipt is not None and receipt["state"] not in ("failed",):
                     raise TaskError("setup_test_non_replayable",
                                     "the proactive test already started; its result cannot be replayed")
+                if any(step not in saved["completed"] + saved["skipped"] for step in SETUP_STEPS):
+                    raise TaskError("setup_steps_incomplete", "complete the guided setup steps first")
                 active = await self.controller.start()
                 if active.failure is not None:
                     raise TaskError(active.failure.code, active.failure.reason)
@@ -2400,7 +2415,7 @@ class SetupWebAPI:
                 value["receipt_ref"] = receipt_ref
             return value
         try:
-            session, context, _instruction = await self._test_context()
+            session, context, instruction = await self._test_context()
             app = session.application
 
             def prepare_test_permission_sync():
@@ -2441,9 +2456,15 @@ class SetupWebAPI:
                 for attempt_no in range(30):
                     now = self.controller.now()
                     try:
-                        candidate = await producer(context, "chat", at=now)
+                        candidate = await producer(context, "chat", at=now, test_id=attempt_id)
                         break
                     except TaskError as error:
+                        synthetic = getattr(schedule, "synthetic_diagnostic_candidate", None)
+                        if (error.code == "contact_diagnostic_source_required" and callable(synthetic)
+                                and schedule.latest_conversation(context) is None):
+                            candidate = await synthetic(context, "chat", at=now, test_id=attempt_id,
+                                                        role_instruction=instruction)
+                            break
                         if error.code != "contact_conversation_changed" or attempt_no == 29:
                             raise
                         if attempt_no % 5 == 0:
@@ -2476,7 +2497,7 @@ class SetupWebAPI:
             attempt = (app, context, task_id)
             result = await app.proactive.contact(context, opportunity, intents,
                 role_instruction=candidate["role_instruction"], selection_seed=attempt_id,
-                administrator_test=True, diagnostic_source_backed=True,
+                administrator_test=True, diagnostic_source_backed=route["id"] != "synthetic_event",
                 diagnostic_origin=candidate["diagnostic_origin"])
             if result.failure is not None:
                 failed_stage = PROACTIVE_TEST_FAILURE_LABELS.get(

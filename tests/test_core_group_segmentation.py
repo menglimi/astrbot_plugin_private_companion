@@ -1,6 +1,8 @@
 """Final and streaming group text keep native sends and per-part authorization."""
 
+import asyncio
 from dataclasses import asdict
+from datetime import datetime, timezone
 import json
 from types import SimpleNamespace as NS
 import unittest
@@ -8,7 +10,8 @@ import unittest
 from astrbot.core.message.components import At, Image, Plain, Reply
 from astrbot.core.message.message_event_result import MessageChain, MessageEventResult
 from astrbot_host.core_reply import (CORE_REPLY_CONTEXT_EXTRA, activate_core_reply_delivery_guard,
-                                    inject_core_reply_prompt, prepare_core_reply_event)
+                                    inject_core_reply_prompt, prepare_core_reply_event,
+                                    track_private_reply_history)
 from astrbot_host.core_reply_segmentation import (
     prepare_core_reply_segmentation, prepare_core_reply_streaming_boundary, split_message,
 )
@@ -113,6 +116,48 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
             await event.send(FIRST + SECOND)
             self.assertEqual([args[0] for args, _ in event.sent],
                              [FIRST + SECOND, FIRST, SECOND])
+
+    async def test_same_private_window_input_ends_the_unsent_tail_and_keeps_delivered_history(self):
+        from astrbot.core.agent.message import Message, TextPart
+        from companion_v2.conversation.native_turns import note_private_window_input
+
+        event = self.prepare(channel="private")
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        runtime = NS()
+        scope = NS(platform="qq", account_id="account", bot_id="bot", session_id="friend")
+        core["application"] = NS(runtime=runtime)
+        core["prepared"]["context"] = NS(scope=scope)
+        core["_reply_segmentation"]["settings"]["part_gap_ms"] = 10000
+        first_sent = asyncio.Event()
+        original = core["_original_send"]
+
+        async def send(part, *args, **kwargs):
+            result = await original(part, *args, **kwargs)
+            first_sent.set()
+            return result
+
+        core["_original_send"] = send
+        activate_core_reply_delivery_guard(event)
+        # AstrBot appends the draft and runs on_agent_done before RespondStage starts.
+        response = NS(role="assistant", completion_text=FIRST + SECOND)
+        message = Message(role="assistant", content=[TextPart(text=response.completion_text)])
+        earlier = Message(role="assistant", content=[TextPart(text="旧的回复")])
+        track_private_reply_history(event, NS(messages=[earlier, message]), response)
+        self.assertEqual(response.completion_text, FIRST + SECOND)
+        sending = asyncio.create_task(event.send(MessageChain(chain=[Plain(FIRST + SECOND)])))
+        self.addCleanup(sending.cancel)
+        await asyncio.wait_for(first_sent.wait(), 1)
+        at = datetime.now(timezone.utc)
+        note_private_window_input(runtime, ("qq", "account", "bot", "other"), at)
+        await asyncio.sleep(0)
+        self.assertFalse(sending.done())
+        note_private_window_input(runtime, ("qq", "account", "bot", "friend"), at)
+        await asyncio.wait_for(sending, 1)
+        self.assertEqual([args[0].get_plain_text() for args, _ in event.sent], [FIRST])
+        self.assertEqual((core["send_attempts"], core["send_returns"]), (1, 1))
+        self.assertEqual(response.completion_text, FIRST)
+        self.assertEqual(message.content[0].text, FIRST)
+        self.assertEqual(earlier.content[0].text, "旧的回复")
 
     async def test_private_streaming_and_voice_messages_keep_host_delivery(self):
         streamed = self.prepare(channel="private", result_type="STREAMING_RESULT")

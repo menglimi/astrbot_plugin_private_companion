@@ -641,6 +641,57 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.message_calls(), [])
         self.assertEqual(self.native.provider.client.state.calls, [])
 
+    async def test_wizard_settings_save_before_workers_start_and_survive_reload(self):
+        from tests.test_configuration_api import call as config_request
+
+        await self.enter_model_step()
+        self.assertEqual((await self.call("model", {"provider_id": "native-model"}))["status"], "ok")
+        cases = {
+            "proactive.contact": ("enabled", True),
+            "life": ("sleep_enabled", True),
+            "group_participation": ("enable_group_interjection", True),
+        }
+        before = await config_request(self.api.settings.status, username="administrator",
+                                      query={"sections": ",".join(cases)})
+        self.assertEqual(before["status"], "ok", before)
+        for section, (field, value) in cases.items():
+            with self.subTest(section=section):
+                token = before["data"]["sections"][section]["edit_token"]
+                result = await config_request(self.api.settings.configure, username="administrator",
+                    body={"section": section, "operation_key": "setup-" + section,
+                          "edit_token": token, "changes": {field: value}})
+                self.assertEqual(result["status"], "ok", result)
+        profiles = (await self.call("profile"))["data"]
+        profile = await self.call("save_profile", {"target": "role_profile",
+            "operation_key": "setup-role-profile", "edit_token": profiles["role_profile"]["edit_token"],
+            "changes": {"occupation": "学生"}})
+        self.assertEqual(profile["status"], "ok", profile)
+        self.assertEqual(self.controller.session.application.state, "new")
+        self.assertEqual(self.message_calls(), [])
+        self.assertEqual(self.native.provider.client.state.calls, [])
+        self.assertTrue((await self.controller.load_existing()).is_success)
+        reread = await config_request(self.api.settings.status, username="administrator",
+                                      query={"sections": ",".join(cases)})
+        self.assertEqual(reread["status"], "ok", reread)
+        for section, (field, value) in cases.items():
+            self.assertEqual(reread["data"]["sections"][section]["settings"][field], value)
+
+    async def test_fresh_active_test_can_run_without_prior_conversation(self):
+        await self.enter_model_step()
+        self.assertEqual((await self.call("model", {"provider_id": "native-model"}))["status"], "ok")
+        for step in ("model", "knowledge", "relationships"):
+            self.assertEqual((await self.call("complete", {"step": step, "skipped": step != "model"}))["status"], "ok")
+        await self.skip_optional_setup_sections()
+        self.prepare_contact_model("今天有件小事想和你说。")
+        self.native.platform.client._api._wsr_api.result = {"message_id": -456}
+
+        started = await self.call("proactive_test", {"enable_proactive": True})
+        self.assertEqual(started["data"]["state"], "started", started)
+        receipt = await self.wait_for_test()
+        self.assertEqual(receipt["state"], "delivered", receipt)
+        self.assertEqual(receipt["route"]["id"], "synthetic_event")
+        self.assertEqual(len(self.message_calls()), 1)
+
     async def test_setup_saves_config_data_without_copying_host_locks(self):
         class HostConfig(dict):
             pass

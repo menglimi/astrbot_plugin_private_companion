@@ -245,6 +245,26 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.model_behavior = lambda envelope: self.response(envelope)
         return app, context, manager
 
+    async def test_daily_planning_reuses_the_optional_outfit_for_the_local_day(self):
+        app, context, manager = await self.ready()
+        planner = app.calendar_planning
+        self.assertIsNone(planner.today_outfit(context, self.clock.now()))
+        self.configure(manager, planning_outfit_prompt_enabled=True)
+
+        async def with_outfit(_envelope):
+            return answered(json.dumps({"items": [output(self.clock.now())],
+                                        "outfit_prompt": " 米白针织衫\n深蓝长裤 "}, ensure_ascii=False))
+
+        self.model_behavior = with_outfit
+        report = await self.plan(app, context, manual=True)
+        self.assertEqual((report["state"], report.get("saved")), ("succeeded", 1), report)
+        day = self.clock.now().astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        self.assertEqual(planner.today_outfit(context, self.clock.now()),
+                         {"local_date": day, "prompt": "米白针织衫 深蓝长裤"})
+        self.assertIsNone(planner.today_outfit(context, self.clock.now() + timedelta(days=1)))
+        self.configure(manager, planning_outfit_prompt_enabled=False)
+        self.assertIsNone(planner.today_outfit(context, self.clock.now()))
+
     async def test_new_private_input_fences_a_stale_calendar_intervention_before_dispatch(self):
         app, context, _ = await self.ready()
         self.identity.issue_grant(grant_id="calendar-intervention-window", subject=context.actor.subject,
@@ -1084,3 +1104,56 @@ class ContinuousScheduleContextTests(StateFixture, unittest.IsolatedAsyncioTestC
         self.configure(manager, calendar_enabled=False)
         with self.assertRaises(TaskError):
             consumer.contributions(second_snapshot, context, NOW, fallback_source=source)
+
+    def test_planning_output_accepts_optional_presence_and_routine_slot_sets_default_presence(self):
+        from companion_v2.agenda.planning_output import parse_output
+        from companion_v2.role_work.life.calendar_work import reserve_routine_slot
+
+        start = NOW + timedelta(hours=1)
+        job = {
+            "mode": "daily",
+            "at": NOW,
+            "end": NOW + timedelta(hours=12),
+            "slot": "daily-slot",
+            "settings": {"planning_timezone": "Asia/Shanghai", "planning_max_items": 5},
+            "goal_refs": {},
+            "calendar_refs": {},
+            "existing": set(),
+            "material": {"calendar": ()},
+        }
+        payload = json.dumps({"items": [{
+            "title": "晚间练琴",
+            "start": start.isoformat(),
+            "minutes": 45,
+            "detail": "练一段肖邦夜曲",
+            "presence": "弹琴练习中超长截断测试",
+        }]}, ensure_ascii=False)
+        accepted, rejected = parse_output(payload, job)
+        self.assertEqual(rejected, ())
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0][0]["presence"], "弹琴练习中超长截")
+
+        # Intervention create also accepts optional presence wording
+        intervention_job = {**job, "mode": "intervention"}
+        changes, inv_rejected = parse_output(json.dumps({"changes": [{
+            "action": "create",
+            "title": "外出买咖啡",
+            "start": start.isoformat(),
+            "minutes": 30,
+            "detail": "去街角买杯拿铁",
+            "presence": "买咖啡中",
+        }]}, ensure_ascii=False), intervention_job)
+        self.assertEqual(inv_rejected, ())
+        self.assertEqual(changes[0]["data"]["presence"], "买咖啡中")
+
+        # reserve_routine_slot assigns concise default presence wording by routine
+        _, app, context, manager = self.setup_state()
+        self.configure(manager, calendar_enabled=True)
+        booked = reserve_routine_slot(
+            app.calendar, context, routine="reading", timezone="Asia/Shanghai", now=NOW, items=[]
+        )
+        self.assertIsNotNone(booked)
+        created = [item for item in app.calendar.occurrences(
+            context, start=NOW, end=NOW + timedelta(days=2))["items"] if item["kind"] == "role_plan"]
+        self.assertTrue(created)
+        self.assertEqual(created[0]["presence"], "阅读中")

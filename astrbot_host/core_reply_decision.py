@@ -181,6 +181,25 @@ def core_decision_facts(event, prepared, application, *, at):
     return facts
 
 
+async def review_group_candidate(event, prepared, *, application, at):
+    """Use the configured Laya route once and retain rule admission on failure."""
+    resolver = getattr(application, "laya_decision_resolver", None)
+    try:
+        service = resolver(prepared["context"]) if callable(resolver) else None
+        if service is None:
+            return {"status": "skipped", "reason": "laya_resolver_unavailable"}
+        trace = getattr(service, "set_trace", None)
+        if callable(trace):
+            trace(event_ref=prepared["native_input"].event_id, source="group_admission")
+        facts = core_decision_facts(event, prepared, application, at=at)
+        result = await asyncio.wait_for(service.decide(facts, action_only=True), timeout=1.5)
+        if isinstance(result, dict):
+            return result
+    except Exception as error:
+        logger.debug("[CompanionV2] 群聊准入语义复核降级 error_type=%s", type(error).__name__)
+    return {"status": "skipped", "reason": "group_admission_review_unavailable"}
+
+
 async def prepare_core_reply_decision(event, prepared, *, application, now=None):
     """Inference failures retain the ordinary authorized core reply path."""
     started = perf_counter()
@@ -226,9 +245,11 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
             return result
     resolver = getattr(application, "laya_decision_resolver", None)
     service = None
-    result = {"status": "skipped", "reason": "laya_resolver_unavailable"}
+    prior = (prepared.get("group_admission") or {}).get("semantic_review")
+    result = prior if isinstance(prior, dict) else {"status": "skipped", "reason": "laya_resolver_unavailable"}
     try:
-        service = resolver(prepared.get("context")) if callable(resolver) else None
+        if not isinstance(prior, dict) and callable(resolver):
+            service = resolver(prepared.get("context"))
         if service is not None:
             trace = getattr(service, "set_trace", None)
             if callable(trace):

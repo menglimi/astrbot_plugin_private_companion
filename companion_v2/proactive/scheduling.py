@@ -51,6 +51,7 @@ from .service import CONTACT_KIND
 # shrinking a short idle setting into immediate post-reply contact while still
 # honoring explicit ``idle_seconds`` values below this floor.
 POST_REPLY_MIN_COOLDOWN_SECONDS = 60
+NO_FOLLOWUP_PURPOSES = frozenset({None, "screen", "followup", "invitation"})
 
 
 ROLE_EVENT_PRODUCERS = {
@@ -77,7 +78,7 @@ SYNTHETIC_DIAGNOSTIC_EVENTS = {
     "chat": "没有新用户消息，角色忽然想到一个自己感兴趣的小问题，先分享自己的想法再开启话题；不编已发生的生活事件。",
     "greeting": "角色自己想来留一句日常问候，不假定对方刚醒、正在吃饭或休息；时段遵循本轮当地时间。",
     "followup": "先前聊到如果能有一间自己的小书店会怎样布置，还没展开；角色现在想到自己的布置想法，想分享着接回话题，不催答。",
-    "invitation": "角色现在想找对方一起做点事：挑一项具体活动，例如一起玩一局五子棋或海龟汤，或者打个语音电话，主动问对方要不要参加；不假定对方有空，不说成已经开局或拨通。",
+    "invitation": "角色的当日日程明确写着今天没有课，傍晚有一段空闲，正想出门透透气。用自己的口吻问对方想不想一起散步，给对方留选择的空间。",
     "reminder": "双方先前已接受一项一起听歌的约定，约定即将开始；角色主动提醒这一件事，不声称对方已经赴约或必须参加。",
     "meal": "角色自己的饭点到了，但这只是角色生活里的一个时间背景；角色可以分享自己此刻的一点具体日常或接回原对话，也可能决定不打扰。不推断对方是否用餐，不要求报平安，不把饭点写成每日打卡。",
     "life": "角色刚把书桌上散落的纸页整理好，留出一块干净的小角落，想把这点生活变化和自己的感受分享给对方；不增加其他经历。",
@@ -912,7 +913,7 @@ class ContactSchedule:
                 return None
             thought = Thought("conversation-burst-" + digest([burst.origin_contact_id, burst.index]),
                 opportunity, ThoughtKind.CONVERSATION,
-                f"这是同一阵念头里的第{burst.index + 1}条短消息，顺着刚才没说完的余韵补充一个具体细节或换个轻巧角度，不要重复上一条，也不要求对方回应。",
+                f"这是同一阵念头里的第{burst.index + 1}条短消息，顺着刚才没说完的余韵自然补充一个具体细节或换个轻巧角度，不要重复上一条，说完即止。",
                 EvidenceSnapshot(context.scope, at, (event.source,)), 1.0)
             return (context, opportunity, (ContactIntent("chat", thought),), batch["role_instruction"],
                     {**origin, "burst_event": burst.document()})
@@ -940,11 +941,15 @@ class ContactSchedule:
             self._note_window(context, row, at, "rhythm", "skipped", "slot_already_processed", purpose="chat")
             return None
         relationship_candidate = self.relationship_events.prompt_candidates(
-            context, preferences, event, at, opportunity=opportunity)
+            context, preferences, event, at, opportunity=opportunity,
+            last_input_at=interaction["last_input_at"], chat_available=chat_reason is None)
         candidates = []
         if chat_reason is None:
             thought = Thought("conversation-check-in", opportunity, ThoughtKind.CONVERSATION,
-                "这是一次低压力的主动联系机会。可以从角色自己的想法、兴趣或真实对话里自然开口；不要求依赖最近某条消息或具体事件。先找一个此刻想分享的小念头、具体感想或轻问题，简短说到位，不要求对方立即回复。自己的主观想法不需要活动完成回执；涉及刚做过的事、共同经历或用户状态时仍以材料为据。候选不贴切时可从人格兴趣换个独立切口；确实无话可说、只是重述旧话或越过明确边界时跳过。",
+                "这是一次日常主动联系机会。先看看对方聊过的事里有没有一个你真想了解、对方也还没说过的小细节。"
+                "有这样的由头就自然问一句；也可以从角色自己的想法、兴趣或真实对话里自然开口，不要求依赖最近某条消息或具体事件。"
+                "简短自然地说到位即止，无需附加「不用急着回」之类的客套收尾。自己的主观想法不需要活动完成回执；"
+                "涉及刚做过的事、共同经历或用户状态时以材料为据。确实无话可说、只是重述旧话或越过明确边界时跳过。",
                 EvidenceSnapshot(context.scope, at, (event.source,)), 1.0)
             candidates.append(("chat", ContactIntent("chat", thought), None))
         if relationship_candidate is not None:
@@ -1336,7 +1341,7 @@ class ContactSchedule:
             return None
         saved = json.loads(row["record_json"])
         purpose = saved.get("purpose")
-        if purpose in (None, "screen", "followup"):
+        if purpose in NO_FOLLOWUP_PURPOSES:
             return None
         delivered = datetime.fromisoformat(row["delivered_at"])
         if (not interaction or interaction.get("last_input_at") is None
@@ -1370,7 +1375,7 @@ class ContactSchedule:
         marker = {"contact_id": row["contact_id"], "delivery_id": row["delivery_id"],
                   "delivered_at": row["delivered_at"], "purpose": purpose, "expires_at": stamp(expires)}
         thought = Thought("followup-thought-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
-            "上一条主动消息已有一段时间。只在原话仍有自然承接价值时轻轻接一句；不知道对方是否看过，也不催促回应。",
+            "上一条主动消息已有一段时间。只在原话仍有自然承接价值时轻轻接一句；不知道对方是否看过，自然说完即可，不追问也不客套。",
             EvidenceSnapshot(context.scope, at, (event.source,)), 1.0)
         return opportunity, (ContactIntent("followup", thought),), marker
 
@@ -1400,7 +1405,7 @@ class ContactSchedule:
         expires = opened + SLOT_WINDOW
         if (marker != {"contact_id": row["contact_id"], "delivery_id": row["delivery_id"],
                 "delivered_at": row["delivered_at"], "purpose": saved.get("purpose"), "expires_at": stamp(expires)}
-                or saved.get("purpose") in (None, "screen", "followup") or at < opened or at >= expires):
+                or saved.get("purpose") in NO_FOLLOWUP_PURPOSES or at < opened or at >= expires):
             raise TaskError("contact_followup_changed", "the original follow-up window changed")
         reference = self.contacts.history.reference(row)
         self.contacts.history.read({"version": HISTORY_VERSION, "context_key": context.key,

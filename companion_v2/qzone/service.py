@@ -13,10 +13,10 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import time
-from zoneinfo import ZoneInfo
 
 from companion_v2.capabilities.models import CapabilityDesiredState
 from companion_v2.capabilities.repositories import CapabilityRepository
+from companion_v2.configuration.models import ConfigurationError
 from companion_v2.execution.models import TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import OperationRef, VersionRef
 from companion_v2.qzone import feed as feed_reader
@@ -25,8 +25,9 @@ from companion_v2.qzone.media import DEFAULT_MEDIA_BUDGET_SECONDS, DEFAULT_MEDIA
 from companion_v2.qzone.capability import (COMMENT_ACTION, EXTENSION, LIKE_ACTION, MAX_REFERENCES_PER_SCOPE,
     PUBLISH_ACTION, PUBLISH_CONVERSATION_CHANGED, READ_ACTION, REFERENCE_TTL_MINUTES,
     has_publish_consent_in_other_conversation, package_descriptor)
-from companion_v2.qzone.policy import (QzoneRuntimeStore, action_reason, block_reason, clear_failure,
-    note_action, note_failure, note_publish, publish_reason)
+from companion_v2.qzone.policy import (LOCAL_TIMEZONE, QzoneRuntimeStore, action_reason, block_reason,
+    clear_failure, life_publish_daily_limit_reached, life_publish_pause_reason, local_day, note_action,
+    note_failure, note_publish, publish_reason, topic_reason)
 from companion_v2.qzone.references import COMMENT, LIKE, QzoneReferenceStore
 from companion_v2.qzone.images import image_batch
 from companion_v2.qzone.agenda_link import (APPLIED, DISMISSED, MAX_PENDING, SuggestionStore)
@@ -37,7 +38,6 @@ from companion_v2.storage.repositories import OperationRepository
 
 
 OWNER = "qzone.actions"
-LOCAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
 VERIFY_DELAYS = (0.0, 0.45, 1.2)
 PUBLISH_VERIFY_DELAYS = (0.0, 0.8, 1.8)
 READ_TIMEOUT = 20.0
@@ -53,10 +53,6 @@ def owner_key(context):
     """One Zone account per role; a window never owns its own public identity."""
     return "qzone-role:" + digest([context.scope.installation_id, context.role_binding.role.subject_id,
                                    context.scope.bot_id or ""])
-
-
-def local_day(at):
-    return at.astimezone(LOCAL_TIMEZONE).date().isoformat()
 
 
 def _compact(text):
@@ -601,8 +597,20 @@ class QzoneService:
         return {"status": "done", "message": "回复已发布", "post_ref": post_ref,
                 "operation_id": operation.operation_id, "receipt_ref": operation.operation_id}
 
+    def _life_publish_settings(self, context, at):
+        try:
+            settings = self.configuration(context, at)
+            return settings, life_publish_pause_reason(settings, at)
+        except (ConfigurationError, TaskError):
+            return {}, "qzone_settings_unavailable"
+
+    def _save_publish_receipt(self, connection, operation, result, at):
+        connection.execute("INSERT INTO runtime_metadata(key,value) VALUES (?,?)",
+            ("qzone.publish.receipt:" + operation.operation_id, json.dumps(result, ensure_ascii=False)))
+        self._complete(operation, at)
+
     async def publish(self, context, *, text, topic, scene, confidence, topic_confirmed, operation_key,
-                      source_refs=(), agenda_proposal=None, images=()):
+                      source_refs=(), agenda_proposal=None, images=(), automatic_life=False):
         """Publish only after a source-guided topic decision has been attached.
 
         Classification is deliberately a contract boundary rather than a local
@@ -612,6 +620,8 @@ class QzoneService:
         """
         at = self.now()
         settings = self._settings_gate(context, at)
+        if automatic_life and (pause := life_publish_pause_reason(settings, at)):
+            return {"status": "skipped", "reason": pause}
         self.require_publish_authorization(context)
         images = image_batch(images)
         body = "" if images and isinstance(text, str) and not text.strip() else P.clean_text(
@@ -637,19 +647,25 @@ class QzoneService:
         if proposal is not None and (normalized_topic is not QzoneTopic.HELP_INTERACTION
                                      or normalized_scene is not QzoneScene.AGENDA):
             raise TaskError("qzone_request_invalid", "日程提案只能随日程场景的求助互动提交")
-        from companion_v2.qzone.policy import topic_reason
-        code, message = topic_reason(self.state(context), settings, topic=normalized_topic,
-                                      scene=normalized_scene, confidence=normalized_confidence,
-                                      topic_confirmed=topic_confirmed, at=at, day=local_day(at))
+        state = self.state(context)
+        day = local_day(at)
+        if automatic_life and life_publish_daily_limit_reached(state, settings, day=day):
+            return {"status": "skipped", "reason": "daily_limit"}
+        code, message = topic_reason(state, settings, topic=normalized_topic,
+                                     scene=normalized_scene, confidence=normalized_confidence,
+                                     topic_confirmed=topic_confirmed, at=at, day=day)
         if code:
             raise TaskError(code, message)
-        state = self.state(context)
-        reason = publish_reason(state, settings, text=body, media_key=media_key, at=at, day=local_day(at),
+        reason = publish_reason(state, settings, text=body, media_key=media_key, at=at, day=day,
                                 topic=normalized_topic, scene=normalized_scene,
                                 confidence=normalized_confidence, topic_confirmed=topic_confirmed)
         if reason:
             raise TaskError("qzone_action_blocked", reason)
         credential = await self._credential(context, at)
+        if automatic_life and images:
+            _, pause = self._life_publish_settings(context, self.now())
+            if pause:
+                return {"status": "skipped", "reason": pause}
         parameters = {"text": body, "topic": normalized_topic.value, "scene": normalized_scene.value,
                       "confidence": normalized_confidence, "topic_confirmed": topic_confirmed,
                       "source_refs": list(refs),
@@ -698,6 +714,27 @@ class QzoneService:
                 if proposal is not None:
                     self._drop_suggestion(context, operation, proposal)
                 raise
+        if automatic_life:
+            # Credential lookup and image upload can cross a cutoff or local midnight.
+            at = self.now()
+            day = local_day(at)
+            settings, pause = self._life_publish_settings(context, at)
+            if not pause:
+                state = self.state(context)
+                if life_publish_daily_limit_reached(state, settings, day=day):
+                    pause = "daily_limit"
+                elif publish_reason(state, settings, text=body, media_key=media_key, at=at, day=day,
+                                    topic=normalized_topic, scene=normalized_scene,
+                                    confidence=normalized_confidence, topic_confirmed=topic_confirmed):
+                    pause = "qzone_action_blocked"
+            if pause:
+                result = {"status": "skipped", "verified": False, "reason": pause,
+                          "operation_id": operation.operation_id, "receipt_ref": operation.operation_id}
+                with self.runtime.transaction() as connection:
+                    self._save_publish_receipt(connection, operation, result, at)
+                if proposal is not None:
+                    self._drop_suggestion(context, operation, proposal)
+                return result
         try:
             outcome = await self.transport.send(P.publish_request(credential, body, uploaded), timeout=WRITE_TIMEOUT)
         except BaseException:
@@ -736,13 +773,11 @@ class QzoneService:
             updated = note_action(latest_state, kind="publish", at=at)
             self.store.write(
                 owner_key(context),
-                note_publish(updated, text=body, media_key=media_key, at=at, day=local_day(at),
+                note_publish(updated, text=body, media_key=media_key, at=at, day=day,
                              topic=normalized_topic),
                 at=at,
             )
-            connection.execute("INSERT INTO runtime_metadata(key,value) VALUES (?,?)",
-                ("qzone.publish.receipt:" + operation.operation_id, json.dumps(result, ensure_ascii=False)))
-            self._complete(operation, at)
+            self._save_publish_receipt(connection, operation, result, at)
         return result
 
     async def _verify_publish(self, credential, text, *, at, context, images=(), post_id=""):

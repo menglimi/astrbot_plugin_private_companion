@@ -3,14 +3,18 @@
 import re
 from datetime import datetime, timedelta
 
+from companion_v2.conversation.reset import boundary
 from companion_v2.execution.models import TaskError, digest, require, stamp
 from companion_v2.foundation.refs import ScopeKind
 
 from .contact_models import ContactIntent
 from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
+from .rhythm import sample
 
 
 RELATIONSHIP_PURPOSES = ("affection", "care", "play", "repair", "invitation")
+INVITATION_SLOT_CHANCE = 0.4
+INVITATION_SPACING = timedelta(hours=4)
 
 # One slot is one conversational opening. Give the model a purpose-specific
 # direction instead of the same generic paragraph for every purpose, so a skip
@@ -20,7 +24,7 @@ SLOT_PURPOSE_BRIEFS = {
     "care": "关系窗口：从角色自己注意到的小事或对方已知近况表达关心；不推断对方没吃饭、没睡好、生病或正在忙。",
     "play": "关系窗口：可以发起一个具体的轻松玩法、玩笑或小挑战；不假装已经一起做过，也不催促对方接梗。",
     "repair": "关系窗口：只有近期确有摩擦、误解或未收尾的话时才接住并修复；没有具体摩擦就换个独立切口或跳过。",
-    "invitation": "关系窗口：可以提出一个具体、低压力的一起做某事；不写成已经约好，也不把邀约当成对方必须答应。",
+    "invitation": "关系窗口：先从此刻的角色日程、近况或真实对话里找一个顺口邀约的由头；有理由才提一个具体活动，找不到就留白。",
 }
 SLOT_FALLBACK_BRIEF = ("关系窗口：由角色带来一个具体的小念头、观察或轻问题；不要求重大事件，"
                        "不把沉默、旧情绪或推测写成事实，没有合适内容就跳过。")
@@ -61,7 +65,19 @@ class RelationshipContactEvents:
         return self._candidate(context, preferences, event, (purpose,), at, mode="source",
                                opportunity=opportunity, source=event.source)
 
-    def prompt_candidates(self, context, preferences, event, at, *, opportunity=None):
+    def _latest_invitation(self, context, since, at):
+        reset = boundary(self.runtime, context.scope)
+        row = self.runtime.read_one("""SELECT MAX(d.delivered_at) AS delivered_at
+            FROM proactive_contacts c JOIN background_deliveries d
+              ON json_extract(d.request_json, '$.source_ref') = c.contact_id AND d.origin_key = c.origin_key
+            WHERE c.origin_key = ? AND json_extract(c.record_json, '$.purpose') = 'invitation'
+              AND d.owner = 'proactive.contact' AND d.state = 'delivered'
+              AND d.delivered_at >= ? AND d.delivered_at <= ? AND d.rowid > ?""",
+            (context.key, since, stamp(at), reset["background_sequence"] if reset else 0))
+        return row["delivered_at"] if row is not None else None
+
+    def prompt_candidates(self, context, preferences, event, at, *, opportunity=None,
+                          last_input_at=None, chat_available=False):
         """Use the slot as the cause; one slot rotates through one enabled purpose.
 
         Opening five relationship purposes for one otherwise generic slot produced
@@ -69,11 +85,25 @@ class RelationshipContactEvents:
         The slot is one conversational opening, so choose one purpose by a stable
         seed and let the next slot rotate to another.
         """
-        purposes = tuple(purpose for purpose in RELATIONSHIP_PURPOSES if not preferences.reason(purpose))
+        if opportunity is None:
+            return None
+        purposes = [purpose for purpose in RELATIONSHIP_PURPOSES if not preferences.reason(purpose)]
+        if "invitation" in purposes:
+            last_input = last_input_at or stamp(event.received_at)
+            recent_cutoff = stamp(at - INVITATION_SPACING)
+            previous = self._latest_invitation(context, min(last_input, recent_cutoff), at)
+            if previous and previous > last_input:
+                purposes.remove("invitation")
+            elif chat_available or len(purposes) > 1:
+                chance = min(1.0, INVITATION_SLOT_CHANCE * preferences.weight("invitation"))
+                if previous:
+                    elapsed = opportunity.opened_at - datetime.fromisoformat(previous)
+                    chance *= min(1.0, max(0.25, elapsed / INVITATION_SPACING))
+                if sample([context.key, opportunity.opportunity_id, "invitation-slot"]) >= chance:
+                    purposes.remove("invitation")
         if not purposes:
             return None
-        seed = digest([context.key, opportunity.opportunity_id if opportunity is not None else "",
-                       "relationship-slot-purpose"])
+        seed = digest([context.key, opportunity.opportunity_id, "relationship-slot-purpose"])
         chosen = purposes[int(seed[:8], 16) % len(purposes)]
         return self._candidate(context, preferences, event, (chosen,), at, mode="slot", opportunity=opportunity)
 

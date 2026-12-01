@@ -196,7 +196,7 @@ class ProactiveMaterialPoolTests(unittest.TestCase):
         database.executescript("""
             CREATE TABLE proactive_contacts(contact_id TEXT, origin_key TEXT, record_json TEXT,
                 body TEXT, payload_hash TEXT, created_at TEXT);
-            CREATE TABLE background_deliveries(owner TEXT, origin_key TEXT, request_json TEXT,
+            CREATE TABLE background_deliveries(delivery_id TEXT, owner TEXT, origin_key TEXT, request_json TEXT,
                 payload_hash TEXT, state TEXT, receipt_ref TEXT, delivered_at TEXT);
         """)
         parts = [{"text": "第一段", "payload_hash": "part-hash-1"},
@@ -239,8 +239,8 @@ class ProactiveMaterialPoolTests(unittest.TestCase):
             request = {"owner": "proactive.contact", "logical_key": contact_id,
                        "source_ref": contact_id, "sequence": sequence,
                        "part_count": part_count, "payload_hash": payload_hash}
-            database.execute("INSERT INTO background_deliveries VALUES (?, ?, ?, ?, ?, ?, ?)", (
-                "proactive.contact", "private-a", json.dumps(request), payload_hash,
+            database.execute("INSERT INTO background_deliveries VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (
+                f"{contact_id}-{sequence}", "proactive.contact", "private-a", json.dumps(request), payload_hash,
                 state, receipt_ref, delivered_at))
 
         class Runtime:
@@ -253,9 +253,11 @@ class ProactiveMaterialPoolTests(unittest.TestCase):
 
         sources = Mock()
         sources.list_readable_current.return_value = ()
-        history = NS(interaction=Mock(return_value={
-            "last_input_at": (NOW - timedelta(minutes=7)).isoformat(),
-        }))
+        actual = NS(key="private-b")
+        router = NS(actual_context=lambda delivery_id: actual if delivery_id == "contact-3-0" else None)
+        history = NS(delivery=NS(private_account_router=router), latest_observed_input=Mock(
+            side_effect=lambda target, _at: {"last_input_at": (NOW - timedelta(minutes=7)).isoformat()
+                                            if target is actual else None}))
         schedule = NS(contacts=NS(sources=sources, history=history), runtime=Runtime(), tasks=NS(identity=object()))
         context = NS(key="private-a", scope=NS(kind=ScopeKind.PRIVATE, key="private-a"),
                      audience=NS(recipients=("recipient-a",)), actor=object())
@@ -281,7 +283,8 @@ class ProactiveMaterialPoolTests(unittest.TestCase):
         self.assertEqual(messages["没有发出的念头"]["usage"]["status"], "not_sent")
         self.assertEqual(messages["没有发出的念头"]["category"], "未发送的念头")
         self.assertEqual(messages["没有发出的念头"]["source"], "主动念头记录")
-        history.interaction.assert_called_once_with(context, NOW, action="proactive.contact")
+        history.latest_observed_input.assert_any_call(actual, NOW)
+        history.latest_observed_input.assert_any_call(context, NOW)
         self.assertEqual(result["history_count"], 6)
 
         traces = read_proactive_contact_traces(schedule, ((context, "user-17", "澄溪"),), observed_at=NOW)
@@ -305,7 +308,7 @@ class ProactiveMaterialPoolTests(unittest.TestCase):
         database.executescript("""
             CREATE TABLE proactive_contacts(contact_id TEXT, origin_key TEXT, record_json TEXT,
                 body TEXT, payload_hash TEXT, created_at TEXT);
-            CREATE TABLE background_deliveries(owner TEXT, origin_key TEXT, request_json TEXT,
+            CREATE TABLE background_deliveries(delivery_id TEXT, owner TEXT, origin_key TEXT, request_json TEXT,
                 payload_hash TEXT, state TEXT, receipt_ref TEXT, delivered_at TEXT);
         """)
         documents = (

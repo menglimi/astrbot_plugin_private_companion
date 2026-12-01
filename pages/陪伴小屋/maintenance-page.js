@@ -1198,7 +1198,49 @@ window.CompanionMaintenancePage = (() => {
   const SYSTEM_PROMPT_OPERATION = "maintenance-system-prompt";
 
   function systemPromptEntry(key) {
-    return SYSTEM_PROMPT_ENTRIES.find(entry => entry.key === key) || SYSTEM_PROMPT_ENTRIES[0];
+    return systemPromptEntries().find(entry => entry.key === key) || SYSTEM_PROMPT_ENTRIES[0];
+  }
+
+  function systemPromptEntries() {
+    const section = systemPromptSection();
+    const entries = Object.entries(section?.fields || {});
+    return entries.map(([key, field]) => {
+      const entry = field.prompt;
+      return entry ? {...entry, key, optional: entry.can_disable === true}
+        : SYSTEM_PROMPT_ENTRIES.find(item => item.key === key);
+    }).filter(Boolean);
+  }
+
+  function systemPromptPreviewText(key, field, value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    return text || (systemPromptEntry(key).optional ? "" : String(field?.default || ""));
+  }
+
+  function systemPromptPreview(section) {
+    const scenes = section.prompt_preview;
+    if (!Array.isArray(scenes) || !scenes.length) return "";
+    const current = scenes.find(scene => scene.key === state.systemPromptScene) || scenes[0];
+    return '<section class="maint-prompt-preview maint-system-preview" aria-label="按场景预览">' +
+      '<label class="maint-prompt-field"><span><strong>按场景预览</strong><small>显示当前角色的有效规则与材料占位符</small></span>' +
+      '<select data-system-prompt-scene>' + scenes.map(scene => '<option value="' + escapeHtml(scene.key) + '"' +
+        (scene === current ? ' selected' : '') + '>' + escapeHtml(scene.label) + '</option>').join('') + '</select></label>' +
+      current.blocks.map(block => {
+        const field = block.key ? section.fields[block.key] : null;
+        if (block.key && !field) return "";
+        const editing = block.key === state.systemPromptKey;
+        const value = editing ? state.systemPromptDraft : section.settings[block.key];
+        const text = field ? systemPromptPreviewText(block.key, field, value) : block.fixed || block.placeholder;
+        const source = field ? (editing && systemPromptDirty() ? "编辑中的替换文本"
+          : !text ? "已停用" : text === field.default ? "内置默认" : "角色替换") : block.fixed ? "程序协议" : "材料占位";
+        const heading = field ? '<button type="button" class="maint-text-action" data-system-prompt="' +
+          escapeHtml(block.key) + '">' + escapeHtml(block.label) + '</button>' : '<strong>' + escapeHtml(block.label) + '</strong>';
+        return '<details class="maint-prompt-default"' + (editing ? ' open' : '') + '><summary>' +
+          heading + '<small>' + escapeHtml(block.condition || "") + '</small></summary>' +
+          '<div class="maint-prompt-subhead"><span' + (editing ? ' data-system-preview-source' : '') + '>' +
+          escapeHtml(source) + '</span><span' + (editing ? ' data-system-preview-count' : '') + '>' + number(text.length) +
+          ' 字</span></div><pre' + (editing ? ' data-system-preview-draft' : '') + '>' + escapeHtml(text || "此段已停用") +
+          '</pre></details>';
+      }).join('') + '</section>';
   }
 
   function configEndpoint() {
@@ -1283,7 +1325,7 @@ window.CompanionMaintenancePage = (() => {
       }
       current.systemPrompts = data;
       const key = current.systemPromptKey && section.fields[current.systemPromptKey]
-        ? current.systemPromptKey : SYSTEM_PROMPT_ENTRIES[0].key;
+        ? current.systemPromptKey : systemPromptEntries()[0]?.key;
       loadSystemPromptDraft(key);
     } catch (error) {
       if (ticket !== generation || state !== current) return;
@@ -1337,7 +1379,7 @@ window.CompanionMaintenancePage = (() => {
       current.systemPrompts = null;
       await loadSystemPrompts();
       if (ticket !== generation || state !== current) return;
-      current.systemPromptMessage = effectiveReset ? "已恢复内置默认；只影响当前角色。" : "系统提示词已保存；下一轮回复生效。";
+      current.systemPromptMessage = effectiveReset ? "已恢复当前角色的内置默认。" : "系统提示词已保存，将在对应场景生效。";
       current.systemPromptMessageKind = "ok";
     } catch (error) {
       if (ticket !== generation || state !== current) return;
@@ -1373,9 +1415,9 @@ window.CompanionMaintenancePage = (() => {
     const dirty = systemPromptDirty();
     const overLimit = state.systemPromptDraft.length > SYSTEM_PROMPT_LIMIT;
     const disabled = entry.optional && typeof value === "string" && !value.trim();
-    const message = state.systemPromptMessage || (dirty ? "有未保存更改" : disabled ? "此段已停用" : customized ? "已修改，下一轮回复使用新规则" : "使用内置默认");
+    const message = state.systemPromptMessage || (dirty ? "有未保存更改" : disabled ? "此段已停用" : customized ? "当前角色使用自定义规则" : "使用内置默认");
     const messageKind = state.systemPromptMessageKind || (dirty ? "dirty" : customized ? "custom" : "ok");
-    const available = SYSTEM_PROMPT_ENTRIES.filter(item => Object.hasOwn(section.fields, item.key));
+    const available = systemPromptEntries();
     const groups = [...new Set(available.map(item => item.group))];
     const catalog = groups.map(group => {
       const items = available.filter(item => item.group === group);
@@ -1398,11 +1440,11 @@ window.CompanionMaintenancePage = (() => {
     const canSave = dirty && !state.systemPromptSaving && !overLimit && Boolean(state.systemPromptToken);
     const canReset = !state.systemPromptSaving && (customized || dirty) && Boolean(state.systemPromptToken);
     return '<section class="maint-prompt-section" aria-labelledby="maint-system-prompt-heading">' +
-      '<div class="maint-panel-heading"><div><span class="maint-eyebrow">核心提示词</span><h3 id="maint-system-prompt-heading">固定规则与默认值</h3>' +
-      '<p class="maint-scope-note"><i data-lucide="shield-check"></i>当前角色 · 仅影响下一轮核心回复</p></div>' +
-      '<div class="maint-prompt-summary"><span><strong>' + available.length + '</strong> 项固定规则</span><button type="button" class="maint-text-action" data-system-prompt-reload>重新读取</button></div></div>' +
+      '<div class="maint-panel-heading"><div><h3 id="maint-system-prompt-heading">固定规则与默认值</h3>' +
+      '<p class="maint-scope-note"><i data-lucide="shield-check"></i>当前角色</p></div>' +
+      '<div class="maint-prompt-summary"><button type="button" class="maint-text-action" data-system-prompt-reload>重新读取</button></div></div>' +
       '<div class="maint-system-risk" role="note"><i data-lucide="triangle-alert"></i><div><strong>修改风险</strong>' +
-      '<p>' + escapeHtml(entry.risk) + '</p><p>这些文本会直接进入核心回复的系统提示词，不是任务提示词；改错会影响所有私聊/群聊回复。建议只改措辞，不删除身份、权限和资料边界。保存后可在下一轮对话生效；随时可以恢复内置默认。</p></div></div>' +
+      '<p>' + escapeHtml(entry.risk) + '</p></div></div>' +
       '<div class="maint-prompt-workspace"><aside class="maint-prompt-catalog" aria-label="系统提示词目录">' +
       '<nav class="maint-prompt-groups" aria-label="系统提示词分组">' + catalog + '</nav></aside>' +
       '<section class="maint-prompt-editor" aria-label="系统提示词编辑器">' +
@@ -1425,7 +1467,7 @@ window.CompanionMaintenancePage = (() => {
       (state.systemPromptSaving ? '正在保存' : '保存提示词') + '</span></button></div></div>' +
       '<details class="maint-prompt-default"><summary>查看内置默认文本</summary><section class="maint-prompt-preview" aria-label="系统提示词内置默认">' +
       '<div class="maint-prompt-subhead"><strong>内置默认</strong><span>代码内置 · 恢复默认时使用</span></div><pre>' + escapeHtml(defaultText) + '</pre></section></details>' +
-      '</section></div></section>';
+      systemPromptPreview(section) + '</section></div></section>';
   }
 
   function selectedDay(data) {    return state.period === "date" ? state.selectedDate || localDay(data.generated_at) : localDay(data.generated_at);
@@ -3409,6 +3451,31 @@ window.CompanionMaintenancePage = (() => {
       '<div class="maint-upstream-body">' + body + '</div></details>';
   }
 
+  function quotaCurrency() {
+    return typeof window !== "undefined" ? window.CompanionQuotaCurrency || null : null;
+  }
+
+  function resolveBalanceCurrencyView() {
+    const balance = state?.balance;
+    const rawCtx = balance?.currency_context;
+    const helper = quotaCurrency();
+    if (!balance?.available || !rawCtx || !helper) return null;
+    const meta = pricingMeta(state?.data);
+    const liveRate = meta && Number.isFinite(Number(meta.usd_cny_rate)) ? Number(meta.usd_cny_rate) : null;
+    const views = helper.resolveViews(rawCtx, liveRate);
+    if (!views) return null;
+    const overrideUnit = state?.balanceUnitOverride && state.balanceUnitOverride.scopeKey === views.scope_key
+      ? state.balanceUnitOverride.unit
+      : "";
+    const cachedUnit = helper.getCachedUnit(views.scope_key);
+    // For server-persisted stations (views.station_id present), server preferred_unit is authoritative over stale localStorage.
+    const desired = views.station_id
+      ? (overrideUnit || views.preferred_unit || cachedUnit)
+      : (overrideUnit || cachedUnit || views.preferred_unit);
+    const activeUnit = helper.normalizeUnit(desired, views.available_units, views.inferred_fiat_currency, views.display_type);
+    return { views, activeUnit, helper };
+  }
+
   function balanceMarkup() {
     const balance = state.balance || {};
     const isQuotaBoard = balance.source_kind === "quota_dashboard" || balance.provider === "multi_station";
@@ -3436,8 +3503,31 @@ window.CompanionMaintenancePage = (() => {
     const status = !state.balanceLoaded ? "尚未查询" : !balance.configured ? "未配置"
       : balance.available ? "已连接" : balance.state === "configuration_invalid" ? "配置无效" : "查询失败";
 
+    const curView = resolveBalanceCurrencyView();
+    let unitSwitchHtml = "";
+    let sublineHtml = "";
     let value = status;
-    if (balance.available) {
+    if (curView) {
+      const { views, activeUnit, helper } = curView;
+      value = helper.formatUnitValue(views, activeUnit).text;
+      if (views.available_units.length > 1) {
+        const btns = views.available_units.map(u => {
+          const meta = helper.unitButtonMeta(u, views);
+          const active = u === activeUnit;
+          return '<button type="button" role="radio" aria-checked="' + (active ? "true" : "false") + '"' +
+            ' class="' + (active ? "is-active" : "") + '"' +
+            ' data-balance-unit="' + escapeHtml(u) + '"' +
+            ' title="' + escapeHtml(meta.title) + '"' +
+            ' aria-label="' + escapeHtml(meta.ariaLabel) + '">' + escapeHtml(meta.label) + '</button>';
+        }).join("");
+        unitSwitchHtml = '<div class="maint-balance-unit-switch" role="radiogroup" aria-label="账户余额显示单位">' + btns + '</div>';
+      }
+      const subline = helper.buildSubline(views, activeUnit);
+      if (subline.text) {
+        sublineHtml = '<em class="maint-balance-subline"' + (subline.title ? ' title="' + escapeHtml(subline.title) + '"' : '') + '>' +
+          escapeHtml(subline.text) + '</em>';
+      }
+    } else if (balance.available) {
       if (balance.amount == null || String(balance.amount).trim() === "") {
         value = "未提供余额";
       } else if (isQuotaBoard && (balance.currency_symbol === "¥" || balance.currency_symbol === "$")) {
@@ -3449,37 +3539,56 @@ window.CompanionMaintenancePage = (() => {
       }
     }
 
-    let detail = !state.balanceLoaded ? "读取已配置的模型服务余额；查询结果与 本插件角色预算分开显示。"
-      : !balance.configured ? "未配置余额端点；NewAPI 需要单独的用户访问令牌。"
-      : balance.available ? "查询于 " + time(balance.observed_at) + "；不会并入 本插件角色预算。"
+    const isNumericValue = Boolean(curView) || (balance.available && balance.amount != null && String(balance.amount).trim() !== "");
+    let metaPrimary = !state.balanceLoaded ? "读取已配置的模型服务余额"
+      : !balance.configured ? "未配置余额端点；NewAPI 需用户访问令牌"
+      : balance.available ? "查询于 " + time(balance.observed_at)
       : balance.state === "configuration_invalid" ? "余额查询配置无效，请检查余额查询配置。"
       : "查询失败，请检查 HTTPS 地址、访问令牌与额度单位配置。";
+    let metaScope = (!state.balanceLoaded || balance.available) ? "不并入角色预算" : "";
 
     if (isQuotaBoard && state.balanceLoaded && balance.configured) {
       if (balance.available) {
         const obsPart = "查询于 " + time(balance.observed_at);
         if (awarenessMode === "aggregate_sum" && balance.extra) {
-          detail = balance.extra + " · " + obsPart + "；不会并入本插件角色预算。";
+          metaPrimary = balance.extra + " · " + obsPart;
         } else if (balance.participating_count > 1) {
-          detail = obsPart + " · 共监测 " + balance.participating_count + " 站；不会并入本插件角色预算。";
+          metaPrimary = obsPart + " · 共监测 " + balance.participating_count + " 站";
         } else {
-          detail = obsPart + "；不会并入本插件角色预算。";
+          metaPrimary = obsPart;
         }
+        metaScope = "不并入角色预算";
       } else if (stationName) {
-        detail = "站点「" + stationName + "」余额暂不可用，点击可前往额度看板检查配置。";
+        metaPrimary = "站点「" + stationName + "」余额暂不可用，点击可前往额度看板检查配置。";
+        metaScope = "";
       }
     }
 
+    const animCls = state.balanceUnitAnim ? " is-unit-updated" : "";
+    const valCls = "maint-balance-val" + (isNumericValue ? "" : " is-status") + animCls;
     const ariaTarget = isQuotaBoard ? (stationName || "额度看板") : providerLabel;
     return '<div class="maint-balance-availability" data-balance-card-jump="quota" data-state="' + (balance.available ? "ok" : balance.configured ? "warn" : "unknown") + '">' +
-      '<div><i data-lucide="wallet-cards"></i><span><small>' + escapeHtml(eyebrow) + '</small><strong>' + escapeHtml(title) +
-      (modeBadge ? '<span class="maint-balance-badge">' + escapeHtml(modeBadge) + '</span>' : '') + '</strong></span></div>' +
-      '<p><b>' + escapeHtml(value) + '</b><span>' + escapeHtml(detail) + '</span></p>' +
-      '<div class="maint-balance-actions">' +
-      '<button class="maint-balance-query" type="button" data-balance-refresh ' + (state.balanceLoading ? "disabled" : "") +
-      ' aria-label="查询 ' + escapeHtml(ariaTarget) + ' 账户余额" title="查询账户余额"><i data-lucide="refresh-cw"></i><span>' +
-      (state.balanceLoading ? "查询中" : state.balanceLoaded ? "重新查询" : "查询余额") + '</span></button>' +
-      '<button class="maint-balance-open" type="button" data-balance-open-quota data-go="manage" data-manage="models" data-manage-subtab="quota" title="前往模型与连接 · 额度看板"><span>额度看板 ↗</span></button>' +
+      '<div class="maint-balance-head">' +
+        '<div class="maint-balance-identity">' +
+          '<span class="maint-balance-icon" aria-hidden="true"><i data-lucide="wallet-cards"></i></span>' +
+          '<div class="maint-balance-title-stack">' +
+            '<strong class="maint-balance-title"><span class="maint-balance-name" title="' + escapeHtml(title) + '">' + escapeHtml(title) + '</span>' +
+            (modeBadge ? '<span class="maint-balance-badge">' + escapeHtml(modeBadge) + '</span>' : '') + '</strong>' +
+            '<small class="maint-balance-eyebrow" title="' + escapeHtml(eyebrow) + '">' + escapeHtml(eyebrow) + '</small>' +
+          '</div>' +
+        '</div>' +
+        unitSwitchHtml +
+      '</div>' +
+      '<div class="maint-balance-figure"><b class="' + valCls + '">' + escapeHtml(value) + '</b>' + sublineHtml + '</div>' +
+      '<div class="maint-balance-foot">' +
+        '<div class="maint-balance-meta"><span class="maint-balance-meta-primary">' + escapeHtml(metaPrimary) + '</span>' +
+        (metaScope ? '<span class="maint-balance-meta-scope">' + escapeHtml(metaScope) + '</span>' : '') + '</div>' +
+        '<div class="maint-balance-actions">' +
+          '<button class="maint-balance-query" type="button" data-balance-refresh ' + (state.balanceLoading ? "disabled" : "") +
+          ' aria-label="查询 ' + escapeHtml(ariaTarget) + ' 账户余额" title="查询账户余额"><i data-lucide="refresh-cw"></i><span>' +
+          (state.balanceLoading ? "查询中" : state.balanceLoaded ? "重新查询" : "查询余额") + '</span></button>' +
+          '<button class="maint-balance-open" type="button" data-balance-open-quota data-go="manage" data-manage="models" data-manage-subtab="quota" title="前往模型与连接 · 额度看板"><span>额度看板 ↗</span></button>' +
+        '</div>' +
       '</div></div>';
   }
 
@@ -3570,7 +3679,27 @@ window.CompanionMaintenancePage = (() => {
       number(coreCoverage.observed_requests) + ' 次实际请求 · ' + number(coreCoverage.fallback_usage_observations) +
       ' 条汇总或最后响应。' + (coreCoverage.partial_request_observation_turns ? number(coreCoverage.partial_request_observation_turns) +
         ' 回合仅观测部分请求，含工具参数重查。' : "") + '无法观测的多轮次数保持未知，核心费用不计为零。</p>' : "";
-    return '<div class="maint-token-hero maint-token-summary maint-token-dashboard-summary">' + balanceMarkup() + '<div class="maint-usage-total maint-token-summary-card"><span>' + escapeHtml(label) + ' · Provider 已确认 Token</span><strong>' + number(stats.tokens) + '</strong><small>Token</small><div class="maint-usage-subline"><span>已确认 ' + number(stats.knownCalls) + ' 次</span><i></i><span>未确认 ' + number(stats.unconfirmed) + ' 次</span><i></i><span>' + priceNote + '</span></div></div>' + budgetMarkup(budget, spent, held, limit, budgetPct, softEnabled, softPct, softLimit, softState) + '</div>' + observationNote +
+    const usageStatusState = stats.unconfirmed > 0 ? "warn" : stats.knownCalls > 0 ? "ok" : "muted";
+    const usageStatusLabel = stats.unconfirmed > 0
+      ? ("含 " + number(stats.unconfirmed) + " 次待确认")
+      : stats.knownCalls > 0
+        ? (number(stats.knownCalls) + " 次确认")
+        : "暂无调用";
+    return '<div class="maint-token-hero maint-token-summary maint-token-dashboard-summary">' + balanceMarkup() +
+      '<div class="maint-usage-total maint-token-summary-card">' +
+        '<div class="maint-token-card-heading maint-usage-head">' +
+          '<span>' + escapeHtml(label) + ' · Provider 已确认 Token</span>' +
+          '<span class="maint-usage-status-pill" data-state="' + usageStatusState + '">' + escapeHtml(usageStatusLabel) + '</span>' +
+        '</div>' +
+        '<div class="maint-usage-reading"><strong>' + number(stats.tokens) + '</strong><small>Token</small></div>' +
+        '<div class="maint-usage-breakdown">' +
+          '<div class="maint-usage-calls">' +
+            '<span class="maint-usage-call-item is-ok"><i></i>已确认 ' + number(stats.knownCalls) + ' 次</span>' +
+            '<span class="maint-usage-call-item' + (stats.unconfirmed > 0 ? ' is-warn' : '') + '"><i></i>未确认 ' + number(stats.unconfirmed) + ' 次</span>' +
+          '</div>' +
+          '<div class="maint-usage-cost-row"><span class="maint-usage-cost-label">本地费用</span><span class="maint-usage-cost-val">' + priceNote + '</span></div>' +
+        '</div>' +
+      '</div>' + budgetMarkup(budget, spent, held, limit, budgetPct, softEnabled, softPct, softLimit, softState) + '</div>' + observationNote +
       (state.tokenSource === "companion" ? usageSplitMarkup(data) : "") +
       '<details class="maint-token-drill"><summary>更多用量指标与周期对比</summary><div class="maint-token-drill-content">' + periodComparison + '<div class="maint-token-kpis"><div><span>输入 / 输出</span><strong>' + number(stats.input) + ' / ' + number(stats.output) + '</strong></div><div><span>平均每次</span><strong>' +
       (stats.calls ? number(stats.tokens / stats.calls) : "—") + ' Token</strong></div><div><span>平均延迟</span><strong>' + (stats.latency == null ? "—" : number(stats.latency) + " ms") +
@@ -4103,7 +4232,7 @@ window.CompanionMaintenancePage = (() => {
     const boardTitles = {overview: "Token 管理", diagnostics: "运行排障", cache: "缓存诊断", efficiency: "近期回复效率",
       recent: "最近调用", prompts: "任务提示词", "system-prompts": "系统提示词", logs: "最近日志"};
     const boardDescriptions = {efficiency: "近 7 日 · 核心发送耗时与历史投递耗时",
-      "system-prompts": "核心回复固定规则 · 修改前请阅读风险说明",
+      "system-prompts": "按角色配置普通聊天与后台任务的提示词",
       logs: "当前插件进程的最近日志 · 排障时可搜索、按级别筛选"};
     const boardTitle = boardTitles[state.activeMaintenanceNav] || "运行态势";
     const syncErrorBanner = state.error
@@ -4386,6 +4515,77 @@ window.CompanionMaintenancePage = (() => {
         if (queryBalance) void refreshBalance();
       }
     }
+  }
+
+  async function switchBalanceUnit(nextUnit) {
+    const curView = resolveBalanceCurrencyView();
+    if (!state || !curView) return;
+    const { views, activeUnit, helper } = curView;
+    const normalized = helper.normalizeUnit(nextUnit, views.available_units, views.inferred_fiat_currency, views.display_type);
+    if (normalized === activeUnit) return;
+    const current = state;
+    const ticket = generation;
+    current.balanceUnitOverride = { scopeKey: views.scope_key, unit: normalized };
+    current.balanceUnitAnim = true;
+    if (current.balance?.currency_context) {
+      current.balance = {
+        ...current.balance,
+        currency_context: { ...current.balance.currency_context, preferred_unit: normalized },
+      };
+    }
+    helper.broadcastUnitChange({
+      scopeKey: views.scope_key,
+      stationId: views.station_id,
+      unit: normalized,
+      source: "maintenance",
+    });
+    cacheMaintenanceState();
+    render();
+    current.balanceUnitAnim = false;
+    if (views.station_id) {
+      const stationId = views.station_id;
+      current.balanceUnitSavingIds ||= new Set();
+      current.balanceUnitPendingModes ||= new Map();
+      current.balanceUnitPendingModes.set(stationId, normalized);
+      if (current.balanceUnitSavingIds.has(stationId)) return;
+      current.balanceUnitSavingIds.add(stationId);
+      try {
+        while (current.balanceUnitPendingModes.has(stationId)) {
+          const desiredMode = current.balanceUnitPendingModes.get(stationId);
+          current.balanceUnitPendingModes.delete(stationId);
+          try {
+            await api("POST", modelPath() + "/quota/stations/" + encodeURIComponent(stationId) + "/display-unit", {
+              display_unit_mode: desiredMode,
+            });
+          } catch (_) {
+            /* Local preference stays active even if background persistence fails. */
+          }
+          if (ticket !== generation || state !== current) return;
+        }
+      } finally {
+        current.balanceUnitSavingIds.delete(stationId);
+      }
+    }
+  }
+
+  function onBalanceUnitChange(event) {
+    const detail = event?.detail;
+    if (!state || !detail || detail.source === "maintenance") return;
+    const ctx = state.balance?.currency_context;
+    const helper = quotaCurrency();
+    if (!ctx || !helper) return;
+    const matchesScope = detail.scopeKey && detail.scopeKey === ctx.scope_key;
+    const matchesStation = detail.stationId && ctx.station_id && detail.stationId === ctx.station_id;
+    if (!matchesScope && !matchesStation) return;
+    const nextUnit = helper.normalizeUnit(detail.unit, ctx.available_units, ctx.inferred_fiat_currency, ctx.display_type);
+    state.balanceUnitOverride = { scopeKey: ctx.scope_key || detail.scopeKey, unit: nextUnit };
+    state.balance = {
+      ...state.balance,
+      currency_context: { ...ctx, preferred_unit: nextUnit },
+    };
+    state.balanceUnitAnim = true;
+    render();
+    state.balanceUnitAnim = false;
   }
 
   async function refreshBalance() {
@@ -4948,6 +5148,8 @@ window.CompanionMaintenancePage = (() => {
     const currencyBtn = target.closest("[data-currency-switch]");
     if (currencyBtn && state) { void switchCurrency(currencyBtn.dataset.currencySwitch); return; }
     if (target.closest("[data-pricing-sync-rates]")) { void syncExchangeRates(); return; }
+    const balanceUnitBtn = target.closest("[data-balance-unit]");
+    if (balanceUnitBtn && state) { event.stopPropagation?.(); void switchBalanceUnit(balanceUnitBtn.dataset.balanceUnit); return; }
     if (target.closest("[data-balance-refresh]")) { event.stopPropagation?.(); void refreshBalance(); return; }
     if (target.closest("[data-balance-open-quota]")) { return; }
     if (target.closest('[data-balance-card-jump="quota"]')) {
@@ -5009,6 +5211,12 @@ window.CompanionMaintenancePage = (() => {
   function change(event) {
     const target = event.target;
     if (!state) return;
+    if (target.matches("[data-system-prompt-scene]")) {
+      state.systemPromptScene = target.value;
+      render();
+      root?.querySelector?.("[data-system-prompt-scene]")?.focus();
+      return;
+    }
     if (target.matches("[data-log-level]")) {
       state.logLevel = target.value;
       state.logsLoaded = false;
@@ -5094,6 +5302,17 @@ window.CompanionMaintenancePage = (() => {
       const dirty = systemPromptDirty();
       const save = root?.querySelector?.("[data-system-prompt-save]");
       if (save) save.disabled = !dirty || state.systemPromptDraft.length > SYSTEM_PROMPT_LIMIT;
+      const preview = root?.querySelector?.("[data-system-preview-draft]");
+      if (preview) {
+        const field = systemPromptSection()?.fields?.[state.systemPromptKey];
+        const text = systemPromptPreviewText(state.systemPromptKey, field, target.value);
+        preview.textContent = text || "此段已停用";
+        const source = root.querySelector("[data-system-preview-source]");
+        const usage = root.querySelector("[data-system-preview-count]");
+        if (source) source.textContent = dirty ? "编辑中的替换文本"
+          : !text ? "已停用" : text === field?.default ? "内置默认" : "角色替换";
+        if (usage) usage.textContent = number(text.length) + " 字";
+      }
       return;
     }
     if (!target.matches("[data-call-search]")) return;
@@ -5155,6 +5374,7 @@ window.CompanionMaintenancePage = (() => {
     if (state?.refreshTimer) window.clearInterval?.(state.refreshTimer);
     if (state?.memoryTimer != null) window.clearTimeout?.(state.memoryTimer);
     window.removeEventListener?.("companion:scope-changed", onScopeChanged);
+    window.removeEventListener?.("companion:balance-unit-change", onBalanceUnitChange);
     clearDiagnosticExpiry(state);
     clearVoiceAudio();
     if (root) {
@@ -5184,6 +5404,7 @@ window.CompanionMaintenancePage = (() => {
       proactiveTesting: false, proactiveConfirming: false, proactiveNotice: "", proactivePurpose: "care", proactiveTest: null,
       test: null, voiceTest: null, imageTest: null, provider: "", voiceProvider: "", imageAction: "", voiceLanguage: "zh",
       storageTest: null, storageTesting: false, balance: null, balanceLoaded: false, balanceLoading: false,
+      balanceUnitOverride: null, balanceUnitAnim: false,
       upstreamOpen: false, upstreamLoading: false, upstreamLoaded: false, upstreamError: "", upstreamData: null,
       upstreamStationId: "", upstreamDays: 7, upstreamTokenName: "",
       currencyOverride: "", pricingSyncing: false, pricingNotice: "",
@@ -5201,7 +5422,7 @@ window.CompanionMaintenancePage = (() => {
       promptSaving: false, promptReloading: false, promptStale: false, promptMessage: "", promptMessageKind: "",
       promptOperationKey: "", promptOperationKind: "",
       systemPrompts: null, systemPromptsLoading: false, systemPromptsError: "",
-      systemPromptKey: "voice_rules", systemPromptDraft: "", systemPromptInitial: "", systemPromptToken: "",
+      systemPromptKey: "voice_rules", systemPromptScene: "reply", systemPromptDraft: "", systemPromptInitial: "", systemPromptToken: "",
       systemPromptMessage: "", systemPromptMessageKind: "", systemPromptSaving: false,
       systemPromptOperationKey: "", systemPromptOperationKind: "",
       logs: null, logsLoaded: false, logsLoading: false, logsError: "", logLevel: "", logQuery: ""};
@@ -5217,6 +5438,7 @@ window.CompanionMaintenancePage = (() => {
     root.addEventListener("pointerover", cachePartHover);
     root.addEventListener("pointerout", cachePartHover);
     window.addEventListener?.("companion:scope-changed", onScopeChanged);
+    window.addEventListener?.("companion:balance-unit-change", onBalanceUnitChange);
     if (typeof window.setInterval === "function") {
       state.refreshTimer = window.setInterval(() => {
         if ((typeof document === "undefined" || document.visibilityState === "visible") && state && !state.loading && !state.backgroundLoading) {

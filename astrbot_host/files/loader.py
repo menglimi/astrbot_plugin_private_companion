@@ -12,7 +12,7 @@ from companion_v2.adapters.astrbot.files import NativeFileLocator, FileExtractio
 from companion_v2.adapters.astrbot.telegram_media import TelegramFile, fetch_location
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
-from ..media import AttachmentReadError, fetch_attachment
+from ..media import AttachmentReadError, fetch_attachment, telegram_endpoint
 
 
 async def decode_document(content, locator, *, maximum_chars, formats):
@@ -59,7 +59,7 @@ async def load_native_file(locator, *, client, scope, maximum_bytes, maximum_cha
             raise TaskError("host_file_limit", "file exceeds its original byte budget")
         content = base64.b64decode(encoded, validate=True)
     else:
-        if not value.startswith(("https://", "http://")):
+        if not value.startswith(("https://", "http://")) and not (telegram and locator.locator.local):
             if len(value) > 200 or any(char in value for char in ("/", "\\", ":", "\x00")):
                 raise TaskError("host_file_location_invalid", "network attachment cannot grant local disk access")
             route = {"self_id": int(scope.account_id), "file_id": value}
@@ -71,7 +71,8 @@ async def load_native_file(locator, *, client, scope, maximum_bytes, maximum_cha
             response = await client.call_action(action, **route)
             value = response.get("url", "") if isinstance(response, dict) else ""
         try:
-            content = await fetch_attachment(value, maximum_bytes=maximum_bytes)
+            with telegram_endpoint(locator):
+                content = await fetch_attachment(value, maximum_bytes=maximum_bytes)
         except AttachmentReadError as error:
             if not telegram:
                 # Other platforms keep their own timeout and failure notices.

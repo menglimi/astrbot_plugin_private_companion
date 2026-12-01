@@ -302,7 +302,7 @@ def _thought_origin(data):
     return "主动分享"
 
 
-def _contact_history(schedule, context, *, interaction=None, observed_at=None,
+def _contact_history(schedule, context, *, observed_at=None,
                     created_at_start=None, created_at_end=None):
     runtime = getattr(schedule, "runtime", None)
     snapshot = getattr(runtime, "read_only_snapshot", None)
@@ -333,7 +333,7 @@ def _contact_history(schedule, context, *, interaction=None, observed_at=None,
             return [], total
         contact_ids = tuple(row["contact_id"] for row in contacts)
         placeholders = ",".join("?" for _ in contact_ids)
-        deliveries = connection.execute(f"""SELECT request_json, payload_hash, state, receipt_ref, delivered_at
+        deliveries = connection.execute(f"""SELECT delivery_id, request_json, payload_hash, state, receipt_ref, delivered_at
             FROM background_deliveries WHERE owner = ? AND origin_key = ?
               AND json_extract(request_json, '$.source_ref') IN ({placeholders})""",
             (CONTACT_OWNER, origin_key, *contact_ids)).fetchall()
@@ -351,6 +351,20 @@ def _contact_history(schedule, context, *, interaction=None, observed_at=None,
             continue
 
     items = []
+    history = getattr(getattr(schedule, "contacts", None), "history", None)
+    router = getattr(getattr(history, "delivery", None), "private_account_router", None)
+    observed_inputs = {}
+
+    def followup(delivery_id, delivered_at):
+        try:
+            actual = (router.actual_context(delivery_id) if router is not None else None) or context
+            if actual.key not in observed_inputs:
+                reader = getattr(history, "latest_observed_input", None)
+                observed_inputs[actual.key] = reader(actual, observed_at) if callable(reader) else None
+            return _response_observation(observed_inputs[actual.key], delivered_at, observed_at)
+        except (TaskError, KeyError, TypeError, ValueError, OSError, AttributeError):
+            return _response_observation(None, delivered_at, observed_at)
+
     for row in contacts:
         try:
             data = json.loads(row["record_json"])
@@ -368,7 +382,7 @@ def _contact_history(schedule, context, *, interaction=None, observed_at=None,
         if len(parts) > 64:
             continue
 
-        records, delivery_states = [], []
+        records, delivery_states, deliveries_by_sequence = [], [], {}
         seen_sequences = set()
         for request, delivery in by_contact[row["contact_id"]]:
             sequence = request.get("sequence", 0)
@@ -387,10 +401,13 @@ def _contact_history(schedule, context, *, interaction=None, observed_at=None,
                     or not isinstance(delivered_at, str) or not isinstance(receipt_ref, str) or not receipt_ref):
                 continue
             try:
-                datetime.fromisoformat(delivered_at)
+                delivered = datetime.fromisoformat(delivered_at)
+                if delivered.tzinfo is None:
+                    continue
             except ValueError:
                 continue
             seen_sequences.add(sequence)
+            deliveries_by_sequence[sequence] = (delivered, delivery["delivery_id"])
             records.append({"sequence": sequence, "delivered_at": delivered_at,
                             "text": _text(part.get("text"), 360)})
 
@@ -413,7 +430,8 @@ def _contact_history(schedule, context, *, interaction=None, observed_at=None,
             status = "reviewing"
 
         records.sort(key=lambda item: item["sequence"])
-        used_at = records[-1]["delivered_at"] if records else None
+        last = max(deliveries_by_sequence, key=lambda seq: (deliveries_by_sequence[seq][0], seq)) if records else None
+        used_at = deliveries_by_sequence[last][0].isoformat() if last is not None else None
         created_at = row["created_at"]
         summary = _text(data.get("thought_summary"), 120)
         purpose = data.get("purpose")
@@ -422,7 +440,7 @@ def _contact_history(schedule, context, *, interaction=None, observed_at=None,
             "total_parts": len(parts), "last_used_at": used_at, "records": records,
             "thought_origin": _thought_origin(data)}
         if delivered_count == len(parts) and used_at is not None and observed_at is not None:
-            usage["followup_observation"] = _response_observation(interaction, used_at, observed_at)
+            usage["followup_observation"] = followup(deliveries_by_sequence[last][1], used_at)
         skip_reason = data.get("skip_reason")
         model_skip_reason = data.get("model_skip_reason")
         items.append({"id": digest([CONTACT_OWNER, row["contact_id"]])[:20],
@@ -441,18 +459,10 @@ def read_proactive_contact_traces(schedule, contexts, *, observed_at,
                                   created_at_start=None, created_at_end=None):
     """Project pre-dispatch contact drafts and their original delivery receipts."""
     items, total, contexts_read = [], 0, 0
-    history = getattr(getattr(schedule, "contacts", None), "history", None)
     for context, target_label, role_label in tuple(contexts)[:128]:
         if context.scope.kind is not ScopeKind.PRIVATE:
             continue
-        interaction = None
-        reader = getattr(history, "interaction", None)
-        if callable(reader):
-            try:
-                interaction = reader(context, observed_at, action=CONTACT_OWNER)
-            except (TaskError, KeyError, TypeError, ValueError, UnicodeError, OSError, AttributeError):
-                interaction = None
-        rows, count = _contact_history(schedule, context, interaction=interaction, observed_at=observed_at,
+        rows, count = _contact_history(schedule, context, observed_at=observed_at,
             created_at_start=created_at_start, created_at_end=created_at_end)
         contexts_read += 1
         total += count
@@ -487,16 +497,8 @@ def read_material_pool(schedule, context, *, observed_at, settings):
     conversation = _latest_conversation(schedule, context, observed_at, settings)
     if conversation is not None:
         items.append(conversation)
-    interaction = None
-    history = getattr(getattr(schedule, "contacts", None), "history", None)
-    reader = getattr(history, "interaction", None)
-    if callable(reader):
-        try:
-            interaction = reader(context, observed_at, action=CONTACT_OWNER)
-        except (TaskError, KeyError, TypeError, ValueError, UnicodeError, OSError, AttributeError):
-            interaction = None
     contact_history, history_count = _contact_history(
-        schedule, context, interaction=interaction, observed_at=observed_at)
+        schedule, context, observed_at=observed_at)
     items.extend(contact_history)
     items.sort(key=lambda item: (item["captured_at"], item["id"]), reverse=True)
     return {"observed_at": observed_at.isoformat(), "items": items[:128], "count": len(items[:128]),

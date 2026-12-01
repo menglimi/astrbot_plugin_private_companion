@@ -7,9 +7,11 @@ import json
 import logging
 import re
 import sqlite3
+import traceback
 from copy import deepcopy
 from pathlib import Path
 from time import monotonic
+from typing import Any
 from uuid import uuid4
 
 from astrbot.api.web import request
@@ -849,9 +851,13 @@ class ModelWebAPI:
                             "provider_label": port.provider_label, "currency_label": port.currency_label,
                             "observed_at": None, "amount": None, **extra_meta, **balance_failure_data(error)}
                 else:
-                    from .service_balance import balance_observation_data
+                    from .service_balance import balance_observation_data, legacy_balance_currency_context
                     meta_fn = getattr(port, "balance_metadata", None)
                     extra_meta = meta_fn(observation) if callable(meta_fn) else {"source_kind": "legacy_balance"}
+                    if "currency_context" not in extra_meta:
+                        legacy_ctx = legacy_balance_currency_context(port, observation, runtime_root=runtime_root)
+                        if legacy_ctx is not None:
+                            extra_meta = {**extra_meta, "currency_context": legacy_ctx}
                     data = {"configured": True, "available": True, "provider": port.provider,
                             "provider_label": port.provider_label, "state": "available",
                             **extra_meta, **balance_observation_data(port, observation)}
@@ -1690,7 +1696,7 @@ class ModelWebAPI:
                 raise ValueError("invalid voice changes")
             for name, value in changes.items():
                 if name == "voice_timeout_seconds":
-                    if type(value) is not int or not 1 <= value <= 120:
+                    if type(value) is not int or not 1 <= value <= 300:
                         raise ValueError("invalid voice timeout")
                 elif type(value) is not str or len(value) > 128:
                     raise ValueError("invalid voice binding")
@@ -2458,7 +2464,10 @@ class ModelWebAPI:
             return self._response(Outcome.success(data))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
-        except Exception:
+        except Exception as error:
+            frames = traceback.extract_tb(error.__traceback__, limit=-4)
+            logger.error("[CompanionV2] 图像执行器重连接口异常 error_type=%s\n%s",
+                         type(error).__name__, "".join(traceback.format_list(frames)))
             return self._response(Outcome.failed("staging_native_reconnect_failed", "the V2 session could not reconnect"))
 
     async def image_review_providers(self):

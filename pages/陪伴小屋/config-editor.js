@@ -216,8 +216,9 @@ window.CompanionConfigEditors = (() => {
      fields: ["action_min_interval_minutes", "max_actions_per_tick", "daily_limits_enabled", "publish_max_daily"]},
     {id: "life", title: "生活说说",
      help: "低频把角色自己的生活发到空间。检查到点时先记一次尝试，再写草稿、走和手动发说说完全相同的发布链路与审计；失败或结果未知都不会立刻重来。",
-     fields: ["life_publish_enabled", "life_publish_probability", "life_publish_min_interval_hours",
-              "life_publish_max_daily", "life_publish_retry_minutes", "life_publish_style_prompt"]},
+     fields: ["life_publish_enabled", "life_publish_active_hours", "life_publish_probability",
+              "life_publish_min_interval_hours", "life_publish_max_daily", "life_publish_retry_minutes",
+              "life_publish_style_prompt"]},
     {id: "topics", title: "主题判定",
      help: "一条说说在写出正文之前必须先定主题与场景：这里决定谁来定、要不要人工确认，以及给模型的补充指引。",
      fields: ["topic_auto_enabled", "topic_require_confirmation", "topic_prompt_guidance"]},
@@ -382,9 +383,11 @@ window.CompanionConfigEditors = (() => {
       scopeNote: "按角色生效",
       labels: {trigger_mode:"非指令生图", allow_user_requests:"允许用户请求生图",
         group_enabled:"允许群聊生图", request_permission:"生图权限",
+        max_calls_per_turn:"单轮最多生图次数",
         proactive_enabled:"允许主动生图", proactive_probability:"主动生图概率", proactive_max_daily:"主动生图每日上限",
         prompt_format:"表达方式", style:"画面风格",
         style_prompt:"自定义风格", negative_mode:"负面策略", negative_prompt:"自定义负面提示词",
+        apply_fixed_prompt_only_for_character:"仅角色入镜时注入固定提示词",
         text2img_fixed_prompt:"文生图 · 固定提示词", text2img_negative_prompt:"文生图 · 负面提示词",
         selfie_fixed_prompt:"自拍 / 人像 · 固定提示词", selfie_negative_prompt:"自拍 / 人像 · 负面提示词",
         edit_fixed_prompt:"改图 · 固定提示词", edit_negative_prompt:"改图 · 负面提示词",
@@ -393,6 +396,8 @@ window.CompanionConfigEditors = (() => {
         allow_user_requests:"控制是否允许用户在对话中请求生图或改图（需与「非指令生图」非关闭同时生效）；关闭后只拦截对话中的用户请求，不影响主动生图。",
         group_enabled:"关闭后群聊不再向模型提供生图与改图工具；私聊请求和主动生成不受影响。",
         request_permission:"仅核心管理员：只有安装核心管理员可以请求生图或改图；所有人：当前会话中可正常回复的成员都可以请求。群聊请求还要开启「允许群聊生图」。",
+        max_calls_per_turn:"限制同一轮对话内原生生图/改图工具最多执行的次数（填 -1 表示不限，允许 1–20，默认 3），防止模型重复触发循环生图。",
+        apply_fixed_prompt_only_for_character:"开启后，各类固定提示词仅在角色本人入镜/自拍或携带身份参考图时注入；纯风景/纯物件（scene_only）以及无身份参考的改图（edit_preserve）会自动跳过角色固定词。",
         style_prompt:"可填写画风或画师串等自定义风格词；当主路线为 NAI 直连时，画师串与默认负面提示词由 NAI 生图插件接管，不叠加此处风格。",
         negative_mode:"控制默认负面提示词的组合方式；当主路线为 NAI 直连时，默认负面提示词由 NAI 生图插件接管。",
         negative_prompt:"填写通用负面提示词；当主路线为 NAI 直连时，画师串与负面提示词由 NAI 生图插件接管。",
@@ -406,16 +411,18 @@ window.CompanionConfigEditors = (() => {
       rows:{style_prompt:2,negative_prompt:2,text2img_fixed_prompt:2,text2img_negative_prompt:2,
         selfie_fixed_prompt:2,selfie_negative_prompt:2,edit_fixed_prompt:2,edit_negative_prompt:2,
         scene_presets_json:7},
-      order:["trigger_mode","allow_user_requests","group_enabled","request_permission",
+      order:["trigger_mode","allow_user_requests","group_enabled","request_permission","max_calls_per_turn",
         "proactive_enabled","proactive_probability","proactive_max_daily",
         "prompt_format","style","style_prompt","negative_mode","negative_prompt",
+        "apply_fixed_prompt_only_for_character",
         "text2img_fixed_prompt","text2img_negative_prompt","selfie_fixed_prompt","selfie_negative_prompt",
         "edit_fixed_prompt","edit_negative_prompt","scene_presets_json"],
       sections:[{id:"triggers",title:"对话生图",fields:["trigger_mode","allow_user_requests",
-        "group_enabled","request_permission"]},
+        "group_enabled","request_permission","max_calls_per_turn"]},
         {id:"proactive",title:"主动生图",fields:["proactive_enabled","proactive_probability","proactive_max_daily"]},
         {id:"style",title:"风格与策略",fields:["prompt_format","style","style_prompt","negative_mode","negative_prompt"]},
-        {id:"prompts",title:"各类画面提示词",fields:["text2img_fixed_prompt","text2img_negative_prompt",
+        {id:"prompts",title:"各类画面提示词",fields:["apply_fixed_prompt_only_for_character",
+          "text2img_fixed_prompt","text2img_negative_prompt",
           "selfie_fixed_prompt","selfie_negative_prompt","edit_fixed_prompt","edit_negative_prompt"]},
         {id:"scenes",title:"场景预设",fields:["scene_presets_json"]}],
     },
@@ -1217,7 +1224,7 @@ window.CompanionConfigEditors = (() => {
         max_steps: "单个任务最多步数",
         unicode_input: "中文输入方式",
         ime_restore_seconds: "输入法切回延迟（秒）",
-        allowed_actions: "允许的动作（逗号分隔）",
+        allowed_actions: "允许的动作",
         allowed_subjects: "允许使用的对象（逗号分隔）",
       },
       helps: {
@@ -1228,20 +1235,27 @@ window.CompanionConfigEditors = (() => {
         max_steps: "单个任务最多走几步。步数越多越慢，也越容易在界面变化时走偏。",
         unicode_input: "关闭时只接受可打印 ASCII；中文/emoji 需要手机端安装并启用 ADBKeyboard。",
         ime_restore_seconds: "打完中文后延迟这么久再切回原输入法；立刻切回会丢字。",
-        allowed_actions: "只能使用这些动作；done 和 fail 必须保留。force_stop 默认不在这里，需要时再显式加入。",
+        allowed_actions: "点击下方标签快捷开关；done 与 fail 为必选项。force_stop 默认关闭，仅在需要强行结束卡死应用时开启。",
         allowed_subjects: "留空表示所有能私聊这个角色的对象都可以使用；建议填写你自己的 subject id。",
       },
       choices: {
         unicode_input: {off: "关闭（仅 ASCII）", adbkeyboard: "ADBKeyboard"},
       },
+      segmentedChoices: ["unicode_input"],
       inputs: {adb_path: "line", serial: "line", connect: "line"},
-      rows: {allowed_actions: 2, allowed_subjects: 2},
+      rows: {allowed_actions: 2, allowed_subjects: 3},
       order: ["enabled", "adb_path", "serial", "connect", "max_steps",
         "unicode_input", "ime_restore_seconds", "allowed_actions", "allowed_subjects"],
       sections: [
-        {id: "master", title: "操作设备", fields: ["enabled", "adb_path", "serial", "connect"]},
-        {id: "typing", title: "输入与任务步数", fields: ["unicode_input", "ime_restore_seconds", "max_steps"]},
-        {id: "scope", title: "操作授权", fields: ["allowed_actions", "allowed_subjects"]},
+        {id: "master", title: "连接与设备",
+         help: "控制当前角色的手机操作总开关，并指定 ADB 程序路径、目标设备或无线调试地址。",
+         fields: ["enabled", "adb_path", "serial", "connect"]},
+        {id: "typing", title: "输入方式与步数上限",
+         help: "控制中文输入法切换延迟，以及单次手机操作任务最多执行的步骤数。",
+         fields: ["unicode_input", "ime_restore_seconds", "max_steps"]},
+        {id: "scope", title: "操作授权与访问范围",
+         help: "可视化勾选角色可用的手机动作，并限定哪些私聊对象可以触发手机操作。",
+         fields: ["allowed_actions", "allowed_subjects"]},
       ],
     },
     group_participation: {
@@ -1328,21 +1342,21 @@ window.CompanionConfigEditors = (() => {
         {id: "behavior", title: "行为模仿", help: "",
          fields: ["enable_group_behavior_learning", "enable_group_behavior_imitation",
                   "enable_group_behavior_feedback", "group_behavior_guidance"]},
-        {id: "topics", title: "群聊话题线", help: "",
+        {id: "topics", title: "群聊话题线", help: "按群与角色追踪近 90 分钟活跃话题，仅供当前回复上下文参考。",
          fields: ["enable_group_topic_threads", "group_topic_thread_max"]},
-        {id: "atmosphere", title: "群聊氛围参考", help: "",
+        {id: "atmosphere", title: "群聊氛围参考", help: "先开启总开关，再按需组合氛围倾向、扮演强度、名场面与发言者线索。",
          fields: ["enable_group_social_context", "enable_group_mood_detection",
                   "enable_group_roleplay_strength", "enable_group_moments",
                   "enable_group_moment_portrait"]},
-        {id: "joke_guard", title: "玩笑护栏", help: "",
+        {id: "joke_guard", title: "玩笑护栏", help: "检测到群内明确不适或反对时，自动收敛接梗与玩笑尺度。",
          fields: ["enable_group_joke_guard"]},
         {id: "denoise", title: "表达去噪", help: "只影响说话的腔调，不改变原人格、身份与授权。",
          fields: ["enable_group_persona_denoise"]},
-        {id: "interjection", title: "主动插话", help: "",
+        {id: "interjection", title: "主动插话", help: "仅在开启总开关后生效，并受间隔、每日上限与群友反馈约束。",
          fields: ["enable_group_interjection", "group_interject_min_interval_minutes",
                   "group_interject_max_daily", "enable_group_interjection_feedback",
                   "group_interject_feedback_window_seconds"]},
-        {id: "repeat", title: "复读（跟读／打断）", help: "",
+        {id: "repeat", title: "复读（跟读／打断）", help: "仅复读原句或按概率打断，与主动插话共用每日自主额度。",
          fields: ["enable_group_repeat_follow", "group_repeat_count_distinct_users_only",
                   "group_repeat_trigger_threshold", "group_repeat_follow_probability",
                   "group_repeat_interrupt_probability", "group_repeat_interrupt_probability_step",
@@ -1698,6 +1712,7 @@ window.CompanionConfigEditors = (() => {
         topic_require_confirmation: "主题必须人工确认",
         topic_prompt_guidance: "补充表达指引",
         life_publish_enabled: "启用生活说说",
+        life_publish_active_hours: "自动发布时段（北京时间）",
         life_publish_probability: "每次检查的发布概率",
         life_publish_min_interval_hours: "两条生活说说最短间隔（小时）",
         life_publish_max_daily: "生活说说每日上限",
@@ -1727,6 +1742,7 @@ window.CompanionConfigEditors = (() => {
         topic_require_confirmation: "开启时模型提出的主题必须有人确认才能发布；默认开启，只有上面那项打开且这一项关闭，模型才可能不经过确认就发。",
         topic_prompt_guidance: "给模型的补充表达指引（例如口吻、篇幅、不要写什么）；只影响怎么写，不改主题目录、场景放行与任何授权。",
         life_publish_enabled: "开启后按下面的间隔与概率把角色自己的生活写成说说；还需要「启用 QQ 空间」和「允许在空间发说说」同时打开，发布时仍会再查一次主题门槛与额度。",
+        life_publish_active_hours: "默认 9-23，09:00 起可发，23:00 起停止。也可填 09:30-22:30、22-2（跨午夜）或 0-24（全天）。",
         life_publish_probability: "每次到点检查时的发布概率，0 到 1 之间；0 表示永不自动发，1 表示每次到点都发。",
         life_publish_min_interval_hours: "两条成功说说的最短间隔，1 到 168 小时；只按成功发布计算，草稿或已知发布失败不会占满整个间隔。",
         life_publish_max_daily: "仅在「启用每日次数限制」开启时生效：生活说说每天最多发几条，1 到 10；与「每日说说上限」同时生效时，先撞到哪条算哪条。",
@@ -1847,10 +1863,12 @@ window.CompanionConfigEditors = (() => {
    * 工作区也全都不会挂上。用户看到的就是「这些页面完全无法使用」。
    * 读不到就返回 null，由调用方渲染等待态，而不是把整页一起带走。 */
   const INSTALLATION_KINDS = new Set(["proactive.contact", "reaction", "budget", "private_access_installation"]);
+  const SETUP_ENDPOINT = PREFIX + "setup/config";
   const groupOnlyUnavailable = (product, kind, override) => !(typeof override === "string" && override.endsWith("/reply/participation"))
     && product?.roleTarget?.()?.scope_kind === "group" && kind !== "system.prompts"
     && !INSTALLATION_KINDS.has(kind);
   function endpointFor(product, override = "", kinds = []) {
+    if (override === SETUP_ENDPOINT) return override;
     if (Array.isArray(kinds) && kinds.some(kind => INSTALLATION_KINDS.has(kind))) {
       return kinds.every(kind => INSTALLATION_KINDS.has(kind)) ? PREFIX + "config" : null;
     }
@@ -1872,7 +1890,8 @@ window.CompanionConfigEditors = (() => {
   function create(kinds, rootProvider, views = {}, endpointOverride = "") {
     const product = window.CompanionProduct;
     const names = (kinds || []).filter(kind => Object.hasOwn(spec, kind));
-    const unavailableKinds = new Set(names.filter(kind => groupOnlyUnavailable(product, kind, endpointOverride)));
+    const unavailableKinds = new Set(names.filter(kind => endpointOverride !== SETUP_ENDPOINT
+      && groupOnlyUnavailable(product, kind, endpointOverride)));
     const availableNames = names.filter(kind => !unavailableKinds.has(kind));
     const endpoint = endpointFor(product, endpointOverride, availableNames);
     if (!names.length || (!endpoint && availableNames.length)) return null;
@@ -1982,9 +2001,11 @@ window.CompanionConfigEditors = (() => {
       audit: current.audit || null,
       onStatus: current.onStatus || null,
       endpoint,
+      scopeKey: endpoint === SETUP_ENDPOINT ? view?.scopeKey : null,
       unavailable: unavailableKinds.has(kind)
         ? "当前角色只有群聊入口，此设置尚无角色默认接口。请在「账号与会话」配置该角色的私聊入口后使用。" : "",
       statusRestriction: status => {
+        if (endpoint === SETUP_ENDPOINT) return "";
         if (typeof product?.selection !== "function") return "";
         const fields = status?.fields || {};
         const fieldNames = Object.keys(fields);

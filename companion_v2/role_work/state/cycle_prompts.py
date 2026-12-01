@@ -1,5 +1,8 @@
 """Persona guidance selected for the material actually available in this conversation."""
 
+from companion_v2.system_prompts.background_rules import STATE_CYCLE_GUIDANCE
+
+
 PHASE_HINTS = {
     "menstrual": "经期可以自然放慢节奏，也可以没有明显不适。",
     "recovery": "恢复期可以逐渐轻松，不凭阶段宣布此前不适已治愈。",
@@ -27,7 +30,6 @@ MAINTENANCE = (
     "日期和 pending_plan 由系统维护，pending_plan 仅到 effective_date 后才生效，不提前采用下一轮阶段。"
     + VARIATION +
     "cycle_timeline 优先于旧描述；cycle_expression_prompt 是额外表达偏好，不覆盖日期或材料归属。"
-    "一次感受应保持连续，不因为半小时维护或进入新阶段就另造症状；允许无不适，允许保持未知。"
     "当前 phase_expression 只作为柔性参考，不机械调整 energy，也不强制采用 mood_tone 或 prompt。"
     "需要记录一次不适时，feeling={episode_id,trend}：新感受用 episode_id=null；"
     "延续同一次感受必须沿用 previous_simulation.cycle_feeling.episode_id。"
@@ -35,6 +37,21 @@ MAINTENANCE = (
     "不确定是否持续时用 uncertain；ended 只表示模拟感受结束，不证明治愈。没有这类感受用 feeling=null 或省略。"
     "临时影响使用 kind=cycle 的 conditions，沿用原影响与合理的 expires_at，不每次重新延长或换一套症状。"
 )
+
+
+def maintenance_instruction(timeline, *, enabled, guidance=None):
+    """Keep the output contract and add only this round's guidance."""
+    if not enabled:
+        return "cycle 使用 null，conditions 不添加 cycle 项。"
+    timeline = timeline or {}
+    if timeline.get("applicability") == "not_applicable":
+        return MAINTENANCE
+    phase = timeline.get("phase") if timeline.get("applicability") == "applicable" else None
+    hint = PHASE_HINTS.get(phase)
+    if guidance is None:
+        guidance = STATE_CYCLE_GUIDANCE + (hint or "")
+    return "\n".join(item for item in (MAINTENANCE, guidance,
+                                        "" if hint else "当前阶段未知，不自行补日期。") if item)
 
 
 def reply_instruction(simulation):

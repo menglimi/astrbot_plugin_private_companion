@@ -17,6 +17,7 @@ from companion_v2.conversation.native_turns import (
     end_inflight_turn,
     foreground_busy,
     latest_scope,
+    note_private_window_input,
 )
 from companion_v2.execution.models import TaskError, digest, encode, stamp
 from companion_v2.model_gateway.routing import configuration_fields as model_fields
@@ -256,6 +257,26 @@ class ProactivePostReplyCooldownTests(ContactScheduleFixture, unittest.IsolatedA
         self.assertFalse(foreground_busy(app.runtime, context))
         allowed = app.proactive.delivery_text(delivery_request, self.clock.now())
         self.assertTrue(allowed.is_success, allowed.failure)
+
+    async def test_new_private_input_fences_contact_before_native_turn_capture(self):
+        from companion_v2.delivery.service import DeliveryRequest
+
+        _host, app, context = await self._setup_native_app(
+            idle_seconds=60, proactive_intensity_preset="custom",
+        )
+        await self.contact(app, self.opportunity("interrupted-contact"))
+        row = app.runtime.read_one(
+            "SELECT request_json FROM background_deliveries WHERE owner = 'proactive.contact'", (),
+        )
+        request = DeliveryRequest.restore(row["request_json"])
+        scope = context.scope
+        self.advance(app, 1)
+        at = self.clock.now()
+        note_private_window_input(app.runtime, (scope.platform, scope.account_id, scope.bot_id, "other"), at)
+        self.assertTrue(app.proactive.delivery_text(request, at).is_success)
+        note_private_window_input(app.runtime, (scope.platform, scope.account_id, scope.bot_id, scope.session_id), at)
+        self.assertFalse(foreground_busy(app.runtime, context))
+        self.assertEqual(app.proactive.delivery_text(request, at).failure.code, "contact_conversation_changed")
 
     async def test_reality_location_origin_respects_post_reply_cooldown(self):
         _host, app, context = await self._setup_native_app(

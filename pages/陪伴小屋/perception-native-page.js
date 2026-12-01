@@ -29,6 +29,10 @@ window.CompanionNativePerceptionPage = (() => {
     ["search", "网络搜索"],
     ["hot", "热榜"],
   ];
+  const journalContextModes = [
+    ["auto", "优先已有摘要"], ["summary", "仅已有摘要"], ["body", "原文"], ["excerpt", "原文摘录"],
+    ["on_demand", "按需读取"],
+  ];
   const fields = {
     environment:[],
     model:[
@@ -39,11 +43,26 @@ window.CompanionNativePerceptionPage = (() => {
       ["lunar_enabled","提供农历日期","bool","本地换算，无需联网。"],
       ["automatic_solar_terms_enabled","提供节气日期","bool","需要已安装节气表。"],
       ["almanac_enabled","提供黄历宜忌","bool","仅提供历法数据中的宜忌。"],
+      ["current_time_enabled","提供当前时间与时段","bool","为聊天提供配置时区下的当前时间。历法独立生效。"],
       ["platform_enabled","标明当前平台","bool",""],
       ["model_route_enabled","标明模型路由","bool",""],
       ["configured_modalities_enabled","标明已配置的输入模态","bool","不授予图像、语音或视频权限。"],
       ["screen_context_enabled","私聊注入近期屏幕摘要","bool","仅在已授权同一主人私聊中注入 15 分钟内最近 1 条脱敏屏幕解读摘要，群聊与其他用户严格隔离。"],
       ["guidance","感知表达偏好","textarea","最多 2 KiB。"],
+      ["sent_history_round_limit","已送达主动消息","number","最多 64 轮，同轮气泡合并计数。设为 0 可停用。"],
+      ["sent_history_max_chars","已送达主动消息字数","number","最多 8192 字。设为 0 可停用。"],
+      ["sent_history_lookback_hours","已送达主动消息回看小时","number","最多 720 小时。设为 0 使用轮数和字数预算回看。"],
+      ["life_activity_limit","生活活动条数","number","最多 6 条。设为 0 可停用私聊中的生活活动和阅读摘要。"],
+      ["life_diary_limit","日记条数","number","最多 4 条。设为 0 可停用自动引用。"],
+      ["life_diary_mode","日记引用方式","select","按需读取时只在查询时读取日记。",journalContextModes],
+      ["life_dream_limit","梦境条数","number","最多 4 条。设为 0 可停用自动引用。"],
+      ["life_dream_mode","梦境引用方式","select","仅已有摘要时，缺少摘要的记录会跳过。",journalContextModes],
+      ["life_journal_limit","日记与梦境合计条数","number","默认 4 条，可按需要调整至 8 条。"],
+      ["life_max_chars","生活记录总字符数","number","最多 12000 字符。设为 0 可停用私聊中的生活记录。"],
+      ...[["activity","生活活动"], ["diary","日记"], ["dream","梦境"]].flatMap(([kind,label]) => [
+        ["life_"+kind+"_max_chars",label+"字符数","number","最多 12000 字符，同时受总预算约束。"],
+        ["life_"+kind+"_lookback_days",label+"回看天数","number","按记录更新时间回看，最多 365 天。设为 0 时仅按条数和字符预算取用。"],
+      ]),
     ],
     news:[
       ["news_share_enabled","允许分享外部资讯","bool","只会考虑有来源、时间和链接的实际条目。"],
@@ -54,6 +73,12 @@ window.CompanionNativePerceptionPage = (() => {
       ["news_source_url","RSS / JSON 地址","text","仅在来源选择 RSS / Atom 或 HTTPS JSON 时填写地址。"],
     ],
   };
+  const calendarFieldCount = 8;
+  const optionalModelFields = new Set([
+    "health_enabled", "health_proactive_enabled", "screen_context_enabled", "current_time_enabled",
+    "sent_history_round_limit", "sent_history_max_chars", "sent_history_lookback_hours",
+    ...fields.model.filter(([name]) => name.startsWith("life_")).map(([name]) => name),
+  ]);
   let nodes = null, path = "", scope = "", status = null, drafts = {}, notices = {}, busy = false, loading = false, refreshing = false, refreshedAt = "";
   let generation = 0, abort = null;
   let refreshTimer = null;
@@ -119,8 +144,7 @@ window.CompanionNativePerceptionPage = (() => {
         || typeof value.environment.sources.weather_provider === "string")
       && typeof value[section].edit_token === "string"
       && fields[section].every(([name, , type]) =>
-        ((name === "health_enabled" || name === "health_proactive_enabled" || name === "screen_context_enabled")
-          && value[section].settings[name] === undefined)
+        (section === "model" && optionalModelFields.has(name) && value[section].settings[name] === undefined)
         || typeof value[section].settings[name] === (type === "bool" ? "boolean" : type === "number" ? "number" : "string")));
   }
   function publicSnapshot() {
@@ -149,6 +173,16 @@ window.CompanionNativePerceptionPage = (() => {
         lookaheadDays:Number.isInteger(contactStatus.lookaheadDays)
           ? contactStatus.lookaheadDays : Number.isInteger(contact.important_date_lookahead_days)
             ? contact.important_date_lookahead_days : 0,
+        lookahead_days:Number.isInteger(contactStatus.lookahead_days)
+          ? contactStatus.lookahead_days
+          : Number.isInteger(contactStatus.lookaheadDays)
+            ? contactStatus.lookaheadDays
+            : Number.isInteger(contact.important_date_lookahead_days)
+              ? contact.important_date_lookahead_days : 0,
+        configured_count:Number.isInteger(contactStatus.configured_count) ? contactStatus.configured_count : null,
+        configured_items:Array.isArray(contactStatus.configured_items) ? contactStatus.configured_items : null,
+        next_upcoming:contactStatus.next_upcoming && typeof contactStatus.next_upcoming === "object"
+          ? contactStatus.next_upcoming : null,
         timezone:contact.quiet_timezone || "",
         balanceAwarenessEnabled:contact.balance_awareness_enabled === true,
         automaticAllowed:status.contact?.effective?.automatic_allowed === true}:{},
@@ -282,7 +316,7 @@ window.CompanionNativePerceptionPage = (() => {
       node.innerHTML = `${context(section)}${feedMarkup(status.news)}<div class="native-perception-actions">${refreshButton("刷新状态")}</div><p class="perception-save-status" role="status" aria-live="polite">${esc(message)}</p>`;
       return;
     }
-    const specs=sourceSection==="model"?(section==="calendar"?fields.model.slice(0,7):fields.model.slice(7)):fields[section];
+    const specs=sourceSection==="model"?(section==="calendar"?fields.model.slice(0,calendarFieldCount):fields.model.slice(calendarFieldCount)):fields[section];
     const title=section==="calendar"?"日期与历法":({model:"来源标识与表达偏好"})[section];
     const formMarkup=`<form class="perception-settings-form native-perception-form" data-native-section="${sourceSection}">
       <div class="perception-settings-heading"><div><h4>${title}</h4></div>
@@ -530,10 +564,10 @@ window.CompanionNativePerceptionPage = (() => {
   }
   /* 全局搜索用：感知页自己的字段表（日期、节假日、农历、黄历、平台标识等）。
      这一组不在 config-editor 的 spec 里，此前整组搜不到。
-     渲染时 fields.model 前 7 项落在「时空与环境 / 日期与历法」（#nativeCalendarWorkspace），
+     日历字段落在「时空与环境 / 日期与历法」（#nativeCalendarWorkspace），
      后 4 项落在「模型能力 / 对话感知与表达偏好」（#nativeModelWorkspace），搜索分区必须与真实 DOM 一致。
      「资讯」段的字段其实是主动联系的 news.*，spec 里已经能搜到，这里不再重复索引。 */
-  const calendarFieldNames = new Set((fields.model || []).slice(0, 7).map(([name]) => name));
+  const calendarFieldNames = new Set(fields.model.slice(0, calendarFieldCount).map(([name]) => name));
   function searchEntries() {
     return (fields.model || []).map(([field, label, , help]) => {
       const isCalendar = calendarFieldNames.has(field);

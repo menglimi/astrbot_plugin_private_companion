@@ -100,9 +100,48 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertEqual(host.receive(self.event()).unwrap(), batch)
         self.assertEqual(len(self.sent), 1)
 
+    async def test_qzone_life_images_share_album_cursor_and_can_be_read_and_exported(self):
+        from companion_v2.references.management import ReferenceMaterialManagement
+
+        host, _, context = await self.complete_image()
+        app = host.application
+        self.clock.advance(timedelta(seconds=1))
+        for key in ("album-life-one", "album-life-two"):
+            image = await app.qzone_life_images.generate(context, "河边的风景", operation_key=key)
+            self.assertIsNotNone(image)
+
+        album = app.messages.generated_images
+        cursor, items = None, []
+        for _ in range(3):
+            page = album.album_page(context, self.clock.now(), limit=1, cursor=cursor)
+            items.extend(page["items"])
+            cursor = page["next_cursor"]
+        image_ids = [item.image_id for item in items]
+        self.assertEqual([item.action for item in items], ["qzone.life_image", "qzone.life_image", "image.generate"])
+        self.assertEqual(len(set(image_ids)), 3)
+        self.assertIsNone(cursor)
+        self.assertEqual(album.album_count(context, self.clock.now()), 3)
+        self.assertEqual(album.album_image(context, self.clock.now(), image_ids[0]).content, image.content)
+
+        manager = ReferenceMaterialManagement(app)
+        exported = manager.export_album(self.core, context, at=self.clock.now(), image_ids=image_ids[:1])
+        self.assertEqual(exported["count"], 1)
+        visible_ids = [item.image_id for item in manager._iter_album_items(context, self.clock.now())]
+        self.assertEqual(set(visible_ids), set(image_ids))
+        manager.hide_album_images(self.core, context, at=self.clock.now(), image_ids=image_ids[:1])
+        visible_ids = [item.image_id for item in manager._iter_album_items(context, self.clock.now())]
+        self.assertNotIn(image_ids[0], visible_ids)
+
+        from companion_v2.conversation.media.qzone_generated_album import image as qzone_image
+        other_role = replace(context, role_binding=replace(
+            context.role_binding, role=replace(context.role_binding.role, subject_id="unrelated-role")))
+        with self.assertRaises(TaskError):
+            qzone_image(album, other_role, image_ids[0].split(":")[1], 0)
+
     async def test_daily_outfit_generates_from_persona_agenda_and_weather_with_an_empty_wardrobe(self):
         from companion_v2.agenda.planning import planning_profile
         from companion_v2.configuration.registry import FieldRegistry
+        from companion_v2.host.tick_offload import advance_daily_outfit_async
         from companion_v2.model_gateway.routing import configuration_fields
         from companion_v2.proactive.configuration import target_for as contact_target
         from companion_v2.proactive.external_materials import WeatherSnapshot
@@ -169,14 +208,14 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         try:
             await asyncio.wait_for(planner_started.wait(), timeout=self.wait_seconds)
             app.daily_outfit.next_check = None
-            app.daily_outfit.advance()
+            await advance_daily_outfit_async(app.daily_outfit)
             self.assertEqual(manager.daily_outfit_photo(self.core, context, at=NOW)["state"], "empty")
         finally:
             plan_can_finish.set()
             plan_result = await planning_task
         self.assertEqual(plan_result["state"], "succeeded", plan_result)
         app.daily_outfit.next_check = None
-        app.daily_outfit.advance()
+        await advance_daily_outfit_async(app.daily_outfit)
         await self.until(lambda: not app.daily_outfit.workers)
         result = manager.daily_outfit_photo(self.core, context, at=NOW)
         self.assertEqual(result["state"], "succeeded", result)

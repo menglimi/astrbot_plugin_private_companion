@@ -82,14 +82,15 @@ def tool_round_for(name, *, text=BODY, call_id="call-1"):
 class HostTool(FunctionTool):
     """A tool this request really declares, so the round has somewhere to land."""
 
-    def __init__(self):
-        super().__init__(name=HOST_TOOL, description="knowledge search",
+    def __init__(self, *, name=HOST_TOOL, result="knowledge"):
+        super().__init__(name=name, description="test host tool",
                          parameters={"type": "object", "properties": {}})
         self.calls = 0
+        self.result = result
 
     async def call(self, context, **kwargs):
         self.calls += 1
-        return "knowledge"
+        return self.result
 
 
 def field(message, name, default=None):
@@ -128,7 +129,15 @@ class GuardRunnerTests(unittest.IsolatedAsyncioTestCase):
     async def run_turn(self, rounds, *, request, event=None, application=None, install=True,
                        max_step=6):
         event = event or GateEvent()
-        provider = ScriptedProvider(rounds)
+        model_contexts = []
+
+        class ContextRecordingProvider(ScriptedProvider):
+            async def text_chat(self, **kwargs):
+                model_contexts.append(kwargs.get("contexts") or [])
+                return await super().text_chat(**kwargs)
+
+        provider = ContextRecordingProvider(rounds)
+        provider.provider_config["modalities"] = ["text", "tool_use"]
         wrapper = NS(context=NS(event=event), messages=[], tool_call_timeout=5)
         state = {}
 
@@ -153,7 +162,7 @@ class GuardRunnerTests(unittest.IsolatedAsyncioTestCase):
             _ACTIVE_AGENT_RUNNERS.pop(event.unified_msg_origin, None)
         return {"event": event, "runner": runner, "provider": provider,
                 "messages": wrapper.messages, "guard": state.get("guard"),
-                "text": "".join(plain_text(chain) for chain in chains if chain is not None)}
+                "model_contexts": model_contexts, "text": "".join(plain_text(chain) for chain in chains if chain is not None)}
 
     async def test_an_undeclared_tool_round_is_reported_and_the_turn_still_answers(self):
         """V2-declined turn: the host has its own tools, none of them ours."""
@@ -211,6 +220,54 @@ class GuardRunnerTests(unittest.IsolatedAsyncioTestCase):
                    if field(message, "role") == "tool"]
         self.assertTrue(results)
         self.assertNotIn("not found", str(results))
+
+    async def test_the_next_model_round_gets_the_isolation_block_and_original_reason(self):
+        event = GateEvent()
+        mark_managed_turn(event, channel="private", event_ref="host-isolation")
+        for name, operation in (
+            ("astrbot_execute_shell", "Shell execution"),
+            ("astrbot_execute_python", "Python execution"),
+            ("astrbot_shell_session", "Shell session management"),
+        ):
+            with self.subTest(tool=name):
+                denied = f"error: Local isolation unavailable. {operation} was blocked. Policy details."
+                tool = HostTool(name=name, result=denied)
+                request = ProviderRequest(prompt="运行任务", func_tool=ToolSet(tools=[tool]))
+                result = await self.run_turn(
+                    [tool_round_for(name, call_id="blocked-call"), text_round("操作被拦截。")],
+                    request=request, event=event,
+                )
+                tool_output = next(
+                    message for message in result["model_contexts"][1]
+                    if field(message, "tool_call_id") == "blocked-call"
+                )
+                content = field(tool_output, "content")
+                self.assertTrue(content.startswith(denied))
+                self.assertIn("操作未执行", content)
+                self.assertIn("本地隔离不可用", content)
+                self.assertEqual(tool.calls, 1)
+                self.assertEqual(tool_call_ids(result["messages"]), {"blocked-call"})
+
+    async def test_normal_or_unmanaged_computer_tool_output_is_unchanged(self):
+        for managed, output in (
+            (True, "Command completed."),
+            (False, "error: Local isolation unavailable. Shell execution was blocked. Policy details."),
+        ):
+            with self.subTest(managed=managed):
+                event = GateEvent()
+                if managed:
+                    mark_managed_turn(event, channel="private", event_ref="host-tool")
+                tool = HostTool(name="astrbot_execute_shell", result=output)
+                request = ProviderRequest(prompt="运行任务", func_tool=ToolSet(tools=[tool]))
+                result = await self.run_turn(
+                    [tool_round_for(tool.name), text_round(ANSWER)],
+                    request=request, event=event,
+                )
+                content = next(
+                    field(message, "content") for message in result["model_contexts"][1]
+                    if field(message, "tool_call_id") == "call-1"
+                )
+                self.assertEqual(content, output)
 
     async def test_an_unmanaged_event_never_gets_a_guard(self):
         """Another plugin's chat is not ours to instrument."""

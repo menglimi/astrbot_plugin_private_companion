@@ -26,6 +26,8 @@ from companion_v2.references.models import ReferenceRole
 
 KIND = "qzone.life_image"
 CALL_ID = "qzone-life-image"
+TASK_PREFIX = CALL_ID + "-"
+INVOCATION_PREFIX = "qzone-life-img-"
 TIMEOUT = 300
 MAX_PROMPT_CHARS = 1500
 logger = logging.getLogger(__name__)
@@ -137,8 +139,9 @@ class QzoneLifeImageGenerator:
                 self.quota.admit_proactive(context, at)
             except TaskError:
                 return None
-        task_id = "qzone-life-image-" + digest([context.key, operation_key])
-        invocation_id = "qzone-life-img-" + digest([context.key, operation_key])
+        suffix = digest([context.key, operation_key])
+        task_id = TASK_PREFIX + suffix
+        invocation_id = INVOCATION_PREFIX + suffix
         if self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id=?", (task_id,)) is not None:
             return self._results.get(task_id)
         self._pending[task_id] = (cleaned, identity)
