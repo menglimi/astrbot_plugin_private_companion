@@ -4267,63 +4267,54 @@ function renderOutputCapabilitiesPanel(){
 }
 
 function renderOutputOriginal(){
-  const previewTab=(id,label,icon,index)=>`<button type="button" role="tab" id="output-mode-${id}" aria-controls="output-preview-${id}" aria-selected="${index===0?'true':'false'}" tabindex="${index===0?'0':'-1'}" class="output-mode-tab" data-output-mode="${id}">${I(icon)}<span>${label}</span></button>`;
   const configTab=(id,label,icon,index,extra='')=>`<button type="button" role="tab" id="output-tab-${id}" aria-controls="output-panel-${id}" aria-selected="${index===0?'true':'false'}" tabindex="${index===0?'0':'-1'}" class="output-config-tab${extra}" data-output-tab="${id}">${I(icon)}<strong>${label}</strong></button>`;
   return `<div class="output-page" data-output-tab-active="visual" data-output-preview-active="image">
+    <div class="output-config-tabs" role="tablist" aria-label="产出配置分区">
+      ${configTab('visual','生图与审核','image',0)}
+      ${configTab('capabilities','模型路线','route',1)}
+      ${configTab('gallery','产出图库','images',2)}
+      ${configTab('materials','参考素材','images',3)}
+      ${configTab('creation','创作与作品','notebook-pen',4)}
+    </div>
     <div class="output-overview">
-      <section class="output-showcase" aria-label="作品预览">
-        <div class="output-showcase-topline">
-          <span>作品预览</span><span class="output-showcase-separator" aria-hidden="true">·</span><span class="output-preview-badge">最近产出</span>
-          <div class="output-mode-tabs" role="tablist" aria-label="切换产出预览">
-            ${previewTab('image','图像生成','image',0)}
-            ${previewTab('story','文字创作','book-open',1)}
+      <section class="output-showcase output-hero-strip" aria-label="最近产出概览">
+        <button type="button" class="output-hero-thumb" data-output-preview-open data-output-native-action="preview-open" aria-label="点击放大查看最近产出原图" title="点击查看高清原图" disabled>
+          <figure class="output-image-frame">
+            <img data-output-preview-image alt="最近生成的图片" width="72" height="72" loading="lazy" decoding="async" hidden>
+            <figcaption class="output-image-status" role="status">${I('image')}<span>暂无产出</span></figcaption>
+          </figure>
+        </button>
+        <div class="output-hero-body">
+          <div class="output-hero-headline">
+            <span class="output-preview-badge">最近产出</span>
+            <h2>图像生成与审核</h2>
+            <div class="output-hero-provider">${outputProviderLine('image','图像生成')}</div>
+          </div>
+          <div class="output-hero-meta">
+            <span class="output-hero-story">
+              ${I('notebook-pen')}
+              <span data-output-content-preview>正在读取作品状态…</span>
+              <span class="output-hero-sep" aria-hidden="true">·</span>
+              <span data-output-content-preview-count>—</span>
+              <span class="output-hero-sep" aria-hidden="true">·</span>
+              <span data-output-content-preview-updated>—</span>
+            </span>
           </div>
         </div>
-        <div class="output-showcase-grid">
-          <div class="output-preview-stage">
-            <section class="output-preview-view" id="output-preview-image" role="tabpanel" aria-labelledby="output-mode-image" tabindex="0" data-output-view>
-              <figure class="output-image-frame">
-                <img data-output-preview-image alt="最近生成的图片" width="170" height="162" loading="lazy" decoding="async" hidden>
-                <figcaption class="output-image-status" role="status">${I('image-off')}<span>正在读取最近产出…</span></figcaption>
-                <span class="output-image-tag">角色视觉</span>
-              </figure>
-              <div class="output-preview-caption output-preview-copy"><h2>图像生成</h2><div class="output-preview-actions"><button type="button" class="output-preview-action" data-output-open="visual">生图设置 ${I('arrow-up-right')}</button><button type="button" class="output-preview-action" data-output-open="gallery">产出图库 ${I('arrow-up-right')}</button></div></div>
-            </section>
-            <section class="output-preview-view output-preview-view--story" id="output-preview-story" role="tabpanel" aria-labelledby="output-mode-story" tabindex="0" data-output-view hidden>
-              <article class="output-manuscript">
-                <div class="output-manuscript-top"><span>Content 作品</span><span aria-hidden="true">${I('notebook-pen')}</span></div>
-                <h2 data-output-content-title>作品库</h2>
-                <p class="output-manuscript-body" data-output-content-preview>正在读取作品状态…</p>
-                <div class="output-manuscript-footer"><span data-output-content-preview-count>—</span><span data-output-content-preview-updated>—</span></div>
-              </article>
-              <div class="output-preview-caption output-preview-copy"><h2>文字创作</h2><button type="button" class="output-preview-action" data-output-open="creation">创作设置 ${I('arrow-up-right')}</button></div>
-            </section>
-            <article class="output-story-teaser">
-              <header><span>Content 作品</span><span aria-hidden="true">${I('notebook-pen')}</span></header>
-              <h2 data-output-content-teaser-title>作品库</h2>
-              <p data-output-content-teaser>正在读取作品状态…</p>
-              <footer><span data-output-content-teaser-meta>—</span><button type="button" class="output-inline-link" data-output-open="creation">作品设置 ${I('arrow-up-right')}</button></footer>
-            </article>
-          </div>
+        <div class="output-hero-actions">
+          <button type="button" class="output-preview-action" data-output-open="gallery">产出图库 ${I('arrow-up-right')}</button>
+          <button type="button" class="output-preview-action" data-output-open="creation">创作与作品 ${I('arrow-up-right')}</button>
         </div>
       </section>
 
       <section class="output-config" id="output-config" aria-label="产出配置">
-        <div class="output-config-tabs" role="tablist" aria-label="产出配置分区">
-          ${configTab('visual','生图与审核','image',0)}
-          ${configTab('capabilities','模型路线','route',1)}
-          ${configTab('gallery','产出图库','images',2)}
-          ${configTab('materials','参考素材','images',3)}
-          ${configTab('creation','创作与作品','notebook-pen',4)}
-        </div>
         <div class="output-config-panels">
           <section class="output-config-panel" id="output-panel-visual" role="tabpanel" aria-labelledby="output-tab-visual" tabindex="0" data-output-panel>
             <section class="output-trigger-card">
-              <header class="output-panel-heading"><h2>生图触发</h2></header>
+              <header class="output-panel-heading"><h2>生图触发与权限</h2><span class="output-card-scope">按角色生效</span></header>
               <div id="outputTriggerPreferences"><div id="imageOutputWorkspace" class="output-workbench-block" data-output-config aria-label="生图触发与提示词设置">${consoleLoading('正在读取生图偏好…')}</div></div>
             </section>
             <div class="output-workbench-block" id="imageControlWorkspace" data-output-config aria-label="生图额度与审核配置">${consoleLoading('正在读取生图额度与审核设置…')}</div>
-            <div class="output-provider-strip"><header><h2>生成能力</h2></header>${outputProviderLine('image','图像生成')}</div>
           </section>
           <section class="output-config-panel" id="output-panel-gallery" role="tabpanel" aria-labelledby="output-tab-gallery" tabindex="0" data-output-panel hidden>
             <section class="output-gallery-panel" aria-labelledby="output-gallery-heading">
@@ -4356,6 +4347,7 @@ function renderOutputOriginal(){
         </div>
       </section>
     </div>
+    <div id="outputVisualSaveDock" class="output-floating-dock" role="region" aria-label="未保存修改" hidden></div>
   </div>`;
 }
 
@@ -4743,16 +4735,104 @@ function mountSelfRelationshipEditor(root){
 }
 function outputConfigView(kind,overrides={}){
   const definition=window.CompanionConfigEditors?.spec?.[kind]||{};
-  return {note:'',navigationLimit:0,helps:Object.fromEntries(Object.keys(definition.helps||{}).map(key=>[key,''])),...overrides};
+  return {note:'',embedded:true,navigationLimit:0,helps:Object.fromEntries(Object.keys(definition.helps||{}).map(key=>[key,''])),...overrides};
 }
 let learningPolicyDockCleanup=null;
+let outputVisualDockCleanup=null;
 let budgetStatusCleanup=null;
 function unmountConfigEditors(){
   if(learningPolicyDockCleanup){learningPolicyDockCleanup();learningPolicyDockCleanup=null;}
+  if(outputVisualDockCleanup){outputVisualDockCleanup();outputVisualDockCleanup=null;}
   if(budgetStatusCleanup){budgetStatusCleanup();budgetStatusCleanup=null;}
   for(const mount of configEditorMounts)mount?.unmount?.();
   configEditorMounts=[];
   roleProfileConfigMount=null;
+}
+function mountOutputVisualSaveDock(){
+  const dock=$('#outputVisualSaveDock');
+  if(!dock)return;
+  const groups=new Set(['image.output','quota','image_review']);
+  let busy=false,inner=null,countEl=null,namesEl=null,discardBtn=null,saveBtn=null;
+  const dirtyVisual=()=>(window.CompanionWorkbench?.dirtyEditors?.()||[]).filter(item=>groups.has(item.group));
+  const ensureInner=()=>{
+    if(inner&&inner.parentNode===dock)return;
+    const wrap=document.createElement('div');
+    wrap.className='output-floating-dock-inner';
+    const copy=document.createElement('div');
+    copy.className='output-floating-dock-copy';
+    const dot=document.createElement('span');
+    dot.className='output-floating-dock-dot';
+    dot.setAttribute('aria-hidden','true');
+    countEl=document.createElement('strong');
+    namesEl=document.createElement('span');
+    copy.appendChild(dot);copy.appendChild(countEl);copy.appendChild(namesEl);
+    const actions=document.createElement('div');
+    actions.className='output-floating-dock-actions';
+    discardBtn=document.createElement('button');
+    discardBtn.type='button';discardBtn.className='button small';
+    discardBtn.dataset.outputVisualDock='discard';discardBtn.textContent='撤销';
+    saveBtn=document.createElement('button');
+    saveBtn.type='button';saveBtn.className='button small primary';
+    saveBtn.dataset.outputVisualDock='save';
+    actions.appendChild(discardBtn);actions.appendChild(saveBtn);
+    wrap.appendChild(copy);wrap.appendChild(actions);
+    dock.textContent='';
+    dock.appendChild(wrap);
+    inner=wrap;
+  };
+  const sync=()=>{
+    if(!dock.isConnected)return;
+    const dirty=dirtyVisual();
+    if(!dirty.length&&!busy){
+      dock.hidden=true;
+      dock.classList.remove('is-visible');
+      if(inner){
+        inner.remove?.();
+        dock.textContent='';
+        inner=countEl=namesEl=discardBtn=saveBtn=null;
+      }
+      return;
+    }
+    ensureInner();
+    const count=dirty.reduce((sum,item)=>sum+(Array.isArray(item.fields)?item.fields.length:0),0);
+    const names=dirty.map(item=>item.title).join('、');
+    if(countEl)countEl.textContent=busy?'正在保存修改…':`${count||dirty.length} 项未保存修改`;
+    if(namesEl){namesEl.textContent=names;namesEl.hidden=!names;}
+    if(discardBtn)discardBtn.disabled=busy;
+    if(saveBtn){
+      saveBtn.textContent=busy?'保存中…':dirty.length>1?'保存全部':'保存更改';
+      saveBtn.disabled=busy;
+    }
+    dock.hidden=false;
+    dock.classList.add('is-visible');
+  };
+  const onClick=async event=>{
+    const btn=event.target?.closest?.('[data-output-visual-dock]');
+    if(!btn||busy)return;
+    const action=btn.dataset.outputVisualDock;
+    const targets=dirtyVisual();
+    if(!targets.length){sync();return;}
+    if(action==='discard'){
+      for(const item of targets)item.discard?.();
+      sync();
+      return;
+    }
+    if(action==='save'){
+      busy=true;sync();
+      try{
+        for(const item of targets)await item.save?.();
+      }finally{
+        busy=false;sync();
+      }
+    }
+  };
+  dock.addEventListener('click',onClick);
+  window.addEventListener('companion:workbench-state',sync);
+  sync();
+  outputVisualDockCleanup=()=>{
+    dock.removeEventListener('click',onClick);
+    window.removeEventListener('companion:workbench-state',sync);
+  };
 }
 function mountLearningPolicyDock(){
   const dock=$('#learningPolicySaveDock');
@@ -4860,6 +4940,7 @@ function renderConfigEditors(){
       rows:{group_nsfw_image_review_custom_prompt:2},
     }),
   }));
+  if($('#outputVisualSaveDock'))mountOutputVisualSaveDock();
   if($('#reactionConfigWorkspace'))configEditorMounts.push(mountConfigEditor('reactionConfigWorkspace',['reaction']));
   if($('#budgetConfigWorkspace')){
     if(budgetStatusCleanup){budgetStatusCleanup();budgetStatusCleanup=null;}

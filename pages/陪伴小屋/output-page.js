@@ -137,12 +137,21 @@ window.CompanionOutputPage=(()=>{
     const image=root?.querySelector("[data-output-preview-image]");
     const frame=root?.querySelector(".output-image-frame");
     const status=root?.querySelector(".output-image-status span");
+    const trigger=root?.querySelector("[data-output-preview-open]");
     if(!image||!frame||!status)return;
     const latest=albumItems[0];
-    if(!latest?.thumbnail){image.hidden=true;image.removeAttribute("src");status.textContent="还没有生成图片";frame.dataset.imageState="unavailable";return;}
+    if(!latest?.thumbnail){
+      image.hidden=true;image.removeAttribute("src");
+      status.textContent="还没有生成图片";
+      frame.dataset.imageState="unavailable";
+      if(trigger)trigger.disabled=true;
+      return;
+    }
     image.alt=`${latest.width||""} × ${latest.height||""} 最近生成图片`;
     image.hidden=false;image.src=latest.thumbnail;
+    frame.dataset.imageState="ready";
     status.textContent="最近生成的图片暂不可用";
+    if(trigger)trigger.disabled=false;
   }
   function formatBytes(value){
     const bytes=Number(value);
@@ -1411,6 +1420,10 @@ window.CompanionOutputPage=(()=>{
     const target=event.target.closest("[data-output-native-action]");
     if(!target||!root?.contains(target)||target.disabled)return;
     const action=target.dataset.outputNativeAction,identifier=target.dataset.outputEndpoint;
+    if(action==="preview-open"){
+      if(albumItems.length)openAlbum(0);
+      return;
+    }
     if(busy&&!action.startsWith("album-")&&!['works-refresh','work-preview','work-head','work-candidate','work-adopt'].includes(action))return;
     if(action==="refresh"){refresh();return;}
     if(action==="capture-refresh"){void loadPromptCaptures();return;}

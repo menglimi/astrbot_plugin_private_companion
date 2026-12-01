@@ -1156,3 +1156,30 @@ test("Unified lightbox supports reference gallery lists, prev/next navigation, /
 
   s.page.unmount();
 });
+
+test("Output page redesign: top-anchored 5-tab bar, 88px hero strip, embedded workbench, quota chips, and centered floating save dock", () => {
+  const appJs = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/app.js"), "utf8");
+  const outputCss = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/output-page.css"), "utf8");
+  const workbenchCss = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/workbench.css"), "utf8");
+  const workbenchJs = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/workbench-page.js"), "utf8");
+
+  // 5-tab bar sits above .output-overview (full-width, zero layout jump)
+  const fnBody = appJs.slice(appJs.indexOf("function renderOutputOriginal()"), appJs.indexOf("function mountOutputPreviewImage()"));
+  assert.ok(fnBody.indexOf('class="output-config-tabs"') < fnBody.indexOf('class="output-overview"'),
+    "output-config-tabs must be top-anchored above .output-overview");
+  assert.match(fnBody, /output-hero-strip/);
+  assert.match(fnBody, /data-output-preview-open/);
+  assert.match(fnBody, /id="outputVisualSaveDock"/);
+
+  // .wb-card--embedded beats (0,4,0) specificity and hides orphan group header
+  assert.match(workbenchCss, /\.wb-card\.wb-card--embedded:not\(\.wb-journal\):not\(\.wb-policy\)\s+\.wb-group\{/);
+  assert.match(workbenchCss, /\.wb-card\.wb-card--embedded\s+\.wb-group-header\{display:none\}/);
+  assert.match(outputCss, /\.output-page\s+#imageOutputWorkspace\s+\[data-wb-row="max_calls_per_turn"\]\.is-span-full\{grid-column:span 1\}/);
+  assert.match(outputCss, /\.output-floating-dock\{/);
+  assert.match(outputCss, /#output-panel-visual\s+\.wb-actions\{display:none\}/);
+
+  // Quota chips (∞ 不限 / 禁止 / 自定义) & image_review collapse
+  assert.match(workbenchJs, /data-wb-quota-preset="-1"/);
+  assert.match(workbenchJs, /∞ 不限/);
+  assert.match(workbenchJs, /data-review-collapsed="true"/);
+});
