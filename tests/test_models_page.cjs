@@ -2230,15 +2230,14 @@ test('Laya connection test forwards its long timeout to the page bridge', async 
   page.unmount();
 });
 
-test('未选窗口时只编辑角色默认，不读取或保存窗口层', async () => {
+test('未选窗口时只编辑角色默认，不读取或保存窗口层，且无重复作用域切换器', async () => {
   const h = harness(), node = h.root();
   h.product.selection = () => ({bot_id: 'bot-a', role_id: 'role-a', target_id: null});
   h.page.mount(node, {sub: 'cfg'});
   assert.equal(h.requests[0].params.layer, 'role');
   h.requests[0].resolve(status()); await flush();
-  assert.match(node.innerHTML, /data-model-layer="window"[^>]*disabled/);
-  node.click('[data-model-layer]', {modelLayer: 'window'});
-  assert.equal(h.requests.length, 1);
+  assert.doesNotMatch(node.innerHTML, /data-model-layer=/, 'duplicate scope switcher must be removed');
+  assert.match(node.innerHTML, /data-model-active-layer="role"/);
   node.click('[data-model-open]', {modelOpen: 'memory.reflect'});
   node.change('[data-model-field]', {modelField: 'provider', modelKind: 'memory.reflect', value: 'secondary'});
   node.click('[data-model-action]', {modelAction: 'save-one', modelKind: 'memory.reflect'});
@@ -2248,7 +2247,7 @@ test('未选窗口时只编辑角色默认，不读取或保存窗口层', async
   h.page.unmount();
 });
 
-test('群窗口模型覆盖使用本群接口，角色模型服务使用同角色完整入口', async () => {
+test('群窗口由顶部统一配置范围栏自动驱动 window 层覆盖，角色模型服务使用同角色完整入口', async () => {
   const h = harness(), node = h.root();
   const base = '/astrbot_plugin_private_companion/host/targets/';
   h.product.selection = () => ({bot_id: 'bot-a', role_id: 'role-a', target_id: 'group-a'});
@@ -2256,14 +2255,11 @@ test('群窗口模型覆盖使用本群接口，角色模型服务使用同角�
   h.product.roleTarget = () => ({scope_kind: 'private', roles: [{role_id: 'role-a', model_api: base + 'private-a/roles/role-a/model'}]});
   h.page.mount(node, {sub: 'cfg'});
   assert.equal(h.requests[0].route, 'host/targets/group-a/roles/role-a/model');
-  h.requests[0].resolve(status()); await flush();
-  node.click('[data-model-layer]', {modelLayer: 'window'});
-  assert.ok(h.requests[1], node.innerHTML);
-  assert.equal(h.requests[1].route, 'host/targets/group-a/roles/role-a/model');
-  assert.equal(h.requests[1].params.layer, 'window');
+  assert.equal(h.requests[0].params.layer, 'window');
   const windowStatus = status();
   windowStatus.tasks.forEach(task => { task.configuration_layer = 'window'; });
-  h.requests[1].resolve(windowStatus); await flush();
+  h.requests[0].resolve(windowStatus); await flush();
+  assert.match(node.innerHTML, /data-model-active-layer="window"/);
   node.click('[data-model-open]', {modelOpen: 'memory.reflect'});
   node.change('[data-model-field]', {modelField: 'provider', modelKind: 'memory.reflect', value: 'secondary'});
   node.click('[data-model-action]', {modelAction: 'save-one', modelKind: 'memory.reflect'});
@@ -2276,6 +2272,71 @@ test('群窗口模型覆盖使用本群接口，角色模型服务使用同角�
   assert.equal(service.length, 2);
   assert.ok(service.every(request => request.route.startsWith('host/targets/private-a/roles/role-a/')));
   service.forEach(request => request.resolve({})); await flush();
+  h.page.unmount();
+});
+
+test('Laya supports AstrBot decision provider mode when backend advertises support and degrades cleanly otherwise', async () => {
+  const h = harness(), node = h.root();
+  h.page.mount(node, {sub: 'cfg'});
+  h.requests[0].resolve(status()); await flush();
+  node.click('[data-model-tab]', {modelTab: 'laya'});
+  const layaReq = h.requests.find(r => r.route === 'model/laya');
+  const logsReq = h.requests.find(r => r.route === 'model/laya/logs');
+  layaReq.resolve({
+    enabled: true, mode: 'astrbot', astrbot_provider_id: 'fast-judge',
+    request_format: 'native', endpoint: '', remote_model: '', local_model_path: '',
+    timeout_seconds: 20, followup_confidence_threshold: 45, decision_fields: {},
+    astrbot_decision: {
+      supported: true,
+      default_provider_id: 'default-llm',
+      providers: [
+        {id: 'default-llm', model: 'gpt-4o-mini', is_default: true},
+        {id: 'fast-judge', model: 'qwen-turbo', is_default: false},
+      ],
+    },
+    revision: 'laya-astrbot-1',
+  });
+  logsReq.resolve({events: []});
+  await flush();
+  assert.match(node.innerHTML, /AstrBot 判断提供商（推荐）/);
+  assert.match(node.innerHTML, /data-laya-field="astrbot_provider_id"/);
+  assert.match(node.innerHTML, /fast-judge · qwen-turbo/);
+  assert.doesNotMatch(node.innerHTML, /data-laya-field="api_key"/, 'astrbot mode hides manual API key');
+  assert.doesNotMatch(node.innerHTML, /data-laya-field="endpoint"/, 'astrbot mode hides manual endpoint');
+  node.change('[data-laya-field]', {layaField: 'astrbot_provider_id', value: 'default-llm'});
+  node.click('[data-laya-save]');
+  const saveReq = h.requests.find(r => r.route === 'model/laya/save');
+  assert.equal(saveReq.values.changes.astrbot_provider_id, 'default-llm');
+  h.page.unmount();
+});
+
+test('Stale model health banner detects deleted providers, replaces A->B via endpoint, and clears stale fallback on batch assign', async () => {
+  const h = harness(), node = h.root();
+  h.page.mount(node, {sub: 'cfg'});
+  const data = status();
+  data.tasks[1].fields.provider.value = 'deleted-gpt4';
+  data.tasks[1].fields.fallback = {value: 'deleted-fb', inherited_value: '', source: 'role', inherited_source: 'default', explicit: true};
+  h.requests[0].resolve(data); await flush();
+
+  assert.match(node.innerHTML, /data-model-stale-banner/);
+  assert.match(node.innerHTML, /deleted-gpt4/);
+  assert.match(node.innerHTML, /deleted-fb/);
+  assert.match(node.innerHTML, /一键全部替换并清理/);
+
+  node.change('[data-stale-from]', {value: 'deleted-gpt4'});
+  node.change('[data-stale-to]', {value: 'secondary'});
+  node.click('[data-stale-replace]');
+  const repReq = h.requests.find(r => r.route === 'model/replace-stale');
+  assert.ok(repReq, 'should POST model/replace-stale');
+  assert.equal(repReq.values.from_provider_id, 'deleted-gpt4');
+  assert.equal(repReq.values.to_provider_id, 'secondary');
+  repReq.resolve({replaced_count: 1, details: [], remaining_stale: [], astrbot_advisories: ['AstrBot 默认模型未受影响']});
+  await flush();
+  const reloadReq = h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1);
+  reloadReq.resolve(status());
+  await flush();
+  assert.match(node.innerHTML, /已完成全站替换：共更新 1 处引用/);
+  assert.match(node.innerHTML, /AstrBot 默认模型未受影响/);
   h.page.unmount();
 });
 
@@ -3836,4 +3897,87 @@ test('tabBar renders eager tab_badges immediately and distinguishes healthy vs u
   assert.match(node4.innerHTML, /data-model-tab="search"[\s\S]*?<span class="c-dot is-warn" title="Provider 不可用"/);
   assert.doesNotMatch(node4.innerHTML, /data-model-tab="laya"[\s\S]*?c-dot/);
   h4.page.unmount();
+});
+
+test('stale model banner parses by_provider/items & remaining_stale arrays and routes group scope to model/stale-report', async () => {
+  const h = harness();
+  const node = h.root();
+  h.page.mount(node);
+  const data = status();
+  data.providers = [{ id: 'live-p1', model: 'gpt-4o', capabilities: ['text'], max_output_tokens: 8192 }];
+  h.requests[0].resolve(data);
+  await flush();
+
+  // Trigger stale scan and respond with exact backend stale-report schema
+  node.click('[data-stale-scan]');
+  const scanReq = h.requests.find(r => r.method === 'GET' && r.route.endsWith('/stale-report'));
+  assert.ok(scanReq);
+  scanReq.resolve({
+    live_providers: ['live-p1'],
+    stale_provider_ids: ['gone-a', 'gone-b'],
+    stale_count: 3,
+    items: [
+      { scope: 'semantic_catalog', location: '语义目录 · analysis_provider', field_id: 'analysis_provider', provider_id: 'gone-a', reason: 'not_loaded' },
+      { scope: 'extension', location: '一起房间 · config.json', field_id: 'model_provider_id', provider_id: 'gone-a', reason: 'not_loaded' },
+      { scope: 'configuration', location: '任务路由 · 日程规划', layer: 'role', field_id: 'model.calendar.plan.provider', provider_id: 'gone-b', reason: 'not_loaded' },
+    ],
+    by_provider: {
+      'gone-a': [
+        { scope: 'semantic_catalog', location: '语义目录 · analysis_provider', field_id: 'analysis_provider', provider_id: 'gone-a', reason: 'not_loaded' },
+        { scope: 'extension', location: '一起房间 · config.json', field_id: 'model_provider_id', provider_id: 'gone-a', reason: 'not_loaded' },
+      ],
+      'gone-b': [
+        { scope: 'configuration', location: '任务路由 · 日程规划', layer: 'role', field_id: 'model.calendar.plan.provider', provider_id: 'gone-b', reason: 'not_loaded' },
+      ],
+    },
+    astrbot_advisories: [],
+  });
+  await flush();
+  assert.match(node.innerHTML, /gone-a/);
+  assert.match(node.innerHTML, /语义目录 · analysis_provider/);
+  assert.match(node.innerHTML, /<em>2 处<\/em>/);
+  assert.match(node.innerHTML, /gone-b/);
+  assert.match(node.innerHTML, /<em>1 处<\/em>/);
+
+  // Replace gone-a -> live-p1 and return flat remaining_stale item array (2 occurrences of gone-b)
+  node.change('[data-stale-from]', { value: 'gone-a' });
+  node.change('[data-stale-to]', { value: 'live-p1' });
+  node.click('[data-stale-replace]');
+  const repReq = h.requests.find(r => r.method === 'POST' && r.route.endsWith('/replace-stale'));
+  assert.ok(repReq);
+  assert.equal(repReq.values.from_provider_id, 'gone-a');
+  assert.equal(repReq.values.to_provider_id, 'live-p1');
+  repReq.resolve({
+    replaced_count: 2,
+    remaining_stale: [
+      { scope: 'configuration', location: '任务路由 · 日程规划', field_id: 'model.calendar.plan.provider', provider_id: 'gone-b' },
+      { scope: 'extension', location: '现实触及 · config.json', field_id: 'model_provider_id', provider_id: 'gone-b' },
+    ],
+    remaining_stale_provider_ids: ['gone-b'],
+    astrbot_advisories: [],
+  });
+  await flush();
+  // Resolve the follow-up refresh GET
+  const refreshReq = h.requests.at(-1);
+  if (refreshReq && refreshReq.method === 'GET') refreshReq.resolve(data);
+  await flush();
+  assert.match(node.innerHTML, /已完成全站替换：共更新 2 处引用/);
+  assert.match(node.innerHTML, /gone-b[\s\S]*?<em>2 处<\/em>/);
+  assert.match(node.innerHTML, /现实触及 · config\.json/);
+  h.page.unmount();
+
+  // Group scope (where roleTarget().scope_kind === 'group', so path === null) must hit model/stale-report directly
+  const hg = harness();
+  hg.product.roleTarget = () => ({ scope_kind: 'group', target_id: 'grp-1', roles: [] });
+  hg.product.role = () => ({ role_id: 'role-a', model_api: '/astrbot_plugin_private_companion/targets/grp-1/roles/role-a/model' });
+  const nodeG = hg.root();
+  hg.page.mount(nodeG);
+  hg.requests[0].resolve(data);
+  await flush();
+  nodeG.click('[data-stale-scan]');
+  const grpScan = hg.requests.find(r => r.method === 'GET' && r.route.endsWith('/stale-report'));
+  assert.equal(grpScan?.route, 'model/stale-report');
+  grpScan.resolve({ items: [], by_provider: {}, stale_provider_ids: [], stale_count: 0, astrbot_advisories: [] });
+  await flush();
+  hg.page.unmount();
 });

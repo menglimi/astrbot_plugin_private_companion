@@ -236,7 +236,7 @@ function navHref(next,tab='',subtab=''){
     ||next==='manage'&&tab==='expression'&&subtab
     ||next==='manage'&&tab==='learning'&&subtab
     ||next==='manage'&&tab==='maintenance'&&subtab&&subtab!=='overview'
-    ||next==='manage'&&tab==='data'&&['storage','tuning','backup','migration','port'].includes(subtab)
+    ||next==='manage'&&tab==='data'&&['storage','tuning','backup','migration','port','layers'].includes(subtab)
     ||next==='life'&&tab==='diary'&&subtab&&subtab!=='archive';
   return nested?path+'/'+subtab:path;
 }
@@ -302,7 +302,7 @@ function navigationDestination(next,tab='',subtab=''){
       :tab==='models'?(MODEL_TABS.includes(subtab)?subtab:'fn')
       :tab==='expression'?(['text','segment','style','cleanup','voice','components','checks','timing','platform','reaction','group'].includes(subtab)?subtab:'')
       :tab==='maintenance'?(['diagnostics','delivery','reply-diagnostics','cache','efficiency','recent','prompts','system-prompts','logs','patrol'].includes(subtab)?subtab:'')
-        :tab==='data'?(['storage','tuning','backup','migration','port'].includes(subtab)?subtab:'storage')
+        :tab==='data'?(['storage','tuning','backup','migration','port','layers'].includes(subtab)?subtab:'storage')
         :tab==='memory'?(['records','settings'].includes(subtab)?subtab:'')
         :tab==='perception'?(['environment','models','news','screen','balance','recall','injection'].includes(subtab)?subtab:'')
         :tab==='governance'&&['profile','relationship','questionnaire','knowledge'].includes(subtab)?subtab:'profile';
@@ -1167,7 +1167,7 @@ function panelScope(){
   if(section==='host')return {kind:'accounts',label:'全部账号'};
   if(section==='maintenance'&&maintenancePane==='reply-diagnostics')return {kind:'window',requiresWindow:true,concreteOnly:true};
   if(section==='data'&&dataPane==='port')return {kind:'window',concreteOnly:true};
-  if(section==='data'&&['storage','tuning','backup'].includes(dataPane)||section==='mobile'
+  if(section==='data'&&['storage','tuning','backup','layers'].includes(dataPane)||section==='mobile'
     ||section==='learning'&&learningTab==='semantic')return {kind:'global',label:'全局'};
   if((section==='memory'||route==='memories')&&memoryWorkspaceRoute==='records')
     return {kind:'window',requiresWindow:true,concreteOnly:true};
@@ -1182,7 +1182,7 @@ function panelScope(){
 function roleContextMarkup(){
   const scope=panelScope();
   if(!scope)return '';
-  if(scope.kind!=='window')return `<div class="role-context role-context-badge" aria-label="页面范围"><span>${scope.label}</span></div>`;
+  if(scope.kind!=='window')return `<div class="role-context role-context-badge" aria-label="页面范围" title="全局生效 · 对所有角色和会话通用"><span>${scope.label}</span></div>`;
   const role=product.role(),owner=product.roleTarget();
   if(!role||!owner)return '';
   const selected=product.selection();
@@ -1200,6 +1200,7 @@ function roleContextMarkup(){
   return `<section class="role-context" aria-label="会话范围">
     <label>配置范围<select data-role-window aria-label="当前角色的会话窗口"><option value=""${!selectedHere?' selected':''}>${scope.requiresWindow?'请选择会话窗口':'角色通用默认'}</option>${groupedOptions}</select></label>
     ${scopePill}
+    <a class="role-context-layers-link" href="#manage/data/layers" title="查看、对比或安全删除设置层">${I('layers')}<span>管理设置层</span></a>
     ${scope.privateOnly&&selected.target_id&&!selectedHere?'<span>成长链路仅支持私聊，请选择私聊会话。</span>':''}
     ${product.selectionNotice?.()?`<p role="status">${escapeHTML(product.selectionNotice())}</p>`:''}
   </section>`;
@@ -1393,6 +1394,8 @@ function mountPanelWorkspaces(){
   else guarded('性能调优卸载',()=>window.CompanionTuningPage?.unmount?.());
   if($('#configPortWorkspace'))guarded('配置导入导出',()=>window.CompanionConfigPortPage?.mount($('#configPortWorkspace')));
   else guarded('配置导入导出卸载',()=>window.CompanionConfigPortPage?.unmount?.());
+  if($('#layersWorkspace'))guarded('设置层管理',()=>window.CompanionLayersPage?.mount($('#layersWorkspace')));
+  else guarded('设置层管理卸载',()=>window.CompanionLayersPage?.unmount?.());
   guarded('配置分区',()=>renderConfigEditors());
   guarded('产出预览',()=>mountOutputPreviewImage());
   guarded('产出后端',()=>$('.output-page')?window.CompanionOutputPage?.mount($('.output-page')):window.CompanionOutputPage?.unmount());
@@ -6437,6 +6440,7 @@ function renderDataOriginal(){
     ['backup','03','archive','备份与还原'],
     ['migration','04','arrow-right-left','旧版资料迁入'],
     ['port','05','archive','配置导入导出'],
+    ['layers','06','layers','设置层管理'],
   ];
   const navigation=`<nav class="data-page-nav" aria-label="资料与维护子页面">${pages.map(([id,index,icon,label])=>
     `<a href="#manage/data/${id}"${dataPane===id?' aria-current="page"':''}><span class="data-page-nav-index">${index}</span>${I(icon)}<span class="data-page-nav-label">${label}</span></a>`).join('')}</nav>`;
@@ -6451,6 +6455,8 @@ function renderDataOriginal(){
     content=`<section class="data-page-view" aria-labelledby="data-page-title"><header class="data-page-view-head sr-only"><span>04</span><h3 id="data-page-title">旧版资料迁入</h3></header><div id="legacyMigrationWorkspace"></div></section>`;
   }else if(dataPane==='port'){
     content=`<div id="configPortWorkspace"></div>`;
+  }else if(dataPane==='layers'){
+    content=`<section class="data-page-view" aria-labelledby="data-page-title"><header class="data-page-view-head"><span>06</span><h3 id="data-page-title">设置层管理</h3></header><div id="layersWorkspace">${consoleLoading('正在扫描全部设置层…')}</div></section>`;
   }else{
     content=`<section class="data-page-view" aria-labelledby="data-page-title"><header class="data-page-view-head"><span>01</span><h3 id="data-page-title">存储位置与清理策略</h3></header><div id="storageWorkspace">${consoleLoading('正在读取插件存储…')}</div></section>`;
   }

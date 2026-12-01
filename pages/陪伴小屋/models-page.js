@@ -563,11 +563,316 @@ window.CompanionModelsPage = (() => {
   const groupIcon = name => ({ "对话": ICONS.reply, "主动与整理": ICONS.memory, "生活与成长": ICONS.life, "私人书写": ICONS.write }[name] || ICONS.lane);
   const CAP_SHORT = { text: "文", image: "图", audio: "音", video: "视", tools: "具", embedding: "向", vision: "视", video_relay: "转视" };
   function topbar(s) {
+    const layerTrail = s.layer === "window"
+      ? `全局 → 角色 → ${windowLabel(s)}`
+      : "全局 → 角色通用默认";
     return `<div class="model-topbar"><span class="model-topbar-t">任务模型</span>${window.CompanionWorkbench.scopeHintMarkup(Object.entries(window.CompanionWorkbench.scopeObjectForEndpoint(PREFIX + taskPath)).filter(([name,value]) => value && (name !== "target" || windowAvailable)).map(([,value]) => value).join(" · ") || "当前配置", "查看任务模型配置对象")}
       <span class="model-pill ${s.status?.host_state === "running" ? "ok" : "warn"}">${esc(s.status?.host_state === "running" ? "运行中" : s.status?.host_state || "未连接")}</span>
       <span class="model-grow"></span>
-      <div class="model-switches" role="group" aria-label="配置作用域">${[["role", "角色默认"], ["window", windowLabel(s)]].map(([layer, label]) => `<button type="button" data-model-layer="${layer}" aria-pressed="${s.layer === layer}" class="${s.layer === layer ? "active" : ""}" ${s.busy || s.loading || layer === "window" && !windowAvailable ? "disabled" : ""}>${label}</button>`).join("")}${modelScopeHint(s)}</div>
+      <span class="model-layer-pill is-${esc(s.layer)}" data-model-active-layer="${esc(s.layer)}" title="由页面顶部「配置范围」栏统一驱动；全局默认 → 角色通用默认 → 具体会话专属覆盖">${esc(layerTrail)}</span>${modelScopeHint(s)}
+      <button type="button" class="button small" data-stale-scan ${s.loading || s.busy || s.staleBusy ? "disabled" : ""} title="全站扫描已删除或未加载的模型引用">${s.staleBusy ? "体检中…" : "全站模型体检"}</button>
       <button type="button" class="button small" data-model-action="refresh" ${s.loading || s.busy ? "disabled" : ""}>刷新配置</button></div>`; }
+
+  /* ---------- stale model detection & 1-click replace (A -> B) ---------- */
+  const loadedProviderIds = s => new Set((s.status?.providers || []).map(p => p.id));
+  const staleApiBase = () => path || "model";
+  const isRouteMissingErr = err => err?.code === "not_found" || err?.code === "route_not_found" || err?.code === "plugin_route_missing"
+    || err?.status === 404 || /404|not found|未找到该路由/i.test(String(err?.message || ""));
+  async function requestStaleApi(method, suffix, body) {
+    const base = staleApiBase();
+    try {
+      return await api(method, base + suffix, body, TASK_CONFIG_TIMEOUT_MS);
+    } catch (err) {
+      if (base !== "model" && isRouteMissingErr(err)) {
+        return await api(method, "model" + suffix, body, TASK_CONFIG_TIMEOUT_MS);
+      }
+      throw err;
+    }
+  }
+  function formatStaleLocation(loc) {
+    if (!loc) return "";
+    if (typeof loc === "string") return loc;
+    const primary = loc.location || loc.scope_label || loc.scope || loc.layer || "";
+    const detail = loc.task_label || loc.task_kind || loc.field_id || loc.field || "";
+    if (primary && detail && !String(primary).includes(String(detail))) return `${primary} · ${detail}`;
+    return String(primary || detail || "");
+  }
+  function collectStaleModelEntries(s) {
+    const loaded = loadedProviderIds(s);
+    const byId = new Map();
+    const ensure = id => {
+      if (!byId.has(id)) byId.set(id, { provider_id: id, count: 0, locations: [], fromBackend: false });
+      return byId.get(id);
+    };
+    const ingestItem = (pid, item) => {
+      if (!pid) return;
+      const entry = ensure(pid);
+      entry.fromBackend = true;
+      entry.count += 1;
+      const text = formatStaleLocation(item);
+      if (text && !entry.locations.includes(text)) entry.locations.push(text);
+    };
+    const report = s.staleReport || s.status?.stale_report || null;
+    if (report && typeof report === "object") {
+      if (report.by_provider && typeof report.by_provider === "object" && !Array.isArray(report.by_provider)) {
+        for (const [pid, list] of Object.entries(report.by_provider)) {
+          if (!pid || !Array.isArray(list)) continue;
+          const entry = ensure(pid);
+          entry.fromBackend = true;
+          entry.count = Math.max(entry.count, list.length || 1);
+          for (const loc of list) {
+            const text = formatStaleLocation(loc);
+            if (text && !entry.locations.includes(text)) entry.locations.push(text);
+          }
+        }
+      } else if (Array.isArray(report.items) && report.items.length) {
+        for (const item of report.items) {
+          if (item?.provider_id) ingestItem(item.provider_id, item);
+        }
+      } else if (Array.isArray(report.remaining_stale) && report.remaining_stale.length) {
+        for (const item of report.remaining_stale) {
+          if (!item?.provider_id) continue;
+          if (Array.isArray(item.locations) || typeof item.count === "number") {
+            const entry = ensure(item.provider_id);
+            entry.fromBackend = true;
+            entry.count = Math.max(entry.count, Number(item.count) || (item.locations || []).length || 1);
+            for (const loc of item.locations || []) {
+              const text = formatStaleLocation(loc);
+              if (text && !entry.locations.includes(text)) entry.locations.push(text);
+            }
+          } else {
+            ingestItem(item.provider_id, item);
+          }
+        }
+      } else if (Array.isArray(report.stale_providers) && report.stale_providers.length) {
+        for (const item of report.stale_providers) {
+          if (!item?.provider_id) continue;
+          if (Array.isArray(item.locations) || typeof item.count === "number") {
+            const entry = ensure(item.provider_id);
+            entry.fromBackend = true;
+            entry.count = Math.max(entry.count, Number(item.count) || (item.locations || []).length || 1);
+            for (const loc of item.locations || []) {
+              const text = formatStaleLocation(loc);
+              if (text && !entry.locations.includes(text)) entry.locations.push(text);
+            }
+          } else {
+            ingestItem(item.provider_id, item);
+          }
+        }
+      }
+    }
+    if (s.status) {
+      const g = globalDefaultsInfo(s);
+      if (g.provider_id && !loaded.has(g.provider_id)) {
+        const entry = ensure(g.provider_id);
+        const label = "全局默认 · 主模型";
+        if (!entry.locations.includes(label)) {
+          entry.locations.push(label);
+          if (!entry.fromBackend) entry.count++;
+        }
+      }
+      for (const fb of fallbackList(g.fallback_provider_id)) {
+        if (!loaded.has(fb)) {
+          const entry = ensure(fb);
+          const label = "全局默认 · 备用模型";
+          if (!entry.locations.includes(label)) {
+            entry.locations.push(label);
+            if (!entry.fromBackend) entry.count++;
+          }
+        }
+      }
+      for (const task of snapshot(s)) {
+        if (coreReply(task)) continue;
+        const draft = s.drafts.get(task.kind);
+        const label = taskName(task.kind).label;
+        const primary = draft ? providerFor(task, draft) : task.fields.provider?.value;
+        const fallback = draft ? rowFallback(task, draft) : task.fields.fallback?.value;
+        if (primary && !loaded.has(primary)) {
+          const entry = ensure(primary);
+          const loc = `${label} · 主模型`;
+          if (!entry.locations.includes(loc)) {
+            entry.locations.push(loc);
+            if (!entry.fromBackend) entry.count++;
+          }
+        }
+        for (const fb of fallbackList(fallback)) {
+          if (!loaded.has(fb)) {
+            const entry = ensure(fb);
+            const loc = `${label} · 备用模型`;
+            if (!entry.locations.includes(loc)) {
+              entry.locations.push(loc);
+              if (!entry.fromBackend) entry.count++;
+            }
+          }
+        }
+      }
+    }
+    return [...byId.values()];
+  }
+  async function scanStaleModels(s) {
+    if (!s || s.staleBusy || s.loading) return;
+    const ticket = version;
+    s.staleBusy = true;
+    s.staleNotice = "";
+    s.staleBad = false;
+    render();
+    try {
+      const data = await requestStaleApi("GET", "/stale-report", undefined);
+      if (!current(ticket, s)) return;
+      s.staleReport = data || { items: [], by_provider: {}, stale_provider_ids: [], stale_count: 0, astrbot_advisories: [] };
+      s.staleScanned = true;
+      const entries = collectStaleModelEntries(s);
+      if (!entries.length && !(s.staleReport.astrbot_advisories || []).length) {
+        s.staleNotice = "全站体检完成：未发现指向已失效或未加载模型的引用。";
+      } else if (entries.length) {
+        s.staleNotice = `全站体检完成：发现 ${entries.length} 个已失效模型标识，可在下方一键替换清理。`;
+      } else {
+        s.staleNotice = "全站体检完成：插件内部无失效引用，请留意下方 AstrBot 宿主主配置提醒。";
+      }
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      s.staleScanned = true;
+      const localEntries = collectStaleModelEntries(s);
+      if (isRouteMissingErr(err)) {
+        s.staleNotice = localEntries.length
+          ? `当前后端暂未提供全站扫描接口，已在当前作用域检测到 ${localEntries.length} 个未加载模型引用。`
+          : "当前作用域未发现未加载模型引用。";
+      } else {
+        s.staleBad = true;
+        s.staleNotice = fail(err, "全站模型体检暂不可用，请稍后重试。");
+      }
+    } finally {
+      s.staleBusy = false;
+      if (current(ticket, s)) render();
+    }
+  }
+  async function replaceStaleModel(s) {
+    if (!s || s.staleBusy || s.busy || s.loading) return;
+    const entries = collectStaleModelEntries(s);
+    const fromId = s.staleFrom || entries[0]?.provider_id || "";
+    const toId = s.staleTo || "";
+    if (!fromId) return;
+    if (!toId) {
+      s.staleBad = true;
+      s.staleNotice = "请先选择要替换成的目标模型提供方，或选择「清空 / 恢复继承」。";
+      render();
+      return;
+    }
+    const targetProvider = toId === "__clear__" ? "" : toId;
+    const ticket = version;
+    s.staleBusy = true;
+    s.staleBad = false;
+    s.staleNotice = `正在将「${fromId}」替换为「${targetProvider || "清空 / 恢复继承"}」…`;
+    render();
+    try {
+      const result = await requestStaleApi("POST", "/replace-stale", {
+        from_provider_id: fromId,
+        to_provider_id: targetProvider,
+      });
+      if (!current(ticket, s)) return;
+      const count = Number(result?.replaced_count) || 0;
+      const remaining = Array.isArray(result?.remaining_stale) ? result.remaining_stale : [];
+      s.staleReport = {
+        items: remaining,
+        remaining_stale: remaining,
+        stale_provider_ids: Array.isArray(result?.remaining_stale_provider_ids) ? result.remaining_stale_provider_ids : [],
+        astrbot_advisories: Array.isArray(result?.astrbot_advisories) ? result.astrbot_advisories : (s.staleReport?.astrbot_advisories || []),
+      };
+      s.staleFrom = "";
+      s.staleBad = false;
+      s.staleNotice = `已完成全站替换：共更新 ${count} 处引用。`;
+      s.staleBusy = false;
+      await refresh();
+      return;
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      // Graceful fallback when older backend does not expose /replace-stale:
+      // apply replacement cleanly to current scope drafts without auto-saving.
+      let touched = 0;
+      const skipped = [];
+      const toObj = targetProvider ? (s.status?.providers || []).find(p => p.id === targetProvider) : null;
+      for (const task of snapshot(s)) {
+        if (coreReply(task)) continue;
+        const draft = s.drafts.get(task.kind);
+        if (!draft || draft.pending || draft.stale) continue;
+        const curMain = providerFor(task, draft);
+        const curFb = rowFallback(task, draft);
+        let changed = false;
+        if (curMain === fromId) {
+          if (!targetProvider) {
+            draft.inherited.provider = true; delete draft.chosen.provider; changed = true;
+          } else if (providerSupportsTask(task, toObj)) {
+            draft.inherited.provider = false; draft.values.provider = targetProvider; changed = true;
+          } else {
+            skipped.push(`${taskName(task.kind).label}（主模型能力不符）`);
+          }
+        }
+        const curFbList = fallbackList(curFb);
+        if (curFbList.includes(fromId)) {
+          const nextMain = providerFor(task, draft);
+          if (!targetProvider || nextMain === targetProvider) {
+            draft.inherited.fallback = false;
+            draft.values.fallback = fallbackText(curFbList.filter(id => id !== fromId));
+            changed = true;
+          } else if (providerSupportsTask(task, toObj)) {
+            draft.inherited.fallback = false;
+            draft.values.fallback = fallbackText(curFbList.map(id => (id === fromId ? targetProvider : id)).filter(id => id !== nextMain));
+            changed = true;
+          } else {
+            skipped.push(`${taskName(task.kind).label}（备用能力不符）`);
+          }
+        }
+        if (changed) { draft.touched = true; fitLimit(s, task, draft); touched++; }
+      }
+      s.staleBusy = false;
+      if (touched > 0) {
+        s.staleBad = false;
+        s.staleNotice = `已在当前作用域草稿中替换 ${touched} 项任务${skipped.length ? `（跳过 ${skipped.length} 项：${skipped.join("、")}）` : ""}，请点击「全部保存」使改动生效。`;
+      } else {
+        s.staleBad = true;
+        s.staleNotice = fail(err, skipped.length ? `替换受阻：${skipped.join("、")}。` : "一键替换接口暂不可用，请手动修改后保存。");
+      }
+      render();
+    }
+  }
+  function staleHealthBanner(s) {
+    const entries = collectStaleModelEntries(s);
+    const advisories = Array.isArray(s.staleReport?.astrbot_advisories) ? s.staleReport.astrbot_advisories : [];
+    if (!entries.length && !advisories.length && !s.staleNotice) return "";
+    const loadedProviders = s.status?.providers || [];
+    const selectedFrom = entries.some(e => e.provider_id === s.staleFrom) ? s.staleFrom : (entries[0]?.provider_id || "");
+    const selectedTo = s.staleTo || "";
+    const disabled = s.busy || s.loading || s.staleBusy;
+    const totalRefs = entries.reduce((sum, e) => sum + (e.count || 1), 0);
+    return `<section class="model-stale-banner${entries.length ? " is-warn" : " is-ok"}" data-model-stale-banner role="region" aria-label="失效模型健康巡检">
+      <div class="model-stale-head">
+        <div class="model-grow">
+          <span class="model-eb">模型健康巡检</span>
+          <h4>${entries.length ? `发现 ${totalRefs} 处指向已失效 / 未加载模型的引用` : "模型引用健康"}</h4>
+        </div>
+        <button type="button" class="button small" data-stale-scan ${disabled ? "disabled" : ""}>${s.staleBusy ? "扫描中…" : "重新扫描"}</button>
+      </div>
+      ${entries.length ? `<ul class="model-stale-list">${entries.map(item => `<li class="model-stale-row">
+          <span class="model-tag r">${esc(item.provider_id)}</span>
+          <span class="model-stale-locs">${esc(item.locations.slice(0, 4).join("、"))}${item.locations.length > 4 ? ` 等 ${item.locations.length} 处` : ""}</span>
+          <em>${item.count} 处</em>
+        </li>`).join("")}</ul>
+        <div class="model-stale-replace-bar">
+          <label class="model-stale-field"><span>失效模型 A</span><select data-stale-from aria-label="选择要替换的失效模型" ${disabled ? "disabled" : ""}>${entries.map(item =>
+            `<option value="${esc(item.provider_id)}" ${item.provider_id === selectedFrom ? "selected" : ""}>${esc(item.provider_id)}（${item.count} 处）</option>`).join("")}</select></label>
+          <span class="model-rrow-arrow" aria-hidden="true">→</span>
+          <label class="model-stale-field"><span>替换为可用模型 B</span><select data-stale-to aria-label="选择目标可用模型提供方" ${disabled ? "disabled" : ""}>
+            <option value="" ${!selectedTo ? "selected" : ""}>请选择替换目标…</option>
+            <option value="__clear__" ${selectedTo === "__clear__" ? "selected" : ""}>清空失效备用 / 恢复跟随上级</option>
+            ${loadedProviders.map(p => `<option value="${esc(p.id)}" ${p.id === selectedTo ? "selected" : ""}>${esc(providerLabel(p))}</option>`).join("")}
+          </select></label>
+          <button type="button" class="button small primary" data-stale-replace ${disabled || !selectedFrom || !selectedTo ? "disabled" : ""}>${s.staleBusy ? "替换中…" : "一键全部替换并清理"}</button>
+        </div>` : ""}
+      ${advisories.length ? `<div class="model-stale-advisories"><strong>AstrBot 宿主侧提醒（只读建议，需在 AstrBot 设置中手动修改）：</strong><ul>${advisories.map(adv =>
+        `<li>${esc(typeof adv === "string" ? adv : adv.message || adv.detail || JSON.stringify(adv))}</li>`).join("")}</ul></div>` : ""}
+      ${s.staleNotice ? `<div class="model-notice${s.staleBad ? " error" : ""}" role="status">${esc(s.staleNotice)}</div>` : ""}
+    </section>`;
+  }
   function notice(s) { const text = s.notice || (s.loading ? "正在读取任务配置…" : "点击任意任务行即可在右侧抽屉精调；改动保存后在下一次任务生效。");
     return `<div class="model-notice ${s.bad ? "error" : ""}" role="status" aria-live="polite">${esc(text)}</div>`; }
   function fallbackEditor({scope, value, providers, primary, disabled, id = ""}) {
@@ -1247,14 +1552,37 @@ window.CompanionModelsPage = (() => {
     return { provider: "__keep__", fallback: "__keep__" };
   };
   function assign(s, providerId) { const kinds = selected(s); if (!providerId || !kinds.length) return;
-    const skipped = []; let changed = 0;
+    const skipped = [], clearedStale = [], shadowed = [];
+    const loaded = loadedProviderIds(s);
+    const clearStale = s.clearStaleFallback !== false;
+    let changed = 0;
     for (const kind of kinds) { const task = taskOf(s, kind), draft = s.drafts.get(kind); if (!task || !draft || draft.pending || draft.stale) continue;
-      if (!providerSupportsTask(task, s.status.providers.find(p => p.id === providerId))) { skipped.push(taskName(kind).label); continue; }
-      if (draft.values.provider === providerId && !draft.inherited.provider) continue;
-      draft.inherited.provider = false; draft.values.provider = providerId; draft.touched = true; fitLimit(s, task, draft); changed++; }
-    s.bad = skipped.length > 0;
-    s.notice = changed ? `已把 ${changed} 项任务指派给 ${providerId}${skipped.length ? `；${skipped.length} 项能力不符已跳过：${skipped.join("、")}` : ""}。记得保存。`
-      : (skipped.length ? `没有任务被改动；能力不符：${skipped.join("、")}。` : "没有任务被改动。");
+      if (!providerSupportsTask(task, s.status.providers.find(p => p.id === providerId))) { skipped.push(`${taskName(kind).label}（能力不符）`); continue; }
+      let taskChanged = false;
+      if (draft.values.provider !== providerId || draft.inherited.provider) {
+        draft.inherited.provider = false; draft.values.provider = providerId; taskChanged = true;
+      }
+      if (clearStale) {
+        const curFb = rowFallback(task, draft);
+        if (curFb && (!loaded.has(curFb) || curFb === providerId)) {
+          draft.inherited.fallback = false; draft.values.fallback = "";
+          if (task.fields.fallback?.cleared || task.fields.fallback?.replaced) draft.chosen.fallback = true;
+          clearedStale.push(taskName(kind).label);
+          taskChanged = true;
+        }
+      }
+      if (s.layer === "role" && Array.isArray(task.shadowed_windows) && task.shadowed_windows.length) {
+        shadowed.push(taskName(kind).label);
+      }
+      if (taskChanged) { draft.touched = true; fitLimit(s, task, draft); changed++; }
+    }
+    const notes = [];
+    if (changed) notes.push(`已把 ${changed} 项任务指派给 ${providerId}`);
+    if (clearedStale.length) notes.push(`同时清理了 ${clearedStale.length} 项指向失效或冲突模型的备用设置（${clearedStale.join("、")}）`);
+    if (skipped.length) notes.push(`${skipped.length} 项已跳过：${skipped.join("、")}`);
+    if (shadowed.length) notes.push(`提示：${shadowed.join("、")} 在具体会话层存在覆盖，对应会话将继续优先使用会话覆盖值`);
+    s.bad = skipped.length > 0 && changed === 0;
+    s.notice = notes.length ? `${notes.join("；")}。${changed ? "记得保存。" : ""}` : "没有任务被改动。";
     render(); }
   function assignFallback(s, choice) { const kinds = selected(s); if (!choice || !kinds.length) return;
     const skipped = [], providerObj = !choice.startsWith("__") ? s.status.providers.find(p => p.id === choice) : null;
@@ -1359,6 +1687,9 @@ window.CompanionModelsPage = (() => {
       s.slotDraft[target.dataset.modelSlotFallback] = { ...slot, fallback: target.value || "__keep__" };
       render(); return;
     }
+    if (target.matches("[data-stale-from]")) { s.staleFrom = target.value; render(); return; }
+    if (target.matches("[data-stale-to]")) { s.staleTo = target.value; render(); return; }
+    if (target.matches("[data-model-clear-stale-fb]")) { s.clearStaleFallback = Boolean(target.checked); return; }
     if (target.matches("[data-model-assign]")) { assign(s, target.value); target.value = ""; return; }
     if (target.matches("[data-model-assign-fallback]")) { assignFallback(s, target.value); target.value = ""; return; }
     const kind = target.dataset.modelKind;
@@ -1415,6 +1746,8 @@ window.CompanionModelsPage = (() => {
     }
     const policyMode = event.target.closest("[data-model-pm]");
     if (policyMode) { s.pm = policyMode.dataset.modelPm; render(); return; }
+    if (event.target.closest("[data-stale-scan]")) { void scanStaleModels(s); return; }
+    if (event.target.closest("[data-stale-replace]")) { void replaceStaleModel(s); return; }
     const topAction = event.target.closest("[data-model-action]")?.dataset.modelAction;
     if (topAction === "refresh") { refresh(); return; }
     if (s.sub === "pol") { ruleClick(s, event); return; }
@@ -1893,6 +2226,7 @@ window.CompanionModelsPage = (() => {
     ["tool_need", "判断能力需求", "只提供能力提示，不负责授权或发起工具"],
   ];
   const layaDraftFrom = data => ({enabled: !!data.enabled, mode: data.mode || "local",
+    astrbot_provider_id: data.astrbot_provider_id || "",
     request_format: data.request_format || "native", remote_model: data.remote_model || "",
     endpoint: data.endpoint || "", local_model_path: data.local_model_path || "",
     api_key: "", proxy: data.proxy || "", timeout_seconds: Number(data.timeout_seconds) || 20,
@@ -1900,9 +2234,9 @@ window.CompanionModelsPage = (() => {
     decision_fields: Object.fromEntries(LAYA_DECISION_FIELDS.map(([key]) => [key, data.decision_fields?.[key] !== false]))});
   const layaProxyValue = l => String(l.draft?.proxy ?? "").trim();
   const layaChanges = l => { const changes = {};
-    ["enabled", "mode", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold"].forEach(key => {
+    ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold"].forEach(key => {
       const current = key === "request_format" ? l.data[key] || "native"
-        : key === "remote_model" || key === "local_model_path" ? l.data[key] || ""
+        : key === "remote_model" || key === "local_model_path" || key === "astrbot_provider_id" ? l.data[key] || ""
         : key === "followup_confidence_threshold" ? Math.max(0, Math.min(100, Number(l.data[key]) || 0))
         : l.data[key];
       if (l.draft[key] !== current) changes[key] = l.draft[key]; });
@@ -2013,7 +2347,7 @@ window.CompanionModelsPage = (() => {
       l.notice = "本地 Laya 无法测试：当前 AstrBot Python 的 PyTorch 不支持 CUDA。请安装 CUDA 版 PyTorch 并重启，或切换到远程 HTTP 服务。";
       render(); return;
     }
-    const ticket = version; l.busy = true; l.test = {status: "testing"}; l.notice = l.data.mode === "local" ? "正在调用官方 Router；首次测试会自动下载检查点…" : l.data.mode === "jev" ? "正在调用 OpenAI 兼容网关…" : l.data.mode === "workers_ai" ? "正在调用 Cloudflare Workers AI…" : "正在调用官方 SystemOne HTTP 接口…"; render();
+    const ticket = version; l.busy = true; l.test = {status: "testing"}; l.notice = l.data.mode === "astrbot" ? "正在通过 AstrBot 判断提供商执行测试…" : l.data.mode === "local" ? "正在调用官方 Router；首次测试会自动下载检查点…" : l.data.mode === "jev" ? "正在调用 OpenAI 兼容网关…" : l.data.mode === "workers_ai" ? "正在调用 Cloudflare Workers AI…" : "正在调用官方 SystemOne HTTP 接口…"; render();
     try { const result = await api("POST", path + "/laya/test", {}, 600000); if (!current(ticket, s)) return;
       if (result?.status === "failed") {
         l.test = result; l.bad = true; l.notice = layaErrorText(result, "Laya 连接测试未完成。");
@@ -2170,7 +2504,17 @@ window.CompanionModelsPage = (() => {
     const pythonPath = layaSanitizeCommand(l.data.python_executable || "未知");
     const cachePath = layaSanitizeCommand(l.data.model_cache_path || "由 Hugging Face 默认配置决定");
     let eyebrow = "官方依赖与权重缓存", title = "本地安装命令与环境路径", summary = "Python 环境与权重缓存 · 首次本地推理自动拉取权重", countText = "1 条命令", body = "";
-    if (mode === "workers_ai") {
+    if (mode === "astrbot") {
+      eyebrow = "宿主原生复用";
+      title = "AstrBot 判断提供商";
+      summary = "直接复用 AstrBot 已配置的提供商与鉴权，无需重复填写地址与 API Key";
+      countText = "接入说明";
+      body = `<p class="model-note">选择「AstrBot 判断提供商」后，Laya 会直接调用 AstrBot 自身管理的模型提供方来执行群聊语义判断，无需单独填写服务端地址、代理或 API Key；判断失败只影响本轮判断，不会阻塞正常回复。</p>
+        <div class="model-laya-envbar">
+          <div class="model-state">默认提供商：<code>${esc(l.data.astrbot_decision?.default_provider_id || "跟随 AstrBot 当前默认")}</code> · 已识别候选提供商：<code>${(l.data.astrbot_decision?.providers || []).length}</code> 个</div>
+          <div class="model-state">如需新增或修改提供商凭据，请前往 AstrBot 管理面板 → 模型提供商，完成后返回此页点击刷新。</div>
+        </div>`;
+    } else if (mode === "workers_ai") {
       eyebrow = "外部判断服务";
       title = "Cloudflare Workers AI";
       summary = "请求体外壳、模型标识与每日免费神经元额度说明";
@@ -2327,8 +2671,15 @@ window.CompanionModelsPage = (() => {
     const dirty = layaDirty(l), installed = l.data.package_installed, mode = l.draft?.mode || l.data.mode;
     const fmt = l.draft?.request_format || l.data.request_format;
     const disabled = l.loading || l.busy;
+    const astrbotDecision = l.data.astrbot_decision || null;
+    const astrbotSupported = astrbotDecision?.supported === true || mode === "astrbot";
+    const astrbotProviders = Array.isArray(astrbotDecision?.providers) ? astrbotDecision.providers : [];
+    const astrbotDefaultId = astrbotDecision?.default_provider_id || "";
+    const selectedAstrbotId = l.draft?.astrbot_provider_id || "";
+    const astrbotMissing = Boolean(selectedAstrbotId && astrbotProviders.length && !astrbotProviders.some(p => p.id === selectedAstrbotId));
     const gpuUnavailable = mode === "local" && l.data.local_runtime_state === "gpu_unavailable";
     const modeKpi = gpuUnavailable ? "CUDA 不可用"
+      : mode === "astrbot" ? "AstrBot 判断提供商"
       : mode === "local" ? (installed ? `本地 Python${l.data.package_version ? " " + l.data.package_version : ""}` : "本地 Python · 待安装")
       : mode === "remote" ? (fmt === "cloudflare" ? "远程 HTTP · Workers AI" : "远程 HTTP · SystemOne")
       : mode === "jev" ? "OpenAI 兼容网关" : "Cloudflare Workers AI";
@@ -2336,16 +2687,36 @@ window.CompanionModelsPage = (() => {
     const proxyHint = "可选，仅 Laya 判断请求使用；留空表示直连；示例 http://127.0.0.1:7890";
     const proxyBadge = layaProxyValue(l)
       ? '<span class="model-pill ok">经代理</span>' : '<span class="model-pill">直连</span>';
-    const activeModelKpi = mode === "local"
-      ? (l.data.local_model_path ? "自定义检查点" : (l.data.default_model || "multilingual"))
-      : (String(l.draft?.remote_model || l.data.remote_model || l.data.default_model || (mode === "jev" ? "jev-latest" : mode === "workers_ai" ? "@cf/cloudflare/clef" : "multilingual")).trim());
-    const activeModelLabel = mode === "local"
-      ? (l.data.model_cache_ready ? "当前生效模型 · 已缓存" : "当前生效模型 · 首次调用下载")
-      : "当前生效模型";
+    const activeAstrbotObj = astrbotProviders.find(p => p.id === (selectedAstrbotId || astrbotDefaultId));
+    const activeModelKpi = mode === "astrbot"
+      ? (activeAstrbotObj ? (activeAstrbotObj.model || activeAstrbotObj.id) : (selectedAstrbotId || astrbotDefaultId || "跟随 AstrBot 默认"))
+      : mode === "local"
+        ? (l.data.local_model_path ? "自定义检查点" : (l.data.default_model || "multilingual"))
+        : (String(l.draft?.remote_model || l.data.remote_model || l.data.default_model || (mode === "jev" ? "jev-latest" : mode === "workers_ai" ? "@cf/cloudflare/clef" : "multilingual")).trim());
+    const activeModelLabel = mode === "astrbot"
+      ? (selectedAstrbotId ? "已选 AstrBot 提供商" : "跟随 AstrBot 默认提供商")
+      : mode === "local"
+        ? (l.data.model_cache_ready ? "当前生效模型 · 已缓存" : "当前生效模型 · 首次调用下载")
+        : "当前生效模型";
     const perfKpi = layaRecentPerf(l);
     const torchText = [l.data.torch_version, l.data.cuda_version ? `CUDA ${l.data.cuda_version}` : "无 CUDA"]
       .filter(Boolean).join(" · ");
     const enabledNow = Boolean(l.draft?.enabled);
+    const modeOptions = [
+      ...(astrbotSupported ? [["astrbot", "AstrBot 判断提供商（推荐）"]] : []),
+      ["local", "本地 Python 包"],
+      ["remote", "远程 HTTP 服务"],
+      ["jev", "OpenAI 兼容网关"],
+      ["workers_ai", "Cloudflare Workers AI"],
+    ];
+    const astrbotProviderOptions = [
+      ["", astrbotDefaultId ? `跟随 AstrBot 默认提供商（当前：${astrbotDefaultId}）` : "跟随 AstrBot 默认提供商"],
+      ...astrbotProviders.map(p => [p.id, `${p.id}${p.model ? " · " + p.model : ""}${p.is_default ? "（默认）" : ""}`]),
+      ...(astrbotMissing ? [[selectedAstrbotId, `${selectedAstrbotId} · 当前未加载`]] : []),
+    ];
+    const astrbotField = mode === "astrbot"
+      ? layaSelect(l, "astrbot_provider_id", "AstrBot 判断提供商", "复用 AstrBot 已管理的模型提供方与鉴权，无需重复填写地址和 API Key", astrbotProviderOptions)
+      : "";
     const endpointField = mode === "remote"
       ? layaField(l, "endpoint", "SystemOne 服务地址", fmt === "cloudflare" ? "填到 /ai/run；请求会包 input，返回的 result 会自动拆开" : "可填服务根地址、/v1 或完整 /v1/systemone")
       : mode === "jev"
@@ -2353,9 +2724,12 @@ window.CompanionModelsPage = (() => {
         : mode === "workers_ai"
           ? layaField(l, "endpoint", "Workers AI 地址", "填 accounts/<ACCOUNT_ID>/ai/run，或只填 accounts/<ACCOUNT_ID>；模型写在请求体里")
           : "";
-    const modelField = mode === "local"
-      ? layaField(l, "local_model_path", "本地检查点目录", "可选择微调模型；留空使用官方多语言模型。所有会话共用此选择。")
-      : layaField(l, "remote_model", "判断模型名", mode === "jev" ? "留空使用 jev-latest；网关上的模型名可在此覆盖" : mode === "workers_ai" ? "留空使用 @cf/cloudflare/clef（吃每日免费神经元额度）；更快可用 @cf/cloudflare/clef-flash，第三方模型如 typesafe/jev-1.14.0 需单独付费" : "留空使用官方 multilingual；仅自建服务改名时才需要填写");
+    const modelField = mode === "astrbot"
+      ? ""
+      : mode === "local"
+        ? layaField(l, "local_model_path", "本地检查点目录", "可选择微调模型；留空使用官方多语言模型。所有会话共用此选择。")
+        : layaField(l, "remote_model", "判断模型名", mode === "jev" ? "留空使用 jev-latest；网关上的模型名可在此覆盖" : mode === "workers_ai" ? "留空使用 @cf/cloudflare/clef（吃每日免费神经元额度）；更快可用 @cf/cloudflare/clef-flash，第三方模型如 typesafe/jev-1.14.0 需单独付费" : "留空使用官方 multilingual；仅自建服务改名时才需要填写");
+    const needsManualConn = mode !== "local" && mode !== "astrbot";
     return `<div class="model-subpane model-laya-pane">${context}
       <div class="model-card model-laya-main-card">
         <div class="model-phead model-laya-head">
@@ -2382,7 +2756,8 @@ window.CompanionModelsPage = (() => {
             <div><h4>服务连接</h4><span>选择接入协议并填写端点、鉴权与判断模型</span></div>
             ${mode === "remote" ? `<div class="model-laya-presets"><button type="button" class="button small" data-laya-preset="laya" ${disabled ? "disabled" : ""}>填入 Laya 官方</button><button type="button" class="button small" data-laya-preset="typesafe" ${disabled ? "disabled" : ""}>填入 TypeSafe Jev 官方</button></div>` : ""}
           </header>
-          <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", "远程 HTTP 服务走 SystemOne；OpenAI 兼容网关仅用于只提供 /v1/chat/completions 的第三方中转，TypeSafe 官方 Jev 请选「远程 HTTP 服务」", [["local", "本地 Python 包"], ["remote", "远程 HTTP 服务"], ["jev", "OpenAI 兼容网关"], ["workers_ai", "Cloudflare Workers AI"]])}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${mode !== "local" ? layaField(l, "api_key", "API Key", l.data.api_key_set ? "已配置；留空保留现有密钥" : "按服务端要求填写；留空表示不鉴权", "password") : ""}${modelField}</div>
+          <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", astrbotSupported ? "推荐直接复用 AstrBot 判断提供商；也可选择本地 Python 包、远程 HTTP 服务（SystemOne）、OpenAI 兼容网关或 Workers AI" : "远程 HTTP 服务走 SystemOne；OpenAI 兼容网关仅用于只提供 /v1/chat/completions 的第三方中转，TypeSafe 官方 Jev 请选「远程 HTTP 服务」", modeOptions)}${astrbotField}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${needsManualConn ? layaField(l, "api_key", "API Key", l.data.api_key_set ? "已配置；留空保留现有密钥" : "按服务端要求填写；留空表示不鉴权", "password") : ""}${modelField}</div>
+          ${mode === "astrbot" && !astrbotProviders.length ? '<div class="model-alert">当前未检测到可用的 AstrBot 判断提供商。请先在 AstrBot 管理面板添加并启用模型提供商，然后点击上方「刷新」；或改用其他接入方式。</div>' : ""}
           ${layaProtocolAlert(l, mode)}
           ${mode === "remote" && fmt === "cloudflare" ? '<p class="model-note">Cloudflare Workers AI：服务地址填到 <code>/ai/run</code>；请求体会自动包成 <code>{"model": "...", "input": {"state": "...", "questions": {...}}}</code>，HTTP 200 的 <code>result</code> 会自动拆开。模型名按 Workers AI 的模型标识填写。</p>' : ""}
         </section>
@@ -2390,7 +2765,7 @@ window.CompanionModelsPage = (() => {
           <header class="model-laya-section-head">
             <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理与连续接话门槛</span></div>
           </header>
-          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number")}${mode !== "local" ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}</div>
+          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number")}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}</div>
         </section>
         <section class="model-laya-section model-laya-decisions${enabledNow ? "" : " is-muted"}" aria-label="决策分类配置">
           <header class="model-laya-section-head">
@@ -3307,6 +3682,7 @@ window.CompanionModelsPage = (() => {
       ${total ? `<span class="model-bar${done === total && okCount === total ? " full" : ""}"><i style="width:${Math.round(done / total * 100)}%"></i></span>` : ""}
       <select data-model-assign aria-label="批量指派主模型提供方" ${disabled ? "disabled" : ""}><option value="">批量指派主模型…</option>${providerOpts}</select>
       <select data-model-assign-fallback aria-label="批量指派备用模型提供方" ${disabled ? "disabled" : ""}><option value="">批量指派备用模型…</option><option value="__inherit__">跟随上级默认</option><option value="__none__">不使用备用模型</option>${providerOpts}</select>
+      <label class="model-sel-opt" title="批量指派主模型时，自动清理指向已失效或与新主模型冲突的备用模型"><input type="checkbox" data-model-clear-stale-fb ${s.clearStaleFallback !== false ? "checked" : ""} ${disabled ? "disabled" : ""}><span>同步清理失效备用（推荐）</span></label>
       <span class="model-grow"></span>
       <button type="button" class="button small" data-model-action="inherit" ${disabled ? "disabled" : ""}>恢复跟随上级</button>
       <button type="button" class="button small primary" data-map-test ${s.rule.testing ? "disabled" : ""}>${s.rule.testing ? "测试中…" : "批量测试"}</button>
@@ -3420,7 +3796,9 @@ window.CompanionModelsPage = (() => {
     }
     const pObj = !pChoice.startsWith("__") ? s.status.providers.find(p => p.id === pChoice) : null;
     const fObj = !fChoice.startsWith("__") ? s.status.providers.find(p => p.id === fChoice) : null;
-    const kinds = [], skipped = [];
+    const loaded = loadedProviderIds(s);
+    const clearStale = s.clearStaleFallback !== false;
+    const kinds = [], skipped = [], clearedStale = [];
     for (const [kind] of gp[1]) {
       const task = taskOf(s, kind), draft = s.drafts.get(kind);
       if (!task || coreReply(task) || !draft) continue;
@@ -3438,6 +3816,14 @@ window.CompanionModelsPage = (() => {
           skipped.push(`${taskName(kind).label}（主模型能力不符）`);
         } else {
           draft.inherited.provider = false; draft.values.provider = pChoice; touched = true;
+          if (fChoice === "__keep__" && clearStale) {
+            const curFb = rowFallback(task, draft);
+            if (curFb && (!loaded.has(curFb) || curFb === pChoice)) {
+              draft.inherited.fallback = false; draft.values.fallback = "";
+              if (task.fields.fallback?.cleared || task.fields.fallback?.replaced) draft.chosen.fallback = true;
+              clearedStale.push(taskName(kind).label);
+            }
+          }
         }
       }
       if (fChoice !== "__keep__") {
@@ -3476,6 +3862,9 @@ window.CompanionModelsPage = (() => {
     s.notice = `正在批量更新「${slotId}」组中 ${kinds.length} 项任务…`; render();
     await saveTasks(s, kinds);
     if (!s.bad) s.slotDraft[slotId] = { provider: "__keep__", fallback: "__keep__" };
+    if (clearedStale.length) {
+      s.notice = `${s.notice} 已同步清理 ${clearedStale.length} 项失效或冲突备用（${clearedStale.join("、")}）。`;
+    }
     if (skipped.length) {
       s.notice = `${s.notice} 已跳过 ${skipped.length} 项：${skipped.join("、")}。`;
     }
@@ -3680,7 +4069,7 @@ window.CompanionModelsPage = (() => {
       ? `<section class="model-mlgd-box${s.legendOpen ? " is-open" : ""}"${s.legendOpen ? " open" : ""}><button type="button" class="model-mlgd-toggle" data-model-legend-toggle aria-expanded="${!!s.legendOpen}"><span class="model-mlgd-chev" aria-hidden="true">▸</span><span>模型提供方图例</span><small>${s.status.providers.length} 个 · ${s.legendOpen ? "收起" : "点击展开"}</small></button><div class="model-collapse-shell"><div class="model-collapse-inner"${s.legendOpen ? "" : ' aria-hidden="true" inert'}><div class="model-mlgd legend">${legend}</div></div></div></section>`
       : "";
     const inlineDock = useLiveDom() ? "" : selectionDock(s);
-    return `<div class="model-subpane">${globalDefaultsCard(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
+    return `<div class="model-subpane">${globalDefaultsCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */
@@ -4473,9 +4862,15 @@ window.CompanionModelsPage = (() => {
       : !Object.hasOwn(options,"endpoint") && roleEndpoint?.startsWith(PREFIX)
         ? roleEndpoint.slice(PREFIX.length) : taskPath;
     windowAvailable=Object.hasOwn(options,"endpoint") || !product.selection || Boolean(product.selection()?.target_id);
-    key = "companion-model-edit.v2:" + JSON.stringify([identity.installation_id, identity.operator_id, taskPath, windowAvailable]);
-    state = states.get(key) || { status: null, drafts: new Map(), selection: [], expanded: null, layer: "role", view: "tasks", custom: null, lane: "all", providerFilter: null, query: "", sub: "cfg", av: "slot", pm: "kw", slotDraft: {}, quickOpen: false, legendOpen: false, groupCollapsed: {}, advOpen: {}, providerTests: {}, testing: new Set(),
+    const derivedLayer = options.layer
+      ? options.layer
+      : (!Object.hasOwn(options, "endpoint") && typeof product.selection === "function" && Boolean(product.selection()?.target_id))
+        ? "window"
+        : "role";
+    key = "companion-model-edit.v2:" + JSON.stringify([identity.installation_id, identity.operator_id, taskPath, windowAvailable, derivedLayer]);
+    state = states.get(key) || { status: null, drafts: new Map(), selection: [], expanded: null, layer: derivedLayer, view: "tasks", custom: null, lane: "all", providerFilter: null, query: "", sub: "cfg", av: "slot", pm: "kw", slotDraft: {}, quickOpen: false, legendOpen: false, groupCollapsed: {}, advOpen: {}, providerTests: {}, testing: new Set(),
       globalDraft: null, globalBusy: false, globalNotice: "", globalBad: false, globalRestartRequired: false,
+      staleReport: null, staleScanned: false, staleBusy: false, staleFrom: "", staleTo: "", staleNotice: "", staleBad: false, clearStaleFallback: true,
       drawer: null, expOpen: {}, pol: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00" },
       tab: "fn",
       voice: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: false, bad: false, notice: "", ui: { lang: "ja" },
@@ -4489,7 +4884,8 @@ window.CompanionModelsPage = (() => {
       pricing: pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null },
       quota: quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null },
       loading: false, busy: false, bad: false, denied: false, notice: "" };
-    state.layer ||= "role"; if(!windowAvailable)state.layer="role"; state.providerTests ||= {}; state.testing ||= new Set();
+    state.layer = windowAvailable ? derivedLayer : "role"; state.providerTests ||= {}; state.testing ||= new Set();
+    state.staleReport ??= null; state.staleScanned = Boolean(state.staleScanned); state.staleBusy = false; state.staleFrom ||= ""; state.staleTo ||= ""; state.staleNotice ||= ""; state.staleBad = Boolean(state.staleBad); state.clearStaleFallback ??= true;
     state.quickOpen = Boolean(state.quickOpen); state.legendOpen = Boolean(state.legendOpen); state.groupCollapsed ||= {}; state.advOpen ||= {};
     state.globalDraft ??= null; state.globalBusy = false; state.globalNotice ||= ""; state.globalBad = Boolean(state.globalBad); state.globalRestartRequired = Boolean(state.globalRestartRequired);
     /* 展开状态按对象保存：刷新、切任务、切页回来都保持上次展开的分组，

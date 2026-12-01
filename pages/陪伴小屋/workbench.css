@@ -393,16 +393,16 @@
 .wb-order-index{color:var(--t-text-faint);font-size:var(--fs-micro);text-align:center;font-variant-numeric:tabular-nums}
 .wb-order-tools{display:grid;grid-template-columns:minmax(130px,1fr) auto auto;gap:var(--sp-1);align-items:center}
 
-/* 字段右侧的恢复继承操作允许换行。 */
+/* 字段右侧的恢复继承操作始终保持清晰可见（含触屏设备），悬浮与聚焦时提亮。 */
 .wb-field-side{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1);flex:none;padding-top:2px}
 .wb-reset{
   display:inline-flex;align-items:center;gap:var(--sp-1);
-  padding:var(--sp-1) var(--sp-2);border:1px solid color-mix(in srgb,var(--t-accent) 24%,var(--t-line));
+  padding:var(--sp-1) var(--sp-2);border:1px solid color-mix(in srgb,var(--t-accent) 28%,var(--t-line));
   border-radius:var(--r-pill);font-size:var(--fs-micro);
   color:var(--t-accent-ink);background:var(--t-surface-raised);
-  opacity:0;transition:opacity var(--dur) ease,background var(--dur-fast) ease,border-color var(--dur-fast) ease;
+  opacity:.82;transition:opacity var(--dur) ease,background var(--dur-fast) ease,border-color var(--dur-fast) ease;
 }
-.wb-reset:hover{background:var(--t-accent-quiet);border-color:color-mix(in srgb,var(--t-accent) 45%,var(--t-line))}
+.wb-reset:hover,.wb-reset:focus-visible{opacity:1;background:var(--t-accent-quiet);border-color:color-mix(in srgb,var(--t-accent) 48%,var(--t-line))}
 .wb-field:hover .wb-reset,.wb-field:focus-within .wb-reset{opacity:1}
 .wb-reset svg{width:11px;height:11px}
 

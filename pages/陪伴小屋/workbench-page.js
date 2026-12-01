@@ -3412,6 +3412,7 @@ window.CompanionWorkbench = (() => {
       try {
         const body = {
           operation_key: crypto.randomUUID(),
+          ...(requestSection ? {section: requestSection} : {}),
           ...(targetFields ? {fields: targetFields.map(wireName)} : {}),
           ...(saveLayer ? {layer: saveLayer} : {}),
         };

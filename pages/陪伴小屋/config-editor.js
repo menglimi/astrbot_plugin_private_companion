@@ -2064,6 +2064,7 @@ window.CompanionConfigEditors = (() => {
       /* 每分区各读一次：后端按 sections 过滤，避免一个分区解析失败牵连另一个。 */
       query: Object.hasOwn(current, "query") ? current.query : {sections: kind},
       savePath: current.savePath || "/configure",
+      resetWindowPath: Object.hasOwn(current, "resetWindowPath") ? current.resetWindowPath : (endpoint === SETUP_ENDPOINT ? "" : "/reset-window"),
       resetKey: current.resetKey || null,
       mount: () => {
         const root = rootProvider();

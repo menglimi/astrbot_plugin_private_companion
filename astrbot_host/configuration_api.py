@@ -131,7 +131,20 @@ class ConfigurationWebAPI:
     def routes(self):
         routes = [(PREFIX, self.status, ["GET"], "Read allowed configuration sections"),
                 (PREFIX + "/configure", self.configure, ["POST"],
-                 "Save one allowed section with its own edit token")]
+                 "Save one allowed section with its own edit token"),
+                (PREFIX + "/reset-window", self.reset_window, ["POST"],
+                 "Reset explicit window overrides for one configuration section")]
+        if self.setup_context is None and not getattr(self.controller, "target_id", None):
+            routes.extend([
+                (PREFIX + "/layers", self.layers_list, ["GET"],
+                 "List configuration layers and health status"),
+                (PREFIX + "/layers/diff", self.layers_diff, ["GET"],
+                 "Inspect explicit overrides and inherited fallback values for one layer"),
+                (PREFIX + "/layers/delete", self.layers_delete, ["POST"],
+                 "Atomically delete a non-installation configuration layer with JSON undo snapshot"),
+                (PREFIX + "/layers/purge-ghosts", self.layers_purge_ghosts, ["POST"],
+                 "Atomically purge empty ghost configuration layers"),
+            ])
         if "group_participation" in self.sections:
             routes.extend([(PREFIX + "/behavior", self.behavior_status, ["GET"], "Read role-owned group habits"),
                            (PREFIX + "/behavior/command", self.behavior_command, ["POST"], "Review one learned group habit")])
@@ -643,3 +656,196 @@ class ConfigurationWebAPI:
             async with self.controller._lifecycle_lock:
                 return await self._run("configure")
         return await self._run("configure")
+
+    async def reset_window(self):
+        from .web_api import outcome_response
+        try:
+            username = request.username
+            if type(username) is not str or not username.strip() or username.startswith("api_key:"):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            raw = await request.body()
+            if request.query or len(raw) > 16384:
+                raise ValueError("invalid window reset request")
+            data = _document(
+                raw,
+                expected={"section", "operation_key"},
+                optional=("fields", "edit_token", "layer", "target_id", "role_id"),
+            )
+            section = data["section"]
+            if section not in self.sections:
+                raise TaskError("configuration_request_invalid", "unknown configuration section")
+            controller = self.controller
+            if controller._terminated:
+                raise TaskError("staging_host_terminated", "plugin is stopped")
+            session = controller.session or controller.last_session
+            if session is None or controller.runtime is None:
+                raise TaskError("staging_not_initialized", "load the V2 profile first")
+            runtime = controller.runtime
+            application = session.application
+            context = await self._management_context(
+                controller,
+                session,
+                data.get("target_id", ""),
+                data.get("role_id", ""),
+            )
+            observed_at = controller.now()
+
+            def do_reset():
+                operator = dashboard_operator(runtime, username, at=observed_at)
+                editor = SECTIONS[section](application, context)
+                body = {"operation_key": data["operation_key"]}
+                if "fields" in data:
+                    body["fields"] = data["fields"]
+                if "edit_token" in data:
+                    body["edit_token"] = data["edit_token"]
+                reset_outcome = editor.reset_window_overrides(operator, body)
+                if reset_outcome.failure is not None:
+                    return reset_outcome
+                payload = dict(reset_outcome.unwrap())
+                fresh_sections, _errs = self._read_sections_sync(application, context, operator, (section,))
+                payload["status"] = {"sections": fresh_sections}
+                return Outcome.success(payload)
+
+            result = await asyncio.to_thread(do_reset)
+            self._invalidate_section_cache()
+            return outcome_response(result)
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed(
+                "configuration_storage_unavailable", "the configuration store is not available"))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
+            return outcome_response(Outcome.failed("configuration_request_invalid",
+                                                   "invalid UTF-8 window reset request"))
+
+    def _layer_service_context(self):
+        username = request.username
+        if type(username) is not str or not username.strip() or username.startswith("api_key:"):
+            raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+        controller = self.controller
+        if controller._terminated:
+            raise TaskError("staging_host_terminated", "plugin is stopped")
+        session = controller.session or controller.last_session
+        if session is None or controller.runtime is None:
+            raise TaskError("staging_not_initialized", "load the V2 profile first")
+        return username, controller.runtime, session.application, controller.now()
+
+    async def layers_list(self):
+        from companion_v2.configuration.layer_service import ConfigurationLayerService
+        from .web_api import outcome_response
+        try:
+            if request.query:
+                raise TaskError("configuration_request_invalid", "unexpected query parameters")
+            username, runtime, application, observed_at = self._layer_service_context()
+
+            def run():
+                operator = dashboard_operator(runtime, username, at=observed_at)
+                service = ConfigurationLayerService(runtime, application.configuration)
+                return service.list_layers(operator, observed_at=observed_at)
+
+            return outcome_response(await asyncio.to_thread(run))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed(
+                "configuration_storage_unavailable", "the configuration store is not available"))
+
+    async def layers_diff(self):
+        from companion_v2.configuration.layer_service import ConfigurationLayerService
+        from .web_api import outcome_response
+        try:
+            query = request.query
+            if set(query.keys()) != {"target_key"} or len(query.getlist("target_key")) != 1:
+                raise TaskError("layer_target_invalid", "provide target_key query parameter")
+            target_key = query.get("target_key", "")
+            username, runtime, application, observed_at = self._layer_service_context()
+
+            def run():
+                operator = dashboard_operator(runtime, username, at=observed_at)
+                service = ConfigurationLayerService(runtime, application.configuration)
+                return service.inspect_diff(operator, target_key=target_key, observed_at=observed_at)
+
+            return outcome_response(await asyncio.to_thread(run))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed(
+                "configuration_storage_unavailable", "the configuration store is not available"))
+
+    async def layers_delete(self):
+        from companion_v2.configuration.layer_service import ConfigurationLayerService
+        from .web_api import outcome_response
+        try:
+            raw = await request.body()
+            if request.query or len(raw) > 8192:
+                raise ValueError("invalid layer delete request")
+            data = _document(
+                raw,
+                expected={"target_key", "operation_key"},
+                optional=("expected_revision", "export_snapshot"),
+            )
+            export_snapshot = data.get("export_snapshot", True)
+            if type(export_snapshot) is not bool:
+                raise ValueError("export_snapshot must be boolean")
+            username, runtime, application, observed_at = self._layer_service_context()
+
+            def run():
+                operator = dashboard_operator(runtime, username, at=observed_at)
+                service = ConfigurationLayerService(runtime, application.configuration)
+                outcome_res = service.delete_layer(
+                    operator,
+                    target_key=data["target_key"],
+                    operation_key=data["operation_key"],
+                    expected_revision=data.get("expected_revision"),
+                    export_snapshot=export_snapshot,
+                    observed_at=observed_at,
+                )
+                if outcome_res.is_success:
+                    application.notify()
+                return outcome_res
+
+            result = await asyncio.to_thread(run)
+            self._invalidate_section_cache()
+            return outcome_response(result)
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed(
+                "configuration_storage_unavailable", "the configuration store is not available"))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+            return outcome_response(Outcome.failed("configuration_request_invalid",
+                                                   "invalid UTF-8 layer delete request"))
+
+    async def layers_purge_ghosts(self):
+        from companion_v2.configuration.layer_service import ConfigurationLayerService
+        from .web_api import outcome_response
+        try:
+            raw = await request.body()
+            if request.query or len(raw) > 4096:
+                raise ValueError("invalid purge ghosts request")
+            data = _document(raw, expected={"operation_key"})
+            username, runtime, application, observed_at = self._layer_service_context()
+
+            def run():
+                operator = dashboard_operator(runtime, username, at=observed_at)
+                service = ConfigurationLayerService(runtime, application.configuration)
+                outcome_res = service.purge_ghosts(
+                    operator,
+                    operation_key=data["operation_key"],
+                    observed_at=observed_at,
+                )
+                if outcome_res.is_success:
+                    application.notify()
+                return outcome_res
+
+            result = await asyncio.to_thread(run)
+            self._invalidate_section_cache()
+            return outcome_response(result)
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed(
+                "configuration_storage_unavailable", "the configuration store is not available"))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+            return outcome_response(Outcome.failed("configuration_request_invalid",
+                                                   "invalid UTF-8 purge ghosts request"))
