@@ -77,6 +77,13 @@ def finalize_core_reply_media_prompt(event, run_context):
                   "朗读原文由程序合成音频，不要编造语音文件地址；工具正文和普通最终正文采用同一呈现设置。")
         if static_singsing:
             block += '唱歌样式仅限普通最终正文，不要在工具参数中使用 style="sing"。'
+    if (reaction_capable and isinstance(static_policy, VoiceReplyPolicy) and static_policy.language == "ja"
+            and static_policy.foreign_text_mode == "translation"
+            and (static_policy.generation_mode == "model_tag" or static_policy.trigger_mode == "adaptive")):
+        block += ('\n当本轮允许表情判定且启用语音时，两者彼此独立。完整格式示例：'
+                  '<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。'
+                  '<pc_reaction_expression>{"intent":"温柔道晚安，关心对方休息"}</pc_reaction_expression>。'
+                  '实际回复按本轮语境和角色语气生成，不照抄示例。')
     previous = core.get("_media_prompt_instruction", "")
     remove = tuple(part for part in (previous, core.get("_voice_prompt_instruction", ""),
                                     REACTION_INSTRUCTION if reaction_capable else "") if part)

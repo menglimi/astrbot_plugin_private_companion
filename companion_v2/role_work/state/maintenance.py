@@ -1731,7 +1731,7 @@ class StateMaintenance:
             pass
         self.patrol()
         self._reap_completed_workers()
-        if self.workers:
+        if self.workers or self.pending:
             return
         # Seek past visited records, including retired/unavailable/disabled ones.
         # A stale prefix must not permanently hide another target's due work.
@@ -1773,7 +1773,7 @@ class StateMaintenance:
                 now = self.tasks.now()
                 periodic, review = self._review_cycle(row, now)
                 if (not settings["enabled"] or token != saved["token"] or (not periodic and review is None)
-                        or self.foreground_busy(context) or self.workers):
+                        or self.foreground_busy(context) or self.workers or self.pending):
                     continue
                 deferred_until = self._sleep_wake_at(context, now)
                 if deferred_until is None and not self._is_manual_queued(row):

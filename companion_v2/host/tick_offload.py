@@ -1186,7 +1186,7 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
     reaped_persisted = [False]
     claimed_cycle = [None]
     abandoned = Event()
-    has_active_workers = bool(sm.workers)
+    has_active_workers = bool(sm.workers or sm.pending)
     active_worker_keys = frozenset(sm.workers)
     started_monotonic = getattr(getattr(sm, "app", None), "_started_monotonic", None)
 
@@ -1323,7 +1323,7 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                             )
                     continue
                 sm._budget_checks.pop(context.key, None)
-                if sm.workers or abandoned.is_set():
+                if sm.workers or sm.pending or abandoned.is_set():
                     return None, False
                 claim = sm._claim_cycle(row, now, interval=settings["maintenance_minutes"],
                                         periodic=periodic, review=review)
@@ -1346,7 +1346,7 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
         if reaped_updates and not reaped_persisted[0]:
             sm.requeue_reaped_workers(reaped_updates)
         launch_spec, notify_more = scanned
-        if launch_spec is not None and not sm.closed and not sm.workers:
+        if launch_spec is not None and not sm.closed and not sm.workers and not sm.pending:
             sm._launch_cycle(*launch_spec)
             claimed_cycle[0] = None
         elif launch_spec is not None:
