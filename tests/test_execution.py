@@ -150,8 +150,7 @@ class ExecutionTests(ExecutionFixture):
                          "supervisor_generation_conflict")
 
     def test_start_rejects_capacity_decreases_even_when_another_capacity_increases(self):
-        for changed in (replace(self.limits, retained_tasks=self.limits.retained_tasks - 1),
-                        replace(self.limits, foreground_slots=self.limits.foreground_slots - 1),
+        for changed in (replace(self.limits, foreground_slots=self.limits.foreground_slots - 1),
                         replace(self.limits, queued_per_lane=self.limits.queued_per_lane - 1,
                                 background_slots=self.limits.background_slots + 1)):
             with self.subTest(changed=changed):
@@ -159,6 +158,13 @@ class ExecutionTests(ExecutionFixture):
                 self.assertEqual(next_supervisor.start(expected_generation=1).failure.code,
                                  "supervisor_limits_changed")
                 self.assertEqual(self.tasks.check_generation().unwrap(), 1)
+        # Lowering retained_tasks below active (non-prunable) rows must still be rejected.
+        for number in range(3):
+            self.submit(f"active-cap-{number}")
+        too_small = replace(self.limits, retained_tasks=2)
+        self.assertEqual(self.supervisor(limits=too_small).start(expected_generation=1).failure.code,
+                         "supervisor_limits_changed")
+        self.assertEqual(self.tasks.check_generation().unwrap(), 1)
 
     def test_large_trusted_catalog_preserves_uniqueness_and_execution_limits(self):
         registrations = tuple(TaskRegistration(replace(self.foreground, kind=f"fixture.domain-{index}"),
@@ -498,7 +504,17 @@ class ExecutionTests(ExecutionFixture):
         for number in range(1, self.limits.retained_tasks):
             saved = self.submit(f"cancel-{number}")
             self.tasks.cancel(self.context, saved.task_id, expected_revision=saved.revision).unwrap()
-        self.assertEqual(self.tasks.submit(self.spec("retention-overflow")).failure.code, "task_queue_full")
+        # Terminal history auto-evicts oldest rows so bounded storage never bricks new work.
+        admitted = self.tasks.submit(self.spec("retention-overflow")).unwrap()
+        self.assertEqual(admitted.state, "created")
+        # When active (non-terminal) work saturates retained_tasks, submission is still refused.
+        small_limits = SupervisorLimits(foreground_slots=2, background_slots=1, queued_per_lane=8, retained_tasks=3)
+        bounded = self.supervisor(limits=small_limits)
+        bounded.start(expected_generation=1).unwrap()
+        bounded.submit(self.spec("active-2")).unwrap()
+        bounded.submit(self.spec("active-3")).unwrap()
+        self.assertEqual(bounded.submit(self.spec("active-overflow", kind="fixture.background")).failure.code,
+                         "task_queue_full")
         for value in (float("inf"), float("nan"), -1, True):
             with self.assertRaises(ValueError):
                 replace(self.foreground, timeout_seconds=value)
