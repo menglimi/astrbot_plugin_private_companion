@@ -9,6 +9,7 @@ import re
 from companion_v2.adapters.astrbot.activity_providers import (
     ACTIVITY_API_VERSION, activity_provider_registry,
 )
+from companion_v2.adapters.astrbot.memory_push import canonical_astrbot_session_id
 from companion_v2.capabilities.memory_push import MemoryPushRecord, PUSH_PERSONA_LIFE, push_memory, push_memory_id
 from companion_v2.execution.models import TaskError, digest, encode, encode_prompt
 from companion_v2.persona_craft.json_extract import extract_json_object
@@ -75,49 +76,61 @@ class ExternalActivityHost:
             raise TaskError("external_activity_profile_unavailable", "load the V2 profile first")
         return session.application
 
-    def _watch_role(self):
+    def _watch_role(self, unified_msg_origin=None):
         session = self.controller.session
         if session is None or getattr(self.controller, "_terminated", False):
             raise TaskError("external_activity_profile_unavailable", "the V2 host must be running")
         session.application.require_running()
-        return session, session.application.life_runtime.external_routine()
+        routines = session.application.life_runtime.active_private_routines()
+        if unified_msg_origin is not None:
+            routines = {routine for routine in routines
+                        if canonical_astrbot_session_id(routine.context.scope) == unified_msg_origin}
+        if len(routines) != 1:
+            raise TaskError("external_activity_owner_unavailable", "a single matching private window is required")
+        return session, routines.pop()
 
-    async def _verify_watch_role(self, session, routine, context):
+    async def _verify_watch_role(self, session, routine, context, unified_msg_origin=None):
         await routine.preflight()
-        if self._watch_role() != (session, routine) or not routine.context.same_window(context):
+        if self._watch_role(unified_msg_origin) != (session, routine) or not routine.context.same_window(context):
             raise TaskError("external_activity_role_changed", "the Watch's original role is no longer current")
 
-    async def react(self, watch_notes, video_meta):
+    async def react(self, watch_notes, video_meta, *, unified_msg_origin=None):
         meta = _bounded_inputs(video_meta)
         bvid, page = meta.get("bvid"), meta.get("page")
         if (not isinstance(bvid, str) or not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid)
                 or type(page) is not int or page < 1 or not isinstance(meta.get("title", ""), str)
                 or not isinstance(watch_notes, str) or not watch_notes.strip()):
             raise TaskError("video_watch_invalid", "provide Watch Notes, a BV ID and a positive part number")
-        session, routine = self._watch_role()
+        if meta.get("source") == "chat":
+            if not isinstance(unified_msg_origin, str) or not unified_msg_origin:
+                raise TaskError("video_watch_origin_unavailable", "a chat Watch requires its original private window")
+        elif meta.get("source") != "browse" or unified_msg_origin is not None:
+            raise TaskError("video_watch_invalid", "specify chat with an origin, or browse without one")
+        session, routine = self._watch_role(unified_msg_origin)
         app, context = session.application, routine.context
         async with self._watch_lock:
-            await self._verify_watch_role(session, routine, context)
+            await self._verify_watch_role(session, routine, context, unified_msg_origin)
             request_id = f"{bvid}:p{page}"
             activity_id = "video-watch-" + digest([routine.owner, request_id])
             try:
                 completed = app.role_life.activity(activity_id, owner=routine.owner)
             except KeyError:
                 reply = await self._generate_reaction(session, routine, watch_notes, meta)
-                await self._verify_watch_role(session, routine, context)
+                await self._verify_watch_role(session, routine, context, unified_msg_origin)
                 completed = self._seal_watch(app, routine.owner, context, activity_id, request_id, meta, reply)
                 app.notify()
         # An explicit re-report can repair a missed push. Preserve the original window
         # and memory ID even if another window of this role also reports this Watch.
-        if completed.scope == context.scope and completed.work.context_key == context.key:
-            await push_memory(app.memory_push, MemoryPushRecord(
-                memory_id=push_memory_id(PUSH_PERSONA_LIFE, "video_watch", activity_id),
-                content=f"{completed.description}。观看后的感想：{completed.subjective_reflection}",
-                kind=PUSH_PERSONA_LIFE, session_id="private_companion_v2:video_watch",
-                context=context, visibility="bot_self", occurred_at=completed.updated_at.isoformat(),
-                tags=("video_watch", PUSH_PERSONA_LIFE),
-                metadata=(("event_type", "video_watch"), ("bvid", bvid), ("page", page)),
-            ))
+        if completed.scope != context.scope or completed.work.context_key != context.key:
+            raise TaskError("video_watch_origin_unavailable", "the Watch belongs to a different private window")
+        await push_memory(app.memory_push, MemoryPushRecord(
+            memory_id=push_memory_id(PUSH_PERSONA_LIFE, "video_watch", activity_id),
+            content=f"{completed.description}。观看后的感想：{completed.subjective_reflection}",
+            kind=PUSH_PERSONA_LIFE, session_id="private_companion_v2:video_watch",
+            context=context, visibility="bot_self", occurred_at=completed.updated_at.isoformat(),
+            tags=("video_watch", PUSH_PERSONA_LIFE),
+            metadata=(("event_type", "video_watch"), ("bvid", bvid), ("page", page)),
+        ))
         return completed.reply()
 
     @staticmethod
@@ -154,7 +167,10 @@ class ExternalActivityHost:
                 "like、favorite、follow 分别是三个布尔值。",
             prompt=encode_prompt({"watch_notes": watch_notes, "video_meta": video_meta}),
             contexts=[], max_tokens=1000), timeout=60)
-        raw = extract_json_object(getattr(response, "completion_text", response))
+        try:
+            raw = extract_json_object(getattr(response, "completion_text", response))
+        except ValueError as error:
+            raise TaskError("video_watch_reaction_invalid", "the role did not return a reaction object") from error
         reaction = raw.get("reaction")
         if not isinstance(reaction, str) or not 0 < len(reaction.strip()) <= MAX_SUMMARY_CHARS:
             raise TaskError("video_watch_reaction_invalid", "the role did not return a bounded reaction")

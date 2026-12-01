@@ -22,6 +22,7 @@ from companion_v2.role_profile.configuration import GROUP, OWNER, target_for
 META = {"bvid": "BV1xx411c7mD", "page": 2, "title": "雨声采样", "uploader": "小溪",
         "uploader_mid": 123, "duration": 86, "tags": ["音乐"], "source": "chat",
         "url": "https://www.bilibili.com/video/BV1xx411c7mD?p=2"}
+ORIGIN = "qq-main:FriendMessage:200"
 NOTES = "最后八秒只剩雨声。"
 VERDICT = {"reaction": "我想把最后那段雨声留给下个晴天。", "like": True, "favorite": True, "follow": False}
 
@@ -51,6 +52,13 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.life_manager.configure(self.operator, {"changes": {"enabled": enabled},
             "edit_token": status["edit_token"], "operation_key": f"watch-life-{enabled}"})
 
+    async def test_unknown_group_and_missing_chat_origins_do_not_start_a_watch(self):
+        for origin in (None, "qq-main:GroupMessage:200", "qq-main:FriendMessage:201"):
+            with self.subTest(origin=origin), self.assertRaises(TaskError):
+                await self.api.react(NOTES, META, unified_msg_origin=origin)
+        self.chat.assert_not_awaited()
+        self.assertEqual(self.app.role_life.activities_for_role(self.life_manager.owner), ())
+
     async def test_revoking_role_life_while_model_runs_prevents_recording_and_push(self):
         async def revoke(**kwargs):
             self.configure_life(False)
@@ -60,9 +68,9 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         bridge = RecordingBridge()
         with patch.object(self.native, "get_all_stars", return_value=[FakeStar(FakeModule(bridge))], create=True):
             with self.assertRaises(TaskError):
-                await self.api.react(NOTES, META)
+                await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
             with self.assertRaises(TaskError):
-                await self.api.react(NOTES, META)
+                await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
         self.chat.assert_awaited_once()
         self.assertEqual(bridge.calls, [])
         self.assertEqual(self.app.role_life.activities_for_role(self.life_manager.owner), ())
@@ -72,22 +80,23 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         _patch_role_config(self.app, dashboard_operator(self.controller.runtime, "admin", at=at),
             target_for(self.context), GROUP, OWNER, {GROUP + ".speech_style": "用声音的细节讲心情"},
             at=at, key="watch-voice")
-        reply = await self.api.react(NOTES, META)
+        reply = await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
         self.assertEqual(reply, VERDICT)
         sent = self.chat.await_args.kwargs
         self.assertIn("用声音的细节讲心情", sent["system_prompt"])
+        self.assertNotIn(ORIGIN, sent["prompt"])
         for value in (NOTES, META["title"], META["uploader"]):
             self.assertIn(value, sent["prompt"])
             self.assertNotIn(value, sent["system_prompt"])
 
     async def test_reports_for_one_part_replay_one_completed_watch_and_its_verdict(self):
-        concurrent = await asyncio.gather(self.api.react(NOTES, META), self.api.react(NOTES, META))
+        concurrent = await asyncio.gather(self.api.react(NOTES, META, unified_msg_origin=ORIGIN), self.api.react(NOTES, META, unified_msg_origin=ORIGIN))
         self.assertEqual(concurrent, [VERDICT, VERDICT])
         reopened = UnifiedCompanionExtensionAPI(self.controller)
         replay = await reopened.react("另一份笔记", {**META, "source": "browse"})
         self.assertEqual(replay, VERDICT)
         self.chat.assert_awaited_once()
-        await reopened.react(NOTES, {**META, "page": 3})
+        await reopened.react(NOTES, {**META, "page": 3}, unified_msg_origin=ORIGIN)
         owner = RoleOwnerRef(self.context.scope.installation_id, self.context.scope.bot_id,
                              self.context.role_binding.role.subject_id)
         watches = self.app.role_life.activities_for_role(owner, state=RoleActivityState.COMPLETED)
@@ -99,7 +108,7 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             self.assertIn(META["title"], activity.description)
 
     async def test_role_life_history_shows_the_watch_reaction_as_her_reflection(self):
-        await self.api.react(NOTES, META)
+        await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
         history = RoleLifeManagement(self.app, self.context).status(
             dashboard_operator(self.controller.runtime, "admin", at=self.clock.now()))
         watch, = [row for row in history["activities"] if row["kind"] == "video_watch"]
@@ -122,9 +131,9 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             return NS(completion_text=json.dumps(VERDICT))
 
         self.chat.side_effect = delayed
-        first = asyncio.create_task(self.api.react(NOTES, META))
+        first = asyncio.create_task(self.api.react(NOTES, META, unified_msg_origin=ORIGIN))
         await asyncio.wait_for(entered.wait(), timeout=5)
-        queued = asyncio.create_task(self.api.react(NOTES, {**META, "page": 3}))
+        queued = asyncio.create_task(self.api.react(NOTES, {**META, "page": 3}, unified_msg_origin=ORIGIN))
         await asyncio.sleep(0)
         try:
             self.window_personas["qq-main:FriendMessage:200"] = "second"
@@ -142,18 +151,18 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.chat.side_effect = [NS(completion_text='{"reaction": "  ", "like": true}'),
                                  NS(completion_text='{"reaction": "更喜欢收尾。", "like": "true", "follow": 1}')]
         with self.assertRaises(TaskError):
-            await self.api.react(NOTES, META)
-        self.assertEqual(await self.api.react(NOTES, META),
+            await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
+        self.assertEqual(await self.api.react(NOTES, META, unified_msg_origin=ORIGIN),
                          {"reaction": "更喜欢收尾。", "like": False, "favorite": False, "follow": False})
 
     async def test_memory_companion_receives_one_bot_self_experience_after_completion(self):
         bridge = RecordingBridge(fail=("record_persona_life",))
         with patch.object(self.native, "get_all_stars", return_value=[FakeStar(FakeModule(bridge))], create=True):
-            self.assertEqual(await self.api.react(NOTES, META), VERDICT)
+            self.assertEqual(await self.api.react(NOTES, META, unified_msg_origin=ORIGIN), VERDICT)
             first = bridge.only("record_persona_life")
         recovered = RecordingBridge()
         with patch.object(self.native, "get_all_stars", return_value=[FakeStar(FakeModule(recovered))], create=True):
-            self.assertEqual(await self.api.react(NOTES, META), VERDICT)
+            self.assertEqual(await self.api.react(NOTES, META, unified_msg_origin=ORIGIN), VERDICT)
         record = recovered.only("record_persona_life")
         self.assertEqual(record, first)
         self.chat.assert_awaited_once()
@@ -173,6 +182,42 @@ class AmbiguousVideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         api = UnifiedCompanionExtensionAPI(self.controller)
         with patch.object(self.native.provider, "text_chat", new_callable=AsyncMock) as chat:
             with self.assertRaises(TaskError) as error:
-                await api.react(NOTES, META)
+                await api.react(NOTES, {**META, "source": "browse"})
             self.assertEqual(error.exception.code, "external_activity_owner_unavailable")
             chat.assert_not_awaited()
+
+
+class SameRoleWindowTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
+    def make_controller(self, config=None):
+        config = multi_config()
+        first, _ = config["multi_host"]["targets"]
+        config["multi_host"]["targets"] = [first, {**first, "target_id": "another", "participant_id": "201"}]
+        config["multi_host"]["personas"] = config["multi_host"]["personas"][:2]
+        return super().make_controller(config)
+
+    async def test_only_the_originating_private_window_receives_the_watch(self):
+        app = await self.start_host()
+        api = UnifiedCompanionExtensionAPI(self.controller)
+        session = self.controller.session
+        operator = dashboard_operator(self.controller.runtime, "admin", at=self.clock.now())
+        contexts = []
+        for key in ("first", "another"):
+            context, _ = await session.synchronize(session.settings.target(key))
+            manager = RoleLifeManagement(app, context)
+            manager.configure(operator, {"changes": {"enabled": True},
+                "edit_token": manager.status(operator)["edit_token"], "operation_key": key})
+            contexts.append(context)
+        bridge = RecordingBridge()
+        with patch.object(self.native, "get_all_stars", return_value=[FakeStar(FakeModule(bridge))], create=True), \
+             patch.object(self.native.provider, "text_chat", new_callable=AsyncMock) as chat:
+            chat.return_value = NS(completion_text=json.dumps(VERDICT))
+            with self.assertRaises(TaskError):
+                await api.react(NOTES, {**META, "source": "browse"})
+            await api.react(NOTES, META, unified_msg_origin="qq-main:FriendMessage:201")
+            with self.assertRaises(TaskError):
+                await api.react(NOTES, META, unified_msg_origin=ORIGIN)
+        chat.assert_awaited_once()
+        stored, = app.role_life.activities_for_role(manager.owner)
+        self.assertEqual(stored.scope, contexts[1].scope)
+        self.assertEqual(stored.work.context_key, contexts[1].key)
+        bridge.only("record_persona_life")

@@ -20,13 +20,10 @@ class RoleLifeCoordinator:
         self._generation = None
         self._closed = False
 
-    def external_routine(self):
-        """Resolve a role-only extension call among the host's bound private routines."""
-        routines = [routine for routine in self.routines.values()
-                    if routine.instruction is not None and not routine._retired and not routine._closed]
-        if len({routine.owner for routine in routines}) != 1:
-            raise TaskError("external_activity_owner_unavailable", "a single active role owner is required")
-        return min(routines, key=lambda routine: routine.context.key)
+    def active_private_routines(self):
+        """One entry per current binding, including bindings reached via aliases."""
+        return {routine for routine in self.routines.values()
+                if routine.instruction is not None and not routine._retired and not routine._closed}
 
     def for_context(self, context):
         if context.scope.kind is not ScopeKind.PRIVATE:

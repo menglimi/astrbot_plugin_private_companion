@@ -264,8 +264,8 @@ class UnifiedCompanionExtensionAPI:
             claim=claim,
         )
 
-    async def react(self, watch_notes, video_meta):
-        return await self._external_activity.react(watch_notes, video_meta)
+    async def react(self, watch_notes, video_meta, *, unified_msg_origin=None):
+        return await self._external_activity.react(watch_notes, video_meta, unified_msg_origin=unified_msg_origin)
 
     def register_memory_provider(self, provider_id, *, plugin, read=None, write=None, summary=None,
                                  display_name="", priority=0, handles_model_memory=False,
