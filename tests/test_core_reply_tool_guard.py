@@ -38,7 +38,8 @@ from astrbot.core.provider.entities import ProviderRequest
 
 from astrbot_host.core_reply_history_guard import repair_request_history
 from astrbot_host.core_reply_tool_guard import (
-    CORE_TOOL_GUARD_EXTRA, close_core_reply_tool_guard, install_core_reply_tool_guard,
+    CORE_TOOL_GUARD_EXTRA, _HOST_TOOL_BLOCKED_MARKER, _clarify_host_tool_refusal_block,
+    close_core_reply_tool_guard, install_core_reply_tool_guard,
     mark_managed_turn, managed_turn, summarize_names,
 )
 from tests.test_core_reply_turn_gate import (
@@ -227,6 +228,7 @@ class GuardRunnerTests(unittest.IsolatedAsyncioTestCase):
         for name, operation in (
             ("astrbot_execute_shell", "Shell execution"),
             ("astrbot_execute_python", "Python execution"),
+            ("astrbot_execute_ipython", "Python execution"),
             ("astrbot_shell_session", "Shell session management"),
         ):
             with self.subTest(tool=name):
@@ -242,11 +244,98 @@ class GuardRunnerTests(unittest.IsolatedAsyncioTestCase):
                     if field(message, "tool_call_id") == "blocked-call"
                 )
                 content = field(tool_output, "content")
-                self.assertTrue(content.startswith(denied))
-                self.assertIn("操作未执行", content)
+                self.assertTrue(content.startswith(_HOST_TOOL_BLOCKED_MARKER))
+                self.assertTrue(content.endswith(denied))
+                self.assertLess(content.index("操作未执行"), content.index(denied))
                 self.assertIn("本地隔离不可用", content)
+                self.assertIn("禁止宣称操作已完成", content)
                 self.assertEqual(tool.calls, 1)
                 self.assertEqual(tool_call_ids(result["messages"]), {"blocked-call"})
+
+    async def test_all_astrbot_computer_tool_refusal_patterns_prepend_clear_warning(self):
+        cases = (
+            (
+                "astrbot_file_read_tool",
+                "error: Permission denied. Local computer tools are disabled for this user role. "
+                "Enable Local computer access for this role in AstrBot WebUI.",
+                "未启用本地计算机工具",
+            ),
+            (
+                "astrbot_file_write_tool",
+                "error: Permission denied. Local computer tools are disabled for this user role. "
+                "Enable Local computer access for this role in AstrBot WebUI.",
+                "未启用本地计算机工具",
+            ),
+            (
+                "astrbot_file_edit_tool",
+                "error: Permission denied. File editing is only allowed for admin users. "
+                "Tell user to add their user ID under Administrator IDs.",
+                "管理员权限限制",
+            ),
+            (
+                "astrbot_cua_screenshot",
+                "error: Permission denied. Desktop screenshot is only allowed for admin users.",
+                "管理员权限限制",
+            ),
+            (
+                "astrbot_execute_shell",
+                "error: Permission denied. Shell execution is disabled by the Local permission "
+                "policy for this user role (member). Ask an AstrBot administrator.",
+                "本地权限策略限制",
+            ),
+            (
+                "astrbot_grep_tool",
+                "error: Windows Local isolation supports workspace scope only. "
+                "Target path is outside the active workspace.",
+                "Windows 本地隔离仅支持工作区范围",
+            ),
+        )
+        for name, denied, expected_reason in cases:
+            with self.subTest(tool=name, expected=expected_reason):
+                event = GateEvent()
+                mark_managed_turn(event, channel="private", event_ref=f"host-{name}")
+                tool = HostTool(name=name, result=denied)
+                request = ProviderRequest(prompt="执行本地操作", func_tool=ToolSet(tools=[tool]))
+                result = await self.run_turn(
+                    [tool_round_for(name, call_id="denied-call"), text_round("已被拦截。")],
+                    request=request, event=event,
+                )
+                tool_output = next(
+                    message for message in result["model_contexts"][1]
+                    if field(message, "tool_call_id") == "denied-call"
+                )
+                content = field(tool_output, "content")
+                self.assertTrue(content.startswith(_HOST_TOOL_BLOCKED_MARKER))
+                self.assertIn(expected_reason, content)
+                self.assertIn("禁止宣称操作已完成", content)
+                self.assertIn(denied, content)
+                self.assertLess(content.index(expected_reason), content.index(denied))
+                self.assertEqual(tool.calls, 1)
+
+    async def test_refusal_clarification_is_idempotent_and_ignores_unrelated_errors(self):
+        tool = HostTool(name="astrbot_file_read_tool")
+        request = ProviderRequest(prompt="读取文件", func_tool=ToolSet(tools=[tool]))
+        response = NS(tools_call_name=["astrbot_file_read_tool"], tools_call_ids=["call-1"])
+        denied = "error: Permission denied. Local computer tools are disabled for this user role."
+        block = NS(tool_call_id="call-1", content=denied)
+        _clarify_host_tool_refusal_block([block], request, response)
+        once = block.content
+        _clarify_host_tool_refusal_block([block], request, response)
+        self.assertEqual(block.content, once)
+        self.assertEqual(block.content.count(_HOST_TOOL_BLOCKED_MARKER), 1)
+
+        # Generic file content starting with "error: Permission denied." must not false-positive.
+        log_block = NS(tool_call_id="call-1", content="error: Permission denied. upstream nginx rejected /admin")
+        _clarify_host_tool_refusal_block([log_block], request, response)
+        self.assertEqual(log_block.content, "error: Permission denied. upstream nginx rejected /admin")
+
+        # Non-astrbot tools must stay untouched even if they echo a similar prefix.
+        custom_tool = HostTool(name="custom_plugin_tool")
+        custom_req = ProviderRequest(prompt="自定义工具", func_tool=ToolSet(tools=[custom_tool]))
+        custom_resp = NS(tools_call_name=["custom_plugin_tool"], tools_call_ids=["call-2"])
+        custom_block = NS(tool_call_id="call-2", content="error: Local isolation unavailable. Custom op was blocked.")
+        _clarify_host_tool_refusal_block([custom_block], custom_req, custom_resp)
+        self.assertEqual(custom_block.content, "error: Local isolation unavailable. Custom op was blocked.")
 
     async def test_normal_or_unmanaged_computer_tool_output_is_unchanged(self):
         for managed, output in (

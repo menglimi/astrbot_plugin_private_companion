@@ -165,7 +165,7 @@ class LocalFolderOpenerTests(unittest.TestCase):
                  patch.object(
                      local_folder,
                      "_windows_interactive_desktop_status",
-                     return_value=(False, "winsta=WinSta0 thread_desktop=exebox-1 input_desktop=Default"),
+                     return_value=(False, "winsta=Service-0x0-3e7$ thread_desktop=Default input_desktop=?"),
                  ):
                 result = local_folder.open_local_folder(tmp)
 
@@ -173,6 +173,64 @@ class LocalFolderOpenerTests(unittest.TestCase):
         self.assertEqual(result.reason, "non_interactive_desktop")
         self.assertEqual(result.launcher, "none")
         api["shell32"].ShellExecuteW.assert_not_called()
+
+    def test_windows_interactive_desktop_status_allows_exebox_under_winsta0_default(self):
+        def check(winsta, thread_desktop, input_desktop):
+            api = _make_win32_api_mock()
+            api["user32"].GetProcessWindowStation.return_value = 10
+            api["user32"].GetThreadDesktop.return_value = 20
+            api["user32"].OpenInputDesktop.return_value = 30 if input_desktop is not None else 0
+            names = {10: winsta, 20: thread_desktop, 30: input_desktop}
+            with patch.object(local_folder, "_user_object_name", side_effect=lambda _u, h: names.get(h)):
+                return local_folder._windows_interactive_desktop_status(api)
+
+        ok, detail = check("WinSta0", "Default", "Default")
+        self.assertTrue(ok)
+        self.assertIn("winsta=WinSta0", detail)
+
+        # Regression: sandboxed thread desktop (exebox-*) under interactive WinSta0
+        # with visible input desktop Default must be allowed.
+        exebox_ok, exebox_detail = check("WinSta0", "exebox-TESTSANDBOX0001", "Default")
+        self.assertTrue(exebox_ok)
+        self.assertIn("thread_desktop=exebox-TESTSANDBOX0001", exebox_detail)
+
+        # Normal Default thread desktop when OpenInputDesktop is denied still allowed.
+        self.assertTrue(check("WinSta0", "Default", None)[0])
+
+        # Session 0 service, locked/disconnected input desktop, system thread desktop,
+        # or isolated thread desktop with no readable Default input desktop are blocked.
+        for winsta, thread_desktop, input_desktop in (
+            ("Service-0x0-3e7$", "Default", None),
+            ("Service-0x0-3e7$", "Default", "Default"),
+            ("WinSta0", "Default", "Winlogon"),
+            ("WinSta0", "Default", "Disconnect"),
+            ("WinSta0", "Default", "Screen-saver"),
+            ("WinSta0", "Winlogon", "Default"),
+            ("WinSta0", "exebox-1", None),
+            ("WinSta0", "exebox-1", "Winlogon"),
+        ):
+            with self.subTest(winsta=winsta, thread_desktop=thread_desktop, input_desktop=input_desktop):
+                self.assertFalse(check(winsta, thread_desktop, input_desktop)[0])
+
+    def test_windows_exebox_interactive_session_opens_local_folder(self):
+        api = _make_win32_api_mock(shell_execute_rc=42)
+        api["user32"].GetProcessWindowStation.return_value = 10
+        api["user32"].GetThreadDesktop.return_value = 20
+        api["user32"].OpenInputDesktop.return_value = 30
+        names = {10: "WinSta0", 20: "exebox-TESTSANDBOX0001", 30: "Default"}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(local_folder.os, "name", "nt"), \
+                 patch.object(local_folder.os.path, "isdir", return_value=True), \
+                 patch.object(local_folder, "_build_win32_api", return_value=api), \
+                 patch.object(local_folder, "_user_object_name", side_effect=lambda _u, h: names.get(h)), \
+                 patch.object(local_folder, "_list_explorer_windows", return_value=[]), \
+                 patch.object(local_folder, "_find_explorer_window", side_effect=[None, 8888]):
+                result = local_folder.open_local_folder(tmp)
+
+        self.assertTrue(result.opened)
+        self.assertEqual(result.reason, "opened")
+        self.assertEqual(result.launcher, "shell_execute")
+        api["shell32"].ShellExecuteW.assert_called_once()
 
     def test_windows_reuses_existing_window_restores_clamps_offscreen_and_raises_foreground(self):
         api = _make_win32_api_mock(

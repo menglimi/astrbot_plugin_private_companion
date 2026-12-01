@@ -52,8 +52,9 @@ DEFAULT_WALLET_THRESHOLDS: dict[str, tuple[float, float]] = {
     "CNY": (10.0, 3.0),
     "USD": (2.0, 0.5),
 }
-SUBSCRIPTION_STATUSES = ("active", "low", "critical", "exhausted", "expired")
+SUBSCRIPTION_STATUSES = ("active", "low", "critical", "window_exhausted", "exhausted", "expired")
 MAX_SUBSCRIPTIONS_PER_STATION = 12
+MAX_SUBSCRIPTION_WINDOWS = 6
 
 _STATION_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 _ADAPTER_ID_RE = re.compile(r"[a-z][a-z0-9_]{0,47}\Z")
@@ -690,15 +691,66 @@ def default_wallet_thresholds(currency: str) -> tuple[float | None, float | None
     return pair[0], pair[1]
 
 
-def normalize_subscription_item(
-    raw: object,
+def format_subscription_window_label(
     *,
-    default_display_type: str = "",
-    default_symbol: str = "",
-    default_fiat_currency: str = "",
-    default_source: str = "",
-) -> dict[str, Any] | None:
-    """Normalize a subscription / periodic quota package dict into a protocol-agnostic structure."""
+    period_seconds: float | int | None = None,
+    period_days: float | int | None = None,
+    period_key: object = "",
+) -> str:
+    """Map a rolling/reset period descriptor into a concise Chinese quota window label."""
+    key = str(period_key or "").strip().lower()
+    if key in ("daily", "day", "1d", "every_day"):
+        return "每日额度"
+    if key in ("weekly", "week", "7d", "every_week"):
+        return "每7天额度"
+    if key in ("monthly", "month", "30d", "every_month"):
+        return "月额度"
+    if key in ("hourly", "hour", "1h", "every_hour"):
+        return "每小时额度"
+
+    if period_seconds is not None and not isinstance(period_seconds, bool):
+        try:
+            sec = int(round(float(period_seconds)))
+        except (TypeError, ValueError):
+            sec = 0
+        if sec > 0:
+            if sec == 86_400:
+                return "每日额度"
+            if sec == 604_800:
+                return "每7天额度"
+            if sec in (2_592_000, 2_678_400):
+                return "月额度"
+            if sec >= 86_400 and sec % 86_400 == 0:
+                return f"每{sec // 86_400}天额度"
+            if sec >= 3_600 and sec % 3_600 == 0:
+                return f"每{sec // 3_600}小时额度"
+            if sec >= 60 and sec % 60 == 0:
+                return f"每{sec // 60}分钟额度"
+
+    if period_days is not None and not isinstance(period_days, bool):
+        try:
+            days = float(period_days)
+        except (TypeError, ValueError):
+            days = 0.0
+        if math.isfinite(days) and days > 0:
+            if abs(days - 1.0) < 1e-6:
+                return "每日额度"
+            if abs(days - 7.0) < 1e-6:
+                return "每7天额度"
+            if abs(days - 30.0) < 1e-6 or abs(days - 31.0) < 1e-6:
+                return "月额度"
+            if abs(days - round(days)) < 1e-6:
+                return f"每{int(round(days))}天额度"
+    return "周期额度"
+
+
+def normalize_subscription_window(raw: object) -> dict[str, Any] | None:
+    """Normalize one periodic/rolling quota window inside a subscription item.
+
+    ``percent`` mirrors ``remaining_percent`` (0.0–100.0 remaining) for consistency with
+    ``QuotaSnapshot.remaining_percent`` and subscription-level ``remaining_percent``;
+    ``used_percent`` is also provided explicitly (clamped to 100.0 on in-flight overshoot).
+    """
     if not isinstance(raw, dict):
         return None
 
@@ -725,6 +777,144 @@ def normalize_subscription_item(
     if rem is None and total is None:
         return None
 
+    raw_psec = _num("period_seconds", "window_seconds", "reset_seconds")
+    period_seconds = int(round(raw_psec)) if (raw_psec is not None and raw_psec > 0) else None
+    raw_pdays = _num("period_days", "window_days", "cycle_days")
+    if raw_pdays is not None and raw_pdays > 0:
+        period_days: int | float | None = int(round(raw_pdays)) if abs(raw_pdays - round(raw_pdays)) < 1e-6 else round(raw_pdays, 2)
+    elif period_seconds is not None and period_seconds >= 86_400:
+        days_val = period_seconds / 86_400.0
+        period_days = int(round(days_val)) if abs(days_val - round(days_val)) < 1e-6 else round(days_val, 2)
+    else:
+        period_days = None
+
+    exhausted = bool(
+        raw.get("exhausted") is True
+        or (
+            total is not None
+            and total > 0
+            and ((rem is not None and rem <= 0) or (used is not None and used >= total))
+        )
+    )
+    if exhausted and total is not None and total > 0:
+        rem = 0.0
+
+    raw_pct = _num("remaining_percent", "percent")
+    if exhausted and total is not None and total > 0:
+        pct: float | None = 0.0
+    elif raw_pct is not None:
+        pct = round(max(0.0, min(100.0, raw_pct)), 2)
+    elif rem is not None and total is not None and total > 0:
+        pct = round(max(0.0, min(100.0, (rem / total) * 100.0)), 2)
+    else:
+        pct = None
+
+    raw_used_pct = _num("used_percent")
+    if exhausted and total is not None and total > 0:
+        used_pct: float | None = 100.0
+    elif raw_used_pct is not None:
+        used_pct = round(max(0.0, min(100.0, raw_used_pct)), 2)
+    elif used is not None and total is not None and total > 0:
+        used_pct = round(max(0.0, min(100.0, (used / total) * 100.0)), 2)
+    elif pct is not None:
+        used_pct = round(max(0.0, min(100.0, 100.0 - pct)), 2)
+    else:
+        used_pct = None
+
+    fiat_rem = _num("fiat_remaining")
+    fiat_used = _num("fiat_used")
+    fiat_total = _num("fiat_total")
+    if exhausted and fiat_total is not None and fiat_total > 0:
+        fiat_rem = 0.0
+    if fiat_used is None and fiat_total is not None and fiat_rem is not None:
+        fiat_used = round(max(0.0, fiat_total - fiat_rem), 6)
+
+    label = _clean_line(
+        str(raw.get("label") or raw.get("name") or raw.get("title") or ""),
+        max_len=48,
+    ) or format_subscription_window_label(
+        period_seconds=period_seconds,
+        period_days=period_days,
+        period_key=raw.get("period") or raw.get("reset_period") or raw.get("quota_reset_period") or "",
+    )
+    reset_at = _clean_line(
+        str(raw.get("reset_at") or raw.get("next_reset_time") or raw.get("reset_time") or ""),
+        max_len=64,
+    )
+
+    return {
+        "label": label,
+        "period_seconds": period_seconds,
+        "period_days": period_days,
+        "used": used,
+        "total": total,
+        "remaining": rem,
+        "percent": pct,
+        "remaining_percent": pct,
+        "used_percent": used_pct,
+        "fiat_remaining": fiat_rem,
+        "fiat_used": fiat_used,
+        "fiat_total": fiat_total,
+        "reset_at": reset_at,
+        "exhausted": exhausted,
+    }
+
+
+def _sanitize_subscription_windows(raw: object) -> list[dict[str, Any]]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw:
+        norm = normalize_subscription_window(entry)
+        if norm is not None:
+            out.append(norm)
+    # Surface exhausted and shorter-horizon rolling windows first while staying deterministic.
+    out.sort(
+        key=lambda item: (
+            0 if item["exhausted"] else 1,
+            item["period_seconds"] if item["period_seconds"] is not None else 10**12,
+        )
+    )
+    return out[:MAX_SUBSCRIPTION_WINDOWS]
+
+
+def normalize_subscription_item(
+    raw: object,
+    *,
+    default_display_type: str = "",
+    default_symbol: str = "",
+    default_fiat_currency: str = "",
+    default_source: str = "",
+) -> dict[str, Any] | None:
+    """Normalize a subscription / periodic quota package dict into a protocol-agnostic structure."""
+    if not isinstance(raw, dict):
+        return None
+
+    def _num(*keys: str) -> float | None:
+        for key in keys:
+            val = raw.get(key)
+            if val is None or isinstance(val, bool):
+                continue
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(num) and num >= 0:
+                return round(num, 6)
+        return None
+
+    windows = _sanitize_subscription_windows(raw.get("windows"))
+
+    rem = _num("remaining", "amount_remaining", "remaining_quota", "remain_quota")
+    used = _num("used", "amount_used", "used_amount", "used_quota")
+    total = _num("total", "limit", "amount_total", "total_amount", "total_quota", "quota")
+    if rem is None and total is not None and used is not None:
+        rem = round(max(0.0, total - used), 6)
+    if used is None and total is not None and rem is not None:
+        used = round(max(0.0, total - rem), 6)
+    if rem is None and total is None and not windows:
+        return None
+
     raw_pct = _num("remaining_percent")
     if raw_pct is not None:
         pct: float | None = round(max(0.0, min(100.0, raw_pct)), 2)
@@ -748,7 +938,15 @@ def normalize_subscription_item(
         fiat_used = round(max(0.0, fiat_total - fiat_rem), 6)
 
     name = _clean_line(
-        str(raw.get("name") or raw.get("title") or raw.get("plan_name") or ""),
+        str(
+            raw.get("name")
+            or raw.get("title")
+            or raw.get("plan_name")
+            or raw.get("plan_title")
+            or raw.get("display_name")
+            or raw.get("membership_tier_name")
+            or ""
+        ),
         max_len=80,
     ) or "订阅套餐"
     expires_at = _clean_line(
@@ -758,10 +956,20 @@ def normalize_subscription_item(
     source = _clean_line(str(raw.get("source") or default_source or ""), max_len=48)
 
     raw_status = str(raw.get("status") or "").strip().lower()
-    if raw_status in SUBSCRIPTION_STATUSES:
-        status = raw_status
-    elif rem is not None and rem <= 0 and (total is None or total > 0):
+    total_exhausted = bool(rem is not None and rem <= 0 and (total is None or total > 0))
+    window_exhausted = bool(
+        any(w["exhausted"] for w in windows)
+        or raw.get("window_exhausted") is True
+        or raw_status == "window_exhausted"
+    )
+    if raw_status == "expired":
+        status = "expired"
+    elif raw_status == "exhausted" or total_exhausted:
         status = "exhausted"
+    elif window_exhausted:
+        status = "window_exhausted"
+    elif raw_status in SUBSCRIPTION_STATUSES:
+        status = raw_status
     elif pct is not None and pct <= 5.0:
         status = "critical"
     elif pct is not None and pct <= 15.0:
@@ -784,6 +992,8 @@ def normalize_subscription_item(
         "fiat_currency": fiat_cur,
         "expires_at": expires_at,
         "status": status,
+        "window_exhausted": window_exhausted,
+        "windows": windows,
         "source": source,
     }
 
@@ -839,6 +1049,8 @@ class QuotaSnapshot:
     fiat_total: float | None = None
     fiat_last_used_cost: float | None = None
     subscriptions: tuple[dict[str, Any], ...] = ()
+    subscriptions_stale: bool = False
+    subscriptions_error: str = ""
     server_address: str = ""
     account_name: str = ""
     group_name: str = ""
@@ -878,6 +1090,8 @@ class QuotaSnapshot:
                 default_fiat_currency=dtype if dtype in ("CNY", "USD") else fiat_cur,
             ),
         )
+        object.__setattr__(self, "subscriptions_stale", bool(self.subscriptions_stale))
+        object.__setattr__(self, "subscriptions_error", _clean_line(self.subscriptions_error, max_len=180))
         object.__setattr__(self, "server_address", _clean_line(self.server_address, max_len=256))
         object.__setattr__(self, "error", _clean_line(self.error, max_len=MAX_ERROR_CHARS))
         object.__setattr__(self, "error_code", _clean_line(self.error_code, max_len=64))
@@ -922,7 +1136,12 @@ class QuotaSnapshot:
             "fiat_used": self.fiat_used,
             "fiat_total": self.fiat_total,
             "fiat_last_used_cost": self.fiat_last_used_cost,
-            "subscriptions": [dict(item) for item in self.subscriptions],
+            "subscriptions": [
+                {**item, "windows": [dict(win) for win in item.get("windows", ())]}
+                for item in self.subscriptions
+            ],
+            "subscriptions_stale": self.subscriptions_stale,
+            "subscriptions_error": self.subscriptions_error,
             "server_address": self.server_address,
             "account_name": self.account_name,
             "group_name": self.group_name,
@@ -975,6 +1194,8 @@ class QuotaSnapshot:
             fiat_total=_opt_float("fiat_total"),
             fiat_last_used_cost=_opt_float("fiat_last_used_cost"),
             subscriptions=_sanitize_subscription_items(raw.get("subscriptions")),
+            subscriptions_stale=bool(raw.get("subscriptions_stale", False)),
+            subscriptions_error=str(raw.get("subscriptions_error") or ""),
             server_address=str(raw.get("server_address") or ""),
             account_name=str(raw.get("account_name") or ""),
             group_name=str(raw.get("group_name") or ""),

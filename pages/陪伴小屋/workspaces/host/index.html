@@ -58,12 +58,13 @@
       <div class="topology-toolbar"><span id="directory-state" role="status"></span></div>
       <section class="binding-editor" aria-labelledby="binding-editor-heading">
         <div class="binding-editor-heading">
-          <div><h3 id="binding-editor-heading">账号下的角色与人格</h3><p>读取 AstrBot 的账号和人格。一个 Bot 可以添加多个伴侣角色，多个 Bot 也可以分别配置角色；将私聊、群聊人格归入同一角色后，插件会自动处理这些人格对应的会话窗口。</p></div>
+          <div><h3 id="binding-editor-heading">账号下的角色与人格</h3><p>读取 AstrBot 的账号和人格。一个 Bot 可以添加多个伴侣角色，多个 Bot 也可以分别配置角色；将私聊、群聊人格归入同一角色后，插件会自动处理这些人格对应的会话窗口。</p><p class="binding-shared-hint">跨平台共用同一角色小屋：保持相同角色名与人设即可共享（不同平台账号填相同角色名并勾选对应人格，保存后自动共享同一小屋与记忆）。</p></div>
           <label class="binding-filter"><input id="hide-unlinked-personas" type="checkbox" checked><span>隐藏未关联窗口的人格</span></label>
         </div>
         <div class="binding-editor-columns role-binding-layout">
           <div class="binding-editor-column"><div class="editor-column-head"><strong>Bot 账号</strong></div><div id="edit-accounts" class="account-binding-list"></div></div>
         </div>
+        <datalist id="existing-role-names"></datalist>
         <div class="binding-footer"><span id="binding-check" role="status">读取配置中</span><button id="save-bindings" class="button button-primary" type="button" disabled>保存角色映射</button></div>
       </section>
       <div id="topology-empty" class="topology-empty" role="status" hidden>

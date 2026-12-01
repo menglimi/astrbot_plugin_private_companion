@@ -276,6 +276,11 @@ class AstrBotStagingSession:
         self.identity = PersistentIdentityDirectory(runtime)
         # These identities are stable across a restart of the same native config.
         native = context.get_provider_by_id(profile.provider_id)
+        if native is None:
+            raise ValueError(
+                f"staging provider '{profile.provider_id}' was not found; "
+                "it may have been deleted or renamed in AstrBot"
+            )
         if not native_types.is_text_provider(native):
             raise ValueError("staging provider is unavailable or has an unverified native type")
         binding = ProviderBinding("model.text", profile.provider_id, native_types.version,

@@ -1649,6 +1649,35 @@ class ModelWebAPI:
         status = require(ReplyManagement(session.application, session.profile.target,
             layer=ConfigLayer.ROLE).status(operator))
         settings = status["settings"]
+        effective_settings = settings
+        active_channel = ""
+        target_ctx = getattr(session.profile, "target", None)
+        scope_kind = getattr(getattr(target_ctx, "scope", None), "kind", None)
+        if scope_kind is not None and getattr(scope_kind, "value", "") in VOICE_CHANNELS:
+            active_channel = scope_kind.value
+            try:
+                window_status = require(ReplyManagement(
+                    session.application, target_ctx, layer=ConfigLayer.WINDOW).status(operator))
+                if isinstance(window_status, dict) and isinstance(window_status.get("settings"), dict):
+                    effective_settings = window_status["settings"]
+            except Exception:
+                effective_settings = settings
+        raw_lang = str(
+            effective_settings.get("voice_language") or settings.get("voice_language") or ""
+        ).strip().lower()
+        active_language = raw_lang if raw_lang in LANGUAGES else "zh"
+        active_provider_id = ""
+        if active_channel in VOICE_CHANNELS:
+            ch_field = CHANNEL_VOICE_FIELDS[active_channel][active_language]
+            active_provider_id = str(effective_settings.get(ch_field) or settings.get(ch_field) or "").strip()
+        if not active_provider_id:
+            lang_field = VOICE_FIELDS[active_language]
+            active_provider_id = str(effective_settings.get(lang_field) or settings.get(lang_field) or "").strip()
+        if not active_provider_id:
+            active_provider_id = str(
+                effective_settings.get("voice_provider_id") or settings.get("voice_provider_id") or ""
+            ).strip()
+        effective_voice_enabled = bool(effective_settings.get("voice_enabled", settings.get("voice_enabled", False)))
         catalog = ReplyWebAPI(self.controller)._tts_catalog()
         return {"languages": [{"k": lang, "n": label, "bind": settings[field]}
                                for lang, label in LANGUAGES.items() for field in (VOICE_FIELDS[lang],)],
@@ -1658,7 +1687,13 @@ class ModelWebAPI:
                              for channel, label in VOICE_CHANNELS.items()],
                 "providers": catalog["providers"], "catalog_state": catalog["state"],
                 "timeout_seconds": settings["voice_timeout_seconds"],
-                "voice_enabled": settings["voice_enabled"], "edit_token": status["edit_token"]}
+                "voice_enabled": settings["voice_enabled"],
+                "effective_voice_enabled": effective_voice_enabled,
+                "voice_language": active_language,
+                "active_language": active_language,
+                "active_channel": active_channel,
+                "active_provider_id": active_provider_id,
+                "edit_token": status["edit_token"]}
 
     async def image_schema(self):
         """按 provider 类型返回生图字段声明（只读，不涉及凭证）。

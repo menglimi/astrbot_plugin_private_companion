@@ -177,5 +177,66 @@ class HarassmentGuard:
                 unique.append(reason)
         return unique, "；".join(details)
 
+    def record_model_tag(self, runtime, *, scope, user_id, reason="", now=None):
+        """Record an optional post-reply model boundary tag when model_tag_enabled is on.
+
+        Feeds the same strike/decay/dry-run/audit/action ladder as deterministic
+        checks, without touching the 0ms pre-LLM intake path.
+        """
+        now = time() if now is None else float(now)
+        scope, user_id = str(scope or ""), str(user_id or "")
+        if not scope or not user_id or runtime is None:
+            return {"recorded": False, "blocked": False}
+        settings = harassment.read_settings(runtime)
+        if not settings.get("enabled") or not settings.get("model_tag_enabled"):
+            return {"recorded": False, "blocked": False}
+        if settings.get("exempt_admins") and str(user_id) in harassment._items(settings.get("exempt_ids")):
+            return {"recorded": False, "blocked": False}
+        active = harassment.entry_for(runtime, scope, user_id, at=now)
+        if active is not None:
+            return {"recorded": False, "blocked": True, "entry": active,
+                    "action": active.get("kind", "block"),
+                    "reasons": tuple(active.get("reasons") or ())}
+        state = self._state((scope, user_id))
+        strike, decayed = harassment.strike_for(settings, {"strikes": state.strikes,
+                                                           "last_strike": state.last_strike}, now)
+        if decayed:
+            state.strikes = 0
+        state.strikes = min(strike + 1, MAX_STRIKES)
+        state.last_strike = now
+        reasons = ["model_tag"]
+        clean_reason = " ".join(str(reason or "").split())[:120]
+        detail = f"模型边界标记：{clean_reason}" if clean_reason else "模型边界标记"
+        action, hours = harassment.action_for(settings, state.strikes, strong=False)
+        evidence = harassment.evidence_text(reasons, detail)
+        dry = bool(settings.get("dry_run"))
+        harassment.record_audit(runtime, scope=scope, user_id=user_id,
+                                action=("would_" + action) if dry else action,
+                                reasons=reasons, evidence=evidence, at=now)
+        if dry:
+            return {"recorded": True, "blocked": False, "dry_run": True,
+                    "action": action, "reasons": tuple(reasons)}
+        entry = harassment.add_entry(
+            runtime, scope=scope, user_id=user_id, kind=action, reasons=reasons,
+            evidence=evidence, strike=state.strikes, hours=hours,
+            seconds=settings["cooldown_seconds"] if action == "cooldown" else 0, at=now)
+        state.notice_at = now
+        return {"recorded": True, "blocked": True, "entry": entry,
+                "action": action, "reasons": tuple(reasons)}
+
+    @staticmethod
+    def model_tag_instruction(runtime):
+        """Return optional prompt note only when anti-harassment model_tag_enabled is active."""
+        if runtime is None:
+            return ""
+        settings = harassment.read_settings(runtime)
+        if not (settings.get("enabled") and settings.get("model_tag_enabled")):
+            return ""
+        return (
+            "【隐蔽骚扰边界标记】仅当对方存在持续恶意试探、越界骚扰或反复无视明确拒绝时，"
+            "可在回复末尾附带不可见标签 <pc_boundary_flag reason=\"简短原因\"/>（发送前自动剥离）；"
+            "普通玩笑、情绪倾诉或单次误会不要标记。"
+        )
+
     def reset(self, scope, user_id):
         self._states.pop((str(scope or ""), str(user_id or "")), None)

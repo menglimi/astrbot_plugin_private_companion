@@ -83,12 +83,14 @@
             </div>
             <div id="persona-picker-grid" class="persona-card-grid" role="listbox" aria-label="选择要整理的人格"></div>
             <select id="source-persona" class="sr-only" tabindex="-1" aria-hidden="true" aria-label="选择要整理的人格"></select>
+            <p id="source-limit-hint" class="field-limit-hint" role="alert" hidden></p>
           </div>
 
           <div id="paste-wrap" class="source-inline" hidden>
             <label class="field">
-              <span>原人格文本 <small id="paste-char-count">0 字</small></span>
-              <textarea id="source-text" rows="6" maxlength="30000" placeholder="粘贴要整理的人格全文；这里只生成审核稿，不会修改原人格"></textarea>
+              <span>原人格文本 <small id="paste-char-count" class="char-counter">0 / 65,536 字</small></span>
+              <textarea id="source-text" rows="6" placeholder="粘贴要整理的人格全文；这里只生成审核稿，不会修改原人格"></textarea>
+              <span id="paste-limit-hint" class="field-limit-hint" role="alert" hidden></span>
             </label>
           </div>
         </section>

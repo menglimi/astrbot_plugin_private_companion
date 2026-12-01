@@ -438,6 +438,17 @@ class AstrBotStagingBootstrap:
             persona_snapshot_lookup=types.persona_snapshot_lookup,
             persona_selection_lookup=types.persona_selection_lookup)
         native = self.context.get_provider_by_id(config.provider_id)
+        if native is None:
+            # The provider was deleted or renamed in AstrBot after this staging
+            # profile was pinned. Say so explicitly: a fingerprint mismatch would
+            # send the operator looking for a changed model, while here there is
+            # no model at all to compare against.
+            raise TaskError(
+                "staging_provider_missing",
+                f"configured native provider '{config.provider_id}' was not found; "
+                "it may have been deleted or renamed in AstrBot — "
+                "rebind the model in 陪伴小屋 (host management)",
+            )
         if not types.is_text_provider(native) or provider_fingerprint(native) != config.provider_fingerprint:
             raise TaskError("staging_provider_mismatch", "configured native provider fingerprint does not match")
         provider = AstrBotTextProvider(self.context, bridge=bridge,
@@ -535,6 +546,13 @@ class AstrBotStagingBootstrap:
         target = self._target(self._time())
         config = self.configuration
         native = self.context.get_provider_by_id(config.provider_id)
+        if native is None:
+            raise TaskError(
+                "staging_provider_missing",
+                f"configured native provider '{config.provider_id}' was not found; "
+                "it may have been deleted or renamed in AstrBot — "
+                "rebind the model in 陪伴小屋 (host management)",
+            )
         if not self.native_types.is_text_provider(native) or provider_fingerprint(native) != config.provider_fingerprint:
             raise TaskError("staging_provider_mismatch", "configured native provider fingerprint does not match")
         profile = StagingProfile(target=target,

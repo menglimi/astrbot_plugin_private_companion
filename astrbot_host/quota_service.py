@@ -585,6 +585,33 @@ class QuotaWatchService:
                     checked_at=self._current_time().isoformat(),
                 )
 
+    @staticmethod
+    def _merge_transient_subscriptions(
+        snap: QuotaSnapshot,
+        prev: QuotaSnapshot | None,
+    ) -> QuotaSnapshot:
+        """Preserve last-known cached subscriptions on transient subscription endpoint errors.
+
+        Confirmed HTTP 200 empty lists (``subscriptions_stale=False``) intentionally clear prior
+        subscriptions; only transient failures (timeout/network/408/429/5xx) carry them forward.
+        """
+        if not snap.ok or not snap.subscriptions_stale or snap.subscriptions:
+            return snap
+        if prev is None or not prev.subscriptions:
+            return snap
+        if prev.server_address and snap.server_address and not same_origin(prev.server_address, snap.server_address):
+            return snap
+        base_err = snap.subscriptions_error or "订阅接口暂时不可用"
+        note = base_err if ("已沿用" in base_err or "已保留" in base_err) else f"{base_err}，已沿用上次缓存"
+        return QuotaSnapshot(
+            **{
+                **snap.to_dict(),
+                "subscriptions": prev.to_dict()["subscriptions"],
+                "subscriptions_stale": True,
+                "subscriptions_error": note,
+            }
+        )
+
     async def refresh_station(
         self,
         station_id: str,
@@ -603,7 +630,9 @@ class QuotaWatchService:
             raise QuotaSettingsError("quota_station_not_found", "未找到指定的站点")
 
         async def _run() -> QuotaSnapshot:
+            prev = self.snapshot_cache.get(spec.id)
             snap = await self.probe_spec(spec, session=session)
+            snap = self._merge_transient_subscriptions(snap, prev)
             self.snapshot_cache.put(snap, updated_at=self._current_time().isoformat())
             return snap
 
@@ -642,12 +671,17 @@ class QuotaWatchService:
                 self._last_refresh_all_monotonic = monotonic()
                 return self.snapshot_cache.all()[0]
 
+            prev_snaps, _ = self.snapshot_cache.all()
             results = await asyncio.gather(
                 *(self.probe_spec(st, connections=connections, session=session) for st in enabled_specs),
                 return_exceptions=False,
             )
+            merged_results = [
+                self._merge_transient_subscriptions(snap, prev_snaps.get(snap.station_id))
+                for snap in results
+            ]
             now_iso = self._current_time().isoformat()
-            self.snapshot_cache.put_many(results, updated_at=now_iso)
+            self.snapshot_cache.put_many(merged_results, updated_at=now_iso)
             self.snapshot_cache.prune([st.id for st in stations])
             self._last_refresh_all_monotonic = monotonic()
             return self.snapshot_cache.all()[0]
@@ -698,6 +732,7 @@ class QuotaWatchService:
             merged_results: list[QuotaSnapshot] = []
             for snap in results:
                 prev = cached.get(snap.station_id)
+                snap = self._merge_transient_subscriptions(snap, prev)
                 if not snap.logo_version:
                     preserved_ver = ""
                     preserved_err = ""

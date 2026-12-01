@@ -269,11 +269,12 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertIn("连贯的自然语言", request.system_prompt)
         self.assertIn(native_tool_name("image.generate"), request.system_prompt)
         self.assertIn("send_message_to_user", request.system_prompt)
+        self.assertIn("生成成功与已经发给对方是两个步骤", request.system_prompt)
         tool = request.func_tool.get_tool(native_tool_name("image.generate"))
-        self.assertIn("生成成功本身不代表已发送", tool.description)
-        self.assertIn("selfie", tool.parameters["properties"]["prompt"]["description"])
+        self.assertIn("从零生成", tool.description)
+        self.assertIn("规则见系统提示", tool.parameters["properties"]["prompt"]["description"])
         original = next(spec for spec in self.app.tools.external.catalog_for(self.context) if spec.action == "image.generate")
-        self.assertNotIn("生成成功本身不代表已发送", original.description)
+        self.assertNotEqual(original.description, tool.description)
         self.assertEqual(json.loads(original.parameters_json)["properties"]["prompt"], {"type": "string"})
         result = await self.call(event, request, "image.generate", {"prompt": "selfie，在书桌边穿着家居服"}, "selfie")
         self.result(result, "red")
@@ -650,7 +651,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
 
         event, request = self.prepare("native-edit-empty-artifact")
         tool = request.func_tool.get_tool(native_tool_name("image.edit"))
-        self.assertIn("省略此字段", tool.parameters["properties"]["artifact_id"]["description"])
+        self.assertIn("非产物编辑时省略", tool.parameters["properties"]["artifact_id"]["description"])
         arguments = {"prompt": "保留角色身份，背景改为蓝色", "artifact_id": "",
                      "reference_ids": ["saved-identity"], "reference_indices": [],
                      "reference_roles": ["identity"]}

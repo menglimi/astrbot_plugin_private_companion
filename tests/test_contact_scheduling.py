@@ -20,17 +20,20 @@ class ContactSchedulingTests(ContactScheduleFixture, unittest.IsolatedAsyncioTes
     async def test_offline_account_skips_planning_without_retiring_its_conversation(self):
         host, batch_id = await self.scheduled()
         app = host.application
+        schedule = app.contact_schedule
         connected = False
-        app.contact_schedule.bind_connection_gate(lambda _: connected)
-        row = app.contact_schedule._legacy_rows(0)[0]
+        schedule.bind_connection_gate(lambda _: connected)
+        row = schedule._legacy_rows(0)[0]
         self.assertEqual(row["batch_id"], batch_id)
-        with patch.object(app.contact_schedule, "_begin_tick", return_value=(self.clock.now(), (row,), 1, 1, 0)), \
-                patch.object(app.contact_schedule, "_plan_one", return_value=None) as plan:
-            await app.contact_schedule.advance_async()
+        phase = ("ready", (self.clock.now(), (row,), 1, 1, 0), ())
+        await self.until(lambda: not schedule._advancing)
+        with patch.object(schedule, "_begin_tick_offload", return_value=phase), \
+                patch.object(schedule, "_plan_one", return_value=None) as plan:
+            await schedule.advance_async()
             plan.assert_not_called()
             self.assertEqual(self.contacts(app), ())
             connected = True
-            await app.contact_schedule.advance_async()
+            await schedule.advance_async()
             plan.assert_called_once()
 
     async def test_synthetic_diagnostic_uses_ephemeral_event_and_keeps_real_persona_anchor(self):

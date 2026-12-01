@@ -50,11 +50,12 @@ class GameMemoryTests(HostFixture, unittest.IsolatedAsyncioTestCase):
                                  authorize=lambda _: asyncio.sleep(0, result=Outcome.success(True)))
         request = SimpleNamespace(func_tool=None, system_prompt="原人格")
         inject_core_reply_tools(event, request, application=app)
-        name = native_tool_name(game_provider.BLACKJACK_CREATE)
-        call = NativeCall(id="native-natural", function=NativeCall.FunctionBody(name=name, arguments='{"difficulty":"normal"}'))
+        name = native_tool_name("game.open")
+        call = NativeCall(id="native-natural", function=NativeCall.FunctionBody(
+            name=name, arguments='{"game_type":"blackjack","difficulty":"normal"}'))
         wrapper = SimpleNamespace(context=SimpleNamespace(event=event), messages=[Message(role="assistant", tool_calls=[call])])
         with patch.object(game_provider, "fresh_shoe", return_value=shoe_with_draws(["A", "K", "9", "8"])):
-            result = json.loads(await request.func_tool.get_tool(name).call(wrapper, difficulty="normal"))
+            result = json.loads(await request.func_tool.get_tool(name).call(wrapper, game_type="blackjack", difficulty="normal"))
         self.assertEqual(result["state"], "succeeded")
         self.assertEqual(app.memory.game.advance(context).unwrap()["saved"], 1)
         self.assertEqual(app.memory.game.advance(context).unwrap()["saved"], 0)
@@ -118,13 +119,18 @@ class GameMemoryTests(HostFixture, unittest.IsolatedAsyncioTestCase):
             authorize=lambda _: asyncio.sleep(0, result=check_context(context)))
         request = SimpleNamespace(func_tool=None, system_prompt=native_input.instruction)
         offered = inject_core_reply_tools(event, request, application=app)
-        self.assertEqual({item for item in offered if item.startswith("game.")},
-                         set(self.game_port.manifest()["package"]["capabilities"]))
-        name = native_tool_name(action)
-        call = NativeCall(id=identifier, function=NativeCall.FunctionBody(name=name, arguments=encode(arguments)))
+        self.assertIn("game.open", offered)
+        wire_action, wire_args = action, dict(arguments)
+        if action.startswith("game.") and action.endswith(".create"):
+            wire_action = "game.open"
+            wire_args = {"game_type": action.split(".")[1], **arguments}
+        else:
+            self.assertIn(action, offered)
+        name = native_tool_name(wire_action)
+        call = NativeCall(id=identifier, function=NativeCall.FunctionBody(name=name, arguments=encode(wire_args)))
         wrapper = SimpleNamespace(context=SimpleNamespace(event=event), messages=[Message(role="assistant", tool_calls=[call])])
         await observer.phase(prepared, "running")
-        result = json.loads(await request.func_tool.get_tool(name).call(wrapper, **arguments))
+        result = json.loads(await request.func_tool.get_tool(name).call(wrapper, **wire_args))
         self.assertEqual(result["state"], "succeeded", result)
         await observer.phase(prepared, "completed")
         row = app.tools.external._row(result["invocation_id"])

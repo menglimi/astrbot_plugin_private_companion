@@ -336,6 +336,7 @@ class ReactionLibrary:
         return accepted[0] if accepted else None
 
     async def _select(self, context, intent, validate, check, *, review_reply=False):
+        check(context)
         owner = self.service.ensure_reaction_catalog(context)
         settings, configuration_revision = self.service.reaction_settings(context)
         # Vector upkeep is scheduled from the retrieval path (V1 did the same at
@@ -347,6 +348,8 @@ class ReactionLibrary:
         cache_key = (self._cache_key(owner, intent, configuration_revision)
                      if settings.low_latency_enabled else None)
         result = self._cached_lookup(cache_key) if cache_key is not None else None
+        logger.debug("[CompanionV2][media-cache] media=reaction_lookup state=%s",
+                     "hit" if result is not None else "miss" if cache_key is not None else "disabled")
         if result is None:
             result = await self.service.search.search(owner, "reaction", intent, context=context,
                 limit=settings.candidate_limit, validate=validate,
@@ -371,7 +374,18 @@ class ReactionLibrary:
         candidates = self._ranked(result["items"], usage, affinity, now, self._duplicate_window())
         accepted = []
         for candidate in candidates[:max(1, min(MAX_REVIEW_ATTEMPTS, settings.candidate_limit))]:
-            item = self.store.get(owner, "reaction", candidate["id"])
+            try:
+                item = self.store.get(owner, "reaction", candidate["id"])
+            except TaskError as error:
+                if error.code != "semantic_item_missing":
+                    raise
+                self.lookups.pop(cache_key, None)
+                continue
+            if item["revision"] != candidate["revision"]:
+                self.lookups.pop(cache_key, None)
+                continue
+            if not validate(item, context):
+                continue
             review = await self._review(context, settings, candidate, item, intent, review_reply=review_reply)
             if review["state"] == "rejected":
                 continue

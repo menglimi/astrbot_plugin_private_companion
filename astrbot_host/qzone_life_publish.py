@@ -464,25 +464,29 @@ class QzoneLifePublisher:
     def _recent_diaries(session, context, at, journal_kind, *, limit=3):
         entries = []
         try:
+            from companion_v2.sources.dependencies import validation_batch
+
             owner = RoleOwnerRef(context.scope.installation_id, context.scope.bot_id,
                                  context.role_binding.role.subject_id)
             journal = session.application.role_journal
-            heads = journal.context_days(owner, context.scope, observed_at=at, limit=16)
-            for head in heads:
-                if head.key.kind is not journal_kind.DIARY:
-                    continue
-                try:
-                    entry = journal.get_for_audience(
-                        head.key, scope=context.scope,
-                        recipient=context.actor.subject, observed_at=at,
-                    )
-                except TaskError:
-                    continue
-                body = entry.draft.body.strip()
-                if body:
-                    entries.append({"local_date": head.key.local_date, "body": body})
-                    if len(entries) >= limit:
-                        break
+            runtime = getattr(session, "runtime", None) or getattr(journal, "runtime", None)
+            with validation_batch(runtime, at):
+                heads = journal.context_days(owner, context.scope, observed_at=at, limit=16)
+                for head in heads:
+                    if head.key.kind is not journal_kind.DIARY:
+                        continue
+                    try:
+                        entry = journal.get_for_audience(
+                            head.key, scope=context.scope,
+                            recipient=context.actor.subject, observed_at=at,
+                        )
+                    except TaskError:
+                        continue
+                    body = entry.draft.body.strip()
+                    if body:
+                        entries.append({"local_date": head.key.local_date, "body": body})
+                        if len(entries) >= limit:
+                            break
         except Exception:  # noqa: BLE001 - no diary is a valid drafting context
             return ()
         return tuple(entries)

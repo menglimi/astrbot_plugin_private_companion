@@ -392,10 +392,135 @@ def table_exists(runtime: object, table_name: str) -> bool:
     return False
 
 
+class _WriteTrackedCursor(sqlite3.Cursor):
+    def execute(self, sql: str, *args):
+        return self.connection._run_tracked(super().execute, sql, *args)
+
+    def executemany(self, sql: str, seq_of_parameters, /):
+        return self.connection._run_tracked(super().executemany, sql, seq_of_parameters)
+
+
+class _WriteTrackedConnection(sqlite3.Connection):
+    """SQLite writer connection that keeps statement caching enabled while tracking table writes.
+
+    SQLite invokes its authorizer callback only when preparing an uncached
+    statement.  Recording each statement's authorizer-verified target tables in
+    a bounded LRU map (4x larger than ``cached_statements``) lets cached hits
+    replay exact per-table write epochs in O(1) without disabling prepared
+    statement reuse.
+    """
+
+    _WRITE_PLAN_MAX_ENTRIES = 512
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._sql_write_plan: dict[str, tuple[tuple[str, ...], tuple[str, ...], bool] | None] = {}
+        self._auth_prepare_count = 0
+        self._prepare_writes: list[str] = []
+        self._prepare_schema_tables: list[str] = []
+        self._prepare_had_schema = False
+        self._tracking_enabled = False
+        self._write_epochs: dict[str, int] | None = None
+        self._on_schema_mutation = None
+
+    def attach_write_tracker(
+        self,
+        *,
+        epochs: dict[str, int],
+        on_schema_mutation,
+        write_actions: frozenset[int],
+        schema_actions: frozenset[int],
+    ) -> None:
+        self._write_epochs = epochs
+        self._on_schema_mutation = on_schema_mutation
+
+        def _authorizer(
+            action: int,
+            arg1: str | None,
+            _arg2: str | None,
+            _db: str | None,
+            _src: str | None,
+        ) -> int:
+            self._auth_prepare_count += 1
+            if action in write_actions:
+                if arg1:
+                    table = arg1.lower()
+                    self._prepare_writes.append(table)
+                    if self._tracking_enabled:
+                        epochs[table] = epochs.get(table, 0) + 1
+            elif action in schema_actions:
+                self._prepare_had_schema = True
+                if arg1:
+                    table = arg1.lower()
+                    self._prepare_schema_tables.append(table)
+                if self._tracking_enabled:
+                    on_schema_mutation()
+                    if arg1:
+                        table = arg1.lower()
+                        epochs[table] = epochs.get(table, 0) + 1
+            return sqlite3.SQLITE_OK
+
+        self.set_authorizer(_authorizer)
+
+    def enable_write_tracking(self) -> None:
+        self._tracking_enabled = True
+
+    def _run_tracked(self, runner, sql: str, *args):
+        auth_before = self._auth_prepare_count
+        self._prepare_writes.clear()
+        self._prepare_schema_tables.clear()
+        self._prepare_had_schema = False
+        try:
+            return runner(sql, *args)
+        finally:
+            plan_map = self._sql_write_plan
+            if self._auth_prepare_count != auth_before:
+                if self._prepare_writes or self._prepare_schema_tables or self._prepare_had_schema:
+                    plan: tuple[tuple[str, ...], tuple[str, ...], bool] | None = (
+                        tuple(self._prepare_writes),
+                        tuple(self._prepare_schema_tables),
+                        self._prepare_had_schema,
+                    )
+                else:
+                    plan = None
+                if sql in plan_map:
+                    del plan_map[sql]
+                elif len(plan_map) >= self._WRITE_PLAN_MAX_ENTRIES:
+                    del plan_map[next(iter(plan_map))]
+                plan_map[sql] = plan
+            elif self._tracking_enabled:
+                plan = plan_map.get(sql)
+                if len(plan_map) > StorageRuntime.WRITER_CACHED_STATEMENTS and sql in plan_map:
+                    plan_map[sql] = plan_map.pop(sql)
+                if plan is not None and self._write_epochs is not None:
+                    writes, schema_tables, had_schema = plan
+                    epochs = self._write_epochs
+                    for table in writes:
+                        epochs[table] = epochs.get(table, 0) + 1
+                    if had_schema:
+                        if self._on_schema_mutation is not None:
+                            self._on_schema_mutation()
+                        for table in schema_tables:
+                            epochs[table] = epochs.get(table, 0) + 1
+
+    def cursor(self, factory=None):
+        if factory is None:
+            return super().cursor(_WriteTrackedCursor)
+        return super().cursor(factory)
+
+    def execute(self, sql: str, *args):
+        return self.cursor().execute(sql, *args)
+
+    def executemany(self, sql: str, seq_of_parameters, /):
+        return self.cursor().executemany(sql, seq_of_parameters)
+
+
 class StorageRuntime:
     """Own the V2 database connection; repositories never open their own connection."""
 
     DATABASE_FILENAME = "companion-v2.sqlite3"
+    WRITER_CACHED_STATEMENTS = 128
+    _CONFIGURATION_WAL_TRUNCATE_MIN_BYTES = 256 * 1024
     SLOW_OPERATION_SECONDS = 2.0
     SLOW_TRANSACTION_BODY_WARNING_SECONDS = 5.0
     # Same window as the two rate-limited diagnostics this repository already
@@ -428,6 +553,12 @@ class StorageRuntime:
         ),
         (
             "execution_tasks",
+            "idx_execution_tasks_kind_state_created",
+            "CREATE INDEX IF NOT EXISTS idx_execution_tasks_kind_state_created "
+            "ON execution_tasks(kind, state, created_at DESC, task_id DESC)",
+        ),
+        (
+            "execution_tasks",
             "idx_execution_qzone_image_recent",
             "CREATE INDEX IF NOT EXISTS idx_execution_qzone_image_recent "
             "ON execution_tasks(created_at DESC, task_id DESC) "
@@ -451,17 +582,6 @@ class StorageRuntime:
             "idx_core_reply_role_watermark",
             "CREATE INDEX IF NOT EXISTS idx_core_reply_role_watermark "
             "ON astrbot_core_reply_observations(role_key, received_at, revision, observed_at)",
-        ),
-        (
-            "astrbot_core_reply_observations",
-            "idx_core_reply_scope_lookup",
-            "CREATE INDEX IF NOT EXISTS idx_core_reply_scope_lookup "
-            "ON astrbot_core_reply_observations("
-            "role_key, scope_kind, "
-            "json_extract(context_json, '$.role_binding.scope.native_scope_id'), "
-            "json_extract(context_json, '$.role_binding.scope.session_id'), "
-            "json_extract(context_json, '$.role_binding.scope.conversation_id'), "
-            "received_at DESC, turn_id DESC)",
         ),
     )
 
@@ -589,7 +709,10 @@ class StorageRuntime:
         }
 
     def _install_write_tracker(self, connection: sqlite3.Connection) -> None:
-        """Track per-table in-process writes on the writer connection with ~1-2us overhead."""
+        """Enable per-table in-process write tracking on the writer connection."""
+        if isinstance(connection, _WriteTrackedConnection):
+            connection.enable_write_tracking()
+            return
         write_actions = self._TABLE_WRITE_ACTIONS
         schema_actions = self._SCHEMA_MUTATION_ACTIONS
         epochs = self._table_write_epochs
@@ -607,6 +730,19 @@ class StorageRuntime:
             return sqlite3.SQLITE_OK
 
         connection.set_authorizer(_authorizer)
+
+    def _bump_schema_mutation_epoch(self) -> None:
+        self._schema_mutation_epoch += 1
+
+    def _wal_truncate_threshold(self) -> int:
+        limit = int(self._tuning_profile.journal_size_limit)
+        if not self._configuration_only:
+            return limit
+        try:
+            db_bytes = self._database_path.stat().st_size if self._database_path.is_file() else 0
+        except OSError:
+            db_bytes = 0
+        return min(limit, max(db_bytes, self._CONFIGURATION_WAL_TRUNCATE_MIN_BYTES))
 
     def table_write_epoch_snapshot(self, groups: tuple[frozenset[str], ...]) -> tuple[int, ...]:
         """Return per-group write counters plus the schema-mutation counter.
@@ -947,7 +1083,8 @@ class StorageRuntime:
                 reader.close()
             if self._connection is not None:
                 self._run_pragma_optimize(self._connection)
-                if self._wal_file_size() > self._tuning_profile.journal_size_limit:
+                wal_size = self._wal_file_size()
+                if (self._configuration_only and wal_size > 0) or wal_size > self._wal_truncate_threshold():
                     self._truncate_wal_best_effort(self._connection)
                 self._connection.close()
                 self._connection = None
@@ -983,20 +1120,20 @@ class StorageRuntime:
             checkpoint.execute(f"PRAGMA synchronous = {self._tuning_profile.effective_synchronous()}")
             checkpoint.execute("PRAGMA busy_timeout = 200")
             checkpoint.execute(f"PRAGMA journal_size_limit = {int(self._tuning_profile.journal_size_limit)}")
+            if (time.monotonic() - self._last_optimize_at) >= self.OPTIMIZE_INTERVAL_SECONDS:
+                self._run_pragma_optimize(checkpoint)
             row = checkpoint.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
             result = tuple(int(value) for value in row)
             if (
                 result[0] == 0
                 and result[2] == result[1]
-                and self._wal_file_size() > self._tuning_profile.journal_size_limit
+                and self._wal_file_size() > self._wal_truncate_threshold()
                 and self._active_readers == 0
             ):
                 truncated = self._truncate_wal_best_effort(checkpoint)
                 if truncated is not None:
                     result = truncated
                     mode_used = "TRUNCATE"
-            if (time.monotonic() - self._last_optimize_at) >= self.OPTIMIZE_INTERVAL_SECONDS:
-                self._run_pragma_optimize(checkpoint)
             return result
         finally:
             if checkpoint is not None:
@@ -1303,7 +1440,14 @@ class StorageRuntime:
                 timeout=5.0,
                 isolation_level=None,
                 check_same_thread=False,
-                cached_statements=0,
+                cached_statements=self.WRITER_CACHED_STATEMENTS,
+                factory=_WriteTrackedConnection,
+            )
+            connection.attach_write_tracker(
+                epochs=self._table_write_epochs,
+                on_schema_mutation=self._bump_schema_mutation_epoch,
+                write_actions=self._TABLE_WRITE_ACTIONS,
+                schema_actions=self._SCHEMA_MUTATION_ACTIONS,
             )
             connection.row_factory = sqlite3.Row
             if is_new_db:
@@ -1354,6 +1498,10 @@ class StorageRuntime:
                 # the sole connection so mmap covers all hot pages immediately.
                 wal_threshold = min(self._STARTUP_WAL_TRUNCATE_MIN_BYTES, self._tuning_profile.journal_size_limit)
                 if self._schema_indexes_changed or self._wal_file_size() > wal_threshold:
+                    self._truncate_wal_best_effort(connection)
+            else:
+                self._last_optimize_at = time.monotonic()
+                if self._wal_file_size() > self._wal_truncate_threshold():
                     self._truncate_wal_best_effort(connection)
             self._install_write_tracker(connection)
             self._initial_data_version = int(connection.execute("PRAGMA data_version").fetchone()[0])
@@ -2326,6 +2474,12 @@ class StorageRuntime:
         if "astrbot_core_reply_observations" in tables:
             from .core_reply_telemetry_schema import ensure_core_reply_telemetry_migrations
             if ensure_core_reply_telemetry_migrations(connection):
+                changed = True
+        if "conversation_contexts" in tables:
+            from .native_dedup import drop_dead_native_indexes, ensure_dedup_tables
+            if ensure_dedup_tables(connection):
+                changed = True
+            if drop_dead_native_indexes(connection):
                 changed = True
         return changed
 

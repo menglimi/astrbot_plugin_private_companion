@@ -4,6 +4,34 @@ window.CompanionNativePerceptionPage = (() => {
   const product = window.CompanionProduct;
   const prefix = "/astrbot_plugin_private_companion/";
   const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]));
+  function formatLocalTimestamp(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    if (!/T\d{2}:\d{2}|(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) return raw;
+    const date = new Date(raw);
+    if (Number.isNaN(date.getTime())) return raw;
+    const tz = status?.model?.settings?.calendar_timezone
+      || status?.environment?.settings?.planning_timezone
+      || "";
+    try {
+      const opts = {
+        year:"numeric", month:"2-digit", day:"2-digit",
+        hour:"2-digit", minute:"2-digit", hourCycle:"h23",
+      };
+      if (tz) opts.timeZone = tz;
+      const parts = Object.fromEntries(new Intl.DateTimeFormat("zh-CN", opts)
+        .formatToParts(date).filter(part => part.type !== "literal").map(part => [part.type, part.value]));
+      if (parts.year && parts.month && parts.day && parts.hour && parts.minute) {
+        return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+      }
+    } catch (_) {}
+    const pad = n => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+  const timestampMarkup = value => {
+    const raw = String(value || "").trim();
+    return raw ? `<time title="${esc(raw)}">${esc(formatLocalTimestamp(raw))}</time>` : "";
+  };
   const errors = {
     configuration_revision_conflict:"配置已变化，草稿仍在。刷新后核对，再采用最新版本保存。",
     idempotency_key_conflict:"原请求与当前内容不一致，请刷新后核对。",
@@ -83,6 +111,7 @@ window.CompanionNativePerceptionPage = (() => {
   let generation = 0, abort = null;
   let refreshTimer = null;
   const subscribers = new Set();
+  const expandedFeedItems = new Set();
   const formatClock = (date = new Date()) => `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(date.getSeconds()).padStart(2, "0")}`;
   const createOperationKey = () => (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
     ? crypto.randomUUID()
@@ -96,10 +125,11 @@ window.CompanionNativePerceptionPage = (() => {
   function selectedWindowRole() {
     const selected=product.selection?.(),target=product.target?.();
     if(!selected?.target_id||target?.scope_kind!=="private"||target.target_id!==selected.target_id
-      ||target.bot_id!==selected.bot_id)return null;
+      ||target.bot_id!==selected.bot_id||target.participant_id==="*")return null;
     const role=product.windowRole?.();
     return role?.role_id===selected.role_id?role:null;
   }
+  const selectedLayer = () => (selectedWindowRole() ? "window" : "role");
   function rememberState() {
     if (status) stateByScope.set(cacheKey(), {status, drafts});
   }
@@ -122,7 +152,10 @@ window.CompanionNativePerceptionPage = (() => {
        「未连接」——一个只在几百毫秒窗口里出现的假故障。 */
       const bridge = window.CompanionProduct.bridgeNow() || await window.CompanionProduct.bridgeFor();
       const suffix = arguments.length > 2 ? arguments[2] : (method === "GET" ? "" : "/configure");
-      const call = method === "GET" ? bridge.apiGet(path + suffix) : bridge.apiPost(path + suffix, body);
+      const query = arguments.length > 3 ? arguments[3] : undefined;
+      const call = method === "GET"
+        ? (query ? bridge.apiGet(path + suffix, query) : bridge.apiGet(path + suffix))
+        : bridge.apiPost(path + suffix, body);
       const response = await Promise.race([call, new Promise((_, reject) => {
         timer = setTimeout(() => reject(error("bridge_timeout")), 15000);
       })]);
@@ -234,18 +267,67 @@ window.CompanionNativePerceptionPage = (() => {
     rememberState();
     publishStatus();
   }
+  function modelProvenanceMeta(name) {
+    const model = status?.model || {};
+    const scopeLayer = model.configuration_layer || model.scope || selectedLayer();
+    const prov = model.provenance?.[name] || {};
+    const overridden = scopeLayer === "window" && prov.explicit === true && prov.layer === "window";
+    const inherited = scopeLayer === "window" && prov.explicit === false && prov.layer === "role";
+    const shadowed = scopeLayer === "role" && Array.isArray(model.shadowed_window_fields)
+      && model.shadowed_window_fields.includes(name);
+    const badge = overridden
+      ? '<span class="native-prov-badge is-override" data-native-provenance="override">本会话覆盖</span>'
+      : inherited
+        ? '<span class="native-prov-badge is-inherit" data-native-provenance="role">跟随角色</span>'
+        : shadowed
+          ? '<span class="native-prov-badge is-shadowed" data-native-provenance="shadowed" title="已有私聊会话单独覆盖此项">已被会话覆盖</span>'
+          : "";
+    const resetBtn = overridden
+      ? `<button type="button" class="native-reset-btn" data-native-reset-field="${esc(name)}" ${busy ? "disabled" : ""}>恢复跟随角色</button>`
+      : "";
+    return {overridden, badge, resetBtn};
+  }
+  function modelLayerBanner(section) {
+    const model = status?.model || {};
+    const scopeLayer = model.configuration_layer || model.scope || selectedLayer();
+    const sectionNames = new Set((section === "calendar"
+      ? fields.model.slice(0, calendarFieldCount) : fields.model.slice(calendarFieldCount)).map(([n]) => n));
+    if (scopeLayer === "role") {
+      const shadowed = (Array.isArray(model.shadowed_window_fields) ? model.shadowed_window_fields : [])
+        .filter(n => sectionNames.has(n));
+      if (!shadowed.length) return "";
+      const windows = Array.isArray(model.shadowed_windows) ? model.shadowed_windows : [];
+      const canResetCurrent = windows.some(item => item && item.is_current_window);
+      return `<div class="native-layer-banner is-shadowed" role="status" data-native-layer-banner="shadowed">`
+        + `<span>当前分组有 ${shadowed.length} 项被具体会话单独覆盖，这些会话会优先使用会话覆盖值。</span>`
+        + (canResetCurrent
+          ? `<button class="button small" type="button" data-native-action="reset-window" ${busy ? "disabled" : ""}>清除当前会话覆盖</button>`
+          : "")
+        + `</div>`;
+    }
+    const overrides = (Array.isArray(model.window_override_fields) ? model.window_override_fields : [])
+      .filter(n => sectionNames.has(n));
+    if (!overrides.length) return "";
+    return `<div class="native-layer-banner is-window" role="status" data-native-layer-banner="window">`
+      + `<span>当前会话已单独覆盖 ${overrides.length} 项设置，其余项跟随角色通用默认。</span>`
+      + `<button class="button small" type="button" data-native-action="reset-window" ${busy ? "disabled" : ""}>全部恢复跟随角色</button>`
+      + `</div>`;
+  }
   function field(section, spec, draft) {
     const [name, label, type, hint, options] = spec, value = draft.values[name];
     const id = "native-" + section + "-" + name.replaceAll(".", "-");
     const common = `id="${id}" data-native-field="${esc(name)}"`;
-    if (type === "bool") return `<div class="perception-setting perception-setting-toggle"><span><strong>${label}</strong>${hint ? `<small>${hint}</small>` : ""}</span><label class="model-switch"><input ${common} type="checkbox" ${value ? "checked" : ""}><i></i></label></div>`;
-    if (type === "select") return `<label class="perception-setting" for="${id}"><strong>${label}</strong><select ${common}>${(options || []).map(([option, text]) => `<option value="${esc(option)}" ${value === option ? "selected" : ""}>${esc(text)}</option>`).join("")}</select>${hint ? `<small>${hint}</small>` : ""}</label>`;
+    const meta = section === "model" ? modelProvenanceMeta(name) : {overridden:false, badge:"", resetBtn:""};
+    const overClass = meta.overridden ? " is-window-override" : "";
+    const titleRow = `<span class="native-setting-head"><strong>${label}</strong>${meta.badge}${meta.resetBtn}</span>`;
+    if (type === "bool") return `<div class="perception-setting perception-setting-toggle${overClass}"><span>${titleRow}${hint ? `<small>${hint}</small>` : ""}</span><label class="model-switch"><input ${common} type="checkbox" ${value ? "checked" : ""}><i></i></label></div>`;
+    if (type === "select") return `<label class="perception-setting${overClass}" for="${id}">${titleRow}<select ${common}>${(options || []).map(([option, text]) => `<option value="${esc(option)}" ${value === option ? "selected" : ""}>${esc(text)}</option>`).join("")}</select>${hint ? `<small>${hint}</small>` : ""}</label>`;
     const control = type === "textarea"
       ? `<textarea ${common} rows="3" spellcheck="false">${esc(value)}</textarea>`
       /* 只有纬度经度容忍小数；其余整数字段必须 step=1，
          否则浏览器会放过 12.5 这类值，到后端才被拒。 */
       : `<input ${common} type="${type === "number" ? "number" : "text"}" value="${esc(value)}" ${type === "number" ? `step="${name.startsWith("location_") ? "any" : "1"}"` : 'autocomplete="off"'}>`;
-    return `<label class="perception-setting" for="${id}"><strong>${label}</strong>${control}${hint ? `<small>${hint}</small>` : ""}</label>`;
+    return `<label class="perception-setting${overClass}" for="${id}">${titleRow}${control}${hint ? `<small>${hint}</small>` : ""}</label>`;
   }
   function context(section) {
     if (section === "environment") {
@@ -262,7 +344,7 @@ window.CompanionNativePerceptionPage = (() => {
     const networkStatus = diagnostic.network_status || (failure.code ? "failed"
       : diagnostic.last_checked_at ? "succeeded" : assembled ? "not_checked" : "not_configured");
     const checkText = networkStatus === "succeeded"
-      ? `网络检查通过 · ${esc(diagnostic.last_checked_at || "")} · ${Number(diagnostic.item_count) || 0} 条`
+      ? `网络检查通过${diagnostic.last_checked_at ? ` · ${timestampMarkup(diagnostic.last_checked_at)}` : ""} · ${Number(diagnostic.item_count) || 0} 条`
       : networkStatus === "failed" ? `最近尝试失败${diagnostic.last_attempt_at ? ` · ${esc(diagnostic.last_attempt_at)}` : ""}`
       : networkStatus === "not_configured" ? "网络状态：未配置资讯源" : "后台维护：等待首次同步 · 网络状态：尚未检查";
     const successText = networkStatus === "failed" && diagnostic.last_checked_at
@@ -275,10 +357,38 @@ window.CompanionNativePerceptionPage = (() => {
     const label = news?.source?.label || "外部资讯源";
     const isDaily = /AI\s*(早报|日报)|橘鸦/i.test(label);
     const last = diagnostic.last_success_at || diagnostic.last_checked_at || "";
-    const lastText = last ? `最近同步 ${esc(last)}` : "等待后台首次同步";
-    const itemMarkup = items.length ? `<ol class="native-news-feed-list">${items.map(item => {
-      const published = typeof item.published_at === "string" ? item.published_at.slice(0, 16).replace("T", " ") : "日期待核对";
-      return `<li><a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer"><strong>${esc(item.title || "未命名资讯")}</strong><span>${esc(item.source || label)} · ${esc(published)}</span><p>${esc(item.summary || "暂无摘要")}</p></a></li>`;
+    const lastText = last ? `最近同步 ${timestampMarkup(last)}` : "等待后台首次同步";
+    const itemMarkup = items.length ? `<ol class="native-news-feed-list">${items.map((item, idx) => {
+      const publishedRaw = typeof item.published_at === "string" ? item.published_at.trim() : "";
+      const publishedHtml = publishedRaw
+        ? (/T\d{2}:\d{2}|(?:Z|[+-]\d{2}:?\d{2})$/i.test(publishedRaw)
+            ? timestampMarkup(publishedRaw)
+            : esc(publishedRaw.slice(0, 16).replace("T", " ")))
+        : "日期待核对";
+      const safeUrl = typeof item.url === "string" && /^https?:\/\//i.test(item.url.trim()) ? item.url.trim() : "";
+      const summary = String(item.summary || "").trim();
+      const fullText = String(item.full_text || item.body || "").trim();
+      const hasRicherFull = Boolean(fullText && (fullText.length > summary.length || fullText.includes("\n")));
+      const canExpand = hasRicherFull || summary.length > 90;
+      const key = String(item.url || `${item.title || "item"}:${idx}`);
+      const expanded = canExpand && expandedFeedItems.has(key);
+      const titleInner = `<strong>${esc(item.title || "未命名资讯")}</strong>`;
+      const titleHtml = safeUrl
+        ? `<a class="native-news-feed-title" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${titleInner}</a>`
+        : `<div class="native-news-feed-title">${titleInner}</div>`;
+      const bodyHtml = expanded
+        ? `<div class="native-news-feed-full">${esc(hasRicherFull ? fullText : summary)}</div>`
+        : `<p class="native-news-feed-summary">${esc(summary || "暂无摘要")}</p>`;
+      const actionBits = [];
+      if (canExpand) {
+        actionBits.push(`<button type="button" class="native-news-feed-toggle" data-native-feed-toggle="${esc(key)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起 ▴" : "展开全文 ▾"}</button>`);
+      }
+      if (safeUrl) {
+        const extLabel = !hasRicherFull && /(\.\.\.|…)$/.test(summary) ? "查看原文 ↗" : "原文链接 ↗";
+        actionBits.push(`<a class="native-news-feed-ext" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${extLabel}</a>`);
+      }
+      const actionsHtml = actionBits.length ? `<div class="native-news-feed-actions">${actionBits.join("")}</div>` : "";
+      return `<li class="native-news-feed-item${expanded ? " is-expanded" : ""}"><div class="native-news-feed-item-head">${titleHtml}<span class="native-news-feed-meta">${esc(item.source || label)} · ${publishedHtml}</span></div>${bodyHtml}${actionsHtml}</li>`;
     }).join("")}</ol>` : `<p class="memory-notice native-news-feed-empty">${diagnostic.network_status === "failed" ? "最近同步失败；后台会按间隔自动重试。" : "后台正在维护来源，首次同步完成后会在这里显示。"}</p>`;
     return `<section class="native-news-feed" aria-label="已获取资讯"><header><div><span class="perception-section-index">PERSISTED FEED</span><h4>${isDaily ? "AI 日报" : "已获取资讯"}</h4><p>${esc(label)} · ${lastText} · 已保留 ${items.length} 条</p></div><span class="native-news-feed-state">后台自动维护</span></header>${itemMarkup}</section>`;
   }
@@ -320,10 +430,10 @@ window.CompanionNativePerceptionPage = (() => {
     const title=section==="calendar"?"日期与历法":({model:"来源标识与表达偏好"})[section];
     const formMarkup=`<form class="perception-settings-form native-perception-form" data-native-section="${sourceSection}">
       <div class="perception-settings-heading"><div><h4>${title}</h4></div>
-      <button class="button small" type="submit" ${busy ? "disabled" : ""}>${pending ? "核对原保存" : "保存设置"}</button></div>
+        <div class="perception-settings-heading-actions">${refreshButton("刷新")}${draft.stale ? `<button class="button small" type="button" data-native-action="rebase" data-native-section="${sourceSection}" ${busy ? "disabled" : ""}>采用最新版本</button>` : ""}<button class="button primary small" type="submit" ${busy ? "disabled" : ""}>${pending ? "核对原保存" : "保存设置"}</button></div></div>
+      ${sourceSection === "model" ? modelLayerBanner(section) : ""}
       <fieldset class="perception-settings-grid native-perception-fieldset" ${pending || busy ? "disabled" : ""}>${specs.map(spec => field(sourceSection, spec, draft)).join("")}</fieldset>
       <p class="perception-save-status ${draft.stale ? "native-perception-warning" : ""}" role="status" aria-live="polite">${esc(message)}</p>
-      <div class="native-perception-actions">${refreshButton("刷新")}${draft.stale ? `<button class="button small" type="button" data-native-action="rebase" data-native-section="${sourceSection}" ${busy ? "disabled" : ""}>采用最新版本</button>` : ""}</div>
     </form>`;
     node.innerHTML = `${context(section)}<details class="perception-settings-disclosure" open><summary><span>${title}</span></summary>${formMarkup}</details>`;
   }
@@ -350,7 +460,8 @@ window.CompanionNativePerceptionPage = (() => {
     }
     if (manual || !status) render();
     try {
-      const next = await api("GET");
+      const layer = selectedLayer();
+      const next = await api("GET", null, "", layer === "window" ? {layer: "window"} : undefined);
       if (active(ticket)) {
         merge(next);
         notices.load = "";
@@ -424,7 +535,11 @@ window.CompanionNativePerceptionPage = (() => {
     refreshing = false;
     busy = true; notices[section] = "正在保存…"; render();
     try {
-      const response = await api("POST", {section, command:draft.pending});
+      const layer = selectedLayer();
+      const payload = section === "model" && layer === "window"
+        ? {section, layer: "window", command:draft.pending}
+        : {section, command:draft.pending};
+      const response = await api("POST", payload);
       if (!active(ticket)) return;
       if (!response.status || !checked(response.status)) throw error("invalid_response");
       merge(response.status, section);
@@ -439,6 +554,30 @@ window.CompanionNativePerceptionPage = (() => {
         if (failure.code === "configuration_revision_conflict") draft.stale = true;
       }
       notices[section] = errors[failure.code || failure.message] || "保存未完成，请核对原请求。";
+    } finally { if (active(ticket)) { busy = false; render(); } }
+  }
+  async function resetWindow(fieldNames = null) {
+    if (!path || !status || busy) return;
+    const ticket = ++generation;
+    busy = true;
+    notices.model = fieldNames ? "正在恢复跟随角色默认…" : "正在清除当前会话覆盖…";
+    render();
+    try {
+      const body = {
+        operation_key: createOperationKey(),
+        ...(Array.isArray(fieldNames) && fieldNames.length ? {fields: fieldNames} : {}),
+        layer: selectedLayer(),
+      };
+      const response = await api("POST", body, "/reset-window");
+      if (!active(ticket)) return;
+      if (!response.status || !checked(response.status)) throw error("invalid_response");
+      merge(response.status, "model");
+      const count = Array.isArray(response.result?.reset_fields) ? response.result.reset_fields.length : 0;
+      notices.model = fieldNames && fieldNames.length === 1
+        ? "已恢复跟随角色默认。"
+        : count ? `已清除 ${count} 项会话覆盖并恢复跟随角色默认。` : "当前会话已与角色通用默认一致。";
+    } catch (failure) {
+      if (active(ticket)) notices.model = errors[failure.code || failure.message] || "恢复跟随角色失败，请刷新核对。";
     } finally { if (active(ticket)) { busy = false; render(); } }
   }
   async function diagnose() {
@@ -495,9 +634,21 @@ window.CompanionNativePerceptionPage = (() => {
       }, {signal:abort.signal});
       node.addEventListener("submit", event => { event.preventDefault(); save(section); }, {signal:abort.signal});
       node.addEventListener("click", event => {
+        const resetField = event.target.closest("[data-native-reset-field]")?.dataset.nativeResetField;
+        if (resetField && section === "model") { event.preventDefault(); resetWindow([resetField]); return; }
+        const feedToggleKey = event.target?.closest?.("[data-native-feed-toggle]")?.dataset?.nativeFeedToggle || "";
+        if (feedToggleKey && section === "news") {
+          if (expandedFeedItems.has(feedToggleKey)) expandedFeedItems.delete(feedToggleKey);
+          else expandedFeedItems.add(feedToggleKey);
+          renderSection("news");
+          const safeKey = feedToggleKey.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+          node.querySelector?.(`[data-native-feed-toggle="${safeKey}"]`)?.focus?.({preventScroll:true});
+          return;
+        }
         const action = event.target.closest("[data-native-action]")?.dataset.nativeAction;
         if (action === "refresh") load({manual: true});
         if (action === "rebase") rebase(section);
+        if (action === "reset-window" && section === "model") resetWindow(null);
         if (action === "diagnose" && section === "news") diagnose();
       }, {signal:abort.signal});
     }
@@ -529,6 +680,7 @@ window.CompanionNativePerceptionPage = (() => {
       refreshTimer = null;
     }
     nodes = null; path = ""; scope = ""; status = null; drafts = {}; notices = {}; busy = false; loading = false; refreshing = false; refreshedAt = "";
+    expandedFeedItems.clear();
     publishStatus();
   }
   /* 页面级未保存守卫（page-guards.js）用：只要有一段还有改过但没提交的字段就算脏。

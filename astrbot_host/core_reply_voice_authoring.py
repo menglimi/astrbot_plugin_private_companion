@@ -100,7 +100,9 @@ async def _repair(event, runner, response, *, segmented=True):
     policy = core["prepared"]["voice_reply_policy"]
     note = core["_voice_authoring_repair"] = {"state": "started", "spoken_spans": 0}
     core["_voice_authoring_attempted_response"] = response
-    draft = response.completion_text
+    raw_draft = getattr(response, "completion_text", "") or ""
+    singsing = bool(core["prepared"].get("voice_singsing_enabled"))
+    draft, _ = separate_spoken(raw_draft, policy, singsing=singsing)
     # Native send tools deliver their own MessageChain directly, bypassing
     # event.send's text splitter. Keep that completed tool message together.
     parts = _reply_parts(core if segmented else {}, draft)

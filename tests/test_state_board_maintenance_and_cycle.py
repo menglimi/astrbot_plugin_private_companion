@@ -104,13 +104,16 @@ class StateBoardAndOffloadTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["state"], "succeeded", second)
 
         envelope = self.called[-1].original
-        self.assertIn(PHASE_HINTS["follicular"], envelope.instruction)
+        # KV-8: volatile per-round phase hints stay out of system instruction and live in user JSON/guidance.
+        self.assertIn(PHASE_HINTS["follicular"], envelope.user_instruction)
         for other_phase, text in PHASE_HINTS.items():
+            self.assertNotIn(text, envelope.instruction, f"volatile phase hint {other_phase} must stay out of system")
             if other_phase != "follicular":
-                self.assertNotIn(text, envelope.instruction, f"unexpected hint for {other_phase}")
+                self.assertNotIn(text, envelope.user_instruction, f"unexpected hint for {other_phase}")
 
         basis = json.loads(next(m.payload for m in envelope.context.materials if m.purpose == "maintenance_basis"))
         self.assertEqual(basis["cycle_timeline"]["phase"], "follicular")
+        self.assertEqual(basis["cycle_phase_hint"], PHASE_HINTS["follicular"])
         self.assertIn("phase_expression", basis["cycle_timeline"])
         self.assertNotIn("phase_expression", basis["previous_simulation"]["cycle_timeline"])
         self.assertEqual(basis["settings"]["cycle_expression_prompt"], "保持安静陪伴")

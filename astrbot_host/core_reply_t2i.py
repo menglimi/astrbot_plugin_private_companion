@@ -22,6 +22,142 @@ _SEGMENTED_MARKED = "_companion_v2_segmented"
 _PRESENTED_MARKED = "_companion_v2_text_presented"
 
 
+def _longest_backtick_run(text: str) -> int:
+    best = 0
+    current = 0
+    for ch in text:
+        if ch == "`":
+            current += 1
+            if current > best:
+                best = current
+        else:
+            current = 0
+    return best
+
+
+def _sanitize_inline_code_spans(segment: str) -> str:
+    """Protect inline Markdown code spans ending in ``\\`` before a closing backtick.
+
+    Some t2i Markdown renderers treat ``\\``` at the end of an inline code span
+    (e.g. Windows directory paths such as `` `media\\images\\` ``) as an escaped
+    backtick, flipping code-span parity for the rest of the paragraph and causing
+    angle-bracket placeholders like ``<sha256>`` to be stripped as HTML tags.
+    Wrapping such spans with padded multi-backtick delimiters (`` `` path\\ `` ``)
+    separates the trailing backslash from the closing backticks while preserving
+    exact CommonMark rendering.
+    """
+    if "`" not in segment or "\\" not in segment:
+        return segment
+    out: list[str] = []
+    length = len(segment)
+    i = 0
+    while i < length:
+        if segment[i] != "`":
+            out.append(segment[i])
+            i += 1
+            continue
+        # Count consecutive backslashes immediately preceding the opening tick.
+        bs = 0
+        k = i - 1
+        while k >= 0 and segment[k] == "\\":
+            bs += 1
+            k -= 1
+        j = i
+        while j < length and segment[j] == "`":
+            j += 1
+        run_len = j - i
+        if bs % 2 == 1:
+            out.append(segment[i:j])
+            i = j
+            continue
+        # Find the matching closing run of exact length `run_len` within the paragraph.
+        scan = j
+        close_start = -1
+        close_end = -1
+        while scan < length:
+            if segment[scan] == "\n":
+                nxt = scan + 1
+                if nxt < length and segment[nxt] == "\r":
+                    nxt += 1
+                if nxt < length and segment[nxt] == "\n":
+                    break
+                scan += 1
+                continue
+            if segment[scan] == "`":
+                end = scan
+                while end < length and segment[end] == "`":
+                    end += 1
+                if end - scan == run_len:
+                    close_start = scan
+                    close_end = end
+                    break
+                scan = end
+                continue
+            scan += 1
+        if close_start < 0:
+            out.append(segment[i:j])
+            i = j
+            continue
+        inner = segment[j:close_start]
+        if inner.endswith("\\"):
+            delim_len = max(2, run_len, _longest_backtick_run(inner) + 1)
+            delim = "`" * delim_len
+            out.append(f"{delim} {inner} {delim}")
+        else:
+            out.append(segment[i:close_end])
+        i = close_end
+    return "".join(out)
+
+
+def sanitize_markdown_for_t2i(text: str) -> str:
+    """Safely normalize Windows-path inline code spans before Markdown t2i rendering.
+
+    Fenced code blocks (`` ``` `` / ``~~~``) are left untouched; outside fences,
+    inline code spans ending with a trailing backslash immediately before their
+    closing backtick are padded inside multi-backtick delimiters.
+    """
+    if not isinstance(text, str) or "`" not in text or "\\" not in text:
+        return text
+    lines = text.splitlines(keepends=True)
+    result: list[str] = []
+    plain_buf: list[str] = []
+    fence_char = ""
+    fence_len = 0
+
+    def flush_plain() -> None:
+        if plain_buf:
+            result.append(_sanitize_inline_code_spans("".join(plain_buf)))
+            plain_buf.clear()
+
+    for line in lines:
+        stripped_eol = line.rstrip("\r\n")
+        leading = len(stripped_eol) - len(stripped_eol.lstrip(" "))
+        rest = stripped_eol[leading:] if leading <= 3 else ""
+        if not fence_char:
+            if rest.startswith("```") or rest.startswith("~~~"):
+                ch = rest[0]
+                count = 0
+                while count < len(rest) and rest[count] == ch:
+                    count += 1
+                # CommonMark: info string on backtick fences may not contain backticks.
+                if count >= 3 and (ch != "`" or "`" not in rest[count:]):
+                    flush_plain()
+                    fence_char = ch
+                    fence_len = count
+                    result.append(line)
+                    continue
+            plain_buf.append(line)
+        else:
+            result.append(line)
+            if rest.startswith(fence_char * fence_len):
+                after = rest.lstrip(fence_char)
+                if not after.strip():
+                    fence_char = ""
+                    fence_len = 0
+    flush_plain()
+    return "".join(result)
+
+
 def resolve_t2i_segmentation_mode(prepared: Any) -> str:
     """Resolve the configured deferred T2I mode for segmented/voiced replies."""
     if not isinstance(prepared, Mapping):
@@ -246,10 +382,11 @@ async def apply_deferred_core_t2i(event: Any, part: Any) -> Any:
 
     from astrbot.core import file_token_service, html_renderer
 
+    render_text = sanitize_markdown_for_t2i(plain_text)
     started = time.monotonic()
     try:
         url = await html_renderer.render_t2i(
-            plain_text,
+            render_text,
             return_url=True,
             use_network=bool(intent.get("use_network")),
             template_name=intent.get("template_name"),

@@ -59,7 +59,8 @@ class ConversationVideoTests(VideoFixture, unittest.IsolatedAsyncioTestCase):
             video = next(m for m in materials if m["owner"] == "conversation.video_narration")
             self.assertIn("没有可用的原生视频理解模型", video["text"])
             if len(views) == 1:
-                return completion(tools=[NS(id="video-read", type="function", function=NS(name=tool_alias("memo.list"), arguments="{}"))])
+                return completion(tools=[NS(id="video-read", type="function",
+                    function=NS(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))])
             return completion(final_text("我这边没有可用的原生视频模型，还没能读取视频。", evidence=video["evidence"]))
         self.native.provider.client.state.behavior = respond
         host = await self.setup_host()

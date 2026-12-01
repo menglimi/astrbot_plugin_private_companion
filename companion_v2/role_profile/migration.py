@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import re
 
+from companion_v2.persona_craft.models import MAX_PERSONA_SOURCE_CHARS
+
 from .configuration import FIELD_LIMITS
 
 
-MAX_PERSONA_CHARS = 30000
+MAX_PERSONA_CHARS = MAX_PERSONA_SOURCE_CHARS
 _BLOCK = re.compile(r"<Role_Profile>(.*?)</Role_Profile>", re.DOTALL)
 _BOLD_HEADER = re.compile(r"^\s*(?:[-*+]\s*)?\*\*(?P<label>[^*\n]{1,80})\*\*\s*[:：]?\s*(?P<value>.*)$")
 _PLAIN_HEADER = re.compile(r"^\s*(?:[-*+]\s*)?(?P<label>[^:：\n]{1,80})\s*[:：]\s*(?P<value>.*)$")

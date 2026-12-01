@@ -8,6 +8,7 @@ from companion_v2.foundation.refs import ReferenceValidationError, RoleOwnerRef,
 from companion_v2.identity_policy.models import ResolvedIdentity
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.identity_policy.personas import PersonaDirectory
+from companion_v2.sources.dependencies import validation_batch
 from companion_v2.sources.repositories import SourceRepository
 
 from .models import GrowthKind, GrowthState, RoleGrowthRecord
@@ -127,7 +128,7 @@ class RoleGrowthManagement:
         except (TypeError, ValueError):
             raise TaskError("growth_query_invalid", "unknown growth state or kind") from None
         at = self.ledger.now()
-        with self.runtime.read_snapshot():
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
             owner, policy_revision = self._authorize(operator, context, at)
             records = self.ledger.for_role(owner, scope=context.scope, state=selected_state,
                 kind=selected_kind, limit=limit + 1, after_id=after_id)
@@ -142,7 +143,7 @@ class RoleGrowthManagement:
     def evidence(self, *, operator, context, growth_id):
         """Read only the current, audience-authorized source text for one record."""
         at = self.ledger.now()
-        with self.runtime.read_snapshot():
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
             owner, _ = self._authorize(operator, context, at)
             record = self._record(growth_id, owner, context)
             unavailable = self._unavailable(record, context, at)

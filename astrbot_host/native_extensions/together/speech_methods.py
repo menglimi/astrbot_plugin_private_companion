@@ -375,18 +375,51 @@ class TogetherSpeechMethods:
         raw = str(value or '').strip()
         if not raw:
             return ('', '')
-        block_pattern = re.compile('<(?:pc[_-]?tts|t{2,}s)\\b[^>]*>(.*?)</(?:pc[_-]?tts|t{2,}s)\\s*>', flags=re.IGNORECASE | re.DOTALL)
-        matches = list(block_pattern.finditer(raw))
-        if not matches:
-            cleaned = re.sub('</?(?:pc[_-]?tts|t{2,}s)\\b[^>]*>', '', raw, flags=re.IGNORECASE).strip()
-            return (cleaned, cleaned)
-        spoken = ' '.join((match.group(1).strip() for match in matches if match.group(1).strip()))
-        visible = block_pattern.sub('', raw)
-        visible = re.sub('</?(?:pc[_-]?tts|t{2,}s)\\b[^>]*>', '', visible, flags=re.IGNORECASE)
-        visible = re.sub('\\s+', ' ', visible).strip()
+        from companion_v2.conversation.voice_markup import visible_speech
+        from companion_v2.conversation.voice_reply import (
+            VoiceReplyPolicy,
+            _has_chinese_translation,
+            detected_speech_language,
+            separate_spoken,
+            strip_voice_markup,
+            voice_wrapper_pairing,
+        )
+
+        # Normalize doubled-t typos (e.g. <ttts>) so the shared voice parser handles
+        # <pc_tts>, <pc_voice>, <tts>, fullwidth brackets, entities, and translation dedup.
+        normalized = re.sub(r'(<|＜|&lt;)(\s*/?\s*)t{3,}s(?=\b|[\s/>＞&])', r'\1\2tts', raw, flags=re.IGNORECASE)
+        paired, _ = voice_wrapper_pairing(normalized)
+        if not paired:
+            cleaned = strip_voice_markup(normalized).strip()
+            cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+            return (cleaned, cleaned[:4000])
+
+        probe_policy = VoiceReplyPolicy(generation_mode='model_tag', language='ja', foreign_text_mode='translation')
+        visible_probe, spans_probe = separate_spoken(normalized, probe_policy)
+        spoken = ' '.join(speech.strip() for _, speech in spans_probe if speech.strip())
+        speech_lang = detected_speech_language(spoken) or 'ja'
+        if speech_lang == 'zh':
+            policy = VoiceReplyPolicy(generation_mode='model_tag', language='zh')
+            visible, spans = separate_spoken(normalized, policy)
+            spoken = ' '.join(speech.strip() for _, speech in spans if speech.strip())
+        else:
+            policy = VoiceReplyPolicy(generation_mode='model_tag', language=speech_lang, foreign_text_mode='translation')
+            visible, spans = (visible_probe, spans_probe) if speech_lang == 'ja' else separate_spoken(normalized, policy)
+            spoken = ' '.join(speech.strip() for _, speech in spans if speech.strip())
+            # Preserve non-Chinese visible text (e.g. English visible beside Japanese TTS)
+            # without prepending raw TTS speech when tags already separate speech and body.
+            block_re = re.compile(
+                r'(?:<|＜|&lt;)\s*(?:p[\s._-]*c{1,2}[\s._-]*(?:tts|voice)|tts)\b[^>]*?(?:>|＞|&gt;).*?'
+                r'(?:<|＜|&lt;)\s*/\s*(?:p[\s._-]*c{1,2}[\s._-]*(?:tts|voice)|tts)\s*(?:>|＞|&gt;)',
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            outside = strip_voice_markup(block_re.sub('', normalized)).strip()
+            if outside and not _has_chinese_translation(outside, speech=spoken):
+                visible = outside
+
+        visible = re.sub(r'\s+', ' ', visible).strip()
         if not visible:
-            visible = re.sub('\\[(?:[a-z][a-z0-9 _-]{0,30})\\]', '', spoken, flags=re.IGNORECASE)
-            visible = re.sub('\\s+', ' ', visible).strip()
+            visible = re.sub(r'\s+', ' ', visible_speech(spoken)).strip()
         return (spoken.strip(), visible[:4000])
 
     async def _push_live_subtitle(self, text: str, *, source: str) -> None:

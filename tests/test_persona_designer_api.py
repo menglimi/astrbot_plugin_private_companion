@@ -245,6 +245,23 @@ class DesignerAPITests(unittest.IsolatedAsyncioTestCase):
             foreground.cancel()
             await asyncio.gather(foreground, return_exceptions=True)
 
+    async def test_options_advertise_unified_limits_and_persona_accepts_over_30k_up_to_65k(self):
+        from companion_v2.persona_craft.models import MAX_DRAFT_CHARS, MAX_PERSONA_SOURCE_CHARS
+
+        opts = (await self.call("/options"))["data"]
+        self.assertEqual(opts["limits"]["source_text"], MAX_PERSONA_SOURCE_CHARS)
+        self.assertEqual(opts["limits"]["draft"], MAX_DRAFT_CHARS)
+
+        self.personas.append({"name": "long-45k", "prompt": "琴" * 45000})
+        self.personas.append({"name": "too-big", "prompt": "超" * (MAX_PERSONA_SOURCE_CHARS + 1)})
+        ok_read = await self.call("/persona", query={"id": "long-45k"})
+        self.assertEqual(ok_read["status"], "ok", ok_read)
+        self.assertEqual(len(ok_read["data"]["text"]), 45000)
+
+        over_read = await self.call("/persona", query={"id": "too-big"})
+        self.assertEqual(over_read["status"], "error")
+        self.assertEqual(over_read["message"], "persona_designer_source_large")
+
     async def test_global_and_per_admin_slots_are_bounded_without_locking_other_requests(self):
         release = asyncio.Event()
         async def slow(**_):

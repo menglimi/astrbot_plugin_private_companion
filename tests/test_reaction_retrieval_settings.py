@@ -18,16 +18,18 @@ from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.conversation.media.models import ImageDescriptor
+from companion_v2.execution.models import TaskError
 from companion_v2.expression import reaction_lexicon
 from companion_v2.expression.reaction_configuration import (DEFAULTS, GROUP, OWNER as CONFIG_OWNER,
     ReactionConfigurationOwner, ReactionSettings, configuration_fields, migrate_window_values,
     read_settings, read_snapshot)
-from companion_v2.expression.reactions import (DUPLICATE_WINDOW_FLOOR, MINIMUM_RELEVANCE,
+from companion_v2.expression.reactions import (DUPLICATE_WINDOW_FLOOR, LOW_LATENCY_TTL_SECONDS, MINIMUM_RELEVANCE,
     RELEVANCE_FLOOR_DELTA, ReactionLibrary)
 from companion_v2.expression.semantic_service import REACTION_BACKFILL_KEY, SemanticService
 from companion_v2.foundation.refs import ScopeKind, ScopeRef, SubjectKind, SubjectRef
@@ -418,9 +420,8 @@ class Selection:
                 db.execute("INSERT OR IGNORE INTO uses VALUES (?,?,?,?)",
                            (OWNER, identifier, f"b{index}", last))
 
-    async def select(self, intent="安慰"):
-        return await self.library._select(CONTEXT, intent, lambda item, current: True,
-                                          lambda current: None)
+    async def select(self, intent="安慰", *, validate=lambda item, context: True, check=lambda context: None):
+        return await self.library._select(CONTEXT, intent, validate, check)
 
 
 class SelectionTests(unittest.IsolatedAsyncioTestCase):
@@ -528,6 +529,29 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
         await selection.select()
         await selection.select()
         self.assertEqual(len(selection.lookup.calls), 6)
+
+    async def test_lookup_expires_and_cached_candidates_get_current_guards_before_vision(self):
+        settings = ReactionSettings.from_values({**DEFAULTS, "vision_verify_mode": "always"})
+        selection = self.harness(items=(("a", "安慰"),), settings=settings)
+        selection.offers("a")
+        await selection.select()
+        self.assertEqual((len(selection.lookup.calls), len(selection.port.analyzed)), (1, 1))
+
+        accepted, _ = await selection.select(validate=lambda item, context: False)
+        self.assertEqual(accepted, [])
+        self.assertEqual((len(selection.lookup.calls), len(selection.port.analyzed)), (1, 1))
+
+        def revoked(_context):
+            raise TaskError("reaction_unavailable", "turn lost authorization")
+
+        with self.assertRaises(TaskError):
+            await selection.select(check=revoked)
+        self.assertEqual((len(selection.lookup.calls), len(selection.port.analyzed)), (1, 1))
+
+        after_expiry = time.monotonic() + LOW_LATENCY_TTL_SECONDS + 1
+        with patch("companion_v2.expression.reactions.time.monotonic", return_value=after_expiry):
+            await selection.select()
+        self.assertEqual((len(selection.lookup.calls), len(selection.port.analyzed)), (2, 2))
 
     async def test_vision_review_tri_state(self):
         # Each step uses its own intent: the low-latency cache is keyed by intent,

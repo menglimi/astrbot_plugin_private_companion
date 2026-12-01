@@ -347,7 +347,7 @@ class ExpressionLearningToleranceAndDiagnosticsTests(unittest.TestCase):
                              expression={"kind": "style", "situation": "轻松接话时", "pattern": "那倒也是", "avoid": "严肃讨论时"}),
                 self._signal(observation="非法意图", applicability={
                     "channels": ["private"], "relationship_stages": ["any"],
-                    "emotion_gates": ["any"], "intent": "not_a_valid_intent", "keywords": [],
+                    "emotion_gates": ["any"], "intent": 123, "keywords": [],
                 }),
             ],
         }

@@ -5,6 +5,8 @@ import sqlite3
 
 from companion_v2.capabilities.native import SCHEMA as NATIVE_SCHEMA
 from companion_v2.execution.models import ProviderBinding, SideEffect, TaskError, TaskSpec, digest, encode, require
+from companion_v2.execution.service import outcome
+from companion_v2.foundation.refs import ScopeKind
 from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.conversation.native_tool_results import (
@@ -12,6 +14,24 @@ from companion_v2.conversation.native_tool_results import (
 )
 from companion_v2.sources.models import GovernanceState
 from companion_v2.storage.image_payloads import load_image
+
+
+class _RoleAlbumSourceAccess:
+    """Admin-only role-wide album source read across private & group windows of the same role."""
+
+    def __init__(self, executor, descriptor, caller_context, source_context, *, expected_actor=None):
+        self.executor = executor
+        self.descriptor = descriptor
+        self.caller_context = caller_context
+        self.source_context = source_context
+        self.expected_actor = expected_actor if expected_actor is not None else source_context.actor
+
+    @outcome
+    def authorize(self, resolved, *, scope, capability, observed_at):
+        if (resolved != self.expected_actor or scope != self.source_context.scope
+                or capability != self.descriptor.binding.capability):
+            raise TaskError("external_source_scope_mismatch", "source must retain its exact caller and capability")
+        return self.executor._admit(self.descriptor, self.caller_context, observed_at)
 
 
 def _operation_or_none(runtime, invocation_id):
@@ -72,15 +92,52 @@ def _payload_images(owner, row):
     return tuple(images)
 
 
-def _origin_keys(owner, context):
-    """同一角色的旧 origin key 也算图库内容。
+def _same_role_identity(candidate_scope, candidate_role, scope, role, *, include_groups: bool) -> bool:
+    if candidate_role.get("subject_id") != role.subject_id:
+        return False
+    allowed_kinds = (ScopeKind.PRIVATE.value, ScopeKind.GROUP.value) if include_groups else (scope.kind.value,)
+    if candidate_scope.get("kind") not in allowed_kinds:
+        return False
+    return (
+        candidate_scope.get("installation_id"),
+        candidate_scope.get("platform"),
+        candidate_scope.get("account_id"),
+        candidate_scope.get("bot_id"),
+    ) == (
+        scope.installation_id,
+        scope.platform,
+        scope.account_id,
+        scope.bot_id,
+    )
+
+
+def _matches_origin_filter(kind: str, native_scope_id: str, *, origin_kind=None, origin_scope_id=None) -> bool:
+    if origin_kind and origin_kind != "all" and kind != origin_kind:
+        return False
+    if origin_scope_id and native_scope_id != origin_scope_id:
+        return False
+    return True
+
+
+def _origin_key_meta(owner, context, *, include_groups=False, origin_kind=None, origin_scope_id=None):
+    """Map allowed ``origin_key`` values to ``(scope_kind, native_scope_id)``.
 
     ``context.key`` 把身份绑定和角色绑定 revision 都算进去：保存一次角色档案、
-    重新确认映射或换一轮会话都会得到新的 key。图库跟随角色，私聊/群聊窗口
-    只作为分类，不再用当前窗口过滤历史图。
+    重新确认映射或换一轮会话都会得到新的 key。默认（``include_groups=False``）
+    严格保持同渠道隔离，保护聊天轮次上下文；仅在 Dashboard 角色资产聚合
+    （``include_groups=True``）时跨私聊/群聊汇聚同一角色产出图。
     """
     scope = context.role_binding.scope
     role = context.role_binding.role
+    meta = {}
+
+    def record(key, candidate_kind, candidate_scope_id):
+        if not key or key in meta:
+            return
+        if _matches_origin_filter(candidate_kind, candidate_scope_id,
+                                  origin_kind=origin_kind, origin_scope_id=origin_scope_id):
+            meta[key] = (candidate_kind, candidate_scope_id)
+
     rows = ()
     try:
         # Jump across distinct context_keys via loose index scan on
@@ -108,7 +165,6 @@ def _origin_keys(owner, context):
         # The current key is still a valid album projection in that case.
         rows = ()
     from companion_v2.storage.native_dedup import resolve_context_json
-    keys = []
     for row in rows:
         try:
             data = json.loads(resolve_context_json(owner.runtime, row["context_json"]) or "{}")
@@ -123,25 +179,63 @@ def _origin_keys(owner, context):
         candidate_scope = binding.get("scope")
         if type(candidate_role) is not dict or type(candidate_scope) is not dict:
             continue
-        if candidate_role.get("subject_id") != role.subject_id:
+        if not _same_role_identity(candidate_scope, candidate_role, scope, role, include_groups=include_groups):
             continue
-        if (candidate_scope.get("installation_id"), candidate_scope.get("platform"),
-                candidate_scope.get("kind"), candidate_scope.get("account_id"),
-                candidate_scope.get("bot_id")) != (
-                    scope.installation_id, scope.platform, scope.kind.value,
-                    scope.account_id, scope.bot_id):
-            continue
-        key = row["context_key"]
-        if key and key not in keys:
-            keys.append(key)
-    if context.key not in keys:
-        keys.append(context.key)
-    return tuple(keys)
+        record(row["context_key"], str(candidate_scope.get("kind") or ""),
+               str(candidate_scope.get("native_scope_id") or ""))
+
+    if include_groups:
+        from .generated import IMAGE_ACTIONS
+        try:
+            task_rows = owner.runtime.read_all(
+                """SELECT DISTINCT t.origin_key, t.record_json
+                   FROM runtime_metadata m
+                   JOIN execution_tasks t ON t.task_id = json_extract(m.value, '$.task_id')
+                   WHERE m.key >= ? AND m.key < ?
+                     AND json_extract(m.value, '$.action') IN (?,?,?)
+                     AND json_extract(m.value, '$.state') = 'succeeded'
+                     AND t.state = 'succeeded'""",
+                (PREFIX, PREFIX_END, *sorted(IMAGE_ACTIONS)),
+            )
+        except sqlite3.OperationalError:
+            task_rows = ()
+        for row in task_rows:
+            origin_key = row["origin_key"]
+            if not origin_key or origin_key in meta:
+                continue
+            try:
+                data = json.loads(row["record_json"])
+                ctx = data.get("spec", {}).get("context", {}) if isinstance(data, dict) else {}
+                binding = ctx.get("role_binding") if isinstance(ctx, dict) else None
+                candidate_role = binding.get("role") if isinstance(binding, dict) else None
+                candidate_scope = binding.get("scope") if isinstance(binding, dict) else None
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if type(candidate_role) is not dict or type(candidate_scope) is not dict:
+                continue
+            if not _same_role_identity(candidate_scope, candidate_role, scope, role, include_groups=True):
+                continue
+            record(origin_key, str(candidate_scope.get("kind") or ""),
+                   str(candidate_scope.get("native_scope_id") or ""))
+
+    record(context.key, scope.kind.value, scope.native_scope_id)
+    return meta
 
 
-def _selection(owner, context, *, origin_keys=None):
+def _origin_keys(owner, context, *, include_groups=False, origin_kind=None, origin_scope_id=None):
+    return tuple(_origin_key_meta(
+        owner, context, include_groups=include_groups,
+        origin_kind=origin_kind, origin_scope_id=origin_scope_id,
+    ).keys())
+
+
+def _selection(owner, context, *, origin_keys=None, include_groups=False, origin_kind=None, origin_scope_id=None):
     from .generated import IMAGE_ACTIONS
-    keys = _origin_keys(owner, context) if origin_keys is None else tuple(origin_keys)
+    keys = (
+        _origin_keys(owner, context, include_groups=include_groups,
+                     origin_kind=origin_kind, origin_scope_id=origin_scope_id)
+        if origin_keys is None else tuple(origin_keys)
+    )
     return ("""FROM runtime_metadata m JOIN execution_tasks t ON t.task_id = json_extract(m.value, '$.task_id')
         WHERE m.key >= ? AND m.key < ? AND json_extract(m.value, '$.origin_key') IN
             (SELECT value FROM json_each(?))
@@ -179,7 +273,7 @@ def _album_descriptors(external, row):
     return original, current
 
 
-def _trusted_native_receipt(owner, context, at, row, *, origin_keys=None):
+def _trusted_native_receipt(owner, context, at, row, *, origin_keys=None, include_groups=False):
     """Return the governed source receipt for one settled native operation.
 
     The provider's ``imgart_*`` identifier is only a transport handle.  The
@@ -204,7 +298,10 @@ def _trusted_native_receipt(owner, context, at, row, *, origin_keys=None):
         if current.get("state") != "succeeded" or current.get("action") not in {
                 "image.generate", "image.edit", "image.mask_edit"}:
             return None
-        allowed_origins = _origin_keys(owner, context) if origin_keys is None else origin_keys
+        allowed_origins = (
+            _origin_keys(owner, context, include_groups=include_groups)
+            if origin_keys is None else origin_keys
+        )
         if current["origin_key"] not in allowed_origins:
             return None
         external = owner._external()
@@ -232,12 +329,32 @@ def _trusted_native_receipt(owner, context, at, row, *, origin_keys=None):
                     current["receipt_ref"]):
             return None
         from companion_v2.conversation.external_tools import _SourceAccess
+        source_context = context
+        read_actor = context.actor
+        authorizer = _SourceAccess(external, current_descriptor, context)
+        if include_groups and spec.context.key != context.key:
+            src_scope = spec.context.role_binding.scope
+            cur_scope = context.role_binding.scope
+            if (spec.context.role_binding.role != context.role_binding.role
+                    or (src_scope.installation_id, src_scope.platform, src_scope.account_id, src_scope.bot_id)
+                    != (cur_scope.installation_id, cur_scope.platform, cur_scope.account_id, cur_scope.bot_id)
+                    or src_scope.kind not in {ScopeKind.PRIVATE, ScopeKind.GROUP}):
+                return None
+            source_context = spec.context
+            read_actor = source_context.actor
+            if (read_actor.subject not in source_context.audience.recipients
+                    and source_context.audience.recipients):
+                from dataclasses import replace
+                read_actor = replace(read_actor, subject=source_context.audience.recipients[0])
+            authorizer = _RoleAlbumSourceAccess(
+                external, current_descriptor, context, source_context, expected_actor=read_actor,
+            )
         source = require(owner.messages.sources.read(
-            parent, resolved=context.actor, capability=current_descriptor.binding.capability,
-            observed_at=at, authorizer=_SourceAccess(external, current_descriptor, context)))
+            parent, resolved=read_actor, capability=current_descriptor.binding.capability,
+            observed_at=at, authorizer=authorizer))
         if (source.reference != parent or source.reference.owner != original_descriptor.source_owner
-                or source.reference.scope != context.scope
-                or source.audience != context.audience
+                or source.reference.scope != source_context.scope
+                or source.audience != source_context.audience
                 or source.state is not GovernanceState.ACTIVE
                 or digest(source) != current["result_hash"]
                 or source.content_hash != digest(source.payload)):
@@ -272,8 +389,10 @@ def _trusted_native_receipt(owner, context, at, row, *, origin_keys=None):
         return None
 
 
-def _validated_native_images(owner, context, at, row, *, origin_keys=None):
-    receipt = _trusted_native_receipt(owner, context, at, row, origin_keys=origin_keys)
+def _validated_native_images(owner, context, at, row, *, origin_keys=None, include_groups=False):
+    receipt = _trusted_native_receipt(
+        owner, context, at, row, origin_keys=origin_keys, include_groups=include_groups,
+    )
     if receipt is None:
         return None
     parent, artifacts = receipt
@@ -294,14 +413,15 @@ def _validated_native_images(owner, context, at, row, *, origin_keys=None):
     return parent, captured, artifacts
 
 
-def artifact(owner, context, at, artifact_id):
+def artifact(owner, context, at, artifact_id, *, include_groups=False):
     """Resolve a native ``imgart_*`` handle through its governed album entry."""
     from .generated import GeneratedAlbumImage, IMAGE_ACTIONS
 
     if (type(artifact_id) is not str or not artifact_id.startswith("imgart_")
             or not 8 <= len(artifact_id) <= 180):
         raise TaskError("generated_image_missing", "the selected album image is unavailable")
-    keys = _origin_keys(owner, context)
+    origin_meta = _origin_key_meta(owner, context, include_groups=include_groups)
+    keys = tuple(origin_meta.keys())
     origin_set = frozenset(keys)
     actions = tuple(sorted(IMAGE_ACTIONS))
     query = (
@@ -342,7 +462,9 @@ def artifact(owner, context, at, artifact_id):
         if (row is None or row.get("state") != "succeeded"
                 or row.get("action") not in IMAGE_ACTIONS):
             continue
-        validated = _validated_native_images(owner, context, at, row, origin_keys=origin_set)
+        validated = _validated_native_images(
+            owner, context, at, row, origin_keys=origin_set, include_groups=include_groups,
+        )
         if validated is None:
             continue
         parent, captured, artifacts = validated
@@ -353,18 +475,28 @@ def artifact(owner, context, at, artifact_id):
         index = matching[0]
         if resolved is not None:
             raise TaskError("generated_image_missing", "the selected album image is unavailable")
+        item_kind, item_scope_id = origin_meta.get(
+            row["origin_key"], (context.scope.kind.value, context.scope.native_scope_id),
+        )
         resolved = GeneratedAlbumImage(
             "generated-image:" + row["invocation_id"] + ":" + str(index),
             row["created_at"], row["action"], captured[index].descriptor,
-            captured[index].content, parent=parent)
+            captured[index].content, parent=parent,
+            origin_kind=item_kind, origin_scope_id=item_scope_id)
     if resolved is not None:
         return resolved
     raise TaskError("generated_image_missing", "the selected album image is unavailable")
 
 
-def page(owner, context, at, *, before=None, limit=24):
+def page(owner, context, at, *, before=None, limit=24, include_groups=False, origin_kind=None, origin_scope_id=None):
     from .generated import GeneratedAlbumImage
-    keys = _origin_keys(owner, context)
+    origin_meta = _origin_key_meta(
+        owner, context, include_groups=include_groups,
+        origin_kind=origin_kind, origin_scope_id=origin_scope_id,
+    )
+    if not origin_meta:
+        return [], False
+    keys = tuple(origin_meta.keys())
     origin_set = frozenset(keys)
     items = []
     scan_before = before
@@ -383,17 +515,23 @@ def page(owner, context, at, *, before=None, limit=24):
             break
         for selected in rows:
             row = _operation_or_none(owner.runtime, selected["invocation_id"])
-            validated = _validated_native_images(owner, context, at, row, origin_keys=origin_set)
+            validated = _validated_native_images(
+                owner, context, at, row, origin_keys=origin_set, include_groups=include_groups,
+            )
             if validated is None:
                 continue
             parent, captured, _ = validated
+            item_kind, item_scope_id = origin_meta.get(
+                row["origin_key"], (context.scope.kind.value, context.scope.native_scope_id),
+            )
             for image in captured:
                 if before is not None and (row["created_at"], row["invocation_id"], image.descriptor.position) >= (
                         before["created_at"], before["invocation_id"], before["position"]):
                     continue
                 items.append(GeneratedAlbumImage(
                     "generated-image:" + row["invocation_id"] + ":" + str(image.descriptor.position),
-                    row["created_at"], row["action"], image.descriptor, image.content, parent=parent))
+                    row["created_at"], row["action"], image.descriptor, image.content, parent=parent,
+                    origin_kind=item_kind, origin_scope_id=item_scope_id))
             if len(items) > limit:
                 return items, True
         if len(rows) < 128:
@@ -404,28 +542,42 @@ def page(owner, context, at, *, before=None, limit=24):
     return items, False
 
 
-def image(owner, context, at, invocation_id, position):
+def image(owner, context, at, invocation_id, position, *, include_groups=False):
     from .generated import GeneratedAlbumImage, IMAGE_ACTIONS
-    origin_set = frozenset(_origin_keys(owner, context))
+    origin_meta = _origin_key_meta(owner, context, include_groups=include_groups)
+    origin_set = frozenset(origin_meta.keys())
     row = _operation_or_none(owner.runtime, invocation_id)
     if (row is None or row.get("state") != "succeeded"
             or row["origin_key"] not in origin_set
             or row["action"] not in IMAGE_ACTIONS):
         raise TaskError("generated_image_missing", "the selected album image is unavailable")
-    validated = _validated_native_images(owner, context, at, row, origin_keys=origin_set)
+    validated = _validated_native_images(
+        owner, context, at, row, origin_keys=origin_set, include_groups=include_groups,
+    )
     if validated is None:
         raise TaskError("generated_image_missing", "the selected album image is unavailable")
     parent, images, _ = validated
+    item_kind, item_scope_id = origin_meta.get(
+        row["origin_key"], (context.scope.kind.value, context.scope.native_scope_id),
+    )
     for image in images:
         if image.descriptor.position == position:
-            return GeneratedAlbumImage("generated-image:" + invocation_id + ":" + str(position),
-                row["created_at"], row["action"], image.descriptor, image.content, parent=parent)
+            return GeneratedAlbumImage(
+                "generated-image:" + invocation_id + ":" + str(position),
+                row["created_at"], row["action"], image.descriptor, image.content, parent=parent,
+                origin_kind=item_kind, origin_scope_id=item_scope_id)
     raise TaskError("generated_image_missing", "the selected album image is unavailable")
 
 
-def count(owner, context, *, hidden_ids=()):
+def count(owner, context, *, hidden_ids=(), include_groups=False, origin_kind=None, origin_scope_id=None):
     """Count active governed native album images without loading image bytes."""
-    selection, values = _selection(owner, context)
+    keys = _origin_keys(
+        owner, context, include_groups=include_groups,
+        origin_kind=origin_kind, origin_scope_id=origin_scope_id,
+    )
+    if not keys:
+        return 0, set()
+    selection, values = _selection(owner, context, origin_keys=keys)
     selection += " AND json_extract(m.value, '$.state') = 'succeeded' AND t.state = 'succeeded'"
     rows = owner.runtime.read_all(
         "SELECT json_extract(m.value, '$.invocation_id') AS invocation_id, "

@@ -338,6 +338,103 @@ def allowed_origin_keys(runtime, context) -> tuple[str, ...]:
     return tuple(keys)
 
 
+def role_origin_meta(runtime, context, *, include_groups=False, origin_kind=None, origin_scope_id=None) -> dict[str, tuple[str, str]]:
+    """Map allowed external-album ``origin_key`` values to ``(scope_kind, native_scope_id)``.
+
+    When ``include_groups=False`` (all chat-turn LLM paths), this strictly delegates
+    to ``allowed_origin_keys`` so cross-peer/cross-group isolation is 100% preserved.
+    When ``include_groups=True`` (Dashboard admin role-wide album projection), all
+    private and group windows owned by the same role on the same account/bot are
+    included and tagged with their ``(scope_kind, native_scope_id)``.
+    """
+    from companion_v2.foundation.refs import ScopeKind
+
+    scope = context.role_binding.scope
+    role = context.role_binding.role
+
+    def matches(kind: str, native_scope_id: str) -> bool:
+        if origin_kind and origin_kind != "all" and kind != origin_kind:
+            return False
+        if origin_scope_id and native_scope_id != origin_scope_id:
+            return False
+        return True
+
+    if not include_groups:
+        meta = {}
+        if matches(scope.kind.value, scope.native_scope_id):
+            for key in allowed_origin_keys(runtime, context):
+                meta[key] = (scope.kind.value, scope.native_scope_id)
+        return meta
+
+    meta: dict[str, tuple[str, str]] = {}
+    if matches(scope.kind.value, scope.native_scope_id):
+        meta[context.key] = (scope.kind.value, scope.native_scope_id)
+    read_all = getattr(runtime, "read_all", None)
+    if not callable(read_all):
+        return meta
+    try:
+        rows = read_all(
+            """WITH RECURSIVE keys(k) AS (
+                   SELECT MIN(context_key) FROM conversation_native_turns
+                   UNION ALL
+                   SELECT (SELECT MIN(t.context_key) FROM conversation_native_turns t WHERE t.context_key > keys.k)
+                   FROM keys WHERE keys.k IS NOT NULL
+               )
+               SELECT n.context_key, n.context_json
+               FROM conversation_native_turns n
+               WHERE n.rowid IN (
+                   SELECT (SELECT t.rowid FROM conversation_native_turns t
+                           WHERE t.context_key = keys.k
+                           ORDER BY t.observed_at DESC, t.rowid DESC LIMIT 1)
+                   FROM keys WHERE keys.k IS NOT NULL
+               )""",
+            (),
+        )
+    except sqlite3.OperationalError:
+        return meta
+    from companion_v2.storage.native_dedup import resolve_context_json
+
+    allowed_kinds = {ScopeKind.PRIVATE.value, ScopeKind.GROUP.value}
+    for row in rows:
+        candidate_key = row["context_key"]
+        if not candidate_key or candidate_key in meta:
+            continue
+        try:
+            data = json.loads(resolve_context_json(runtime, row["context_json"]) or "{}")
+        except (TypeError, ValueError):
+            continue
+        if type(data) is not dict:
+            continue
+        binding = data.get("role_binding")
+        if type(binding) is not dict:
+            continue
+        candidate_role = binding.get("role")
+        candidate_scope = binding.get("scope")
+        if type(candidate_role) is not dict or type(candidate_scope) is not dict:
+            continue
+        if candidate_role.get("subject_id") != role.subject_id:
+            continue
+        candidate_kind = str(candidate_scope.get("kind") or "")
+        if candidate_kind not in allowed_kinds:
+            continue
+        if (
+            candidate_scope.get("installation_id"),
+            candidate_scope.get("platform"),
+            candidate_scope.get("account_id"),
+            candidate_scope.get("bot_id"),
+        ) != (
+            scope.installation_id,
+            scope.platform,
+            scope.account_id,
+            scope.bot_id,
+        ):
+            continue
+        candidate_scope_id = str(candidate_scope.get("native_scope_id") or "")
+        if matches(candidate_kind, candidate_scope_id):
+            meta[candidate_key] = (candidate_kind, candidate_scope_id)
+    return meta
+
+
 def _origin_metadata_rows(read_all, origin_key, before):
     prefix = f"{EXTERNAL_ALBUM_PREFIX}{origin_key}:"
     upper = f"{prefix}{before['created_at']};" if before is not None else f"{EXTERNAL_ALBUM_PREFIX}{origin_key};"
@@ -603,7 +700,8 @@ def backfill_external_generated_image(
     )
 
 
-def _load_album_item(runtime, image_id: str, content_hash: str, doc: dict):
+def _load_album_item(runtime, image_id: str, content_hash: str, doc: dict,
+                     *, origin_kind: str = "private", origin_scope_id: str = ""):
     from .generated import GeneratedAlbumImage
 
     data_root = getattr(runtime, "data_root", None)
@@ -641,13 +739,21 @@ def _load_album_item(runtime, image_id: str, content_hash: str, doc: dict):
         action=doc.get("action") if type(doc.get("action")) is str and doc.get("action") else EXTERNAL_IMAGE_ACTION,
         descriptor=descriptor,
         content=content,
+        origin_kind=origin_kind,
+        origin_scope_id=origin_scope_id,
     )
 
 
-def page(owner, context, at, *, before=None, limit=24):
+def page(owner, context, at, *, before=None, limit=24, include_groups=False, origin_kind=None, origin_scope_id=None):
     """Project external-tool generated images into ``GeneratedImages.album_page``."""
     del at
-    keys = allowed_origin_keys(owner.runtime, context)
+    origin_meta = role_origin_meta(
+        owner.runtime, context, include_groups=include_groups,
+        origin_kind=origin_kind, origin_scope_id=origin_scope_id,
+    )
+    if not origin_meta:
+        return [], False
+    keys = tuple(origin_meta.keys())
     records = _iter_metadata_rows(owner.runtime, keys, before=before)
     items = []
     seen_ids = set()
@@ -661,7 +767,13 @@ def page(owner, context, at, *, before=None, limit=24):
             before["position"],
         ):
             continue
-        item = _load_album_item(owner.runtime, image_id, content_hash, doc)
+        item_kind, item_scope_id = origin_meta.get(
+            doc.get("origin_key"), (context.scope.kind.value, context.scope.native_scope_id),
+        )
+        item = _load_album_item(
+            owner.runtime, image_id, content_hash, doc,
+            origin_kind=item_kind, origin_scope_id=item_scope_id,
+        )
         if item is None:
             continue
         seen_ids.add(image_id)
@@ -671,9 +783,15 @@ def page(owner, context, at, *, before=None, limit=24):
     return items, False
 
 
-def count(owner, context, *, hidden_ids=()):
+def count(owner, context, *, hidden_ids=(), include_groups=False, origin_kind=None, origin_scope_id=None):
     """Count visible external-tool album images without decoding image bytes."""
-    keys = allowed_origin_keys(owner.runtime, context)
+    origin_meta = role_origin_meta(
+        owner.runtime, context, include_groups=include_groups,
+        origin_kind=origin_kind, origin_scope_id=origin_scope_id,
+    )
+    if not origin_meta:
+        return 0, set()
+    keys = tuple(origin_meta.keys())
     hidden = set(hidden_ids or ())
     data_root = getattr(owner.runtime, "data_root", None)
     seen_ids = set()
@@ -686,32 +804,39 @@ def count(owner, context, *, hidden_ids=()):
     return len(seen_ids), seen_ids
 
 
-def image(owner, context, at, image_id: str):
+def image(owner, context, at, image_id: str, *, include_groups=False):
     """Resolve one exact external-tool album image within the caller's scope."""
     del at
     parsed = parse_external_image_id(image_id)
     if parsed is None:
         raise TaskError("generated_image_missing", "the selected album image is unavailable")
     origin_prefix, hash_prefix = parsed
-    keys = allowed_origin_keys(owner.runtime, context)
+    origin_meta = role_origin_meta(owner.runtime, context, include_groups=include_groups)
+    keys = tuple(origin_meta.keys())
     matching_keys = tuple(k for k in keys if _origin_tag(k) == origin_prefix)
     if not matching_keys:
         raise TaskError("generated_image_missing", "the selected album image is unavailable")
     for _meta_key, candidate_id, content_hash, doc in _iter_metadata_rows(owner.runtime, matching_keys):
         if candidate_id == image_id and content_hash.startswith(hash_prefix):
-            loaded = _load_album_item(owner.runtime, candidate_id, content_hash, doc)
+            item_kind, item_scope_id = origin_meta.get(
+                doc.get("origin_key"), (context.scope.kind.value, context.scope.native_scope_id),
+            )
+            loaded = _load_album_item(
+                owner.runtime, candidate_id, content_hash, doc,
+                origin_kind=item_kind, origin_scope_id=item_scope_id,
+            )
             if loaded is not None:
                 return loaded
     raise TaskError("generated_image_missing", "the selected album image is unavailable")
 
 
-def prompt_excerpt(owner, context, image_id: str, *, max_chars: int = 120) -> str:
+def prompt_excerpt(owner, context, image_id: str, *, max_chars: int = 120, include_groups=False) -> str:
     """Return bounded prompt summary for one external-tool album image."""
     parsed = parse_external_image_id(image_id)
     if parsed is None:
         return ""
     origin_prefix, hash_prefix = parsed
-    keys = allowed_origin_keys(owner.runtime, context)
+    keys = tuple(role_origin_meta(owner.runtime, context, include_groups=include_groups).keys())
     matching_keys = tuple(k for k in keys if _origin_tag(k) == origin_prefix)
     if not matching_keys:
         return ""

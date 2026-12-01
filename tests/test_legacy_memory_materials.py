@@ -414,6 +414,66 @@ class LegacyMemoryMaterialsTests(MemoryFixture, unittest.TestCase):
         unknown_scope = {**base, "scope": "unknown", "session_id": "opaque-window"}
         self.assertIsNone(_owner(unknown_scope, table="timeline"))
 
+    def test_synthetic_cron_platform_rows_are_rejected_from_owner_and_migration(self):
+        for raw_platform in ("cron", "CRON", " Cron "):
+            memory_meta_cron = {
+                "metadata": json.dumps({"platform": raw_platform, "owner_bot_id": "astrbot", "persona_id": "p1"}),
+                "owner_bot_id": "astrbot", "platform": "", "scope": "private",
+                "session_id": "v1-private-session-1", "group_id": "",
+                "subject_kind": "user", "subject_id": "v1-user-1",
+                "object_kind": "bot", "object_id": "astrbot",
+            }
+            self.assertIsNone(_owner(memory_meta_cron, table="memories"))
+            memory_col_cron = {
+                **memory_meta_cron,
+                "metadata": json.dumps({"owner_bot_id": "astrbot", "persona_id": "p1"}),
+                "platform": raw_platform,
+            }
+            self.assertIsNone(_owner(memory_col_cron, table="memories"))
+            timeline_session_cron = {
+                "metadata": json.dumps({"owner_bot_id": "astrbot", "persona_id": "p1"}),
+                "event_type": "user_message", "scope": "private",
+                "session_id": f"{raw_platform.strip()}:FriendMessage:v1-user-1",
+                "platform": "", "group_id": "", "subject_id": "v1-user-1", "object_id": "astrbot",
+            }
+            self.assertIsNone(_owner(timeline_session_cron, table="timeline"))
+
+        with self.assertRaisesRegex(ValueError, "source_platform_invalid"):
+            LegacyOwnerSelector(
+                bot_id="astrbot", platform="CRON", persona_id="p1",
+                scope="private", session_id="v1-private-session-1", actor_id="v1-user-1",
+            )
+
+        self.add_memory("real-private", "真实聊天记忆")
+        self.source.execute("""INSERT INTO memories(
+            id,memory_type,subject_kind,subject_id,object_kind,object_id,scope,session_id,platform,
+            visibility,sayability,reality_level,lifecycle,content,owner_bot_id,validity_status,
+            sensitivity,review_status,metadata,occurred_at,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("cron-mem", "stable_fact", "user", self.selector.actor_id, "bot", "astrbot",
+             "private", self.selector.session_id, "", "private_pair", "direct",
+             "real_user_fact", "stable_memory", "定时任务合成记忆", "astrbot", "active",
+             "private", "auto", json.dumps({"platform": "cron", "owner_bot_id": "astrbot",
+             "persona_id": self.selector.persona_id}),
+             "2026-01-02T03:04:05+00:00", "2026-01-02T03:04:05+00:00"))
+        self.source.execute("""INSERT INTO timeline(
+            id,event_type,session_id,scope,subject_id,object_id,content,metadata,message_id,
+            occurred_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            ("cron-tl", "journal", self.selector.session_id, "private", self.selector.actor_id,
+             "astrbot", "定时任务时间线", json.dumps({"platform": "CRON", "owner_bot_id": "astrbot",
+             "persona_id": self.selector.persona_id}), "",
+             "2026-01-03T04:05:06+00:00", "2026-01-03T04:05:06+00:00"))
+        self.source.commit()
+
+        inventory = self.legacy.inspect_snapshot(self.snapshot)
+        self.assertEqual(len(inventory["owners"]), 1)
+        self.assertEqual(inventory["owners"][0]["source"]["platform"], self.selector.platform)
+        self.assertEqual(inventory["unresolved_ownership"], {"memories": 1, "timeline": 1})
+
+        plan = self.import_materials(preview=True)
+        self.assertEqual(plan["imported"], {"memories": 1, "timeline": 0})
+        self.assertEqual(plan["excluded"], {"ownership_missing_or_invalid": 2})
+
     def test_v1_private_timeline_owner_uses_message_direction(self):
         common = {
             "metadata": "{}", "scope": "private",

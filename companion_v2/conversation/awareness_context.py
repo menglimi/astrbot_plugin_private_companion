@@ -114,12 +114,58 @@ def _valid_payload(payload, context) -> bool:
                 or attention is not None or continuity is not None)
 
 
+def _apply_budget(payload, *, max_items, max_chars):
+    """Trim cross-window payload to configured item and character budgets while keeping validity."""
+    if payload is None or type(payload) is not dict:
+        return None
+    trimmed = {
+        key: list(value) if isinstance(value, list) else value
+        for key, value in payload.items()
+    }
+    for list_key in ("recent_group_activity", "cross_group_activity"):
+        if list_key in trimmed and isinstance(trimmed[list_key], list):
+            if len(trimmed[list_key]) > max_items:
+                trimmed[list_key] = trimmed[list_key][:max_items]
+            if not trimmed[list_key]:
+                trimmed.pop(list_key, None)
+    if not trimmed:
+        return None
+    while trimmed and len(encode(trimmed)) > max_chars:
+        shrunk = False
+        for list_key in ("recent_group_activity", "cross_group_activity", "recent_together_activity"):
+            items = trimmed.get(list_key)
+            if isinstance(items, list) and items:
+                items.pop()
+                if not items:
+                    trimmed.pop(list_key, None)
+                shrunk = True
+                break
+        if shrunk:
+            continue
+        for drop_key in ("continuity", "attention", "peer_replies", "peer_repliers",
+                         "recent_window_transition", "private_contact"):
+            if drop_key in trimmed:
+                trimmed.pop(drop_key, None)
+                shrunk = True
+                break
+        if not shrunk:
+            return None
+    return trimmed or None
+
+
 class ConversationAwarenessContext:
     def __init__(self, service):
         self.service = service
 
-    def capture(self, context, at, *, current_text="", input_at=None):
+    def capture(self, context, at, *, current_text="", input_at=None,
+                max_items=MAX_ITEMS, max_chars=MAX_PAYLOAD_CHARS):
+        item_limit = max(0, min(MAX_ITEMS, int(max_items)))
+        char_limit = max(0, min(MAX_PAYLOAD_CHARS, int(max_chars)))
+        if item_limit == 0 or char_limit == 0:
+            return {"version": SNAPSHOT_VERSION, "context_key": context.key, "payload": None}
         payload = self.service.snapshot(context, at, current_text=current_text, input_at=input_at)
+        if payload is not None and (item_limit < MAX_ITEMS or char_limit < MAX_PAYLOAD_CHARS):
+            payload = _apply_budget(payload, max_items=item_limit, max_chars=char_limit)
         return {"version": SNAPSHOT_VERSION, "context_key": context.key, "payload": payload}
 
     @staticmethod
@@ -141,8 +187,13 @@ class ConversationAwarenessContext:
                                    "cross_window_awareness", ContributionState.READY,
                                    encode(payload))
 
-    def contribution(self, context, at, *, current_text="", input_at=None):
-        return self.contributions(self.capture(context, at, current_text=current_text, input_at=input_at), context, at)
+    def contribution(self, context, at, *, current_text="", input_at=None,
+                     max_items=MAX_ITEMS, max_chars=MAX_PAYLOAD_CHARS):
+        return self.contributions(
+            self.capture(context, at, current_text=current_text, input_at=input_at,
+                         max_items=max_items, max_chars=max_chars),
+            context, at,
+        )
 
 
 __all__ = ["ConversationAwarenessContext", "INSTRUCTION", "SNAPSHOT_VERSION", "MAX_ITEMS"]

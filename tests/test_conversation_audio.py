@@ -101,7 +101,8 @@ class ConversationAudioTests(AudioFixture, unittest.IsolatedAsyncioTestCase):
             views.append(content)
             evidence = next(m["evidence"] for m in json.loads(content[0]["text"])["materials"] if m["owner"] == "conversation.audio")
             if len(views) == 1:
-                return completion(tools=[NS(id="voice-read", type="function", function=NS(name=tool_alias("memo.list"), arguments="{}"))])
+                return completion(tools=[NS(id="voice-read", type="function",
+                    function=NS(name=tool_alias("agenda.memo"), arguments='{"action":"list"}'))])
             return completion(final_text("这段录音有声音。", evidence=evidence))
         self.native.provider.client.state.behavior = respond
         host = await self.setup_host()

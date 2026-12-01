@@ -32,12 +32,47 @@ class _PlainText(HTMLParser):
             self.parts.append(value)
 
 
+class _BlockText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.hidden += 1
+        elif tag in ("br", "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "tr"):
+            self.parts.append("\n")
+            if tag == "li":
+                self.parts.append("• ")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.hidden:
+            self.hidden -= 1
+        elif tag in ("p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "tr"):
+            self.parts.append("\n")
+
+    def handle_data(self, value):
+        if not self.hidden:
+            self.parts.append(value)
+
+
 def plain_text(value):
     if type(value) is not str:
         return ""
     parser = _PlainText()
     parser.feed(value)
     return " ".join("".join(parser.parts).split())
+
+
+def plain_blocks(value, *, limit=12000):
+    if type(value) is not str or not value.strip():
+        return ""
+    parser = _BlockText()
+    parser.feed(value)
+    lines = [" ".join(line.split()) for line in "".join(parser.parts).splitlines()]
+    lines = [line for line in lines if line and line != "•"]
+    return "\n".join(lines)[:limit]
 
 
 def parse_rss_news(raw, *, source_label):
@@ -75,9 +110,14 @@ def parse_rss_news(raw, *, source_label):
                     timestamp = (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
                 except ValueError:
                     timestamp = None
+        summary_raw = (values.get("description", "") or values.get("summary", "")
+                       or values.get("content", "") or values.get("encoded", ""))
+        body_raw = (values.get("encoded", "") or values.get("content", "")
+                    or values.get("description", "") or values.get("summary", ""))
         items.append({"id": values.get("guid", "") or values.get("id", ""),
                       "title": plain_text(values.get("title", ""))[:240],
-                      "summary": plain_text(values.get("description", "") or values.get("summary", "") or values.get("content", ""))[:1000],
+                      "summary": plain_text(summary_raw)[:1000],
+                      "full_text": plain_blocks(body_raw, limit=12000),
                       "url": link, "published_at": timestamp,
                       "source": plain_text(feed_title)[:100] or source_label,
                       "category": category})
@@ -123,6 +163,7 @@ def parse_bilibili_news(payload, *, uid):
         valid_id = type(identifier) is str and identifier.isascii() and identifier.isdecimal()
         items.append({"id": identifier if valid_id else "",
                       "title": plain_text(title)[:240], "summary": plain_text(summary)[:1000],
+                      "full_text": plain_blocks(summary, limit=12000),
                       "url": "https://t.bilibili.com/" + identifier if valid_id else "",
                       "published_at": timestamp,
                       "source": "B站 · " + (plain_text(author.get("name", ""))[:80] or uid)})

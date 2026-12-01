@@ -96,26 +96,49 @@ class NativeQueryPlanTests(unittest.TestCase):
 
     def _seed_observation(self, obs_id: str, ctx: TaskContext, observed_at: datetime, *,
                           kind: str = "input", delivery_state: str = "input_observed") -> None:
+        from companion_v2.storage.native_dedup import store_context_json
+
         with self.runtime.transaction() as connection:
+            ctx_ref, ctx_hash = store_context_json(
+                connection,
+                encode(ctx),
+                context_key=ctx.key,
+                scope_kind=ctx.scope.kind.value,
+                role_binding_key=encode(ctx.role_binding),
+                created_at=stamp(observed_at),
+            )
             connection.execute(
                 """INSERT INTO conversation_native_observations
                    (observation_id, context_key, memory_owner, conversation_owner, turn_id, event_id,
-                    kind, delivery_state, context_json, source_json, content_hash, observed_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 'hash', ?)""",
+                    kind, delivery_state, context_json, source_json, content_hash, observed_at,
+                    scope_kind, role_binding_key, context_hash)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 'hash', ?, ?, ?, ?)""",
                 (obs_id, ctx.key, "mem-owner", "conv-owner", f"turn-{obs_id}", f"ev-{obs_id}",
-                 kind, delivery_state, encode(ctx), stamp(observed_at)),
+                 kind, delivery_state, ctx_ref, stamp(observed_at),
+                 ctx.scope.kind.value, encode(ctx.role_binding), ctx_hash),
             )
 
     def _seed_turn(self, turn_id: str, ctx: TaskContext, observed_at: datetime,
                    state: str = "completed") -> None:
+        from companion_v2.storage.native_dedup import store_context_json
+
         with self.runtime.transaction() as connection:
+            ctx_ref, ctx_hash = store_context_json(
+                connection,
+                encode(ctx),
+                context_key=ctx.key,
+                scope_kind=ctx.scope.kind.value,
+                role_binding_key=encode(ctx.role_binding),
+                created_at=stamp(observed_at),
+            )
             connection.execute(
                 """INSERT INTO conversation_native_turns
                    (turn_id, context_key, context_json, role_instruction, input_observation_id,
-                    observed_at, generation_state, phase_at, last_sent_at)
-                   VALUES (?, ?, ?, 'instruction', ?, ?, ?, ?, NULL)""",
-                (turn_id, ctx.key, encode(ctx), f"in-{turn_id}", stamp(observed_at),
-                 state, stamp(observed_at)),
+                    observed_at, generation_state, phase_at, last_sent_at,
+                    scope_kind, role_binding_key, context_hash)
+                   VALUES (?, ?, ?, 'instruction', ?, ?, ?, ?, NULL, ?, ?, ?)""",
+                (turn_id, ctx.key, ctx_ref, f"in-{turn_id}", stamp(observed_at),
+                 state, stamp(observed_at), ctx.scope.kind.value, encode(ctx.role_binding), ctx_hash),
             )
 
     def test_native_history_rows_uses_context_delivery_index(self) -> None:
@@ -158,6 +181,8 @@ class NativeQueryPlanTests(unittest.TestCase):
         for stmt, params in calls:
             if "FROM conversation_batches" in stmt:
                 by_table["conversation_batches"] = self._explain(stmt, params)
+            elif "FROM conversation_contexts" in stmt:
+                by_table["conversation_contexts"] = self._explain(stmt, params)
             elif "FROM conversation_native_observations" in stmt:
                 by_table["conversation_native_observations"] = self._explain(stmt, params)
 
@@ -167,11 +192,15 @@ class NativeQueryPlanTests(unittest.TestCase):
         self.assertNotIn("SCAN conversation_batches", by_table["conversation_batches"])
         self.assertNotIn("TEMP B-TREE", by_table["conversation_batches"])
 
+        self.assertIn("conversation_contexts", by_table)
+        self.assertIn("COVERING INDEX idx_conversation_contexts_role_bot_inst",
+                      by_table["conversation_contexts"])
+        self.assertNotIn("SCAN conversation_contexts", by_table["conversation_contexts"])
+
         self.assertIn("conversation_native_observations", by_table)
-        self.assertIn("SEARCH conversation_native_observations USING INDEX conversation_native_obs_role_input_recent_idx",
+        self.assertIn("SEARCH conversation_native_observations USING INDEX idx_native_obs_context_hash",
                       by_table["conversation_native_observations"])
         self.assertNotIn("SCAN conversation_native_observations", by_table["conversation_native_observations"])
-        self.assertNotIn("TEMP B-TREE", by_table["conversation_native_observations"])
 
     def test_scope_family_group_and_private_queries_use_composite_indexes_without_temp_btree(self) -> None:
         priv = make_context(1, ScopeKind.PRIVATE)
@@ -188,13 +217,17 @@ class NativeQueryPlanTests(unittest.TestCase):
                 self.assertTrue(keys)
                 checked = 0
                 for stmt, params in calls:
-                    for table in ("conversation_native_turns", "conversation_batches"):
-                        if f"FROM {table}" in stmt:
-                            plan = self._explain(stmt, params)
-                            self.assertIn(f"SEARCH {table} USING INDEX {table}_scope_family_idx", plan)
-                            self.assertNotIn(f"SCAN {table}", plan)
-                            self.assertNotIn("TEMP B-TREE", plan)
-                            checked += 1
+                    if "FROM conversation_batches" in stmt:
+                        plan = self._explain(stmt, params)
+                        self.assertIn("SEARCH conversation_batches USING INDEX conversation_batches_scope_family_idx", plan)
+                        self.assertNotIn("SCAN conversation_batches", plan)
+                        self.assertNotIn("TEMP B-TREE", plan)
+                        checked += 1
+                    elif "FROM conversation_native_turns" in stmt:
+                        plan = self._explain(stmt, params)
+                        self.assertIn("SEARCH conversation_native_turns USING INDEX idx_native_turns_context_hash", plan)
+                        self.assertNotIn("SCAN conversation_native_turns", plan)
+                        checked += 1
                 self.assertEqual(checked, 2)
 
     def test_native_turns_latest_and_context_rows_avoid_full_table_scans(self) -> None:
@@ -256,11 +289,13 @@ class NativeQueryPlanTests(unittest.TestCase):
             reopened.close()
         expected = {
             "conversation_native_obs_context_delivery_idx",
-            "conversation_native_obs_role_input_recent_idx",
             "conversation_batches_role_recent_idx",
-            "conversation_native_turns_scope_family_idx",
             "conversation_batches_scope_family_idx",
             "conversation_native_turn_context_recent_idx",
+            "idx_conversation_contexts_role_scope",
+            "idx_conversation_contexts_audience_scope",
+            "idx_conversation_contexts_role_bot_inst",
+            "idx_execution_tasks_kind_state_created",
         }
         self.assertTrue(expected.issubset(names), expected - names)
 

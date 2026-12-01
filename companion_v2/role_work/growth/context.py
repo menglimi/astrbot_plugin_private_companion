@@ -7,6 +7,7 @@ import json
 
 from companion_v2.execution.models import TaskError, require
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind, SubjectKind
+from companion_v2.sources.dependencies import validation_batch
 from companion_v2.sources.repositories import SourceRepository
 
 from .models import GrowthState, ReferenceValidationError
@@ -119,7 +120,7 @@ class RoleGrowthContextReader:
         return GrowthMaterial(reference, purpose, payload)
 
     def candidates(self, context, at):
-        with self.runtime.read_snapshot():
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
             self._authorize(context, at)
             owner = self.owner(context)
             active = self.ledger.for_role(owner, scope=context.scope, state=GrowthState.ACTIVE, limit=SCAN_LIMIT)
@@ -142,6 +143,6 @@ class RoleGrowthContextReader:
 
     def read(self, references, context, at):
         """Reconstruct exactly the sealed records after rechecking grants and sources."""
-        with self.runtime.read_snapshot():
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
             self._authorize(context, at)
             return tuple(self._record(reference, context, at) for reference in references)

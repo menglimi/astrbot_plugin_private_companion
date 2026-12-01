@@ -27,6 +27,9 @@ from .external_materials import ParseBatch, canonical_news_url
 
 
 KEY_PREFIX = "proactive.exploration:"
+PLANNED_QUERIES_PREFIX = "proactive.exploration.planned_queries.v1:"
+PLANNED_QUERIES_TTL = timedelta(days=7)
+MAX_PLANNED_QUERIES = 4
 LOOKAHEAD_DAYS = 21
 MAX_QUERIES = 3
 RESULTS_PER_QUERY = 4
@@ -36,6 +39,69 @@ GOAL_COOLDOWN = timedelta(hours=24)
 PRIVATE_LABELS = ("生日", "纪念日", "周年")
 GIFT_TERMS = ("礼物", "推荐", "实用", "体验", "入门", "攻略", "注意")
 _PRIVATE_QUERY = re.compile(r"(\+?\d[\d -]{7,}\d|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,})")
+
+
+def sanitize_exploration_queries(raw_queries, *, limit=MAX_PLANNED_QUERIES):
+    """Deterministic PII & credential scrub for model-suggested exploration queries."""
+    if not isinstance(raw_queries, (list, tuple)):
+        return ()
+    from companion_v2.sources.privacy import redact_text, REDACTED
+    cleaned = []
+    for item in raw_queries:
+        if type(item) is not str:
+            continue
+        candidate = _safe_query(item)
+        if not candidate:
+            continue
+        redacted = redact_text(candidate)
+        if REDACTED in redacted:
+            continue
+        if redacted not in cleaned:
+            cleaned.append(redacted)
+        if len(cleaned) >= limit:
+            break
+    return tuple(cleaned)
+
+
+def _planned_queries_key(context):
+    return PLANNED_QUERIES_PREFIX + digest(context.key)
+
+
+def store_planned_queries(connection, context, queries, *, at):
+    """Persist bounded, PII-scrubbed planned exploration queries inside caller's transaction."""
+    safe = sanitize_exploration_queries(queries)
+    if not safe:
+        return ()
+    payload = json.dumps(
+        {"queries": list(safe), "planned_at": stamp(at)},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    connection.execute(
+        """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+        (_planned_queries_key(context), payload),
+    )
+    return safe
+
+
+def read_planned_queries(runtime, context, *, at):
+    """Read fresh, PII-scrubbed planned exploration queries for this private window."""
+    if runtime is None or context.scope.kind is not ScopeKind.PRIVATE:
+        return ()
+    row = runtime.read_one(
+        "SELECT value FROM runtime_metadata WHERE key = ?",
+        (_planned_queries_key(context),),
+    )
+    if row is None:
+        return ()
+    try:
+        doc = json.loads(row["value"])
+        planned_at = datetime.fromisoformat(doc["planned_at"])
+    except (TypeError, ValueError, KeyError):
+        return ()
+    if planned_at.tzinfo is None or at - planned_at > PLANNED_QUERIES_TTL or planned_at > at + timedelta(minutes=5):
+        return ()
+    return sanitize_exploration_queries(doc.get("queries", ()))
 
 
 def _interests(value):
@@ -127,12 +193,12 @@ def plan_goals(entries, interests, *, lookahead_days=LOOKAHEAD_DAYS):
     return tuple(unique)
 
 
-def build_queries(goal):
+def build_queries(goal, *, planned_queries=()):
     """Build 1-3 concrete queries for one goal.
 
-    Every query carries either an interest or the event label.  A bare
-    ``生日礼物`` query is exactly what made the old feature return shopping
-    listicles, so it is never emitted when an interest is available.
+    Prefers fresh PII-scrubbed ``planned_queries`` authored during calendar planning
+    when available and relevant, falling back cleanly to deterministic templates.
+    Every query passes ``_safe_query`` so phone numbers/emails are always blocked.
     """
     kind = goal.get("kind")
     interests = tuple(goal.get("interests") or ())
@@ -143,6 +209,18 @@ def build_queries(goal):
         text = _safe_query(value)
         if text and text not in queries:
             queries.append(text)
+
+    if planned_queries:
+        sanitized = sanitize_exploration_queries(planned_queries)
+        anchors = tuple(
+            token.casefold() for token in (label, *interests)
+            if isinstance(token, str) and len(token.strip()) >= 2
+        )
+        matched = [q for q in sanitized if any(anchor in q.casefold() for anchor in anchors)]
+        for candidate in (matched or sanitized):
+            add(candidate)
+            if len(queries) >= MAX_QUERIES:
+                return tuple(queries[:MAX_QUERIES])
 
     if kind == "birthday_gift":
         first = interests[0] if interests else ""
@@ -361,7 +439,8 @@ class ExplorationEvents:
                 self._save(context, state)
                 return
             goal = eligible[0]
-            queries = build_queries(goal)
+            planned = read_planned_queries(self.runtime, context, at=at)
+            queries = build_queries(goal, planned_queries=planned)
             if not queries:
                 state.update(last_run_at=stamp(at), last_result="no_query")
                 self._save(context, state)

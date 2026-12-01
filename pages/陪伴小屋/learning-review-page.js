@@ -22,8 +22,15 @@ window.CompanionLearningReviewPage = (() => {
     expression_view_stale:"候选已变化，请重新读取。",expression_decided:"这条规则已经处理。",
     self_review_view_stale:"指导已变化，请重新读取。",self_review_decided:"这条指导已经处理。",
     bridge_unavailable:"连接暂不可用，请重新读取。",staging_not_initialized:"角色数据尚未加载，请重新读取。"};
+  const UNAVAILABLE_REASONS = {
+    expression_rule_window_rotated: "该条目所属会话窗口已轮换，无法在当前窗口采纳。",
+    expression_rule_review_revoked: "相关样本审批已撤回或驳回，无法采纳。",
+    expression_sample_changed: "依据原文已不可读取，无法采纳，只能驳回。",
+    expression_applicability_invalid: "适用条件格式无效，无法采纳，只能驳回。",
+  };
   const e = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const norm = value => typeof value === "string" ? value.trim() : "";
+  const unavailableNotice = reason => UNAVAILABLE_REASONS[norm(reason)] || "依据已不可读取，只能驳回。";
   const sameText = (left, right) => Boolean(left && right && left === right);
   const when = value => typeof value === "string" && Number.isFinite(Date.parse(value))
     ? new Date(value).toLocaleString("zh-CN",{hour12:false,month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "时间未知";
@@ -448,7 +455,7 @@ window.CompanionLearningReviewPage = (() => {
           ${current._type==="style"&&current.source_kind==="shared_pack"?`<p class="lh-review-meta">分享包 · ${e(current.source_title||"导入规则")}</p>`:""}
           ${current._type==="style"&&(current.positive_feedback||current.negative_feedback)?`<p class="lh-review-meta">明确反馈 · 认可 ${e(current.positive_feedback||0)} / 不喜欢 ${e(current.negative_feedback||0)}</p>`:""}
           ${current._type==="style"&&current.review_reason?`<p class="lh-review-feedback-reason">${e(current.review_reason)}</p>`:""}
-          ${current.unavailable_reason?`<p class="lh-review-unavailable">依据已不可读取，只能驳回。</p>`:""}
+          ${current.unavailable_reason?`<p class="lh-review-unavailable">${e(unavailableNotice(current.unavailable_reason))}</p>`:""}
           ${proof.length?`<details class="lh-review-evidence"${proof.length<=3?" open":""}><summary>依据 · ${proof.length} 条</summary><ol>${proof.map(text=>`<li>${e(text)}</li>`).join("")}</ol></details>`:""}
         </div>
         <div class="lh-review-detail-bottom">
