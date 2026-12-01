@@ -1914,6 +1914,16 @@ window.CompanionContactPage = (() => {
     if (!Number.isFinite(numeric) || !Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return 0;
     return Math.max(0, Math.min(1, (numeric - lo) / (hi - lo)));
   }
+  const PURPOSE_GUIDANCE_MODES = [
+    ["default", "沿用内置默认"],
+    ["custom", "自定义本轮指导"],
+    ["off", "关闭内置表达/提问引导"],
+  ];
+  const PURPOSE_GUIDANCE_LABELS = {
+    default: "沿用内置默认",
+    custom: "自定义指导",
+    off: "已关闭内置引导",
+  };
   function purposeRow(name, label) {
     const enabled = value(name + ".enabled") !== false;
     const weight = Number(value(name + ".weight"));
@@ -1923,6 +1933,10 @@ window.CompanionContactPage = (() => {
       .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
     const weightVal = Math.max(0.1, Math.min(5, Number.isFinite(weight) ? weight : 1));
     const ratio = sliderRatio(weightVal, 0.1, 5).toFixed(6);
+    const rawGuidanceMode = value(name + ".guidance_mode");
+    const guidanceMode = ["default", "custom", "off"].includes(rawGuidanceMode) ? rawGuidanceMode : "default";
+    const guidancePrompt = typeof value(name + ".guidance_prompt") === "string" ? value(name + ".guidance_prompt") : "";
+    const guidanceDirty = dirty(name + ".guidance_mode") || dirty(name + ".guidance_prompt");
     return `<article class="ct-purpose${enabled ? " is-on" : ""}"
       data-purpose="${e(name)}">
       <label class="ct-check">
@@ -1944,6 +1958,28 @@ window.CompanionContactPage = (() => {
           : status === "available" ? `<span class="ct-chip is-ok">全局默认开启</span>`
           : `<span class="ct-chip">待配置</span>`}
       </div>
+      <details class="ct-purpose-guidance${guidanceDirty ? " is-dirty" : ""}"${guidanceMode !== "default" || guidanceDirty ? " open" : ""}>
+        <summary class="ct-purpose-guidance-summary">
+          <span>本轮表达指导（round_guidance）</span>
+          <span class="ct-purpose-guidance-pill is-${e(guidanceMode)}">${e(PURPOSE_GUIDANCE_LABELS[guidanceMode])}</span>
+        </summary>
+        <div class="ct-purpose-guidance-body">
+          <label class="ct-purpose-guidance-control">
+            <span>指导模式</span>
+            <select data-field="${e(name)}.guidance_mode" aria-label="${e(label)} 本轮指导模式">
+              ${PURPOSE_GUIDANCE_MODES.map(([modeKey, modeLabel]) =>
+                `<option value="${modeKey}"${guidanceMode === modeKey ? " selected" : ""}>${e(modeLabel)}</option>`
+              ).join("")}
+            </select>
+          </label>
+          <p class="ct-purpose-guidance-hint">仅控制「${e(label)}」在 round_guidance 中的内置表达、提问与换话题引导；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。</p>
+          ${guidanceMode === "custom" || guidancePrompt ? `<label class="ct-purpose-guidance-prompt">
+            <span>自定义本轮指导<small>最多 2000 字${guidanceMode !== "custom" ? " · 切换为「自定义本轮指导」后生效" : ""}</small></span>
+            <textarea data-field="${e(name)}.guidance_prompt" rows="2" maxlength="2000"
+              placeholder="例如：自然分享一个具体念头即可，不必主动提问或举例。">${e(guidancePrompt)}</textarea>
+          </label>` : ""}
+        </div>
+      </details>
     </article>`;
   }
   function purposeMatches(name) {
@@ -2750,7 +2786,7 @@ window.CompanionContactPage = (() => {
   };
   function viewForField(field = "", section = "") {
     if (field && Object.hasOwn(FIELD_VIEW_OVERRIDES, field)) return FIELD_VIEW_OVERRIDES[field];
-    if (field && /^[a-z0-9_]+\.(enabled|weight|pause_until)$/.test(field)) return "purposes";
+    if (field && /^[a-z0-9_]+\.(enabled|weight|pause_until|guidance_mode|guidance_prompt)$/.test(field)) return "purposes";
     if (section && Object.hasOwn(SECTION_VIEW_MAP, section)) return SECTION_VIEW_MAP[section];
     return "dial";
   }
@@ -2793,7 +2829,7 @@ window.CompanionContactPage = (() => {
       const tiers = root.querySelector(".ct-tiers, [data-tier]");
       if (tiers) return tiers;
     }
-    const purposeMatch = /^([a-z0-9_]+)\.(enabled|weight|pause_until)$/.exec(field || "");
+    const purposeMatch = /^([a-z0-9_]+)\.(enabled|weight|pause_until|guidance_mode|guidance_prompt)$/.exec(field || "");
     if (purposeMatch) {
       const card = root.querySelector(`[data-purpose="${purposeMatch[1]}"]`);
       if (card) return card;
@@ -3126,6 +3162,9 @@ window.CompanionContactPage = (() => {
     }
     const field = event.target.closest("[data-field]");
     if (field && field.type === "range") changed(event);
+    else if (field && field.tagName === "TEXTAREA" && String(field.dataset.field || "").endsWith(".guidance_prompt")) {
+      set(field.dataset.field, field.value);
+    }
   }
   async function copyTestInstruction(id) {
     const item = TEST_INSTRUCTIONS.find(candidate => candidate.id === id);

@@ -148,7 +148,7 @@ def _duplicate_match_reason(candidate, existing, *, allow_approximate=True):
     return None
 
 
-def role_state_for_prompt(summary, purpose):
+def role_state_for_prompt(summary, purpose, *, injection_mode="full", intensity=None):
     """Keep bodily status out of generic proactive contact prompts.
 
     Hunger and health are useful to meal, care or environment contacts, but a
@@ -156,6 +156,10 @@ def role_state_for_prompt(summary, purpose):
     turn it into a status report and invent the user's eating habits. Keep the
     rest of the already-reviewed state material intact so pacing and sleep
     presentation continue to use the same contract.
+
+    When ``injection_mode == "feeling_only"`` (or ``intensity == 0``), strip
+    numeric energy, mood axes, and numeric sleep telemetry while preserving
+    existing subjective feeling text and awake/asleep state.
     """
 
     if not isinstance(summary, dict) or purpose is None:
@@ -166,6 +170,17 @@ def role_state_for_prompt(summary, purpose):
         result.pop("hunger", None)
     if purpose not in ("meal", "care", "environment"):
         result.pop("health", None)
+    if injection_mode == "feeling_only" or intensity == 0:
+        result.pop("energy", None)
+        result.pop("mood_axes", None)
+        result.pop("location", None)
+        sleep = result.get("sleep_execution")
+        if isinstance(sleep, dict):
+            exec_state = sleep.get("state")
+            if isinstance(exec_state, str) and exec_state in ("awake", "sleeping", "interrupted"):
+                result["sleep_execution"] = {"state": exec_state}
+            else:
+                result.pop("sleep_execution", None)
     return result or None
 
 
@@ -358,6 +373,21 @@ class ProactiveContacts:
             summary["sleep_execution"] = {key: sleep[key] for key in (
                 "state", "awake_minutes", "sleep_pressure", "sleep_debt_minutes") if key in sleep}
         return summary or None
+
+    def _proactive_state_injection_options(self, context):
+        if self.role_state is None:
+            return "full", None
+        try:
+            values, _ = self.role_state.settings(context)
+        except Exception:
+            return "full", None
+        mode = values.get("proactive_state_injection_mode", "full")
+        if mode not in ("full", "feeling_only"):
+            mode = "full"
+        intensity = values.get("humanized_state_intensity")
+        if type(intensity) is not int or not 0 <= intensity <= 100:
+            intensity = None
+        return mode, intensity
 
     def _annual_calendars(self, context):
         if self.role_state is None:
@@ -1348,13 +1378,16 @@ class ProactiveContacts:
         memory = () if job.administrator_test else self._memory_materials(job, records)
         invitation_schedule = (self._invitation_schedule(job.context, at, preferences.values["quiet_timezone"])
                                if job.intent.purpose == "invitation" and not job.administrator_test else None)
+        state_mode, state_intensity = self._proactive_state_injection_options(job.context)
         base = request_for(job, records, preferences, history, last_reply=last_reply,
             dialogue=dialogue, memory=memory,
             rhythm_snapshot=None if job.administrator_test else self.budget.rhythm_snapshot(job.context, preferences, at),
             role_state=None if job.administrator_test else role_state_for_prompt(
-                self._role_state_summary(job.context, at), job.intent.purpose),
+                self._role_state_summary(job.context, at), job.intent.purpose,
+                injection_mode=state_mode, intensity=state_intensity),
             invitation_schedule=invitation_schedule, annual_calendars=self._annual_calendars(job.context))
-        request = plan_request_for(base, job, records, prompt_overrides=prompt_overrides,
+        request = plan_request_for(base, job, records, preferences=preferences,
+                                   prompt_overrides=prompt_overrides,
                                    history_count=history_count)
         fits, detail = self._contact_request_fits(run, request)
         if not fits:
@@ -1363,7 +1396,8 @@ class ProactiveContacts:
             base = request_for(job, records, preferences, (), last_reply=None, dialogue=(), memory=(),
                                invitation_schedule=invitation_schedule,
                                annual_calendars=self._annual_calendars(job.context))
-            request = plan_request_for(base, job, records, prompt_overrides=prompt_overrides,
+            request = plan_request_for(base, job, records, preferences=preferences,
+                                       prompt_overrides=prompt_overrides,
                                        history_count=history_count)
             fits, detail = self._contact_request_fits(run, request)
             if not fits:
@@ -1562,8 +1596,10 @@ class ProactiveContacts:
             expression_materials = self._expression_materials(job, contact_id)
             rhythm_snapshot = (None if job.administrator_test else
                                self.budget.rhythm_snapshot(job.context, preferences, at))
+            state_mode, state_intensity = self._proactive_state_injection_options(job.context)
             role_state = (None if job.administrator_test else role_state_for_prompt(
-                self._role_state_summary(job.context, at), job.intent.purpose))
+                self._role_state_summary(job.context, at), job.intent.purpose,
+                injection_mode=state_mode, intensity=state_intensity))
             recent_life = (None if job.administrator_test
                            or (source_origin and any(k in source_origin for k in ("activity_event", "journal_event")))
                            else self._recent_life_summary(job.context, at))
@@ -2322,7 +2358,9 @@ class ProactiveContacts:
                  "awaiting_user_reply": self._awaiting_user_reply(last_reply, data.get("interaction")),
                  "dedup_instruction": dedup_instruction, "dedup_cutoff": dedup_cutoff,
                  "role_state": role_state_for_prompt(
-                     self._role_state_summary(context, at), data["purpose"])}
+                     self._role_state_summary(context, at), data["purpose"],
+                     **dict(zip(("injection_mode", "intensity"),
+                                self._proactive_state_injection_options(context))))}
         pending_review = data.get("pending_expression_review")
         guard = data.get("judge_rewrite_guard") or {}
         expression_review_rules = ()

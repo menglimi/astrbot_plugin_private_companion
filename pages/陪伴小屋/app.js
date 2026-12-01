@@ -6706,7 +6706,7 @@ function contactSearchView(entry){
     return window.CompanionContactPage.viewForField(field,section);
   }
   if(field&&Object.hasOwn(CONTACT_FIELD_VIEW_OVERRIDES,field))return CONTACT_FIELD_VIEW_OVERRIDES[field];
-  if(field&&/^[a-z0-9_]+\.(enabled|weight|pause_until)$/.test(field))return 'purposes';
+  if(field&&/^[a-z0-9_]+\.(enabled|weight|pause_until|guidance_mode|guidance_prompt)$/.test(field))return 'purposes';
   if(section&&Object.hasOwn(CONTACT_SECTION_VIEW_MAP,section))return CONTACT_SECTION_VIEW_MAP[section];
   return 'dial';
 }
@@ -7161,6 +7161,7 @@ function applySearchHighlight(element){
   timer?.unref?.();
 }
 window.CompanionSearchHighlight=applySearchHighlight;
+window.CompanionSettingJump=entry=>openSearchSetting({entry});
 function focusTokenTaskElement(element,{highlight=false}={}){
   if(!element)return false;
   expandAncestorDetails(element);

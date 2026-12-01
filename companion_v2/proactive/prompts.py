@@ -1,5 +1,6 @@
 """Contact expression remains a persona decision; evidence and intent are data."""
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import json
 import re
@@ -182,6 +183,10 @@ TOPIC_CONTINUITY_INSTRUCTION = CONTACT_CONTINUITY
 INSTRUCTION = CONTACT_GUIDANCE + CONTACT_FORMAT
 SKIP_REASONS = frozenset({"insufficient_context", "no_natural_opening", "purpose_mismatch",
                           "repetitive", "respect_user_boundary", "other"})
+RHYTHM_FACTS_INSTRUCTION = (
+    "contact_intent.rhythm 是本窗口真实送达节奏的摘要，不含未发送草稿；"
+    "每日上限是保护边界，不是要完成的目标。"
+)
 RHYTHM_INSTRUCTION = (
     "contact_intent.rhythm 是本窗口真实送达节奏的摘要，不含未发送草稿；它只是判断是否值得打扰的软线索，不是新的限额或固定间隔。"
     "每日上限是保护边界，不是要完成的目标，也不必平均摊满；有自然内容时可以在合适的窗口开口。"
@@ -221,6 +226,26 @@ PURPOSE_INSTRUCTIONS = {
     "meal": "饭点只是角色自己的生活节奏背景，不是给用户的三餐打卡，也不要求每顿都开口。优先分享角色自己的用餐念头、刚忙完的一点日常或接回原对话里仍有意义的话题；食物不是必选话题。想分享吃饭时，可以直接说具体的食物细节、手边可用的图片/表情，或偶尔让对方猜；“我正在吃饭”也不是不能说，只是后面最好有具体内容或情绪。猜谜不必每顿都用，也不要每次都问。不默认问对方吃没吃、不提醒按时吃饭、不作健康建议，也不把饭点说成对方已经用餐的事实。用户已答过同一餐次时不要再换说法确认；没有新内容、刚联系过或显得打扰时 skip。",
     "screen": "只提及授权分析明确支持、与当前切口直接相关的一点观察；不暴露无关应用、窗口、文字或隐私细节，不推断用户意图、身份、情绪或正在执行的任务。",
 }
+
+
+def resolve_purpose_guidance(preferences_values, purpose):
+    """Resolve per-purpose round_guidance mode, copy, and rhythm-nudge policy.
+
+    - ``"default"``: inherits built-in v7.4.0 purpose & rhythm guidance unchanged.
+    - ``"custom"``: injects custom guidance text and keeps factual rhythm bounds only.
+    - ``"off"``: omits built-in questioning/example/cadence nudges while preserving
+      factual rhythm bounds, contact origin, source checks, and JSON contract.
+    """
+    values = preferences_values if isinstance(preferences_values, Mapping) else {}
+    mode = values.get(f"{purpose}.guidance_mode", "default")
+    if mode not in ("default", "custom", "off"):
+        mode = "default"
+    if mode == "off":
+        return "off", "", False
+    if mode == "custom":
+        custom = str(values.get(f"{purpose}.guidance_prompt") or "").strip()
+        return "custom", custom, False
+    return "default", PURPOSE_INSTRUCTIONS[purpose], True
 ORIGIN_INSTRUCTIONS = {
     "outfit_event": "分享角色当天已经生成的穿搭图，正文自然说出一点搭配想法。行程素材只表示计划，画面是角色创作；不补写未发生的出行或体验。",
     "relationship_event": "这是主动表达方向，不代表用户说过特定关键词或当前有同等意愿。关系修复须有可核验分歧，否则改为自然表达或 skip。",
@@ -471,7 +496,9 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
     if isinstance(greeting_event, dict) and greeting_event.get("kind") == "insomnia_night":
         greeting_instruction = "\n".join(filter(None, (
             greeting_instruction, overrides.get("contact_night_greeting", INSOMNIA_GREETING_INSTRUCTION))))
-    purpose_instruction = PURPOSE_INSTRUCTIONS[job.intent.purpose]
+    _guidance_mode, purpose_instruction, full_rhythm_guidance = resolve_purpose_guidance(
+        preferences.values, job.intent.purpose,
+    )
     origin = job.automatic_origin or getattr(job, "diagnostic_origin", None) or {}
     relationship = origin.get("relationship_event") if isinstance(origin, dict) else None
     if isinstance(relationship, dict):
@@ -512,7 +539,10 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
             if administrator_test else "")
     if administrator_test:
         diagnostic_instruction += DIAGNOSTIC_PRESENTATION_INSTRUCTION
-    rhythm_instruction = RHYTHM_INSTRUCTION if rhythm_snapshot is not None and not administrator_test else ""
+    rhythm_instruction = (
+        (RHYTHM_INSTRUCTION if full_rhythm_guidance else RHYTHM_FACTS_INSTRUCTION)
+        if rhythm_snapshot is not None and not administrator_test else ""
+    )
     if getattr(job, "diagnostic_image_intent", None):
         diagnostic_instruction += (
             "\n管理员已确认这是一次主动图片发送验收。请写一段简短、自然、完整且适合 QQ 的主动正文，"

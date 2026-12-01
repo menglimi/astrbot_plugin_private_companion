@@ -708,7 +708,8 @@ class ConversationMessages:
         if state_materials:
             from companion_v2.system_prompts.context import SystemPromptContext
             cycle_guidance = SystemPromptContext(self.runtime).overrides(context).get("reply_cycle")
-            request = replace(request, instruction=request.instruction + "\n" + STATE_INSTRUCTION
+            state_base = self.role_state_context.base_instruction(state_materials)
+            request = replace(request, instruction=request.instruction + "\n" + state_base
                               + self.role_state_context.instruction(state_materials, cycle_guidance=cycle_guidance))
         if isinstance(saved, dict) and saved.get("busy_delay") is True:
             request = replace(request, instruction=request.instruction + "\n" + BUSY_DELAY_INSTRUCTION)

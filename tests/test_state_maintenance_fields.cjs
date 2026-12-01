@@ -266,3 +266,32 @@ test("日程密度支持简约留白、均衡日常与充实全天，并向后�
   const summary=m.planningSummary({settings:{...base,planning_density:"full_day"},planning:{enabled:true,running:false}},String);
   assert.match(summary,/充实全天（6–10 项）/);
 });
+
+test("普通私聊与主动联系状态注入模式支持完整状态与仅带当前感受，并兼容缺省快照",()=>{
+  const m=load();
+  for(const key of ["reply_state_injection_mode","proactive_state_injection_mode"]){
+    assert.ok(m.fields("home").includes(key),key);
+    assert.equal(m.validField(key,"full"),true,key);
+    assert.equal(m.validField(key,"feeling_only"),true,key);
+    assert.equal(m.validField(key,"compact"),false,key);
+  }
+  const homeBase={enabled:true,maintenance_grant_scope:"role",maintenance_minutes:30,
+    energy_enabled:true,home_show_energy:true,health_enabled:true,home_show_health:true,home_only_special_health:false,
+    hunger_enabled:true,home_show_hunger:true,home_only_special_hunger:false,sleep_enabled:true,home_show_sleep:true,home_only_special_sleep:false,
+    cycle_enabled:false,home_show_cycle:true,home_only_special_cycle:false,mood_enabled:true,home_show_mood:true,
+    busy_enabled:true,home_show_busy:true,home_only_special_busy:false,location_enabled:true,home_show_location:true};
+  const normalizedDefault=m.normalized("home",homeBase);
+  assert.equal(normalizedDefault.reply_state_injection_mode,"full");
+  assert.equal(normalizedDefault.proactive_state_injection_mode,"full");
+  const normalizedCustom=m.normalized("home",{...homeBase,reply_state_injection_mode:"feeling_only",proactive_state_injection_mode:"feeling_only"});
+  assert.equal(normalizedCustom.reply_state_injection_mode,"feeling_only");
+  assert.equal(normalizedCustom.proactive_state_injection_mode,"feeling_only");
+  const form=m.form({kind:"home",values:{...homeBase,reply_state_injection_mode:"feeling_only",proactive_state_injection_mode:"full"}},String);
+  assert.match(form,/前台状态注入模式/);
+  assert.match(form,/data-state-field="reply_state_injection_mode"/);
+  assert.match(form,/data-state-field="proactive_state_injection_mode"/);
+  assert.match(form,/仅带当前感受/);
+  const search=m.searchEntries();
+  assert.ok(search.some(item=>item.field==="reply_state_injection_mode"&&item.aliases.includes("仅带当前感受")));
+  assert.ok(search.some(item=>item.field==="proactive_state_injection_mode"&&item.aliases.includes("主动联系仅带当前感受")));
+});

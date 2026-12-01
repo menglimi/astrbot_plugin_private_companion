@@ -2,29 +2,129 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from companion_v2.conversation.private_reply_context import INSTRUCTION as PRIVATE_REPLY_INSTRUCTION
+from companion_v2.proactive.configuration import PURPOSES as PROACTIVE_PURPOSES
+from companion_v2.proactive.prompts import (
+    PURPOSE_INSTRUCTIONS as PROACTIVE_PURPOSE_INSTRUCTIONS,
+    RHYTHM_FACTS_INSTRUCTION as PROACTIVE_RHYTHM_FACTS_INSTRUCTION,
+    RHYTHM_INSTRUCTION as PROACTIVE_RHYTHM_INSTRUCTION,
+    resolve_purpose_guidance,
+)
 from companion_v2.role_work.state.cycle_prompts import MAINTENANCE as CYCLE_FORMAT
 
 from . import background_rules as rules
 from .catalog import ENTRY_BY_KEY
 
 
-def _setting(key, condition="", *, condition_key=""):
-    block = {"key": key, "label": ENTRY_BY_KEY[key].label, "condition": condition}
+INJECTION_SLOT_LABELS = {
+    "system": "System 规则",
+    "user_context": "本轮 User 上下文",
+    "round_guidance": "主动本轮指导",
+    "task_prompt": "任务与人格前缀",
+}
+
+PURPOSE_BUCKET_SECTIONS = {
+    "affection": "bond",
+    "care": "bond",
+    "play": "bond",
+    "repair": "bond",
+    "chat": "bond",
+    "greeting": "daily",
+    "followup": "daily",
+    "invitation": "daily",
+    "reminder": "daily",
+    "meal": "daily",
+    "life": "share",
+    "creation": "share",
+    "news": "share",
+    "environment": "share",
+    "screen": "share",
+}
+
+_PROACTIVE_SCENES = frozenset({"contact", "contact-plan", "contact-write"})
+
+
+def _jump_setting(group, section, field, *, label=""):
+    source_field = f"{group}.{field}"
+    return {
+        "kind": "setting",
+        "group": group,
+        "section": section,
+        "field": field,
+        "label": label or source_field,
+    }
+
+
+def _jump_system_prompt(key):
+    source_field = f"system.prompts.{key}"
+    return {
+        "kind": "system_prompt",
+        "key": key,
+        "field": source_field,
+        "label": source_field,
+    }
+
+
+def _setting(key, condition="", *, condition_key="", injection_slot="system", trigger_condition=""):
+    block = {
+        "key": key,
+        "label": ENTRY_BY_KEY[key].label,
+        "condition": condition,
+        "injection_slot": injection_slot,
+        "trigger_condition": trigger_condition or condition,
+    }
     if condition_key:
         block["condition_key"] = condition_key
     return block
 
 
-def _fixed(label, text, condition="", *, condition_key=""):
-    block = {"label": label, "fixed": text.strip(), "condition": condition}
+def _fixed(label, text, condition="", *, condition_key="", injection_slot="system", trigger_condition=""):
+    block = {
+        "label": label,
+        "fixed": text.strip(),
+        "condition": condition,
+        "injection_slot": injection_slot,
+        "trigger_condition": trigger_condition or condition,
+    }
     if condition_key:
         block["condition_key"] = condition_key
     return block
 
 
-def _material(label, text, condition=""):
-    return {"label": label, "placeholder": text, "condition": condition}
+def _material(
+    label,
+    text,
+    condition="",
+    *,
+    injection_slot="user_context",
+    trigger_condition="",
+    source_field="",
+    jump_target=None,
+):
+    block = {
+        "label": label,
+        "placeholder": text,
+        "condition": condition,
+        "injection_slot": injection_slot,
+        "trigger_condition": trigger_condition or condition,
+    }
+    if source_field:
+        block["source_field"] = source_field
+    if jump_target:
+        block["jump_target"] = jump_target
+    return block
+
+
+def _dynamic(dynamic_kind, label, *, injection_slot, condition="", trigger_condition=""):
+    return {
+        "dynamic_kind": dynamic_kind,
+        "label": label,
+        "condition": condition,
+        "injection_slot": injection_slot,
+        "trigger_condition": trigger_condition or condition,
+    }
 
 
 def _scene(key, label, *blocks):
@@ -47,76 +147,301 @@ def estimate_tokens(text: str) -> int:
 
 
 def build_preview():
-    """Static scene topology with runtime templates and material placeholders."""
-    identity = _material("角色设定与任务提示", "[所选角色的人格] [模型任务提示]")
-    contact_material = _material("当轮材料", "[联系由头] [时区与时间] [已授权的对话历史、回执和来源]")
-    contact_options = _material("联系目的与来源说明", "[当前目的和来源的规则] [当轮可用能力]",
-                                "随联系目的、来源和发送能力变化")
-    contact_style = _material("主动表达与篇幅", "[主动表达模板] [篇幅与风格补充]", "由主动联系设置控制")
-    contact_image = _setting("contact_image", "本轮生图可用")
+    """Static scene topology with runtime templates, injection slots, and material placeholders."""
+    identity = _material(
+        "角色设定与任务提示",
+        "[所选角色的人格] [模型任务提示]",
+        injection_slot="task_prompt",
+        trigger_condition="每次后台模型调用",
+    )
+    contact_material = _material(
+        "当轮事实材料",
+        "[联系由头与目的] [今日已发次数与每日上限] [对方近期回应状态] [时区与时间] [已授权的对话历史、回执和来源]",
+        injection_slot="user_context",
+        trigger_condition="每次主动联系（事实材料与来源核验始终保留）",
+    )
+    contact_options = _material(
+        "来源边界与可用能力",
+        "[来源核验边界] [话题去重窗口] [语音 / 表情包 / 戳一戳等可用能力]",
+        "随来源和发送能力变化",
+        injection_slot="round_guidance",
+        trigger_condition="随本轮来源类型与已启用的互动能力变化",
+    )
+    contact_style = _material(
+        "主动表达与篇幅",
+        "[主动表达模板] [篇幅与风格补充]",
+        "由主动联系设置控制",
+        injection_slot="system",
+        trigger_condition="主动联系表达模板与篇幅设置",
+        source_field="proactive.contact.expression_prompt",
+        jump_target=_jump_setting("proactive.contact", "prompts", "expression_prompt"),
+    )
+    contact_image = _setting(
+        "contact_image",
+        "本轮生图可用",
+        injection_slot="round_guidance",
+        trigger_condition="主动联系 · 本轮随消息生图可用时",
+    )
     greetings = (
-        _setting("contact_greeting", "日常问候机会", condition_key="daily_greeting"),
-        _setting("contact_night_greeting", "夜间问候机会", condition_key="night_greeting"),
+        _setting(
+            "contact_greeting",
+            "日常问候机会",
+            condition_key="daily_greeting",
+            injection_slot="round_guidance",
+            trigger_condition="主动联系 · 问候目的或早/午/晚日常问候窗口",
+        ),
+        _setting(
+            "contact_night_greeting",
+            "夜间问候机会",
+            condition_key="night_greeting",
+            injection_slot="round_guidance",
+            trigger_condition="主动联系 · 深夜低压力问候窗口",
+        ),
+    )
+    proactive_state = _dynamic(
+        "proactive_role_state",
+        "角色状态注入 · 主动联系",
+        injection_slot="user_context",
+        condition="由角色状态注入模式与表达强度控制",
+    )
+    proactive_purpose = _dynamic(
+        "proactive_purpose_guidance",
+        "本轮目的表达指导（round_guidance）",
+        injection_slot="round_guidance",
+        condition="按各主动联系契机独立设置：沿用默认 / 自定义 / 关闭",
+    )
+    proactive_rhythm = _dynamic(
+        "proactive_rhythm_guidance",
+        "主动联系节奏说明（round_guidance）",
+        injection_slot="round_guidance",
+        condition="单阶段主动联系 · 随所选目的引导模式裁剪换话题与提问提示",
     )
     return (
-        _scene("reply", "普通聊天",
-            _material("宿主会话", "[AstrBot 人格] [宿主历史]"),
-            _setting("reply_style"),
-            _setting("reply_policy"),
-            _fixed("私聊时序协议", PRIVATE_REPLY_INSTRUCTION),
-            _setting("background"), _setting("memory", "私聊记忆可用"),
-            _setting("relationship", "当前私聊相处资料可用"), _setting("knowledge", "角色知识可用"),
-            _setting("reply_time_style", "感知中启用了当前时间", condition_key="current_time"),
-            _material("私聊与感知材料", "[当前时间] [角色状态] [生活记录] [主动消息回执] [本轮原话]",
-                      "取量由感知设置控制"),
-            _setting("reply_cycle", "私聊材料含适用的周期时间线。默认附带当前阶段建议",
-                     condition_key="state_cycle"),
-            _setting("voice_rules", "本轮由模型编写语音标签"),
-            _setting("voice_drama", "使用 Drama 3 朗读"), _setting("voice_indextts", "使用 IndexTTS2 朗读")),
-        _scene("contact", "主动联系 · 单阶段", identity,
-            _setting("contact_compose"), _fixed("材料归属", rules.CONTACT_EVIDENCE),
-            _fixed("输出协议", rules.CONTACT_FORMAT), _setting("contact_continuity"),
-            contact_style, contact_material, contact_options, contact_image, *greetings),
-        _scene("contact-plan", "主动联系 · 规划", identity,
-            _setting("contact_plan"), _fixed("材料归属", rules.CONTACT_EVIDENCE),
-            _fixed("输出协议", rules.CONTACT_PLAN_FORMAT), _setting("contact_continuity"),
-            contact_material, contact_options),
-        _scene("contact-write", "主动联系 · 写作", identity,
-            _setting("contact_write"), _fixed("材料归属", rules.CONTACT_EVIDENCE),
-            _fixed("输出协议", rules.CONTACT_WRITE_FORMAT), contact_style, contact_material,
-            _material("规划结果", "[本次切口、依据和需要避开的旧话题]", "规划决定发送时"),
-            contact_options, contact_image, *greetings),
-        _scene("proactive-judge", "主动联系 · 发送前自检", identity,
-            _setting("proactive_judge", "开启主动发送前人格自检时", condition_key="proactive_judge"),
-            _fixed("输出协议", rules.PROACTIVE_JUDGE_FORMAT, "开启主动发送前人格自检时",
-                   condition_key="proactive_judge"),
-            _setting("contact_continuity"),
-            _material("草稿与核验材料", "[待检草稿] [联系由头与时区] [近期问答与已发消息] [角色状态]")),
-        _scene("state", "状态维护", identity,
-            _setting("state_maintenance"), _fixed("状态归属", rules.STATE_EVIDENCE),
-            _fixed("输出协议", rules.STATE_MAINTENANCE_FORMAT),
-            _fixed("周期输出协议", CYCLE_FORMAT, "周期模拟开启", condition_key="state_cycle"),
-            _setting("state_cycle", "周期适用性符合时加入。默认模式也加入当前已识别阶段的建议",
-                     condition_key="state_cycle"),
-            _setting("state_expression", "至少一项已启用的状态配置填写了表达偏好",
-                     condition_key="state_expression"),
-            _material("关闭的项目与心情格式", "[当轮停用的模拟字段] [心情结构]", "随角色设置变化"),
-            _setting("state_mood", "心情模拟开启", condition_key="state_mood"),
-            _material("数值与任务条件", "[心情范围或保留数值] [技能说明] [对话干预说明]", "随本轮条件变化"),
-            _material("本轮维护材料", "[当前时区与日程] [带原时间的历史状态] [当前阶段的配置偏好] [近期互动] [执行回执]")),
-        _scene("diary", "日记", identity,
-            _setting("journal_common"), _fixed("素材归属", rules.JOURNAL_EVIDENCE),
-            _setting("journal_diary"), _fixed("输出协议", rules.JOURNAL_DIARY_FORMAT),
-            _setting("journal_derivatives", "同轮提取日记摘要时"),
-            _material("写作材料", "[目标日期] [入选素材] [近期日记] [角色写作偏好]")),
-        _scene("dream", "梦境", identity,
-            _setting("journal_common"), _fixed("素材归属", rules.JOURNAL_EVIDENCE),
-            _setting("journal_dream"), _fixed("输出协议", rules.JOURNAL_DREAM_FORMAT),
-            _setting("journal_derivatives", "同轮提取梦境摘要时"),
-            _material("写作材料", "[目标日期] [入选素材] [近期梦境] [梦境题材和余韵设置]")),
-        _scene("journal-derivatives", "日记与梦境 · 摘要", identity,
-            _setting("journal_derivatives"), _fixed("素材归属", rules.JOURNAL_EVIDENCE),
-            _fixed("输出协议", rules.JOURNAL_DERIVE_FORMAT), _material("原文", "[已保存的日记或梦境]")),
+        _scene(
+            "reply",
+            "普通聊天",
+            _material(
+                "宿主会话",
+                "[AstrBot 人格] [宿主历史]",
+                injection_slot="task_prompt",
+                trigger_condition="每次普通聊天（宿主会话前缀）",
+            ),
+            _setting("reply_style", trigger_condition="每次普通私聊与群聊"),
+            _setting("reply_policy", trigger_condition="每次普通私聊与群聊"),
+            _fixed("私聊时序协议", PRIVATE_REPLY_INSTRUCTION, trigger_condition="每次普通聊天（固定协议）"),
+            _setting("background", trigger_condition="存在任意陪伴背景材料时"),
+            _setting("memory", "私聊记忆可用", trigger_condition="私聊记忆材料可用时"),
+            _setting("relationship", "当前私聊相处资料可用", trigger_condition="当前私聊相处资料可用时"),
+            _setting("knowledge", "角色知识可用", trigger_condition="角色知识材料可用时"),
+            _setting(
+                "reply_time_style",
+                "感知中启用了当前时间",
+                condition_key="current_time",
+                trigger_condition="感知设置启用「当前时间」时",
+            ),
+            _dynamic(
+                "reply_role_state",
+                "角色状态注入 · 普通私聊",
+                injection_slot="user_context",
+                condition="由普通私聊状态注入模式与表达强度控制",
+            ),
+            _dynamic(
+                "reply_life_records",
+                "生活记录（阅读记录与日记/梦境）",
+                injection_slot="user_context",
+                condition="由日记与生活设置独立控制，不受状态仅感受模式影响",
+            ),
+            _material(
+                "私聊与感知材料",
+                "[当前时间] [主动消息回执] [本轮原话]",
+                "取量由感知设置控制",
+                injection_slot="user_context",
+                trigger_condition="每轮普通私聊 · 由感知设置控制取量",
+                source_field="conversation.perception.calendar_enabled",
+                jump_target=_jump_setting("conversation.perception", "environment", "calendar_enabled"),
+            ),
+            _setting(
+                "reply_cycle",
+                "私聊材料含适用的周期时间线。默认附带当前阶段建议",
+                condition_key="state_cycle",
+                injection_slot="user_context",
+                trigger_condition="状态设置开启周期模拟且私聊材料含适用周期时间线时",
+            ),
+            _setting("voice_rules", "本轮由模型编写语音标签", trigger_condition="本轮启用陪伴语音且由模型写标签时"),
+            _setting("voice_drama", "使用 Drama 3 朗读", trigger_condition="本轮朗读引擎为 FishAudio Drama 3 时"),
+            _setting("voice_indextts", "使用 IndexTTS2 朗读", trigger_condition="本轮朗读引擎为 IndexTTS2 时"),
+        ),
+        _scene(
+            "contact",
+            "主动联系 · 单阶段",
+            identity,
+            _setting("contact_compose", trigger_condition="主动联系 · 单阶段生成"),
+            _fixed("材料归属", rules.CONTACT_EVIDENCE, trigger_condition="每次主动联系（固定安全边界）"),
+            _fixed("输出协议", rules.CONTACT_FORMAT, trigger_condition="每次主动联系（固定 send/skip JSON 协议）"),
+            _setting("contact_continuity", trigger_condition="主动联系 · 话题承接与收尾判断"),
+            contact_style,
+            contact_material,
+            proactive_state,
+            proactive_purpose,
+            proactive_rhythm,
+            contact_options,
+            contact_image,
+            *greetings,
+        ),
+        _scene(
+            "contact-plan",
+            "主动联系 · 规划",
+            identity,
+            _setting("contact_plan", trigger_condition="主动联系 · 双阶段规划"),
+            _fixed("材料归属", rules.CONTACT_EVIDENCE, trigger_condition="每次主动规划（固定安全边界）"),
+            _fixed("输出协议", rules.CONTACT_PLAN_FORMAT, trigger_condition="每次主动规划（固定 JSON 协议）"),
+            _setting("contact_continuity", trigger_condition="主动联系 · 规划阶段话题承接"),
+            contact_material,
+            proactive_state,
+            proactive_purpose,
+            contact_options,
+        ),
+        _scene(
+            "contact-write",
+            "主动联系 · 写作",
+            identity,
+            _setting("contact_write", trigger_condition="主动联系 · 双阶段写作"),
+            _fixed("材料归属", rules.CONTACT_EVIDENCE, trigger_condition="每次主动写作（固定安全边界）"),
+            _fixed("输出协议", rules.CONTACT_WRITE_FORMAT, trigger_condition="每次主动写作（固定 JSON 协议）"),
+            contact_style,
+            contact_material,
+            proactive_state,
+            _material(
+                "规划结果",
+                "[本次切口、依据和需要避开的旧话题]",
+                "规划决定发送时",
+                injection_slot="user_context",
+                trigger_condition="双阶段规划决定 send 时注入",
+            ),
+            proactive_purpose,
+            contact_options,
+            contact_image,
+            *greetings,
+        ),
+        _scene(
+            "proactive-judge",
+            "主动联系 · 发送前自检",
+            identity,
+            _setting(
+                "proactive_judge",
+                "开启主动发送前人格自检时",
+                condition_key="proactive_judge",
+                trigger_condition="开启主动发送前人格自检时",
+            ),
+            _fixed(
+                "输出协议",
+                rules.PROACTIVE_JUDGE_FORMAT,
+                "开启主动发送前人格自检时",
+                condition_key="proactive_judge",
+                trigger_condition="开启主动发送前人格自检时（固定 JSON 协议）",
+            ),
+            _setting("contact_continuity", trigger_condition="主动发送前自检 · 重复与承接核验"),
+            _material(
+                "草稿与核验材料",
+                "[待检草稿] [联系由头与时区] [近期问答与已发消息] [角色状态]",
+                injection_slot="user_context",
+                trigger_condition="发送前人格自检调用时",
+            ),
+        ),
+        _scene(
+            "state",
+            "状态维护",
+            identity,
+            _setting("state_maintenance", trigger_condition="后台角色状态维护（完整数值与时间线保持不变）"),
+            _fixed("状态归属", rules.STATE_EVIDENCE, trigger_condition="后台角色状态维护（固定归属边界）"),
+            _fixed("输出协议", rules.STATE_MAINTENANCE_FORMAT, trigger_condition="后台角色状态维护（固定 JSON 协议）"),
+            _fixed(
+                "周期输出协议",
+                CYCLE_FORMAT,
+                "周期模拟开启",
+                condition_key="state_cycle",
+                trigger_condition="状态设置开启周期模拟时",
+            ),
+            _setting(
+                "state_cycle",
+                "周期适用性符合时加入。默认模式也加入当前已识别阶段的建议",
+                condition_key="state_cycle",
+                trigger_condition="状态设置开启周期模拟且适用性符合时",
+            ),
+            _setting(
+                "state_expression",
+                "至少一项已启用的状态配置填写了表达偏好",
+                condition_key="state_expression",
+                trigger_condition="已启用状态项填写了表达引导时",
+            ),
+            _material(
+                "关闭的项目与心情格式",
+                "[当轮停用的模拟字段] [心情结构]",
+                "随角色设置变化",
+                injection_slot="round_guidance",
+                trigger_condition="随状态维护启用字段变化",
+            ),
+            _setting("state_mood", "心情模拟开启", condition_key="state_mood", trigger_condition="状态设置开启心情模拟时"),
+            _material(
+                "数值与任务条件",
+                "[心情范围或保留数值] [技能说明] [对话干预说明]",
+                "随本轮条件变化",
+                injection_slot="round_guidance",
+                trigger_condition="后台维护本轮动态回落区间与触发条件",
+            ),
+            _material(
+                "本轮维护材料",
+                "[当前时区与日程] [带原时间的历史状态] [当前阶段的配置偏好] [近期互动] [执行回执]",
+                injection_slot="user_context",
+                trigger_condition="每次后台状态维护",
+            ),
+        ),
+        _scene(
+            "diary",
+            "日记",
+            identity,
+            _setting("journal_common", trigger_condition="每次日记生成"),
+            _fixed("素材归属", rules.JOURNAL_EVIDENCE, trigger_condition="每次日记生成（固定素材边界）"),
+            _setting("journal_diary", trigger_condition="每次日记生成"),
+            _fixed("输出协议", rules.JOURNAL_DIARY_FORMAT, trigger_condition="每次日记生成（固定 JSON 协议）"),
+            _setting("journal_derivatives", "同轮提取日记摘要时", trigger_condition="日记写作开启同轮提取摘要时"),
+            _material(
+                "写作材料",
+                "[目标日期] [入选素材] [近期日记] [角色写作偏好]",
+                injection_slot="user_context",
+                trigger_condition="每次日记生成",
+            ),
+        ),
+        _scene(
+            "dream",
+            "梦境",
+            identity,
+            _setting("journal_common", trigger_condition="每次梦境生成"),
+            _fixed("素材归属", rules.JOURNAL_EVIDENCE, trigger_condition="每次梦境生成（固定素材边界）"),
+            _setting("journal_dream", trigger_condition="每次梦境生成"),
+            _fixed("输出协议", rules.JOURNAL_DREAM_FORMAT, trigger_condition="每次梦境生成（固定 JSON 协议）"),
+            _setting("journal_derivatives", "同轮提取梦境摘要时", trigger_condition="梦境写作开启同轮提取摘要时"),
+            _material(
+                "写作材料",
+                "[目标日期] [入选素材] [近期梦境] [梦境题材和余韵设置]",
+                injection_slot="user_context",
+                trigger_condition="每次梦境生成",
+            ),
+        ),
+        _scene(
+            "journal-derivatives",
+            "日记与梦境 · 摘要",
+            identity,
+            _setting("journal_derivatives", trigger_condition="每次日记/梦境摘要整理"),
+            _fixed("素材归属", rules.JOURNAL_EVIDENCE, trigger_condition="每次摘要整理（固定素材边界）"),
+            _fixed("输出协议", rules.JOURNAL_DERIVE_FORMAT, trigger_condition="每次摘要整理（固定 JSON 协议）"),
+            _material(
+                "原文",
+                "[已保存的日记或梦境]",
+                injection_slot="user_context",
+                trigger_condition="每次摘要整理",
+            ),
+        ),
     )
 
 
@@ -160,15 +485,299 @@ def _evaluate_condition(condition_key, *, perception_values, proactive_values, s
     return True, ""
 
 
+def _resolve_state_injection_block(block, *, state_values, field_name, channel_label):
+    values = state_values if isinstance(state_values, Mapping) else {}
+    enabled = values.get("enabled", True) is not False
+    raw_mode = values.get(field_name, "full")
+    mode = raw_mode if raw_mode in ("full", "feeling_only") else "full"
+    raw_intensity = values.get("humanized_state_intensity", 50)
+    intensity = raw_intensity if type(raw_intensity) is int and 0 <= raw_intensity <= 100 else 50
+    slot = block["injection_slot"]
+    slot_label = INJECTION_SLOT_LABELS[slot]
+
+    if not enabled:
+        source_field = "role.state.enabled"
+        return {
+            "dynamic_kind": block["dynamic_kind"],
+            "label": block["label"],
+            "placeholder": "",
+            "condition": block.get("condition", ""),
+            "trigger_condition": f"{channel_label} · 后台状态维护已关闭",
+            "injection_slot": slot,
+            "injection_slot_label": slot_label,
+            "kind": "placeholder",
+            "state": "disabled",
+            "active": False,
+            "feature_active": False,
+            "inactive_reason": "状态设置中已关闭后台状态维护",
+            "text": "",
+            "chars": 0,
+            "raw_chars": 0,
+            "estimated_tokens": 0,
+            "editable": True,
+            "source_field": source_field,
+            "edit_target": source_field,
+            "jump_target": _jump_setting("role.state", "home", "enabled"),
+        }
+
+    feeling_only = mode == "feeling_only" or intensity == 0
+    if feeling_only:
+        if mode == "feeling_only":
+            source_field = f"role.state.{field_name}"
+            jump_target = _jump_setting("role.state", "home", field_name)
+            trigger = f"{channel_label} · 状态注入模式 = 仅带当前感受" + (
+                "（表达强度 0）" if intensity == 0 else ""
+            )
+        else:
+            source_field = "role.state.humanized_state_intensity"
+            jump_target = _jump_setting("role.state", "intensity", "humanized_state_intensity")
+            trigger = f"{channel_label} · 状态表达强度 = 0（自动仅带主观感受，省略数值与数值说明）"
+        text = (
+            "仅带当前主观感受（清醒/入睡状态、主观心情文案、困倦/体感与有效症状；缺失项自动省略）。"
+            "已自动省略四轴情绪数值（joy/anger/sorrow/fear、基线/强度）、睡眠压力/清醒分钟/睡眠债与周期数值时间线及对应数值说明。"
+        )
+        return {
+            "dynamic_kind": block["dynamic_kind"],
+            "label": block["label"],
+            "placeholder": text,
+            "condition": block.get("condition", ""),
+            "trigger_condition": trigger,
+            "injection_slot": slot,
+            "injection_slot_label": slot_label,
+            "kind": "placeholder",
+            "state": "custom",
+            "active": True,
+            "feature_active": True,
+            "inactive_reason": "",
+            "text": text,
+            "chars": len(text),
+            "raw_chars": len(text),
+            "estimated_tokens": 0,
+            "editable": True,
+            "source_field": source_field,
+            "edit_target": source_field,
+            "jump_target": jump_target,
+        }
+
+    source_field = f"role.state.{field_name}"
+    text = (
+        f"完整状态注入（含精力数值、四轴情绪数值与回归参考、sleep_pressure/清醒分钟/睡眠债、"
+        f"周期时间线及对应数值说明；当前状态表达强度 {intensity}/100）。"
+    )
+    return {
+        "dynamic_kind": block["dynamic_kind"],
+        "label": block["label"],
+        "placeholder": text,
+        "condition": block.get("condition", ""),
+        "trigger_condition": f"{channel_label} · 完整状态模式（表达强度 {intensity}/100）",
+        "injection_slot": slot,
+        "injection_slot_label": slot_label,
+        "kind": "placeholder",
+        "state": "default",
+        "active": True,
+        "feature_active": True,
+        "inactive_reason": "",
+        "text": text,
+        "chars": len(text),
+        "raw_chars": len(text),
+        "estimated_tokens": 0,
+        "editable": True,
+        "source_field": source_field,
+        "edit_target": source_field,
+        "jump_target": _jump_setting("role.state", "home", field_name),
+    }
+
+
+def _resolve_life_records_block(block, *, life_values):
+    values = life_values if isinstance(life_values, Mapping) else {}
+    enabled = values.get("enabled", True) is not False
+    diary_enabled = values.get("diary_enabled", True) is not False
+    slot = block["injection_slot"]
+    slot_label = INJECTION_SLOT_LABELS[slot]
+    source_field = "role.life.diary_enabled" if enabled else "role.life.enabled"
+    field_name = "diary_enabled" if enabled else "enabled"
+    jump_target = _jump_setting("life", "journal" if enabled else "master", field_name, label=source_field)
+    if not enabled:
+        return {
+            "dynamic_kind": block["dynamic_kind"],
+            "label": block["label"],
+            "placeholder": "",
+            "condition": block.get("condition", ""),
+            "trigger_condition": "日记与生活总开关已关闭",
+            "injection_slot": slot,
+            "injection_slot_label": slot_label,
+            "kind": "placeholder",
+            "state": "disabled",
+            "active": False,
+            "feature_active": False,
+            "inactive_reason": "日记与生活设置中已关闭生活记录",
+            "text": "",
+            "chars": 0,
+            "raw_chars": 0,
+            "estimated_tokens": 0,
+            "editable": True,
+            "source_field": source_field,
+            "edit_target": source_field,
+            "jump_target": jump_target,
+        }
+    text = (
+        "[阅读记录与完成回执] [角色活动] " + ("[近期日记与梦境]" if diary_enabled else "（日记写作已关闭，阅读记录仍保留）")
+        + " — 独立由日记与生活设置控制，切换角色状态仅感受模式或强度归零时正常保留。"
+    )
+    return {
+        "dynamic_kind": block["dynamic_kind"],
+        "label": block["label"],
+        "placeholder": text,
+        "condition": block.get("condition", ""),
+        "trigger_condition": "生活与阅读设置独立生效（阅读记录" + ("与日记均保留" if diary_enabled else "保留，日记已关闭") + "）",
+        "injection_slot": slot,
+        "injection_slot_label": slot_label,
+        "kind": "placeholder",
+        "state": "default",
+        "active": True,
+        "feature_active": True,
+        "inactive_reason": "",
+        "text": text,
+        "chars": len(text),
+        "raw_chars": len(text),
+        "estimated_tokens": 0,
+        "editable": True,
+        "source_field": source_field,
+        "edit_target": source_field,
+        "jump_target": jump_target,
+    }
+
+
+def _purpose_guidance_option(proactive_values, purpose):
+    label = PROACTIVE_PURPOSES[purpose]
+    bucket = PURPOSE_BUCKET_SECTIONS.get(purpose, "bond")
+    mode, text, full_rhythm = resolve_purpose_guidance(proactive_values, purpose)
+    field = f"{purpose}.guidance_prompt" if mode == "custom" else f"{purpose}.guidance_mode"
+    source_field = f"proactive.contact.{field}"
+    jump_target = _jump_setting("proactive.contact", bucket, field)
+    if mode == "off":
+        active = False
+        state = "disabled"
+        trigger = f"联系目的「{label} ({purpose})」· 已关闭内置表达/提问引导"
+        inactive_reason = f"已在主动联系契机中关闭「{label}」内置表达/提问引导（事实材料与 send/skip 协议仍保留）"
+    elif mode == "custom":
+        active = bool(text)
+        state = "custom" if active else "disabled"
+        trigger = f"联系目的「{label} ({purpose})」· 使用自定义本轮指导"
+        inactive_reason = "" if active else f"「{label}」已选自定义本轮指导但正文为空（事实材料与 send/skip 协议仍保留）"
+    else:
+        active = True
+        state = "default"
+        trigger = f"联系目的「{label} ({purpose})」· 沿用内置默认引导"
+        inactive_reason = ""
+    rhythm_text = PROACTIVE_RHYTHM_INSTRUCTION if full_rhythm else PROACTIVE_RHYTHM_FACTS_INSTRUCTION
+    rhythm_trigger = (
+        f"单阶段主动联系 · 目的「{label} ({purpose})」沿用默认引导时附带节奏与换话题提示"
+        if full_rhythm
+        else f"单阶段主动联系 · 目的「{label} ({purpose})」已省略换话题/提问节奏引导，仅保留今日已发与上限事实说明"
+    )
+    return {
+        "key": purpose,
+        "label": label,
+        "mode": mode,
+        "state": state,
+        "active": active,
+        "feature_active": mode != "off",
+        "text": text,
+        "default_text": PROACTIVE_PURPOSE_INSTRUCTIONS[purpose],
+        "trigger_condition": trigger,
+        "inactive_reason": inactive_reason,
+        "source_field": source_field,
+        "edit_target": source_field,
+        "jump_target": jump_target,
+        "full_rhythm": full_rhythm,
+        "rhythm_text": rhythm_text,
+        "rhythm_state": "default" if full_rhythm else "custom",
+        "rhythm_trigger_condition": rhythm_trigger,
+    }
+
+
+def _resolve_proactive_purpose_block(block, *, proactive_values, purpose):
+    option = _purpose_guidance_option(proactive_values, purpose)
+    slot = block["injection_slot"]
+    slot_label = INJECTION_SLOT_LABELS[slot]
+    text = option["text"]
+    active = option["active"]
+    raw_chars = len(text)
+    chars = raw_chars if active else 0
+    tokens = estimate_tokens(text) if active else 0
+    return {
+        "dynamic_kind": block["dynamic_kind"],
+        "purpose": purpose,
+        "purpose_label": option["label"],
+        "guidance_mode": option["mode"],
+        "label": f"{block['label']} · {option['label']}",
+        "condition": block.get("condition", ""),
+        "trigger_condition": option["trigger_condition"],
+        "injection_slot": slot,
+        "injection_slot_label": slot_label,
+        "kind": "runtime_guidance",
+        "state": option["state"],
+        "active": active,
+        "feature_active": option["feature_active"],
+        "inactive_reason": option["inactive_reason"],
+        "text": text,
+        "chars": chars,
+        "raw_chars": raw_chars,
+        "estimated_tokens": tokens,
+        "editable": True,
+        "source_field": option["source_field"],
+        "edit_target": option["edit_target"],
+        "jump_target": option["jump_target"],
+    }
+
+
+def _resolve_proactive_rhythm_block(block, *, proactive_values, purpose):
+    option = _purpose_guidance_option(proactive_values, purpose)
+    slot = block["injection_slot"]
+    slot_label = INJECTION_SLOT_LABELS[slot]
+    text = option["rhythm_text"]
+    raw_chars = len(text)
+    tokens = estimate_tokens(text)
+    return {
+        "dynamic_kind": block["dynamic_kind"],
+        "purpose": purpose,
+        "purpose_label": option["label"],
+        "guidance_mode": option["mode"],
+        "label": block["label"],
+        "condition": block.get("condition", ""),
+        "trigger_condition": option["rhythm_trigger_condition"],
+        "injection_slot": slot,
+        "injection_slot_label": slot_label,
+        "kind": "runtime_guidance",
+        "state": option["rhythm_state"],
+        "active": True,
+        "feature_active": True,
+        "inactive_reason": "",
+        "text": text,
+        "chars": raw_chars,
+        "raw_chars": raw_chars,
+        "estimated_tokens": tokens,
+        "editable": True,
+        "source_field": option["source_field"],
+        "edit_target": option["edit_target"],
+        "jump_target": option["jump_target"],
+    }
+
+
 def build_role_preview(
     prompt_values=None,
     *,
     perception_values=None,
     proactive_values=None,
     state_values=None,
+    life_values=None,
+    proactive_purpose="chat",
 ):
     """Resolve every preview scene against one role's live settings and char/token footprint."""
-    values = prompt_values if isinstance(prompt_values, dict) else {}
+    values = prompt_values if isinstance(prompt_values, Mapping) else {}
+    active_purpose = proactive_purpose if proactive_purpose in PROACTIVE_PURPOSES else "chat"
+    purpose_options = tuple(_purpose_guidance_option(proactive_values, key) for key in PROACTIVE_PURPOSES)
     scenes = []
     for scene in build_preview():
         resolved_blocks = []
@@ -178,8 +787,11 @@ def build_role_preview(
         disabled_count = 0
         inactive_count = 0
         active_blocks = 0
+        slot_counts = {slot: 0 for slot in INJECTION_SLOT_LABELS}
 
         for block in scene["blocks"]:
+            slot = block.get("injection_slot", "system")
+            slot_label = INJECTION_SLOT_LABELS.get(slot, slot)
             condition_key = block.get("condition_key", "")
             feature_active, inactive_reason = _evaluate_condition(
                 condition_key,
@@ -187,7 +799,36 @@ def build_role_preview(
                 proactive_values=proactive_values,
                 state_values=state_values,
             )
-            if "key" in block:
+            dynamic_kind = block.get("dynamic_kind")
+            if dynamic_kind == "reply_role_state":
+                resolved = _resolve_state_injection_block(
+                    block,
+                    state_values=state_values,
+                    field_name="reply_state_injection_mode",
+                    channel_label="普通私聊",
+                )
+            elif dynamic_kind == "proactive_role_state":
+                resolved = _resolve_state_injection_block(
+                    block,
+                    state_values=state_values,
+                    field_name="proactive_state_injection_mode",
+                    channel_label="主动联系",
+                )
+            elif dynamic_kind == "reply_life_records":
+                resolved = _resolve_life_records_block(block, life_values=life_values)
+            elif dynamic_kind == "proactive_purpose_guidance":
+                resolved = _resolve_proactive_purpose_block(
+                    block,
+                    proactive_values=proactive_values,
+                    purpose=active_purpose,
+                )
+            elif dynamic_kind == "proactive_rhythm_guidance":
+                resolved = _resolve_proactive_rhythm_block(
+                    block,
+                    proactive_values=proactive_values,
+                    purpose=active_purpose,
+                )
+            elif "key" in block:
                 key = block["key"]
                 entry = ENTRY_BY_KEY[key]
                 default_text = entry.default.strip()
@@ -212,10 +853,14 @@ def build_role_preview(
                 raw_chars = len(text)
                 chars = raw_chars if active else 0
                 tokens = estimate_tokens(text) if active else 0
+                source_field = f"system.prompts.{key}"
                 resolved = {
                     "key": key,
                     "label": block["label"],
                     "condition": block.get("condition", ""),
+                    "trigger_condition": block.get("trigger_condition") or block.get("condition", ""),
+                    "injection_slot": slot,
+                    "injection_slot_label": slot_label,
                     "kind": "setting",
                     "state": state,
                     "active": active,
@@ -226,18 +871,10 @@ def build_role_preview(
                     "raw_chars": raw_chars,
                     "estimated_tokens": tokens,
                     "editable": True,
-                    "edit_target": f"system.prompts.{key}",
+                    "source_field": source_field,
+                    "edit_target": source_field,
+                    "jump_target": _jump_system_prompt(key),
                 }
-                if state == "custom":
-                    customized_count += 1
-                if state == "disabled":
-                    disabled_count += 1
-                if active:
-                    active_blocks += 1
-                    active_chars += chars
-                    active_tokens += tokens
-                else:
-                    inactive_count += 1
             elif "fixed" in block:
                 text = block["fixed"]
                 active = feature_active
@@ -248,6 +885,9 @@ def build_role_preview(
                     "label": block["label"],
                     "fixed": text,
                     "condition": block.get("condition", ""),
+                    "trigger_condition": block.get("trigger_condition") or block.get("condition", ""),
+                    "injection_slot": slot,
+                    "injection_slot_label": slot_label,
                     "kind": "fixed",
                     "state": "fixed",
                     "active": active,
@@ -258,20 +898,21 @@ def build_role_preview(
                     "raw_chars": raw_chars,
                     "estimated_tokens": tokens,
                     "editable": False,
+                    "source_field": "",
                     "edit_target": "",
+                    "jump_target": None,
                 }
-                if active:
-                    active_blocks += 1
-                    active_chars += chars
-                    active_tokens += tokens
-                else:
-                    inactive_count += 1
             else:
                 text = block["placeholder"]
+                source_field = block.get("source_field", "")
+                jump_target = block.get("jump_target")
                 resolved = {
                     "label": block["label"],
                     "placeholder": text,
                     "condition": block.get("condition", ""),
+                    "trigger_condition": block.get("trigger_condition") or block.get("condition", ""),
+                    "injection_slot": slot,
+                    "injection_slot_label": slot_label,
                     "kind": "placeholder",
                     "state": "placeholder",
                     "active": True,
@@ -281,13 +922,27 @@ def build_role_preview(
                     "chars": len(text),
                     "raw_chars": len(text),
                     "estimated_tokens": 0,
-                    "editable": False,
-                    "edit_target": "",
+                    "editable": bool(jump_target),
+                    "source_field": source_field,
+                    "edit_target": source_field,
+                    "jump_target": jump_target,
                 }
+
+            if resolved["state"] == "custom":
+                customized_count += 1
+            if resolved["state"] == "disabled":
+                disabled_count += 1
+            if resolved["active"]:
                 active_blocks += 1
+                slot_counts[resolved["injection_slot"]] = slot_counts.get(resolved["injection_slot"], 0) + 1
+                if resolved["kind"] != "placeholder":
+                    active_chars += resolved["chars"]
+                    active_tokens += resolved["estimated_tokens"]
+            else:
+                inactive_count += 1
             resolved_blocks.append(resolved)
 
-        scenes.append({
+        scene_payload = {
             "key": scene["key"],
             "label": scene["label"],
             "blocks": tuple(resolved_blocks),
@@ -299,6 +954,11 @@ def build_role_preview(
                 "customized_count": customized_count,
                 "disabled_count": disabled_count,
                 "inactive_count": inactive_count,
+                "slot_counts": slot_counts,
             },
-        })
+        }
+        if scene["key"] in _PROACTIVE_SCENES:
+            scene_payload["proactive_purpose"] = active_purpose
+            scene_payload["purpose_guidance_options"] = purpose_options
+        scenes.append(scene_payload)
     return tuple(scenes)
