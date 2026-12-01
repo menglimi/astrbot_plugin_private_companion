@@ -206,14 +206,51 @@ def _watch_delivery_turn_end(event: Any, state: dict) -> None:
     task.add_done_callback(delivery_net_done)
 
 
-def private_reply_interrupted(state):
+def _message_has_media(message: Any) -> bool:
+    """True when message carries any Image/Record/Video/File component (never drop paid media on text_only)."""
+    chain = getattr(message, "chain", None)
+    if not isinstance(chain, (list, tuple)):
+        return False
+    for component in chain:
+        ctype = getattr(getattr(component, "type", None), "name", None)
+        if ctype in {"Image", "Record", "Video", "File"}:
+            return True
+        cls_name = type(component).__name__
+        if cls_name in {"Image", "Record", "Video", "File"}:
+            return True
+    return False
+
+
+def _private_interrupt_mode(state: Mapping) -> str:
+    prepared = state.get("prepared") if isinstance(state, Mapping) else None
+    if isinstance(prepared, Mapping):
+        for candidate in (
+            prepared.get("private_interrupt_mode"),
+            (prepared.get("presentation_settings") or {}).get("private_interrupt_mode")
+            if isinstance(prepared.get("presentation_settings"), Mapping)
+            else None,
+            (prepared.get("segmentation_settings") or {}).get("private_interrupt_mode")
+            if isinstance(prepared.get("segmentation_settings"), Mapping)
+            else None,
+        ):
+            if candidate in {"text_only", "off", "all"}:
+                return candidate
+    return "text_only"
+
+
+def private_reply_interrupted(state, *, has_media: bool = False):
+    mode = _private_interrupt_mode(state)
+    if mode == "off":
+        return False
+    if mode == "text_only" and has_media:
+        return False
     signal = state.get("_private_input_signal")
     if signal is None or not signal.is_set():
         return False
     if not state.get("reply_interrupted"):
         state["reply_interrupted"] = True
-        logger.info("[CompanionV2] 新私聊消息中断未发送的回复分段 event_ref=%s confirmed=%s",
-                    state["prepared"].get("event_ref"), state["send_returns"])
+        logger.info("[CompanionV2] 新私聊消息中断未发送的回复分段 event_ref=%s confirmed=%s mode=%s",
+                    state["prepared"].get("event_ref"), state["send_returns"], mode)
         _keep_confirmed_reply_history(state)
     return True
 
@@ -370,7 +407,7 @@ def prepare_core_reply_event(
                 return send_result
             if state.get("silent_suppressed") or state.get("group_participation", {}).get("mode") == "skip":
                 return None
-            if private_reply_interrupted(state):
+            if private_reply_interrupted(state, has_media=_message_has_media(message)):
                 return None
             if state["send_unknown"]:
                 raise TaskError("core_reply_delivery_unknown", "the platform send outcome is unknown; do not replay this reply")
@@ -426,7 +463,8 @@ def prepare_core_reply_event(
                     state["_qq_last_send_had_record"] = had_record
 
             for part in outbound_parts:
-                if private_reply_interrupted(state):
+                part_has_media = _message_has_media(part)
+                if private_reply_interrupted(state, has_media=part_has_media):
                     break
                 # A repeat right after an accepted body is the same delivery twice.
                 # Only this guarded native loop is compared: send_streaming paths
@@ -455,7 +493,7 @@ def prepare_core_reply_event(
                 except BaseException:
                     release_pending_voice_claim(event)
                     raise
-                if private_reply_interrupted(state):
+                if private_reply_interrupted(state, has_media=part_has_media or _message_has_media(wire)):
                     release_pending_voice_claim(event)
                     break
                 arm_private_reply_interrupt()
@@ -516,7 +554,7 @@ def prepare_core_reply_event(
                     except BaseException:
                         release_pending_voice_claim(event)
                         raise
-                    if private_reply_interrupted(state):
+                    if private_reply_interrupted(state, has_media=True):
                         release_pending_voice_claim(event)
                         return result
                     arm_private_reply_interrupt()

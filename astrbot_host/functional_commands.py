@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 import json
@@ -219,7 +220,12 @@ def parse_functional_command(text: object, *, channel: str) -> FunctionalCommand
     return FunctionalCommand(channel, intent, argument) if intent else None
 
 
-def _base_instruction(command: FunctionalCommand | None) -> str:
+def _base_instruction(
+    command: FunctionalCommand | None,
+    *,
+    memory_delegated: bool = False,
+    external_memory_name: str = "",
+) -> str:
     if command is None:
         return ""
     intent = command.intent
@@ -247,6 +253,13 @@ def _base_instruction(command: FunctionalCommand | None) -> str:
     if intent == "timeline":
         return "用户请求查看角色日记、梦境或生活历史。调用本轮授权的 companion_v2_role_timeline_query；该工具只返回其实际提供的历史摘要和元数据，不补写旧正文或未记录的经历。"
     if intent == "memory":
+        if memory_delegated:
+            provider_hint = f"（当前由「{external_memory_name}」托管）" if external_memory_name else "（当前由外部记忆插件托管）"
+            return (
+                f"用户请求查询长期记忆或共同经历{provider_hint}。"
+                "请优先调用当前已挂载的外部记忆工具（如 recall_long_term_memory、memory_companion_* 等）检索，"
+                "不要调用已让位隐藏的 companion_v2_memory_query；只报告工具实际返回的结果，不因未命中断言从未发生。"
+            )
         return "用户请求查询角色记忆或共同经历。优先调用本轮授权的 companion_v2_memory_query；明确查旧版归档时使用 companion_v2_memory_legacy_query。查询词取自用户原话；只报告工具返回的结果，不因未命中断言从未发生。"
     if intent == "person":
         return "用户请求查看当前私聊对象的角色熟人资料。调用本轮授权的 companion_v2_acquaintance_recall；称呼与关系只按返回记录表达，不推断身份或权限。"
@@ -324,8 +337,17 @@ _RECEIPT_CONTRACT = (
 )
 
 
-def command_instruction(command: FunctionalCommand | None) -> str:
-    text = _base_instruction(command)
+def command_instruction(
+    command: FunctionalCommand | None,
+    *,
+    memory_delegated: bool = False,
+    external_memory_name: str = "",
+) -> str:
+    text = _base_instruction(
+        command,
+        memory_delegated=memory_delegated,
+        external_memory_name=external_memory_name,
+    )
     if command is not None and command.intent in _TOOL_BACKED_INTENTS and text:
         return text + "\n" + _RECEIPT_CONTRACT
     return text
@@ -695,7 +717,35 @@ def inject_functional_command_instruction(event, request, *, channel: str, own_m
     _store_core_functional_command(event, command)
     if command is not None:
         logger.info("[CompanionV2] 功能指令识别 surface=%s intent=%s", command.surface, command.intent)
-    set_turn_context(request, "functional_command", command_instruction(command))
+    memory_delegated = False
+    external_memory_name = ""
+    if command is not None and command.intent == "memory" and application is not None:
+        memory_ctx = getattr(getattr(application, "memory", None), "context", None)
+        if memory_ctx is not None:
+            try:
+                delegated_fn = getattr(memory_ctx, "delegated", None)
+                if callable(delegated_fn):
+                    try:
+                        memory_delegated = bool(delegated_fn(context))
+                    except TypeError:
+                        memory_delegated = bool(delegated_fn())
+                if memory_delegated:
+                    ownership_fn = getattr(memory_ctx, "ownership", None)
+                    info = ownership_fn() if callable(ownership_fn) else None
+                    if isinstance(info, Mapping):
+                        external_memory_name = str(info.get("display_name") or "").strip()
+            except Exception:
+                memory_delegated = False
+                external_memory_name = ""
+    set_turn_context(
+        request,
+        "functional_command",
+        command_instruction(
+            command,
+            memory_delegated=memory_delegated,
+            external_memory_name=external_memory_name,
+        ),
+    )
     set_turn_context(request, "functional_command_receipt",
                      functional_command_receipt(event, command, application=application, context=context))
     return command

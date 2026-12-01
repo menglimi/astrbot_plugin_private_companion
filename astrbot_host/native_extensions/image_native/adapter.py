@@ -426,8 +426,11 @@ class NativeImageProvider:
             envelope["image_prompt"] = image_prompt
         nai_prompt = value.get("nai_prompt")
         if nai_prompt is not None:
-            if (not isinstance(nai_prompt, dict) or set(nai_prompt) != {"positive", "negative"}
-                    or any(not isinstance(nai_prompt[key], str) for key in ("positive", "negative"))):
+            valid_keys = set(nai_prompt) in ({"positive", "negative"}, {"positive", "negative", "negative_mode"})
+            neg_mode = nai_prompt.get("negative_mode") if isinstance(nai_prompt, dict) else None
+            if (not isinstance(nai_prompt, dict) or not valid_keys
+                    or any(not isinstance(nai_prompt[key], str) for key in ("positive", "negative"))
+                    or (neg_mode is not None and neg_mode not in ("merge", "replace"))):
                 raise NativeImageError("invalid_image_prompt_preferences", unconfirmed=False)
             envelope["nai_prompt"] = nai_prompt
         parameters = {}

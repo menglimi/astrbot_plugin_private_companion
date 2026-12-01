@@ -108,6 +108,9 @@ class NAIImageBackend:
         prepared = invocation.envelope.get("nai_prompt") or {}
         prompt = prepared.get("positive", invocation.prompt)
         negative = prepared.get("negative", invocation.negative_prompt)
+        negative_mode = prepared.get("negative_mode")
+        if negative_mode not in ("merge", "replace"):
+            negative_mode = "merge" if "negative_mode" not in prepared and not negative else "replace"
         roles = [reference.role for reference in references]
         image_intent = invocation.envelope.get("image_intent")
         if not isinstance(image_intent, dict):
@@ -129,8 +132,11 @@ class NAIImageBackend:
         if type(allow_fallback_references) is not bool:
             allow_fallback_references = subject_mode == "character"
         request = {"prompt_text": prompt, "negative": negative,
-                   "workflow_kind": invocation.operation, "session_key": invocation.scope_key, "reference_roles": roles,
-                   "character_source": "companion", "subject_mode": subject_mode,
+                   "negative_mode": negative_mode,
+                   "workflow_kind": invocation.operation,
+                   "session_key": invocation.scope_key, "reference_roles": roles,
+                   "character_source": "companion",
+                   "subject_mode": subject_mode,
                    "preserve_source_style": preserve_source_style,
                    "allow_fallback_references": allow_fallback_references}
         from ..image_prompt_capture import write_submission
@@ -188,9 +194,13 @@ class NAIImageBackend:
             raise NativeImageError("nai_output_unavailable", diagnostics=self._diagnostic("nai_output_unavailable"))
         image = await asyncio.to_thread(path.read_bytes)
         inspect_image(image)
+        result_meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
+        effective_negative = result_meta.get("effective_negative")
+        receipt_negative = effective_negative if isinstance(effective_negative, str) else negative
         return BackendResult(images=(image,), receipt={"backend": "nai", "plugin": PLUGIN_NAME,
                                                        "response_received": True,
-                                                       **invocation.outfit_prompt_receipt(prompt, negative)})
+                                                       "negative_mode": negative_mode,
+                                                       **invocation.outfit_prompt_receipt(prompt, receipt_negative)})
 
     @staticmethod
     def _sanitize_note(note):

@@ -166,6 +166,8 @@ IMAGE_NARRATION_DEFAULTS = {"enable_private_image_self_recognition": False,
 DIAGNOSTIC_DEFAULTS = {"reply_diagnostic_limit": 80}
 T2I_SEGMENTATION_MODES = frozenset(("per_segment", "whole_reply", "off"))
 T2I_DEFAULTS = {"t2i_segmentation_mode": "per_segment"}
+PRIVATE_INTERRUPT_MODES = frozenset(("text_only", "off", "all"))
+PRIVATE_INTERRUPT_DEFAULTS = {"private_interrupt_mode": "text_only"}
 ROLE_SHARED_FIELDS = (frozenset(asdict(SegmentationPolicy())) | SPACING_FIELDS
     | frozenset(("streaming", "part_gap_ms", "image_position", "rules_enabled"))
     | frozenset(("voice_enabled", *("voice_" + key for key in VOICE_FIELDS)))
@@ -176,7 +178,8 @@ ROLE_SHARED_FIELDS = (frozenset(asdict(SegmentationPolicy())) | SPACING_FIELDS
     | frozenset(GROUP_SAFETY_DEFAULTS) | frozenset(SILENCE_DEFAULTS) | frozenset(OUTBOUND_DEFAULTS) | frozenset(TEXT_DEFAULTS)
     | frozenset(FORWARD_DEFAULTS) | frozenset(CONTEXT_IMAGE_DEFAULTS)
     | frozenset(IMAGE_NARRATION_DEFAULTS) | frozenset(UNDERSTANDING_DEFAULTS)
-    | frozenset(DIAGNOSTIC_DEFAULTS) | frozenset(T2I_DEFAULTS) | frozenset(GROUP_TOOL_DEFAULTS)
+    | frozenset(DIAGNOSTIC_DEFAULTS) | frozenset(T2I_DEFAULTS) | frozenset(PRIVATE_INTERRUPT_DEFAULTS)
+    | frozenset(GROUP_TOOL_DEFAULTS)
     | frozenset(PRIVATE_TOOL_DEFAULTS) | ROLE_PROMPT_FIELDS)
 
 
@@ -403,12 +406,13 @@ def validate(values):
     spacing = set(SPACING_DEFAULTS)
     diagnostics = set(DIAGNOSTIC_DEFAULTS)
     t2i = set(T2I_DEFAULTS)
+    private_interrupt = set(PRIVATE_INTERRUPT_DEFAULTS)
     tool = set(GROUP_TOOL_DEFAULTS) | set(PRIVATE_TOOL_DEFAULTS)
     optional = set(values) - expected - {"image_position"}
     provided = set(values)
     wakeup_fields = (optional & wakeup) - {GROUP_WAKEUP_REVIEW_FIELD}
     if (not legacy_required <= provided
-            or optional - voice - air - continuation - private_closing - private_debounce - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration - understanding - spacing - diagnostics - t2i - tool
+            or optional - voice - air - continuation - private_closing - private_debounce - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration - understanding - spacing - diagnostics - t2i - private_interrupt - tool
             or (optional & voice and not (voice - {"voice_conversion_scope"}) <= optional)
             or any(optional & block and not block <= optional for block in
                    (air, continuation, private_closing, private_debounce_timing, presentation))
@@ -427,6 +431,9 @@ def validate(values):
         t2i_mode = values.get("t2i_segmentation_mode", T2I_DEFAULTS["t2i_segmentation_mode"])
         if t2i_mode not in T2I_SEGMENTATION_MODES:
             raise ValueError("invalid t2i segmentation mode")
+        interrupt_mode = values.get("private_interrupt_mode", PRIVATE_INTERRUPT_DEFAULTS["private_interrupt_mode"])
+        if interrupt_mode not in PRIVATE_INTERRUPT_MODES:
+            raise ValueError("invalid private interrupt mode")
         policy = SegmentationPolicy(**{key: values.get(key, default)
                                        for key, default in segmentation_defaults.items()})
         if type(values["streaming"]) is not bool or type(values["part_gap_ms"]) is not int or not 0 <= values["part_gap_ms"] <= 60000:
@@ -510,6 +517,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults.update(UNDERSTANDING_DEFAULTS)
     defaults.update(DIAGNOSTIC_DEFAULTS)
     defaults.update(T2I_DEFAULTS)
+    defaults.update(PRIVATE_INTERRUPT_DEFAULTS)
     defaults.update(GROUP_TOOL_DEFAULTS)
     defaults.update(PRIVATE_TOOL_DEFAULTS)
     validate(defaults)
