@@ -1588,14 +1588,20 @@ class ContactSchedule:
 
     def _kill_switch_reason(self, context, at):
         """Return diagnostic reason code if proactive or automatic contact is currently disabled."""
-        result = self.contacts.preferences.read(context, observed_at=at)
-        if not result.is_success:
+        preferences_store = getattr(self.contacts, "preferences", None)
+        read = getattr(preferences_store, "read", None)
+        if not callable(read):
+            return None
+        result = read(context, observed_at=at)
+        if not getattr(result, "is_success", False):
             return None
         prefs = result.unwrap()
-        automatic_reason = prefs.automatic_reason()
+        automatic_reason_fn = getattr(prefs, "automatic_reason", None)
+        automatic_reason = automatic_reason_fn() if callable(automatic_reason_fn) else None
         if automatic_reason:
             return "automatic_contact_disabled" if automatic_reason == "contact_automatic_disabled" else automatic_reason
-        if prefs.master_disabled():
+        master_disabled_fn = getattr(prefs, "master_disabled", None)
+        if callable(master_disabled_fn) and master_disabled_fn():
             return "contact_settings_disabled"
         return None
 
