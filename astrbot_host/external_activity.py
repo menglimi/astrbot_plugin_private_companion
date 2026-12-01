@@ -203,6 +203,48 @@ class ExternalActivityHost:
             raise TaskError("video_watch_reaction_invalid", "the role must decide each Watch action")
         return {"reaction": reaction.strip(), **decisions}, raw
 
+    async def search_keywords(self):
+        try:
+            session, routine = self._watch_role()
+            await self._verify_watch_role(session, routine, routine.context)
+        except TaskError:
+            return []
+        app = session.application
+        interests = app.role_interests.list(routine.context, app.now())
+        keywords = []
+        seen = set()
+        for state, limit in (("active", 3), ("trial", 1)):
+            count = 0
+            for item in interests:
+                key = item.name.casefold()
+                if item.state == state and key not in seen:
+                    keywords.append(item.name)
+                    seen.add(key)
+                    count += 1
+                    if count == limit:
+                        break
+        return keywords
+
+    async def decide_skim(self, candidates):
+        from .persona_workshop_api import _session_provider_id
+        from .video_browse import choose_watch
+
+        try:
+            session, routine = self._watch_role()
+            app, context = session.application, routine.context
+            await self._verify_watch_role(session, routine, context)
+            profile = app.gateway.role_reference.instruction(context, app.now()) or routine.instruction
+            interests = app.role_interests.context_block(context, app.now())
+            provider_id = _session_provider_id(session)
+            provider = self.controller.context.get_provider_by_id(provider_id) if provider_id else None
+            if not callable(getattr(provider, "text_chat", None)):
+                return {"pick": None, "reason": ""}
+            choice = await choose_watch(provider, profile, interests, candidates)
+            await self._verify_watch_role(session, routine, context)
+            return choice
+        except TaskError:
+            return {"pick": None, "reason": ""}
+
     def available_provider(self, purpose="life"):
         registry = activity_provider_registry(self.controller.context)
         entry = registry.select(purpose=purpose) if registry is not None else None

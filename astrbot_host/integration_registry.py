@@ -267,6 +267,12 @@ class UnifiedCompanionExtensionAPI:
     async def react(self, watch_notes, video_meta, *, unified_msg_origin=None):
         return await self._external_activity.react(watch_notes, video_meta, unified_msg_origin=unified_msg_origin)
 
+    async def search_keywords(self):
+        return await self._external_activity.search_keywords()
+
+    async def decide_skim(self, candidates):
+        return await self._external_activity.decide_skim(candidates)
+
     def register_memory_provider(self, provider_id, *, plugin, read=None, write=None, summary=None,
                                  display_name="", priority=0, handles_model_memory=False,
                                  is_active=None, timeout_seconds=5.0, linked_memory_read=False):

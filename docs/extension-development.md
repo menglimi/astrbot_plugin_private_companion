@@ -54,6 +54,15 @@ async def terminate(self):
 
 完整字段、回调返回值、选择优先级和失败语义见[外部记忆 Provider 接口](external-memory-provider.md)。
 
+## 实验接口：B 站自主浏览
+
+B 站扩展在定时浏览时调用以下两个异步接口。两个接口均在试用，暂不在版本兼容承诺范围内。调用时需要能确定唯一的已绑定私聊窗口，且该窗口仍授权角色开展生活活动。
+
+- `await extension_api.search_keywords()` 返回最多三个权重最高的活跃兴趣名称，再加一个仍在尝试的兴趣名称（如有）。名称去重，已淡出的兴趣不参与。扩展从列表里随机选一个词搜索，列表为空时可使用自身配置的种子词。
+- `await extension_api.decide_skim(candidates)` 让该角色根据自己的档案、近期兴趣和预览资料决定是否观看。每个候选字典含 BV 号 `id`、`title`、`uploader`、`description`、字符串列表 `tags`、时长（秒）`duration`、来源 `source`（`rcmd` 或 `search`）、至多 4000 字的 `transcript` 及其类型 `transcript_kind`（`subtitles` 或 `ai_summary`，无文本时两者均为 `None`），以及按时间排序的至多 8 张 JPEG 字节串 `frames`。支持图片的模型同时参考预览帧。
+
+每批最多 20 个候选，BV 号必须唯一。单帧最大 256 KiB，一批图片合计最大 8 MiB。决定形如 `{"pick": "BV1xx411c7mD", "reason": "想听听不同屋檐。"}`，角色也可返回 `pick=None` 和简短原因。窗口不明确或失去授权时，两个接口分别返回空词表和 `{"pick": None, "reason": ""}`。无效候选或无法确认的模型结果也返回空选择。浏览选择本身不会记录为已观看。
+
 ## 实验接口：记录 B 站分 P 观看
 
 `await extension_api.react(watch_notes, video_meta)` 由 B 站扩展在看完整个分 P 后调用。观看笔记上限为 65,536 个字符，标题合并空白后最多保留 200 个字符，缺失时使用 BV 号。这个接口仍在试用，暂不在版本兼容承诺范围内。
