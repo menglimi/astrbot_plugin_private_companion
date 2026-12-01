@@ -22,7 +22,14 @@ from pathlib import Path
 from astrbot.api.web import request
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.storage.compaction import compact_and_slim_databases, database_health_report
+from companion_v2.storage.compaction import (
+    compact_and_slim_databases,
+    database_health_report,
+    register_native_image_migrator,
+)
+from .native_extensions.image_native.store import migrate_native_image_store_at
+
+register_native_image_migrator(migrate_native_image_store_at)
 from companion_v2.storage.management import (auto_backup_policy, cleanup_backups, cleanup_plan,
                                              inventory, retention_policy, valid_auto_backup_interval)
 
@@ -220,6 +227,7 @@ class StorageWebAPI:
             return compact_and_slim_databases(
                 runtime,
                 native_image_dir=self._resolve_native_image_dir(runtime),
+                native_image_migrator=migrate_native_image_store_at,
                 **options,
             )
 

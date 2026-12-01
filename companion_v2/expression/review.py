@@ -31,6 +31,9 @@ REVIEW_BUDGET_SECONDS = 35
 REVIEW_MARGIN_SECONDS = 5
 REVIEW_PROVIDER_TIMEOUT_SECONDS = REVIEW_BUDGET_SECONDS - REVIEW_MARGIN_SECONDS
 REVIEW_WAIT_SECONDS = REVIEW_BUDGET_SECONDS + REVIEW_MARGIN_SECONDS
+CIRCUIT_FAILURE_THRESHOLD = 3
+CIRCUIT_COOLDOWN_BASE_SECONDS = 1800
+CIRCUIT_COOLDOWN_MAX_SECONDS = 3600
 logger = logging.getLogger(__name__)
 PROMPT = (
     "你只负责已写好回复的表达复核。检查学到的句式是否生硬套用、照抄用户、标点或表情堆叠，"
@@ -70,11 +73,37 @@ class ExpressionDraftReview:
         self.app = None
         self.pending, self.results = {}, {}
         self.closed = False
+        self._consecutive_failures: dict[str, int] = {}
+        self._circuit_open_until: dict[str, object] = {}
+        self._circuit_trips: dict[str, int] = {}
         self.registrations = tuple(TaskRegistration(TaskDefinition(kind, OWNER, "role.expression.read",
             lane, side_effect=SideEffect.NONE,
             binding=ProviderBinding(OWNER, "local", "1", "expression-review-1"),
             timeout_seconds=REVIEW_BUDGET_SECONDS, max_attempts=1, concurrency=2, per_scope_concurrency=1), self.validate)
             for kind, lane in ((KIND, Lane.BACKGROUND), (CONTACT_KIND, Lane.FOREGROUND)))
+
+    def _circuit_is_open(self, kind: str, at) -> bool:
+        until = self._circuit_open_until.get(kind)
+        return until is not None and at < until
+
+    def _record_review_success(self, kind: str) -> None:
+        self._consecutive_failures.pop(kind, None)
+        self._circuit_open_until.pop(kind, None)
+        self._circuit_trips.pop(kind, None)
+
+    def _record_review_failure(self, kind: str, at, *, reason: str) -> None:
+        count = self._consecutive_failures.get(kind, 0) + 1
+        self._consecutive_failures[kind] = count
+        if count >= CIRCUIT_FAILURE_THRESHOLD:
+            trips = self._circuit_trips.get(kind, 0) + 1
+            self._circuit_trips[kind] = trips
+            cooldown = min(CIRCUIT_COOLDOWN_MAX_SECONDS, CIRCUIT_COOLDOWN_BASE_SECONDS * (2 ** (trips - 1)))
+            self._circuit_open_until[kind] = at + timedelta(seconds=cooldown)
+            self._consecutive_failures[kind] = 0
+            logger.warning(
+                "[CompanionV2] 表达审查连续失败 %d 次，熔断暂停 %d 秒（保留原回复）kind=%s reason=%s",
+                count, cooldown, kind, reason,
+            )
 
     def attach(self, app):
         self.app, self.tasks, self.gateway = app, app.tasks, app.gateway
@@ -104,31 +133,41 @@ class ExpressionDraftReview:
             KIND, self.runner if self.app is not None else None)
         if (self.closed or self.app is None or not original or not rules or kind not in self.gateway.router.profiles):
             return original
+        at = self.tasks.now()
+        if self._circuit_is_open(kind, at):
+            return original
         context, batch_id = parent_run.task.spec.context, parent_run.task.spec.request_ref
         task_id = "expression-review:" + digest([kind, parent_run.task.task_id, original, rules])
         self.pending[task_id] = {"parent_run": parent_run, "context": context, "batch_id": batch_id,
                                  "request": request, "draft": draft, "rules": rules,
                                  "protected_statements": tuple(protected_statements)}
-        at = self.tasks.now()
         try:
             with self.runtime.transaction():
                 require(self.tasks.submit(TaskSpec(task_id, context, kind, batch_id, task_id,
                                                    at, at + timedelta(seconds=REVIEW_BUDGET_SECONDS))))
             result = await asyncio.wait_for(runner.run(context, task_id), timeout=REVIEW_WAIT_SECONDS)
             if result.failure:
+                self._record_review_failure(kind, at, reason=result.failure.code)
                 return original
             finished = result.unwrap()
             if finished.task is None or finished.task.state != "succeeded":
+                self._record_review_failure(
+                    kind, at, reason=getattr(finished.task, "state", None) or "task_failed"
+                )
                 return original
             parent_run.validate()
+            self._record_review_success(kind)
             return self.results.pop(task_id, original)
         except TimeoutError:
+            self._record_review_failure(kind, at, reason="expression_review_budget_exhausted")
             logger.info("[CompanionV2] 表达审查超出预算，本轮保留原回复 task=%s kind=%s code=%s wait_seconds=%s",
                         task_id, kind, "expression_review_budget_exhausted", REVIEW_WAIT_SECONDS)
             return original
-        except (TaskError, ValueError):
+        except (TaskError, ValueError) as error:
+            self._record_review_failure(kind, at, reason=getattr(error, "code", type(error).__name__))
             return original
         except Exception as error:
+            self._record_review_failure(kind, at, reason=type(error).__name__)
             logger.warning("Expression wording review unavailable: %s", type(error).__name__)
             return original
         finally:
