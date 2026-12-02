@@ -182,6 +182,10 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                     for activity in watches}
 
         self.assertEqual(answered(), {"BV1xx411c7mD:p2": True, "BV1xx411c7mD:p3": False})
+        with patch("astrbot_host.external_activity.push_memory", AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):  # the chat never got this replay
+                await self.api.react(NOTES, {**META, "page": 3}, unified_msg_origin=ORIGIN)
+        self.assertEqual(answered(), {"BV1xx411c7mD:p2": True, "BV1xx411c7mD:p3": False})
         await self.api.react(NOTES, {**META, "page": 3}, unified_msg_origin=ORIGIN)  # replays the Browse Watch
         self.assertEqual(answered(), {"BV1xx411c7mD:p2": True, "BV1xx411c7mD:p3": True})
 

@@ -134,9 +134,6 @@ class ExternalActivityHost:
         # and memory ID even if another window of this role also reports this Watch.
         if completed.scope != context.scope or completed.work.context_key != context.key:
             raise TaskError("video_watch_origin_unavailable", "the Watch belongs to a different private window")
-        if meta.get("source") == "chat":  # a replay to the chat, e.g. of a Browse Watch, also answers it there
-            with app.runtime.transaction() as connection:
-                mark_answered_in_chat(connection, activity_id, app.now())
         await push_memory(app.memory_push, MemoryPushRecord(
             memory_id=push_memory_id(PUSH_PERSONA_LIFE, "video_watch", activity_id),
             content=f"{completed.description}。观看后的感想：{completed.subjective_reflection}",
@@ -145,12 +142,17 @@ class ExternalActivityHost:
             tags=("video_watch", PUSH_PERSONA_LIFE),
             metadata=(("event_type", "video_watch"), ("bvid", bvid), ("page", page)),
         ))
+        if meta.get("source") == "chat":
+            # Marked only as the reaction goes back to the chat, new or replayed (e.g. of a Browse Watch).
+            # A contact picked before this is still stopped by the pre-send check.
+            with app.runtime.transaction() as connection:
+                mark_answered_in_chat(connection, activity_id, app.now())
         return completed.reply()
 
     @staticmethod
     def _seal_watch(app, owner, context, activity_id, request_id, meta, reply, verdict):
         # Another facade may have finished the same report during generation.
-        with app.runtime.transaction() as connection:
+        with app.runtime.transaction():
             try:
                 return app.role_life.activity(activity_id, owner=owner)
             except KeyError:
@@ -167,8 +169,6 @@ class ExternalActivityHost:
                 checkpoint=reply["reaction"], observed_at=at)
             app.role_interests.apply_reaction(context, verdict, uploader=meta.get("uploader"),
                                               uploader_mid=meta.get("uploader_mid"), at=at)
-            if meta.get("source") == "chat":  # in the same commit, so proactive never sees it unmarked
-                mark_answered_in_chat(connection, activity_id, at)
             return completed
 
     async def _generate_reaction(self, session, routine, watch_notes, video_meta):
