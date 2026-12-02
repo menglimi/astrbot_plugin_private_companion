@@ -569,6 +569,31 @@ class LayaDecisionService:
         self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
 
+    async def classify_choice(self, head: str, question: dict, state: str, *,
+                              allowed_choices, timeout_seconds: float | None = None) -> dict:
+        """Run one bounded single-head choice check (e.g. proactive cadence micro-judgments)."""
+        values = self.store.raw()
+        if not values["enabled"]:
+            return {"status": "skipped", "reason": "laya_disabled"}
+        started = perf_counter()
+        client = None
+        try:
+            client = self._client(values)
+            classify = getattr(client, "classify_choice", None)
+            if not callable(classify):
+                return {"status": "skipped", "reason": "laya_client_unsupported"}
+            choice = await classify(head, question, state,
+                                    allowed_choices=allowed_choices,
+                                    timeout_seconds=timeout_seconds)
+        except LayaClientError as error:
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_endpoint_missing"}:
+                return {"status": "skipped", "reason": error.code}
+            return {"status": "failed", "reason": error.code}
+        except Exception as error:
+            return {"status": "failed", "reason": type(error).__name__}
+        elapsed_ms = round((perf_counter() - started) * 1000)
+        return {"status": "ok", "choice": choice, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+
     async def classify_dsh_task(self, summary: dict) -> dict:
         """Reuse the global decision backend without granting task actions."""
         values = self.store.raw()

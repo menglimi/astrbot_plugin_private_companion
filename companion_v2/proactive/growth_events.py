@@ -102,7 +102,7 @@ class GrowthContactEvents:
                        "不编造现实考级、外部奖项或未经证据支持的具体成果。")
         elif record.kind is GrowthKind.SKILL:
             meaning = ("这是角色练习或摸索技能时经确认记录下的一点定性进展；像平时练完顺口和熟人聊起"
-                       "刚找到的手感、小窍门或仍有点生疏的地方，不汇报经验值或等级，也不说成已经彻底精通。")
+                       "新找到的手感、小窍门或仍有点生疏的地方，不汇报经验值或等级，也不说成已经彻底精通。")
         else:
             meaning = ("这是角色推进长期目标时经确认记录下的一点阶段性进展；用日常聊天语气带出这点小推进"
                        "或心头感受，不写成行政工作汇报，也不把阶段进展说成已经全部完成。")
@@ -239,13 +239,13 @@ class GrowthContactEvents:
                 "expires_at": stamp(opportunity.expires_at),
             }
             if record.state is GrowthState.ACHIEVED:
-                summary = ("角色一项长期目标刚刚确认达成，可以像跟知心熟人报喜那样自然分享这份踏实或高兴，"
+                summary = ("角色一项长期目标已确认达成，可以像跟知心熟人分享那样自然带出这份踏实或高兴，"
                            "不夸大未经记录的成果，不合适就跳过。")
             elif record.kind is GrowthKind.SKILL:
-                summary = ("角色在练习的技能上刚记下一条真实进展，可以随口和对方分享刚摸索到的一点手感、"
+                summary = ("角色在练习的技能上有一条已确认的新进展，可以随口分享摸索到的一点手感、"
                            "小突破或还在琢磨的地方，像日常闲聊一样自然，不写生硬汇报。")
             else:
-                summary = ("角色的长期目标刚记下一点新进展，可以顺手和对方聊聊往前迈出的这一小步与当下心情，"
+                summary = ("角色的长期目标有一点已确认的新进展，可以顺手聊聊往前迈出的这一小步与当下心情，"
                            "不说成已经彻底完成，不合适就跳过。")
             thought = Thought("growth-event-" + digest(marker), opportunity, ThoughtKind.CONVERSATION, summary,
                               EvidenceSnapshot(context.scope, at, (source,)), 1.0)

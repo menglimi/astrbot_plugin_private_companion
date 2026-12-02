@@ -6688,6 +6688,7 @@ const CONTACT_FIELD_VIEW_OVERRIDES={
   proactive_burst_max_messages:'budgets',proactive_burst_gap_min_seconds:'budgets',
   proactive_burst_gap_max_seconds:'budgets',proactive_closing_grace_minutes:'budgets',
   proactive_closing_contacts_threshold:'budgets',proactive_share_probability:'budgets',
+  proactive_expression_style:'sources',proactive_cadence_engine:'sources',
   generation_mode:'sources',
 };
 const CONTACT_SECTION_VIEW_MAP={

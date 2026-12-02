@@ -40,7 +40,7 @@ from companion_v2.expression.configuration import read_settings as expression_se
 from companion_v2.expression.review import reviewed_text
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef, normalize_utc
-from companion_v2.model_gateway.models import ModelCompletion, ModelTaskProfile, is_released
+from companion_v2.model_gateway.models import ModelCompletion, ModelEnvelope, ModelTaskProfile, is_released
 from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.state import humanized
 from companion_v2.sources.repositories import SourceRepository
@@ -53,6 +53,13 @@ from companion_v2.conversation.native_turns import private_window_input_after
 
 from .configuration import GROUP
 from .budget import DIAGNOSTIC_TASK_PREFIX, ContactBudget, local_day_start
+from .cadence import (
+    DEFAULT_CADENCE_ENGINE,
+    DEFAULT_EXPRESSION_STYLE,
+    LLM_ASSIST_TIMEOUT_SECONDS,
+    ProactiveCadenceAssistant,
+    analyze_recent_cadence,
+)
 from .contact_models import ContactIntent, ContactJob, contact_window_input_changed
 from .generated_images import DIAGNOSTIC_PROMPT, ProactiveImages
 from .inspirations import ProactiveInspirations
@@ -227,6 +234,9 @@ class ProactiveContacts:
         self.memory_context = None
         self.role_state = self.life_context = self.calendar = None
         self.expression_context = self.expression_review = None
+        self.laya_decision_resolver = None
+        self.decision_provider_resolver = None
+        self.cadence_assistant = ProactiveCadenceAssistant()
         self.persona_judge = PersonaJudge(self.runtime)
         self._pending, self._plan_results, self._invocations = {}, {}, set()
         self._closed = False
@@ -418,6 +428,97 @@ class ProactiveContacts:
             if len(items) >= 2:
                 break
         return items or None
+
+    def _resolve_cadence_laya_service(self, context):
+        resolver = self.laya_decision_resolver
+        if not callable(resolver):
+            return None
+        try:
+            return resolver(context)
+        except Exception:
+            return None
+
+    def _resolve_cadence_decision_provider(self):
+        resolver = self.decision_provider_resolver
+        if not callable(resolver):
+            return None
+        try:
+            return resolver()
+        except Exception:
+            return None
+
+    async def _call_routed_cadence_llm(
+        self,
+        job,
+        *,
+        stage: str,
+        instruction: str,
+        payload: dict,
+        at: datetime,
+        max_output_tokens: int = 256,
+        timeout_seconds: float = LLM_ASSIST_TIMEOUT_SECONDS,
+    ) -> str:
+        """Reuse the existing Task Model Router (proactive.judge -> plan -> compose)."""
+        if self.gateway is None or self.gateway.router is None:
+            return ""
+        router = self.gateway.router
+        selected_kind = next(
+            (kind for kind in (JUDGE_KIND, PLAN_KIND, CONTACT_KIND) if kind in router.profiles),
+            None,
+        )
+        if selected_kind is None:
+            return ""
+        role_text = job.role_instruction if stage != "posture" else "你是一个注重自然口语节奏的助手。"
+        assist_request = PromptRequest(
+            BackgroundPromptTrigger(
+                "cadence-" + digest([job.request_hash, stage, stamp(at)]),
+                job.context.actor.principal,
+                job.context.scope,
+                at,
+            ),
+            role_text,
+            SealedForegroundContext(
+                (PromptMaterial(GROUP, f"cadence_{stage}", json.dumps(payload, ensure_ascii=False)),),
+                (),
+                (),
+            ),
+            instruction,
+            job.context.role_binding,
+            output_format="proactive_contact",
+        )
+        try:
+            provider_id, model_override, providers = router.selected_route(
+                job.context, selected_kind, assist_request, at=at
+            )
+        except Exception as error:
+            logger.debug("[CompanionV2] 主动节奏轻量 LLM 路由不可用 kind=%s error_type=%s",
+                         selected_kind, type(error).__name__)
+            return ""
+        task_prompt = "按要求只输出紧凑 JSON 对象，不添加多余解释。"
+        config_token = digest([selected_kind, provider_id, stage, task_prompt])
+        for index, provider in enumerate(providers):
+            budget = max(1, min(int(max_output_tokens), int(getattr(provider, "maximum_output_tokens", max_output_tokens))))
+            envelope = ModelEnvelope(
+                assist_request,
+                task_prompt,
+                budget,
+                config_token,
+                model_override=model_override if index == 0 else "",
+                provider_capabilities=getattr(provider, "capabilities", ()),
+            )
+            try:
+                response = await asyncio.wait_for(provider.generate(envelope), timeout=timeout_seconds)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.debug("[CompanionV2] 主动节奏轻量 LLM 调用失败 kind=%s provider=%s error_type=%s",
+                             selected_kind, getattr(provider, "binding", provider_id), type(error).__name__)
+                continue
+            if getattr(response, "status", None) == "generated" and getattr(response, "draft", None) is not None:
+                text = getattr(response.draft, "text", "")
+                if isinstance(text, str) and text.strip():
+                    return text.strip()
+        return ""
 
     def _reaction_available(self, context, contact_id, *, diagnostic=False):
         if self.semantics is None:
@@ -1511,6 +1612,7 @@ class ProactiveContacts:
                 self._pending[run.task.task_id] = job
             history = self.history.read(job.history, job.context, at, action=GROUP,
                                         round_metadata=True) if job.history is not None else ()
+            cadence_history = history
             # Recent dialogue is independent of deduplication: yesterday's
             # answered exchange still closes a topic this afternoon. Dialogue
             # and background sends share the configured item/character budget.
@@ -1569,6 +1671,64 @@ class ProactiveContacts:
                            else self._recent_life_summary(job.context, at))
             invitation_schedule = (self._invitation_schedule(job.context, at, preferences.values["quiet_timezone"])
                                    if job.intent.purpose == "invitation" and not job.administrator_test else None)
+            is_official_alert = (
+                source_origin is not None and "official_alert_event" in source_origin
+                or any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
+            )
+            expression_style = str(
+                preferences.values.get("proactive_expression_style") or DEFAULT_EXPRESSION_STYLE
+            )
+            cadence_engine = str(
+                preferences.values.get("proactive_cadence_engine") or DEFAULT_CADENCE_ENGINE
+            )
+            cadence_telemetry = None
+            cadence_payload = None
+            selected_posture = None
+            posture_source = "rules_only"
+            laya_service = None
+            decision_provider = None
+
+            async def _cadence_llm_caller(*, stage, instruction, payload, max_output_tokens=256):
+                return await self._call_routed_cadence_llm(
+                    job,
+                    stage=stage,
+                    instruction=instruction,
+                    payload=payload,
+                    at=at,
+                    max_output_tokens=max_output_tokens,
+                )
+
+            if not job.administrator_test:
+                cadence_telemetry = analyze_recent_cadence(
+                    cadence_history,
+                    purpose=job.intent.purpose,
+                    official_alert=is_official_alert,
+                )
+                if not is_official_alert and (job.plan is None or job.plan["decision"] == "send"):
+                    if cadence_engine == "auto_jev":
+                        laya_service = self._resolve_cadence_laya_service(job.context)
+                        decision_provider = self._resolve_cadence_decision_provider()
+                    local_fields = local_time_fields(
+                        preferences.observed_at,
+                        preferences.values["quiet_timezone"],
+                        self._annual_calendars(job.context),
+                    )
+                    posture_pick = await self.cadence_assistant.select_posture(
+                        cadence_telemetry,
+                        engine=cadence_engine,
+                        purpose=job.intent.purpose,
+                        thought=job.intent.thought.summary,
+                        expression_style=expression_style,
+                        local_period=local_fields.get("period", ""),
+                        laya_service=laya_service,
+                        decision_provider=decision_provider,
+                        llm_caller=_cadence_llm_caller if cadence_engine == "llm" else None,
+                    )
+                    selected_posture = posture_pick.posture
+                    posture_source = posture_pick.source
+                if cadence_telemetry.sample_count > 0 or selected_posture is not None:
+                    cadence_payload = cadence_telemetry.to_payload(posture=selected_posture)
+
             request = request_for(job, records, preferences, history,
                 last_reply=last_reply, dialogue=dialogue,
                 reactions_available=reactions_available,
@@ -1577,7 +1737,7 @@ class ProactiveContacts:
                 memory=memory_materials, expression=expression_materials,
                 rhythm_snapshot=rhythm_snapshot, role_state=role_state, recent_life=recent_life,
                 invitation_schedule=invitation_schedule, annual_calendars=self._annual_calendars(job.context),
-                prompt_overrides=prompt_overrides)
+                cadence=cadence_payload, prompt_overrides=prompt_overrides)
             stable_extra = "\n".join(text for text in
                 (segmentation.instruction, presentation.instruction) if text)
             variable_extra = (news_presentation_instruction(segmentation)
@@ -1742,6 +1902,49 @@ class ProactiveContacts:
                     body, reaction_intent = None, None
                     segments = ()
                     dedup_reason = matched_dedup
+            cadence_flavor_verdict = "skipped"
+            cadence_polished = False
+            cadence_polish_source = "rules_only"
+            if (body is not None and not job.administrator_test and alert_material is None
+                    and cadence_telemetry is not None and cadence_engine != "rules_only"):
+                polish_result = await self.cadence_assistant.screen_and_polish_draft(
+                    body_without_suffix,
+                    cadence_telemetry,
+                    engine=cadence_engine,
+                    purpose=job.intent.purpose,
+                    posture=selected_posture,
+                    protected_statements=statements,
+                    laya_service=laya_service,
+                    decision_provider=decision_provider,
+                    llm_caller=_cadence_llm_caller,
+                )
+                cadence_flavor_verdict = polish_result.verdict
+                cadence_polish_source = polish_result.source
+                run.validate()
+                if polish_result.polished and polish_result.text != body_without_suffix:
+                    cleaned_polished = strip_voice_markup(strip_internal_expression_protocol(polish_result.text))
+                    finalized = self._finalize_reviewed_body(
+                        cleaned_polished,
+                        presentation=presentation,
+                        segmentation=segmentation,
+                        statements=statements,
+                        suffix=suffix,
+                        scope_kind=job.context.scope.kind.value,
+                    )
+                    if finalized is not None:
+                        cand_body, cand_segments = finalized
+                        cand_dangling = self._dangling_after_own_reply(job, cand_segments)
+                        cand_dedup = self._duplicate_reason(
+                            job.context, cand_body, preferences, self.tasks.now(),
+                            purpose=job.intent.purpose, origin=source_origin,
+                            administrator_test=job.administrator_test,
+                        )
+                        if not cand_dangling and cand_dedup is None:
+                            body, segments = cand_body, cand_segments
+                            body_without_suffix = (
+                                body[:-len(suffix)] if suffix and body.endswith(suffix) else body
+                            )
+                            cadence_polished = True
             judge, judge_task = None, None
             if body is not None:
                 judge, judge_task = self._judge_plan(job, body, preferences, self.tasks.now())
@@ -1876,6 +2079,19 @@ class ProactiveContacts:
                 "voice_language": job.voice_policy.language if job.voice_policy is not None else "zh",
                 "expression_style": job.expression_style,
                 "presentation_reason": presentation_reason}
+            if cadence_telemetry is not None:
+                document["cadence"] = {
+                    "engine": cadence_engine,
+                    "style": expression_style,
+                    "posture": selected_posture,
+                    "posture_source": posture_source,
+                    "flavor_verdict": cadence_flavor_verdict,
+                    "polish_source": cadence_polish_source,
+                    "polished": cadence_polished,
+                    "forbid_question_ending": cadence_telemetry.forbid_question_ending,
+                    "forbid_gang_opener": cadence_telemetry.forbid_gang_opener,
+                    "recent_avg_chars": cadence_telemetry.recent_avg_chars,
+                }
             if provenance is not None:
                 document["news_provenance"] = provenance
                 document["request_hash"] = job.request_hash

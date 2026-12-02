@@ -96,7 +96,7 @@ class GreetingContactEvents:
                         elapsed_min = int((at - woke_at).total_seconds() // 60)
                         if 0 <= elapsed_min <= 90:
                             slept_min = max(1, int((last.get("slept_seconds") or 0) // 60))
-                            return f"角色刚醒来约{elapsed_min}分钟（共睡约{slept_min}分钟）"
+                            return f"角色已醒来约{elapsed_min}分钟（共睡约{slept_min}分钟）"
             except Exception:
                 pass
         return ""

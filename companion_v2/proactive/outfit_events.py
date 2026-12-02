@@ -60,7 +60,7 @@ class OutfitContactEvents:
         require(self.contacts.sources.publish(SourceRecord(
             ref, context.audience, digest(payload), payload), observed_at=at))
         thought = Thought(opportunity.opportunity_id, opportunity, ThoughtKind.CONVERSATION,
-            "角色刚完成今天的穿搭图。适合时顺手分享一个搭配灵感，用随口说话的语气。"
+            "角色今天的穿搭图已生成。适合时顺手分享一个搭配灵感或小感受，用随口说话的语气，不必强行以「刚」起头或追问。"
             "画面是角色的创作。行程只是安排，避免把它说成已经发生的经历。",
             EvidenceSnapshot(context.scope, at, (ref,)), 1.0)
         return (opportunity, (ContactIntent("life", thought),), marker), False
