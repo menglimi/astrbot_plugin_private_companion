@@ -156,7 +156,8 @@ class ExternalActivityHost:
             activity = VideoWatchActivity(activity_id, owner.persona_id, context.scope,
                 at, RoleActivityState.ACTIVE, description=f"看完了《{label}》第 {meta['page']} P",
                 work=RoleWorkSpec("video_watch", context.key, request_id),
-                like=reply["like"], favorite=reply["favorite"], follow=reply["follow"])
+                like=reply["like"], favorite=reply["favorite"], follow=reply["follow"],
+                from_chat=meta.get("source") == "chat")
             app.role_life.add_activity(activity)
             completed = app.role_life.transition_activity(activity_id, owner=owner, expected_revision=1,
                 state=RoleActivityState.COMPLETED, operation_id=activity_id + ":completed",

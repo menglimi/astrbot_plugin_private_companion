@@ -169,6 +169,15 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(activity.checkpoint, VERDICT["reaction"])
             self.assertIn(META["title"], activity.description)
 
+    async def test_each_watch_remembers_whether_it_came_from_the_chat(self):
+        await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
+        await self.api.react(NOTES, {**META, "page": 3, "source": "browse"})
+        owner = RoleOwnerRef(self.context.scope.installation_id, self.context.scope.bot_id,
+                             self.context.role_binding.role.subject_id)
+        watches = self.app.role_life.activities_for_role(owner, state=RoleActivityState.COMPLETED)
+        self.assertEqual({activity.work.request_id: activity.from_chat for activity in watches},
+                         {"BV1xx411c7mD:p2": True, "BV1xx411c7mD:p3": False})
+
     async def test_distinct_watches_strengthen_only_reaction_topics_and_the_actual_creator(self):
         def verdict(topic_weight):
             return NS(completion_text=json.dumps({

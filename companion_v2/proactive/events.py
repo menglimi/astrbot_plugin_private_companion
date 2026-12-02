@@ -106,6 +106,8 @@ class ActivityContactEvents:
                 "reflection_meaning": "角色读后的主观联想，不是原文事实或用户经历。"}
             return "creation", body, (receipt.source,)
         if work_kind == "video_watch":
+            if activity.from_chat:
+                raise TaskError("contact_activity_already_replied", "a chat Watch was already answered in that chat")
             return "life", {"event": "video_watch", "completed_at": stamp(activity.updated_at),
                 "activity_title": activity.description, "subjective_reflection": activity.subjective_reflection,
                 "meaning": "角色看完了视频，感想是角色自己的主观体验。"}, ()

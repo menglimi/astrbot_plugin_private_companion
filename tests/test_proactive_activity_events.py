@@ -71,13 +71,14 @@ class ActivityContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestC
         return self.app.role_life.transition_activity(identifier, owner=activity.owner, expected_revision=activity.revision,
             state=State.COMPLETED, operation_id="wake-" + identifier, observed_at=now)
 
-    def complete_watch(self):
+    def complete_watch(self, identifier="watch-1", *, title="雨声采样", from_chat=False):
         now = self.clock.now()
         activity = self.app.role_life.add_activity(VideoWatchActivity(
-            "watch-1", self.origin.role_binding.role.subject_id, self.origin.scope, now, State.ACTIVE,
-            description="看完了《雨声采样》第 2 P", work=RoleWorkSpec("video_watch", self.origin.key, "BV1xx411c7mD:p2")))
+            identifier, self.origin.role_binding.role.subject_id, self.origin.scope, now, State.ACTIVE,
+            description=f"看完了《{title}》第 2 P", work=RoleWorkSpec("video_watch", self.origin.key, identifier),
+            from_chat=from_chat))
         self.app.role_life.transition_activity(activity.activity_id, owner=activity.owner,
-            expected_revision=activity.revision, state=State.COMPLETED, operation_id="complete-watch-1",
+            expected_revision=activity.revision, state=State.COMPLETED, operation_id="complete-" + identifier,
             checkpoint="我更喜欢最后几秒的雨声。", observed_at=now)
 
     async def idle_scan(self, seconds=60):
@@ -124,6 +125,18 @@ class ActivityContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(evidence["activity_title"], "看完了《雨声采样》第 2 P")
         self.assertEqual(evidence["subjective_reflection"], "我更喜欢最后几秒的雨声。")
         self.assertEqual(json.loads(self.contacts(self.app)[0]["record_json"])["purpose"], "life")
+
+    async def test_a_watch_from_the_chat_is_not_shared_again(self):
+        await self.setup_contacts()
+        self.complete_watch("watch-chat", title="聊天里的视频", from_chat=True)
+        await self.idle_scan(60)
+        self.assertEqual(self.contact_calls(), [])
+        self.complete_watch()
+        self.advance(self.app, 60)
+        await self.automatic_delivery(self.app)
+        call, = self.contact_calls()
+        evidence, = [json.loads(m.payload) for m in call.original.context.materials if m.owner == "proactive.activity"]
+        self.assertEqual(evidence["activity_title"], "看完了《雨声采样》第 2 P")
 
     async def test_completed_watch_waits_until_quiet_hours_end(self):
         await self.setup_contacts(quiet_enabled=True, quiet_timezone="UTC", quiet_start="00:00", quiet_end="00:02",
