@@ -203,6 +203,25 @@ def scene_weather_constraint(weather, at):
             "不要因室外低温强制穿厚外套。不要为展示天气强加窗户、天空、雨具或文字标签。")
 
 
+def image_scene_context_requested(session):
+    """Prefetch weather only for a clear, currently permitted image request."""
+    state = getattr(session, "state", None)
+    prepared = getattr(session, "prepared", None)
+    original = prepared.get("native_input") if isinstance(prepared, Mapping) else None
+    if not isinstance(state, dict) or original is None:
+        return False
+    command = state.get("functional_command")
+    if (getattr(command, "intent", None) in {"image_generate", "image_edit"}
+            or is_rule_image_request(getattr(original, "text", ""),
+                                     has_images=bool(getattr(original, "images", ())))):
+        try:
+            values = effective_settings(session.application.runtime, session.context)
+            return image_request_denial(session.application.runtime, session.context, values) is None
+        except Exception:
+            return False
+    return False
+
+
 async def prepare_image_scene_context(session):
     """Snapshot current local time and one verified role-weather observation per turn."""
     state = getattr(session, "state", None)

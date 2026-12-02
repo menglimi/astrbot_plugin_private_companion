@@ -865,7 +865,10 @@ class CoreReplyToolSession:
                     await self.wait_source()
                 call_id = native_call_id(wrapper, action, arguments)
                 if action in IMAGE_ACTIONS:
-                    from .core_reply_image_prompt import append_image_scene_context
+                    from .core_reply_image_prompt import (append_image_scene_context,
+                                                           prepare_image_scene_context)
+                    if not self.state.get("_image_scene_context"):
+                        await prepare_image_scene_context(self)
                     append_image_scene_context(self, action, arguments)
                 if action == "qzone.post.publish":
                     from .core_reply_image_delivery import observe_generated_image_publication
@@ -1165,8 +1168,10 @@ async def inject_core_reply_tools_async(event, req, *, application):
         from .image_access import ensure_image_access_async
         await ensure_image_access_async(application.runtime, session.context, observed_at=application.tasks.now())
     if any(item.spec.action in IMAGE_ACTIONS for item in session.catalog()):
-        from .core_reply_image_prompt import prepare_image_scene_context
-        await prepare_image_scene_context(session)
+        from .core_reply_image_prompt import (image_scene_context_requested,
+                                              prepare_image_scene_context)
+        if image_scene_context_requested(session):
+            await prepare_image_scene_context(session)
     return inject_core_reply_tools(event, req, application=application, provision_image_access=False)
 
 

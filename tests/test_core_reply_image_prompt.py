@@ -13,7 +13,9 @@ from astrbot.core.provider.entities import ProviderRequest
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_image_prompt import (core_image_tool_contract, core_image_tools,
                                                   inject_core_image_prompt)
-from astrbot_host.core_reply_image_prompt import append_image_scene_context, prepare_image_scene_context
+from astrbot_host.core_reply_image_prompt import (append_image_scene_context,
+                                                  image_scene_context_requested,
+                                                  prepare_image_scene_context)
 from astrbot_host.core_reply_perception import inject_core_reply_perception_context
 from astrbot_host.core_reply_tools import native_tool_name
 from astrbot_host.native_extensions.host_events import prepare_native_host_request
@@ -346,6 +348,17 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("明确穿短袖", arguments["prompt"])
         self.assertIn("用户指定拍摄时间优先", arguments["prompt"])
         self.assertIs(state["_image_scene_weather"], weather)
+
+    def test_scene_context_prefetch_requires_a_clear_permitted_image_request(self):
+        with patch("astrbot_host.core_reply_image_prompt.effective_settings", return_value=DEFAULTS):
+            with patch("astrbot_host.core_reply_image_prompt.image_request_denial", return_value=None):
+                self.assertTrue(image_scene_context_requested(self.session))
+                self.prepared["native_input"].text = "晚上好"
+                self.assertFalse(image_scene_context_requested(self.session))
+                self.prepared["native_input"].text = "给我画一张穿搭照"
+                with patch("astrbot_host.core_reply_image_prompt.image_request_denial",
+                           return_value=("image_requests_disabled", "disabled")):
+                    self.assertFalse(image_scene_context_requested(self.session))
 
     async def test_scene_guidance_survives_weather_failure(self):
         at = datetime(2026, 10, 20, 16, 5, tzinfo=timezone.utc)
