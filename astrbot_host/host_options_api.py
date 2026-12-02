@@ -32,7 +32,8 @@ VOICE_SWITCHES = ("enabled", "singsing_enabled")
 VOICE_FIELDS = frozenset((*VOICE_SWITCHES, "probability", "private_probability", "group_probability"))
 POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_probability", "back_times",
                          "model_reply_enabled", "model_reply_probability",
-                         "context_reply_enabled", "context_delay_seconds"))
+                         "context_reply_enabled", "context_delay_seconds",
+                         "poke_response_mode", "poke_decision_engine"))
 FORWARD_FIELDS = frozenset(("max_forwards", "max_nodes", "max_depth", "parse_nested"))
 
 
@@ -124,7 +125,9 @@ class HostOptionsWebAPI:
                 "back_times": poke_policy.back_times, "model_reply_enabled": poke_policy.model_reply_enabled,
                 "model_reply_probability": poke_policy.model_reply_probability,
                 "context_reply_enabled": poke_policy.context_reply_enabled,
-                "context_delay_seconds": poke_policy.context_delay_seconds}
+                "context_delay_seconds": poke_policy.context_delay_seconds,
+                "poke_response_mode": poke_policy.poke_response_mode,
+                "poke_decision_engine": poke_policy.poke_decision_engine}
         forward_intake = asdict(forward_policy)
         installation_id = self.controller.runtime.installation_id
         balance_config = self._config_group(config, "service_balance")

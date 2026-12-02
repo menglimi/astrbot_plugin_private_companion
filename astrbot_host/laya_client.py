@@ -22,9 +22,12 @@ import warnings
 from companion_v2.decision.contract import (CONFIGURABLE_DECISION_FIELDS, DECISION_DEFAULTS, LayaDecision,
                        DecisionContractError, deterministic_skip_reason, parse_decision)
 from companion_v2.decision.prompt import (
-    DECISION_QUESTIONS, INTERVENTION_CHOICES, TURN_COMPLETENESS_CHOICES,
+    DECISION_QUESTIONS, INTERVENTION_CHOICES, POKE_ACTION_CHOICES,
+    POKE_CONTEXT_GATE_CHOICES, TURN_COMPLETENESS_CHOICES,
     build_state, decision_questions, facts_document, intervention_question,
+    poke_action_question, poke_context_gate_question,
     render_intervention_state, render_model_state,
+    render_poke_action_state, render_poke_context_gate_state,
     render_turn_completeness_state, turn_completeness_question,
 )
 from companion_v2.decision.store import (
@@ -813,6 +816,111 @@ class LayaDecisionClient:
         if local_runtime is not None:
             self.last_trace["processing"]["local_runtime"] = local_runtime
         return choice
+
+    async def _classify_single_head(
+        self,
+        *,
+        field_name: str,
+        questions: dict,
+        state: str,
+        allowed_choices,
+        timeout_seconds: float | None = None,
+        timeout_label: str = "Laya 判断超时",
+        accept_boolean: bool = False,
+    ) -> str:
+        effective_timeout = float(self.timeout_seconds)
+        if timeout_seconds is not None and type(timeout_seconds) in (int, float) and timeout_seconds > 0:
+            effective_timeout = min(effective_timeout, float(timeout_seconds))
+        self.last_trace = {}
+        model_state = render_model_state(state)
+        self.last_trace = {
+            "request": {"model": self.model, "state": model_state, "questions": questions, "sent": False},
+            "response": None,
+            "processing": {"stages": [{"name": "request_preparation", "status": "ok"}]},
+        }
+        raw_result, local_runtime = None, None
+        if self.mode == "local":
+            _require_cuda()
+            if local_runtime_status(local_model_path=self.local_model_path)["local_runtime_state"] == "warming":
+                raise LayaClientError("laya_initializing", "Laya 本地模型正在预热")
+            try:
+                self.last_trace["request"]["sent"] = True
+                options = {"local_model_path": self.local_model_path} if self.local_model_path.strip() else {}
+                raw_result, local_runtime = await asyncio.wait_for(
+                    _run_local_predict(state, questions, **options), timeout=effective_timeout)
+            except asyncio.TimeoutError as error:
+                raise LayaClientError("laya_inference_timeout", timeout_label) from error
+            self.last_trace["response"] = {"format": "python_object",
+                "body": _diagnostic_response_text(raw_result),
+                "value": raw_result if type(raw_result) is dict else None}
+        else:
+            self.last_trace["request"]["sent"] = True
+            if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
+                raw_body = await self._post(model_state, questions, timeout_seconds=effective_timeout)
+            else:
+                try:
+                    raw_body = await asyncio.wait_for(
+                        self._post(model_state, questions), timeout=effective_timeout)
+                except asyncio.TimeoutError as error:
+                    raise LayaClientError("laya_inference_timeout", timeout_label) from error
+            self.last_trace["response"] = {"format": "json", "body": raw_body}
+            raw_result = self._parse_body(raw_body)
+            self.last_trace["response"]["value"] = raw_result
+        if type(raw_result) is not dict:
+            raise LayaClientError("laya_response_invalid", f"Laya {field_name} result is not an object")
+        answers = raw_result.get("answers")
+        answer = answers.get(field_name) if type(answers) is dict else None
+        choice = None
+        if type(answer) is dict:
+            if answer.get("type") == "choice" and isinstance(answer.get("choice"), str):
+                choice = answer.get("choice")
+            elif accept_boolean and isinstance(answer.get("value"), bool):
+                choice = "join" if answer["value"] else "skip"
+        elif accept_boolean and isinstance(answer, bool):
+            choice = "join" if answer else "skip"
+        if type(choice) is not str or choice not in allowed_choices:
+            raise LayaClientError("laya_contract_invalid", f"Laya returned an unsupported {field_name} category")
+        if self.mode == "local":
+            _LOCAL_READY.add(_source_key(self.local_model_path))
+        self.last_trace["processing"] = {"stages": [
+            {"name": "inference", "status": "ok"},
+            {"name": "contract_conversion", "status": "ok"}],
+            field_name: choice}
+        if local_runtime is not None:
+            self.last_trace["processing"]["local_runtime"] = local_runtime
+        return choice
+
+    async def classify_poke_action(self, facts: dict, *,
+                                   timeout_seconds: float | None = None) -> str:
+        """Classify one poke notice into ignore / poke_back_only / reply_only / reply_and_poke_back."""
+        if type(facts) is not dict:
+            raise LayaClientError("laya_facts_invalid", "poke_action classification requires a facts object")
+        questions = poke_action_question(facts)
+        allowed = frozenset(questions["poke_action"]["criteria"].keys()) or POKE_ACTION_CHOICES
+        return await self._classify_single_head(
+            field_name="poke_action",
+            questions=questions,
+            state=render_poke_action_state(facts),
+            allowed_choices=allowed,
+            timeout_seconds=timeout_seconds,
+            timeout_label="Laya 戳一戳响应判断超时",
+        )
+
+    async def classify_poke_context_gate(self, facts: dict, *,
+                                         timeout_seconds: float | None = None) -> bool:
+        """Fast boolean pre-gate deciding whether Stream B should invoke the generative LLM."""
+        if type(facts) is not dict or not str(facts.get("recent_context", "")).strip():
+            raise LayaClientError("laya_facts_invalid", "poke context pre-gate requires recent_context")
+        choice = await self._classify_single_head(
+            field_name="poke_context_join",
+            questions=poke_context_gate_question(facts),
+            state=render_poke_context_gate_state(facts),
+            allowed_choices=POKE_CONTEXT_GATE_CHOICES,
+            timeout_seconds=timeout_seconds,
+            timeout_label="Laya 拍一拍流 B 前置门控超时",
+            accept_boolean=True,
+        )
+        return choice == "join"
 
     async def classify_dsh_task(self, summary: dict) -> dict:
         """Classify bounded DSH evidence using the existing decision backend."""

@@ -569,6 +569,78 @@ class LayaDecisionService:
         self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
 
+    async def classify_poke_action(self, facts: dict, *,
+                                   timeout_seconds: float | None = None) -> dict:
+        """Run a fast single-head 4-way poke_action classification via Laya/JEV."""
+        values = self.store.raw()
+        if not values["enabled"]:
+            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            return {"status": "skipped", "reason": "laya_disabled"}
+        started = perf_counter()
+        client = None
+        try:
+            client = self._client(values)
+            if timeout_seconds is not None:
+                choice = await client.classify_poke_action(facts, timeout_seconds=timeout_seconds)
+            else:
+                choice = await client.classify_poke_action(facts)
+        except LayaClientError as error:
+            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
+                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+                    reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
+                return {"status": "skipped", "reason": error.code}
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                reason_code=error.code,
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
+                trace=_intervention_trace(client))
+            raise
+        except Exception as error:
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
+                trace=_intervention_trace(client))
+            raise
+        elapsed_ms = round((perf_counter() - started) * 1000)
+        result = {"poke_action": choice}
+        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+
+    async def classify_poke_context_gate(self, facts: dict, *,
+                                         timeout_seconds: float | None = None) -> dict:
+        """Run a fast boolean pre-gate before Stream B generative LLM."""
+        values = self.store.raw()
+        if not values["enabled"]:
+            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            return {"status": "skipped", "reason": "laya_disabled"}
+        started = perf_counter()
+        client = None
+        try:
+            client = self._client(values)
+            if timeout_seconds is not None:
+                should_join = await client.classify_poke_context_gate(facts, timeout_seconds=timeout_seconds)
+            else:
+                should_join = await client.classify_poke_context_gate(facts)
+        except LayaClientError as error:
+            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
+                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+                    reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
+                return {"status": "skipped", "reason": error.code}
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                reason_code=error.code,
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
+                trace=_intervention_trace(client))
+            raise
+        except Exception as error:
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
+                trace=_intervention_trace(client))
+            raise
+        elapsed_ms = round((perf_counter() - started) * 1000)
+        choice = "join" if should_join else "skip"
+        result = {"poke_context_join": choice, "should_join": bool(should_join)}
+        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        return {"status": "ok", "should_join": bool(should_join), "choice": choice,
+                "mode": values["mode"], "elapsed_ms": elapsed_ms}
+
     async def classify_dsh_task(self, summary: dict) -> dict:
         """Reuse the global decision backend without granting task actions."""
         values = self.store.raw()

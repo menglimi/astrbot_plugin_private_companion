@@ -17,6 +17,11 @@ from companion_v2.model_gateway.models import ModelTaskProfile
 logger = getLogger(__name__)
 DEFAULT_REPLIES = ("在呢，怎么啦？", "收到你的戳戳啦。", "我在这里。")
 MAX_BACK_TIMES = 5
+POKE_RESPONSE_MODES = ("independent", "weighted_pool", "after_reply_legacy")
+DEFAULT_POKE_RESPONSE_MODE = "independent"
+POKE_DECISION_ENGINES = ("auto_jev", "llm", "rules_only")
+DEFAULT_POKE_DECISION_ENGINE = "auto_jev"
+POKE_ACTIONS = ("ignore", "poke_back_only", "reply_only", "reply_and_poke_back")
 MODEL_REPLY_KIND = "conversation.poke_reply"
 MODEL_REPLY_OWNER = "conversation.pokes"
 MODEL_REPLY_PROMPT = (
@@ -59,6 +64,25 @@ def poke_reply_profile(provider, *, max_output_tokens=POKE_DEFAULT_OUTPUT_TOKENS
 
 
 @dataclass(frozen=True)
+class PokeDecision:
+    action: str
+    should_reply: bool
+    should_poke_back: bool
+    source: str = "rules"
+
+    @classmethod
+    def from_action(cls, action: str, *, source: str = "rules") -> "PokeDecision":
+        if action not in POKE_ACTIONS:
+            raise ValueError(f"unknown poke action: {action!r}")
+        return cls(
+            action=action,
+            should_reply=action in ("reply_only", "reply_and_poke_back"),
+            should_poke_back=action in ("poke_back_only", "reply_and_poke_back"),
+            source=source,
+        )
+
+
+@dataclass(frozen=True)
 class PokePolicy:
     enabled: bool = False
     trigger_probability: float = 1.0
@@ -69,6 +93,8 @@ class PokePolicy:
     model_reply_probability: float = 0.3
     context_reply_enabled: bool = False
     context_delay_seconds: int = 5
+    poke_response_mode: str = DEFAULT_POKE_RESPONSE_MODE
+    poke_decision_engine: str = DEFAULT_POKE_DECISION_ENGINE
 
     @classmethod
     def parse(cls, value):
@@ -77,16 +103,21 @@ class PokePolicy:
         if type(value) is not dict or set(value) - {
                 "enabled", "trigger_probability", "replies", "back_probability", "back_times",
                 "model_reply_enabled", "model_reply_probability",
-                "context_reply_enabled", "context_delay_seconds"}:
+                "context_reply_enabled", "context_delay_seconds",
+                "poke_response_mode", "poke_decision_engine"}:
             raise ValueError("poke settings contain unknown fields")
         enabled = value.get("enabled", False)
         replies = value.get("replies", list(DEFAULT_REPLIES))
         model_reply_enabled = value.get("model_reply_enabled", False)
         context_reply_enabled = value.get("context_reply_enabled", False)
         context_delay_seconds = value.get("context_delay_seconds", 5)
+        poke_response_mode = value.get("poke_response_mode", DEFAULT_POKE_RESPONSE_MODE)
+        poke_decision_engine = value.get("poke_decision_engine", DEFAULT_POKE_DECISION_ENGINE)
         if (type(enabled) is not bool or type(model_reply_enabled) is not bool
                 or type(context_reply_enabled) is not bool
                 or type(context_delay_seconds) is not int or not 0 <= context_delay_seconds <= 30
+                or type(poke_response_mode) is not str or poke_response_mode not in POKE_RESPONSE_MODES
+                or type(poke_decision_engine) is not str or poke_decision_engine not in POKE_DECISION_ENGINES
                 or type(replies) is not list or not 1 <= len(replies) <= 20):
             raise ValueError("poke switch or replies are invalid")
         if any(type(item) is not str or not item.strip() or len(item) > 120 for item in replies):
@@ -102,19 +133,38 @@ class PokePolicy:
         if type(back_times) is not int or not 1 <= back_times <= MAX_BACK_TIMES:
             raise ValueError("poke back count must be between one and five")
 
-        return cls(enabled, probability("trigger_probability", 1.0), tuple(item.strip() for item in replies),
-                   probability("back_probability", 0.0), back_times, model_reply_enabled,
-                   probability("model_reply_probability", 0.3), context_reply_enabled, context_delay_seconds)
+        return cls(
+            enabled,
+            probability("trigger_probability", 1.0),
+            tuple(item.strip() for item in replies),
+            probability("back_probability", 0.0),
+            back_times,
+            model_reply_enabled,
+            probability("model_reply_probability", 0.3),
+            context_reply_enabled,
+            context_delay_seconds,
+            poke_response_mode,
+            poke_decision_engine,
+        )
 
     @staticmethod
     def _fraction(event_key, purpose):
         return int(digest([event_key, purpose])[:13], 16) / 0x10000000000000
 
-    def reply_for(self, event_key):
-        if not self.enabled or self._fraction(event_key, "trigger") >= self.trigger_probability:
-            return None
+    def pick_reply(self, event_key) -> str:
         index = int(digest([event_key, "reply"])[:13], 16) % len(self.replies)
         return self.replies[index]
+
+    def should_reply(self, event_key) -> bool:
+        return self.enabled and self._fraction(event_key, "trigger") < self.trigger_probability
+
+    def should_poke_back(self, event_key) -> bool:
+        return self.enabled and self._fraction(event_key, "back") < self.back_probability
+
+    def reply_for(self, event_key):
+        if not self.should_reply(event_key):
+            return None
+        return self.pick_reply(event_key)
 
     def use_model_reply(self, event_key):
         return (self.model_reply_enabled
@@ -122,6 +172,83 @@ class PokePolicy:
 
     def poke_back(self, event_key):
         return self._fraction(event_key, "back") < self.back_probability
+
+    def clamp_action(self, action: str) -> str:
+        """Keep a model-selected action inside the operator's hard probability/mode rails."""
+        if action not in POKE_ACTIONS:
+            return "ignore"
+        allow_reply = self.trigger_probability > 0.0
+        allow_back = self.back_probability > 0.0
+        reply = action in ("reply_only", "reply_and_poke_back") and allow_reply
+        back = action in ("poke_back_only", "reply_and_poke_back") and allow_back
+        if self.poke_response_mode == "after_reply_legacy" and not reply:
+            back = False
+        if reply and back:
+            return "reply_and_poke_back"
+        if reply:
+            return "reply_only"
+        if back:
+            return "poke_back_only"
+        return "ignore"
+
+    def allowed_actions(self) -> tuple[str, ...]:
+        allowed = ["ignore"]
+        allow_reply = self.trigger_probability > 0.0
+        allow_back = self.back_probability > 0.0
+        if allow_back and self.poke_response_mode != "after_reply_legacy":
+            allowed.append("poke_back_only")
+        if allow_reply:
+            allowed.append("reply_only")
+        if allow_reply and allow_back:
+            allowed.append("reply_and_poke_back")
+        return tuple(allowed)
+
+    def decide_local(self, event_key) -> PokeDecision:
+        """Decide decoupled text reply & poke-back using deterministic local probabilities."""
+        if not self.enabled:
+            return PokeDecision.from_action("ignore", source="disabled")
+        mode = self.poke_response_mode
+        if mode == "after_reply_legacy":
+            if not self.should_reply(event_key):
+                return PokeDecision.from_action("ignore", source="rules")
+            action = "reply_and_poke_back" if self.should_poke_back(event_key) else "reply_only"
+            return PokeDecision.from_action(action, source="rules")
+        if mode == "weighted_pool":
+            r = self.trigger_probability
+            b = self.back_probability
+            w_ignore = max(0.0, 1.0 - max(r, b))
+            w_back = b
+            w_reply = r
+            w_both = r * b
+            total = w_ignore + w_back + w_reply + w_both
+            if total <= 0.0:
+                return PokeDecision.from_action("ignore", source="rules")
+            draw = self._fraction(event_key, "weighted_pool") * total
+            cursor = 0.0
+            for action, weight in (
+                ("ignore", w_ignore),
+                ("poke_back_only", w_back),
+                ("reply_only", w_reply),
+                ("reply_and_poke_back", w_both),
+            ):
+                if weight <= 0.0:
+                    continue
+                cursor += weight
+                if draw < cursor:
+                    return PokeDecision.from_action(action, source="rules")
+            return PokeDecision.from_action("reply_and_poke_back" if w_both > 0 else "ignore", source="rules")
+        # Default: independent Bernoulli draws unlocking all 4 outcomes (including poke_back_only).
+        reply = self.should_reply(event_key)
+        back = self.should_poke_back(event_key)
+        if reply and back:
+            action = "reply_and_poke_back"
+        elif reply:
+            action = "reply_only"
+        elif back:
+            action = "poke_back_only"
+        else:
+            action = "ignore"
+        return PokeDecision.from_action(action, source="rules")
 
 
 @dataclass(frozen=True)

@@ -3,11 +3,15 @@
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 
 from companion_v2.adapters.astrbot.native import NativeConversationInput, account_number
+from companion_v2.capabilities.privacy import is_core
+from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.conversation.group_observation import parse_moment
+from companion_v2.conversation.pokes import POKE_ACTIONS, PokeDecision
 from companion_v2.conversation.quotes.models import message_number
 from companion_v2.conversation.reset import boundary as reset_boundary
 from companion_v2.execution.models import TaskError, digest, require, stamp
@@ -28,6 +32,17 @@ MAX_POKE_REPLIES = 32
 MAX_WATERMARK_IDS = 32
 CONFLICT_LOOKBACK_SECONDS = 2
 INFLIGHT_CONFLICT_WINDOW_SECONDS = 15
+RECENT_POKE_WINDOW_SECONDS = 600
+MAX_RECENT_POKE_SCOPES = 128
+LAYA_POKE_TIMEOUT_SECONDS = 2.0
+LLM_POKE_GATE_TIMEOUT_SECONDS = 8.0
+_LIGHT_POKE_TASK_KINDS = (
+    "conversation.poke_reply",
+    "role.expression.review",
+    "proactive.judge",
+    "conversation.reply",
+)
+_JSON_OBJECT_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
 logger = logging.getLogger(__name__)
 
 
@@ -349,6 +364,15 @@ async def _poke_context_stream(controller, route, context, instruction, event_ke
             if not recent_lines:
                 logger.info("[CompanionV2][poke-context] 近期窗口内无未回复新消息，跳过流B模型调用 group=%s", route.peer)
                 return
+            gate_join, gate_source = await _gate_context_stream(
+                controller, context, route=route, recent_lines=recent_lines,
+                poker_label=poker_label, at=now,
+            )
+            if not gate_join:
+                _write_context_watermark(controller.session.runtime, context, **watermark_meta)
+                logger.info("[CompanionV2][poke-context] 前置门控判断无需接话，跳过流B生成模型 source=%s group=%s",
+                            gate_source, route.peer)
+                return
             generated = await application.poke_reply_model.reply(
                 context, instruction, event_key, mode="context",
                 recent_context=recent_lines, poker_label=poker_label)
@@ -480,6 +504,342 @@ def _bounded_recent_lines(controller, context, instruction, at, *,
     return header + "\n".join(recent_lines), watermark_meta
 
 
+def _read_live_role_state(application, context, at) -> dict:
+    """Read compact live mood/energy/busy/sleep values for poke decisions."""
+    role_state = getattr(application, "role_state", None)
+    if role_state is None:
+        return {}
+    try:
+        view = role_state.read(context, at=at, injection=True)
+    except Exception:
+        return {}
+    values = view.get("values") if isinstance(view, Mapping) else None
+    if not isinstance(values, Mapping):
+        return {}
+    summary = {}
+    if isinstance(values.get("energy"), int):
+        summary["energy"] = values["energy"]
+    for key in ("busy", "sleep"):
+        raw = values.get(key)
+        if isinstance(raw, str) and raw.strip():
+            summary[key] = raw.strip()[:60]
+    mood = values.get("mood")
+    if isinstance(mood, str) and mood.strip():
+        summary["mood"] = mood.strip()[:60]
+    elif isinstance(mood, Mapping) and isinstance(mood.get("description"), str) and mood["description"].strip():
+        summary["mood"] = mood["description"].strip()[:60]
+    return summary
+
+
+def _poker_is_core(application, context) -> bool:
+    runtime = getattr(application, "runtime", None)
+    subject = getattr(getattr(context, "actor", None), "subject", None)
+    if runtime is None or subject is None:
+        return False
+    try:
+        return bool(is_core(runtime, subject))
+    except Exception:
+        return False
+
+
+def _track_recent_poke_count(application, route, at: datetime, *, record: bool = True) -> int:
+    """Count (and optionally record) recent pokes from this sender in this scope."""
+    bucket = getattr(application, "_poke_recent_timestamps", None)
+    if not isinstance(bucket, dict):
+        bucket = {}
+        try:
+            setattr(application, "_poke_recent_timestamps", bucket)
+        except Exception:
+            return 1 if record else 0
+    scope_key = (route.platform_id, route.login, route.kind.value, route.peer, route.sender)
+    now_ts = at.timestamp() if isinstance(at, datetime) else datetime.now(timezone.utc).timestamp()
+    cutoff = now_ts - RECENT_POKE_WINDOW_SECONDS
+    history = [ts for ts in bucket.get(scope_key, ()) if ts >= cutoff]
+    if record:
+        history.append(now_ts)
+    if history:
+        bucket[scope_key] = history[-32:]
+        while len(bucket) > MAX_RECENT_POKE_SCOPES:
+            bucket.pop(next(iter(bucket)))
+    else:
+        bucket.pop(scope_key, None)
+    return len(history)
+
+
+def _collect_poke_context(application, context, route, at: datetime, *,
+                          poker_label: str = "", recent_poke_count: int = 1,
+                          policy=None) -> dict:
+    scope_kind = "group" if route.kind is ScopeKind.GROUP else "private"
+    facts = {
+        "scope_kind": scope_kind,
+        "poker_is_core": _poker_is_core(application, context),
+        "recent_poke_count": max(0, int(recent_poke_count)),
+        "poker_label": str(poker_label or "")[:64],
+        "role_state_summary": _read_live_role_state(application, context, at),
+        "user_text": f"{'群聊' if scope_kind == 'group' else '私聊'}收到来自{poker_label or '对方'}的戳一戳",
+    }
+    if policy is not None:
+        facts["poke_response_mode"] = policy.poke_response_mode
+        facts["allowed_actions"] = list(policy.allowed_actions())
+    return facts
+
+
+def _resolve_laya_service(application, context):
+    resolver = getattr(application, "laya_decision_resolver", None)
+    if not callable(resolver):
+        return None
+    try:
+        return resolver(context)
+    except Exception:
+        return None
+
+
+def _resolve_routed_poke_provider(controller, application, context, *, at=None):
+    """Reuse the existing V2 Task Model Router to resolve a lightweight LLM provider."""
+    host_context = getattr(controller, "context", None)
+    get_provider = getattr(host_context, "get_provider_by_id", None)
+    if not callable(get_provider):
+        return None
+    router = getattr(application, "router", None) or getattr(getattr(application, "gateway", None), "router", None)
+    configuration = getattr(application, "configuration", None) or getattr(router, "configuration", None)
+    observed_at = at or (controller.now() if callable(getattr(controller, "now", None)) else datetime.now(timezone.utc))
+    candidate_ids: list[str] = []
+    if router is not None and configuration is not None and context is not None:
+        try:
+            target = ConfigTarget(
+                context.scope.installation_id,
+                ConfigLayer.WINDOW,
+                context.role_binding.role,
+                context.scope,
+            )
+        except Exception:
+            target = None
+        profiles = getattr(router, "profiles", None) or {}
+        if target is not None:
+            for kind in _LIGHT_POKE_TASK_KINDS:
+                profile = profiles.get(kind)
+                if profile is None:
+                    continue
+                try:
+                    outcome = configuration.read(
+                        context.actor, target=target, group_id=profile.group, observed_at=observed_at
+                    )
+                    snapshot = outcome.unwrap() if getattr(outcome, "is_success", False) else None
+                    if snapshot is not None:
+                        apply_default = getattr(router, "apply_provider_default", None)
+                        provider_default = getattr(router, "provider_default", None)
+                        if callable(apply_default) and callable(provider_default):
+                            try:
+                                snapshot = apply_default(
+                                    profile, snapshot, provider_default(context, profile, snapshot)
+                                )
+                            except Exception:
+                                pass
+                        for suffix in (".provider", ".fallback"):
+                            field = snapshot.fields.get(profile.group + suffix)
+                            pid = str(getattr(field, "value", "") or "").strip()
+                            if pid and pid not in candidate_ids:
+                                candidate_ids.append(pid)
+                except Exception:
+                    pass
+                default_pid = str(getattr(profile, "default_provider", "") or "").strip()
+                if default_pid and default_pid not in candidate_ids:
+                    candidate_ids.append(default_pid)
+    for provider_id in candidate_ids:
+        try:
+            provider = get_provider(provider_id)
+        except Exception:
+            provider = None
+        if provider is not None and callable(getattr(provider, "text_chat", None)):
+            return provider
+    get_using = getattr(host_context, "get_using_provider", None)
+    if callable(get_using):
+        try:
+            provider = get_using()
+            if provider is not None and callable(getattr(provider, "text_chat", None)):
+                return provider
+        except Exception:
+            pass
+    return None
+
+
+def _parse_json_object(raw) -> dict | None:
+    text = str(getattr(raw, "completion_text", raw) or "").strip()
+    if not text:
+        return None
+    for candidate in (text, *(m.group(0) for m in _JSON_OBJECT_RE.finditer(text))):
+        try:
+            parsed = json.loads(candidate)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+async def _run_llm_poke_action(controller, application, context, facts: dict, allowed_actions: tuple[str, ...]) -> str | None:
+    provider = _resolve_routed_poke_provider(controller, application, context)
+    if provider is None:
+        return None
+    system_prompt = (
+        "你是戳一戳互动决策助手。根据给定场景、关系、近期戳次数与角色状态，从允许动作中选择最自然的一个。"
+        "只输出单行 JSON：{\"action\": \"<allowed>\"}，不要输出任何其他文字。"
+    )
+    prompt = json.dumps(
+        {
+            "allowed_actions": list(allowed_actions),
+            "scope_kind": facts.get("scope_kind"),
+            "poker_is_core": facts.get("poker_is_core"),
+            "recent_poke_count": facts.get("recent_poke_count"),
+            "role_state": facts.get("role_state_summary") or {},
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    try:
+        response = await asyncio.wait_for(
+            provider.text_chat(prompt=prompt, system_prompt=system_prompt, contexts=[], max_tokens=64),
+            timeout=LLM_POKE_GATE_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        return None
+    parsed = _parse_json_object(response)
+    if not isinstance(parsed, dict):
+        return None
+    action = parsed.get("action")
+    return action if isinstance(action, str) and action in POKE_ACTIONS else None
+
+
+async def _run_llm_context_gate(controller, application, context, facts: dict) -> bool | None:
+    provider = _resolve_routed_poke_provider(controller, application, context)
+    if provider is None:
+        return None
+    system_prompt = (
+        "判断群聊拍一拍后的最新消息是否值得机器人接话。只有存在明确提问、提及机器人或期待接话时才选 true；"
+        "普通无关闲聊或已结束话题选 false。只输出单行 JSON：{\"join\": true} 或 {\"join\": false}。"
+    )
+    prompt = json.dumps(
+        {
+            "poker_is_core": facts.get("poker_is_core"),
+            "poker_label": facts.get("poker_label"),
+            "recent_context": str(facts.get("recent_context", ""))[:1600],
+            "role_state": facts.get("role_state_summary") or {},
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    try:
+        response = await asyncio.wait_for(
+            provider.text_chat(prompt=prompt, system_prompt=system_prompt, contexts=[], max_tokens=32),
+            timeout=LLM_POKE_GATE_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        return None
+    parsed = _parse_json_object(response)
+    if not isinstance(parsed, dict):
+        return None
+    if isinstance(parsed.get("join"), bool):
+        return parsed["join"]
+    choice = str(parsed.get("choice") or "").strip().lower()
+    if choice in ("join", "skip"):
+        return choice == "join"
+    return None
+
+
+async def _decide_poke_action(controller, application, context, route, *,
+                              event_key: str, at: datetime, poker_label: str,
+                              recent_poke_count: int) -> PokeDecision:
+    policy = controller.poke_policy
+    local = policy.decide_local(event_key)
+    allowed = policy.allowed_actions()
+    if len(allowed) <= 1 or policy.poke_decision_engine == "rules_only":
+        return local
+    facts = _collect_poke_context(
+        application, context, route, at,
+        poker_label=poker_label, recent_poke_count=recent_poke_count, policy=policy,
+    )
+    if policy.poke_decision_engine == "auto_jev":
+        service = _resolve_laya_service(application, context)
+        classify = getattr(service, "classify_poke_action", None)
+        if callable(classify):
+            try:
+                result = await classify(facts, timeout_seconds=LAYA_POKE_TIMEOUT_SECONDS)
+            except Exception as error:
+                logger.debug("[CompanionV2][poke] Laya poke_action 降级本地规则 error_type=%s",
+                             type(error).__name__)
+            else:
+                if isinstance(result, Mapping) and result.get("status") == "ok":
+                    raw_action = result.get("poke_action")
+                    if isinstance(raw_action, str) and raw_action in POKE_ACTIONS:
+                        return PokeDecision.from_action(policy.clamp_action(raw_action), source="laya_jev")
+        return local
+    if policy.poke_decision_engine == "llm":
+        raw_action = await _run_llm_poke_action(controller, application, context, facts, allowed)
+        if raw_action is not None:
+            return PokeDecision.from_action(policy.clamp_action(raw_action), source="llm")
+        return local
+    return local
+
+
+async def _gate_context_stream(controller, context, *, route, recent_lines: str,
+                               poker_label: str, at: datetime) -> tuple[bool, str]:
+    """Fast pre-gate before Stream B generative LLM; degrades to True on any unavailability."""
+    policy = controller.poke_policy
+    engine = getattr(policy, "poke_decision_engine", "rules_only")
+    if engine == "rules_only":
+        return True, "rules_only"
+    application = controller.session.application
+    recent_count = _track_recent_poke_count(application, route, at, record=False)
+    facts = {
+        "scope_kind": "group",
+        "poker_is_core": _poker_is_core(application, context),
+        "recent_poke_count": recent_count,
+        "poker_label": str(poker_label or "")[:64],
+        "recent_context": recent_lines,
+        "role_state_summary": _read_live_role_state(application, context, at),
+    }
+    if engine == "auto_jev":
+        service = _resolve_laya_service(application, context)
+        classify = getattr(service, "classify_poke_context_gate", None)
+        if callable(classify):
+            try:
+                result = await classify(facts, timeout_seconds=LAYA_POKE_TIMEOUT_SECONDS)
+            except Exception as error:
+                logger.debug("[CompanionV2][poke-context] Laya 流B前置门控降级放行 error_type=%s",
+                             type(error).__name__)
+            else:
+                if isinstance(result, Mapping) and result.get("status") == "ok":
+                    return bool(result.get("should_join")), "laya_jev"
+        return True, "fallback"
+    if engine == "llm":
+        decision = await _run_llm_context_gate(controller, application, context, facts)
+        if isinstance(decision, bool):
+            return decision, "llm"
+        return True, "fallback"
+    return True, "fallback"
+
+
+async def _execute_poke_back(controller, event, captured, route, *, times: int) -> tuple[bool | str, int]:
+    """Execute bounded native poke-back actions without replaying unknown outcomes."""
+    back_count = 0
+    for _ in range(times):
+        try:
+            api = await _dispatch_guard(controller, event, captured)
+        except (TaskError, ValueError, TypeError, AttributeError, KeyError):
+            return ("partial" if back_count else False), back_count
+        try:
+            await api.call_action(
+                "group_poke" if route.kind is ScopeKind.GROUP else "friend_poke",
+                self_id=route.login,
+                **({"group_id": int(route.peer)} if route.kind is ScopeKind.GROUP else {}),
+                user_id=int(route.sender),
+            )
+        except Exception:
+            return "unknown", back_count
+        back_count += 1
+    return True, back_count
+
+
 async def receive_poke(controller, event):
     if not is_poke_notice(event) or not controller.poke_policy.enabled:
         return None
@@ -499,15 +859,43 @@ async def receive_poke(controller, event):
             observed_at = datetime.fromtimestamp(happened_at, timezone.utc)
             context, instruction = await _authorize(controller, route, observed_at)
             poker_label = _poker_identity(route, event)
-            # Stream B starts on every accepted poke regardless of stream A's dice.
+            application = controller.session.application
+            now = controller.now()
+            recent_poke_count = _track_recent_poke_count(application, route, now, record=True)
+            # Stream B starts on every accepted poke regardless of stream A's decision.
             _spawn_context_stream(controller, route, context, instruction, key, happened_at, poker_label)
-            reply = controller.poke_policy.reply_for(key)
-            if reply is None:
-                return Outcome.success({"state": "skipped", "replayed": False})
+            decision = await _decide_poke_action(
+                controller, application, context, route,
+                event_key=key, at=now, poker_label=poker_label,
+                recent_poke_count=recent_poke_count,
+            )
+            if not decision.should_reply and not decision.should_poke_back:
+                return Outcome.success({
+                    "state": "skipped",
+                    "replayed": False,
+                    "poke_back": False,
+                    "poke_action": decision.action,
+                    "decision_source": decision.source,
+                })
+            if not decision.should_reply and decision.should_poke_back:
+                poke_back_status, back_count = await _execute_poke_back(
+                    controller, event, captured, route, times=controller.poke_policy.back_times,
+                )
+                return Outcome.success({
+                    "state": "delivered" if (poke_back_status is True or back_count > 0) else "unknown",
+                    "replayed": False,
+                    "poke_back": poke_back_status,
+                    "poke_back_count": back_count,
+                    "response_kind": "poke_back_only",
+                    "poke_action": decision.action,
+                    "decision_source": decision.source,
+                })
+
+            reply = controller.poke_policy.pick_reply(key)
             response_kind = "preset"
             if controller.poke_policy.use_model_reply(key):
                 try:
-                    generated = await controller.session.application.poke_reply_model.reply(
+                    generated = await application.poke_reply_model.reply(
                         context, instruction, key, poker_label=poker_label)
                     if generated:
                         reply, response_kind = generated, "model"
@@ -522,41 +910,33 @@ async def receive_poke(controller, event):
                     message=[{"type": "text", "data": {"text": reply}}])
             except Exception:
                 return Outcome.success({"state": "unknown", "replayed": False, "poke_back": False,
-                                        "response_kind": response_kind})
+                                        "response_kind": response_kind,
+                                        "poke_action": decision.action,
+                                        "decision_source": decision.source})
             identifier = result.get("message_id") if isinstance(result, Mapping) else None
             try:
                 message_id = message_number(identifier, error_code="host_poke_ack_invalid")
             except TaskError:
                 return Outcome.success({"state": "unknown", "replayed": False, "poke_back": False,
-                                        "response_kind": response_kind})
+                                        "response_kind": response_kind,
+                                        "poke_action": decision.action,
+                                        "decision_source": decision.source})
             if route.kind is ScopeKind.GROUP:
                 _record_poke_reply(controller.session.runtime, context,
                                    text=reply, sent_at=controller.now(), source="poke_a")
-            if not controller.poke_policy.poke_back(key):
+            if not decision.should_poke_back:
                 return Outcome.success({"state": "delivered", "replayed": False, "poke_back": False,
-                                        "message_id": message_id, "response_kind": response_kind})
-            back_count = 0
-            for _ in range(controller.poke_policy.back_times):
-                try:
-                    api = await _dispatch_guard(controller, event, captured)
-                except (TaskError, ValueError, TypeError, AttributeError, KeyError):
-                    return Outcome.success({"state": "delivered", "replayed": False,
-                                            "poke_back": "partial" if back_count else False,
-                                            "poke_back_count": back_count, "message_id": message_id,
-                                            "response_kind": response_kind})
-                try:
-                    await api.call_action("group_poke" if route.kind is ScopeKind.GROUP else "friend_poke",
-                        self_id=route.login,
-                        **({"group_id": int(route.peer)} if route.kind is ScopeKind.GROUP else {}),
-                        user_id=int(route.sender))
-                except Exception:
-                    return Outcome.success({"state": "delivered", "replayed": False, "poke_back": "unknown",
-                                            "poke_back_count": back_count, "message_id": message_id,
-                                            "response_kind": response_kind})
-                back_count += 1
-            return Outcome.success({"state": "delivered", "replayed": False, "poke_back": True,
-                                    "poke_back_count": back_count, "message_id": message_id,
-                                    "response_kind": response_kind})
+                                        "message_id": message_id, "response_kind": response_kind,
+                                        "poke_action": decision.action,
+                                        "decision_source": decision.source})
+            poke_back_status, back_count = await _execute_poke_back(
+                controller, event, captured, route, times=controller.poke_policy.back_times,
+            )
+            return Outcome.success({"state": "delivered", "replayed": False,
+                                    "poke_back": poke_back_status, "poke_back_count": back_count,
+                                    "message_id": message_id, "response_kind": response_kind,
+                                    "poke_action": decision.action,
+                                    "decision_source": decision.source})
         except TaskError as error:
             return Outcome.failed(error.code, str(error))
         except (ValueError, TypeError, AttributeError, KeyError, StopIteration):
