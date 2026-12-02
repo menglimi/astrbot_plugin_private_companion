@@ -527,4 +527,6 @@ test("all 6 scattered subpages include lightweight jump banners and new assets s
   }
   assert.doesNotMatch(hubCss, /#[0-9a-fA-F]{3,8}\b/, "laya-control-center.css must not hardcode hex colors");
   assert.doesNotMatch(hubCss, /\b(?:rgba?|hsla?)\(/, "laya-control-center.css must not hardcode rgb/hsl colors");
+  assert.match(hubCss, /\.laya-hub-status-chip\{[^}]*border-radius:var\(--r-md\)/, "multi-line-capable status chip must use card radius var(--r-md)");
+  assert.doesNotMatch(hubJs, /icon:\s*["']sparkles["']|✨/, "laya-control-center.js must use crisp geometric icons instead of AI sparkles");
 });

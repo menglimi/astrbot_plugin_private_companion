@@ -18,7 +18,7 @@
 .laya-hub-master input[type="checkbox"]{flex:none;width:16px;height:16px;margin:0;accent-color:var(--t-accent);cursor:pointer}
 
 .laya-hub-status-strip{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);min-width:0}
-.laya-hub-status-chip{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.4}
+.laya-hub-status-chip{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.4}
 .laya-hub-status-chip svg{width:13px;height:13px;flex:none}
 .laya-hub-status-chip b{color:var(--t-text-strong);font-weight:650;overflow-wrap:anywhere}
 .laya-hub-status-chip.is-ok{border-color:color-mix(in srgb,var(--t-ok) 30%,var(--t-line));background:var(--t-ok-quiet);color:var(--t-ok-ink)}
@@ -39,7 +39,7 @@
 .laya-hub-preset-top{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);min-width:0}
 .laya-hub-preset-top strong{color:var(--t-text-strong);font-size:var(--fs-body);font-weight:650;line-height:1.35}
 .laya-hub-preset.is-active .laya-hub-preset-top strong{color:var(--t-accent-ink)}
-.laya-hub-preset-top em{flex:none;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-pill);background:var(--t-surface-raised);color:var(--t-text-faint);font-size:var(--fs-micro);font-style:normal;font-weight:600}
+.laya-hub-preset-top em{flex:none;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-pill);background:var(--t-surface-raised);color:var(--t-text-faint);font-size:var(--fs-micro);font-style:normal;font-weight:600;white-space:nowrap}
 .laya-hub-preset.is-active .laya-hub-preset-top em{background:var(--t-surface-raised);color:var(--t-accent-ink)}
 .laya-hub-preset small{color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.55;overflow-wrap:anywhere}
 
@@ -63,7 +63,7 @@
 .laya-hub-row-title{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);min-width:0}
 .laya-hub-row-title strong{color:var(--t-text-strong);font-size:var(--fs-body);font-weight:600}
 .laya-hub-row-copy p{margin:0;color:var(--t-text-soft);font-size:var(--fs-tiny);line-height:1.55;overflow-wrap:anywhere}
-.laya-hub-dirty-dot{padding:0 var(--sp-2);border-radius:var(--r-pill);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:650}
+.laya-hub-dirty-dot{padding:0 var(--sp-2);border-radius:var(--r-pill);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:650;white-space:nowrap}
 .laya-hub-origin-link{display:inline-flex;align-items:center;gap:var(--sp-1);padding:0 var(--sp-1);border:0;border-radius:var(--r-xs);background:transparent;color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);cursor:pointer;opacity:.88}
 .laya-hub-origin-link:hover{opacity:1;text-decoration:underline}
 .laya-hub-origin-link svg{width:12px;height:12px;flex:none}

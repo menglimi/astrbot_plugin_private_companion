@@ -133,7 +133,7 @@ window.CompanionLayaControlCenter = (() => {
     },
     {
       id: "expression",
-      icon: "sparkles",
+      icon: "sliders-horizontal",
       title: "表达与多模态",
       subtitle: "统一调节日常节奏防单调、语音/配图触发门控与 QQ 预回应表情",
       switches: Object.freeze([
