@@ -10,9 +10,11 @@ stale read must never turn into silence.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import json
 import logging
+import math
 from time import perf_counter
 
 from companion_v2.conversation import private_closing
@@ -20,6 +22,11 @@ from companion_v2.conversation.native_history import dialogue
 from companion_v2.conversation.reply_settings import GROUP
 from companion_v2.conversation.text_processing import has_closing_tag, strip_internal_expression_protocol
 from companion_v2.conversation.voice_reply import strip_voice_markup
+from companion_v2.decision.prompt import (
+    PRIVATE_CLOSING_CHOICES,
+    private_closing_question,
+    render_private_closing_state,
+)
 from companion_v2.execution.models import TaskContext, digest, require, stamp
 
 
@@ -181,6 +188,146 @@ def prepare_private_closing_decision(event, prepared, *, application, now=None):
             str(prepared.get("prompt_instruction") or "") + "\n\n" + instruction).strip()
     prepared["private_closing"] = result
     _log(prepared, result)
+    return result
+
+
+CLOSING_LAYA_MAX_CHARS = 64
+CLOSING_LAYA_MIN_CONFIDENCE = 0.75
+CLOSING_LAYA_TIMEOUT_SECONDS = 1.0
+
+
+async def evaluate_closing_laya_semantic(
+    current_text: str,
+    *,
+    recent_dialogue=(),
+    last_assistant_closing: bool = False,
+    prior_user_closing: bool = False,
+    laya_service=None,
+    min_confidence: float = CLOSING_LAYA_MIN_CONFIDENCE,
+    timeout_seconds: float = CLOSING_LAYA_TIMEOUT_SECONDS,
+) -> dict:
+    """Optional lightweight Laya check for colloquial private conversation endings.
+
+    Preserves the core safety invariant: never silences questions, long messages,
+    or the user's first closing before the assistant has closed.
+    """
+    text = str(current_text or "").strip()
+    if not text or len(text) > CLOSING_LAYA_MAX_CHARS or "?" in text or "？" in text:
+        return {"status": "skipped", "suppress_reply": False, "intent": "continue_chat", "reason": "not_short_closing_candidate"}
+    if not (last_assistant_closing or prior_user_closing):
+        return {"status": "skipped", "suppress_reply": False, "intent": "continue_chat", "reason": "no_prior_closing"}
+    classify_fn = getattr(laya_service, "classify_questions", None)
+    if not callable(classify_fn):
+        return {"status": "skipped", "suppress_reply": False, "intent": "continue_chat", "reason": "laya_unavailable"}
+    try:
+        state = render_private_closing_state(
+            text,
+            recent_dialogue=recent_dialogue,
+            last_assistant_closing=last_assistant_closing,
+        )
+        questions = private_closing_question()
+        result = await asyncio.wait_for(
+            classify_fn(
+                state,
+                questions,
+                logical_source="private_closing",
+                timeout_seconds=timeout_seconds,
+            ),
+            timeout=max(0.2, float(timeout_seconds) + 0.2),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug("[CompanionV2] 私聊收尾 Laya 语义判断降级 error_type=%s", type(error).__name__)
+        return {"status": "skipped", "suppress_reply": False, "intent": "continue_chat", "reason": "laya_error"}
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        return {"status": "skipped", "suppress_reply": False, "intent": "continue_chat", "reason": "laya_skipped"}
+    answer = (result.get("answers") or {}).get("private_closing_intent")
+    if not isinstance(answer, dict):
+        return {"status": "skipped", "suppress_reply": False, "intent": "continue_chat", "reason": "laya_invalid"}
+    intent = str(answer.get("choice") or "").strip()
+    if intent not in PRIVATE_CLOSING_CHOICES:
+        return {"status": "skipped", "suppress_reply": False, "intent": "continue_chat", "reason": "laya_invalid"}
+    raw_conf = answer.get("answer_confidence")
+    confidence = (
+        float(raw_conf)
+        if type(raw_conf) in (int, float) and not isinstance(raw_conf, bool) and math.isfinite(raw_conf)
+        else None
+    )
+    should_suppress = (
+        intent in ("natural_close", "soft_ack_close")
+        and (confidence is None or confidence >= float(min_confidence))
+    )
+    return {
+        "status": "ok",
+        "suppress_reply": should_suppress,
+        "intent": intent,
+        "confidence": confidence,
+        "reason": "laya_natural_closing" if should_suppress else f"laya_{intent}",
+    }
+
+
+async def prepare_private_closing_decision_async(
+    event,
+    prepared,
+    *,
+    application,
+    now=None,
+    laya_service=None,
+):
+    """Run deterministic closing guard first, then optional Laya semantic check on colloquial endings."""
+    result = prepare_private_closing_decision(event, prepared, application=application, now=now)
+    if (
+        result.get("status") != "ok"
+        or result.get("suppress_reply")
+        or result.get("reason") == "disabled"
+        or _has_heavy_content(event)
+    ):
+        return result
+    if not (result.get("last_assistant_closing") or result.get("prior_user_closing")):
+        return result
+    context = prepared.get("context") if isinstance(prepared, dict) else None
+    service = laya_service
+    if service is None and application is not None and isinstance(context, TaskContext):
+        resolver = getattr(application, "laya_decision_resolver", None)
+        if callable(resolver):
+            try:
+                service = resolver(context)
+            except Exception:
+                service = None
+    if service is None:
+        return result
+    native = prepared.get("native_input")
+    at = getattr(native, "at", None)
+    if not isinstance(at, datetime):
+        at = now() if callable(now) else datetime.now(timezone.utc)
+    try:
+        recent = _apply_recorded_closing_marker(
+            application, context, _read_dialogue(application, context, at),
+        )
+    except Exception:
+        recent = ()
+    text = str(prepared.get("text") or getattr(native, "text", "") or "")
+    semantic = await evaluate_closing_laya_semantic(
+        text,
+        recent_dialogue=recent,
+        last_assistant_closing=bool(result.get("last_assistant_closing")),
+        prior_user_closing=bool(result.get("prior_user_closing")),
+        laya_service=service,
+    )
+    if semantic.get("suppress_reply"):
+        updated = {
+            **result,
+            "suppress_reply": True,
+            "action": "silent",
+            "reason": "laya_natural_closing",
+            "laya_closing": semantic,
+        }
+        prepared["private_closing"] = updated
+        _log(prepared, updated)
+        return updated
+    if semantic.get("status") == "ok":
+        result["laya_closing"] = semantic
     return result
 
 

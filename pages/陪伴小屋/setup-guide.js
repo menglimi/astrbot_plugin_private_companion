@@ -834,7 +834,7 @@ window.CompanionSetup = (() => {
     "role.growth.progress":"成长进展", "role.self_review":"自我复盘", "role.expression.learn":"表达学习",
     "role.expression.review":"回复表达复核", "role.expression.contact_review":"主动表达复核",
     "role.reading.consume":"阅读理解", "image.review":"图片审核", "context.caption":"图片描述",
-    "screen.interpret":"识屏理解", "content.authoring":"内容创作", "role.journal":"日记与梦境",
+    "screen.interpret":"识屏理解", "content.authoring":"内容创作", "image.prompt_authoring":"文生图文案与提示词润色", "role.journal":"日记与梦境",
   };
 
   function operationKey(prefix) {

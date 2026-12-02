@@ -125,7 +125,8 @@ window.CompanionMaintenancePage = (() => {
     "role.journal.derive": "书写整理", "role.journal.select": "素材选择",
     "role.self_review": "自我复盘", "role.expression.learn": "表达学习",
     "role.expression.review": "回复表达复核", "role.expression.contact_review": "主动表达复核",
-    "content.authoring.draft": "内容起草", "conversation.context_image_caption": "图片摘要",
+    "content.authoring.draft": "内容起草", "image.prompt_authoring": "文生图文案与提示词润色",
+    "conversation.context_image_caption": "图片摘要",
     "conversation.image_narration": "当前图片转述", "conversation.video_narration": "原生视频转述",
     "conversation.image_review": "图片审核", "image_review": "图片审核", "screen.interpretation": "屏幕理解",
     "screen.peek": "屏幕速览", "reality.text": "现实提醒文案", "role.state.maintenance": "状态维护",
@@ -146,7 +147,7 @@ window.CompanionMaintenancePage = (() => {
     ["生活与成长", [["calendar.plan", "日程规划", "基于已有目标规划下一步"], ["role.state.maintain", "角色状态", "维护角色的连续生活状态"], ["role.reading.consume", "阅读理解", "阅读实际提供的原文"], ["role.growth.progress", "成长进展", "根据已完成确认提出进展"], ["role.self_review", "自我复盘", "回看已完成的角色生活记录"], ["role.expression.learn", "表达学习", "从已授权表达样本提炼风格"]]],
     ["私人书写", [["role.journal.diary", "日记", "保存私人书写"], ["role.journal.dream", "梦境", "保存梦境记录"], ["role.journal.derive", "书写整理", "整理已有文字素材"], ["role.journal.select", "素材选择", "选择本次书写素材"]]],
     ["视觉与媒体", [["conversation.context_image_caption", "图片摘要", "从已授权图片提取可见事实"], ["image_review", "图片审核", "按合同检查图片内容"], ["conversation.image_review", "图片审核", "按合同检查图片内容"], ["screen.interpretation", "屏幕理解", "理解已授权屏幕画面"], ["screen.peek", "屏幕速览", "对已授权屏幕进行短摘要"], ["reality.text", "现实提醒文案", "现实提醒、唤醒回执和短回复的文字生成"]]],
-    ["内容工作", [["content.authoring.draft", "内容起草", "根据已提供素材起草内容"]]],
+    ["内容工作", [["content.authoring.draft", "内容起草", "根据已提供素材起草内容"], ["image.prompt_authoring", "文生图文案与提示词润色", "将场景意图润色为文生图提示词与画面描述"]]],
   ];
   const promptTaskNames = new Map(promptTaskGroups.flatMap(([group, items]) => items.map(([kind, label, description]) => [kind, {group, label, description}])));
   const promptTaskInfo = kind => promptTaskNames.get(kind) || {group: "其他任务", label: taskName(kind), description: "V2 注册任务"};

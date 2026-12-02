@@ -73,7 +73,7 @@ def _extract_models_page_task_kinds() -> set[str]:
     models_js = (REPO_ROOT / "pages" / "陪伴小屋" / "models-page.js").read_text(encoding="utf-8")
     # Match quoted dotted task kinds inside TASK_GROUPS / TASK_LABELS / TASK_META tables.
     kinds = set(re.findall(
-        r"""["']((?:conversation|screen|reality|proactive|memory|calendar|role|content)\.[a-z0-9_.]+)["']""",
+        r"""["']((?:(?:conversation|screen|reality|proactive|memory|calendar|role|content)\.[a-z0-9_.]+)|image\.prompt_authoring)["']""",
         models_js,
     ))
     return kinds

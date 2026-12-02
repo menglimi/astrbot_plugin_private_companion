@@ -492,7 +492,7 @@ window.CompanionDecisionPage = (() => {
         ${guardField("keywords_strong", "强词（命中直接拉黑）", "textarea", draft, disabled)}
         ${guardField("keywords_weak", "弱词（命中先冷却）", "textarea", draft, disabled)}
         ${guardField("keyword_regex", "正则（可选）", "text", draft, disabled)}
-        ${guardField("judge_enabled", "判断模型（预留，当前版本未接入）", "bool", draft, "disabled")}
+        ${guardField("judge_enabled", "语义判断模型（Laya / JEV 四类边界分诊，可选）", "bool", draft, disabled)}
         ${guardField("model_tag_enabled", "模型输出标签（预留，当前版本未接入）", "bool", draft, "disabled")}
       </div>
       <div class="guard-signals">${guardDetectors.map(item => `<div class="guard-signal">

@@ -3,6 +3,7 @@
 import asyncio
 from io import BytesIO
 import logging
+import math
 from pathlib import Path
 
 from astrbot.api.event import MessageEventResult
@@ -14,11 +15,77 @@ from companion_v2.conversation.group_timing import clean_group_text, repeat_burs
 from companion_v2.conversation.native_participation import _speech_record
 from companion_v2.conversation.participation import group_participation_settings
 from companion_v2.conversation.repeat_actions import GroupRepeatActions
+from companion_v2.decision.prompt import (
+    GROUP_REPEAT_WORTHY_CHOICES,
+    group_repeat_worthy_question,
+    render_group_repeat_worthy_state,
+)
 from companion_v2.execution.models import TaskError, require, stamp
 
 
 logger = logging.getLogger(__name__)
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+GROUP_REPEAT_LAYA_MIN_CONFIDENCE = 0.7
+GROUP_REPEAT_LAYA_TIMEOUT_SECONDS = 1.0
+
+
+async def evaluate_group_repeat_worthiness(
+    text: str,
+    *,
+    planned_action: str = "follow",
+    visible=(),
+    laya_service=None,
+    min_confidence: float = GROUP_REPEAT_LAYA_MIN_CONFIDENCE,
+    timeout_seconds: float = GROUP_REPEAT_LAYA_TIMEOUT_SECONDS,
+) -> dict:
+    """Optional lightweight Laya meme/repeat-worthiness check before sending a repeat.
+
+    Skips repeats of serious, sad, urgent, or error-log bursts (``skip_serious``),
+    while silently falling back to ``allow=True`` whenever Laya is unavailable.
+    """
+    classify_fn = getattr(laya_service, "classify_questions", None)
+    if not callable(classify_fn):
+        return {"status": "skipped", "verdict": "join_meme", "allow": True, "confidence": None}
+    recent_lines = [
+        str(item.get("text") or "").strip()
+        for item in (visible or ())[-6:]
+        if isinstance(item, dict) and str(item.get("text") or "").strip()
+    ]
+    try:
+        state = render_group_repeat_worthy_state(
+            text, planned_action=planned_action, recent_lines=recent_lines,
+        )
+        questions = group_repeat_worthy_question()
+        result = await asyncio.wait_for(
+            classify_fn(
+                state,
+                questions,
+                logical_source="group_repeat",
+                timeout_seconds=timeout_seconds,
+            ),
+            timeout=max(0.2, float(timeout_seconds) + 0.2),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug("[CompanionV2] 群复读 Laya 玩梗判断降级 error_type=%s", type(error).__name__)
+        return {"status": "skipped", "verdict": "join_meme", "allow": True, "confidence": None}
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        return {"status": "skipped", "verdict": "join_meme", "allow": True, "confidence": None}
+    answer = (result.get("answers") or {}).get("group_repeat_worthy")
+    if not isinstance(answer, dict):
+        return {"status": "skipped", "verdict": "join_meme", "allow": True, "confidence": None}
+    verdict = str(answer.get("choice") or "").strip()
+    if verdict not in GROUP_REPEAT_WORTHY_CHOICES:
+        return {"status": "skipped", "verdict": "join_meme", "allow": True, "confidence": None}
+    raw_conf = answer.get("answer_confidence")
+    confidence = (
+        float(raw_conf)
+        if type(raw_conf) in (int, float) and not isinstance(raw_conf, bool) and math.isfinite(raw_conf)
+        else None
+    )
+    skip = verdict == "skip_serious" and (confidence is None or confidence >= float(min_confidence))
+    return {"status": "ok", "verdict": verdict, "allow": not skip, "confidence": confidence}
 
 
 def interrupt_image(path):
@@ -79,6 +146,30 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
                              used_today=used_today, timezone_name=participation.messages.timezone_name)
     if operation["state"] != "planned":
         return {"action": operation["action"], "state": operation["state"], "reason": operation["reason"]}
+    laya_resolver = getattr(session.application, "laya_decision_resolver", None)
+    if callable(laya_resolver):
+        try:
+            laya_service = laya_resolver(context)
+        except Exception:
+            laya_service = None
+        if laya_service is not None:
+            worthiness = await evaluate_group_repeat_worthiness(
+                text,
+                planned_action=operation["action"],
+                visible=visible,
+                laya_service=laya_service,
+            )
+            if not worthiness.get("allow", True):
+                logger.info(
+                    "[CompanionV2] 群复读经 Laya 语义过滤跳过 event_ref=%s action=%s verdict=%s",
+                    native.event_id, operation["action"], worthiness.get("verdict"),
+                )
+                return {
+                    "action": operation["action"],
+                    "state": "skipped",
+                    "reason": "laya_repeat_skip_serious",
+                    "laya_verdict": worthiness.get("verdict"),
+                }
     image = await asyncio.to_thread(interrupt_image, operation["image_path"])
     if operation["image_path"] and image is None:
         logger.info("[CompanionV2] 群复读打断图不可用，采用配置的打断语 event_ref=%s", native.event_id)

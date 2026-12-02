@@ -43,6 +43,7 @@ TASK_ROLE_REFERENCE_KINDS = frozenset({
     "calendar.plan", "memory.reflect",
     "screen.interpretation",
     "content.authoring.draft",
+    "image.prompt_authoring",
     "conversation.image_narration", "conversation.video_narration",
     "conversation.context_image_caption",
 })

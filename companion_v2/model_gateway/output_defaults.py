@@ -46,6 +46,7 @@ COMPACT_STRUCTURED_KINDS = frozenset({
     "screen.interpretation",
     "reality.text",
     "phone.act",
+    "image.prompt_authoring",
 })
 
 HEAVY_STRUCTURED_KINDS = frozenset({

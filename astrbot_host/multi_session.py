@@ -61,6 +61,7 @@ from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, Auth
 from companion_v2.identity_policy.personas import ConversationRoute
 from companion_v2.identity_policy.personas import RuntimeIdentity
 from companion_v2.model_gateway.fallbacks import fallback_ids
+from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile
 from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS, ModelTaskProfile, provider_supports_task
 from companion_v2.model_gateway.output_defaults import with_thinking_margins
 from companion_v2.model_gateway.routing import configuration_fields
@@ -609,6 +610,7 @@ class MultiHostSession:
                     screen_interpretation_profile(common.provider_id),
                     phone_profile(common.provider_id, max_output_tokens=min(1024, common.max_output_tokens)),
                     reality_text_profile(common.provider_id),
+                    image_prompt_authoring_profile(common.provider_id, max_output_tokens=min(4096, common.max_output_tokens)),
                     *authoring_profiles(common.provider_id, draft_tokens=common.max_output_tokens),
                     *writing_profiles(common.provider_id, max_output_tokens=common.max_output_tokens),
                     *((image_narration_profile(image_provider),) if image_provider is not None else ()),
