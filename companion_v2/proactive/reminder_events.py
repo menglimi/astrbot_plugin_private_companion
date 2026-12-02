@@ -447,6 +447,20 @@ class ReminderVoiceEvents:
         except (AgendaError, KeyError, TypeError, ValueError, AttributeError) as error:
             raise TaskError("contact_reminder_source_changed", "original reminder cannot attest this source") from error
 
+    def _validate_agenda_liveness(
+        self,
+        context: TaskContext,
+        occurrence_id: str,
+        reminder_id: str,
+        at: datetime,
+    ):
+        """Enforce the exact same agenda preparation and calendar validity fence as static delivery."""
+        preparation = require(self.agenda.validate_preparation(occurrence_id, observed_at=at))
+        calendar = getattr(self.agenda_background, "calendar", None)
+        if calendar is not None:
+            calendar.validate_reminder(context, reminder_id, at)
+        return preparation
+
     def plan_row(self, row, at: datetime, *, schedule):
         """Evaluate one due reminder/follow-up row and build a ContactSchedule plan, or None."""
         occurrence_id = row["occurrence_id"]
@@ -459,6 +473,11 @@ class ReminderVoiceEvents:
             return None
         reminder = self.agenda.repository.reminder(row["reminder_id"])
         if reminder is None or reminder.state != "active" or reminder.revision != row["reminder_revision"]:
+            self._set_terminal_state(occurrence_id, "cancelled_by_user", at=at)
+            return None
+        try:
+            self._validate_agenda_liveness(context, occurrence_id, row["reminder_id"], at)
+        except TaskError:
             self._set_terminal_state(occurrence_id, "cancelled_by_user", at=at)
             return None
 
@@ -597,6 +616,12 @@ class ReminderVoiceEvents:
             self._set_terminal_state(occurrence_id, "cancelled_by_user", at=at,
                                      allowed_states=("pending_initial", "active"))
             raise TaskError("reminder_superseded", "reminder was cancelled or rescheduled")
+        try:
+            self._validate_agenda_liveness(context, occurrence_id, marker["reminder_id"], at)
+        except TaskError:
+            self._set_terminal_state(occurrence_id, "cancelled_by_user", at=at,
+                                     allowed_states=("pending_initial", "active"))
+            raise
 
         row = self.row(occurrence_id)
         if row is None or row["origin_key"] != context.key or row["reminder_id"] != marker["reminder_id"]:
@@ -686,6 +711,11 @@ class ReminderVoiceEvents:
                     and reminder.state == "active"
                     and reminder.revision == row["reminder_revision"]
                 )
+                if reminder_active:
+                    try:
+                        self._validate_agenda_liveness(context, occurrence_id, row["reminder_id"], delivered_at)
+                    except TaskError:
+                        reminder_active = False
                 effective_max = (
                     min(row["max_followups"], settings["reminder_followup_max_count"])
                     if settings["reminder_followup_enabled"] and row["max_followups"] > 0 and reminder_active

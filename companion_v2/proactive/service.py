@@ -780,7 +780,8 @@ class ProactiveContacts:
             require(self.tasks.authorize_context(context, action=GROUP, observed_at=self.tasks.now()))
             initial_preferences = require(self.preferences.read(context, observed_at=self.tasks.now()))
             self._adopt(context, initial_preferences)
-            if not administrator_test and automatic_origin is not None:
+            explicit_reminder = reminder_voice_marker(automatic_origin) is not None
+            if not administrator_test and not explicit_reminder and automatic_origin is not None:
                 kill_reason = initial_preferences.kill_switch_reason()
                 if kill_reason:
                     raise TaskError(kill_reason, "proactive contact is disabled")
@@ -790,7 +791,6 @@ class ProactiveContacts:
                 raise TaskError("model_task_unregistered", "two-stage contact requires its planning model profile")
             invocation = asyncio.current_task()
             admitted_pending_key = None
-            explicit_reminder = reminder_voice_marker(automatic_origin) is not None
 
             def _admit_contact_sync():
                 nonlocal admitted_pending_key
@@ -1936,7 +1936,7 @@ class ProactiveContacts:
                     now_at = self.tasks.now()
                     with validation_batch(self.runtime, now_at):
                         run.validate()
-                        if body is not None and not job.administrator_test:
+                        if body is not None and not job.administrator_test and not explicit_reminder:
                             live_prefs = require(self.preferences.read(job.context, observed_at=now_at))
                             if live_prefs.master_disabled() or (
                                 job.automatic_origin is not None and live_prefs.automatic_reason()
@@ -2553,7 +2553,7 @@ class ProactiveContacts:
                     document.pop("pending_image_prompt", None)
                     document.pop("image_selection_seed", None)
                     document.pop("judge_rewrite_guard", None)
-                    if allowed and document.get("administrator_test") is not True:
+                    if allowed and document.get("administrator_test") is not True and reminder_voice_marker(origin) is None:
                         live_prefs = require(self.preferences.read(context, observed_at=now_at))
                         if live_prefs.master_disabled() or (
                             origin is not None and live_prefs.automatic_reason()

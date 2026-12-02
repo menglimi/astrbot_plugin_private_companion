@@ -1650,11 +1650,13 @@ class ContactSchedule:
         context, opportunity, intents, instruction, origin = plan
         purpose = intents[0].purpose if intents else None
         try:
-            disabled_reason = self._kill_switch_reason(context, self.tasks.now())
-            if disabled_reason is not None:
-                self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
-                                  "settings", "skipped", disabled_reason, purpose=purpose)
-                return None
+            reminder_marker = origin.get("reminder_voice_event") if isinstance(origin, dict) else None
+            if reminder_marker is None:
+                disabled_reason = self._kill_switch_reason(context, self.tasks.now())
+                if disabled_reason is not None:
+                    self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
+                                      "settings", "skipped", disabled_reason, purpose=purpose)
+                    return None
             if "bound_role" in origin:
                 _, guard = self.bound_role(context, self.tasks.now(), origin=origin)
                 if guard is not None and await guard(context.scope, context.role_binding) != instruction:
@@ -1805,7 +1807,12 @@ class ContactSchedule:
                     except (TypeError, ValueError):
                         contact_doc = None
                 is_admin_test = isinstance(contact_doc, dict) and contact_doc.get("administrator_test") is True
-                if not is_admin_test:
+                is_explicit_reminder = (
+                    isinstance(contact_doc, dict)
+                    and isinstance(contact_doc.get("automatic_origin"), dict)
+                    and "reminder_voice_event" in contact_doc["automatic_origin"]
+                )
+                if not is_admin_test and not is_explicit_reminder:
                     pref_result = self.contacts.preferences.read(context, observed_at=at)
                     if pref_result.is_success:
                         prefs = pref_result.unwrap()
@@ -2091,11 +2098,13 @@ class ContactSchedule:
     def _activate_plan(self, row, plan, available, now):
         context, opportunity, intents, instruction, origin = plan
         purpose = intents[0].purpose if intents else None
-        disabled_reason = self._kill_switch_reason(context, now)
-        if disabled_reason is not None:
-            self._note_window(context, row, now, "settings", "skipped", disabled_reason, purpose=purpose)
-            return available
-        if intents:
+        is_reminder_voice = isinstance(origin, dict) and "reminder_voice_event" in origin
+        if not is_reminder_voice:
+            disabled_reason = self._kill_switch_reason(context, now)
+            if disabled_reason is not None:
+                self._note_window(context, row, now, "settings", "skipped", disabled_reason, purpose=purpose)
+                return available
+        if intents and not is_reminder_voice:
             remaining_intents = []
             first_cooldown = None
             for intent in intents:
@@ -2129,7 +2138,6 @@ class ContactSchedule:
             self._note_window(context, row, now, "delivery_admission", "skipped", "platform_circuit_open",
                               purpose=purpose, next_at=circuit_until)
             return available
-        is_reminder_voice = isinstance(origin, dict) and "reminder_voice_event" in origin
         if not is_reminder_voice:
             busy_until = self._busy_hold(context, origin, now)
             if busy_until is not None:

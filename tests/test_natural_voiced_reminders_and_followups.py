@@ -20,7 +20,7 @@ from companion_v2.conversation.agenda_tools import (
 from companion_v2.conversation.native_turns import NativeConversationTurns, note_private_window_input
 from companion_v2.conversation.tool_loop import consolidated_agenda_specs
 from companion_v2.delivery.plan import DeliveryContent, VoicePlan
-from companion_v2.execution.models import TaskContext, TaskError, digest
+from companion_v2.execution.models import TaskContext, TaskError, digest, encode
 from companion_v2.foundation.refs import AudienceRef, ScopeKind, SourceRef, VersionRef
 from companion_v2.identity_policy.models import AuthorizationTier
 from companion_v2.identity_policy.personas import ConversationRoute
@@ -30,6 +30,8 @@ from companion_v2.proactive.reminder_events import (
     SOURCE_OWNER as REMINDER_SOURCE_OWNER,
     followup_expiry,
 )
+from companion_v2.sources.dependencies import revoke_dependants
+from companion_v2.sources.models import SourceRecord
 from companion_v2.storage.runtime import table_exists
 from tests.contact_schedule_support import ContactScheduleFixture
 from tests.test_management_access import NOW, ROLE, SCOPE
@@ -654,6 +656,224 @@ class NaturalVoicedRemindersAndFollowupsTests(ContactScheduleFixture, unittest.I
         await asyncio.sleep(0.03)
         self.assertEqual(self.followup_row(std_occ_2)["state"], "cancelled_by_user")
         self.assertEqual(len(self.contact_calls()), 1)
+
+    # 8. Memo completion / deletion / edit immediately stops voiced reminders & follow-ups
+    async def test_memo_completion_deletion_and_edit_stop_voiced_reminder_and_followups(self):
+        host, app, origin = await self.setup_conversation(
+            reminder_persona_voice_enabled=True,
+            reminder_followup_enabled=True,
+            reminder_followup_interval_minutes=10,
+            reminder_followup_max_count=3,
+        )
+
+        async def respond(_envelope):
+            return answered(json.dumps({"decision": "send", "text": "记得看看那份读书备忘呀。"}, ensure_ascii=False))
+
+        self.model_behavior = respond
+        binding = self.identity.resolve_role(SCOPE, observed_at=self.clock.now()).unwrap()
+        target = AgendaTarget(SCOPE, binding.role, self.important.subject)
+
+        def create_memo_reminder(memo_id: str, reminder_id: str, title: str):
+            now = self.clock.now()
+            schedule = Schedule(now, "Asia/Shanghai")
+            app.agenda.create_memo(
+                self.important, target=target, memo_id=memo_id, title=title, body="原内容",
+                operation=self.operation(SCOPE, owner="agenda"), expected_role_revision=binding.revision,
+                schedule=schedule, observed_at=now,
+            ).unwrap()
+            app.agenda.create_reminder(
+                self.important, target=target, reminder_id=reminder_id, message="",
+                schedule=None, memo_id=memo_id, expected_memo_revision=1,
+                operation=self.operation(SCOPE, owner="agenda"), expected_role_revision=binding.revision,
+                observed_at=now,
+            ).unwrap()
+            occ = self.runtime.read_one(
+                "SELECT occurrence_id FROM agenda_occurrences WHERE reminder_id = ? AND state != 'cancelled'",
+                (reminder_id,),
+            )["occurrence_id"]
+            return occ
+
+        # 8a. Editing linked memo before reminder_due fires -> cancelled_by_user, 0 LLM calls, 0 fallback
+        occ_edit = create_memo_reminder("memo-edit", "rem-memo-edit", "读第二章")
+        app.agenda_background.advance().unwrap()
+        self.assertEqual(self.followup_row(occ_edit)["state"], "pending_initial")
+        app.agenda.change_memo(
+            self.important, target=target, memo_id="memo-edit", action="edit",
+            expected_revision=1, expected_role_revision=binding.revision,
+            changes={"body": "改为第三章"},
+            operation=self.operation(SCOPE, owner="agenda"), observed_at=self.clock.now(),
+        ).unwrap()
+        app.contact_schedule.advance()
+        await asyncio.sleep(0.03)
+        self.assertEqual(self.followup_row(occ_edit)["state"], "cancelled_by_user")
+        self.assertEqual(len(self.contact_calls()), 0)
+        self.assertIsNone(self.runtime.read_one(
+            "SELECT * FROM agenda_dispatches WHERE occurrence_id = ?", (occ_edit,)
+        ))
+
+        # 8b. Deleting linked memo while pending_initial -> validate() rejects & cancels without static fallback
+        occ_del = create_memo_reminder("memo-del", "rem-memo-del", "买咖啡豆")
+        app.agenda_background.advance().unwrap()
+        row_del = self.followup_row(occ_del)
+        self.assertEqual(row_del["state"], "pending_initial")
+        app.agenda.change_memo(
+            self.important, target=target, memo_id="memo-del", action="delete",
+            expected_revision=1, expected_role_revision=binding.revision,
+            operation=self.operation(SCOPE, owner="agenda"), observed_at=self.clock.now(),
+        ).unwrap()
+        del_marker = {
+            "kind": "reminder_due",
+            "occurrence_id": occ_del,
+            "occurrence_revision": row_del["occurrence_revision"],
+            "reminder_id": row_del["reminder_id"],
+            "reminder_revision": row_del["reminder_revision"],
+            "followup_index": 0,
+            "max_followups": row_del["max_followups"],
+        }
+        with self.assertRaises(TaskError):
+            app.reminder_events.validate(origin, del_marker, self.clock.now())
+        self.assertEqual(self.followup_row(occ_del)["state"], "cancelled_by_user")
+        app.reminder_events.handle_attempt_finished(del_marker, None, at=self.clock.now())
+        self.assertEqual(self.followup_row(occ_del)["state"], "cancelled_by_user")
+        self.assertIsNone(self.runtime.read_one(
+            "SELECT * FROM agenda_dispatches WHERE occurrence_id = ?", (occ_del,)
+        ))
+
+        # 8c. Completing linked memo AFTER initial reminder_due fires -> stops follow-up, preserves history read
+        occ_done = create_memo_reminder("memo-done", "rem-memo-done", "寄快递")
+        await self.tick_and_settle_agenda(app)
+        await self.tick_and_wait_contacts(app, expected_contacts=1)
+        self.assertEqual(self.followup_row(occ_done)["state"], "active")
+
+        app.agenda.change_memo(
+            self.important, target=target, memo_id="memo-done", action="complete",
+            expected_revision=1, expected_role_revision=binding.revision,
+            operation=self.operation(SCOPE, owner="agenda"), observed_at=self.clock.now(),
+        ).unwrap()
+        self.advance(app, 12 * 60)
+        app.contact_schedule.advance()
+        await asyncio.sleep(0.03)
+        self.assertEqual(self.followup_row(occ_done)["state"], "cancelled_by_user")
+        self.assertEqual(len(self.contact_calls()), 1)
+
+        # Historical BackgroundHistory read must remain valid even after the linked memo completes.
+        history_snapshot = app.proactive.history.capture(origin, self.clock.now(), action=GROUP)
+        history_items = app.proactive.history.read(history_snapshot, origin, self.clock.now(), action=GROUP)
+        self.assertTrue(any("读书备忘" in item["text"] for item in history_items))
+
+    # 9. Calendar reminder revocation, source withdrawal, and state change block voice & follow-ups
+    async def test_calendar_reminder_revocation_withdrawal_and_state_change_block_voice_and_followups(self):
+        host, app, origin = await self.setup_conversation(
+            reminder_persona_voice_enabled=True,
+            reminder_followup_enabled=True,
+            reminder_followup_interval_minutes=10,
+            reminder_followup_max_count=2,
+        )
+
+        async def respond(_envelope):
+            return answered(json.dumps({"decision": "send", "text": "约好的日程快到点啦。"}, ensure_ascii=False))
+
+        self.model_behavior = respond
+
+        def create_calendar_reminder(event_id: str, src_id: str, title: str):
+            now = self.clock.now()
+            src = SourceRef(src_id, "test", origin.scope, VersionRef(src_id, 1), now)
+            app.messages.sources.publish(
+                SourceRecord(src, origin.audience, src_id, f"约定材料 {title}"),
+                observed_at=now,
+            ).unwrap()
+            data = {
+                "kind": "role_plan",
+                "title": title,
+                "detail": title,
+                "schedule": json.loads(encode(Schedule(now + timedelta(minutes=10), "Asia/Shanghai"))),
+                "duration_minutes": 30,
+                "presence": "安排中",
+            }
+            app.calendar.command(
+                origin, identifier=event_id, expected_revision=0, action="create",
+                operation_key=f"cal-create-{event_id}", data=data, sources=(src,),
+            )
+            app.calendar.remind(
+                origin, identifier=event_id, expected_revision=1,
+                operation_key=f"cal-remind-{event_id}",
+            )
+            reminder_id = app.calendar.read(origin, event_id)["reminder_id"]
+            self.assertTrue(reminder_id.startswith("calendar-reminder-"))
+            occ = self.runtime.read_one(
+                "SELECT occurrence_id FROM agenda_occurrences WHERE reminder_id = ? AND state != 'cancelled'",
+                (reminder_id,),
+            )["occurrence_id"]
+            self.advance(app, 10 * 60)
+            return reminder_id, occ, src
+
+        # 9a. Withdrawing source BEFORE due -> AgendaBackground blocks immediately in agenda_dispatches
+        _, occ_pre, src_pre = create_calendar_reminder("cal-pre", "cal-src-pre", "早茶约定")
+        with self.runtime.transaction() as connection:
+            connection.execute("UPDATE sources SET state = 'revoked' WHERE source_id = ?", (src_pre.source_id,))
+            revoke_dependants(self.runtime, src_pre, self.clock.now())
+        await self.tick_and_settle_agenda(app)
+        pre_dispatch = self.runtime.read_one(
+            "SELECT * FROM agenda_dispatches WHERE occurrence_id = ?", (occ_pre,)
+        )
+        self.assertIsNotNone(pre_dispatch)
+        self.assertEqual(pre_dispatch["state"], "blocked")
+        self.assertIsNone(self.followup_row(occ_pre))
+        self.assertEqual(len(self.contact_calls()), 0)
+
+        # 9b. Withdrawing source AFTER initial reminder_due fires -> blocks follow-up cleanly (0 extra LLM calls)
+        _, occ_mid, src_mid = create_calendar_reminder("cal-mid", "cal-src-mid", "午后散步")
+        await self.tick_and_settle_agenda(app)
+        await self.tick_and_wait_contacts(app, expected_contacts=1)
+        self.assertEqual(self.followup_row(occ_mid)["state"], "active")
+
+        with self.runtime.transaction() as connection:
+            connection.execute("UPDATE sources SET state = 'revoked' WHERE source_id = ?", (src_mid.source_id,))
+            revoke_dependants(self.runtime, src_mid, self.clock.now())
+        self.advance(app, 12 * 60)
+        app.contact_schedule.advance()
+        await asyncio.sleep(0.03)
+        self.assertEqual(self.followup_row(occ_mid)["state"], "cancelled_by_user")
+        self.assertEqual(len(self.contact_calls()), 1)
+
+        # 9c. Revoking calendar access (calendar_enabled=False) while pending_initial -> validate() rejects without fallback
+        _, occ_rev, _ = create_calendar_reminder("cal-rev", "cal-src-rev", "晚间听歌")
+        app.agenda_background.advance().unwrap()
+        row_rev = self.followup_row(occ_rev)
+        self.assertEqual(row_rev["state"], "pending_initial")
+
+        # Disable calendar access in role.state settings so calendar.read fails.
+        from companion_v2.role_work.state.management import StateManagement
+        state_mgr = StateManagement(app, origin)
+        before_state = state_mgr.status(self.core).unwrap()
+        state_mgr.command(
+            self.core,
+            {
+                "action": "configure",
+                "operation_key": "disable-calendar-for-test",
+                "edit_token": before_state["edit_token"],
+                "role_edit_token": before_state["role_edit_token"],
+                "changes": {"calendar_enabled": False},
+            },
+        ).unwrap()
+
+        rev_marker = {
+            "kind": "reminder_due",
+            "occurrence_id": occ_rev,
+            "occurrence_revision": row_rev["occurrence_revision"],
+            "reminder_id": row_rev["reminder_id"],
+            "reminder_revision": row_rev["reminder_revision"],
+            "followup_index": 0,
+            "max_followups": row_rev["max_followups"],
+        }
+        with self.assertRaises(TaskError) as err:
+            app.reminder_events.validate(origin, rev_marker, self.clock.now())
+        self.assertEqual(err.exception.code, "calendar_disabled")
+        self.assertEqual(self.followup_row(occ_rev)["state"], "cancelled_by_user")
+        app.reminder_events.handle_attempt_finished(rev_marker, None, at=self.clock.now())
+        self.assertIsNone(self.runtime.read_one(
+            "SELECT * FROM agenda_dispatches WHERE occurrence_id = ?", (occ_rev,)
+        ))
 
 
 if __name__ == "__main__":

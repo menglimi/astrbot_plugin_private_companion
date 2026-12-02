@@ -116,12 +116,14 @@ class AgendaBackground:
         prepared = require(self.agenda.prepare_local(claim, observed_at=now))
         row = self.agenda.repository.occurrence(identifier)
         if (self.reminder_voice is not None
-                and self.reminder_voice.is_enabled(context, now)
-                and self.reminder_voice.can_voice(context, now)):
-            self.reminder_voice.register_due(
-                context, row=row, reminder=reminder, prepared=prepared, at=now,
-            )
-            return
+                and self.reminder_voice.is_enabled(context, now)):
+            if self.calendar is not None:
+                self.calendar.validate_reminder(context, reminder.reminder_id, now)
+            if self.reminder_voice.can_voice(context, now):
+                self.reminder_voice.register_due(
+                    context, row=row, reminder=reminder, prepared=prepared, at=now,
+                )
+                return
         request = DeliveryRequest(OWNER, identifier, context,
             encode([identifier, row["revision"], digest(prepared)]), digest(prepared.message), now,
             prepared.due_at + timedelta(seconds=self.policy.lateness_seconds))
@@ -147,6 +149,11 @@ class AgendaBackground:
             if reminder is None:
                 return False
             context = self._context(reminder)
+            if self.calendar is not None:
+                try:
+                    self.calendar.validate_reminder(context, reminder.reminder_id, now)
+                except TaskError:
+                    return False
             if not self.tasks.authorize_context(context, action="reminder.deliver", observed_at=now).is_success:
                 return False
             deadline = prepared.due_at + timedelta(seconds=self.policy.lateness_seconds)
