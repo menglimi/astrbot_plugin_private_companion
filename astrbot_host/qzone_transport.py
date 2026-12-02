@@ -8,12 +8,20 @@ never from the previous plugin, and never written back anywhere.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from os import environ
 
-from .qzone_client import QzoneHttpClient
+from .qzone_client import QzoneHttpClient, bot_ws_ready
 
 
 COOKIE_FILE_NAME = "qzone_cookie.txt"
+
+
+def _has_active_ws(client) -> bool:
+    clients = getattr(client, "_wsr_api_clients", None)
+    if isinstance(clients, Mapping):
+        return any(bool(ws) for ws in clients.values())
+    return bot_ws_ready(client)
 
 
 def qzone_bot_candidates(context):
@@ -52,7 +60,10 @@ def build_qzone_transport(context, *, data_root=None, bot_selector=None):
         candidates = qzone_bot_candidates(context)
         if bot_selector is not None:
             candidates = tuple(item for item in candidates if bot_selector(item)) or candidates
-        return candidates[0] if candidates else None
+        if not candidates:
+            return None
+        ready = tuple(item for item in candidates if _has_active_ws(item))
+        return ready[0] if ready else candidates[0]
 
     return QzoneHttpClient(bot_provider=bot, manual_cookie=lambda: manual_qzone_cookie(data_root))
 

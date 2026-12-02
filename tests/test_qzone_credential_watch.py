@@ -128,8 +128,12 @@ class WatchLoopTests(unittest.TestCase):
         return type("Service", (), {"transport": transport})()
 
     def _watch(self, transport, *, settings=None, with_session=True):
-        return QzoneCredentialWatch(_Controller(self._service(transport), settings, with_session),
-                                    notify_admin=False)
+        return QzoneCredentialWatch(
+            _Controller(self._service(transport), settings, with_session),
+            notify_admin=False,
+            startup_grace_seconds=0.0,
+            alert_after_failures=1,
+        )
 
     def test_failures_walk_the_ladder_and_do_not_repeat_a_rung(self):
         transport = _Transport([TaskError("qzone_credential_missing", "no session")] * 3)

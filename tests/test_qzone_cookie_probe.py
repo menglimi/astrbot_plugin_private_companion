@@ -47,7 +47,7 @@ class QzoneCookieProbeBudgetTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TaskError) as caught:
                 await client.credential()
         elapsed = monotonic() - started
-        self.assertEqual(caught.exception.code, "qzone_credential_missing")
+        self.assertEqual(caught.exception.code, "qzone_credential_timeout")
         # 预算 0.2 秒：允许调度开销，但必须远小于页面 15 秒的等待。
         self.assertLess(elapsed, 2.0, f"探测没有按预算收口：{elapsed:.2f}s")
         self.assertEqual(client.last_credential_state["state"], "failed")

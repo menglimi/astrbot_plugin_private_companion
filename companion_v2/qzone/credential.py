@@ -86,9 +86,10 @@ class CredentialWatch:
         """Wait this long before the next automatic attempt."""
         return retry_delay_seconds(self.failures)
 
-    def pending_step(self) -> int | None:
+    def pending_step(self, *, min_failures: int = 1) -> int | None:
         """The rung that still needs an announcement, or ``None``."""
-        if self.failures <= 0:
+        threshold = max(1, int(min_failures or 1))
+        if self.failures < threshold:
             return None
         step = self.step
         return None if step == self.notified_step else step
