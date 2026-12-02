@@ -316,6 +316,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._session_settings_warm_task = None
             self._qzone_life_publisher = None
             self._qzone_credential_watch = None
+            self._dsh_tasks = None
             self.config = config if config is not None else {}
             default_data_root = resolve_data_root(Path(StarTools.get_data_dir(PLUGIN_NAME)).resolve())
             data_root = prepare_storage_root(default_data_root, self.config)
@@ -752,6 +753,10 @@ class PrivateCompanionV2StagingPlugin(Star):
 
         ensure_dashboard_registration(self)
         self._private_debounce_manager()
+        dsh_options = self.config.get("dsh_tasks", {})
+        if isinstance(dsh_options, dict) and dsh_options.get("enabled") is True and self._dsh_tasks is None:
+            from .astrbot_host.dsh.service import DshTasks
+            self._dsh_tasks = DshTasks(self).start()
         if self._session_settings_warm_task is None or self._session_settings_warm_task.done():
             self._session_settings_warm_task = asyncio.create_task(
                 warm_session_settings(), name="companion-v2-session-settings-warmup")
@@ -1078,6 +1083,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                                "event_ref=%s code=%s 说明=%s", event_ref, reason, hint)
 
         def observe_core_send(current, text):
+            dsh = getattr(self, "_dsh_tasks", None)
+            if dsh is not None:
+                dsh.confirm_sent(event, text)
             observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
             if observer is not None:
                 observer.output(current, text, state="send_returned")
@@ -1989,8 +1997,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         if not isinstance(state, dict):
             prepare_native_host_request(self.staging, event, req)
             return
-        self._adopt_core_reply_delivery(event)
-        self._apply_private_follow_ups_to_request(event, req)
+        from .astrbot_host.dsh.provenance import is_internal
+        internal_report = is_internal(event)
+        if not internal_report:
+            self._adopt_core_reply_delivery(event)
+            self._apply_private_follow_ups_to_request(event, req)
         # Repair an unpaired tool-call batch before the provider sees it: a
         # missing tool result makes the whole request fail with a 400 and the
         # provider fallback then answers without tools at all.
@@ -2031,6 +2042,14 @@ class PrivateCompanionV2StagingPlugin(Star):
         except Exception as error:
             logger.warning("[CompanionV2] 关系权威桥接暂不可用，继续回复 error_type=%s",
                            type(error).__name__)
+        if internal_report:
+            try:
+                await inject_core_reply_perception_context(
+                    event, req, native_context=getattr(self.staging, "context", None),
+                    application=application)
+            except Exception as error:
+                logger.warning("[CompanionV2] DSH 汇报背景暂不可用 error_type=%s", type(error).__name__)
+            return
         observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
         self._observe_core_phase(prepared, "running")
         classify_functional_command(event, channel=str(prepared.get("channel") or ""), own_module=__name__)
@@ -2064,6 +2083,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                         submit=getattr(observer, "submit", None), now=self.staging.now)
             except Exception as error:
                 logger.warning("[CompanionV2] 核心回复统计暂不可用，继续回复 error_type=%s", type(error).__name__)
+        from .astrbot_host.dsh.tools import inject_tools as inject_dsh_tools
+        inject_dsh_tools(getattr(self, "_dsh_tasks", None), event, req)
         from .astrbot_host.core_reply_presentation import capture_core_reply_tool_names
         capture_core_reply_tool_names(event, req)
 
@@ -2381,6 +2402,9 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_agent_begin(priority=-1000000)
     async def observe_companion_core_agent_begin(self, event: AstrMessageEvent, run_context):
+        from .astrbot_host.dsh.provenance import is_internal
+        if is_internal(event):
+            return
         agent_presence_begin(event)
         from .astrbot_host.core_reply_media_prompt import finalize_core_reply_media_prompt
         finalize_core_reply_media_prompt(event, run_context)
@@ -2404,6 +2428,9 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_agent_done()
     async def observe_companion_core_agent_done(self, event: AstrMessageEvent, run_context, response):
+        from .astrbot_host.dsh.provenance import is_internal
+        if is_internal(event):
+            return
         from .astrbot_host.core_reply_image_delivery import complete_generated_image_delivery
         from .astrbot_host.core_reply_tool_dispatch import active_core_runner
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
@@ -2655,6 +2682,9 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_llm_response()
     async def observe_companion_model_session(self, event: AstrMessageEvent, response):
+        from .astrbot_host.dsh.provenance import is_internal
+        if is_internal(event):
+            return
         raw_text = ""
         closing_tagged = False
         boundary_flag = None
@@ -2726,6 +2756,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         post_removed = clean_core_voice_response_text(event, response)
         if post_removed:
             logger.info("[CompanionV2] 语音解析后回复自重复清理 removed=%s", post_removed)
+        dsh = getattr(self, "_dsh_tasks", None)
+        if dsh is not None:
+            dsh.decorate_response(event, response)
         observe_native_host_response(self.staging, event, response)
         observe_core_llm_response(event, response)
         if response is not None and getattr(response, "role", None) == "assistant":
@@ -2751,6 +2784,9 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def terminate(self) -> None:
         from .astrbot_host.qq_pre_reply_reaction import cancel_all_pre_reply_reactions
 
+        if getattr(self, "_dsh_tasks", None) is not None:
+            await self._dsh_tasks.close()
+            self._dsh_tasks = None
         await cancel_all_pre_reply_reactions()
         extension_api = getattr(self, "extension_api", None)
         close_memory = getattr(extension_api, "close_memory_providers", None)

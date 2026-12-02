@@ -33,6 +33,17 @@
       }
     }
   },
+  "dsh_tasks": {
+    "description": "DSH 任务桥接（实验性）",
+    "hint": "连接同一主机的 DSH Desktop 本机桥接。以当前角色正常回复链路汇报；只接受配置主人在已绑定 OneBot 私聊发来的明确控制。保存后重载插件。",
+    "type": "object",
+    "items": {
+      "enabled": {"description": "启用 DSH 任务桥接", "type": "bool", "default": false},
+      "owner_ids": {"description": "允许读取和控制 DSH 的主人 QQ", "hint": "默认不授权任何人。仅填写可信任的主人；该账号还必须已绑定为陪伴插件的私聊对象。", "type": "list", "items": {"type": "string"}, "default": []},
+      "endpoint_path": {"description": "本机 endpoint.json 路径", "hint": "留空读取当前系统用户目录下 .agents-anywhere/dsh-bridge/endpoint.json。仅连接数字 loopback 地址；勿在此填写 token。", "type": "string", "default": ""},
+      "poll_seconds": {"description": "任务状态检查间隔（秒）", "hint": "3–60 秒；只检查显式绑定的任务，连接失败时退避。", "type": "int", "default": 5}
+    }
+  },
   "qq_pre_reply_reaction": {
     "description": "QQ 回复前表情",
     "hint": "NapCat / OneBot v11 确认进入模型回复后，在原消息上贴表情。回复后自动撤销。",

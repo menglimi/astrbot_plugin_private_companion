@@ -1637,16 +1637,19 @@ class MultiHostSession:
                     configured_voice_direction = await provider_direction(
                         self.bridge.context, configured_voice_policy, event.unified_msg_origin, channel)
                 source_future = None
-                if self.core_reply_observations is not None:
+                from .dsh.provenance import is_internal
+                internal_report = is_internal(event)
+                if self.core_reply_observations is not None and not internal_report:
                     try:
                         source_future = self.core_reply_observations.input(context, captured, turn_id=turn_id,
                             expression_signal_ids=expression_signal_ids)
                     except Exception as error:
                         logger.warning("[CompanionV2] 入站后台观察调度降级 error_type=%s", type(error).__name__)
-                try:
-                    self.core_reply_maintenance.schedule(context, captured.instruction, source_future=source_future)
-                except Exception as error:
-                    logger.warning("[CompanionV2] 私聊后台绑定调度降级 error_type=%s", type(error).__name__)
+                if not internal_report:
+                    try:
+                        self.core_reply_maintenance.schedule(context, captured.instruction, source_future=source_future)
+                    except Exception as error:
+                        logger.warning("[CompanionV2] 私聊后台绑定调度降级 error_type=%s", type(error).__name__)
                 self.bridge.connections.assert_current(connection_lease)
                 prepared_ok = True
                 return Outcome.success({
