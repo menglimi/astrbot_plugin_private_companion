@@ -227,7 +227,7 @@ class StateMaintenanceHygieneTests(StateFixture, unittest.IsolatedAsyncioTestCas
         self.assertFalse(basis_r2["mood_settlement"]["numbers_may_move"])
         self.assertIn("allowed", basis_r2["mood_settlement"])
         self.assertTrue(basis_r2["skills_context"]["available"])
-        self.assertIn(PHASE_HINTS["follicular"], user_docs[1]["round_guidance"])
+        self.assertNotIn(PHASE_HINTS["follicular"], user_docs[1]["round_guidance"])
         self.assertIn("本轮不做情绪数值更新", user_docs[1]["round_guidance"])
         self.assertIn("获授权私聊引发的角色状态复核", user_docs[2]["round_guidance"])
 

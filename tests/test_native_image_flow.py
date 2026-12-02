@@ -4,15 +4,19 @@ import asyncio
 import base64
 from dataclasses import replace
 from datetime import timedelta
+from io import BytesIO
 import json
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock
 
+from PIL import Image
+
 from companion_v2.capabilities.models import CapabilityAuthorizationState
 from companion_v2.capabilities.repositories import CapabilityRepository
 from companion_v2.conversation.delivery import DeliveryReceipt
 from companion_v2.conversation.flow import ConversationPolicy
+from companion_v2.conversation.media.models import MAX_IMAGE_BYTES
 from companion_v2.conversation.media.reply import ImageReplyDraft
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode
 from companion_v2.foundation.refs import AudienceRef
@@ -137,6 +141,47 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
             context.role_binding, role=replace(context.role_binding.role, subject_id="unrelated-role")))
         with self.assertRaises(TaskError):
             qzone_image(album, other_role, image_ids[0].split(":")[1], 0)
+
+    async def test_oversized_outfit_keeps_native_receipt_and_shows_local_failure(self):
+        from companion_v2.references.configuration import configuration_fields as reference_fields
+
+        self.grant(self.important, SCOPE, "extension.tool.invoke")
+        host = await self.image_host()
+        app = host.application
+        context = TaskContext(self.important, self.identity.resolve_role(SCOPE, observed_at=NOW).unwrap(),
+                              AudienceRef(SCOPE, (self.important.subject,)))
+        settings = app.reference_settings
+        target, fields = settings.target(context), reference_fields()
+        settings.owner.write(target, fields,
+            changes={"photo.reference.daily_outfit_enabled": True}, reset=(),
+            expected_revision=settings.owner.read(target, fields).revision, observed_at=NOW)
+        service = app.daily_outfit
+        service.request(context, operation_key="first-outfit")
+        await self.until(lambda: not service.workers)
+        previous = service.status(context, at=NOW)["photo"]
+
+        with BytesIO() as buffer:
+            Image.new("RGB", (1400, 1300)).save(buffer, format="PNG", compress_level=0)
+            raw = buffer.getvalue()
+        self.assertGreater(len(raw), MAX_IMAGE_BYTES)
+
+        async def large_image(invocation, references, before_dispatch):
+            await before_dispatch()
+            self.image_backend.calls.append((invocation, references))
+            return self.image_backend.result_type(images=(raw,), receipt={"backend": "synthetic"})
+
+        self.image_backend.execute = large_image
+        service.request(context, operation_key="large-outfit")
+        await self.until(lambda: not service.workers)
+        status = service.status(context, at=NOW)
+        self.assertEqual((status["state"], status["code"]), ("failed", "host_image_limit"))
+        self.assertEqual(status["photo"], previous)
+        key = service._key(context, service._day(context, NOW)[0])
+        task = service._task(service._read(key)["task_id"])
+        self.assertEqual((task.state, task.effect), ("succeeded", "committed"))
+        self.assertTrue(task.operation_id)
+        self.assertEqual(service.request(context, operation_key="large-outfit"), status)
+        self.assertEqual(len(self.image_backend.calls), 2)
 
     async def test_daily_outfit_generates_from_persona_agenda_and_weather_with_an_empty_wardrobe(self):
         from companion_v2.agenda.planning import planning_profile

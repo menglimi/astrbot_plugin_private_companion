@@ -256,7 +256,7 @@ class GroupModelWebAPI:
     async def save_defaults(self):
         try:
             data = _document_optional(await request.body(), {"provider_id"},
-                optional=("fallback_provider_id",), limit=4096)
+                optional=("fallback_provider_id", "fallback_provider_ids"), limit=32768)
             async with self.controller._control_lock:
                 operator, manager, _ = await self._prepare("role")
                 status = require(manager.status(operator, layer="role"))

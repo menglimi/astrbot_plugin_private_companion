@@ -219,6 +219,18 @@ def calendar_inventory(app, context, *, role_global=False):
         digest({"items": items, "partial": partial})
 
 
+def _daily_replacements(app, context, start, end, *, at):
+    replacements = []
+    for record in app.calendar.records.pending_daily_plans(context, start=start, end=end):
+        try:
+            app.calendar.access.evidence(context, record["sources"], at=at)
+        except TaskError:
+            continue
+        replacements.append({"id": record["id"], "revision": record["revision"],
+                             "start": record["schedule"]["anchor"]})
+    return replacements
+
+
 def capture(planner, context, instruction, mode, slot, occurrence=None, *, weather=None, weather_location=None,
             manual=False, refresh=False, role_global=False):
     app, at = planner.app, planner.tasks.now()
@@ -246,6 +258,9 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         solar_term_port=solar_term_port,
     )
     inventory, calendar_snapshot = calendar_inventory(app, context, role_global=role_global)
+    replace_daily = mode == "daily" and (role_global or (manual and refresh))
+    refresh_plans = _daily_replacements(app, context, at, end, at=at) if replace_daily else []
+    refresh_ids = {item["id"] for item in refresh_plans}
     sources, calendar, goals, memories, inputs = [], [], [], [], []
     intervention_dialogue = (_intervention_dialogue(app, context, at)
                              if mode == "intervention" else ())
@@ -338,7 +353,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         calendar_items = tuple(item for item in calendar_items
                                if item["kind"] == "role_plan" and item["state"] == "accepted")
     for item in calendar_items:
-        if item["state"] == "cancelled":
+        if item["state"] == "cancelled" or item["id"] in refresh_ids:
             continue
         projected = {name: item[name] for name in ("id", "revision", "kind", "state", "title", "schedule", "duration_minutes")}
         projected["detail"] = item["detail"][:512]
@@ -396,16 +411,6 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 experience_refs.append(reference)
         except TaskError:
             coverage["memory_partial"] = True
-    refresh_plans = []
-    if manual and refresh and mode == "daily":
-        today = at.astimezone(zone).date()
-        for item in inventory["items"]:
-            basis = item.get("planning") or {}
-            if (item["state"] == "accepted" and item["kind"] == "role_plan"
-                    and basis.get("mode") == "daily"
-                    and datetime.fromisoformat(item["schedule"]["anchor"]).astimezone(zone).date() == today):
-                refresh_plans.append({"id": item["id"], "revision": item["revision"]})
-    refresh_ids = {item["id"] for item in refresh_plans}
     existing = [(item["title"], item["schedule"]["anchor"], item["duration_minutes"])
                 for item in inventory["items"] if item["state"] != "cancelled" and item["id"] not in refresh_ids]
     material = {"mode": mode, "now": at.isoformat(), "end": end.isoformat(),
@@ -448,7 +453,8 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
     return {"context": context, "instruction": instruction, "mode": mode, "slot": slot, "at": at, "end": end,
         "settings": settings, "sources": tuple(sources),
         "goal_refs": goal_refs, "calendar_refs": calendar_refs, "memory_refs": memory_refs, "growth_refs": growth_refs,
-        "experience_refs": experience_refs, "existing": existing, "refresh_plans": refresh_plans,
+         "experience_refs": experience_refs, "existing": existing, "refresh_plans": refresh_plans,
+         "replace_daily": replace_daily,
         "occurrence": occurrence, "role_global": role_global, "material": material,
         "intervention_dialogue": intervention_dialogue,
         "intervention_dialogue_fingerprint": intervention_dialogue_fingerprint,
@@ -478,6 +484,9 @@ def validate(planner, job, at, *, committed=False):
     _, current_calendar_snapshot = calendar_inventory(app, context, role_global=job.get("role_global", False))
     if current_calendar_snapshot != job["calendar_snapshot"]:
         raise TaskError("planning_calendar_changed", "calendar changed while planning")
+    if job.get("replace_daily") and _daily_replacements(
+            app, context, job["at"], job["end"], at=at) != job["refresh_plans"]:
+        raise TaskError("planning_calendar_changed", "daily plans changed while planning")
     if job["growth_refs"]:
         app.role_growth_context.reader.read(tuple(job["growth_refs"]), context, at)
     for reference in job["memory_refs"]:

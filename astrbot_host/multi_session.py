@@ -60,7 +60,8 @@ from companion_v2.foundation.refs import AudienceRef, ScopeKind, ScopeRef
 from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, AuthorizationTier
 from companion_v2.identity_policy.personas import ConversationRoute
 from companion_v2.identity_policy.personas import RuntimeIdentity
-from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS, ModelTaskProfile
+from companion_v2.model_gateway.fallbacks import fallback_ids
+from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS, ModelTaskProfile, provider_supports_task
 from companion_v2.model_gateway.output_defaults import with_thinking_margins
 from companion_v2.model_gateway.routing import configuration_fields
 from companion_v2.memory.reflection import reflection_profile
@@ -612,6 +613,13 @@ class MultiHostSession:
                     *writing_profiles(common.provider_id, max_output_tokens=common.max_output_tokens),
                     *((image_narration_profile(image_provider),) if image_provider is not None else ()),
                     *((video_narration_profile(video_provider),) if video_provider is not None else ()))
+        backups = fallback_ids(fallback_provider_id)
+        if backups:
+            local_by_id = dict(local_providers)
+            profiles = tuple(replace(profile, default_fallback="\n".join(
+                provider_id for provider_id in backups if provider_id != profile.default_provider
+                and provider_supports_task(profile.kind, profile.capabilities, local_by_id[provider_id])))
+                for profile in profiles)
         # The host budget is a reply budget; structural tasks register a larger default.
         profiles = with_thinking_margins(profiles)
         modes = ["onebot_private", "onebot_group"]

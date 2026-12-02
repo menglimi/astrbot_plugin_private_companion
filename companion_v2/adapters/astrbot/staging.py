@@ -456,7 +456,9 @@ class AstrBotStagingSession:
         snapshot = require(app.configuration.read(target.actor, target=self.config_target,
             group_id=self.model_profile.group, observed_at=app.now()))
         values = {name.rsplit(".", 1)[1]: item.value for name, item in snapshot.fields.items()}
-        selected = [values["provider"]] + ([values["fallback"]] if values["fallback"] else [])
+        from companion_v2.model_gateway.fallbacks import fallback_ids
+
+        selected = [values["provider"], *fallback_ids(values["fallback"])]
         if (any(item not in app.router.providers for item in selected)
                 or any(values["max_output_tokens"] > app.router.providers[item].maximum_output_tokens for item in selected)):
             raise TaskError("staging_model_configuration_mismatch", "current model selection exceeds the pinned staging profile")

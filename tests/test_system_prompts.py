@@ -13,7 +13,7 @@ def test_catalog_has_bounded_defaults_for_every_editable_block():
     keys = {entry.key for entry in catalog.ENTRIES}
     assert keys == {"voice_rules", "voice_drama", "voice_indextts", "background",
                     "relationship", "knowledge", "memory", "reply_style", "reply_time_style",
-                    "reply_policy", "contact_compose", "contact_continuity", "contact_plan", "contact_write",
+                    "reply_policy", "reply_cycle", "contact_compose", "contact_continuity", "contact_plan", "contact_write",
                     "contact_greeting", "contact_night_greeting", "proactive_judge",
                     "state_maintenance", "state_expression", "state_cycle", "state_mood",
                     "journal_common", "journal_diary", "journal_dream", "journal_derivatives"}
@@ -222,7 +222,7 @@ def test_build_role_preview_resolves_live_overrides_conditions_and_char_token_br
     assert scenes["reply"]["summary"]["active_estimated_tokens"] == expected_tokens
     assert scenes["reply"]["summary"]["customized_count"] == 1
     assert scenes["reply"]["summary"]["disabled_count"] == 1
-    assert scenes["reply"]["summary"]["inactive_count"] == 2
+    assert scenes["reply"]["summary"]["inactive_count"] == 3
 
     judge_blocks = {block.get("key") or block["label"]: block for block in scenes["proactive-judge"]["blocks"]}
     assert judge_blocks["proactive_judge"]["active"] is False

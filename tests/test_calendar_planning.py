@@ -440,6 +440,48 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         report = await app.close()
         self.assertEqual(report.pending_handles, ())
 
+    async def test_automatic_retry_replaces_only_future_daily_plans(self):
+        app, context, _ = await self.ready()
+        for key, hours, planning in (
+            ("already-started", -1, {"mode": "daily", "slot": "daily:old-settings"}),
+            ("remaining-plan", 1, {"mode": "daily", "slot": "daily:old-settings"}),
+            ("unrelated", 2, {"mode": "horizon", "slot": "horizon:week"}),
+        ):
+            scheduled = Schedule(self.clock.now() + timedelta(hours=hours), "Asia/Shanghai")
+            app.calendar.command(context, identifier=key, action="create", expected_revision=0,
+                                 operation_key=key, data=calendar_data(schedule=json.loads(encode(scheduled))),
+                                 planning=planning)
+        planner = app.calendar_planning
+        instruction = app.state_maintenance.bindings[context.key][1]
+        report = await planner.run(context, instruction, mode="daily", slot="daily:new-settings:retry:5",
+                                   automatic=True)
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual((report["saved"], report["replaced"]), (1, 1))
+        self.assertEqual(app.calendar.read(context, "already-started")["state"], "accepted")
+        self.assertEqual(app.calendar.read(context, "remaining-plan")["state"], "cancelled")
+        self.assertEqual(app.calendar.read(context, "unrelated")["state"], "accepted")
+
+    async def test_calendar_timeout_uses_configured_fallback_and_keeps_unknown_usage(self):
+        self.profiles = tuple(replace(profile, default_fallback="backup") if profile.kind == KIND else profile
+                              for profile in self.profiles)
+        self.registry = FieldRegistry(version="planning-tests", fields=configuration_fields(self.profiles))
+        primary = self.providers[0]
+
+        async def time_out(envelope):
+            self.called.append(envelope)
+            raise TimeoutError
+
+        backup = replace(primary, binding=replace(primary.binding, provider="backup"))
+        self.providers = (replace(primary, generate=time_out), backup)
+        app, context, _ = await self.ready()
+        report = await self.plan(app, context)
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual(report["saved"], 1)
+        calls = app.gateway.observe(context, report["task_id"]).unwrap()["calls"]
+        self.assertEqual([call["provider"]["provider"] for call in calls], ["primary", "backup"])
+        self.assertEqual(calls[0]["usage_state"], "unknown")
+        self.assertEqual(calls[0]["failure"]["code"], "provider_wait_timed_out")
+
     async def test_concurrent_manual_change_blocks_stale_whole_plan(self):
         app, context, _ = await self.ready()
         entered, release = asyncio.Event(), asyncio.Event()

@@ -29,6 +29,7 @@ window.CompanionImageMaterialsPage = (() => {
     photo_reference_disabled: "参考图功能当前关闭，请先在上方配置中开启。",
     daily_outfit_disabled: "每日穿搭当前关闭，请先在参考素材配置中开启。",
     daily_outfit_image_unavailable: "当前角色没有可用的 Image 生图路线。",
+    host_image_limit: "生图后端已出图，但图片超出本地接收上限。请调低工作流输出尺寸或压缩图片后再生成。",
     image_quota_closed: "主动生图额度已关闭。",
     image_quota_exhausted: "今日主动生图额度已用完。",
     wardrobe_disabled: "衣柜当前关闭，请先在上方配置中开启。",

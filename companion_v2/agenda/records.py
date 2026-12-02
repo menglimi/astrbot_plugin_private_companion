@@ -4,7 +4,7 @@ from datetime import datetime
 import json
 
 from companion_v2.execution.models import TaskError, digest
-from companion_v2.foundation.refs import RoleOwnerRef
+from companion_v2.foundation.refs import RoleOwnerRef, normalize_utc
 from companion_v2.identity_policy.personas import PersonaDirectory
 from companion_v2.storage.codec import scope_from_row
 from companion_v2.storage.versioned_records import VersionedRecords, owner_key as conversation_owner_key
@@ -142,6 +142,32 @@ class CalendarRecords(VersionedRecords):
                 records.setdefault(record["id"], record)
         ordered = tuple(records[key] for key in sorted(records))
         return ordered[:limit], len(ordered) > limit
+
+    def pending_daily_plans(self, context, *, start, end):
+        """Read the current day's unstarted generated plans independently of the inventory page."""
+        first_day = normalize_utc(start, field="planning start").date().isoformat()
+        last_day = normalize_utc(end, field="planning end").date().isoformat()
+        rows = self.runtime.read_all(
+            """SELECT record_json FROM calendar_records WHERE owner_key = ?
+               AND json_extract(record_json, '$.kind') = 'role_plan'
+               AND json_extract(record_json, '$.planning.mode') = 'daily'
+               AND json_extract(record_json, '$.state') = 'accepted'
+               AND substr(json_extract(record_json, '$.schedule.anchor'), 1, 10) BETWEEN ? AND ?""",
+            (self.role_key(context), first_day, last_day),
+        )
+        records = {}
+        for record in (json.loads(row["record_json"]) for row in rows):
+            records[record["id"]] = record
+        for item in self._legacy_role_plans(context):
+            record = item["record"]
+            records.setdefault(record["id"], record)
+        return tuple(
+            record for _, record in sorted(records.items())
+            if record["state"] == "accepted" and (record.get("planning") or {}).get("mode") == "daily"
+            and record["schedule"]["frequency"] == "once" and not record["exceptions"]
+            and not record.get("reminder_id") and (record.get("changed_by") or {}).get("kind") != "human"
+            and start <= datetime.fromisoformat(record["schedule"]["anchor"]) < end
+        )
 
     def version(self, context, identifier, revision, *, storage_key=None):
         if storage_key is not None:

@@ -11066,6 +11066,12 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
 .model-msel{display:flex;align-items:center;gap:var(--sp-2);min-width:0}
 .model-msel i{width:7px;height:7px;border-radius:50%;flex:none;background:var(--m-line2);transition:background .2s}
 .model-msel select{flex:1;min-width:0}
+.model-fallback-chain{display:grid;gap:var(--sp-2);min-width:0}
+.model-fallback-chain ol{margin:0;padding-inline-start:1.75em}
+.model-fallback-chain li{padding-block:var(--sp-1);overflow-wrap:anywhere}
+.model-fallback-actions{display:inline-flex;flex-wrap:wrap;gap:var(--sp-1);margin-inline-start:var(--sp-2)}
+.model-fallback-add{display:flex;gap:var(--sp-2);align-items:center;min-width:0}
+.model-fallback-add select{flex:1;min-width:0}
 .model-cur{border:1px solid var(--m-line);background:var(--m-card2);border-radius:var(--r-sm);padding:var(--sp-2) var(--sp-3);font-family:ui-monospace,Consolas,monospace;font-size:var(--fs-tiny);color:var(--m-ink);word-break:break-all}
 .model-cur.miss{font-family:inherit;color:var(--m-amber);background:var(--m-amber-bg);border-color:transparent}
 .model-inh{display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap;border-top:1px dashed var(--m-line2);padding-top:var(--sp-3)}
@@ -11712,7 +11718,7 @@ body.reduce-motion .home-agenda-card.is-entering :is(.home-agenda-progress,.home
 .model-cap-badges{display:inline-flex;align-items:center;gap:var(--sp-1);flex-wrap:wrap}
 .model-cap-mini{display:inline-flex;align-items:center;justify-content:center;padding:0 var(--sp-1);border-radius:var(--r-2xs);background:var(--m-card2);border:1px solid var(--m-line);color:var(--m-ink3);font-size:var(--fs-micro);line-height:1.4}
 .model-rrow-route{display:flex;align-items:center;gap:var(--sp-1);flex-wrap:wrap;min-width:0}
-.model-rrow-fb{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;min-width:0;white-space:nowrap}
+.model-rrow-fb{display:inline-flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1);max-width:100%;min-width:0;white-space:nowrap}
 .model-rrow-arrow{color:var(--m-ink3);font-size:var(--fs-tiny);flex:none}
 .model-rrow-core-note{font-size:var(--fs-micro);color:var(--m-ink3)}
 .model-diff-chips{display:flex;align-items:center;justify-content:flex-end;gap:var(--sp-1);flex-wrap:wrap;min-width:0}

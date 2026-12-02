@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import re
 from typing import Pattern
@@ -30,6 +30,7 @@ class RouteRule:
     start_minute: int | None
     end_minute: int | None
     weekdays: tuple[int, ...]
+    workdays_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,7 @@ def build_rules(raw: object) -> RuleBuildResult:
 
             window = item.get("time_window")
             timezone_name, start, end, weekdays = "", None, None, ()
+            workdays_only = False
             if window is not None:
                 if not isinstance(window, dict):
                     raise ValueError("time_window")
@@ -124,13 +126,16 @@ def build_rules(raw: object) -> RuleBuildResult:
                         any(type(day) is not int or day not in range(7) for day in raw_days)):
                     raise ValueError("weekdays")
                 weekdays = tuple(sorted(set(raw_days)))
+                workdays_only = window.get("workdays_only", False)
+                if type(workdays_only) is not bool:
+                    raise ValueError("workdays_only must be boolean")
             if not keywords and start is None:
                 raise ValueError("selector_required")
             patterns = tuple(re.compile(word, 0 if case_sensitive else re.IGNORECASE)
                              for word in keywords) if mode == "regex" else ()
             rules.append(RouteRule(rule_id, provider_id, model, priority, index,
                                    keywords, mode, logic, case_sensitive, patterns, timezone_name, start,
-                                   end, weekdays))
+                                   end, weekdays, workdays_only))
             seen_ids.add(rule_id)
         except (re.error, TypeError, ValueError) as error:
             issues.append(f"{index}:{error}")
@@ -179,7 +184,9 @@ def output_capabilities(values, providers):
     Malformed rules are skipped: they are refused where rules are saved or
     dispatched, and a settings page must still render.
     """
-    provider_ids = [values["provider"], values["fallback"]]
+    from .fallbacks import fallback_ids
+
+    provider_ids = [values["provider"], *fallback_ids(values["fallback"])]
     try:
         provider_ids += [rule.provider_id for rule in checked_rules(values["replacement_rules"])]
     except ValueError:
@@ -212,12 +219,20 @@ def _time_match(rule: RouteRule, at: datetime) -> bool:
         return True
     local = at.astimezone(ZoneInfo(rule.timezone))
     minute = local.hour * 60 + local.minute
+    day = local.date()
     if rule.start_minute < rule.end_minute:
-        return local.weekday() in rule.weekdays and rule.start_minute <= minute < rule.end_minute
-    if minute >= rule.start_minute:
-        return local.weekday() in rule.weekdays
-    previous_weekday = (local.weekday() - 1) % 7
-    return minute < rule.end_minute and previous_weekday in rule.weekdays
+        if not rule.start_minute <= minute < rule.end_minute:
+            return False
+    elif minute < rule.start_minute:
+        if minute >= rule.end_minute:
+            return False
+        day -= timedelta(days=1)
+    if rule.workdays_only:
+        from companion_v2.conversation.date_context import holiday_projection
+
+        holiday = holiday_projection(day, "CN")
+        return holiday["source"] == "chinese_calendar" and holiday["kind"] == "workday"
+    return day.weekday() in rule.weekdays
 
 
 def match_route(rules: tuple[RouteRule, ...] | list[RouteRule], message: str, at: datetime) -> RouteMatch | None:

@@ -423,6 +423,14 @@ def host_capabilities(provider_config):
         ("tool_use", "tools"), ("image", "image"), ("audio", "audio")) if modality in declared)
 
 
+def _wire_parse_state(response, wire, draft, calls):
+    if calls:
+        return "tools"
+    if wire.output_format == "proactive_contact" and draft is not None and draft.text != response.completion_text:
+        return "salvaged"
+    return "validated"
+
+
 class AstrBotTextProvider:
     def __init__(self, context, *, bridge, binding, provider_id, version, provider_type,
                  function_tool_type, tool_set_type, tariff: UsageTariff, maximum_output_tokens=4096,
@@ -846,7 +854,8 @@ class AstrBotTextProvider:
                         receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="refusal"))
                 draft, calls = decode_response(response, wire)
                 return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage,
-                    receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="validated",
+                    receipt_ref=receipt, diagnostics=replace(diagnostics,
+                        parse_state=_wire_parse_state(response, wire, draft, calls),
                         visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None))
             if self.kind in ("openai", "openai_responses"):
                 native.client = self.client.with_options(max_retries=0)
@@ -1089,14 +1098,15 @@ class AstrBotTextProvider:
                 if not names and isinstance(response.completion_text, str):
                     draft, calls = decode_text_response(response.completion_text, wire)
                     return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage,
-                        receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="validated",
+                        receipt_ref=receipt, diagnostics=replace(diagnostics,
+                            parse_state=_wire_parse_state(response, wire, draft, calls),
                             visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None))
             draft, calls = decode_response(response, wire)
             logger.debug("[CompanionV2][开发者追踪] 模型正文处理 provider=%s stage=decoded body=%r claims=%r tool_calls=%r",
                          self.provider_id, draft.text if draft is not None else None,
                          draft.claims if draft is not None else None, calls)
             return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage, receipt_ref=receipt,
-                diagnostics=replace(diagnostics, parse_state="tools" if calls else "validated",
+                 diagnostics=replace(diagnostics, parse_state=_wire_parse_state(response, wire, draft, calls),
                                     visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None))
         except Exception as error:
             logger.debug("[CompanionV2][开发者追踪] 模型回复处理失败 provider=%s stage=%s error_type=%s",

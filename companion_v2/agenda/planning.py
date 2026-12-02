@@ -393,6 +393,9 @@ class CalendarPlanning:
         if ":review:" in job["slot"]:
             prompt_instruction += ("\n当前是新时段对剩余一天的重新观察：按 now 之后的最新日历与角色状态重新考虑，"
                 "跳过已经过去的时段和已存在安排，不补写旧请求、不补造完成记录。")
+        if job["refresh_plans"]:
+            prompt_instruction += ("\n这份新计划将接替尚未开始的旧自动当天规划。只安排本地当天余下的时段，"
+                                   "保留已开始的安排，并避开日历里已有的事项。")
         materials = [PromptMaterial(OWNER, "planning_material", encode_prompt(job["material"]))]
         if job.get("intervention"):
             materials.append(PromptMaterial("conversation.native", "intervention_dialogue", encode_prompt({
@@ -455,8 +458,14 @@ class CalendarPlanning:
                         expected_revision=selected["revision"], operation_key=run.task.task_id + ":detail",
                         data={"sequence": selected["sequence"], "detail": items}, sources=job["sources"]))
                 else:
+                    if job["refresh_plans"]:
+                        cutover = self.tasks.now()
+                        items = [(event, basis) for event, basis in items
+                                 if datetime.fromisoformat(event["schedule"]["anchor"]) >= cutover]
                     if job["refresh_plans"] and items:
                         for selected in job["refresh_plans"]:
+                            if datetime.fromisoformat(selected["start"]) < cutover:
+                                continue
                             receipts.append(self.app.calendar.command(context, identifier=selected["id"],
                                 action="cancel", expected_revision=selected["revision"],
                                 operation_key=run.task.task_id + ":replace:" + selected["id"],

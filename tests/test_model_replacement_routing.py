@@ -1,13 +1,14 @@
 """Native provider discovery and sealed-input replacement routing."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
 from astrbot_host.multi_settings import MultiHostSettings
+from astrbot_host.model_api import save_global_model_defaults
 from companion_v2.adapters.astrbot.provider import UsageTariff
 from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
 from companion_v2.execution.models import TaskError, TaskResult
@@ -29,6 +30,15 @@ def additional_provider(provider_id="native-backup", **changes):
 
 
 class NativeRoutingSettingsTests(unittest.TestCase):
+    def test_ordered_global_defaults_keep_legacy_config_and_filter_bad_values(self):
+        config = multi_config()
+        config["model"].update(fallback_provider_id="legacy-backup",
+                               fallback_provider_ids=["second", 17, "first", "second", "native-model"])
+        settings = MultiHostSettings.parse(config)
+        self.assertEqual(settings.common.fallback_provider_id, "second\nfirst")
+        config["model"]["fallback_provider_ids"] = []
+        self.assertEqual(MultiHostSettings.parse(config).common.fallback_provider_id, "legacy-backup")
+
     def test_multi_host_uses_one_provider_catalog_and_keeps_identity_pin(self):
         original = multi_config()
         routed = multi_config()
@@ -92,8 +102,61 @@ class NativeRoutingSettingsTests(unittest.TestCase):
             checked_rules(json.dumps([{"id": identifier, "provider_id": "primary", "keywords": ["x"]}
                                       for identifier in ("same", " same ")]))
 
+    def test_workday_rule_honors_public_holidays_and_makeup_days(self):
+        window = {"timezone": "Asia/Shanghai", "start": "09:00", "end": "12:00",
+                  "weekdays": [0, 1, 2, 3, 4], "workdays_only": True}
+        config = [{"provider_id": "primary", "time_window": window}]
+        rules = checked_rules(json.dumps(config))
+        for local_time, expected in (("2026-10-01T10:00:00+08:00", False),
+                                     ("2026-10-10T10:00:00+08:00", True),
+                                     ("2026-10-11T10:00:00+08:00", False),
+                                     ("2026-10-12T10:00:00+08:00", True),
+                                     ("2099-10-12T10:00:00+08:00", False)):
+            with self.subTest(local_time=local_time):
+                self.assertEqual(match_route(rules, "", datetime.fromisoformat(local_time)) is not None, expected)
+
+        window.update(start="22:00", end="02:00")
+        rules = checked_rules(json.dumps(config))
+        self.assertIsNotNone(match_route(rules, "", datetime.fromisoformat("2026-10-11T01:30:00+08:00")))
+        self.assertIsNone(match_route(rules, "", datetime.fromisoformat("2026-10-12T01:30:00+08:00")))
+
+        window.update(start="09:00", end="12:00", workdays_only=False)
+        legacy = checked_rules(json.dumps(config))
+        self.assertIsNotNone(match_route(legacy, "", datetime.fromisoformat("2026-10-01T10:00:00+08:00")))
+        window["workdays_only"] = "true"
+        with self.assertRaises(ValueError):
+            checked_rules(json.dumps(config))
+
 
 class NativeMultiRoutingTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_global_chain_survives_reload_and_is_used_by_background_tasks(self):
+        providers = {"native-model": self.native.provider}
+        for identifier in ("backup-a", "backup-b"):
+            provider = FakeProvider()
+            provider.provider_config["id"] = identifier
+            providers[identifier] = provider
+        self.native.get_provider_by_id = providers.get
+        self.native.get_all_providers = lambda: list(providers.values())
+        def save(candidate):
+            self.controller.config.clear()
+            self.controller.config.update(candidate)
+
+        self.controller.save_plugin_config = save
+        result = await save_global_model_defaults(self.controller, {
+            "provider_id": "native-model",
+            "fallback_provider_ids": ["backup-b", "native-model", "backup-a"],
+        })
+        self.assertTrue(result["fallback_cleared_duplicate"])
+        self.assertEqual(self.controller.config["model"]["fallback_provider_id"], "backup-b")
+        self.assertEqual(result["global_defaults"]["fallback_provider_ids"], ["backup-b", "backup-a"])
+        self.assertTrue((await self.controller.start()).is_success)
+        app = self.controller.session.application
+        context, _ = await self.controller.session.synchronize(self.controller.settings.target("first"))
+        _, _, providers_used = app.router.selected_route(
+            context, "calendar.plan", NS(event=NS(), context=NS(materials=())), at=self.clock.now())
+        self.assertEqual([provider.binding.provider for provider in providers_used],
+                         ["native-model", "backup-b", "backup-a"])
+
     async def test_new_astrbot_default_is_adopted_without_restarting_host(self):
         application = await self.start_host()
         added = FakeProvider()
@@ -153,6 +216,34 @@ class ModelReplacementTests(ModelFixture, unittest.IsolatedAsyncioTestCase):
         self.router = ModelRouter(self.configuration, self.profiles, self.providers)
         self.router.start(expected_generation=1)
         self.gateway = LocalModelGateway(self.router, self.ledger, self.tasks)
+
+    async def test_all_fallbacks_are_tried_in_order_without_overlapping_tool_rounds(self):
+        self.patch_model(fallback="fallback\nspecial")
+        request, run = self.request(), self.model_run()
+        tool = ToolCall("read", "memo.list", "{}")
+        session = self.gateway.open_session(run, request, tools=(ToolSpec("memo.list", "Read memos", "{}"),))
+        unavailable = ProviderResponse("not_started", usage=Amount(0, 0), receipt_ref="not-started")
+        self.responses["primary"] = unavailable
+        self.responses["fallback"] = unavailable
+        self.responses["special"] = ProviderResponse("generated", usage=Amount(15, 40),
+                                                     receipt_ref="tool-read", tool_calls=(tool,))
+        self.assertEqual((await session.generate(request)).tool_calls, (tool,))
+        self.responses.pop("special")
+        result = await session.generate(request, history=(ToolExchange(tool, '{"state":"succeeded"}'),))
+        self.assertEqual(result.draft.text, "private draft")
+        self.assertEqual([name for name, _ in self.called], ["primary", "fallback", "special"] * 2)
+        calls = self.gateway.observe(self.context, run.task.task_id).unwrap()["calls"]
+        self.assertEqual([(call["position"], call["round"], call["provider_position"]) for call in calls],
+                         [(0, 0, 0), (1, 0, 1), (2, 0, 2), (3, 1, 0), (4, 1, 1), (5, 1, 2)])
+
+    def test_inherited_chain_discards_only_missing_and_duplicate_primary(self):
+        from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+
+        installation = ConfigTarget(self.context.scope.installation_id, ConfigLayer.INSTALLATION)
+        self.patch_model(target=installation, fallback="fallback\nremoved\nspecial")
+        self.patch_model(provider="fallback")
+        plan = self.router.resolve(self.model_run(), self.request())
+        self.assertEqual([provider.binding.provider for provider in plan.providers], ["fallback", "special"])
 
     async def test_explicit_refusal_uses_fallback_after_accounting_for_both_calls(self):
         self.patch_model(fallback_on_refusal=True)

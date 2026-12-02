@@ -91,7 +91,8 @@ _ACCOUNT_OFFLINE_CODES = frozenset({"host_account_offline", "host_platform_unava
 _CONNECT_TIMEOUT_TYPES = frozenset({"ConnectTimeout", "PoolTimeout"})
 _CONNECT_FAILED_TYPES = frozenset({"ConnectError", "UnsupportedProtocol"})
 ACCOUNT_OFFLINE_DEFER_SECONDS = 15.0
-TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({429, 500, 502, 503, 504})
+TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({429, 500, 502, 503, 504, 520, 521, 522, 524, 530})
+CALENDAR_FALLBACK_MIN_SECONDS = 5
 
 
 def _classify_not_started(attempts: list[dict]) -> tuple[str, str, dict]:
@@ -387,6 +388,9 @@ class LocalModelGateway:
             request = self._task_role_request(run, request)
             plans = (tuple(self.router.resolve(run, request, provider_id=value or None)
                            for value in independent_providers) if independent_providers is not None else ())
+            if plans:
+                stride = max(item.provider_slot_stride for item in plans)
+                plans = tuple(replace(item, audit={**item.audit, "provider_slot_stride": stride}) for item in plans)
             plan = plans[0] if plans else self.router.resolve(run, request)
             if tools and any("tools" not in provider.capabilities for provider in plan.providers):
                 # 与宿主同语义（tool_loop_agent_runner：``modalities`` 不含
@@ -452,7 +456,8 @@ class LocalModelGateway:
                 "task=%s kind=%s output_format=%s provider=%s round=%d position=%d "
                 "from=%d to=%d visible_tokens=%d visible_ratio=%d%% reason=reasoning_headroom",
                 run.task.task_id, kind, retry.envelope.original.output_format,
-                retry.provider.binding.provider, round_no, round_no * 2 + retry.provider_position,
+                retry.provider.binding.provider, round_no,
+                round_no * plan.provider_slot_stride + retry.provider_position,
                 retry.floor, retry.raised, retry.visible_tokens,
                 retry.visible_tokens * 100 // retry.floor)
             try:
@@ -508,15 +513,29 @@ class LocalModelGateway:
                 for reference in references:
                     require(sources.validate_reference(reference, observed_at=at))
 
-        contract_fallback_used = False
         not_started_attempts: list[dict] = []
+        calendar_timeout_fallback = (
+            allow_fallback and len(providers) > 1 and round_no == 0
+            and run.task.spec.kind == "calendar.plan" and envelope.original.output_format == "calendar_planning"
+            and not envelope.tools and on_reply_prefix is None
+        )
+        configured_timeout = plan.audit["timeout_seconds"] if timeout_seconds is None else timeout_seconds
         for provider_position, provider in providers:
             provider_envelope = replace(envelope,
                 model_override=envelope.model_override if provider_position == 0 else "",
                 provider_capabilities=provider.capabilities,
                 image_history_budget=self.image_history_budget)
-            position = round_no * 2 + provider_position
+            position = round_no * plan.provider_slot_stride + provider_position
             await asyncio.to_thread(before_dispatch)
+            provider_timeout = configured_timeout
+            if calendar_timeout_fallback or len(plan.providers) > 2:
+                remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
+                if remaining <= 0 or (provider_position > 0 and remaining < CALENDAR_FALLBACK_MIN_SECONDS):
+                    raise TaskError("model_timeout", "the task has no time remaining for another provider attempt")
+                provider_timeout = min(configured_timeout, remaining)
+                if (calendar_timeout_fallback and provider_position + 1 < len(plan.providers)
+                        and remaining > 2 * CALENDAR_FALLBACK_MIN_SECONDS):
+                    provider_timeout = min(provider_timeout, remaining - CALENDAR_FALLBACK_MIN_SECONDS - 1)
             logger.debug("[CompanionV2][开发者追踪] 模型网关回合开始 task=%s round=%d provider=%s position=%d output_format=%s",
                          run.task.task_id, round_no, provider.binding, position, envelope.original.output_format)
             try:
@@ -597,7 +616,7 @@ class LocalModelGateway:
                                                   if envelope.original.output_format == "proactive_contact" else None),
                                               on_reply_prefix=publish_prefix if on_reply_prefix is not None else None,
                                               reply_prefix_ready=reply_prefix_ready)),
-                    timeout=(plan.audit["timeout_seconds"] if timeout_seconds is None else timeout_seconds))
+                    timeout=provider_timeout)
                 if not isinstance(response, ProviderResponse):
                     raise TypeError("provider returned no trusted outcome")
                 logger.debug("[CompanionV2][开发者追踪] 模型网关回合结果 task=%s round=%d provider=%s status=%s failure=%s draft=%r claims=%r tool_calls=%r diagnostics=%r",
@@ -614,6 +633,12 @@ class LocalModelGateway:
                     ProviderResponse("unknown", failure=ModelFailure.TIMEOUT),
                     observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
                 )
+                if calendar_timeout_fallback and provider_position + 1 < len(plan.providers):
+                    remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
+                    if remaining >= CALENDAR_FALLBACK_MIN_SECONDS:
+                        logger.info("[CompanionV2] 日程规划模型等待超时，尝试备用模型 task=%s provider=%s",
+                                    run.task.task_id, provider.binding.provider)
+                        continue
                 raise TaskError("model_timeout", "provider wait timed out; original result is unknown") from error
             except asyncio.CancelledError:
                 logger.debug("[CompanionV2][开发者追踪] 模型网关取消 task=%s round=%d provider=%s",
@@ -814,13 +839,12 @@ class LocalModelGateway:
                     seconds = min(plan.audit["timeout_seconds"], remaining - 5)
                     if seconds >= 5:
                         raise _PhoneFormatRejected(provider_position, seconds)
-                if (allow_fallback and not prefix_committed and not contract_fallback_used
+                if (allow_fallback and not prefix_committed and not response.tool_calls
                         and failure is ModelFailure.WIRE_DECODE and usage_known
                         and provider_position + 1 < len(plan.providers)):
                     # 结构化任务拿不到合法 JSON，但这次调用的用量已由 Provider 确认：
-                    # 没有已发出的正文前缀，也没有执行过工具，换备用模型重试一次不会
+                    # 没有已发出的正文前缀，也没有执行过工具，换备用模型重试不会
                     # 造成重复投递；这一次的用量照常入账，不计入"未知不可重试"。
-                    contract_fallback_used = True
                     logger.warning(
                         "[CompanionV2] 结构化输出不符合契约，用量已确认，切换备用模型重试 "
                         "task=%s provider=%s phase=%s parse_state=%s",
@@ -959,14 +983,15 @@ class LocalModelGateway:
             if plan is None:
                 return {"state": "not_observed", "transport": "local_test_adapter", "calls": []}
             audit = json.loads(plan["plan_json"])
+            stride = audit.get("provider_slot_stride", 2)
             rows = self.runtime.read_all("""SELECT c.*, f.code AS failure_code, f.observed_at AS failure_observed_at,
                     d.summary_json AS response_summary_json
                 FROM model_calls c LEFT JOIN model_call_failures f USING(call_id)
                 LEFT JOIN model_call_diagnostics d USING(call_id)
                 WHERE c.task_id = ? ORDER BY c.position""", (task_id,))
             return {"state": "observed", "transport": audit["transport"], "plan": audit,
-                    "calls": [{"call_id": row["call_id"], "position": row["position"], "round": row["position"] // 2,
-                               "provider_position": row["position"] % 2, "state": row["state"],
+                    "calls": [{"call_id": row["call_id"], "position": row["position"], "round": row["position"] // stride,
+                               "provider_position": row["position"] % stride, "state": row["state"],
                                "provider": json.loads(row["provider_json"]),
                                "reserved_tokens": row["reserved_tokens"], "reserved_cost_microusd": row["reserved_cost"],
                                "actual_tokens": row["actual_tokens"], "actual_cost_microusd": row["actual_cost"],

@@ -564,6 +564,28 @@ class PrivateCompanionV2StagingPlugin(Star):
                 self._cleanup_captured_core_followup(
                     done_event, prepared, event_ref=event_ref, channel=channel,
                     reason="task_failed")
+                return
+            state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+            is_stopped = getattr(done_event, "is_stopped", None)
+            if (channel == "private" and isinstance(prepared, dict) and event_ref
+                    and isinstance(state, dict) and state.get("prepared") is prepared
+                    and state.get("_core_request_seen") is not True
+                    and callable(is_stopped) and not is_stopped()
+                    and not getattr(done_event, "_has_send_oper", False)
+                    and not getattr(done_event, "call_llm", False)
+                    and event_will_enter_astrbot_llm(done_event)):
+                self._cleanup_captured_core_followup(
+                    done_event, prepared, event_ref=event_ref, channel=channel,
+                    reason="core_pipeline_silent")
+                self._record_no_reply(done_event, "core_pipeline_silent",
+                    origin_key=prepared.get("origin_key"), channel=channel,
+                    event_ref=event_ref, stage="core_handoff", turn=event_ref)
+                if callable(getattr(self.staging, "authorize_core_reply", None)):
+                    pending = self.__dict__.setdefault("_silent_core_notices", set())
+                    notice = asyncio.create_task(
+                        self._notice_silent_core_reply(done_event, prepared), name="companion:core-silent-notice")
+                    pending.add(notice)
+                    notice.add_done_callback(pending.discard)
 
         try:
             return await self._core_reply_followup_guard().enter(
@@ -572,6 +594,44 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._cleanup_captured_core_followup(
                 event, prepared, event_ref=event_ref, channel=channel, reason="wait_cancelled")
             raise
+
+    async def _notice_silent_core_reply(self, event, prepared):
+        """Send a one-line fallback after the native pipeline has exited."""
+        staging = self.staging
+        try:
+            target = staging.target_for_event(event)
+            if target is None or not await staging.session_topology.reply_enabled(event):
+                return
+            result = await staging.authorize_core_reply(event, target, prepared)
+            followup = self._private_reply_followups().active_for(target.target_id)
+            if (not result.is_success or getattr(staging, "_terminated", False) or event.is_stopped()
+                    or getattr(event, "_has_send_oper", False)
+                    or (followup is not None and followup.event is not event)
+                    or self._core_reply_followup_guard().has_active_turn(event)):
+                return
+            from astrbot.core.message.components import Plain
+            from astrbot.core.message.message_event_result import MessageChain
+
+            await event.send(MessageChain([Plain("刚才这条消息没能处理完，可以再发一次。")]))
+        except Exception as error:
+            logger.warning("[CompanionV2] 私聊兜底提示发送失败 event_ref=%s error_type=%s",
+                           prepared.get("event_ref"), type(error).__name__)
+
+    @staticmethod
+    def _watch_core_handoff_delay(event, event_ref):
+        owner = asyncio.current_task()
+        if owner is None:
+            return
+
+        def report():
+            state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            if (not owner.done() and not event.is_stopped() and not getattr(event, "_has_send_oper", False)
+                    and isinstance(state, dict) and state.get("_core_request_seen") is not True):
+                logger.warning("[CompanionV2] 私聊已交接 60 秒，尚未进入模型请求 event_ref=%s code=core_pipeline_stalled",
+                               event_ref)
+
+        handle = asyncio.get_running_loop().call_later(60, report)
+        owner.add_done_callback(lambda _: handle.cancel())
 
     async def _guard_passthrough_core_reply(self, event, *, event_ref="", channel=""):
         """Protect degraded AstrBot passthrough turns when they will enter core LLM."""
@@ -1365,21 +1425,18 @@ class PrivateCompanionV2StagingPlugin(Star):
                 return
         debounce_manager = None
         debounce_pending = None
-        trailing_image_coalesced = False
         if plain_text is not None and isinstance(target_key, str) and target_key:
             debounce_manager = self._private_debounce_manager()
             debounce_pending = debounce_manager.reserve(target_key, event, plain_text)
         elif (channel == "private" and not is_calendar_command
               and isinstance(target_key, str) and target_key):
             candidate_manager = self._private_debounce_manager()
-            if candidate_manager.has_pending_text(target_key):
-                trailing_text = PrivateDebounce.private_trailing_image_text(event)
-                if trailing_text is not None:
-                    debounce_pending = candidate_manager.reserve(
-                        target_key, event, trailing_text, seal_media=True)
-                    if debounce_pending is not None:
-                        debounce_manager = candidate_manager
-                        trailing_image_coalesced = True
+            trailing = PrivateDebounce.private_trailing_media(event)
+            if trailing is not None:
+                caption, attachments = trailing
+                debounce_pending = candidate_manager.reserve(target_key, event, caption, attachments=attachments)
+                if debounce_pending is not None:
+                    debounce_manager = candidate_manager
         forward_parse_task = None
         if event_has_forward:
             if debounce_pending is not None:
@@ -1579,7 +1636,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                                 event,
                                 merged_text,
                                 has_forwards=aggregated_forwards is not None,
-                                preserve_components=trailing_image_coalesced,
+                                attachments=debounce_pending.pending.attachments,
                         ):
                             suppress_default_reply(event)
                             self._record_no_reply(event, "private_debounce_merge_failed", origin_key=origin_key,
@@ -1832,6 +1889,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                 target_key or getattr(target, "target_id", ""), event, event_ref, entries)
         logger.info("[CompanionV2] 交由 AstrBot 核心回复管线 event_ref=%s channel=%s",
                     event_ref, channel)
+        if channel == "private" and callable(getattr(event, "is_stopped", None)) and event_will_enter_astrbot_llm(event):
+            self._watch_core_handoff_delay(event, event_ref)
 
     def _video_fusion(self):
         fusion = getattr(self, "_video_fusion_service", None)
@@ -1989,6 +2048,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         if not isinstance(state, dict):
             prepare_native_host_request(self.staging, event, req)
             return
+        state["_core_request_seen"] = True
         self._adopt_core_reply_delivery(event)
         self._apply_private_follow_ups_to_request(event, req)
         # Repair an unpaired tool-call batch before the provider sees it: a
@@ -2752,6 +2812,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.qq_pre_reply_reaction import cancel_all_pre_reply_reactions
 
         await cancel_all_pre_reply_reactions()
+        notices = tuple(getattr(self, "_silent_core_notices", ()))
+        for notice in notices:
+            notice.cancel()
+        if notices:
+            await asyncio.gather(*notices, return_exceptions=True)
         extension_api = getattr(self, "extension_api", None)
         close_memory = getattr(extension_api, "close_memory_providers", None)
         if callable(close_memory):

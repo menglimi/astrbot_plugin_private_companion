@@ -20,6 +20,14 @@ class SetupStateTests(unittest.TestCase):
     def write_legacy(self, document):
         self.store.path.write_text(json.dumps(document, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    def test_reads_utf8_bom_and_derives_completion_from_the_receipt(self):
+        data = {"schema_version": SCHEMA_VERSION, "completed": ["model"], "skipped": [],
+                "proactive_test": None, "ready": True, "finished_at": None, "finished_by": None}
+        self.store.path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8-sig")
+        state = self.store.read()
+        self.assertFalse(state["ready"])
+        self.assertEqual(state["completed"], ["model"])
+
     def test_schema_two_drops_single_target_selection_and_keeps_progress(self):
         self.write_legacy({"schema_version": 2, "mode": {"accounts": "single", "personas": "single"},
             "completed": ["model"], "skipped": ["knowledge"], "proactive_test": None, "ready": False})

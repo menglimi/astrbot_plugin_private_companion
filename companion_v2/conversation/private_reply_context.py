@@ -35,6 +35,8 @@ INSTRUCTION = (
 )
 BEFORE_TURNS = 24
 AFTER_TURNS = 12
+BEFORE_CHARS = 3600
+AFTER_CHARS = 1800
 # SegmentationPolicy accepts at most 64 bubbles in one reply turn.
 MAX_BUBBLES_PER_TURN = 64
 # Read-side repetition guard thresholds (sources are never mutated or deduplicated).
@@ -136,12 +138,15 @@ def merged_input_sequence(entries):
 
 def capture_private_reply_context(messages, context, native_input, *, at, merged_inputs=(),
                                   confirmed_contacts=(), before_turns=BEFORE_TURNS,
-                                  after_turns=AFTER_TURNS):
+                                  after_turns=AFTER_TURNS, before_chars=BEFORE_CHARS,
+                                  after_chars=AFTER_CHARS):
     """Merge authorized delivery material with input observations and native send callbacks."""
     if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
         return None
-    before_limit = max(0, min(BEFORE_TURNS, int(before_turns)))
-    after_limit = max(0, min(AFTER_TURNS, int(after_turns)))
+    before_chars = max(0, min(BEFORE_CHARS, int(before_chars)))
+    after_chars = max(0, min(AFTER_CHARS, int(after_chars)))
+    before_limit = max(0, min(BEFORE_TURNS, int(before_turns))) if before_chars else 0
+    after_limit = max(0, min(AFTER_TURNS, int(after_turns))) if after_chars else 0
     if before_limit == 0 and after_limit == 0:
         return None
     received = _moment(getattr(native_input, "at", None))
@@ -162,11 +167,11 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
         else:
             received = _moment(inputs[0]["received_at"])
     earlier = (dialogue(messages, context, now, end=stamp(received),
-                        limit=before_limit * MAX_BUBBLES_PER_TURN, max_chars=3600,
+                        limit=before_limit * MAX_BUBBLES_PER_TURN, max_chars=before_chars,
                         include_turns=True)
                if before_limit > 0 else ())
     later = (dialogue(messages, context, now, start=stamp(received), end=stamp(now),
-                      limit=after_limit * MAX_BUBBLES_PER_TURN, max_chars=1800,
+                      limit=after_limit * MAX_BUBBLES_PER_TURN, max_chars=after_chars,
                       include_turns=True)
              if after_limit > 0 else ())
 

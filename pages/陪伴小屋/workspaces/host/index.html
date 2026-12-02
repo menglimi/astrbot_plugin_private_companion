@@ -36,7 +36,11 @@
       </div>
       <div class="shared-model-controls">
         <label class="shared-model-select"><span>陪伴通用模型（主模型）</span><select id="shared-model-provider" aria-label="陪伴通用模型（全局默认）"></select></label>
-        <label class="shared-model-select"><span>全局备用模型（可选）</span><select id="shared-model-fallback" aria-label="全局备用模型（回退 Provider）"></select></label>
+        <div class="shared-model-select">
+          <label for="shared-model-fallback">全局备用模型（可选）</label>
+          <div id="shared-model-fallback-chain" class="shared-model-fallback-chain"></div>
+          <select id="shared-model-fallback" aria-label="全局备用模型"></select>
+        </div>
         <button id="save-shared-model" class="button button-primary" type="button" disabled>保存陪伴通用模型</button>
       </div>
       <p id="shared-model-note" class="shared-model-note" role="status" aria-live="polite">正在读取已加载的模型连接…</p>

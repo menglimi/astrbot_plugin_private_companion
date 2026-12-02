@@ -228,6 +228,35 @@ class NativeImageRoutingTests(unittest.TestCase):
         http.assert_awaited_once_with("GET", "/object_info")
         dispatch.assert_not_awaited()
 
+    def test_comfyui_fills_mapped_seeds_and_honors_fixed_values(self):
+        config = self.comfyui_config()
+        definitions = {"Prompt": {"input": {"required": {"text": ["STRING"]}}},
+                       "RandomNoise": {}, "Save": {"output_node": True}}
+        output = OutputRoutingBackend({"enabled": True, "backend": "comfyui", "comfyui": config},
+                                      Path(self.temporary.name))
+
+        async def submit(workflow, _output_node):
+            return str(workflow["2"]["inputs"]["noise_seed"])
+
+        with (patch.object(GuardedClient, "request", AsyncMock(return_value=definitions)),
+              patch.object(GuardedClient, "submit_comfy", AsyncMock(side_effect=submit)),
+              patch("astrbot_host.native_extensions.image_native.image_native_client.getrandbits",
+                    side_effect=[675, 676]) as random_seed):
+            for index, (parameters, expected) in enumerate((({}, "675"), ({"seed": -1}, "676"),
+                                                           ({"seed": 777}, "777"))):
+                key = f"seed-test-{index}"
+                request = ImageInvocation("scope", key, key, "origin", "generate", "测试",
+                                          parameters=parameters)
+                result = asyncio.run(output.execute(request, (), AsyncMock()))
+                self.assertEqual(result.locator["task_id"], expected)
+            self.assertEqual(random_seed.call_count, 2)
+            config["workflows"]["generate"]["mapping"]["fields"]["seed_stage"]["mode"] = "preserve"
+            preserve = OutputRoutingBackend({"enabled": True, "backend": "comfyui", "comfyui": config},
+                                            Path(self.temporary.name))
+            request = ImageInvocation("scope", "preserve", "preserve", "origin", "generate", "测试")
+            result = asyncio.run(preserve.execute(request, (), AsyncMock()))
+            self.assertEqual(result.locator["task_id"], "231")
+
     def test_sd_webui_uses_generate_and_edit_parameter_overrides(self):
         backend = NativeTransportBackend("sd_webui", {
             "base_url": "http://127.0.0.1:7860", "timeout_seconds": 60,

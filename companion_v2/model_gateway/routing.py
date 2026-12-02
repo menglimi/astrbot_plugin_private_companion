@@ -13,6 +13,7 @@ from companion_v2.conversation.foreground import PromptRequest
 from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.execution.runner import TaskRun
 
+from .fallbacks import fallback_ids
 from .models import LocalProvider, MAX_MODEL_OUTPUT_TOKENS, ModelEnvelope, ModelTaskProfile, provider_supports_task
 from .refusal import parse_refusal_terms
 from .replacement_rules import checked_rules, match_route, output_capabilities, validate_targets
@@ -52,6 +53,10 @@ class ResolvedModelPlan:
     consumer_generation: int | None
     audit: dict
 
+    @property
+    def provider_slot_stride(self):
+        return self.audit["provider_slot_stride"]
+
 
 class ModelRouter:
     def __init__(self, configuration: ConfigurationService, profiles: tuple[ModelTaskProfile, ...],
@@ -70,7 +75,7 @@ class ModelRouter:
                 raise ValueError("model fields must use the shared configuration registry")
         self.generation: int | None = None
         for profile in profiles:
-            if profile.default_fallback and profile.default_fallback not in self.providers:
+            if any(provider_id not in self.providers for provider_id in fallback_ids(profile.default_fallback)):
                 raise ValueError("model task fallback must select a loaded provider")
             validate_targets(checked_rules(profile.replacement_rules), self.providers,
                              capabilities=profile.capabilities)
@@ -105,7 +110,7 @@ class ModelRouter:
         # just as surely as a removed one; both are stale leftovers.
         return self._serves(profile, provider)
 
-    def _stale(self, field, profile, *, blank_is_stale=True):
+    def _stale(self, field, profile):
         """True when a saved id no longer resolves and may be recovered.
 
         Only the installation layer is recovered. It has no editor in the model
@@ -114,13 +119,10 @@ class ModelRouter:
         unroutable. Role and window values both have an editor: when one stops
         resolving, dispatch keeps failing loudly so the operator notices instead
         of silently running a different model. An old blank provider on the
-        installation layer is the same legacy leftover. A blank fallback is not:
-        it means "no fallback", which stays a valid choice one layer down.
+        installation layer is the same legacy leftover.
         """
         if field.source is None or field.source.layer is not ConfigLayer.INSTALLATION:
             return False
-        if not field.value:
-            return blank_is_stale
         return not self._resolves(field.value, profile)
 
     def provider_default(self, context, profile, snapshot=None):
@@ -144,7 +146,9 @@ class ModelRouter:
                 # recover a fallback, which a declared default or an explicit
                 # value already covers.
                 primary_from_host = False
-                fallback_stale = self._stale(fallback, profile, blank_is_stale=False)
+                fallback_stale = (fallback.source is not None
+                    and fallback.source.layer is ConfigLayer.INSTALLATION and bool(fallback.value)
+                    and not any(self._resolves(item, profile) for item in fallback_ids(fallback.value)))
                 if profile.default_fallback or (fallback.source is not None and not fallback_stale):
                     return None
         try:
@@ -199,15 +203,17 @@ class ModelRouter:
                 provider_field, provider_id if provider_id is not None else profile.default_provider)
             changed = True
             fallback_field = fields[fallback_key]
-            if fallback_field.value and fallback_field.value == fields[primary_key].value:
+            primary = fields[primary_key].value
+            previous = fallback_ids(fallback_field.value)
+            if primary in previous:
                 # Recovery moved the primary onto the saved fallback. Keeping it
                 # would fail dispatch as a duplicate, but an explicit duplicate
                 # is never silently repaired when the primary was not recovered,
                 # so this rewrite only happens here. Prefer the profile's own
                 # fallback default when it differs from the primary.
-                value = fallback_default()
-                fields[fallback_key] = recovered(
-                    fallback_field, "" if value == fields[primary_key].value else value)
+                candidates = previous if len(previous) > 1 else fallback_ids(fallback_default())
+                fields[fallback_key] = recovered(fallback_field, "\n".join(
+                    item for item in candidates if item != primary and self._resolves(item, profile)))
                 fallback_cleared = True
                 changed = True
         elif provider_field.source is None and provider_id is not None:
@@ -216,17 +222,21 @@ class ModelRouter:
 
         if not fallback_cleared:
             fallback_field = fields[fallback_key]
-            if self._stale(fallback_field, profile, blank_is_stale=False):
+            if (fallback_field.source is not None and fallback_field.source.layer is ConfigLayer.INSTALLATION
+                    and fallback_field.value):
                 # A stale fallback is cleaned even when the profile declares a
                 # default fallback: otherwise the dead id stays in the route
                 # chain and every dispatch refuses it.
-                value = fallback_default()
-                if value == fields[primary_key].value:
-                    # Recovering the fallback onto the primary would advertise a
-                    # second route that dispatch drops as a duplicate.
-                    value = ""
-                fields[fallback_key] = recovered(fallback_field, value)
-                changed = True
+                previous = fallback_ids(fallback_field.value)
+                active = tuple(item for item in previous if self._resolves(item, profile))
+                if not active:
+                    value = "\n".join(item for item in fallback_ids(fallback_default())
+                                      if item != fields[primary_key].value)
+                    fields[fallback_key] = recovered(fallback_field, value)
+                    changed = True
+                elif active != previous:
+                    fields[fallback_key] = replace(fallback_field, value="\n".join(active))
+                    changed = True
             elif fallback_field.source is None and provider_id is not None:
                 # An unset fallback normally takes the host route. When the
                 # primary already is that route, clear it instead of leaving the
@@ -288,8 +298,7 @@ class ModelRouter:
                     values["replacement_scope"] == "plugin" and profile.kind != "conversation.reply")
         match = match_route(rules, "\n".join(texts), at) if in_scope else None
         primary = match.provider_id if match else values["provider"]
-        provider_ids = (primary,) + ((values["fallback"],)
-            if values["fallback"] and values["fallback"] != primary else ())
+        provider_ids = (primary, *(item for item in fallback_ids(values["fallback"]) if item != primary))
         selected = tuple(self.provider_for(provider_id) for provider_id in provider_ids)
         if any(provider is None for provider in selected):
             raise TaskError("model_provider_unavailable", "configured provider has no local adapter")
@@ -344,7 +353,8 @@ class ModelRouter:
         # only this one is what the operator can edit.
         saved_max_output_tokens = values["max_output_tokens"]
         fallback_field = routed_snapshot.fields[profile.group + ".fallback"]
-        if provider_id is None and values["fallback"] and values["fallback"] == values["provider"] and fallback_field.explicit:
+        if (provider_id is None and fallback_field.explicit
+                and values["provider"] in fallback_ids(values["fallback"])):
             raise TaskError("model_fallback_duplicate", "fallback must select a different provider")
         evaluated_at = run.supervisor.now()
         try:
@@ -405,6 +415,7 @@ class ModelRouter:
             "provider_default": provider_default or profile.default_provider,
             "provider_override": provider_id,
             "providers": [asdict(p.binding) for p in selected],
+            "provider_slot_stride": max(2, len(selected)),
             "role_revision": context.role_binding.revision,
             "role_prompt_hash": digest(request.role_instruction),
             "task_prompt_hash": digest(values["prompt"]),

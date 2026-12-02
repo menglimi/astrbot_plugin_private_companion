@@ -706,8 +706,10 @@ class ConversationMessages:
         if any(item.state is ContributionState.READY for item in open_item_materials):
             request = replace(request, instruction=request.instruction + "\n" + OPEN_ITEMS_INSTRUCTION)
         if state_materials:
+            from companion_v2.system_prompts.context import SystemPromptContext
+            cycle_guidance = SystemPromptContext(self.runtime).overrides(context).get("reply_cycle")
             request = replace(request, instruction=request.instruction + "\n" + STATE_INSTRUCTION
-                              + self.role_state_context.instruction(state_materials))
+                              + self.role_state_context.instruction(state_materials, cycle_guidance=cycle_guidance))
         if isinstance(saved, dict) and saved.get("busy_delay") is True:
             request = replace(request, instruction=request.instruction + "\n" + BUSY_DELAY_INSTRUCTION)
         if knowledge_materials:

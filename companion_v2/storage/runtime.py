@@ -244,6 +244,10 @@ class StorageOpenError(RuntimeError):
     """The V2 store could not be opened or did not match the requested installation."""
 
 
+class StorageReaderBusyError(StorageOpenError):
+    """All read connections remained occupied past the acquisition deadline."""
+
+
 class StorageTransactionNestingError(StorageOpenError):
     """A durable receipt requires ownership of the actual outer COMMIT."""
 
@@ -522,6 +526,8 @@ class StorageRuntime:
     WRITER_CACHED_STATEMENTS = 128
     _CONFIGURATION_WAL_TRUNCATE_MIN_BYTES = 256 * 1024
     SLOW_OPERATION_SECONDS = 2.0
+    READER_POOL_WAIT_SECONDS = 5.0
+    READER_POOL_WARNING_INTERVAL_SECONDS = 60.0
     SLOW_TRANSACTION_BODY_WARNING_SECONDS = 5.0
     # Same window as the two rate-limited diagnostics this repository already
     # trusts: ProactiveScheduler._write_diagnostic(minimum_interval=60) and
@@ -620,6 +626,7 @@ class StorageRuntime:
         self._creating_readers = 0
         self._active_readers = 0
         self._reader_closing = False
+        self._last_reader_pool_warning = float("-inf")
         self._meta_cache_lock = Lock()
         self._table_exists_cache: dict[str, tuple[bool, int]] = {}
         self._unhashed_context_cache: dict[tuple[str, str], tuple[int, int, int, bool]] = {}
@@ -1278,6 +1285,9 @@ class StorageRuntime:
         need_create = False
         create_generation = 0
         create_profile: SqliteTuningProfile | None = None
+        wait_started = None
+        timed_out = False
+        warning = None
         with self._reader_condition:
             while True:
                 if self._reader_closing or self._connection is None:
@@ -1293,7 +1303,27 @@ class StorageRuntime:
                     create_generation = self._reader_generation
                     create_profile = self._tuning_profile
                     break
-                self._reader_condition.wait()
+                now = time.monotonic()
+                if wait_started is None:
+                    wait_started = now
+                remaining = self.READER_POOL_WAIT_SECONDS - (now - wait_started)
+                if remaining <= 0:
+                    timed_out = True
+                    if now - self._last_reader_pool_warning >= self.READER_POOL_WARNING_INTERVAL_SECONDS:
+                        self._last_reader_pool_warning = now
+                        warning = (round((now - wait_started) * 1000),
+                                   self._active_readers - self._creating_readers, len(self._idle_readers),
+                                   len(self._all_readers), self._creating_readers, self._reader_pool_size)
+                    break
+                self._reader_condition.wait(timeout=remaining)
+
+        if timed_out:
+            if warning is not None:
+                logger.warning(
+                    "V2 SQLite reader pool exhausted pool_wait_ms=%d active=%d idle=%d all=%d creating=%d capacity=%d",
+                    *warning,
+                )
+            raise StorageReaderBusyError("V2 SQLite reader pool exhausted")
 
         if need_create:
             assert create_profile is not None
@@ -1341,16 +1371,17 @@ class StorageRuntime:
         finally:
             self._read_connections.depth = 0
             self._read_connections.connection = None
+            retire = False
             try:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
             except sqlite3.Error:
-                pass
-            retire = False
+                retire = True
             with self._reader_condition:
                 conn_gen = self._reader_generations.get(id(connection), -1)
                 if (
-                    conn_gen != self._reader_generation
+                    retire
+                    or conn_gen != self._reader_generation
                     or len(self._all_readers) > self._reader_pool_size
                 ):
                     retire = True

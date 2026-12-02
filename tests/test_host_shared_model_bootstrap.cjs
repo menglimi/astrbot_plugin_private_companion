@@ -13,7 +13,7 @@ function harness(model, saveResult = null, status = null) {
   const nodes = new Map(), calls = {api: [], notices: [], reads: 0};
   const $ = id => {
     if (!nodes.has(id)) nodes.set(id, {id, innerHTML: "", value: "", textContent: "", disabled: false,
-      dataset: {}, hidden: false});
+      dataset: {}, hidden: false, querySelector: () => null, focus() {}});
     return nodes.get(id);
   };
   const sandbox = {
@@ -28,6 +28,8 @@ function harness(model, saveResult = null, status = null) {
   const preamble = `let busy = false, modelSaving = false;
     let status = ${JSON.stringify(status)};
     let modelConfig = ${JSON.stringify(model)};
+    let sharedFallbackDraft = null, modelRestartRequired = false;
+    function isAccepting() { return status?.accepting === true; }
     const accountApi = "accounts";
     const $ = globalThis.__$;
     const escapeHTML = globalThis.__escape;
@@ -41,11 +43,26 @@ function harness(model, saveResult = null, status = null) {
     ${functions}
     globalThis.renderSharedModel = renderSharedModel;
     globalThis.saveSharedModel = saveSharedModel;
+    globalThis.editSharedFallbacks = editSharedFallbacks;
     globalThis.pageState = () => ({busy, modelSaving, modelConfig});`;
   vm.createContext(sandbox);
   vm.runInContext(preamble, sandbox);
   return {sandbox, nodes, calls};
 }
+
+test("host editor reorders backups and drops the selected primary when saving", async () => {
+  const model = {provider_id: "p1", fallback_provider_ids: ["p2", "p3", "p4"],
+    providers: ["p1", "p2", "p3", "p4"].map(id => ({id}))};
+  const h = harness(model, {model, prepared: true});
+  h.sandbox.renderSharedModel();
+  h.sandbox.editSharedFallbacks("up", 2);
+  h.nodes.get("shared-model-provider").value = "p2";
+  h.sandbox.renderSharedModel();
+  assert.match(h.nodes.get("shared-model-fallback-chain").innerHTML, /p4[\s\S]*p3/);
+  await h.sandbox.saveSharedModel();
+  assert.equal(h.calls.api[0].body.provider_id, "p2");
+  assert.deepEqual(Array.from(h.calls.api[0].body.fallback_provider_ids), ["p4", "p3"]);
+});
 
 test("shared model panel lists loaded providers and requires a selection", () => {
   const h = harness({provider_id: "", providers: [{id: "p1", name: "Provider One"}]});

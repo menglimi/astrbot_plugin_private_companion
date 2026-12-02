@@ -28,10 +28,19 @@ class SetupInitDeferralTests(unittest.TestCase):
                      "host_conversation_changed", "host_must_stop", "host_control_failed"):
             self.assertIsNone(deferred_initialization(failure(code)), code)
 
+    def test_a_missing_private_session_tells_the_operator_how_to_prepare_it(self):
+        for code in ("host_context_unavailable", "host_native_session_unavailable"):
+            deferred = deferred_initialization(failure(code))
+            self.assertTrue(deferred["init_deferred"])
+            self.assertIn("私聊消息", deferred["init_reason"])
+
     def test_success_and_unknown_failures_are_not_deferred(self):
         self.assertIsNone(deferred_initialization(None))
         self.assertIsNone(deferred_initialization(SimpleNamespace(code=None, reason="")))
-        self.assertEqual(INIT_DEFERRED_CODES, frozenset(("host_account_unavailable", "host_platform_unavailable")))
+        self.assertEqual(INIT_DEFERRED_CODES, frozenset((
+            "host_account_unavailable", "host_platform_unavailable",
+            "host_context_unavailable", "host_native_session_unavailable",
+        )))
 
 
 if __name__ == "__main__":

@@ -43,6 +43,9 @@ class CoreReplyEvent:
     def stop_event(self):
         self.stopped = True
 
+    def is_stopped(self):
+        return getattr(self, "stopped", False)
+
     async def _send(self, message):
         self.sent.append(message)
         self._has_send_oper = True
@@ -52,6 +55,113 @@ class CoreReplyEvent:
 
 
 class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_text_image_quote_and_followup_reach_one_latest_event(self):
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        target = NS(key="target", target_id="target")
+        policy = Policy(enabled=True, min_seconds=0.8, max_seconds=0.8, total_seconds=2.0)
+        context_ready = [asyncio.Event() for _ in range(4)]
+        image = NS(type="Image", file="cached-image")
+        quote = NS(type="Reply", id="123", chain=[])
+        events = []
+        for index, (text, parts) in enumerate((
+                ("看看这个", []), ("图", [image]), ("我说的是前一条", [quote]), ("你觉得呢？", []))):
+            event = CoreReplyEvent()
+            event.message_obj.message_id = f"native-{index}"
+            event.message_obj.sender = NS(user_id="200")
+            event.message_obj.message = [NS(type="Plain", text=text), *parts]
+            event.message_str = text
+            event.created_at = 1_700_000_000 + index
+            events.append(event)
+        events[1]._temporary_local_files = ["cached-image", "unrelated"]
+        events[1].untrack_temporary_local_file = events[1]._temporary_local_files.remove
+        for event in events[2:]:
+            event._temporary_local_files = []
+            event.track_temporary_local_file = event._temporary_local_files.append
+            event.untrack_temporary_local_file = event._temporary_local_files.remove
+
+        async def prepare_context(event, _target, **_kwargs):
+            context_ready[events.index(event)].set()
+            return Outcome.success(NS(captured=NS(text=event.message_str), context=NS(key="context"),
+                                      debounce=policy))
+
+        async def prepare(event, _target, **kwargs):
+            return Outcome.success({
+                "context": object(), "instruction": "Use this companion persona.",
+                "target_id": target.target_id, "channel": "private",
+                "event_id": event.message_obj.message_id, "text": kwargs["plan"].captured.text,
+            })
+
+        plugin.staging = NS(
+            runtime=None, now=lambda: None, claims=lambda _event: True,
+            target_for_event=lambda _event: target, settings=NS(enabled=True),
+            session=NS(profile=NS(target=target)),
+            session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=Mock()),
+            prepare_core_reply_context=prepare_context,
+            prepare_core_reply=AsyncMock(side_effect=prepare),
+        )
+        tasks = []
+        try:
+            for event, ready in zip(events, context_ready):
+                tasks.append(asyncio.create_task(plugin.receive_companion_message(event)))
+                await asyncio.wait_for(ready.wait(), 1)
+                plugin.staging.prepare_core_reply.assert_not_awaited()
+            await asyncio.wait_for(asyncio.gather(*tasks), 3)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        plugin.staging.prepare_core_reply.assert_awaited_once()
+        self.assertIs(plugin.staging.prepare_core_reply.await_args.args[0], events[-1])
+        self.assertIs(events[-1].message_obj.message[-2], image)
+        self.assertIs(events[-1].message_obj.message[-1], quote)
+        self.assertEqual(events[-1].message_str, "看看这个\n图\n我说的是前一条\n你觉得呢？")
+        self.assertEqual(events[1]._temporary_local_files, ["unrelated"])
+        self.assertEqual(events[-1]._temporary_local_files, ["cached-image"])
+
+    async def test_completed_handoff_without_model_or_delivery_records_silence(self):
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        target = NS(target_id="target")
+        plugin.staging = NS(target_for_event=lambda _: target,
+            authorize_core_reply=AsyncMock(return_value=Outcome.success(True)),
+            session_topology=NS(reply_enabled=AsyncMock(return_value=True)))
+        plugin._core_followup_guard = ENTRY.CoreReplyFollowUpGuard(host_serializes_media=True)
+        plugin._record_no_reply = Mock()
+        prepared = {"event_ref": "silent-event", "origin_key": "origin", "channel": "private"}
+
+        async def pipeline(*, request_seen=False, sent=False, stopped=False):
+            event = CoreReplyEvent()
+            event.get_sender_id = lambda: "200"
+            ENTRY.prepare_core_reply_event(event, prepared, authorize=AsyncMock())
+            await plugin._enter_core_reply_followup_guard(
+                event, prepared=prepared, event_ref=prepared["event_ref"], channel="private")
+            event.get_extra(ENTRY.CORE_REPLY_CONTEXT_EXTRA)["_core_request_seen"] = request_seen
+            event._has_send_oper = sent
+            if stopped:
+                event.stop_event()
+            return event
+
+        for options in ({"request_seen": True}, {"sent": True}, {"stopped": True}):
+            await asyncio.create_task(pipeline(**options))
+        plugin._record_no_reply.assert_not_called()
+
+        silent = await asyncio.create_task(pipeline())
+        await asyncio.sleep(0)
+        plugin._record_no_reply.assert_called_once_with(
+            silent, "core_pipeline_silent", origin_key="origin", channel="private",
+            event_ref="silent-event", stage="core_handoff", turn="silent-event")
+        self.assertTrue(silent.get_extra(ENTRY.CORE_REPLY_CONTEXT_EXTRA)["_presence_finished"])
+        await asyncio.gather(*plugin._silent_core_notices)
+        self.assertIn("可以再发一次", silent.sent[0].chain[0].text)
+        plugin.staging.authorize_core_reply.assert_awaited_once_with(silent, target, prepared)
+
+        plugin.staging.authorize_core_reply.return_value = Outcome.failed("message_withdrawn", "withdrawn")
+        denied = await asyncio.create_task(pipeline())
+        await asyncio.sleep(0)
+        await asyncio.gather(*plugin._silent_core_notices)
+        self.assertEqual(denied.sent, [])
+
     async def test_same_native_message_id_is_suppressed_before_a_second_turn(self):
         plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
         target = NS(target_id="target")

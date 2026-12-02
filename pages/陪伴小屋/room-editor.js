@@ -4,6 +4,7 @@
 let roomEditorState = null;
 let roomEditorSignature = '';
 let roomEditorClosing = false;
+let roomEditorSave = null;
 
 function roomEditorExitDuration(editor) {
   if (!editor) return 0;
@@ -44,6 +45,7 @@ const ROOM_HOUSE_STYLES = new Set(Object.values(ROOM_THEME_TO_HOUSE));
    家具仍是草稿，取消布置会把这一个主题一起还原。 */
 function rememberRoomTheme() {
   if (!voxelController || typeof state === 'undefined') return;
+  if (arrangementDraft?.scope) return;
   const layout = voxelController.getLayout?.();
   if (!layout || !ROOM_HOUSE_STYLES.has(layout.houseStyle)) return;
   state.roomHouseStyle = layout.houseStyle;
@@ -54,6 +56,7 @@ function rememberRoomTheme() {
 }
 function restoreRoomTheme(theme) {
   if (!theme || !ROOM_HOUSE_STYLES.has(theme) || typeof state === 'undefined') return;
+  if (arrangementDraft?.scope) return;
   state.roomHouseStyle = theme;
   if (arrangementDraft?.role && state.roomLayouts?.[arrangementDraft.role]) {
     state.roomLayouts[arrangementDraft.role].houseStyle = theme;
@@ -87,11 +90,15 @@ function loadRoomEditorEngine() {
   return roomEngineLoad;
 }
 
-async function openLiteRoomEditor() {
+async function openLiteRoomEditor(station) {
   if (window.CompanionShell?.section && !await backHome()) return;
   const ticket = navigationIntent, key = layoutKey();
   const stillCurrent = () => ticket === navigationIntent && key === layoutKey() && !document.hidden;
   try {
+    if (product.roomLayoutScope?.() && !await loadRoomLayout()) {
+      if (stillCurrent()) toast('未能读取已保存的房间布置，请重试。');
+      return;
+    }
     if (!window.PrivateCompanionHomeRoom3D && !roomEngineLoad) toast('正在加载房间布置工具…');
     await loadRoomEditorEngine();
     if (!stillCurrent() || arrangementDraft || roomEditorClosing) return;
@@ -100,7 +107,7 @@ async function openLiteRoomEditor() {
     // The compact stage expands before the engine measures the canvas.
     document.body.classList.add('room-editing');
     mountVoxelScene(mount);
-    enterRoomEditor();
+    enterRoomEditor(station);
     armHomeAgendaClock();
   } catch (error) {
     if (!stillCurrent()) return;
@@ -116,12 +123,20 @@ function releaseLiteRoomScene() {
   document.body.classList.remove('room-editing');
 }
 
-function openRoomEditor() {
+function openRoomEditor(station) {
   if (arrangementDraft || roomEditorClosing) return;
-  if (litePerformanceMode) return openLiteRoomEditor();
-  enterRoomEditor();
+  if (litePerformanceMode) return openLiteRoomEditor(station);
+  if (typeof product !== 'undefined' && product.roomLayoutScope?.()) {
+    const key = layoutKey(), ticket = navigationIntent;
+    return loadRoomLayout().then(loaded => {
+      if (key !== layoutKey() || ticket !== navigationIntent || arrangementDraft || roomEditorClosing) return;
+      if (loaded) enterRoomEditor(station);
+      else toast('未能读取已保存的房间布置，请重试。');
+    });
+  }
+  enterRoomEditor(station);
 }
-function enterRoomEditor() {
+function enterRoomEditor(station) {
   if (!voxelController || $('.voxel-scene-failed')) {
     toast('请先重新加载体素小屋，再进入布置');
     return;
@@ -132,6 +147,7 @@ function enterRoomEditor() {
   if (!side) return;
   arrangementDraft = {
     role: layoutKey(), scene: state.scene,
+    scope: typeof product !== 'undefined' ? product.roomLayoutScope?.() : null,
     layout: voxelController.getLayout(),
     returnFocus: document.activeElement, returnFurniture: document.activeElement?.dataset?.locateFurniture,
   };
@@ -209,6 +225,7 @@ function enterRoomEditor() {
       ? [...themeRoot.querySelectorAll('[data-room-theme]')] : [];
     themeButtons.forEach(button => {
       button.addEventListener('click', () => {
+        if (roomEditorSave) return;
         voxelController.setTheme(button.dataset.roomTheme);
         syncRoomThemeButtons(button.dataset.roomTheme);
         rememberRoomTheme();
@@ -217,6 +234,7 @@ function enterRoomEditor() {
     syncRoomThemeButtons(roomThemeKey(voxelController.getState?.().houseStyle));
 
   voxelController.setEditing(true);
+  if (station) voxelController.selectFurniture(station);
   voxelController.resize();
   canvas.focus({preventScroll: true});
 }
@@ -286,21 +304,73 @@ function nudgeRoomFurniture(direction) {
 }
 
 function finishRoomEditor(save) {
-  if (!arrangementDraft || roomEditorClosing) return;
+  if (!arrangementDraft || roomEditorClosing) return true;
+  if (roomEditorSave) return save ? roomEditorSave : false;
+  if (!save || !voxelController) return closeRoomEditor();
+  const draft = arrangementDraft;
+  const layout = voxelController.getLayout();
+  // A hidden capability and furniture deliberately put away are separate states.
+  for (const entry of directory.filter(item => item.cap && state.modules[item.cap] === 'removed' && item.station)) {
+    if (!layout.items[entry.station]) continue;
+    if (state.roomLayouts[draft.role]?.items?.[entry.station]?.stored) layout.items[entry.station].stored = true;
+    else delete layout.items[entry.station].stored;
+  }
+  if (typeof product !== 'undefined' && product.roomLayoutScope) {
+    if (draft.scope) {
+      const button = $('[data-room-save]');
+      const canvas = $('.room-stage canvas');
+      if (button) button.disabled = true;
+      if (canvas) canvas.inert = true;
+      roomEditorSave = product.request('POST', 'page/room-layout', {scope: draft.scope, layout}).then(result => {
+        if (result?.saved !== true) throw new Error('room layout save was not confirmed');
+        closeRoomEditor(layout);
+        toast('房间布置已保存');
+        return true;
+      }).catch(() => {
+        const message = '房间布置未能保存，请检查连接后重试。';
+        toast(message);
+        return {error: message};
+      }).finally(() => {
+        if (button) button.disabled = false;
+        if (canvas) canvas.inert = false;
+        roomEditorSave = null;
+      });
+      return roomEditorSave;
+    }
+    if (product.hosted()) {
+      const message = '小屋还在连接 AstrBot，请稍后再保存。';
+      if (draft.role === layoutKey() && product.roomLayoutScope()) {
+        draft.scope = product.roomLayoutScope();
+        return finishRoomEditor(true);
+      }
+      toast(message);
+      return {error: message};
+    }
+  }
+  const previous = state.roomLayouts[draft.role];
+  const previousTheme = state.roomHouseStyle;
+  state.roomLayouts[draft.role] = layout;
+  state.roomHouseStyle = layout.houseStyle;
+  if (typeof persist === 'function' && !persist()) {
+    if (previous) state.roomLayouts[draft.role] = previous;
+    else delete state.roomLayouts[draft.role];
+    state.roomHouseStyle = previousTheme;
+    const message = '当前浏览器无法保存房间布置，请在 AstrBot 管理面板打开小屋后重试。';
+    toast(message);
+    return {error: message};
+  }
+  closeRoomEditor(layout);
+  toast('房间布置已保存');
+  return true;
+}
+
+function closeRoomEditor(layout) {
   roomEditorClosing = true;
   const draft = arrangementDraft;
   const editor = $('#roomEditor');
   voxelController?.setEditing(false);
-  if (save && voxelController) {
-    const layout = voxelController.getLayout();
-    // Capability removal is distinct from the user's choice to store furniture.
-    for (const entry of directory.filter(item => item.cap && state.modules[item.cap] === 'removed' && item.station)) {
-      if (!layout.items[entry.station]) continue;
-      if (state.roomLayouts[draft.role]?.items?.[entry.station]?.stored) layout.items[entry.station].stored = true;
-      else delete layout.items[entry.station].stored;
-    }
+  if (layout) {
     state.roomLayouts[draft.role] = layout;
-    state.roomHouseStyle = layout.houseStyle;
   } else {
     restoreRoomTheme(draft.layout?.houseStyle);
     if (!litePerformanceMode) voxelController?.setLayout(draft.layout);
@@ -322,7 +392,6 @@ function finishRoomEditor(save) {
   updateFurnitureDirectory();
   if (draft.returnFocus?.isConnected) draft.returnFocus.focus({preventScroll: true});
   else if (draft.returnFurniture) $(`[data-locate-furniture="${draft.returnFurniture}"]`)?.focus({preventScroll: true});
-  if (save) saved('房间布置已保存');
 
   const restoreSide = () => {
     if (editor && $('#roomEditor') !== editor) return;
@@ -342,10 +411,12 @@ function finishRoomEditor(save) {
   const duration = litePerformanceMode ? 0 : roomEditorExitDuration(editor);
   if (duration > 0) window.setTimeout(restoreSide, duration);
   else restoreSide();
+  return true;
 }
 
 function handleRoomEditorClick(el) {
   if (!arrangementDraft || roomEditorClosing) return false;
+  if (roomEditorSave) return true;
   if (el.hasAttribute('data-room-save')) finishRoomEditor(true);
   else if (el.hasAttribute('data-room-cancel')) finishRoomEditor(false);
   else if (el.dataset.roomHouse) { voxelController.updateHouseStyle(el.dataset.roomHouse); rememberRoomTheme(); }
@@ -362,6 +433,7 @@ function handleRoomEditorClick(el) {
 
 function handleRoomEditorChange(el) {
   if (!arrangementDraft || roomEditorClosing) return false;
+  if (roomEditorSave) return true;
   if (el.hasAttribute('data-room-coordinate')) {
     const key = el.dataset.roomCoordinate, value = Number(el.value);
     if (['x', 'z', 'rotation'].includes(key) && Number.isFinite(value)) voxelController.updateFurniture({[key]: value});
@@ -378,6 +450,10 @@ function handleRoomEditorChange(el) {
 
 function handleRoomEditorKey(event) {
   if (!arrangementDraft || roomEditorClosing) return false;
+  if (roomEditorSave) {
+    event.preventDefault();
+    return true;
+  }
   if (event.key === 'Escape') {
     event.preventDefault();
     finishRoomEditor(false);

@@ -54,8 +54,8 @@ class ImageMaterialsWebAPI:
             (PREFIX + "/daily-outfit/generate", self.generate_daily_outfit_photo, ["POST"], "Generate today's role outfit photo"),
         ]
 
-    def _snapshot(self, *, allowed_query=()):
-        controller = self.controller
+    @staticmethod
+    def _request_username(*, allowed_query=()):
         username = request.username
         if type(username) is not str or not username.strip() or username.startswith("api_key:"):
             raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
@@ -65,6 +65,10 @@ class ImageMaterialsWebAPI:
         if set(query_keys).difference(allowed_query) or (
                 callable(getlist) and any(len(getlist(key)) != 1 for key in query_keys)):
             raise TaskError("image_material_request_invalid", "unexpected query fields")
+        return username
+
+    def _snapshot(self):
+        controller = self.controller
         if controller._terminated:
             raise TaskError("staging_host_terminated", "the plugin has stopped")
         session = controller.session or controller.last_session
@@ -76,7 +80,7 @@ class ImageMaterialsWebAPI:
             raise TaskError("reference_scope_invalid", "select a configured private target and role")
         if session.application.runtime is not runtime:
             raise TaskError("staging_profile_changed", "the selected profile no longer owns this V2 data root")
-        return username, session, runtime, context, controller.now()
+        return session, runtime, context, controller.now()
 
     @staticmethod
     def _authorize_material_access(username, session, runtime, context, at):
@@ -111,8 +115,9 @@ class ImageMaterialsWebAPI:
 
         controller = self.controller
         try:
+            username = self._request_username(allowed_query=query or ())
             async with controller._control_lock:
-                username, session, runtime, context, at = self._snapshot(allowed_query=query or ())
+                session, runtime, context, at = await asyncio.to_thread(self._snapshot)
 
             def execute():
                 operator, ctx, observed_at, manager = self._authorize_material_access(

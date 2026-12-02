@@ -121,8 +121,11 @@ function harness() {
         handlers[type]({type, target: wrap(pill), relatedTarget: wrap(related)});
       },
       fire(type, selector, dataset) {
-        handlers[type]({type, target: {dataset: dataset || {}, value: dataset?.value, checked: dataset?.checked, valueAsNumber: dataset?.valueAsNumber,
-          matches: candidate => candidate === selector, closest: candidate => (candidate === selector ? {dataset} : null)}});
+        const target = {dataset: dataset || {}, value: dataset?.value, checked: dataset?.checked,
+          valueAsNumber: dataset?.valueAsNumber, matches: candidate => candidate === selector,
+          closest: candidate => candidate === selector ? target
+            : candidate === '[data-fallback-chain]' && dataset?.scope ? {dataset: {fallbackChain: dataset.scope}} : null};
+        handlers[type]({type, target});
       },
       click(selector, dataset) { this.fire('click', selector, dataset); },
       input(selector, dataset) { this.fire('input', selector, dataset); },
@@ -162,6 +165,50 @@ test('an invalid explicit migration model endpoint cannot fall back to another r
     assert.equal(h.requests.length, 0);
     assert.match(node.innerHTML, /没有模型配置工作区/);
   }
+});
+
+test('ordered fallback editors save global and task order and skip the inherited primary', async () => {
+  const h = harness(), node = h.root(), data = status();
+  data.providers.push({id: 'third', capabilities: ['text'], max_output_tokens: 8192});
+  data.global_defaults = {provider_id: 'primary', effective_provider_id: 'primary',
+    fallback_provider_ids: ['secondary', 'third'], effective_fallback_provider_ids: ['secondary', 'third'], editable: true};
+  const reflection = data.tasks[1];
+  reflection.fields.fallback = {...reflection.fields.fallback,
+    value: 'secondary\nthird', inherited_value: 'secondary\nthird'};
+  h.page.mount(node);
+  h.requests[0].resolve(data);
+  await flush();
+
+  node.click('[data-model-open]', {modelOpen: 'memory.reflect'});
+  assert.match(node.innerHTML, /primary → secondary → third/);
+  node.change('[data-model-field]', {modelField: 'provider', modelKind: 'memory.reflect', value: 'secondary'});
+  assert.match(node.innerHTML, /secondary → third/);
+  node.click('[data-model-action]', {modelAction: 'save-one', modelKind: 'memory.reflect'});
+  const first = h.requests.find(item => item.method === 'POST');
+  assert.deepEqual({...first.values.changes}, {provider: 'secondary'});
+  first.resolve({replayed: false, task: {...reflection, fields: {...reflection.fields,
+    provider: {...reflection.fields.provider, value: 'secondary'}}}});
+  await flush();
+
+  node.change('[data-fallback-add]', {scope: 'task:memory.reflect', value: 'primary'});
+  node.click('[data-fallback-chain-action]', {scope: 'task:memory.reflect',
+    fallbackChainAction: 'up', fallbackChainIndex: '1'});
+  node.click('[data-model-action]', {modelAction: 'save-one', modelKind: 'memory.reflect'});
+  const second = h.requests.filter(item => item.method === 'POST')[1];
+  assert.equal(second.values.changes.fallback, 'primary\nthird');
+  second.resolve({replayed: false, task: reflection});
+  await flush();
+
+  node.click('[data-fallback-chain-action]', {scope: 'global', fallbackChainAction: 'up', fallbackChainIndex: '1'});
+  node.click('[data-global-default-save]');
+  const global = h.requests.filter(item => item.method === 'POST')[2];
+  assert.equal(global.route, 'model/defaults');
+  assert.deepEqual(Array.from(global.values.fallback_provider_ids), ['third', 'secondary']);
+  global.resolve({saved: true, global_defaults: {...data.global_defaults, fallback_provider_ids: ['third', 'secondary']}});
+  await flush();
+  h.requests.at(-1).resolve(data);
+  await flush();
+  h.page.unmount();
 });
 
 test('registered review, media and authoring tasks have searchable Chinese names in every model view', async () => {
@@ -1543,8 +1590,34 @@ test('the high-price preset writes two keyword-free time rules with a timezone',
   assert.equal(rules[0].provider_id, 'secondary');
   assert.deepEqual(rules.map(rule => [rule.time_window.start, rule.time_window.end]), [['09:00', '12:00'], ['14:00', '18:00']]);
   assert.equal(rules[0].time_window.timezone, 'Asia/Shanghai');
+  assert.ok(rules.every(rule => rule.time_window.workdays_only === true));
   post.resolve({replayed: false, task: editable('conversation.reply', 'primary')});
   await flush();
+});
+
+test('pausing high-price rules keeps their schedules and preserves keyword routes', async () => {
+  const {page, requests, root} = harness();
+  const node = root(), data = status();
+  const timeWindow = {timezone: 'Asia/Shanghai', start: '09:00', end: '12:00', workdays_only: true};
+  const rules = [
+    {id: 'peak', enabled: true, provider_id: 'secondary', time_window: timeWindow},
+    {id: 'keyword', enabled: true, provider_id: 'secondary', keywords: ['日历'], time_window: timeWindow},
+  ];
+  data.tasks[0].fields.replacement_rules = {...data.tasks[0].fields.replacement_rules,
+    value: JSON.stringify(rules), explicit: true, source: 'role'};
+  page.mount(node);
+  requests[0].resolve(data);
+  await flush();
+  node.click('[data-model-sub]', {modelSub: 'pol'});
+  node.click('[data-model-pm]', {modelPm: 'peak'});
+  assert.match(node.innerHTML, /角色默认已启用 1 条纯时段规则/);
+  node.click('[data-peak-pause]');
+  node.click('[data-policy-save]', {policySave: 'conversation.reply'});
+  const post = requests.find(request => request.method === 'POST');
+  assert.deepEqual(JSON.parse(post.values.changes.replacement_rules), [{...rules[0], enabled: false}, rules[1]]);
+  post.resolve({task: data.tasks[0]});
+  await flush();
+  page.unmount();
 });
 
 test('a task whose routes are inherited shows the upstream rule count instead of editing them', async () => {

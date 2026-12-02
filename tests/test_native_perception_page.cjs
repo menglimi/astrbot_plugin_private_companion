@@ -188,6 +188,28 @@ test("calendar controls are grouped on the time page and retain the model save c
   assert.equal("calendar_enabled" in requests[1].body.command.changes, false);
 });
 
+test("model context budgets use the current settings contract", async () => {
+  const {requests, calendar, model, page} = harness();
+  const data = status();
+  Object.assign(data.model.settings, {private_reply_before_turns:24, private_reply_before_chars:3600,
+    private_reply_after_chars:1800, growth_context_limit:8, growth_context_max_chars:10000});
+  requests[0].resolve({status:"ok", data});
+  await flush();
+  assert.match(model.innerHTML, /私聊上下文取量/);
+  assert.match(model.innerHTML, /成长材料字符数/);
+  assert.doesNotMatch(calendar.innerHTML, /私聊上下文取量/);
+
+  model.input("private_reply_before_chars", "600", "number");
+  model.input("growth_context_limit", "3", "number");
+  model.submit();
+  const command = requests[1].body.command;
+  assert.deepEqual({...command.changes}, {private_reply_before_chars:600, growth_context_limit:3});
+  const saved = {...data, model:{...data.model, settings:{...data.model.settings, ...command.changes}}};
+  requests[1].resolve({status:"ok", data:{status:saved}});
+  await flush();
+  page.unmount();
+});
+
 test("the overview subscription publishes display fields without exposing configured coordinates", async () => {
   const {requests, page} = harness();
   let snapshot = null;
