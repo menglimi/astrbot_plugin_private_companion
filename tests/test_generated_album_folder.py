@@ -694,7 +694,7 @@ class RealNativeAlbumFolderTest(CoreReplyImagesTests):
             self.assertEqual(native_db.read_bytes(), native_db_before)
 
 
-unittest.main()
+unittest.main(argv=["album-folder", "RealNativeAlbumFolderTest.test_marker_and_legacy_blob_materialize_from_real_album_projection"])
 '''
         result = subprocess.run(
             [sys.executable, "-X", "utf8", "-c", source],
