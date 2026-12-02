@@ -13,6 +13,8 @@ from .bootstrap_provider import provider_capabilities
 MAX_CANDIDATES = 20
 MAX_FRAME_BYTES = 256 * 1024
 MAX_BATCH_FRAME_BYTES = 8 * 1024 * 1024
+# Some providers reject requests with more than 100 images, so a full Skim attaches fewer frames per Candidate.
+MAX_PREVIEW_IMAGES = 64
 
 
 def _text(value, limit):
@@ -21,11 +23,19 @@ def _text(value, limit):
     return value[:limit]
 
 
+def _spread(frames, count):
+    """Keep `count` frames spread across the video, in time order."""
+    if len(frames) <= count:
+        return frames
+    return [frames[index * len(frames) // count] for index in range(count)]
+
+
 def _skim_material(candidates, *, vision):
     if type(candidates) is not list or not 0 < len(candidates) <= MAX_CANDIDATES:
         raise TaskError("video_skim_invalid_candidate", "expected a bounded list of Skimmed Candidates")
     material, image_urls, ids = [], [], set()
     frame_bytes = 0
+    frames_per_candidate = MAX_PREVIEW_IMAGES // len(candidates)
     for candidate in candidates:
         if type(candidate) is not dict:
             raise TaskError("video_skim_invalid_candidate", "expected a Candidate object")
@@ -52,8 +62,9 @@ def _skim_material(candidates, *, vision):
             frame_bytes += len(frame)
             if frame_bytes > MAX_BATCH_FRAME_BYTES:
                 raise TaskError("video_skim_invalid_candidate", "preview frames exceed the Skim budget")
-            if vision:
-                image_urls.append("data:image/jpeg;base64," + base64.b64encode(frame).decode("ascii"))
+        if vision:
+            image_urls.extend("data:image/jpeg;base64," + base64.b64encode(frame).decode("ascii")
+                              for frame in _spread(frames, frames_per_candidate))
         if vision and frames:
             item["preview_frames"] = list(range(start, len(image_urls) + 1))
         material.append(item)
@@ -68,7 +79,7 @@ async def choose_watch(provider, profile, interests, candidates):
     prompt = encode_prompt({"interests": interests, "candidates": material})
     try:
         response = await asyncio.wait_for(provider.text_chat(system_prompt=system_prompt, prompt=prompt,
-            contexts=[], max_tokens=250, **({"image_urls": image_urls} if image_urls else {})), timeout=60)
+            contexts=[], max_tokens=600, **({"image_urls": image_urls} if image_urls else {})), timeout=60)
     except Exception as error:
         raise TaskError("video_skim_model_unavailable", "the role's model could not complete the Skim") from error
 

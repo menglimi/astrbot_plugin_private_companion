@@ -92,6 +92,25 @@ class VideoBrowseTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("image_urls", sent)
                     self.assertFalse(any(item.get("preview_frames") for item in material))
 
+    async def test_a_full_skim_attaches_a_bounded_spread_of_preview_frames(self):
+        frames = []
+        for shade in range(8):
+            output = BytesIO()
+            Image.new("RGB", (8, 6), (shade * 30, 0, 0)).save(output, format="JPEG")
+            frames.append(output.getvalue())
+        candidates = [{**CANDIDATE, "id": f"BV1xx411c{index:03d}", "frames": frames} for index in range(20)]
+        self.native.provider.provider_config["modalities"] = ["text", "image"]
+        with patch.object(self.native.provider, "text_chat", new_callable=AsyncMock) as chat:
+            chat.return_value = NS(completion_text=json.dumps({"pick": None, "reason": "都不太想看。"}))
+            await self.api.decide_skim(candidates)
+        sent = chat.await_args.kwargs
+        material = json.loads(sent["prompt"])["candidates"]
+        self.assertEqual(len(sent["image_urls"]), 60)
+        self.assertEqual(material[0]["preview_frames"], [1, 2, 3])
+        self.assertEqual(material[-1]["preview_frames"], [58, 59, 60])
+        self.assertEqual(sent["image_urls"][:3], [
+            "data:image/jpeg;base64," + base64.b64encode(frames[index]).decode("ascii") for index in (0, 2, 5)])
+
     async def test_only_one_known_pick_with_a_short_reason_can_start_a_watch(self):
         valid = json.dumps({"pick": CANDIDATE["id"], "reason": "想听雨。"})
         invalid = [
