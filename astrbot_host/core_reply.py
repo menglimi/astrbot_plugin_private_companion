@@ -725,6 +725,7 @@ def prepare_core_reply_event(
     state.pop("_confirmed_reply_texts", None)
     state.pop("_private_reply_history", None)
     state.pop("reply_interrupted", None)
+    state.pop("_core_request_seen", None)
     old_task, old_callback = state.pop("_presence_owner_task", None), state.pop("_presence_task_done", None)
     if old_task is not None and old_callback is not None:
         old_task.remove_done_callback(old_callback)

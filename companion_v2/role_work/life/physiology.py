@@ -33,7 +33,8 @@ STALE_DISABLED_SLEEP_MINUTES = 24 * 60
 def sleep_profile(episodes, *, workload_score, now, sleep_enabled=True):
     """Calculate current role physiology from durable sleep episodes and observations."""
     now = normalize_utc(now, field="sleep observation")
-    episodes = tuple(sorted(episodes, key=lambda item: (item.started_at, item.activity_id)))
+    episodes = sorted((item for item in episodes if item.state is not State.CANCELLED),
+                      key=lambda item: (item.started_at, item.activity_id))
     debt = 0.0
     for activity in episodes:
         if activity.state in (State.ACTIVE, State.PAUSED, State.PLANNED):

@@ -291,6 +291,16 @@ class NativeModelTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
                 decode_response(NS(raw_completion=NS(choices=[NS(finish_reason="stop", message=NS(tool_calls=None))]),
                     completion_text=text, tools_call_ids=[], tools_call_name=[], tools_call_args=[]), wire)
 
+    async def test_proactive_compose_recovers_one_complete_object_surrounded_by_prose(self):
+        wire = ModelWire([], (), {}, {}, output_format="proactive_contact")
+        document = '{"decision":"skip","text":"","decision_confidence":0.9,"skip_reason":"no_natural_opening"}'
+        draft, calls = decode_text_response(f"好的。\n```json\n{document}\n```\n以上是结果。", wire)
+        self.assertEqual(draft.text, document)
+        self.assertEqual(calls, ())
+        for raw in ("好的。", f"{document} {document}", f"[{document}]", '好的。{"text":"","text":"x"}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                decode_text_response(raw, wire)
+
     async def test_responses_api_shape_is_decoded_from_host_parsed_text(self):
         wire = build_wire(await self.envelope())
         # ProviderOpenAIResponses returns an LLMResponse whose raw_completion

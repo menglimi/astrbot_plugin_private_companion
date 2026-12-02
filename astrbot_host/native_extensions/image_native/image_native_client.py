@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+from random import getrandbits
 from typing import Callable
 
 import aiohttp
@@ -70,11 +71,20 @@ class NativeClient:
         check()
         if not isinstance(definitions, dict) or any(node["class_type"] not in definitions for node in plan["workflow"].values()):
             raise PreparationError("workflow_nodes_missing")
-        validate_mapping(plan["workflow"], plan["mapping"], definitions)
-        fields = plan["mapping"]["fields"]
+        mapping = validate_mapping(plan["workflow"], plan["mapping"], definitions)
+        fields = mapping["fields"]
         values = {"positive_prompt": prompt["positive"], **plan["parameters"]}
         if "negative_prompt" in fields:
             values["negative_prompt"] = prompt["negative"]
+        seed_fields = [name for name, field in fields.items()
+                       if field["kind"] == "number" and field["input_name"] in {"seed", "noise_seed"}]
+        if seed_fields:
+            configured = self.config.get("parameters", {})
+            default_seed = configured.get(plan["operation"], {}).get("seed", configured.get("seed"))
+            seed = values.pop("seed", default_seed)
+            for name in seed_fields:
+                if fields[name]["mode"] != "preserve":
+                    values[name] = getrandbits(32) if seed in (None, -1) else seed
         for binding in plan["reference_bindings"]:
             check()
             raw = references[binding["input_id"]]
@@ -93,7 +103,7 @@ class NativeClient:
                 values[binding["slot"]] = "/".join(v for v in (str(uploaded.get("subfolder", "")), uploaded["name"]) if v)
                 record_upload(binding["input_id"])
             check()
-        return fill_workflow(plan["workflow"], plan["mapping"], values)
+        return fill_workflow(plan["workflow"], mapping, values)
 
     async def submit_comfy(self, workflow: dict, output_node: str) -> str:
         from ..image_prompt_capture import write_submission

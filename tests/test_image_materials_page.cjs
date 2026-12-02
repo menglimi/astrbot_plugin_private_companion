@@ -321,6 +321,19 @@ test("空衣柜可以生成穿搭图并预览当天的行程和天气", async ()
   assert.match(fixture.node.innerHTML, /杭州 · 小雨 · 14°C/);
 });
 
+test("已出图但超限的穿搭任务显示本地原因", async () => {
+  const fixture = harness({response: request => {
+    if (request.pathname.endsWith("/album")) return Promise.resolve(ok({items: [], next_cursor: null}));
+    if (request.pathname.endsWith("/daily-outfit/photo")) {
+      return Promise.resolve(ok({...emptyOutfit, state: "failed", code: "host_image_limit"}));
+    }
+    return Promise.resolve(ok(inventory()));
+  }});
+  fixture.page.mount(fixture.node);
+  await tick();
+  assert.match(fixture.node.innerHTML, /生图后端已出图，但图片超出本地接收上限/);
+});
+
 test("相册分页、参考登记、撤回、衣柜和每日穿搭均沿用当前角色路由", async () => {
   const posted = [];
   let albumPage = 0;

@@ -33,6 +33,8 @@ def test_perception_settings_expose_and_bound_all_seven_foreground_context_budge
     expected_limits = {
         "private_reply_before_turns": private_reply_context.BEFORE_TURNS,
         "private_reply_after_turns": private_reply_context.AFTER_TURNS,
+        "private_reply_before_chars": private_reply_context.BEFORE_CHARS,
+        "private_reply_after_chars": private_reply_context.AFTER_CHARS,
         "relationship_context_limit": relationship_context.MAX_MEMORIES,
         "relationship_context_max_chars": relationship_context.MAX_PAYLOAD_CHARS,
         "growth_context_limit": growth_context.MAX_GROWTH_RECORDS,
@@ -105,17 +107,28 @@ def test_private_reply_context_honors_before_after_turn_budgets(monkeypatch):
         for i in range(4)
     ]
 
-    def fake_dialogue(_messages, _ctx, _now, *, start=None, end=None, **_kw):
+    def fake_dialogue(_messages, _ctx, _now, *, start=None, end=None, max_chars, **_kw):
+        called.append(max_chars)
         return later_rows if start is not None else earlier_rows
 
     monkeypatch.setattr(private_reply_context, "dialogue", fake_dialogue)
     result = private_reply_context.capture_private_reply_context(
-        messages, context, native_input, at=NOW, before_turns=2, after_turns=1
+        messages, context, native_input, at=NOW, before_turns=2, after_turns=1,
+        before_chars=300, after_chars=90,
     )
+    assert called == [300, 90]
     assert len(result["before_input"]) == 2
     assert [row["turn_id"] for row in result["before_input"]] == ["t-3", "t-4"]
     assert len(result["after_input"]) == 1
     assert result["after_input"][0]["turn_id"] == "a-3"
+
+    called.clear()
+    before_only = private_reply_context.capture_private_reply_context(
+        messages, context, native_input, at=NOW, before_chars=300, after_chars=0
+    )
+    assert called == [300]
+    assert before_only["after_input"] == []
+    assert before_only["current_inputs"][0]["text"] == native_input.text
 
 
 def test_relationship_growth_self_review_and_open_items_capture_budgets():

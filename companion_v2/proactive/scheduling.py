@@ -16,6 +16,7 @@ from companion_v2.execution.models import QUEUED, TaskContext, TaskError, digest
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.delivery.history import VERSION as HISTORY_VERSION
+from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.life import rest_gate
 
 from .contact_models import ContactIntent
@@ -52,6 +53,8 @@ from .service import CONTACT_KIND
 # honoring explicit ``idle_seconds`` values below this floor.
 POST_REPLY_MIN_COOLDOWN_SECONDS = 60
 NO_FOLLOWUP_PURPOSES = frozenset({None, "screen", "followup", "invitation"})
+LEGACY_CANDIDATE_TABLES = frozenset({"conversation_flows", "conversation_batches"})
+NATIVE_CANDIDATE_TABLES = frozenset({"conversation_native_turns"})
 
 
 ROLE_EVENT_PRODUCERS = {
@@ -114,6 +117,7 @@ class ContactSchedule:
         self._workers, self._cursor, self._native_cursor, self._closed = {}, 0, 0, False
         self._advancing = False
         self._planning = None
+        self._candidate_pages = {}
         self._judges = {}
         self.rhythm = ContactRhythm(contacts.runtime)
         self.events = ActivityContactEvents(contacts, role_life) if role_life is not None else None
@@ -380,7 +384,7 @@ class ContactSchedule:
             opening = max(opening, activity_at + timedelta(seconds=self._post_reply_idle_seconds(preferences)))
         return opening
 
-    def _origin(self, context, batch_id, at):
+    def _origin(self, context, batch_id, at, *, check_foreground=True):
         """Select the origin conversation, moving forward when it was superseded.
 
         An automatic opportunity may be admitted just before a newer completed
@@ -391,7 +395,7 @@ class ContactSchedule:
         """
         from companion_v2.conversation.native_turns import foreground_busy, input_event, latest_input, latest_scope
 
-        if foreground_busy(self.runtime, context):
+        if check_foreground and foreground_busy(self.runtime, context):
             raise TaskError("contact_conversation_changed", "a foreground reply is currently in flight")
         row = self.runtime.read_one("""SELECT f.state AS flow_state, b.* FROM conversation_flows f
             JOIN conversation_batches b ON b.batch_id = f.batch_id WHERE f.route_key = ?
@@ -638,11 +642,19 @@ class ContactSchedule:
             raise TaskError("contact_persona_changed", "the bound role's persona changed after selection")
         return binding[1], binding[2]
 
-    def _plan_role_event(self, context, at):
-        if self.contacts.proactive_denied(context, at=at):
+    def _planning_preferences(self, context, at, cache):
+        if cache is None:
+            return self.contacts.preferences.read(context, observed_at=at)
+        if context not in cache:
+            cache[context] = self.contacts.preferences.read(context, observed_at=at)
+        return cache[context]
+
+    def _plan_role_event(self, context, at, *, preference_cache=None):
+        result = self._planning_preferences(context, at, preference_cache)
+        if result.failure is not None and result.failure.code in REVOCABLE_ABSENCE_CODES:
             return None
         instruction, _ = self.bound_role(context, at)
-        preferences = require(self.contacts.preferences.read(context, observed_at=at))
+        preferences = require(result)
         if preferences.kill_switch_reason():
             return None
         sleep = from_health_source(self.health_source, at)
@@ -685,15 +697,17 @@ class ContactSchedule:
                 break
         return None
 
-    def _plan(self, row, at):
-        context = TaskContext.restore(json.loads(row["context_json"]))
+    def _plan(self, row, at, *, context=None, preference_cache=None):
+        if context is None:
+            context = TaskContext.restore(json.loads(row["context_json"]))
         # 主动权限：操作员收回 proactive.contact 之后，这一轮直接不做。
         # 刻意**不写任何状态**——写进 proactive_contacts 会被判成"已退休"，
         # 等于把这个人永久封死；这里只是这一轮不联系，下一轮重新评估。
-        if self.contacts.proactive_denied(context, at=at):
+        result = self._planning_preferences(context, at, preference_cache)
+        if result.failure is not None and result.failure.code in REVOCABLE_ABSENCE_CODES:
             self._note_window(context, row, at, "permission", "skipped", "proactive_permission_denied")
             return None
-        preferences = require(self.contacts.preferences.read(context, observed_at=at))
+        preferences = require(result)
         self.contacts._adopt(context, preferences)
         automatic_reason = preferences.automatic_reason()
         if automatic_reason:
@@ -712,7 +726,7 @@ class ContactSchedule:
         if foreground_busy(self.runtime, context):
             self._note_window(context, row, at, "conversation", "skipped", "foreground_reply_in_flight")
             return None
-        origin, batch, event = self._origin(context, row["batch_id"], at)
+        origin, batch, event = self._origin(context, row["batch_id"], at, check_foreground=False)
         first = self._first_opening(context, preferences, event, batch, at)
         if first is None or at < first:
             self._note_window(context, row, at, "rhythm", "skipped", "idle_period_not_elapsed", next_at=first)
@@ -1786,7 +1800,7 @@ class ContactSchedule:
                 discard_reason = "owner_expired" if failure == "judge_expired" else "owner_unavailable"
                 self.tasks.discard_queued(task_id, reason=discard_reason, code=failure)
 
-    def _peek(self, row, at):
+    def _peek(self, row, at, *, context=None, preference_cache=None):
         """Schedule one autonomous Screen peek for this window, if one is due.
 
         A peek is its own supervised device call, so nothing here waits for the
@@ -1797,10 +1811,11 @@ class ContactSchedule:
         if service is None:
             return False
         try:
-            context = TaskContext.restore(json.loads(row["context_json"]))
+            if context is None:
+                context = TaskContext.restore(json.loads(row["context_json"]))
             if not service.ready(context, at):
                 return False
-            preferences = require(self.contacts.preferences.read(context, observed_at=at))
+            preferences = require(self._planning_preferences(context, at, preference_cache))
             if preferences.kill_switch_reason():
                 return False
             decision = self.screen_events.peek_due(context, preferences, at)
@@ -1854,6 +1869,17 @@ class ContactSchedule:
                     AND open_t.generation_state IN ('prepared', 'running'))
             ORDER BY n.rowid ASC LIMIT 16""", (native_cursor,))
 
+    def _candidate_page(self, tables, cursor, read):
+        epochs = self.runtime.table_write_epoch_snapshot((tables,))
+        key = (epochs, cursor)
+        cached = self._candidate_pages.get(tables)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        page = read(cursor)
+        if epochs == self.runtime.table_write_epoch_snapshot((tables,)):
+            self._candidate_pages[tables] = (key, page)
+        return page
+
     def _reap_completed_workers(self):
         for key, worker in tuple(self._workers.items()):
             if worker.done():
@@ -1866,11 +1892,11 @@ class ContactSchedule:
                     worker.result()
                 del self._judges[key]
 
-    def _read_maintenance_preferences(self, contexts):
+    def _read_maintenance_preferences(self, contexts, at):
         ready = []
         for context in contexts:
             try:
-                preferences = self.contacts.preferences.read(context, observed_at=self.tasks.now())
+                preferences = self.contacts.preferences.read(context, observed_at=at)
                 if preferences.is_success:
                     ready.append((context, preferences.unwrap()))
             except (TaskError, ValueError, TypeError, AttributeError):
@@ -1888,10 +1914,11 @@ class ContactSchedule:
                 # A source status must never take down the contact coordinator.
                 pass
 
-    def _finish_tick_candidates(self, now, active_workers, active_judges, cursor, native_cursor):
-        held = self.runtime.read_one(
-            "SELECT COUNT(*) FROM execution_attempts WHERE lane = 'background' AND slot_held = 1", (),
-        )[0]
+    def _finish_tick_candidates(self, now, active_workers, active_judges, cursor, native_cursor, *, held=None):
+        if held is None:
+            held = self.runtime.read_one(
+                "SELECT COUNT(*) FROM execution_attempts WHERE lane = 'background' AND slot_held = 1", (),
+            )[0]
         available = self.tasks.limits.background_slots - held - active_workers - active_judges
         if available <= 0:
             self._note_coordinator(self.tasks.now(), "blocked", "background_capacity_exhausted")
@@ -1919,8 +1946,8 @@ class ContactSchedule:
                 self._note_coordinator(self.tasks.now(), "blocked", "task_storage_full")
                 return None
         from companion_v2.conversation.native_turns import project
-        legacy_rows = self._legacy_rows(cursor)
-        native_rows = self._native_rows(native_cursor)
+        legacy_rows = self._candidate_page(LEGACY_CANDIDATE_TABLES, cursor, self._legacy_rows)
+        native_rows = self._candidate_page(NATIVE_CANDIDATE_TABLES, native_cursor, self._native_rows)
         bindings = tuple(binding[0] for binding in self.role_bindings().copy().values()
                          if binding[0].scope.kind is ScopeKind.PRIVATE)
         start = self._role_cursor % len(bindings) if bindings else 0
@@ -1935,7 +1962,7 @@ class ContactSchedule:
         if self._closed:
             return ("ready", None, ())
         now = self.tasks.now()
-        source_prefs = self._read_maintenance_preferences(maintenance_contexts)
+        source_prefs = self._read_maintenance_preferences(maintenance_contexts, now)
         require(self.tasks.check_generation())
         if CONTACT_KIND not in self.contacts.gateway.router.profiles:
             self._note_coordinator(self.tasks.now(), "blocked", "contact_model_unregistered")
@@ -1949,7 +1976,8 @@ class ContactSchedule:
         )
         if pending_judges:
             return ("judges", now, pending_judges, source_prefs)
-        return ("ready", self._finish_tick_candidates(now, active_workers, active_judges, cursor, native_cursor), source_prefs)
+        return ("ready", self._finish_tick_candidates(
+            now, active_workers, active_judges, cursor, native_cursor, held=held), source_prefs)
 
     def _begin_tick(self):
         """Read the tick's bounded input set; no candidate source is evaluated here."""
@@ -1973,17 +2001,17 @@ class ContactSchedule:
             )
         return phase[1]
 
-    def _plan_one(self, row, now):
+    def _plan_one(self, row, now, preference_cache=None):
         """Evaluate one candidate off the write transaction."""
         if self._closed or row["origin_key"] in self._workers:
             return None
+        context = TaskContext.restore(json.loads(row["context_json"]))
         if isinstance(row, dict) and row.get("role_event_only"):
-            return self._plan_role_event(TaskContext.restore(json.loads(row["context_json"])), now)
-        if self._peek(row, now):
-            context = TaskContext.restore(json.loads(row["context_json"]))
+            return self._plan_role_event(context, now, preference_cache=preference_cache)
+        if self._peek(row, now, context=context, preference_cache=preference_cache):
             self._note_window(context, row, now, "sources", "pending", "screen_observation_pending")
             return None
-        return self._plan(row, now)
+        return self._plan(row, now, context=context, preference_cache=preference_cache)
 
     def _note_plan_error(self, row, now, error):
         context = TaskContext.restore(json.loads(row["context_json"]))
@@ -2074,6 +2102,7 @@ class ContactSchedule:
             return
         now, rows, available, legacy_count, native_count = prepared
         exhausted = True
+        preference_cache = {}
         for row in rows:
             if self._closed or available <= 0:
                 exhausted = False
@@ -2082,7 +2111,7 @@ class ContactSchedule:
             if not self._row_available(row, now):
                 continue
             try:
-                plan = self._plan_one(row, now)
+                plan = self._plan_one(row, now, preference_cache)
             except TaskError as error:
                 self._note_plan_error(row, now, error)
                 continue
@@ -2133,6 +2162,7 @@ class ContactSchedule:
                 return
             now, rows, available, legacy_count, native_count = prepared
             exhausted = True
+            preference_cache = {context: Outcome.success(prefs) for context, prefs in phase[-1]}
             for row in rows:
                 if self._closed or available <= 0:
                     exhausted = False
@@ -2140,7 +2170,7 @@ class ContactSchedule:
                 self._row_cursor(row)
                 if not self._row_available(row, now):
                     continue
-                planning = asyncio.create_task(asyncio.to_thread(self._plan_one, row, now))
+                planning = asyncio.create_task(asyncio.to_thread(self._plan_one, row, now, preference_cache))
                 self._planning = planning
                 try:
                     plan = await asyncio.shield(planning)

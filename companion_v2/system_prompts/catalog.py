@@ -165,6 +165,12 @@ ENTRIES = (
         can_disable=True,
     ),
     SystemPromptEntry(
+        "reply_cycle", "聊天中的周期阶段表达", "普通聊天",
+        "只影响私聊中如何参考本轮周期阶段。默认附带当前阶段的内置建议，自定义或关闭时省去该建议。",
+        "角色填写的阶段偏好、当下感受和周期时间线照常提供。自定义说明也可以让角色按自己的阶段偏好表达。",
+        background.REPLY_CYCLE_GUIDANCE, can_disable=True,
+    ),
+    SystemPromptEntry(
         "contact_compose", "单阶段主动联系", "主动联系",
         "管理开场、时机、关系距离和表达方式，适用于一次调用完成的主动联系。",
         "精简后，请保留角色所需的时间与交流风格说明。",

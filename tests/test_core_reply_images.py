@@ -279,8 +279,11 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         result = await self.call(event, request, "image.generate", {"prompt": "selfie，在书桌边穿着家居服"}, "selfie")
         self.result(result, "red")
         invocation = self.image_backend.calls[0][0]
-        self.assertEqual(invocation.envelope["image_prompt"], {
-            "positive": "角色一致性\nanime illustration\nselfie，在书桌边穿着家居服", "negative": "错误人物"})
+        prompt = invocation.envelope["image_prompt"]
+        text, _, scene = prompt["positive"].partition("\n\n")
+        self.assertEqual(text, "角色一致性\nanime illustration\nselfie，在书桌边穿着家居服")
+        self.assertIn("当前拍摄时段", scene)
+        self.assertEqual(prompt["negative"], "错误人物")
         self.assert_no_reply_work(event)
 
     async def test_generate_then_edit_saved_artifact_returns_native_mcp_original_without_independent_send(self):
@@ -658,8 +661,11 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         received = await self.call(event, request, "image.edit", arguments, "empty-artifact")
         self.result(received, "blue")
         invocation, references = self.image_backend.calls[0]
-        self.assertEqual(invocation.envelope["arguments"], arguments)
-        self.assertEqual(invocation.envelope["arguments_hash"], digest(arguments))
+        submitted = invocation.envelope["arguments"]
+        prompt, _, scene = submitted["prompt"].partition("\n\n")
+        self.assertEqual({**submitted, "prompt": prompt}, arguments)
+        self.assertIn("当前拍摄时段", scene)
+        self.assertEqual(invocation.envelope["arguments_hash"], digest(submitted))
         self.assertEqual(len(references), 1)
         self.assertEqual((references[0].role, references[0].data), ("identity", payload))
         self.assert_no_reply_work(event)

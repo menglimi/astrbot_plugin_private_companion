@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from datetime import datetime
 from enum import Enum
+from functools import cached_property
 import hashlib
 import json
 import math
@@ -112,7 +113,7 @@ class TaskContext:
     def scope(self) -> ScopeRef:
         return self.audience.scope
 
-    @property
+    @cached_property
     def key(self) -> str:
         return digest({"principal": asdict(self.actor.principal), "subject": asdict(self.actor.subject),
                        "binding": [self.actor.binding_id, self.actor.binding_revision],

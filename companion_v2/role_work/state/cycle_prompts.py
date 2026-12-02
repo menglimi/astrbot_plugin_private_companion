@@ -1,6 +1,6 @@
 """Persona guidance selected for the material actually available in this conversation."""
 
-from companion_v2.system_prompts.background_rules import STATE_CYCLE_GUIDANCE
+from companion_v2.system_prompts.background_rules import REPLY_CYCLE_GUIDANCE, STATE_CYCLE_GUIDANCE
 
 
 PHASE_HINTS = {
@@ -54,12 +54,16 @@ def maintenance_instruction(timeline, *, enabled, guidance=None):
                                         "" if hint else "当前阶段未知，不自行补日期。") if item)
 
 
-def reply_instruction(simulation):
+def reply_instruction(simulation, *, guidance=None):
     timeline = simulation.get("cycle_timeline")
     if timeline:
         if timeline["applicability"] != "applicable":
             return ""
-        return (INSTRUCTION + PHASE_HINTS.get(timeline.get("phase"), "当前阶段未知，不自行补日期。")
+        phase = timeline.get("phase")
+        if guidance is None:
+            guidance = REPLY_CYCLE_GUIDANCE + PHASE_HINTS.get(phase, "")
+        return (INSTRUCTION + guidance
+                + ("当前阶段未知，不自行补日期。" if phase not in PHASE_HINTS else "")
                 + (VARIATION if timeline.get("variation_enabled") else ""))
     if simulation.get("values", {}).get("cycle"):
         return INSTRUCTION + "旧感受仅是历史描述，缺少结构化时间线时不要猜当前阶段。"

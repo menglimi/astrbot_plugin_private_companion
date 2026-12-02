@@ -15,6 +15,8 @@ cryptography>=42
 # already prefers ``lunardate`` and can also fall back to a manually installed
 # ``lunarcalendar``.
 lunardate>=0.2
+# Mainland China public holidays and weekend makeup days for date context and model routing.
+chinesecalendar>=1.12.1,<2
 # Bounded execution for administrator-configured presentation cleanup patterns.
 regex>=2024.11.6
 # Attachment text extraction (astrbot_host/files/parsing.py). These are imported

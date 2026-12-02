@@ -144,6 +144,10 @@ window.CompanionModelsPage = (() => {
     return other.length ? [...known, ["其他任务", other]] : known;
   };
   const snapshot = s => s?.status?.tasks || [];
+  const fallbackList = value => [...new Set((Array.isArray(value) ? value : String(value || "").split("\n")).filter(Boolean))];
+  const fallbackText = value => fallbackList(value).join("\n");
+  const routeBackups = (value, primary) => fallbackList(value).filter(id => id !== primary);
+  const supportsFallbackChain = s => Array.isArray(s.status?.global_defaults?.fallback_provider_ids);
   const coreReply = task => task?.execution_path === "astrbot_core";
   const taskFields = task => coreReply(task) ? ["prompt", "replacement_rules"] : fields;
   /* A cleared field still has a row saved on this layer, so it counts as
@@ -251,7 +255,7 @@ window.CompanionModelsPage = (() => {
      providers this task can be sent to. Replacement-rule targets count too,
      because routing may pick one of them for the same task. */
   const limitProviders = (s, task, draft) => [...new Set([
-      effective(task, draft, "provider"), effective(task, draft, "fallback"),
+      effective(task, draft, "provider"), ...fallbackList(effective(task, draft, "fallback")),
       ...ruleOf(s, task.kind).map(rule => String(rule.provider_id || ""))])]
     .filter(Boolean)
     .map(id => s.status.providers.find(provider => provider.id === id) || null);
@@ -326,7 +330,7 @@ window.CompanionModelsPage = (() => {
   const shown = (s, task) => { const info = taskName(task.kind), draft = s.drafts.get(task.kind);
     const custom = draft ? taskFields(task).some(name => !draft.inherited[name]) : taskFields(task).some(name => ownsField(task, name));
     const fb = rowFallback(task, draft);
-    return (!s.providerFilter || s.providerFilter === providerFor(task, draft) || s.providerFilter === fb)
+    return (!s.providerFilter || s.providerFilter === providerFor(task, draft) || fallbackList(fb).includes(s.providerFilter))
       && (!s.lane || s.lane === "all" || s.lane === task.lane)
       && (!s.custom
         || (s.custom === "custom" && custom)
@@ -390,7 +394,8 @@ window.CompanionModelsPage = (() => {
     // the host's model_fallback_duplicate guard; normalize it to "no fallback".
     const primary = draft.inherited.provider ? task.fields.provider.inherited_value : draft.values.provider;
     const fallback = draft.inherited.fallback ? task.fields.fallback.inherited_value : draft.values.fallback;
-    if (!draft.inherited.fallback && fallback && fallback === primary) changes.fallback = "";
+    if (!draft.inherited.fallback && fallbackList(fallback).includes(primary))
+      changes.fallback = routeBackups(fallback, primary).join("\n");
     return { changes, reset }; }
   const dirty = (task, draft) => { const p = patchFor(task, draft); return Object.keys(p.changes).length > 0 || p.reset.length > 0; };
   const sameField = (a, b) => JSON.stringify([a?.value, !!a?.explicit, a?.inherited_value, a?.source, a?.inherited_source])
@@ -471,9 +476,10 @@ window.CompanionModelsPage = (() => {
     if (raw && typeof raw === "object") {
       return {
         provider_id: String(raw.provider_id || ""),
-        fallback_provider_id: String(raw.fallback_provider_id || ""),
+        fallback_provider_id: fallbackText(raw.fallback_provider_ids ?? raw.fallback_provider_id),
         effective_provider_id: String(raw.effective_provider_id || raw.provider_id || ""),
-        effective_fallback_provider_id: String(raw.effective_fallback_provider_id || raw.fallback_provider_id || ""),
+        effective_fallback_provider_id: fallbackText(raw.effective_fallback_provider_ids
+          ?? (raw.effective_fallback_provider_id || raw.fallback_provider_id)),
         editable: raw.editable === true,
       };
     }
@@ -518,7 +524,9 @@ window.CompanionModelsPage = (() => {
     if (Object.hasOwn(p.changes, "refusal_terms") && (typeof p.changes.refusal_terms !== "string" || p.changes.refusal_terms.length > 4096)) return false;
     if (coreReply(task)) return Object.keys(p.changes).concat(p.reset).every(name => name === "prompt" || name === "replacement_rules");
     const primary = projected(task, p, "provider"), fallback = projected(task, p, "fallback"), limit = projected(task, p, "max_output_tokens");
-    const picked = [primary, ...(fallback ? [fallback] : [])], providers = picked.map(id => state.status.providers.find(provider => provider.id === id));
+    const backups = fallbackList(fallback);
+    const picked = [primary, ...routeBackups(backups, primary)];
+    const providers = picked.map(id => state.status.providers.find(provider => provider.id === id));
     const fallbackExplicit = Object.hasOwn(p.changes, "fallback")
       || (!p.reset.includes("fallback")
         && (task.fields.fallback.explicit || task.fields.fallback.replaced));
@@ -528,7 +536,7 @@ window.CompanionModelsPage = (() => {
     const limitDefault = !Object.hasOwn(p.changes, "max_output_tokens")
       && (p.reset.includes("max_output_tokens") || !task.fields.max_output_tokens.explicit)
       && limitIsDefault(task);
-    return (!fallbackExplicit || !fallback || fallback !== primary)
+    return (!fallbackExplicit || !backups.includes(primary))
       && providers.every(provider => providerSupportsTask(task, provider))
       && (limitDefault || limit <= limitFor(state, task, draft)); }
   /* ---------- functional markup (design alignment: MODEL_CONFIG_UI_UX_DESIGN_20260926) ---------- */
@@ -562,6 +570,68 @@ window.CompanionModelsPage = (() => {
       <button type="button" class="button small" data-model-action="refresh" ${s.loading || s.busy ? "disabled" : ""}>刷新配置</button></div>`; }
   function notice(s) { const text = s.notice || (s.loading ? "正在读取任务配置…" : "点击任意任务行即可在右侧抽屉精调；改动保存后在下一次任务生效。");
     return `<div class="model-notice ${s.bad ? "error" : ""}" role="status" aria-live="polite">${esc(text)}</div>`; }
+  function fallbackEditor({scope, value, providers, primary, disabled, id = ""}) {
+    const current = routeBackups(value, primary);
+    const choices = providers.filter(provider => provider.id !== primary && !current.includes(provider.id));
+    const button = (action, index, label, shown, blocked = false) =>
+      `<button type="button" class="button small" data-fallback-chain-action="${action}" data-fallback-chain-index="${index}" aria-label="${esc(label)}" title="${esc(label)}" ${disabled || blocked ? "disabled" : ""}>${shown}</button>`;
+    return `<div class="model-fallback-chain" data-fallback-chain="${esc(scope)}">
+      ${current.length ? `<ol>${current.map((providerId, index) => {
+        const provider = providers.find(item => item.id === providerId);
+        const name = provider ? providerLabel(provider) : `${providerId} · 当前不可用`;
+        return `<li><span>${esc(name)}</span><span class="model-fallback-actions">
+          ${button("up", index, `提高 ${name} 的优先级`, "↑", index === 0)}
+          ${button("down", index, `降低 ${name} 的优先级`, "↓", index === current.length - 1)}
+          ${button("remove", index, `移除 ${name}`, "移除")}
+        </span></li>`; }).join("")}</ol>` : ""}
+      <div class="model-fallback-add"><select ${id ? `id="${esc(id)}"` : ""} data-fallback-add aria-label="添加备用模型" ${disabled || current.length >= 8 || !choices.length ? "disabled" : ""}>
+        <option value="">${current.length >= 8 ? "已添加 8 个备用模型" : "添加备用模型…"}</option>
+        ${choices.map(provider => `<option value="${esc(provider.id)}">${esc(providerLabel(provider))}</option>`).join("")}
+      </select>${current.length ? button("clear", -1, "清空备用模型", "清空") : ""}</div>
+    </div>`;
+  }
+  function fallbackChainInput(s, target, action, value) {
+    const container = target.closest("[data-fallback-chain]");
+    if (!container || s.busy || s.loading || s.denied) return;
+    const scope = container.dataset.fallbackChain, global = scope === "global";
+    const kind = global ? "" : scope.slice(scope.indexOf(":") + 1);
+    const task = kind ? taskOf(s, kind) : null, draft = task && s.drafts.get(kind);
+    if (global ? s.globalBusy || !s.globalDraft : !draft || draft.pending) return;
+    const primary = global ? s.globalDraft.provider_id : providerFor(task, draft);
+    const current = routeBackups(global ? s.globalDraft.fallback_provider_id : effective(task, draft, "fallback"), primary);
+    let focusIndex = Number(value);
+    if (action === "add") {
+      if (!value || value === primary || current.includes(value) || current.length >= 8) return;
+      current.push(value);
+    } else if (action === "clear") {
+      current.length = 0;
+    } else if (focusIndex >= 0 && focusIndex < current.length) {
+      if (action === "remove") current.splice(focusIndex, 1);
+      else {
+        const next = focusIndex + (action === "up" ? -1 : 1);
+        if (next < 0 || next >= current.length) return;
+        [current[focusIndex], current[next]] = [current[next], current[focusIndex]];
+        focusIndex = next;
+      }
+    } else return;
+    const encoded = current.join("\n");
+    if (global) {
+      s.globalDraft.fallback_provider_id = encoded;
+      s.globalNotice = ""; s.globalBad = false;
+    } else {
+      draft.values.fallback = encoded;
+      draft.inherited.fallback = false;
+      draft.chosen.fallback = true;
+      draft.touched = true;
+      const adjusted = fitLimit(s, task, draft);
+      if (adjusted) { s.notice = limitNotice(task, draft, adjusted); s.bad = false; }
+    }
+    render();
+    const next = root.querySelector(`[data-fallback-chain="${scope}"]`);
+    const ordered = next?.querySelector(`[data-fallback-chain-action="${action}"][data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+    const alternative = next?.querySelector(`[data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+    (ordered || alternative || next?.querySelector("[data-fallback-add]"))?.focus();
+  }
   function globalDefaultsCard(s) {
     if (!s.status) return "";
     const g = globalDefaultsInfo(s);
@@ -569,8 +639,9 @@ window.CompanionModelsPage = (() => {
     const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
     const dirtyGlobal = globalDefaultsDirty(s);
     const effPrimary = draft.provider_id || g.effective_provider_id;
-    const hardCollide = !!draft.provider_id && draft.fallback_provider_id === draft.provider_id;
-    const softCollide = !draft.provider_id && !!effPrimary && draft.fallback_provider_id === effPrimary;
+    const chain = supportsFallbackChain(s);
+    const hardCollide = !chain && !!draft.provider_id && draft.fallback_provider_id === draft.provider_id;
+    const softCollide = !draft.provider_id && !!effPrimary && fallbackList(draft.fallback_provider_id).includes(effPrimary);
     const locked = s.globalBusy || s.loading || s.denied;
     const providerOpt = (selectedId, emptyLabel) => [
       `<option value="" ${!selectedId ? "selected" : ""}>${esc(emptyLabel)}</option>`,
@@ -600,17 +671,23 @@ window.CompanionModelsPage = (() => {
       ${g.editable ? `<div class="model-global-grid">
         <label class="model-fd"><span class="model-cap">全局主模型提供方 <em>留空则自动跟随 AstrBot 当前对话模型</em></span>
           <span class="model-msel"><i style="background:${pillColor(effPrimary)}"></i><select data-global-default-field="provider_id" aria-label="全局主模型提供方" ${locked ? "disabled" : ""}>${providerOpt(draft.provider_id, g.effective_provider_id ? `自动跟随 AstrBot 当前模型（当前：${g.effective_provider_id}）` : "自动跟随 AstrBot 当前对话模型")}</select></span></label>
-        <label class="model-fd"><span class="model-cap">全局备用模型提供方 <em>主模型失败、超时或拒答时的兜底链路</em></span>
-          <span class="model-msel"><i style="background:${pillColor(draft.fallback_provider_id)}"></i><select data-global-default-field="fallback_provider_id" aria-label="全局备用模型提供方" ${locked ? "disabled" : ""}>${providerOpt(draft.fallback_provider_id, "不使用全局备用模型")}</select></span></label>
+        ${chain ? `<div class="model-fd"><label class="model-cap" for="global-fallback-add">全局备用模型 <em>按从上到下的顺序尝试</em></label>
+          ${fallbackEditor({scope:"global", value:draft.fallback_provider_id, providers, primary:draft.provider_id, disabled:locked, id:"global-fallback-add"})}</div>`
+          : `<label class="model-fd"><span class="model-cap">全局备用模型提供方</span>
+          <span class="model-msel"><i style="background:${pillColor(draft.fallback_provider_id)}"></i><select data-global-default-field="fallback_provider_id" aria-label="全局备用模型提供方" ${locked ? "disabled" : ""}>${providerOpt(draft.fallback_provider_id, "不使用全局备用模型")}</select></span></label>`}
       </div>` : `<div class="model-global-readonly">
         <span class="model-global-ro-item"><i>主模型</i>${providerPill(g.effective_provider_id, "跟随 AstrBot 当前模型", s.hoverProvider)}</span>
         <span class="model-rrow-arrow" aria-hidden="true">→</span>
-        <span class="model-global-ro-item"><i>备用模型</i>${providerPill(g.effective_fallback_provider_id, "无全局备用", s.hoverProvider)}</span>
+        <span class="model-global-ro-item"><i>备用模型</i>${fallbackPills(g.effective_fallback_provider_id, g.effective_provider_id, "无全局备用", s.hoverProvider)}</span>
       </div>`}
       ${hardCollide ? '<div class="model-alert" role="alert">全局备用模型不能与全局主模型相同，请更换备用模型或选择「不使用全局备用模型」。</div>' : ""}
       ${softCollide ? '<div class="model-alert" role="alert">所选全局备用模型与当前生效的主模型相同，建议选择其他模型作为备用。</div>' : ""}
       ${s.globalNotice ? `<div class="model-notice ${s.globalBad ? "error" : ""}" role="status">${esc(s.globalNotice)}</div>` : ""}
     </section>`;
+  }
+  function fallbackPills(value, primary, empty, hover) {
+    const ids = routeBackups(value, primary);
+    return (ids.length ? ids : [""]).map(id => providerPill(id, empty, hover)).join('<span class="model-rrow-arrow" aria-hidden="true">→</span>');
   }
   function toolbar(s) {
     const srcItems = [["all", "全部"], ["custom", "单独设置"], ["inherited", "跟随上级"], ["nofb", "仅无备用"]];
@@ -767,7 +844,8 @@ window.CompanionModelsPage = (() => {
       </button>
       <div class="model-rrow-route">${isCore
         ? '<span class="model-tag g">AstrBot 核心</span><span class="model-rrow-core-note">当前会话模型 · 附加提示与策略</span>'
-        : `${providerPill(main, "未设置", s.hoverProvider)}<span class="model-rrow-fb"><span class="model-rrow-arrow" aria-hidden="true">→</span>${providerPill(fb, "无回退", s.hoverProvider)}</span>`}</div>
+        : `${providerPill(main, "未设置", s.hoverProvider)}<span class="model-rrow-fb"><span class="model-rrow-arrow" aria-hidden="true">→</span>${supportsFallbackChain(s)
+          ? fallbackPills(fb, main, "无回退", s.hoverProvider) : providerPill(fb, "无回退", s.hoverProvider)}</span>`}</div>
       <div class="model-diff-chips">${chips.join("")}</div>
       <button type="button" class="model-rrow-edit" data-model-open="${esc(task.kind)}" aria-label="精调 ${esc(info.label)}">精调 ›</button>
     </li>`;
@@ -915,10 +993,11 @@ window.CompanionModelsPage = (() => {
               <div class="model-insp-sec-h"><b>核心路由</b><span class="model-state ${draft.pending ? "warn" : ""}">${esc(draft.pending ? "待核对原保存" : adoption(task.application_state))}</span></div>
               <div class="model-fd">${fieldHeader("主模型提供方", `跟随上级时为 ${parentRoute(task.fields.provider)}`, draft.inherited.provider, "provider", task.kind, fieldLocked)}
                 <span class="model-msel"><i style="background:${pillColor(main)}"></i><select id="${esc(fieldDomId(task.kind, "provider"))}" data-model-field="provider" data-model-kind="${esc(task.kind)}" aria-label="${esc(info.label)} 主模型提供方" ${fieldLocked ? "disabled" : ""}>${providerOptions(s, task, draft, "provider")}</select></span></div>
-              <div class="model-fd">${fieldHeader("备用模型提供方", "主模型失败、超时或拒答时尝试一次", draft.inherited.fallback, "fallback", task.kind, fieldLocked)}
-                <span class="model-msel"><i style="background:${pillColor(fallback)}"></i><select id="${esc(fieldDomId(task.kind, "fallback"))}" data-model-field="fallback" data-model-kind="${esc(task.kind)}" aria-label="${esc(info.label)} 备用模型提供方" ${fieldLocked ? "disabled" : ""}>${providerOptions(s, task, draft, "fallback")}</select></span></div>
+              <div class="model-fd">${fieldHeader("备用模型提供方", "主模型需要切换时按顺序尝试", draft.inherited.fallback, "fallback", task.kind, fieldLocked)}
+                ${supportsFallbackChain(s) ? fallbackEditor({scope:"task:" + task.kind, value:fallback, providers:available(s, task), primary:main, disabled:fieldLocked, id:fieldDomId(task.kind, "fallback")})
+                : `<span class="model-msel"><i style="background:${pillColor(fallback)}"></i><select id="${esc(fieldDomId(task.kind, "fallback"))}" data-model-field="fallback" data-model-kind="${esc(task.kind)}" aria-label="${esc(info.label)} 备用模型提供方" ${fieldLocked ? "disabled" : ""}>${providerOptions(s, task, draft, "fallback")}</select></span>`}</div>
               <div class="model-insp-probe">
-                <div class="model-insp-route-preview"><span class="model-mono">${esc(main || "未设置")}${fallback ? " → " + esc(fallback) : ""}</span></div>
+                <div class="model-insp-route-preview"><span class="model-mono">${esc([main || "未设置", ...routeBackups(fallback, main)].join(" → "))}</span></div>
                 <span class="model-res">${result ? `<span class="model-resk ${result.status === "ok" ? "ok" : "bad"}">${result.status === "ok" ? "✓" : "！"}</span>${esc(probeLabel(result))}` : testing ? '<span class="model-sp"></span>测试中' : ""}</span>
                 <button type="button" class="button small" data-provider-test="${esc(main)}" ${!main || testing ? "disabled" : ""}>测试连接</button>
               </div>
@@ -1116,7 +1195,7 @@ window.CompanionModelsPage = (() => {
     const g = globalDefaultsInfo(s);
     if (!g.editable || s.globalBusy || s.loading || s.denied || !globalDefaultsDirty(s)) return;
     const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
-    if (draft.provider_id && draft.fallback_provider_id === draft.provider_id) {
+    if (!supportsFallbackChain(s) && draft.provider_id && draft.fallback_provider_id === draft.provider_id) {
       s.globalBad = true;
       s.globalNotice = "全局备用模型不能与全局主模型相同，请更换备用模型或清空。";
       render();
@@ -1127,7 +1206,9 @@ window.CompanionModelsPage = (() => {
     try {
       const result = await api("POST", taskPath + "/defaults", {
         provider_id: draft.provider_id,
-        fallback_provider_id: draft.fallback_provider_id,
+        ...(supportsFallbackChain(s)
+          ? {fallback_provider_ids: fallbackList(draft.fallback_provider_id)}
+          : {fallback_provider_id: draft.fallback_provider_id}),
       }, TASK_CONFIG_TIMEOUT_MS);
       if (!current(ticket, s)) return;
       if (result?.global_defaults && s.status) s.status.global_defaults = result.global_defaults;
@@ -1137,7 +1218,7 @@ window.CompanionModelsPage = (() => {
       const notes = [result?.restart_required
         ? "陪伴通用模型已保存；当前插件正在运行，重启插件后新全局默认将完全生效。"
         : "陪伴通用模型已保存，所有保持「跟随上级」的任务将采用新的全局默认。"];
-      if (result?.fallback_cleared_duplicate) notes.push("全局备用与主模型重复，已自动清空全局备用。");
+      if (result?.fallback_cleared_duplicate) notes.push("已从备用列表移除当前主模型。");
       s.globalNotice = notes.join(" ");
       try {
         const fresh = await api("GET", taskPath, { layer: s.layer || "role" }, TASK_CONFIG_TIMEOUT_MS);
@@ -1251,6 +1332,10 @@ window.CompanionModelsPage = (() => {
   }
   /* ---------- functional events ---------- */
   function fnInput(event) { const s = state; if (!s || s.busy || s.loading || s.denied) return; const target = event.target;
+    if (target.matches("[data-fallback-add]")) {
+      if (event.type === "change") fallbackChainInput(s, target, "add", target.value);
+      return;
+    }
     /* The policy pane owns toggles and selects, so it gets every input event. */
     if (s.sub === "pol") { event.type === "change" ? ruleChange(s, event) : ruleInput(s, event); return; }
     if (target.matches("[data-global-default-field]")) {
@@ -1306,6 +1391,8 @@ window.CompanionModelsPage = (() => {
       }
     } else syncInput(kind); }
   function fnClick(event) { const s = state; if (!s) return;
+    const backupAction = event.target.closest("[data-fallback-chain-action]");
+    if (backupAction) { fallbackChainInput(s, backupAction, backupAction.dataset.fallbackChainAction, backupAction.dataset.fallbackChainIndex); return; }
     if (event.target.closest("[data-drawer-close]")) { s.drawer = null; render(); return; }
     if (event.target.closest("[data-inspector-close]")) { s.expanded = null; render(); return; }
     const step = event.target.closest("[data-inspector-step]");
@@ -3116,7 +3203,7 @@ window.CompanionModelsPage = (() => {
     const providers = new Set();
     picked.forEach(kind => { const task = taskOf(s, kind), draft = s.drafts.get(kind);
       const primary = providerFor(task, draft); if (primary) providers.add(primary);
-      const fallback = effective(task, draft, "fallback"); if (fallback) providers.add(fallback); });
+      for (const backup of routeBackups(effective(task, draft, "fallback"), primary)) providers.add(backup); });
     const rows = (s.rule.report || []).map(line => { const st = line.provider ? s.providerTests[line.provider] : null;
       const running = s.rule.testing && (!st || st.status === "testing");
       const cls = running ? "run" : st && st.status === "ok" ? "ok" : "bad";
@@ -3154,7 +3241,8 @@ window.CompanionModelsPage = (() => {
     picked.forEach(kind => { const task = taskOf(s, kind), draft = s.drafts.get(kind), info = taskName(kind);
       const primary = providerFor(task, draft), fallback = effective(task, draft, "fallback");
       report.push({ provider: primary, role: "主模型提供方", label: info.label });
-      if (fallback) report.push({ provider: fallback, role: "备用模型提供方", label: info.label }); });
+      routeBackups(fallback, primary).forEach((provider, index) =>
+        report.push({provider, role: `备用模型 ${index + 1}`, label: info.label})); });
     s.rule.report = report; s.rule.testing = true; s.bad = false; render();
     for (const provider of new Set(report.map(line => line.provider).filter(Boolean))) {
       await probeProvider(s, provider); if (!current(ticket, s)) return;
@@ -3167,7 +3255,7 @@ window.CompanionModelsPage = (() => {
       const isOwn = d && fields.some(name => !d.inherited[name]);
       const m = t ? providerFor(t, d) || "未设置" : "未注册";
       const f = t ? rowFallback(t, d) : "";
-      return `<li><button type="button" class="model-lk" data-model-open="${esc(k)}">${esc(taskName(k)?.label || k)}</button><span>${esc(m)}${f ? " → " + esc(f) : " · 无备用"}${isOwn ? " · 已改" : ""}</span></li>`; }).join("")}</ul></div>`;
+      return `<li><button type="button" class="model-lk" data-model-open="${esc(k)}">${esc(taskName(k)?.label || k)}</button><span>${esc([m, ...routeBackups(f, m)].join(" → "))}${!routeBackups(f, m).length ? " · 无备用" : ""}${isOwn ? " · 已改" : ""}</span></li>`; }).join("")}</ul></div>`;
   }
   function quickBodyMarkup(s) {
     if (!s.status || !snapshot(s).length) return "";
@@ -3391,14 +3479,15 @@ window.CompanionModelsPage = (() => {
       </div>
       <div class="model-rule-time">
         <label class="model-cap"><input type="checkbox" data-rule-window="${ref}" ${window ? "checked" : ""} ${locked ? "disabled" : ""}> 限定生效时段</label>
-        ${window ? `<div class="model-band" role="img" aria-label="${esc(timeText(window))}">${Array.from({ length: 24 }, (_, hour) =>
-          `<span class="model-band-cell${parseWindows(timeText(window)).has(hour) ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" title="${hour}:00">${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
+        ${window ? `<div class="model-band" role="img" aria-label="${esc(timeText(rule))}">${Array.from({ length: 24 }, (_, hour) =>
+          `<span class="model-band-cell${parseWindows(timeText(rule)).has(hour) ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" title="${hour}:00">${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
         <div class="model-kwc">
           <span class="model-cap">开始</span><input class="model-num" data-rule-start="${ref}" value="${esc(window.start || "")}" maxlength="5" placeholder="09:00" ${locked ? "disabled" : ""}>
           <span class="model-cap">结束</span><input class="model-num" data-rule-end="${ref}" value="${esc(window.end || "")}" maxlength="5" placeholder="18:00" ${locked ? "disabled" : ""}>
           <span class="model-cap">时区</span><input class="model-mo" data-rule-zone="${ref}" value="${esc(window.timezone || "Asia/Shanghai")}" ${locked ? "disabled" : ""}>
         </div>
-        <p class="model-note">生效日：${esc(dayLabel(window.weekdays))} · 未选关键词时整段生效</p>` : ``}
+        <label class="model-cap"><input type="checkbox" data-rule-workdays="${ref}" ${window.workdays_only === true ? "checked" : ""} ${locked ? "disabled" : ""}> 仅中国大陆工作日（含调休）</label>
+        <p class="model-note">${window.workdays_only === true ? "未覆盖的日期跳过本规则" : esc(dayLabel(window.weekdays))} · 未选关键词时整段生效</p>` : ``}
       </div>
       ${Array.isArray(rule.keywords) && rule.keywords.length ? `<div class="model-chips">${rule.keywords.map(word => `<span class="model-kchip">${esc(word)}</span>`).join("")}</div>` : ""}
       <p class="model-rule-src">${esc(info.label)} · ${esc(task.kind)}</p></li>`; }
@@ -3410,26 +3499,31 @@ window.CompanionModelsPage = (() => {
     const draft = s.drafts.get(task.kind), locked = s.loading || s.busy || s.denied || draft?.pending;
     const rules = ruleOf(s, task.kind), custom = !draft.inherited.replacement_rules;
     const inherited = task.fields.replacement_rules.inherited_value || "[]";
+    const savedSource = configSource(task.fields.replacement_rules.source);
     return `<article class="model-pol-card"><header class="model-rule-title"><div><h3>关键词替换规则</h3>
         <p class="model-note">命中时使用目标模型提供方。</p></div>
         <div class="model-rule-actions"><button type="button" class="button small" data-rule-add ${locked ? "disabled" : ""}>+ 新增规则</button></div></header>
       <ul class="model-rules">${rules.length ? rules.map((rule, index) => ruleCard(s, task, rule, index)).join("") : '<li class="model-empty">这项任务还没有替换规则。</li>'}</ul>
-      <p class="model-note">上级默认规则 ${parseRules(inherited).length} 条 · 当前任务 ${rules.length} 条；${custom ? "已单独设置" : "跟随上级"}。</p>
+      <p class="model-note">已保存规则来自${esc(savedSource)} · 上级默认规则 ${parseRules(inherited).length} 条 · 当前任务 ${rules.length} 条 · ${custom ? "单独设置" : "跟随上级"}</p>
       <details class="model-rule-json"><summary>JSON 源码</summary>
         <textarea rows="7" spellcheck="false" data-model-pol-json ${locked ? "disabled" : ""}>${esc(serializeRules(rules))}</textarea>
         <p class="model-note">失焦后提交；格式错误时保留原值。</p></details></article>`; }
   function peakPolicy(s) { const task = policyTask(s); if (!task) return '<p class="model-empty">当前没有可用的模型任务。</p>';
     const draft = s.drafts.get(task.kind), locked = s.loading || s.busy || s.denied || draft?.pending;
     const rules = ruleOf(s, task.kind), windows = rules.filter(rule => !ruleKeywordText(rule) && rule.time_window);
+    const saved = parseRules(task.fields.replacement_rules.value)
+      .filter(rule => !ruleKeywordText(rule) && rule.time_window && rule.enabled !== false);
     const providers = available(s, task), alternative = s.peak.provider;
     const extra = providers.some(provider => provider.id === alternative) ? "" : alternative ? `<option value="${esc(alternative)}" selected>${esc(alternative)} · 当前不可用</option>` : "";
     return `<article class="model-pol-card">
-      <div class="model-phead"><div class="model-grow"><span class="model-eb">成本路由 · 可选</span><h3>高价时段替代</h3></div>
-        <div class="model-st2"><span class="model-tag ${s.peak.on ? (s.peak.provider ? "a" : "a") : "n"}">${s.peak.on ? (s.peak.provider ? "已启用" : "等待选择替代模型提供方") : "未启用"}</span>
-          <label class="model-switch"><input type="checkbox" data-peak-switch ${s.peak.on ? "checked" : ""} ${locked ? "disabled" : ""} aria-label="启用高价时段替代"><i></i></label></div></div>
+      <div class="model-phead"><div class="model-grow"><h3>高价时段替代</h3>
+        <p class="model-note">${esc(configSource(task.fields.replacement_rules.source))}已启用 ${saved.length} 条纯时段规则</p></div>
+        <div class="model-st2">${windows.some(rule => rule.enabled !== false) ? `<button type="button" class="button small" data-peak-pause ${locked ? "disabled" : ""}>暂停时段规则</button>` : ""}
+          <label class="model-switch"><input type="checkbox" data-peak-switch ${s.peak.on ? "checked" : ""} ${locked ? "disabled" : ""} aria-label="显示时段规则编辑器"><i></i></label></div></div>
       ${s.peak.on ? `<div class="model-pol-body">
         <label class="model-fd"><span class="model-cap">高价时段替代模型提供方 <em>时段内整体改走这里</em></span>
           <select data-peak-provider ${locked ? "disabled" : ""}><option value="">请选择替代模型提供方</option>${providers.map(provider => `<option value="${esc(provider.id)}" ${provider.id === alternative ? "selected" : ""}>${esc(provider.id)}</option>`).join("")}${extra}</select></label>
+        <label class="model-cap"><input type="checkbox" data-peak-workdays ${s.peak.workdaysOnly ? "checked" : ""} ${locked ? "disabled" : ""}> 仅中国大陆工作日（含调休）</label>
         <div class="model-fd"><span class="model-cap">高价时段 <em>点击格子切换 · 每行一个区间 · 支持跨午夜</em></span>
           <div class="model-band" data-peak-band>${Array.from({ length: 24 }, (_, hour) => {
             const on = peakWindows(s.peak).has(hour);
@@ -3459,17 +3553,19 @@ window.CompanionModelsPage = (() => {
     const termsText = effective(task, draft, "refusal_terms") || "", terms = refusalTerms(termsText);
     return `<article class="model-pol-card">
       <div class="model-phead"><div class="model-grow"><span class="model-eb">安全兜底</span><h3>拒答替代</h3></div>
-        <div class="model-st2"><span class="model-tag ${on ? (fallback ? "g" : "a") : "n"}">${on ? (fallback ? "已启用 · 可重试一次" : "已开启 · 没有备用链路") : "未启用"}</span>
+        <div class="model-st2"><span class="model-tag ${on ? (fallback ? "g" : "a") : "n"}">${on ? (fallback ? "已启用" : "已开启 · 没有备用链路") : "未启用"}</span>
           <label class="model-switch"><input type="checkbox" data-refusal-switch ${on ? "checked" : ""} ${locked ? "disabled" : ""}><i></i></label></div></div>
       ${on ? `<div class="model-pol-body"><div class="model-rf2">
-        <label class="model-fd model-refusal-provider"><span class="model-cap">拒答替代模型</span>
-          <select data-refusal-provider aria-label="拒答替代模型" ${locked ? "disabled" : ""}><option value="">不使用备用模型</option>${providers.map(provider => `<option value="${esc(provider.id)}" ${provider.id === fallback ? "selected" : ""}>${esc(providerLabel(provider))}</option>`).join("")}${fallback && !providers.some(provider => provider.id === fallback) ? `<option value="${esc(fallback)}" selected>${esc(fallback)} · 当前不可用</option>` : ""}</select></label>
+        ${supportsFallbackChain(s) ? `<div class="model-fd model-refusal-provider"><label class="model-cap" for="refusal-fallback-add">拒答备用模型</label>
+          ${fallbackEditor({scope:"refusal:" + task.kind, value:fallback, providers, primary:providerFor(task, draft), disabled:locked, id:"refusal-fallback-add"})}</div>`
+          : `<label class="model-fd model-refusal-provider"><span class="model-cap">拒答替代模型</span>
+          <select data-refusal-provider aria-label="拒答替代模型" ${locked ? "disabled" : ""}><option value="">不使用备用模型</option>${providers.map(provider => `<option value="${esc(provider.id)}" ${provider.id === fallback ? "selected" : ""}>${esc(providerLabel(provider))}</option>`).join("")}${fallback && !providers.some(provider => provider.id === fallback) ? `<option value="${esc(fallback)}" selected>${esc(fallback)} · 当前不可用</option>` : ""}</select></label>`}
         <label class="model-fd"><span class="model-cap">拒答匹配词 <em>每行或用分号分隔</em></span>
           <textarea rows="6" maxlength="4096" spellcheck="false" data-refusal-terms ${locked ? "disabled" : ""}>${esc(termsText)}</textarea></label>
         <div class="model-fd"><span class="model-cap">已识别 <b data-refusal-count>${terms.length}</b> 条</span>
           <div class="model-rfchips" data-refusal-chips>${terms.map(term => `<span class="model-kchip">${esc(term)}</span>`).join("")}</div></div>
       </div></div>` : ""}
-      <div class="model-policy-foot">命中后使用备用模型重试一次</div></article>`; }
+      <div class="model-policy-foot">命中后按本任务的备用模型顺序重试</div></article>`; }
   function replacementPolicy(s) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
     const rules = task ? ruleOf(s, task.kind) : [];
     const modes = coreReply(task) ? [["kw", "关键词换模"], ["peak", "高价时段替代"]]
@@ -3578,8 +3674,14 @@ window.CompanionModelsPage = (() => {
       s.peak.windows = formatWindows(cells); const first = peakSegments(s.peak.windows)[0];
       s.peak.start = first?.[0] || ""; s.peak.end = first?.[1] || "";
       render(); return; }
-    const preset = t.closest("[data-peak-preset]"); if (preset) { s.peak.windows = "09:00-12:00\n14:00-18:00"; s.peak.start = "09:00"; s.peak.end = "12:00"; render(); return; }
+    const preset = t.closest("[data-peak-preset]"); if (preset) { s.peak.windows = "09:00-12:00\n14:00-18:00"; s.peak.start = "09:00"; s.peak.end = "12:00"; s.peak.workdaysOnly = true; render(); return; }
     const clear = t.closest("[data-peak-clear]"); if (clear) { s.peak.windows = ""; s.peak.start = ""; s.peak.end = ""; render(); return; }
+    const pause = t.closest("[data-peak-pause]"); if (pause) { const task = policyTask(s); if (!task) return;
+      editRules(s, task.kind, rules => {
+        for (const rule of rules) {
+          if (!ruleKeywordText(rule) && rule.time_window) rule.enabled = false;
+        }
+      }); return; }
     const apply = t.closest("[data-peak-apply]"); if (apply) { const task = policyTask(s); if (!task) return;
       if (s.peak.on && !s.peak.provider) { s.bad = true; s.notice = "先选择时段替代的模型提供方。"; render(); return; }
       const segments = peakSegments(s.peak.windows);
@@ -3588,7 +3690,8 @@ window.CompanionModelsPage = (() => {
         if (!ruleKeywordText(rules[index]) && rules[index].time_window) rules.splice(index, 1);
         if (s.peak.on) segments.forEach(([start, end]) => rules.push({ ...RULE_SEED,
           id: "peak-" + start.replace(":", "") + "-" + end.replace(":", ""), provider_id: s.peak.provider,
-          time_window: { timezone: "Asia/Shanghai", start, end, weekdays: [0, 1, 2, 3, 4, 5, 6] } })); }); return; }
+          time_window: { timezone: "Asia/Shanghai", start, end, weekdays: [0, 1, 2, 3, 4, 5, 6],
+            workdays_only: s.peak.workdaysOnly } })); }); return; }
     const scope = t.closest("[data-model-scope]"); if (scope) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
       if (!draft || draft.pending || s.busy || s.loading || s.denied) return;
       draft.values.replacement_scope = scope.dataset.modelScope; draft.inherited.replacement_scope = false; draft.touched = true;
@@ -3596,14 +3699,20 @@ window.CompanionModelsPage = (() => {
   function ruleChange(s, event) { const t = event.target;
     if (t.matches("[data-model-pol-task]")) { s.pol = t.value; render(); return; }
     if (t.matches("[data-peak-switch]")) { s.peak.on = t.checked; render(); return; }
+    if (t.matches("[data-peak-workdays]")) { s.peak.workdaysOnly = t.checked; render(); return; }
     if (t.matches("[data-refusal-switch]")) { const task = policyTask(s); const draft = task && s.drafts.get(task.kind);
       if (!task || !draft || draft.pending || s.busy || s.loading) return;
       draft.values.fallback_on_refusal = t.checked; draft.inherited.fallback_on_refusal = false; draft.touched = true;
       s.bad = false; s.notice = t.checked ? `${taskName(task.kind).label} 已开启拒答替代，保存本任务后生效。` : `${taskName(task.kind).label} 已关闭拒答替代，保存本任务后生效。`;
       render(); return; }
-    const enabled = t.dataset.ruleEnabled, window = t.dataset.ruleWindow;
+    const enabled = t.dataset.ruleEnabled, window = t.dataset.ruleWindow, workdays = t.dataset.ruleWorkdays;
     if (enabled) { const { kind, index } = ruleTarget(enabled);
       editRules(s, kind, rules => { const rule = rules[index]; if (!rule) return false; rule.enabled = t.checked; }); return; }
+    if (workdays) { const { kind, index } = ruleTarget(workdays);
+      editRules(s, kind, rules => {
+        if (!rules[index]?.time_window) return false;
+        rules[index].time_window = { ...rules[index].time_window, workdays_only: t.checked };
+      }); return; }
     if (window) { const { kind, index } = ruleTarget(window);
       editRules(s, kind, rules => { const rule = rules[index]; if (!rule) return false;
         if (t.checked) rule.time_window = { timezone: "Asia/Shanghai", start: "09:00", end: "18:00", weekdays: [0, 1, 2, 3, 4, 5, 6] };
@@ -3615,7 +3724,7 @@ window.CompanionModelsPage = (() => {
   function providerDrawerSpec(s) { const id = s.drawer; if (!id) return null;
     const provider = s.status?.providers.find(p => p.id === id); if (!provider) return null;
     const tasks = snapshot(s), asMain = tasks.filter(t => providerFor(t, s.drafts.get(t.kind)) === id);
-    const asFb = tasks.filter(t => rowFallback(t, s.drafts.get(t.kind)) === id);
+    const asFb = tasks.filter(t => fallbackList(rowFallback(t, s.drafts.get(t.kind))).includes(id));
     return {
       mode: "provider",
       kind: id,
@@ -4302,6 +4411,7 @@ window.CompanionModelsPage = (() => {
        不再每次回到“全收起”或“全展开”。 */
     state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) }; state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { type: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
     const requestedTab = typeof options.initialTab === "string" && MODEL_TABS.has(options.initialTab) ? options.initialTab : "";
+    state.peak.workdaysOnly ??= true;
     if (requestedTab) {
       state.tab = requestedTab;
       pricingWorkbench()?.consumePendingTab?.();

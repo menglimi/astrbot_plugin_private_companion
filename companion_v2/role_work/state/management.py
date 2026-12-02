@@ -102,6 +102,7 @@ class StateManagement:
             item["view_token"] = self.token(operator, access, item["id"], item["revision"])
         schedule = self.app.runtime.read_one("SELECT next_at, enabled, result_json FROM role_state_schedules WHERE context_key = ?",
                                              (role_schedule_key(self.context),))
+        review_due_at = self.app.state_maintenance.review_status(self.context)["due_at"] if schedule else None
         sleep = self.life.sleep_status(operator, access=access)
         settings["mood_cross_window"] = True
         local_day = now.astimezone(ZoneInfo(settings["planning_timezone"]))
@@ -121,6 +122,7 @@ class StateManagement:
                 operator=operator, diagnostics=True),
             **sleep,
             "maintenance": {"next_at": schedule["next_at"], "enabled": bool(schedule["enabled"]),
+                "review_due_at": review_due_at,
                 "result": json.loads(schedule["result_json"]) if schedule["result_json"] else None} if schedule else None,
             "presentation": self.app.presence.results_for(self.context) if self.app.presence else {"state": "preview"},
             "presentation_diagnostics": describe_presentation(self.app, self.context, settings=settings, effective=effective),

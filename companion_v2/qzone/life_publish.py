@@ -25,7 +25,7 @@ import json
 
 from companion_v2.execution.models import digest, normalize_utc
 
-from .policy import life_publish_daily_limit_reached, life_publish_pause_reason, local_day
+from .policy import action_reason, life_publish_daily_limit_reached, life_publish_pause_reason, local_day, topic_reason
 from .topics import QzoneScene, QzoneTopic
 
 
@@ -34,6 +34,7 @@ ATTEMPT_KEY = "life_publish_attempt"
 RETRY_KEY = "life_publish_retry_at"
 TOPIC = QzoneTopic.LIFE_DOCUMENTARY
 SCENE = QzoneScene.ROLE_ACTIVITY
+TOPIC_CONFIDENCE = 0.82
 MAX_TEXT_CHARS = 300
 MAX_PROFILE_CHARS = 1200
 MAX_DIARY_CHARS = 800
@@ -115,6 +116,17 @@ def should_attempt(settings, draw):
     if probability >= 1:
         return True
     return draw < probability
+
+
+def publish_preflight_reason(state, settings, *, at, day):
+    """Return a policy code when a known publish condition blocks this attempt."""
+    if life_publish_daily_limit_reached(state, settings, day=day):
+        return "daily_limit"
+    code, _ = topic_reason(state, settings, topic=TOPIC, scene=SCENE,
+                           confidence=TOPIC_CONFIDENCE, topic_confirmed=True, at=at, day=day)
+    if code:
+        return code
+    return "qzone_action_blocked" if action_reason(state, settings, kind="publish", at=at, day=day) else ""
 
 
 def operation_key(owner, day, attempt_at):

@@ -448,6 +448,10 @@ window.CompanionStatePage = (() => {
   function dashboardMarkup(status) {
     const values=status.state?.values||{},settings=status.settings||{};
     const maintenance=maintenanceFeedback(status);
+    const routineDue=status.maintenance?.enabled!==false&&maintenance.scheduled?status.maintenance?.next_at:null;
+    const reviewDue=status.maintenance?.review_due_at;
+    const timing=[routineDue?`下次例行更新 ${when(routineDue)}`:"",reviewDue?`复核预约 ${when(reviewDue)}`:""]
+      .filter(Boolean).join(" · ");
     const energy=settings.energy_enabled===false?"未启用":typeof values.energy==="number"&&Number.isFinite(values.energy)?values.energy:valueLabel(values.energy);
     const sleep=status.body_sleep?.state==="sleeping"?"睡眠中":settings.enabled===false?"维护已关闭":settings.sleep_enabled===false?"未启用":valueLabel(values.sleep);
     const health=!settings.enabled?"维护已关闭":settings.health_enabled===false?"已关闭":valueLabel(values.health);
@@ -469,7 +473,7 @@ window.CompanionStatePage = (() => {
         ${dashboardItem("busy","忙碌",valueLabel(values.busy,settings.busy_enabled!==false),"briefcase-business","日程状态与忙碌处理","tone-busy")}
       </div>
       <footer><span class="state-dashboard-status ${maintenance.tone}" role="status"><i aria-hidden="true"></i>${e(maintenance.label)}</span>
-        <span>${maintenance.scheduled&&status.maintenance?.enabled!==false&&status.maintenance?.next_at?`下次更新 ${e(when(status.maintenance.next_at))}`:""}</span></footer>
+        <span>${e(timing)}</span></footer>
     </section>`;
   }
   function extraButtons(status) {

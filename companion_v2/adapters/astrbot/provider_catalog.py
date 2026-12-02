@@ -157,7 +157,9 @@ def _unavailable_detail(error):
 def loaded_routing(fallback_provider_id, replacement_rules, provider_ids):
     """Keep saved default routes only while their AstrBot providers are loaded."""
     available = frozenset(provider_ids)
-    fallback = fallback_provider_id if fallback_provider_id in available else ""
+    from companion_v2.model_gateway.fallbacks import fallback_ids
+
+    fallback = "\n".join(item for item in fallback_ids(fallback_provider_id) if item in available)
     raw = json.loads(replacement_rules or "[]")
     rules = raw if type(raw) is list else [raw]
     active = [rule for rule in rules if (not isinstance(rule, dict)

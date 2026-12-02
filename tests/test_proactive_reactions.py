@@ -184,6 +184,7 @@ class ProactiveReactionTests(NativeImageFixture, ContactFixture, unittest.Isolat
                 expected_revision=0, observed_at=now).unwrap()
         budget = BudgetPolicy(*(Amount(100000, 100000) for _ in range(5)), enabled=False)
         app = await self.enabled_reactions(proactive=False, judge=True, tool_port=registry, budget=budget)
+        self.settings(app, {"automatic_enabled": True}).unwrap()
         execute = self.image_backend.execute
 
         async def generate(invocation, references, before_dispatch):

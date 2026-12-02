@@ -34,10 +34,11 @@ from .bootstrap_provider import (active_chat_provider_info, provider_capabilitie
                                  text_provider_predicate)
 from .identity_derivation import derive_bot_id, derive_role_id, normalize_persona_id
 from .management_identity import dashboard_operator
+from .model_settings import configured_fallback_ids, requested_fallback_ids, write_fallback_ids
 from .page_api import read_user_hint_preferences
 from .persona_catalog import available_personas, refresh_persona_mapping_cache
 from .settings import HostControlError
-from .setup_state import SETUP_STEPS, SetupStateStore, SetupStepsIncomplete
+from .setup_state import InvalidSetupProgress, SETUP_STEPS, SetupStateStore, SetupStepsIncomplete
 from .display_names import display_names
 
 
@@ -294,7 +295,10 @@ PROACTIVE_TEST_STAGE_BY_CODE = {
 # yet: these codes mean "this Bot is not connected right now", which the host's
 # own start loop keeps retrying, so the setup step reports a deferral instead of
 # a failure. Every other code is a configuration problem the operator must fix.
-INIT_DEFERRED_CODES = frozenset(("host_account_unavailable", "host_platform_unavailable"))
+INIT_DEFERRED_CODES = frozenset((
+    "host_account_unavailable", "host_platform_unavailable",
+    "host_context_unavailable", "host_native_session_unavailable",
+))
 
 
 def deferred_initialization(failure):
@@ -308,8 +312,10 @@ def deferred_initialization(failure):
     code = getattr(failure, "code", None)
     if code not in INIT_DEFERRED_CODES:
         return None
-    return {"prepared": False, "init_deferred": True, "init_code": code,
-            "init_reason": getattr(failure, "reason", "") or ""}
+    reason = getattr(failure, "reason", "") or ""
+    if code in ("host_context_unavailable", "host_native_session_unavailable"):
+        reason = "请确认 Bot 在线，并从已绑定的管理员账号给它发一条私聊消息，再回来初始化。"
+    return {"prepared": False, "init_deferred": True, "init_code": code, "init_reason": reason}
 
 
 def _fail_stage(stages, stage):
@@ -385,6 +391,7 @@ class SetupWebAPI:
     def routes(self):
         return [
             (PREFIX + "/status", self.status, ["GET"], "Read persistent Companion V2 setup progress"),
+            (PREFIX + "/progress/reset", self.reset_progress, ["POST"], "Back up invalid setup progress and restart onboarding"),
             (PREFIX + "/health", self.health, ["GET"], "Run a zero-side-effect onboarding readiness health check"),
             (PREFIX + "/upgrade", self.prepare_upgrade, ["POST"], "Confirm existing legacy account and persona mappings"),
             (PREFIX + "/targets", self.api_targets, ["GET"], "Read connected OneBot accounts and native personas"),
@@ -506,10 +513,10 @@ class SetupWebAPI:
             dismissed = bool(hints.get("memoryCompanion", False))
         return {**summary, "hint_dismissed": dismissed}
 
-    def _configured_fallback_provider_id(self) -> str:
+    def _configured_fallbacks(self):
         config = getattr(self.controller, "config", {})
         section = config.get("model", {}) if isinstance(config, dict) else {}
-        return str(section.get("fallback_provider_id", "")) if isinstance(section, dict) else ""
+        return configured_fallback_ids(section) if isinstance(section, dict) else ()
 
     def _status_document(self, *, username: str = "") -> dict:
         state = self.progress.read()
@@ -530,6 +537,7 @@ class SetupWebAPI:
         selected_entry = next((item for item in catalog if item["id"] == active_provider_id), None)
         vision_providers = [item for item in catalog if "image" in (item.get("capabilities") or ())]
         primary_supports_vision = bool(selected_entry and "image" in (selected_entry.get("capabilities") or ()))
+        backups = self._configured_fallbacks()
         if not confirmed:
             step = "binding"
         elif state["ready"]:
@@ -545,7 +553,8 @@ class SetupWebAPI:
                 "binding": binding, "binding_confirmed": confirmed, "prepared": prepared,
                 "completed": completed, "skipped": skipped,
                 "model": {"provider_id": active_provider_id,
-                          "fallback_provider_id": self._configured_fallback_provider_id(),
+                          "fallback_provider_id": next(iter(backups), ""),
+                          "fallback_provider_ids": list(backups),
                           "provider_source": (selection.source if selection_id and selection is not None
                                               else "unavailable"),
                           "providers": catalog,
@@ -624,10 +633,28 @@ class SetupWebAPI:
             return self._response(Outcome.success(document))
         except TaskError as error:
             return self._error(error.code, str(error))
+        except InvalidSetupProgress as error:
+            return self._error(error.code, str(error))
         except (ValueError, OSError, UnicodeError) as error:
             logger.warning("[CompanionV2] 设置进度读取失败 error_type=%s detail=%s",
                            type(error).__name__, str(error)[:200])
             return self._error("setup_progress_unavailable", "the saved setup progress cannot be read")
+
+    async def reset_progress(self):
+        try:
+            self._admin()
+            data = await self._body({"confirm"})
+            if data["confirm"] is not True:
+                raise TaskError("setup_progress_reset_confirmation_required", "confirm resetting invalid setup progress")
+            async with self._test_lock:
+                if self._test_task is not None and not self._test_task.done():
+                    raise TaskError("setup_progress_reset_test_running", "wait for the current proactive test to finish")
+                backup = await asyncio.to_thread(self.progress.reset_invalid)
+            return self._response(Outcome.success({"reset": backup is not None, "backup": backup}))
+        except TaskError as error:
+            return self._error(error.code, str(error))
+        except (ValueError, OSError):
+            return self._error("setup_progress_reset_failed", "the saved setup progress could not be backed up and reset")
 
     async def prepare_upgrade(self):
         try:
@@ -1031,26 +1058,20 @@ class SetupWebAPI:
         try:
             username = self._admin()
             raw = await request.body()
-            if len(raw) > 4096:
+            if len(raw) > 32768:
                 raise ValueError("request is too large")
             data = json.loads(raw.decode("utf-8"))
-            has_fallback = isinstance(data, dict) and "fallback_provider_id" in data
             has_vision = isinstance(data, dict) and "vision_provider_id" in data
             complete_step = bool(data.get("complete_step", False)) if isinstance(data, dict) else False
             if (type(data) is not dict or "provider_id" not in data
-                    or set(data) - {"provider_id", "fallback_provider_id", "vision_provider_id", "complete_step"}
+                    or set(data) - {"provider_id", "fallback_provider_id", "fallback_provider_ids",
+                                    "vision_provider_id", "complete_step"}
                     or ("complete_step" in data and type(data["complete_step"]) is not bool)):
                 raise ValueError("invalid model fields")
             provider_id = data["provider_id"]
             if type(provider_id) is not str or not provider_id.strip() or len(provider_id) > 512:
                 raise ValueError("invalid provider")
             provider_id = provider_id.strip()
-            fallback_provider_id = None
-            if has_fallback:
-                raw_fallback = data["fallback_provider_id"]
-                if type(raw_fallback) is not str or len(raw_fallback.strip()) > 512:
-                    raise ValueError("invalid fallback provider")
-                fallback_provider_id = raw_fallback.strip()
             vision_provider_id = ""
             if has_vision:
                 raw_vision = data["vision_provider_id"]
@@ -1068,21 +1089,12 @@ class SetupWebAPI:
                 status = self._status_document(username=username)
                 if not status["binding_confirmed"]:
                     raise TaskError("setup_step_order_invalid", "confirm the core administrator window before choosing a model")
-                if fallback_provider_id == provider_id:
-                    raise TaskError("model_fallback_duplicate",
-                                    "fallback model provider must differ from the primary provider")
                 available = {item["id"] for item in status["model"]["providers"]}
                 provider = self.controller.context.get_provider_by_id(provider_id)
                 expected_type = text_provider_predicate(getattr(self.controller, "native_types", None))
                 if (provider_id not in available or expected_type is None
                         or not supported_text_provider(provider, expected_type)):
                     raise TaskError("host_provider_unavailable", "choose a loaded AstrBot text provider supported by V2")
-                if fallback_provider_id:
-                    fallback_provider = self.controller.context.get_provider_by_id(fallback_provider_id)
-                    if (fallback_provider_id not in available
-                            or not supported_text_provider(fallback_provider, expected_type)):
-                        raise TaskError("host_provider_unavailable",
-                                        "choose a loaded AstrBot text provider for the fallback model")
                 if vision_provider_id:
                     vision_provider = self.controller.context.get_provider_by_id(vision_provider_id)
                     if (vision_provider_id not in available
@@ -1099,6 +1111,20 @@ class SetupWebAPI:
                 model_settings = candidate.setdefault("model", {})
                 if type(model_settings) is not dict:
                     raise TaskError("setup_config_invalid", "the plugin model settings have an invalid shape")
+                try:
+                    requested = requested_fallback_ids(data, model_settings)
+                except ValueError as error:
+                    raise TaskError("setup_model_invalid", "choose valid ordered fallback providers") from error
+                if "fallback_provider_id" in data and provider_id in requested:
+                    raise TaskError("model_fallback_duplicate",
+                                    "fallback model provider must differ from the primary provider")
+                backups = tuple(item for item in requested if item != provider_id)
+                saved = configured_fallback_ids(model_settings)
+                for item in backups:
+                    if item not in saved and (item not in available or not supported_text_provider(
+                            self.controller.context.get_provider_by_id(item), expected_type)):
+                        raise TaskError("host_provider_unavailable",
+                                        "choose a loaded AstrBot text provider for the fallback model")
                 model_settings["provider_id"] = provider_id
                 profiles = model_settings.get("additional_providers")
                 if type(profiles) is list:
@@ -1106,10 +1132,7 @@ class SetupWebAPI:
                         profile for profile in profiles
                         if not isinstance(profile, dict) or profile.get("provider_id") != provider_id
                     ]
-                if fallback_provider_id is not None:
-                    model_settings["fallback_provider_id"] = fallback_provider_id
-                elif model_settings.get("fallback_provider_id") == provider_id:
-                    model_settings["fallback_provider_id"] = ""
+                write_fallback_ids(model_settings, backups)
                 stage_box[0] = "config_persistence"
                 save(candidate)
                 stage_box[0] = "settings_refresh"
@@ -1267,6 +1290,9 @@ class SetupWebAPI:
             if need_init:
                 result = await self.controller.initialize_profile()
                 if result.failure is not None:
+                    deferred = deferred_initialization(result.failure) if step == "model" else None
+                    if deferred is not None:
+                        return self._response(Outcome.success(deferred))
                     raise TaskError(result.failure.code, result.failure.reason)
             state = await asyncio.to_thread(self.progress.complete, step, skipped=skipped)
             return self._response(Outcome.success({"completed": state["completed"],

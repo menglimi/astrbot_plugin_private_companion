@@ -298,8 +298,9 @@ class CoreReplyToolExecutor:
                 link(self.runtime, source.reference, response.dependencies, self.tasks.now())
             images = publish_native_images(self.application.messages, invocation.context, source.reference,
                 invocation.descriptor.tool.action, response.images, at=self.tasks.now()) if response.images else []
-            code = (None if response.state == "succeeded" else response.error_code
-                    or ("external_not_started" if response.state == "failed" else "external_result_unknown"))
+            code = response.error_code
+            if code is None and response.state != "succeeded":
+                code = "external_not_started" if response.state == "failed" else "external_result_unknown"
             retry_disposition = response.retry_disposition or retry_disposition_for(code, response.state)
             row.update(state=response.state, effect=response.effect,
                 result={"state": response.state, "effect": response.effect, "invocation_id": invocation.invocation_id,
@@ -343,7 +344,7 @@ class CoreReplyToolExecutor:
                     capability=provider.descriptor.binding.capability,
                     authorizer=_SourceAccess(self.external, provider.descriptor, context), at=self.tasks.now())
             except TaskError as error:
-                return {**result, "material_state": "unavailable", "code": error.code}
+                return {**result, "material_state": "unavailable", "code": result.get("code") or error.code}
             clean = {key: value for key, value in result.items()
                      if not (key in ("code", "retry_disposition") and value is None)}
             clean["ok"] = True

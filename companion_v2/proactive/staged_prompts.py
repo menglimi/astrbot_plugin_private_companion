@@ -26,7 +26,7 @@ HISTORY_PURPOSES = frozenset({"recent_private_dialogue", "dedup_candidate",
 ALERT_SCOPE_INSTRUCTION = ("官方预警只在通告原文明确覆盖配置城市全市或明确列出目标镇街，且没有排除目标时才能联系。"
     "仅有经纬度、级别或模糊的部分地区描述不证明覆盖。写作时从标题或正文摘录连续原文到 coverage_quote，"
     "并输出 coverage=covered；证据不支持时不得编造覆盖结论。")
-WRITE_REACTION_INSTRUCTION = ("若图库表情能自然补足这次分享或情绪，可增加 reaction_intent，"
+WRITE_REACTION_INSTRUCTION = ("若图库表情能自然传达这次分享的语气或情绪，可增加 reaction_intent，"
     "说明想表达的画面、动作和语境；这只是检索意图，不代表图片已选中或发送。")
 WRITE_POKE_INSTRUCTION = ("只有轻轻戳一下比直接开口自然时，才增加 poke_intent:true；"
     "不要声称动作已经执行。")

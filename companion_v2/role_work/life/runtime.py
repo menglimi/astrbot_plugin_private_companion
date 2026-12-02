@@ -119,13 +119,15 @@ class RoleLifeRuntime:
             source, "role.journal.write", digest(text), at)
 
     def activities(self, *, state=None):
-        if self.context is None:
+        context = self.context
+        if context is None:
             return ()
+        scope, context_key = context.scope, context.key
         result, cursor = [], None
         while True:
             page = self.app.role_life.activities_for_role(self.owner, state=state, limit=100, after_id=cursor)
-            result.extend(a for a in page if a.scope == self.context.scope and a.work is not None
-                          and a.work.context_key == self.context.key)
+            result.extend(a for a in page if a.scope == scope and a.work is not None
+                          and a.work.context_key == context_key)
             if len(page) < 100:
                 return tuple(result)
             cursor = page[-1].activity_id
