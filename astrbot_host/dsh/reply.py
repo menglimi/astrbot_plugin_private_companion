@@ -109,11 +109,41 @@ async def deliver_report(service, session, report):
         if notice is None:
             service.store.report_state(report["id"], "expired")
             return
-    progress = await read_progress(service.client, session)
-    admission = await staging.prepare_core_reply(event, target)
-    if admission.failure is not None:
-        raise BridgeError("DSH汇报的回复受理暂不可用。")
-    prepared = admission.unwrap()
+    if report["payload"].get("kind") == "turn_ended":
+        from .summaries import summarize_progress, judge_completion
+        progress = service.store.observation(report["owner"], session["externalSessionId"], "end_summary:" + report["id"])
+        if progress is None:
+            raw = await read_progress(service.client, session)
+            progress = await summarize_progress(service, report["owner"], session, raw)
+            service.store.observe(report["owner"], session["externalSessionId"], "end_summary:" + report["id"], progress)
+        decision = service.store.observation(report["owner"], session["externalSessionId"], "end_judgment:laya:" + report["id"])
+        if decision is None:
+            decision = await judge_completion(service, progress)
+            service.store.observe(report["owner"], session["externalSessionId"], "end_judgment:laya:" + report["id"], decision)
+        if not decision["notify"]:
+            service.store.report_state(report["id"], "suppressed")
+            return
+        progress = {**progress, "completion_assessment": decision,
+                    "caution": "判断只是基于摘要的建议，不是独立验收。unknown时必须说明完成情况待确认。"}
+    else:
+        # Urgent notices/errors never wait for summary or completion models.
+        progress = {"current_status": report["payload"].get("status", "waiting_input"),
+                    "event": report["payload"], "interpretation": "直接简短汇报这个事件，原始问题和选项由程序附上，不推断任务已完成。"}
+    if has_inflight_turn(runtime, session["role_key"]):
+        return
+    import asyncio
+    delivery_lock = service._locks.setdefault(("report", session["role_key"]), asyncio.Lock())
+    if delivery_lock.locked():
+        return
+    await delivery_lock.acquire()
+    try:
+        admission = await staging.prepare_core_reply(event, target)
+        if admission.failure is not None:
+            raise BridgeError("DSH汇报的回复受理暂不可用。")
+        prepared = admission.unwrap()
+    except BaseException:
+        delivery_lock.release()
+        raise
     try:
         try:
             service.check_binding(session, prepared["context"])
@@ -124,7 +154,8 @@ async def deliver_report(service, session, report):
         callbacks = plugin._core_reply_delivery_callbacks(event, prepared, target=target)
         # Internal reports store their own outward text with the cause rather
         # than creating a native human input/output pair in observation stores.
-        callbacks["on_sent"] = None
+        sent_texts = []
+        callbacks["on_sent"] = lambda current, sent: sent_texts.append(sent)
         prepare_core_reply_event(event, prepared, owner=plugin._core_reply_owner_token(), **callbacks)
         prepare_core_reply_segmentation(event)
         conversation = await _get_session_conv(event=event, plugin_context=service.context)
@@ -188,7 +219,7 @@ async def deliver_report(service, session, report):
         await event.send(result)
         from ..core_reply import CORE_REPLY_CONTEXT_EXTRA
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) or {}
-        confirmed = "\n".join(state.get("_confirmed_reply_texts") or ())
+        confirmed = "\n".join(sent_texts)
         if state.get("reply_interrupted") or not state.get("send_returns"):
             return
         if notice is not None and "作答目标：" + str(notice["noticeId"]) not in confirmed:
@@ -199,5 +230,8 @@ async def deliver_report(service, session, report):
         if notice is not None:
             service.confirm_notice(report["owner"], session, notice)
     finally:
-        end_inflight_turn(runtime, prepared["context"].key, prepared.get("turn_id"))
-        finish_core_reply_presence(event, force=True)
+        try:
+            end_inflight_turn(runtime, prepared["context"].key, prepared.get("turn_id"))
+            finish_core_reply_presence(event, force=True)
+        finally:
+            delivery_lock.release()

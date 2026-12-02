@@ -80,10 +80,18 @@ class BridgeClient:
             async with self._write_lock:
                 self._writer.write(frame)
                 await self._writer.drain()
-            return await asyncio.wait_for(future, self.timeout)
+            # Cold session inventory/title projection can exceed 15 seconds.
+            # Keep mutation deadlines unchanged and never replay timed-out work.
+            read_methods = {"initialize", "ping", "runtime.getCapabilities", "session.list",
+                            "session.getSnapshot", "session.getState", "session.getNotices"}
+            deadline = max(self.timeout, 60) if method in read_methods else self.timeout
+            return await asyncio.wait_for(future, deadline)
         except (OSError, asyncio.TimeoutError):
             # A timeout after writing a mutation does NOT establish rejection.
             await self.close()
+            if method in {"initialize", "ping", "runtime.getCapabilities", "session.list",
+                          "session.getSnapshot", "session.getState", "session.getNotices"}:
+                raise BridgeError("DSH 只读查询超时或连接中断；未提交任何任务操作，请稍后重新查询。") from None
             raise BridgeError("DSH 请求超时或连接中断；操作结果未知，请先查询状态，不要重复提交。") from None
         finally:
             self._pending.pop(request_id, None)

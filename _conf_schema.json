@@ -35,13 +35,41 @@
   },
   "dsh_tasks": {
     "description": "DSH 任务桥接（实验性）",
-    "hint": "连接同一主机的 DSH Desktop 本机桥接。以当前角色正常回复链路汇报；只接受配置主人在已绑定 OneBot 私聊发来的明确控制。保存后重载插件。",
+    "hint": "连接本机DSH桥接；摘要使用指定文本提供商，结束判断复用插件内部Laya决策配置。动态摘要置于当前请求末尾。保存后重载插件。",
     "type": "object",
     "items": {
-      "enabled": {"description": "启用 DSH 任务桥接", "type": "bool", "default": false},
-      "owner_ids": {"description": "允许读取和控制 DSH 的主人 QQ", "hint": "默认不授权任何人。仅填写可信任的主人；该账号还必须已绑定为陪伴插件的私聊对象。", "type": "list", "items": {"type": "string"}, "default": []},
-      "endpoint_path": {"description": "本机 endpoint.json 路径", "hint": "留空读取当前系统用户目录下 .agents-anywhere/dsh-bridge/endpoint.json。仅连接数字 loopback 地址；勿在此填写 token。", "type": "string", "default": ""},
-      "poll_seconds": {"description": "任务状态检查间隔（秒）", "hint": "3–60 秒；只检查显式绑定的任务，连接失败时退避。", "type": "int", "default": 5}
+      "enabled": {
+        "description": "启用 DSH 任务桥接",
+        "type": "bool",
+        "default": false
+      },
+      "owner_ids": {
+        "description": "允许读取和控制 DSH 的主人 QQ",
+        "hint": "默认不授权任何人。仅填写可信任的主人；该账号还必须已绑定为陪伴插件的私聊对象。",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "endpoint_path": {
+        "description": "本机 endpoint.json 路径",
+        "hint": "留空读取当前系统用户目录下 .agents-anywhere/dsh-bridge/endpoint.json。仅连接数字 loopback 地址；勿在此填写 token。",
+        "type": "string",
+        "default": ""
+      },
+      "summary_provider_id": {
+        "description": "DSH 前置摘要模型",
+        "hint": "留空沿用通用模型；可填写已配置的轻量文本提供商ID。独立空上下文、无工具调用。",
+        "type": "string",
+        "default": ""
+      },
+      "poll_seconds": {
+        "description": "任务状态检查间隔（秒）",
+        "hint": "3–60 秒；只检查显式绑定的任务，连接失败时退避。",
+        "type": "int",
+        "default": 5
+      }
     }
   },
   "qq_pre_reply_reaction": {
@@ -49,15 +77,30 @@
     "hint": "NapCat / OneBot v11 确认进入模型回复后，在原消息上贴表情。回复后自动撤销。",
     "type": "object",
     "items": {
-      "enabled": {"description": "启用回复前表情", "type": "bool", "default": false},
-      "emoji_id": {"description": "QQ 表情编号", "type": "int", "default": 212},
+      "enabled": {
+        "description": "启用回复前表情",
+        "type": "bool",
+        "default": false
+      },
+      "emoji_id": {
+        "description": "QQ 表情编号",
+        "type": "int",
+        "default": 212
+      },
       "scope": {
         "description": "适用回复范围",
         "type": "string",
-        "options": ["all", "companion"],
+        "options": [
+          "all",
+          "companion"
+        ],
         "default": "all"
       },
-      "clear_after_reply": {"description": "回复后撤销表情", "type": "bool", "default": true}
+      "clear_after_reply": {
+        "description": "回复后撤销表情",
+        "type": "bool",
+        "default": true
+      }
     }
   },
   "qzone_credential_watch": {
@@ -65,8 +108,16 @@
     "hint": "空间已启用时在后台尝试恢复凭据，按连接状态退避。可向同一 QQ 账号下的核心管理员私聊报告状态。",
     "type": "object",
     "items": {
-      "enabled": {"description": "启用凭据自动恢复", "type": "bool", "default": false},
-      "notify_admin": {"description": "向核心管理员发送凭据状态", "type": "bool", "default": true}
+      "enabled": {
+        "description": "启用凭据自动恢复",
+        "type": "bool",
+        "default": false
+      },
+      "notify_admin": {
+        "description": "向核心管理员发送凭据状态",
+        "type": "bool",
+        "default": true
+      }
     }
   },
   "storage": {
@@ -1024,11 +1075,15 @@
       },
       "advanced_from_astrbot": {
         "description": "从 AstrBot 供应商读取余额连接配置",
-        "type": "bool", "default": false, "invisible": true
+        "type": "bool",
+        "default": false,
+        "invisible": true
       },
       "advanced_provider_id": {
         "description": "余额供应商 ID（空值跟随 AstrBot 默认模型所属供应商）",
-        "type": "string", "default": "", "invisible": true
+        "type": "string",
+        "default": "",
+        "invisible": true
       },
       "advanced_enabled": {
         "description": "启用高级设置",

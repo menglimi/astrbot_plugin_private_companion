@@ -1638,7 +1638,8 @@ class MultiHostSession:
                         self.bridge.context, configured_voice_policy, event.unified_msg_origin, channel)
                 source_future = None
                 from .dsh.provenance import is_internal
-                internal_report = is_internal(event)
+                from .dsh.commands import is_direct_command
+                internal_report = is_internal(event) or is_direct_command(event)
                 if self.core_reply_observations is not None and not internal_report:
                     try:
                         source_future = self.core_reply_observations.input(context, captured, turn_id=turn_id,

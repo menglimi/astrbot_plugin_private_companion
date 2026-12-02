@@ -40,6 +40,7 @@ class DshTasks:
         self._locks = {}
         self._closed = False
         self._last_error = None
+        self._report_tasks = {}
         from weakref import WeakKeyDictionary
         self._presentations = WeakKeyDictionary()
 
@@ -107,6 +108,10 @@ class DshTasks:
         if self._task:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
+        for task in self._report_tasks.values():
+            task.cancel()
+        await asyncio.gather(*self._report_tasks.values(), return_exceptions=True)
+        self._report_tasks.clear()
         await self.client.close()
         self.store.close()
 
@@ -144,7 +149,7 @@ class DshTasks:
         if session.get("role_key") != context.key or session.get("role_revision") != context.role_binding.revision:
             raise BridgeError("任务绑定对应的人格或会话已变化，请重新绑定。")
 
-    async def tool(self, event, operation, task_id="", notice_id="", input_json=""):
+    async def tool(self, event, operation, task_id="", notice_id="", input_json="", detail=False):
         try:
             context = await self.authorize(event)
             owner = event.unified_msg_origin
@@ -177,10 +182,15 @@ class DshTasks:
             session = self.select(owner, task_id)
             self.check_binding(session, context)
             if operation == "progress":
-                progress = await read_progress(self.client, session)
-                full_notices = (await self.client.request("session.getNotices", identity(session))).get("notices", [])
-                notices = [n for n in full_notices if n.get("status") == "open" and n.get("responseRequired") is True]
-                self._presentations[event] = [(session, notice) for notice in notices]
+                from .summaries import detailed_requested, summarize_progress
+                if detail and not detailed_requested(event.message_str):
+                    raise BridgeError("详细读取需要本轮用户明确要求再详细一些或查看近十条回复。")
+                progress = await read_progress(self.client, session, detailed=detail)
+                progress = await summarize_progress(self, owner, session, progress, detailed=detail)
+                if not detail:
+                    full_notices = (await self.client.request("session.getNotices", identity(session))).get("notices", [])
+                    notices = [n for n in full_notices if n.get("status") == "open" and n.get("responseRequired") is True]
+                    self._presentations[event] = [(session, notice) for notice in notices]
                 return {"ok": True, "progress": progress}
             from .control import authorize_control
             lock = self._locks.setdefault(owner, asyncio.Lock())
@@ -246,7 +256,8 @@ class DshTasks:
         marker = [latest.get("id"), latest.get("revision")] if latest else []
         if previous is not None and marker and marker != previous:
             self.store.enqueue(stable_id(owner, sid, "end", marker), owner, sid,
-                               {"kind": "turn_ended", "status": latest.get("status"),
+                               {"kind": "error" if (latest.get("content") or {}).get("reason", {}).get("kind") == "error" else "turn_ended",
+                                "status": latest.get("status"),
                                 "sequence": latest.get("source", {}).get("lastSeq")})
         self.store.observe(owner, sid, "last_end", marker)
         notices = (await self.client.request("session.getNotices", identity(session))).get("notices", [])
@@ -257,10 +268,23 @@ class DshTasks:
             self.store.enqueue(stable_id(owner, sid, "notice", marker), owner, sid,
                                {"kind": "interaction", "notice_id": notice["noticeId"], "revision": notice.get("revision")})
 
+    async def _deliver_pending(self, session, report):
+        from .reply import deliver_report
+        try:
+            await deliver_report(self, session, report)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("[CompanionV2] DSH task report deferred error_type=%s", type(error).__name__)
+
     async def _run(self):
         backoff = 0
         while not self._closed:
             try:
+                was_connected = self.client.connected
+                await self.client.connect()
+                if not was_connected:
+                    logger.info("[CompanionV2] DSH bridge authenticated; owner tools ready")
                 bindings = self.store.bindings()
                 if bindings:
                     for owner, session in bindings:
@@ -272,20 +296,24 @@ class DshTasks:
                             if not self.client.connected:
                                 raise
                             logger.warning("[CompanionV2] DSH task poll skipped error_type=%s", type(error).__name__)
-                    for report in self.store.pending_reports():
+                    self._report_tasks = {k: t for k, t in self._report_tasks.items() if not t.done()}
+                    pending = sorted(self.store.pending_reports(), key=lambda r: r["payload"].get("kind") == "turn_ended")
+                    for report in pending:
+                        if report["id"] in self._report_tasks or len(self._report_tasks) >= 4:
+                            continue
+                        # Reserve capacity for urgent notices while one summary is running.
+                        routine = report["payload"].get("kind") == "turn_ended"
+                        if routine and any(k.startswith("routine:") for k in self._report_tasks):
+                            continue
                         matches = [s for owner, s in bindings if owner == report["owner"] and s["externalSessionId"] == report["external_id"]]
                         if not matches:
                             self.store.report_state(report["id"], "expired")
                             continue
-                        from .reply import deliver_report
-                        try:
-                            await deliver_report(self, matches[0], report)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as error:
-                            if not self.client.connected:
-                                raise
-                            logger.warning("[CompanionV2] DSH task report deferred error_type=%s", type(error).__name__)
+                        task_key = ("routine:" if routine else "") + report["id"]
+                        if task_key in self._report_tasks:
+                            continue
+                        self._report_tasks[task_key] = asyncio.create_task(
+                            self._deliver_pending(matches[0], report), name="companion-dsh-report")
                 self._last_error = None
                 backoff = 0
             except asyncio.CancelledError:

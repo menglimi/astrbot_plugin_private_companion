@@ -1046,6 +1046,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         else:
             logger.warning("[CompanionV2] 绑定命令未被受理")
 
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=234000)
+    async def receive_companion_dsh_command(self, event: AstrMessageEvent):
+        from .astrbot_host.dsh.commands import handle_command
+        await handle_command(self, event)
+
     def _core_reply_owner_token(self):
         token = getattr(self, "_core_reply_owner", None)
         if token is None:

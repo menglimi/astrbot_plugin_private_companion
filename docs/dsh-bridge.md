@@ -13,7 +13,25 @@ The plugin connects only to a numeric loopback endpoint, authenticates using the
 
 ## Owner commands
 
-The owner can ask in private chat to list tasks or inspect a task's progress. Progress uses at most the latest two completed visible assistant text/markdown replies and ten recent status items; it excludes reasoning and raw tool arguments/results. If the evidence is incomplete, the summary says so. A turn ending is not proof the task objective succeeded.
+The following literal private-owner commands run directly in the plugin, without the chat model, its debounce wait, or background memory inference:
+
+```text
+DSH 列表
+列出DSH任务
+DSH 帮助
+DSH 绑定 TASK_ID
+DSH 解绑 TASK_ID
+```
+
+Natural progress questions and controls still use the companion's model tools. Default progress reads at most two completed assistant replies (1,000 characters each) plus ten compact status records. A separate tool-free model compresses that bounded evidence into a short summary; the chat persona should answer in about 100–200 Chinese characters. Identical evidence reuses the cached summary. If the owner explicitly asks for more detail in the current message, `detail=true` reads at most ten completed replies, at most 12,000 characters in total, without querying state or notices. The summary remains bounded; this is not an unlimited history export. Reasoning, raw tool payloads, and attachments are excluded.
+
+`dsh_tasks.summary_provider_id` selects an already configured AstrBot text provider; empty follows the companion's general model. Summary calls use empty history, no tools, bounded output and a 45-second deadline. Completion/notification judgments reuse the plugin's existing global Laya decision configuration, backend, transport and timeout through two dedicated choice questions; there is no separate chat-provider judge. If Laya is disabled/unavailable, notification falls back to completion unknown. The DSH questions do not change the ordinary reply/intervention decision contract or grant task controls.
+
+Dynamic previously delivered reports are appended to the current prompt suffix, rather than the system prompt. Fresh report evidence and tool-return summaries likewise stay after the stable conversation prefix. This preserves the opportunity for provider prefix caching; actual cache hits remain provider-dependent. The evidence-summary cache is separate and includes the selected provider and role revision. Summary failure returns bounded source evidence; internal-decision failure defaults to notifying with completion unknown.
+
+The local deployment was adapted and hot-reloaded on companion 7.3.5 / AstrBot 4.28.1. This branch adds the native decision methods to the newer upstream implementation without replacing its existing turn-completeness classifier. Runtime account configuration, Bridge endpoint files, tokens, chat histories and local deployment scripts are excluded from the PR.
+
+On a normal turn end, the summary is generated once per report and passed to the completion/notification judge. Its result is advisory evidence, never independent acceptance of the task. Repetitive, non-actionable updates may be suppressed. Error endings and native approval/question notices bypass both preprocessing models and enter the normal persona notification chain directly. End-report preparation runs in bounded background jobs so it does not block notice polling; actual sends for one role are serialized.
 
 Bind and unbind use exact commands:
 

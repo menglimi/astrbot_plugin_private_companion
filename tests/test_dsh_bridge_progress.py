@@ -103,8 +103,8 @@ class ProgressSelectionTests(unittest.TestCase):
         result = progress.select_progress({"items": [item(1, text="x" * 6001),
             item(2, type="turn.end", reason={"kind": "y" * 501})]}, {},
             [{"status": "open", "responseRequired": True, "title": "z" * 201}])
-        for text, prefix in [(result["replies"][0]["text"], "x" * 6000),
-                             (result["statuses"][0]["reason"], "y" * 500),
+        for text, prefix in [(result["replies"][0]["text"], "x" * 1000),
+                             (result["statuses"][0]["reason"], "y" * 120),
                              (result["pending"][0]["title"], "z" * 200)]:
             self.assertEqual(text, prefix + "\n[内容已截断]")
         self.assertEqual(progress.safe_text("x" * 6000, 6000), "x" * 6000)
