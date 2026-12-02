@@ -61,6 +61,7 @@ from companion_v2.conversation.media.video.narration import NativeVideoNarration
 from companion_v2.conversation.media.context_caption import ContextImageCaptionService
 from companion_v2.conversation.content.authoring_workflow import ContentAuthoringWorkflow
 from companion_v2.conversation.media.fallback import ImageReviewFallback, OWNER as FALLBACK_OWNER
+from companion_v2.role_work.interests import RoleInterests
 from companion_v2.conversation.messages import ConversationMessages, DELIVERY_KIND, REPLY_ACTION, REPLY_KIND
 from companion_v2.conversation.tool_loop import LocalRoleTools
 from companion_v2.diagnostics.service import DiagnosticService
@@ -359,6 +360,7 @@ class CompanionApplication:
                       if qzone_transport is not None else None)
         self.proactive = ProactiveContacts(self.configuration, memory_push=memory_push)
         self.memory_push = memory_push
+        self.role_interests = RoleInterests(runtime)
         self.role_life = PersistentRoleLifeLedger(runtime, now=self.now)
         self.role_growth = PersistentRoleGrowthLedger(runtime, now=self.now)
         self.relationship_memories = RelationshipMemoryService(runtime, now=self.now)
@@ -475,7 +477,7 @@ class CompanionApplication:
         self.messages = ConversationMessages(self.tasks, relationships=self.relationship_memories,
                                              memory=self.memory, life=self.life_context, open_items=self.open_items,
                                              role_growth=self.role_growth_context, role_state=self.role_state,
-                                             role_self_review=self.role_self_review_context,
+                                             role_self_review=self.role_self_review_context, role_interests=self.role_interests,
                                              expression_style=self.expression_style_context,
                                              calendar=self.calendar,
                                              reference_materials=self.references,

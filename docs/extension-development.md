@@ -69,6 +69,8 @@ reply = await api.react(watch_notes, video_meta, unified_msg_origin=event.unifie
 
 聊天观看（`source="chat"`）必须用关键字参数 `unified_msg_origin` 传入原始事件的私聊标识；该标识只用于路由，不传给模型。未知窗口、群聊和缺少来源的观看不会进入私聊生活记录。自主浏览（`source="browse"`）仍使用两个位置参数，要求宿主只有一个已绑定的私聊窗口。归属不明确或模型无法给出感想时，调用方可保留客观观看笔记并跳过账号操作。
 
+角色从感想里提取自己喜欢的话题，以及对视频作者的兴趣。观看记录和兴趣证据在同一事务中保存。有 `uploader_mid` 时按账号累计证据，作者改名后显示新名字。缺少 MID 时按名字匹配，同名账号有多个时，证据单独保存在名字下。生活设置中的「角色的初始兴趣」（`role.life.interest_seeds`）每行接受一个话题，创作者写作 `creator:名字`，留空可关闭种子。之后每周权重衰减 10%，连续 30 天没有证据的兴趣会淡出聊天背景。
+
 ## 数据与身份
 
 - 读取请求包含 `context.scope`、`context.role`、`role_binding_revision`、`context.user`、`principal` 与 `audience`。把这些字段作为归属边界使用，不能仅凭昵称、查询文本或单个平台用户 ID 合并数据。

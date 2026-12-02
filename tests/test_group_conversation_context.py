@@ -330,6 +330,8 @@ class GroupContextTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         context, second = await self.receive("下一位成员继续聊天", sender="201")
         saved = json.loads(app.messages.batch(first)["contributions_json"])
         self.assertIn("cross_window", saved)
+        interests, = [item for item in self.view(context, second).context.materials if item.owner == "role.interests"]
+        self.assertIn("编程", interests.payload)
         self.assertEqual(saved["role_profile"]["fields"]["name"], "小雨")
         saved["busy_delay"] = True
         with app.runtime.transaction() as connection:
@@ -343,6 +345,7 @@ class GroupContextTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
                                ("cross_window", {"context_key": "another-conversation"}),
                                ("cross_window", {"payload": {"private_content": "不得带入群聊"}}),
                                ("role_profile", {"role_id": "another-role"}),
+                               ("role_interests", {"owner": "another-role"}),
                                ("busy_delay", 1), ("relationship_profile", {})):
             with self.subTest(field=field, changes=changes):
                 forged = deepcopy(saved)

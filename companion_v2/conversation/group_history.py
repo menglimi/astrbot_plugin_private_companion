@@ -8,6 +8,7 @@ import json
 from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.delivery.media import payload_hash
+from companion_v2.role_work.interests import interest_block
 from companion_v2.sources.dependencies import key as source_key
 from .awareness_context import ConversationAwarenessContext
 from .foreground import ContributionState
@@ -170,7 +171,7 @@ class GroupReplyHistory:
         if (type(saved) is not dict
                 or set(saved) - {"inputs", "materials", "group_context", "group_memory", "reply_settings",
                                  "expression_style", "person_card", "group_network", "cross_window",
-                                 "role_profile", "busy_delay"}
+                                 "role_profile", "role_interests", "busy_delay"}
                 or type(saved.get("inputs")) is not list or not 1 <= len(saved["inputs"]) <= 32
                 or type(saved.get("materials")) is not list or len(saved["materials"]) > 32):
             raise TaskError("group_reply_profile", "group history has no reader for another profile's material")
@@ -181,6 +182,7 @@ class GroupReplyHistory:
                 groups.messages.group_network.validate_snapshot(saved["group_network"], original)
             if "cross_window" in saved:
                 ConversationAwarenessContext.validate_snapshot(saved["cross_window"], original)
+            interest_block(saved.get("role_interests"), original)
             if "role_profile" in saved:
                 groups.messages.role_profile_context.instruction(saved["role_profile"], original)
             if "busy_delay" in saved and saved["busy_delay"] is not True:
