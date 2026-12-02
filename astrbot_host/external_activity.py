@@ -22,6 +22,9 @@ MAX_INPUT_CHARS = 8192
 MAX_WATCH_NOTES_CHARS = 65536
 MAX_SUMMARY_CHARS = 4000
 MAX_ITEMS = 20
+# Long Watches give the role long notes, so her Reaction can take minutes to write.
+REACTION_TIMEOUT_DEFAULT = 180
+REACTION_TIMEOUT_RANGE = (30, 600)
 
 
 def activity_context_document(context):
@@ -37,6 +40,16 @@ def _private_origin(scope):
     if scope.kind is ScopeKind.PRIVATE and scope.session_id:
         return f"{scope.platform}:FriendMessage:{scope.session_id}"
     return None
+
+
+def reaction_timeout_seconds(config):
+    """The plugin's ``runtime.watch_reaction_timeout_seconds``, kept within its range."""
+    runtime = config.get("runtime") if hasattr(config, "get") else None
+    value = runtime.get("watch_reaction_timeout_seconds") if hasattr(runtime, "get") else None
+    if type(value) is not int:
+        return REACTION_TIMEOUT_DEFAULT
+    low, high = REACTION_TIMEOUT_RANGE
+    return min(max(value, low), high)
 
 
 def _bounded_inputs(value):
@@ -190,7 +203,8 @@ class ExternalActivityHost:
                     "creator_weight 表示感想中对这位作者本人的兴趣。强度在 0 到 1 之间。"
                     "没有兴趣用空数组和 0，不照抄标签，不因看完就当成喜欢。",
                 prompt=encode_prompt({"watch_notes": watch_notes, "video_meta": video_meta}),
-                contexts=[], max_tokens=1000), timeout=60)
+                contexts=[], max_tokens=1000),
+                timeout=reaction_timeout_seconds(getattr(self.controller, "config", None)))
         except asyncio.TimeoutError as error:
             raise TaskError("external_activity_model_timeout", "the role's text provider timed out") from error
         if getattr(response, "role", "assistant") != "assistant" or getattr(response, "tools_call_name", ()):

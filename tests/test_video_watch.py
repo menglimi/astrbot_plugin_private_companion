@@ -464,6 +464,39 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(raised.exception.code, code)
         self.assertEqual(self.app.role_life.activities_for_role(self.life_manager.owner), ())
 
+    async def _react_after(self, model_seconds):
+        """React while one second of model time and of the limit each take a millisecond."""
+        limits, real_wait_for = [], asyncio.wait_for
+
+        async def slow_reply(**kwargs):
+            await asyncio.sleep(model_seconds / 1000)
+            return NS(completion_text=json.dumps(VERDICT, ensure_ascii=False))
+
+        async def scaled_wait_for(awaitable, timeout=None):
+            if getattr(awaitable, "cr_code", None) is not slow_reply.__code__:
+                return await real_wait_for(awaitable, timeout)
+            limits.append(timeout)
+            return await real_wait_for(awaitable, timeout / 1000)
+
+        with patch.object(self.native.provider, "text_chat", slow_reply), \
+                patch("astrbot_host.external_activity.asyncio.wait_for", scaled_wait_for):
+            try:
+                return await self.api.react(NOTES, META, unified_msg_origin=ORIGIN), limits
+            except TaskError as error:
+                return error, limits
+
+    async def test_a_reaction_slower_than_a_minute_still_records_the_watch(self):
+        reply, limits = await self._react_after(90)
+        self.assertEqual((reply, limits), (VERDICT, [180]))
+        watches = self.app.role_life.activities_for_role(self.life_manager.owner)
+        self.assertEqual([watch.checkpoint for watch in watches], [VERDICT["reaction"]])
+
+    async def test_a_reaction_past_the_configured_limit_fails_with_the_timeout_code(self):
+        self.controller.config.setdefault("runtime", {})["watch_reaction_timeout_seconds"] = 60
+        error, limits = await self._react_after(90)
+        self.assertEqual((error.code, limits), ("external_activity_model_timeout", [60]))
+        self.assertEqual(self.app.role_life.activities_for_role(self.life_manager.owner), ())
+
     async def test_memory_companion_receives_one_bot_self_experience_after_completion(self):
         bridge = RecordingBridge(fail=("record_persona_life",))
         with patch.object(self.native, "get_all_stars", return_value=[FakeStar(FakeModule(bridge))], create=True):

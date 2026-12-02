@@ -869,6 +869,12 @@
         "type": "int",
         "default": 300
       },
+      "watch_reaction_timeout_seconds": {
+        "description": "观看感想超时秒数",
+        "hint": "角色看完视频后写感想与互动决定时等待模型的上限，范围 30–600。长视频的观看笔记更长，模型常需一分钟以上；超时则这次观看不记录，也不点赞、收藏或关注。",
+        "type": "int",
+        "default": 180
+      },
       "part_gap_seconds": {
         "description": "分段间隔秒数",
         "type": "int",
