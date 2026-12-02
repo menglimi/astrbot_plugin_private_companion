@@ -10,6 +10,8 @@ import unittest
 from PIL import Image
 
 from astrbot_host.native_extensions.images import ImageReferenceLease, _inspect_role_reference
+from astrbot_host.native_extensions.image_native.adapter import NativeImageProvider
+from astrbot_host.native_extensions.image_native.references import EDIT_REFERENCE_ROLES
 from companion_v2.execution.models import TaskError
 from companion_v2.conversation.external_tools import ExternalToolExecutor
 from companion_v2.foundation.refs import ScopeKind
@@ -28,6 +30,19 @@ def lease_for(action, arguments, tickets, recheck):
 
 
 class NativeImageReferenceTests(unittest.TestCase):
+    def test_edit_reference_role_enum_is_sorted_in_the_provider_manifest(self):
+        provider = NativeImageProvider.__new__(NativeImageProvider)
+        provider.owner = NS(generation=1, _live=lambda: None)
+        provider.version = "test"
+        provider._closed = False
+        provider.artifact_hash = "test"
+
+        manifest = provider.manifest()
+        edit_tool = next(tool for tool in manifest["tools"] if tool["action"] == "image.edit")
+        actual = edit_tool["parameters"]["properties"]["reference_roles"]["items"]["enum"]
+
+        self.assertEqual(actual, sorted(EDIT_REFERENCE_ROLES))
+
     def tickets(self):
         return [{"reference_handle": "source-handle", "reference_id": "source-id", "content_hash": "a" * 64,
                  "position": 0, "used": False, "image": NS(content=b"source-bytes")},

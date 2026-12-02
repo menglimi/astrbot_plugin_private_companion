@@ -100,7 +100,7 @@ class NativeImageProvider:
                 properties["reference_indices"] = {"type": "array", "items": {"type": "integer"},
                     "description": "可选：按 0 起始编号精确选择本轮私聊或群聊附图；省略时自动选中本轮附图/引用图，若本轮无图则自动选用当前会话最近生成的图片；仅使用 reference_ids 时才填写 []。"}
                 properties["reference_roles"] = {"type": "array",
-                    "items": {"type": "string", "enum": list(EDIT_REFERENCE_ROLES)},
+                    "items": {"type": "string", "enum": sorted(EDIT_REFERENCE_ROLES)},
                     "description": "按 reference_indices 的选择顺序、再按 reference_ids 顺序指定用途；必须属于素材声明的角色用途。"}
             elif operation == "mask_edit":
                 properties["reference_ids"] = {"type": "array", "items": {"type": "string"},

@@ -14,6 +14,7 @@ from functools import wraps
 import json
 import math
 from logging import getLogger
+from time import monotonic
 from types import MappingProxyType
 from typing import Callable
 from uuid import uuid4
@@ -29,6 +30,20 @@ from .models import (
     ClaimResult, Lane, QUEUED, SideEffect, SupervisorLimits, TERMINAL, TaskClaim, TaskContext,
     TaskError, TaskRecord, TaskRegistration, TaskResult, TaskSpec, WorkerAttempt, WorkerOwnership,
     WorkerStopRecovery, digest, encode, require, stamp,
+)
+from .retention import (
+    ACTIVE_STATES,
+    PERIODIC_HIGH_WATER_RATIO,
+    PERIODIC_LOW_WATER_RATIO,
+    PruneReport,
+    RECENT_BILLING_PROTECT_HOURS,
+    SUBMIT_EVICT_MAX_BATCH,
+    SUBMIT_EVICT_RATIO,
+    UTILIZATION_WARNING_INTERVAL_SECONDS,
+    UTILIZATION_WARNING_RATIO,
+    ensure_retention_indexes,
+    prune_terminal_tasks_in_transaction,
+    task_storage_stats,
 )
 
 
@@ -69,6 +84,7 @@ class TaskSupervisor:
         self.worker_lifecycle = None
         self.execution_guard = None
         self._execution_leases = {}
+        self._last_utilization_warn_at = 0.0
         # A dashboard preview may rebuild an already persisted prompt after a
         # process restart. It may recheck scope/source authority, but it must
         # never acquire or renew an execution lease. Context-local state keeps
@@ -134,6 +150,76 @@ class TaskSupervisor:
             raise TaskError("supervisor_limits_changed", "shared quota configuration differs")
         return row
 
+    def _maybe_warn_utilization(self, connection, total: int, *, active: int | None = None, force: bool = False) -> None:
+        limit = max(1, int(self.limits.retained_tasks))
+        threshold = max(1, int(math.ceil(limit * UTILIZATION_WARNING_RATIO)))
+        if total < threshold:
+            return
+        now_mono = monotonic()
+        if not force and self._last_utilization_warn_at and (now_mono - self._last_utilization_warn_at) < UTILIZATION_WARNING_INTERVAL_SECONDS:
+            return
+        if active is None:
+            active_list = ", ".join(f"'{state}'" for state in ACTIVE_STATES)
+            active = int(
+                connection.execute(f"SELECT COUNT(*) FROM execution_tasks WHERE state IN ({active_list})").fetchone()[0]
+            )
+        if active < threshold and total < limit:
+            return
+        self._last_utilization_warn_at = now_mono
+        logger.warning(
+            "[CompanionV2] 任务存储占用偏高 total=%d active=%d terminal=%d limit=%d active_pct=%.1f%%",
+            total,
+            active,
+            max(0, total - active),
+            limit,
+            (active * 100.0) / limit,
+        )
+
+    def storage_stats(self) -> dict:
+        """Return indexed task storage utilization diagnostics."""
+        with self.runtime.read_snapshot() as connection:
+            return task_storage_stats(connection, limits=self.limits)
+
+    def prune_terminal_tasks(
+        self,
+        *,
+        retention_days: int | None = None,
+        high_water_ratio: float | None = PERIODIC_HIGH_WATER_RATIO,
+        low_water_ratio: float | None = PERIODIC_LOW_WATER_RATIO,
+        max_total: int | None = None,
+        max_delete: int | None = None,
+        recent_protect_hours: int = RECENT_BILLING_PROTECT_HOURS,
+        emergency_evict: bool = False,
+        protect_asset_tasks: bool = True,
+        now: datetime | None = None,
+    ) -> PruneReport:
+        """Reclaim oldest prunable terminal tasks in a single FK-safe transaction."""
+        limit = int(self.limits.retained_tasks)
+        high_water_total = None
+        low_water_total = None
+        if high_water_ratio is not None:
+            high_water_total = max(1, int(math.ceil(limit * float(high_water_ratio))))
+        if low_water_ratio is not None:
+            low_water_total = max(0, min(limit - 1 if limit > 1 else 0, int(limit * float(low_water_ratio))))
+        with self.runtime.transaction() as connection:
+            if self.generation is not None:
+                self._active()
+            ensure_retention_indexes(connection)
+            report = prune_terminal_tasks_in_transaction(
+                connection,
+                now=now or self._now(),
+                retention_days=retention_days,
+                max_total=max_total,
+                high_water_total=high_water_total,
+                low_water_total=low_water_total,
+                max_delete=max_delete,
+                recent_protect_hours=recent_protect_hours,
+                emergency_evict=emergency_evict,
+                protect_asset_tasks=protect_asset_tasks,
+            )
+            self._maybe_warn_utilization(connection, report.remaining_total)
+            return report
+
     @outcome
     def start(self, *, expected_generation: int) -> int:
         if type(expected_generation) is not int or expected_generation < 0:
@@ -142,22 +228,61 @@ class TaskSupervisor:
             row = connection.execute("SELECT * FROM task_supervisor WHERE singleton = 1").fetchone()
             if (row["generation"] if row else 0) != expected_generation:
                 raise TaskError("supervisor_generation_conflict", "another supervisor already started")
+            ensure_retention_indexes(connection)
+            now = self._now()
+            current = asdict(self.limits)
+            retained_before = int(connection.execute("SELECT COUNT(*) FROM execution_tasks").fetchone()[0])
+            high_water = max(1, int(math.ceil(current["retained_tasks"] * PERIODIC_HIGH_WATER_RATIO)))
+            if retained_before >= current["retained_tasks"] or retained_before >= high_water:
+                low_water = max(
+                    0,
+                    min(
+                        current["retained_tasks"] - 1 if current["retained_tasks"] > 1 else 0,
+                        int(current["retained_tasks"] * PERIODIC_LOW_WATER_RATIO),
+                    ),
+                )
+                # Self-heal saturated or lowered-capacity stores before evaluating limits
+                # so accumulated terminal history never bricks startup.
+                startup_prune = prune_terminal_tasks_in_transaction(
+                    connection,
+                    now=now,
+                    max_total=low_water,
+                    recent_protect_hours=RECENT_BILLING_PROTECT_HOURS,
+                    emergency_evict=retained_before >= current["retained_tasks"],
+                )
+                if startup_prune.tasks_deleted:
+                    logger.info(
+                        "[CompanionV2] 启动任务历史自愈清理完成 pruned=%d child_rows=%d before=%d after=%d limit=%d",
+                        startup_prune.tasks_deleted,
+                        startup_prune.child_rows_deleted,
+                        retained_before,
+                        startup_prune.remaining_total,
+                        current["retained_tasks"],
+                    )
             if row and row["limits_json"] != encode(self.limits):
                 previous = json.loads(row["limits_json"])
-                current = asdict(self.limits)
-                # background_slots is a pure dynamic concurrency cap and can be
-                # adjusted safely in either direction without invalidating queued
-                # or retained tasks; other capacities stay increase-only.
+                # background_slots is a pure dynamic concurrency cap and retained_tasks
+                # is a bounded history ring-buffer cap: both can be adjusted in either
+                # direction once non-prunable rows fit inside retained_tasks. Lane
+                # foreground slots and queue reservations remain increase-only.
                 capacity_compatible = (
                     set(previous) == set(current)
                     and all(
                         type(previous[key]) is int
-                        and (key == "background_slots" and value >= 1 or previous[key] <= value)
+                        and (
+                            (key in ("background_slots", "retained_tasks") and value >= 1)
+                            or previous[key] <= value
+                        )
                         for key, value in current.items()
                     )
                 )
-                retained = connection.execute("SELECT COUNT(*) FROM execution_tasks").fetchone()[0]
-                if not capacity_compatible or retained > current["retained_tasks"]:
+                active_list = ", ".join(f"'{state}'" for state in ACTIVE_STATES)
+                active_retained = int(
+                    connection.execute(
+                        f"SELECT COUNT(*) FROM execution_tasks WHERE state IN ({active_list})"
+                    ).fetchone()[0]
+                )
+                if not capacity_compatible or active_retained > current["retained_tasks"]:
                     raise TaskError("supervisor_limits_changed", "only safe task capacity increases can be adopted at startup")
                 # A larger lane or queue budget does not invalidate retained
                 # work. The new generation still fences previous supervisors;
@@ -166,7 +291,9 @@ class TaskSupervisor:
             connection.execute("""INSERT INTO task_supervisor VALUES (1, ?, ?, ?)
                 ON CONFLICT(singleton) DO UPDATE SET generation = excluded.generation,
                 limits_json = excluded.limits_json,
-                started_at = excluded.started_at""", (generation, encode(self.limits), stamp(self._now())))
+                started_at = excluded.started_at""", (generation, encode(self.limits), stamp(now)))
+            retained_after = int(connection.execute("SELECT COUNT(*) FROM execution_tasks").fetchone()[0])
+            self._maybe_warn_utilization(connection, retained_after)
         self.generation = generation
         return generation
 
@@ -396,12 +523,44 @@ class TaskSupervisor:
                 raise TaskError("task_id_conflict", "task ID already exists")
             if not now < spec.deadline_at <= now + timedelta(days=7):
                 raise TaskError("task_deadline_invalid", "new tasks require a future deadline within seven days")
-            total = connection.execute("SELECT COUNT(*) FROM execution_tasks").fetchone()[0]
             queued = connection.execute("""SELECT COUNT(*) FROM execution_tasks
                 WHERE lane = ? AND state IN ('created', 'admitted', 'running', 'retry_scheduled', 'cancelling')""",
                 (definition.lane.value,)).fetchone()[0]
-            if total >= self.limits.retained_tasks or queued >= self.limits.queued_per_lane:
+            if queued >= self.limits.queued_per_lane:
                 raise TaskError("task_queue_full", "bounded task storage or this lane's queue is full")
+            total = int(connection.execute("SELECT COUNT(*) FROM execution_tasks").fetchone()[0])
+            if total >= self.limits.retained_tasks:
+                evict_batch = max(1, min(SUBMIT_EVICT_MAX_BATCH, int(self.limits.retained_tasks * SUBMIT_EVICT_RATIO)))
+                evict_target = max(0, min(self.limits.retained_tasks - 1, self.limits.retained_tasks - evict_batch))
+                pruned = prune_terminal_tasks_in_transaction(
+                    connection,
+                    now=now,
+                    max_total=evict_target,
+                    max_delete=max(total - evict_target, evict_batch),
+                    recent_protect_hours=RECENT_BILLING_PROTECT_HOURS,
+                    emergency_evict=True,
+                )
+                total = pruned.remaining_total
+                active_total = pruned.remaining_active
+                if pruned.tasks_deleted:
+                    logger.info(
+                        "[CompanionV2] 任务提交触发历史终态自动淘汰 pruned=%d child_rows=%d remaining=%d active=%d limit=%d",
+                        pruned.tasks_deleted,
+                        pruned.child_rows_deleted,
+                        total,
+                        active_total,
+                        self.limits.retained_tasks,
+                    )
+                if active_total >= self.limits.retained_tasks:
+                    self._maybe_warn_utilization(connection, total, active=active_total)
+                    raise TaskError("task_queue_full", "bounded task storage or this lane's queue is full")
+                if total >= self.limits.retained_tasks:
+                    # Remaining excess rows are all protected terminal records (e.g. pending
+                    # deliveries, judge_pending contacts, or album-asset tasks): warn without
+                    # deadlocking active work needed to drain them.
+                    self._maybe_warn_utilization(connection, total, active=active_total)
+            else:
+                self._maybe_warn_utilization(connection, total)
             self._validate_inputs(entry, spec, now)
             self._check_execution(spec, definition, submitting=True)
             data = {"spec": asdict(spec), "definition_hash": digest(definition), "definition": asdict(definition),

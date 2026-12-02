@@ -13,6 +13,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone as utc_timezone
 import inspect
 import json
+from logging import getLogger
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from companion_v2.host.tick_budget import StagedOffload
@@ -1170,6 +1172,10 @@ async def advance_phone_actions_async(pa: PhoneActionService):
     return await _run_staged(stage_phone_actions(pa), pa.advance)
 
 
+_STATE_BINDING_BOOT_GRACE_SECONDS = 2.0
+logger = getLogger(__name__)
+
+
 def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
     """Prepare state patrol, schedule sweep, and preflight SQLite IO for off-loop execution."""
     if not uses_default_method(sm, StateMaintenance, "advance"):
@@ -1178,8 +1184,36 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
         return StagedOffload("skip")
     reaped_updates = sm.collect_reaped_workers()
     reaped_persisted = [False]
+    claimed_schedule: list[tuple[str, int, str, str] | None] = [None]
     has_active_workers = bool(sm.workers)
     active_worker_keys = frozenset(sm.workers)
+    started_monotonic = getattr(getattr(sm, "app", None), "_started_monotonic", None)
+
+    def _restore_claimed_schedule() -> None:
+        claimed = claimed_schedule[0]
+        if claimed is None:
+            return
+        claimed_schedule[0] = None
+        schedule_key, schedule_revision, original_next_at, pushed_next_at = claimed
+        try:
+            with sm.runtime.transaction() as connection:
+                restored = connection.execute(
+                    "UPDATE role_state_schedules SET next_at = ? "
+                    "WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1",
+                    (original_next_at, schedule_key, pushed_next_at, schedule_revision),
+                )
+            if restored.rowcount:
+                sm._scan_after = None
+                logger.info(
+                    "[CompanionV2] 状态维护派发遇并发或中止，已回滚下次计划时间 schedule=%s",
+                    schedule_key[:12],
+                )
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 状态维护计划时间回滚跳过 schedule=%s error_type=%s",
+                schedule_key[:12],
+                type(error).__name__,
+            )
 
     def scan_state():
         from companion_v2.external_ownership import registry_for
@@ -1202,6 +1236,11 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
             ORDER BY next_at, context_key LIMIT 16""",
             (after[0], after[0], after[0], after[1]) if after else (None, None, None, None),
         )
+        in_boot_grace = (
+            not sm.bindings
+            and isinstance(started_monotonic, (int, float))
+            and (monotonic() - started_monotonic) < _STATE_BINDING_BOOT_GRACE_SECONDS
+        )
         for row in rows:
             sm._scan_after = (row["next_at"], row["context_key"])
             now = sm.tasks.now()
@@ -1210,6 +1249,13 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
             context = TaskContext.restore(json.loads(row["context_json"]))
             active_binding = sm._current_role_binding(context)
             if active_binding is None:
+                if in_boot_grace:
+                    sm._scan_after = None
+                    logger.debug(
+                        "[CompanionV2] 启动宽限期内暂缓状态维护上下文预检 schedule=%s",
+                        row["context_key"][:12],
+                    )
+                    return None, False
                 sm._record_preflight(
                     row, context, state="waiting", code="state_role_context_unavailable", stage="binding"
                 )
@@ -1299,12 +1345,15 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                             )
                     continue
                 sm._budget_checks.pop(context.key, None)
+                if sm.workers:
+                    return None, False
+                pushed_next_at = stamp(now + timedelta(minutes=settings["maintenance_minutes"]))
                 with sm.runtime.transaction() as connection:
                     updated = connection.execute(
                         "UPDATE role_state_schedules SET next_at = ? "
                         "WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1",
                         (
-                            stamp(now + timedelta(minutes=settings["maintenance_minutes"])),
+                            pushed_next_at,
                             row["context_key"],
                             row["next_at"],
                             row["revision"],
@@ -1312,6 +1361,7 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                     )
                     if not updated.rowcount:
                         continue
+                claimed_schedule[0] = (row["context_key"], row["revision"], row["next_at"], pushed_next_at)
                 request_id = "state-period-" + digest([context.key, row["revision"], row["next_at"]])
                 return (context, instruction, request_id, row["context_key"], row["revision"]), False
             except TaskError as error:
@@ -1327,17 +1377,23 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
             sm.requeue_reaped_workers(reaped_updates)
         launch_spec, notify_more = scanned
         if launch_spec is not None and not sm.closed and not sm.workers:
+            claimed_schedule[0] = None
             context, instruction, request_id, schedule_key, schedule_revision = launch_spec
             worker = asyncio.create_task(sm.run(context, instruction, request_id))
             sm.workers[context.key] = worker
             sm.worker_schedules[context.key] = (schedule_key, schedule_revision)
             worker.add_done_callback(lambda done: sm.app.notify())
+        elif launch_spec is not None:
+            _restore_claimed_schedule()
+            if not sm.closed:
+                sm.app.notify()
         elif notify_more:
             sm.app.notify()
 
     def cleanup_state():
         if reaped_updates and not reaped_persisted[0]:
             sm.requeue_reaped_workers(reaped_updates)
+        _restore_claimed_schedule()
 
     return StagedOffload("offload", scan=scan_state, apply=apply_state, cleanup=cleanup_state)
 

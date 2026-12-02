@@ -501,6 +501,9 @@ class ContactSchedule:
                             "the latest private conversation has no stable identity")
         origin, batch, event = self._origin(context, batch_id, at)
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
+        kill_reason = preferences.kill_switch_reason() if hasattr(preferences, "kill_switch_reason") else None
+        if kill_reason:
+            raise TaskError(kill_reason, "automatic opportunities are disabled")
         values = getattr(preferences, "values", None)
         if isinstance(values, Mapping) and not values.get("automatic_enabled", True):
             raise TaskError("contact_automatic_disabled", "automatic opportunities are disabled")
@@ -517,6 +520,8 @@ class ContactSchedule:
 
     def validate_origin(self, context, origin, at):
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
+        if preferences.master_disabled():
+            raise TaskError("proactive_disabled", "proactive contact is disabled")
         automatic_reason = preferences.automatic_reason()
         if automatic_reason:
             raise TaskError(automatic_reason, "automatic opportunities are disabled")
@@ -638,7 +643,7 @@ class ContactSchedule:
             return None
         instruction, _ = self.bound_role(context, at)
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
-        if preferences.automatic_reason():
+        if preferences.kill_switch_reason():
             return None
         sleep = from_health_source(self.health_source, at)
         if sleep is not None and sleep.quiet_until > at:
@@ -694,6 +699,9 @@ class ContactSchedule:
         if automatic_reason:
             reason = "automatic_contact_disabled" if automatic_reason == "contact_automatic_disabled" else automatic_reason
             self._note_window(context, row, at, "settings", "skipped", reason)
+            return None
+        if preferences.master_disabled():
+            self._note_window(context, row, at, "settings", "skipped", "contact_settings_disabled")
             return None
         sleep = from_health_source(self.health_source, at)
         if sleep is not None and sleep.quiet_until > at:
@@ -1578,10 +1586,34 @@ class ContactSchedule:
                           stage, outcome, reason_code, purpose=purpose)
         return result
 
+    def _kill_switch_reason(self, context, at):
+        """Return diagnostic reason code if proactive or automatic contact is currently disabled."""
+        preferences_store = getattr(self.contacts, "preferences", None)
+        read = getattr(preferences_store, "read", None)
+        if not callable(read):
+            return None
+        result = read(context, observed_at=at)
+        if not getattr(result, "is_success", False):
+            return None
+        prefs = result.unwrap()
+        automatic_reason_fn = getattr(prefs, "automatic_reason", None)
+        automatic_reason = automatic_reason_fn() if callable(automatic_reason_fn) else None
+        if automatic_reason:
+            return "automatic_contact_disabled" if automatic_reason == "contact_automatic_disabled" else automatic_reason
+        master_disabled_fn = getattr(prefs, "master_disabled", None)
+        if callable(master_disabled_fn) and master_disabled_fn():
+            return "contact_settings_disabled"
+        return None
+
     async def _run(self, plan):
         context, opportunity, intents, instruction, origin = plan
         purpose = intents[0].purpose if intents else None
         try:
+            disabled_reason = self._kill_switch_reason(context, self.tasks.now())
+            if disabled_reason is not None:
+                self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
+                                  "settings", "skipped", disabled_reason, purpose=purpose)
+                return None
             if "bound_role" in origin:
                 _, guard = self.bound_role(context, self.tasks.now(), origin=origin)
                 if guard is not None and await guard(context.scope, context.role_binding) != instruction:
@@ -1665,6 +1697,11 @@ class ContactSchedule:
                 origin = {key: value for key, value in origin.items() if key != "news_pending"}
                 origin["news_event"] = marker
             purpose = intents[0].purpose if intents else purpose
+            disabled_reason = self._kill_switch_reason(context, self.tasks.now())
+            if disabled_reason is not None:
+                self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
+                                  "settings", "skipped", disabled_reason, purpose=purpose)
+                return None
             result = await self.contacts.contact(context, opportunity, intents, role_instruction=instruction,
                 selection_seed=opportunity.opportunity_id, automatic_origin=origin)
             return self._record_worker_result(context, origin, result, purpose=purpose)
@@ -1695,6 +1732,21 @@ class ContactSchedule:
                 if datetime.fromisoformat(spec["deadline_at"]) <= at:
                     self._withhold(row, "judge_expired", "主动人格判定已过期，未判定的草稿不发送")
                     continue
+                contact_doc = None
+                if "contact_record" in row.keys() and row["contact_record"]:
+                    try:
+                        contact_doc = json.loads(row["contact_record"])
+                    except (TypeError, ValueError):
+                        contact_doc = None
+                is_admin_test = isinstance(contact_doc, dict) and contact_doc.get("administrator_test") is True
+                if not is_admin_test:
+                    pref_result = self.contacts.preferences.read(context, observed_at=at)
+                    if pref_result.is_success:
+                        prefs = pref_result.unwrap()
+                        has_auto_origin = isinstance(contact_doc, dict) and contact_doc.get("automatic_origin") is not None
+                        if prefs.master_disabled() or (has_auto_origin and prefs.automatic_reason()):
+                            self._withhold(row, "proactive_disabled", "主动联系已关闭，待判定的草稿不再发送")
+                            continue
                 if not self._account_available(context):
                     continue
                 to_spawn.append((context, task_id))
@@ -1728,6 +1780,11 @@ class ContactSchedule:
     def _withhold(self, row, failure, reason):
         with self.runtime.transaction():
             self.contacts.persona_judge.withheld(row["origin_key"], row["contact_id"], failure, reason=reason)
+            task_id = row["judge_task_id"] if "judge_task_id" in row.keys() else None
+            judge_state = row["judge_state"] if "judge_state" in row.keys() else None
+            if task_id and judge_state in QUEUED:
+                discard_reason = "owner_expired" if failure == "judge_expired" else "owner_unavailable"
+                self.tasks.discard_queued(task_id, reason=discard_reason, code=failure)
 
     def _peek(self, row, at):
         """Schedule one autonomous Screen peek for this window, if one is due.
@@ -1744,6 +1801,8 @@ class ContactSchedule:
             if not service.ready(context, at):
                 return False
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
+            if preferences.kill_switch_reason():
+                return False
             decision = self.screen_events.peek_due(context, preferences, at)
             if decision is None:
                 return False
@@ -1839,8 +1898,26 @@ class ContactSchedule:
             return None
         retained = self.runtime.read_one("SELECT COUNT(*) FROM execution_tasks", ())[0]
         if retained >= self.tasks.limits.retained_tasks:
-            self._note_coordinator(self.tasks.now(), "blocked", "task_storage_full")
-            return None
+            active_count = None
+            prune_fn = getattr(self.tasks, "prune_terminal_tasks", None)
+            if callable(prune_fn):
+                pruned = prune_fn(
+                    high_water_ratio=1.0,
+                    low_water_ratio=0.85,
+                    emergency_evict=True,
+                    max_delete=512,
+                    now=now,
+                )
+                active_count = getattr(pruned, "remaining_active", None)
+            if active_count is None:
+                active_count = self.runtime.read_one(
+                    "SELECT COUNT(*) FROM execution_tasks "
+                    "WHERE state IN ('created', 'admitted', 'running', 'retry_scheduled', 'cancelling')",
+                    (),
+                )[0]
+            if active_count >= self.tasks.limits.retained_tasks:
+                self._note_coordinator(self.tasks.now(), "blocked", "task_storage_full")
+                return None
         from companion_v2.conversation.native_turns import project
         legacy_rows = self._legacy_rows(cursor)
         native_rows = self._native_rows(native_cursor)
@@ -1917,8 +1994,38 @@ class ContactSchedule:
             raise error
 
     def _activate_plan(self, row, plan, available, now):
-        context, _, intents, _, origin = plan
+        context, opportunity, intents, instruction, origin = plan
         purpose = intents[0].purpose if intents else None
+        disabled_reason = self._kill_switch_reason(context, now)
+        if disabled_reason is not None:
+            self._note_window(context, row, now, "settings", "skipped", disabled_reason, purpose=purpose)
+            return available
+        if intents:
+            remaining_intents = []
+            first_cooldown = None
+            for intent in intents:
+                cooldown = self.contacts.skip_cooldown_state(
+                    context,
+                    purpose=intent.purpose,
+                    thought_id=intent.thought.thought_id,
+                    automatic_origin=origin,
+                    at=now,
+                )
+                if cooldown is None:
+                    remaining_intents.append(intent)
+                elif first_cooldown is None:
+                    first_cooldown = (intent.purpose, cooldown)
+            if not remaining_intents:
+                cooled_purpose, cooldown = first_cooldown
+                self._note_window(
+                    context, row, now, "rhythm", "skipped", cooldown["gate"],
+                    purpose=cooled_purpose, next_at=cooldown["cooldown_until"],
+                )
+                return available
+            if len(remaining_intents) != len(intents):
+                intents = tuple(remaining_intents)
+                plan = (context, opportunity, intents, instruction, origin)
+                purpose = intents[0].purpose
         if not self._account_available(context):
             self._note_window(context, row, now, "connection", "skipped", "host_account_offline", purpose=purpose)
             return available

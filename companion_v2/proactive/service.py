@@ -768,6 +768,10 @@ class ProactiveContacts:
             require(self.tasks.authorize_context(context, action=GROUP, observed_at=self.tasks.now()))
             initial_preferences = require(self.preferences.read(context, observed_at=self.tasks.now()))
             self._adopt(context, initial_preferences)
+            if not administrator_test and automatic_origin is not None:
+                kill_reason = initial_preferences.kill_switch_reason()
+                if kill_reason:
+                    raise TaskError(kill_reason, "proactive contact is disabled")
             two_stage = initial_preferences.values["generation_mode"] == "two_stage"
             plan_task_id = task_id + "-plan" if two_stage else None
             if two_stage and PLAN_KIND not in self.gateway.router.profiles:
@@ -803,6 +807,10 @@ class ProactiveContacts:
                             if preferences.snapshot.resolution_token != initial_preferences.snapshot.resolution_token:
                                 raise TaskError("contact_preferences_changed", "contact policy changed before task admission")
                             if not administrator_test:
+                                if automatic_origin is not None:
+                                    kill_reason = preferences.kill_switch_reason()
+                                    if kill_reason:
+                                        raise TaskError(kill_reason, "proactive contact is disabled")
                                 self.budget.contacts(context, preferences, at)
                             if automatic_origin is not None and automatic_origin.get("role_hash") != digest(role_instruction):
                                 raise TaskError("contact_persona_changed", "automatic contact must keep its original role instruction")
@@ -1137,6 +1145,111 @@ class ProactiveContacts:
                 return True
         return False
 
+    def skip_cooldown_state(self, context, *, purpose, thought_id=None, automatic_origin=None, at=None):
+        """Return cooldown details when repeated skips should pause new attempts.
+
+        Two deterministic gates share one contract:
+        1. Consecutive ``persona_review`` rejections on the same ``(thought_id, purpose)``
+           apply across all automatic opportunities (including event triggers) to break
+           high-frequency compose -> judge-reject retry loops.
+        2. Consecutive repeatable skips on voluntary purposes (including relationship
+           slot candidates, while excluding external ``*_event`` triggers) cool down
+           the purpose for ``PRE_COMPOSE_SKIP_COOLDOWN_MINUTES``.
+        Either gate clears immediately once fresh user input arrives after the latest skip.
+        """
+        if automatic_origin is None or not purpose:
+            return None
+        at_utc = normalize_utc(at or self.tasks.now(), field="skip cooldown clock")
+        window = timedelta(minutes=PRE_COMPOSE_SKIP_COOLDOWN_MINUTES)
+        cutoff_at = at_utc - window
+
+        if isinstance(thought_id, str) and thought_id:
+            review_rows = self.runtime.read_all(
+                """SELECT record_json, created_at FROM proactive_contacts
+                   WHERE origin_key = ?
+                     AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
+                     AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
+                     AND json_extract(record_json, '$.purpose') = ?
+                     AND json_extract(record_json, '$.thought_id') = ?
+                   ORDER BY created_at DESC LIMIT ?""",
+                (context.key, purpose, thought_id, PRE_COMPOSE_SKIP_REPEAT_THRESHOLD),
+            )
+            if len(review_rows) >= PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
+                review_stamps = []
+                for row in review_rows:
+                    try:
+                        doc = json.loads(row["record_json"])
+                    except (TypeError, ValueError):
+                        break
+                    if (isinstance(doc, dict)
+                            and doc.get("purpose") == purpose
+                            and doc.get("thought_id") == thought_id
+                            and doc.get("decision") == "skip"
+                            and doc.get("skip_reason") == "persona_review"):
+                        review_stamps.append(row["created_at"])
+                if len(review_stamps) == PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
+                    newest_at = normalize_utc(
+                        datetime.fromisoformat(review_stamps[0]),
+                        field="skip cooldown timestamp",
+                    )
+                    oldest_at = normalize_utc(
+                        datetime.fromisoformat(review_stamps[-1]),
+                        field="skip cooldown timestamp",
+                    )
+                    if (newest_at >= cutoff_at
+                            and (newest_at - oldest_at) <= window
+                            and not self._has_user_input_after(context, stamp(newest_at))):
+                        return {
+                            "gate": "persona_review_skip_cooldown",
+                            "skip_reason": "pre_compose_skip_cooldown",
+                            "cooldown_until": newest_at + window,
+                        }
+
+        has_event_trigger = isinstance(automatic_origin, dict) and any(
+            isinstance(key, str) and key != "relationship_event" and key.endswith("_event") and value is not None
+            for key, value in automatic_origin.items()
+        )
+        if not has_event_trigger and purpose in _PRE_COMPOSE_VOLUNTARY_PURPOSES:
+            recent_rows = self.runtime.read_all(
+                """SELECT record_json, created_at FROM proactive_contacts
+                   WHERE origin_key = ?
+                     AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
+                     AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
+                     AND json_extract(record_json, '$.purpose') = ?
+                   ORDER BY created_at DESC LIMIT ?""",
+                (context.key, purpose, PRE_COMPOSE_SKIP_REPEAT_THRESHOLD),
+            )
+            if len(recent_rows) >= PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
+                matched_stamps = []
+                for row in recent_rows:
+                    try:
+                        doc = json.loads(row["record_json"])
+                    except (TypeError, ValueError):
+                        break
+                    if (isinstance(doc, dict)
+                            and doc.get("purpose") == purpose
+                            and doc.get("decision") == "skip"
+                            and doc.get("skip_reason") in _PRE_COMPOSE_REPEATABLE_SKIP_REASONS):
+                        matched_stamps.append(row["created_at"])
+                if len(matched_stamps) == PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
+                    newest_at = normalize_utc(
+                        datetime.fromisoformat(matched_stamps[0]),
+                        field="skip cooldown timestamp",
+                    )
+                    oldest_at = normalize_utc(
+                        datetime.fromisoformat(matched_stamps[-1]),
+                        field="skip cooldown timestamp",
+                    )
+                    if (newest_at >= cutoff_at
+                            and (newest_at - oldest_at) <= window
+                            and not self._has_user_input_after(context, stamp(newest_at))):
+                        return {
+                            "gate": "recent_skip_cooldown",
+                            "skip_reason": "pre_compose_skip_cooldown",
+                            "cooldown_until": newest_at + window,
+                        }
+        return None
+
     def _pre_compose_skip_reason(self, job, preferences, at):
         """Cheap deterministic eligibility gate run BEFORE full ``proactive.compose`` generation.
 
@@ -1186,42 +1299,18 @@ class ProactiveContacts:
                         reason="本次机会已无可判定时间，不发送未判定的正文",
                     ),
                 }
-        origin = job.automatic_origin
-        has_event_trigger = isinstance(origin, dict) and any(
-            isinstance(key, str) and key.endswith("_event") and value is not None
-            for key, value in origin.items()
+        cooldown = self.skip_cooldown_state(
+            job.context,
+            purpose=job.intent.purpose,
+            thought_id=job.intent.thought.thought_id,
+            automatic_origin=job.automatic_origin,
+            at=at,
         )
-        if (origin is not None
-                and not has_event_trigger
-                and job.intent.purpose in _PRE_COMPOSE_VOLUNTARY_PURPOSES):
-            cutoff = stamp(at - timedelta(minutes=PRE_COMPOSE_SKIP_COOLDOWN_MINUTES))
-            recent_rows = self.runtime.read_all(
-                """SELECT record_json, created_at FROM proactive_contacts
-                   WHERE origin_key = ?
-                     AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
-                     AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
-                   ORDER BY created_at DESC LIMIT ?""",
-                (job.context.key, PRE_COMPOSE_SKIP_REPEAT_THRESHOLD),
-            )
-            if len(recent_rows) >= PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
-                matched_stamps = []
-                for row in recent_rows:
-                    try:
-                        doc = json.loads(row["record_json"])
-                    except (TypeError, ValueError):
-                        break
-                    if (isinstance(doc, dict)
-                            and doc.get("purpose") == job.intent.purpose
-                            and doc.get("decision") == "skip"
-                            and doc.get("skip_reason") in _PRE_COMPOSE_REPEATABLE_SKIP_REASONS
-                            and row["created_at"] >= cutoff):
-                        matched_stamps.append(row["created_at"])
-                if (len(matched_stamps) == PRE_COMPOSE_SKIP_REPEAT_THRESHOLD
-                        and not self._has_user_input_after(job.context, matched_stamps[0])):
-                    return {
-                        "gate": "recent_skip_cooldown",
-                        "skip_reason": "pre_compose_skip_cooldown",
-                    }
+        if cooldown is not None:
+            return {
+                "gate": cooldown["gate"],
+                "skip_reason": cooldown["skip_reason"],
+            }
         return None
 
     async def _plan_generate(self, run):
@@ -1796,6 +1885,19 @@ class ProactiveContacts:
                     now_at = self.tasks.now()
                     with validation_batch(self.runtime, now_at):
                         run.validate()
+                        if body is not None and not job.administrator_test:
+                            live_prefs = require(self.preferences.read(job.context, observed_at=now_at))
+                            if live_prefs.master_disabled() or (
+                                job.automatic_origin is not None and live_prefs.automatic_reason()
+                            ):
+                                body, offered = None, None
+                                segments = ()
+                                judge_task = None
+                                if judge is not None and judge.pending:
+                                    document["judge"] = None
+                                document["decision"] = "skip"
+                                document["skip_reason"] = "proactive_disabled"
+                                generated = None
                         if body is not None:
                             matched_dedup = self._duplicate_reason(
                                 job.context, body, preferences, self.tasks.now(),
@@ -2353,7 +2455,7 @@ class ProactiveContacts:
         final_body = row["body"] or ""
 
         def _commit_judged_contact_sync():
-            nonlocal allowed, send, final_body, post_review_skip_reason, post_review_dedup_reason
+            nonlocal allowed, send, generated, final_body, post_review_skip_reason, post_review_dedup_reason
             with self.runtime.transaction() as connection:
                 now_at = self.tasks.now()
                 with validation_batch(self.runtime, now_at):
@@ -2369,6 +2471,15 @@ class ProactiveContacts:
                     document.pop("pending_image_prompt", None)
                     document.pop("image_selection_seed", None)
                     document.pop("judge_rewrite_guard", None)
+                    if allowed and document.get("administrator_test") is not True:
+                        live_prefs = require(self.preferences.read(context, observed_at=now_at))
+                        if live_prefs.master_disabled() or (
+                            origin is not None and live_prefs.automatic_reason()
+                        ):
+                            allowed = False
+                            send = False
+                            post_review_skip_reason = "proactive_disabled"
+                            generated = None
                     reaction = None
                     if allowed and offered is not None and pending_reaction_intent:
                         try:
@@ -2546,8 +2657,8 @@ class ProactiveContacts:
 
     def outstanding_judgements(self, *, limit=8):
         """Sealed drafts waiting for their judgement, oldest first."""
-        return self.runtime.read_all("""SELECT c.contact_id, c.origin_key, t.task_id AS judge_task_id,
-              t.state AS judge_state, t.record_json AS judge_record
+        return self.runtime.read_all("""SELECT c.contact_id, c.origin_key, c.record_json AS contact_record,
+              t.task_id AS judge_task_id, t.state AS judge_state, t.record_json AS judge_record
             FROM proactive_contacts c LEFT JOIN execution_tasks t
               ON t.task_id = json_extract(c.record_json, '$.judge.task_id')
             WHERE json_extract(c.record_json, '$.decision') = 'judge_pending'

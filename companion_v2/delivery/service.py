@@ -329,8 +329,9 @@ class OutboundDelivery:
         with self.runtime.transaction() as connection:
             require(self.tasks.check_generation())
             rows = connection.execute("""SELECT d.delivery_id FROM background_deliveries d
-                JOIN execution_tasks t ON t.task_id = d.task_id
-                WHERE d.state = 'dispatched' AND t.state = 'uncertain' ORDER BY d.delivery_id LIMIT ?""", (limit,)).fetchall()
+                LEFT JOIN execution_tasks t ON t.task_id = d.task_id
+                WHERE d.state = 'dispatched' AND (t.task_id IS NULL OR t.state = 'uncertain')
+                ORDER BY d.delivery_id LIMIT ?""", (limit,)).fetchall()
             for row in rows:
                 self._unknown(row["delivery_id"])
             return tuple(row["delivery_id"] for row in rows)
@@ -406,12 +407,14 @@ class OutboundDelivery:
         with self.runtime.transaction() as connection:
             require(self.tasks.check_generation())
             rows = connection.execute("""SELECT d.delivery_id, t.record_json FROM background_deliveries d
-                JOIN execution_tasks t ON t.task_id = d.task_id WHERE d.state = 'pending'
-                AND t.state IN ('succeeded', 'failed', 'uncertain', 'cancelled', 'expired', 'dead_letter')
+                LEFT JOIN execution_tasks t ON t.task_id = d.task_id WHERE d.state = 'pending'
+                AND (t.task_id IS NULL
+                     OR t.state IN ('succeeded', 'failed', 'uncertain', 'cancelled', 'expired', 'dead_letter'))
                 ORDER BY d.delivery_id LIMIT ?""", (limit,)).fetchall()
             for row in rows:
+                reason = json.loads(row["record_json"])["reason"] if row["record_json"] else "task_pruned"
                 connection.execute("UPDATE background_deliveries SET state = 'cancelled', reason = ? WHERE delivery_id = ?",
-                    (json.loads(row["record_json"])["reason"], row["delivery_id"]))
+                    (reason, row["delivery_id"]))
             return len(rows)
 
     @staticmethod
