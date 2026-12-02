@@ -59,6 +59,7 @@ from .astrbot_host.core_reply_preparation import measure_core_preparation
 from .astrbot_host.core_reply_presence import agent_presence_begin, agent_presence_done, observe_native_reply_presence
 from .astrbot_host.core_reply_decision import prepare_core_reply_decision
 from .astrbot_host.core_reply_closing import prepare_private_closing_decision
+from .astrbot_host.core_reply_cadence import prepare_core_reply_passive_cadence
 from .astrbot_host.native import warm_session_settings
 from .astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
 from .astrbot_host.core_reply_turn_gate import close_core_reply_turn, install_core_reply_turn
@@ -2134,6 +2135,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                 logger.warning("[CompanionV2] V2 工具暂不可用，保留 AstrBot 核心工具 error_type=%s",
                                type(error).__name__)
         prepare_native_host_request(self.staging, event, req)
+        try:
+            with measure_core_preparation(event, "passive_cadence", now=self.staging.now):
+                await prepare_core_reply_passive_cadence(
+                    event, req, application=application, now=self.staging.now)
+        except Exception as error:
+            logger.warning("[CompanionV2] 日常防单调节奏检测暂不可用，继续回复 error_type=%s",
+                           type(error).__name__)
         inject_core_turn_notes(event, req)
         inject_functional_command_instruction(
             event, req, channel=str(prepared.get("channel") or ""), own_module=__name__,

@@ -109,6 +109,32 @@ INTERVENTION_CHOICES = frozenset({"none", "state", "calendar", "both"})
 
 TURN_COMPLETENESS_CHOICES = frozenset({"complete", "unfinished", "uncertain"})
 
+PASSIVE_POSTURE_CHOICES = frozenset({
+    "casual_banter",
+    "emotional_comfort",
+    "practical_task",
+    "brief_ack",
+})
+
+PASSIVE_POSTURE_QUESTION = {
+    "turn_posture": {
+        "type": "choice",
+        "instructions": (
+            "判断用户当前这条被动聊天消息的对话姿态，只做四分类，不回答消息本身。"
+            "轻松日常闲聊、打趣、随口分享生活选 casual_banter；"
+            "倾诉低落、疲惫、焦虑、委屈或寻求安慰陪伴选 emotional_comfort；"
+            "明确提问、技术排错、代码、步骤、分析、总结或具体办事需求选 practical_task；"
+            "单纯应声、哈哈附和、表情回应或简短确认（如“嗯”“哈哈”“好的”“行”）选 brief_ack。"
+        ),
+        "criteria": {
+            "casual_banter": "轻松日常闲聊、开玩笑、随口分享生活，适合简短自然接话。",
+            "emotional_comfort": "倾诉负面情绪、疲惫压力或寻求倾听安慰，需要温和接住情绪。",
+            "practical_task": "知识问答、技术排错、代码解释、步骤分析或具体任务，需要完整准确解答。",
+            "brief_ack": "简短应声、哈哈附和、表情或确认，无需长篇展开。",
+        },
+    }
+}
+
 TURN_COMPLETENESS_QUESTION = {
     "turn_state": {
         "type": "choice",
@@ -130,6 +156,34 @@ TURN_COMPLETENESS_QUESTION = {
 def turn_completeness_question(_facts=None):
     """Build one single-head turn_state question for private continuous-input debounce."""
     return deepcopy(TURN_COMPLETENESS_QUESTION)
+
+
+def passive_posture_question(_facts=None):
+    """Build one single-head turn_posture question for passive chat cadence assist."""
+    return deepcopy(PASSIVE_POSTURE_QUESTION)
+
+
+def render_passive_posture_state(facts):
+    """Render a minimal bounded state for passive chat posture classification."""
+    scope_kind = "group" if facts.get("scope_kind") == "group" else "private"
+    user_text = str(facts.get("user_text", "")).strip()[:1200]
+    recent = []
+    for item in (facts.get("recent_dialogue") or ())[-4:]:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role") or item.get("speaker")
+        text = str(item.get("text", "")).strip()[:240]
+        if role in {"user", "assistant"} and text:
+            recent.append({"speaker": role, "text": text})
+    model_facts = {
+        "message_kind": "text",
+        "scope_kind": scope_kind,
+        "user_text": user_text,
+    }
+    if recent:
+        model_facts["recent_dialogue"] = recent
+    return json.dumps({"facts": model_facts, "decision_fields": ["turn_posture"]},
+                      ensure_ascii=False, separators=(",", ":"))
 
 
 def render_turn_completeness_state(facts):
@@ -381,5 +435,14 @@ def render_model_state(state: str) -> str:
         parts = facts.get("input_parts")
         if isinstance(parts, list) and parts:
             model["input_parts"] = [str(item)[:600] for item in parts[-8:] if str(item).strip()]
+    if document.get("decision_fields") == ["turn_posture"]:
+        recent = facts.get("recent_dialogue")
+        if isinstance(recent, list) and recent:
+            model["recent_dialogue"] = [
+                {"speaker": item.get("speaker"), "message": str(item.get("text", ""))[:240]}
+                for item in recent[-4:]
+                if isinstance(item, dict) and item.get("speaker") in {"user", "assistant"}
+                and str(item.get("text", "")).strip()
+            ]
     return json.dumps({"facts": model, "decision_fields": document.get("decision_fields", [])},
                       ensure_ascii=False, separators=(",", ":"))

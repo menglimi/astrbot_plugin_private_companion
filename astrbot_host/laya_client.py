@@ -8,8 +8,10 @@ from dataclasses import replace
 import json
 import logging
 import math
+import numbers
 import os
 from pathlib import Path
+import re
 import shlex
 import sys
 import threading
@@ -22,10 +24,10 @@ import warnings
 from companion_v2.decision.contract import (CONFIGURABLE_DECISION_FIELDS, DECISION_DEFAULTS, LayaDecision,
                        DecisionContractError, deterministic_skip_reason, parse_decision)
 from companion_v2.decision.prompt import (
-    DECISION_QUESTIONS, INTERVENTION_CHOICES, TURN_COMPLETENESS_CHOICES,
+    DECISION_QUESTIONS, INTERVENTION_CHOICES, PASSIVE_POSTURE_CHOICES, TURN_COMPLETENESS_CHOICES,
     build_state, decision_questions, facts_document, intervention_question,
-    render_intervention_state, render_model_state,
-    render_turn_completeness_state, turn_completeness_question,
+    passive_posture_question, render_intervention_state, render_model_state,
+    render_passive_posture_state, render_turn_completeness_state, turn_completeness_question,
 )
 from companion_v2.decision.store import (
     CHAT_COMPLETIONS_ENDPOINT_REQUIRED, MODE_MODELS, SYSTEMONE_ENDPOINT_REQUIRED,
@@ -485,22 +487,61 @@ def _decision_from_result(document: dict, enabled_fields=None) -> LayaDecision:
     return replace(decision, action_confidence=_action_answer_confidence(answers.get("action")))
 
 
+_FLOAT32_PROB_REL_TOL = 1e-3
+_FLOAT32_PROB_ABS_TOL = 1e-3
+_FLOAT32_PROB_EDGE_EPS = 1e-4
+_JEV_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$", re.IGNORECASE)
+
+
+def _real_probability(value) -> float | None:
+    """Parse a finite real probability (Python float or numpy float32 scalar)."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        return None
+    if not -_FLOAT32_PROB_EDGE_EPS <= numeric <= 1.0 + _FLOAT32_PROB_EDGE_EPS:
+        return None
+    return min(1.0, max(0.0, numeric))
+
+
+def _validate_choice_answer_float32_safe(answer, allowed_choices, *, field_name: str) -> tuple[str, float | None]:
+    """Validate a choice answer with float32-safe softmax probability sum tolerance.
+
+    Real IEEE-754 float32 inference backends (and 4-decimal quantized gateways)
+    routinely emit valid normalized distributions whose sum drifts slightly from
+    1.0 (e.g. ``0.9999999785795808``). Accept sums within ``1e-3`` while still
+    strictly rejecting NaN, Inf, negative values, or unnormalized distributions.
+    """
+    choice = answer.get("choice") if type(answer) is dict and answer.get("type") == "choice" else None
+    if type(choice) is not str or choice not in allowed_choices:
+        raise LayaClientError("laya_contract_invalid", f"Laya returned an unsupported {field_name} category")
+    probabilities = answer.get("probabilities")
+    if probabilities is not None:
+        if type(probabilities) is not dict or not probabilities:
+            raise LayaClientError("laya_response_invalid", f"Laya {field_name} probabilities must be a non-empty object")
+        total = 0.0
+        for raw_prob in probabilities.values():
+            parsed = _real_probability(raw_prob)
+            if parsed is None:
+                raise LayaClientError("laya_response_invalid", f"Laya {field_name} probability value is invalid")
+            total += float(raw_prob)
+        if not math.isclose(total, 1.0, rel_tol=_FLOAT32_PROB_REL_TOL, abs_tol=_FLOAT32_PROB_ABS_TOL):
+            raise LayaClientError("laya_response_invalid", f"Laya {field_name} probabilities do not sum to 1.0")
+    confidence = _action_answer_confidence(answer)
+    return choice, confidence
+
+
 def _action_answer_confidence(answer) -> float | None:
     if type(answer) is not dict:
         return None
 
-    def probability(value):
-        if (type(value) not in (int, float) or isinstance(value, bool)
-                or not math.isfinite(value) or not 0.0 <= value <= 1.0):
-            return None
-        return float(value)
-
-    calibrated = probability(answer.get("answer_confidence"))
+    calibrated = _real_probability(answer.get("answer_confidence"))
     if calibrated is not None:
         return calibrated
     probabilities, choice = answer.get("probabilities"), answer.get("choice")
     if type(probabilities) is dict and type(choice) is str:
-        return probability(probabilities.get(choice))
+        return _real_probability(probabilities.get(choice))
     return None
 
 
@@ -562,7 +603,11 @@ class _JevTransport:
         content = message.get("content") if type(message) is dict else None
         if type(content) is not str or not content.strip():
             raise LayaClientError("laya_response_invalid", "Jev 响应缺少 choices[0].message.content")
-        return _parse_document(content)
+        cleaned = content.strip()
+        fenced = _JEV_CODE_FENCE_RE.match(cleaned)
+        if fenced is not None:
+            cleaned = fenced.group(1).strip()
+        return _parse_document(cleaned)
 
 
 class _WorkersAITransport:
@@ -810,6 +855,76 @@ class LayaDecisionClient:
             {"name": "inference", "status": "ok"},
             {"name": "contract_conversion", "status": "ok"}],
             "turn_state": choice}
+        if local_runtime is not None:
+            self.last_trace["processing"]["local_runtime"] = local_runtime
+        return choice
+
+    async def classify_passive_posture(self, facts: dict, *,
+                                       timeout_seconds: float | None = None) -> str:
+        """Classify passive chat turn posture using a single float32-safe choice head."""
+        if type(facts) is not dict or facts.get("scope_kind") not in {"private", "group"}:
+            raise LayaClientError("laya_facts_invalid", "passive posture classification requires private or group scope")
+        if not str(facts.get("user_text", "")).strip():
+            raise LayaClientError("laya_facts_invalid", "passive posture classification requires user_text")
+        effective_timeout = float(self.timeout_seconds)
+        if timeout_seconds is not None and type(timeout_seconds) in (int, float) and timeout_seconds > 0:
+            effective_timeout = min(effective_timeout, float(timeout_seconds))
+        self.last_trace = {}
+        questions = passive_posture_question(facts)
+        state = render_passive_posture_state(facts)
+        model_state = render_model_state(state)
+        self.last_trace = {
+            "request": {"model": self.model, "state": model_state, "questions": questions, "sent": False},
+            "response": None,
+            "processing": {"stages": [{"name": "request_preparation", "status": "ok"}]},
+        }
+        raw_result, local_runtime = None, None
+        if self.mode == "local":
+            _require_cuda()
+            if local_runtime_status(local_model_path=self.local_model_path)["local_runtime_state"] == "warming":
+                raise LayaClientError("laya_initializing", "Laya 本地模型正在预热")
+            try:
+                self.last_trace["request"]["sent"] = True
+                options = {"local_model_path": self.local_model_path} if self.local_model_path.strip() else {}
+                raw_result, local_runtime = await asyncio.wait_for(
+                    _run_local_predict(state, questions, **options), timeout=effective_timeout)
+            except asyncio.TimeoutError as error:
+                raise LayaClientError("laya_inference_timeout", "Laya 对话姿态判断超时") from error
+            self.last_trace["response"] = {
+                "format": "python_object",
+                "body": _diagnostic_response_text(raw_result),
+                "value": raw_result if type(raw_result) is dict else None,
+            }
+        else:
+            self.last_trace["request"]["sent"] = True
+            if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
+                raw_body = await self._post(model_state, questions, timeout_seconds=effective_timeout)
+            else:
+                try:
+                    raw_body = await asyncio.wait_for(
+                        self._post(model_state, questions), timeout=effective_timeout)
+                except asyncio.TimeoutError as error:
+                    raise LayaClientError("laya_inference_timeout", "Laya 对话姿态判断超时") from error
+            self.last_trace["response"] = {"format": "json", "body": raw_body}
+            raw_result = self._parse_body(raw_body)
+            self.last_trace["response"]["value"] = raw_result
+        if type(raw_result) is not dict:
+            raise LayaClientError("laya_response_invalid", "Laya passive posture result is not an object")
+        answers = raw_result.get("answers")
+        answer = answers.get("turn_posture") if type(answers) is dict else None
+        choice, confidence = _validate_choice_answer_float32_safe(
+            answer, PASSIVE_POSTURE_CHOICES, field_name="turn_posture",
+        )
+        if self.mode == "local":
+            _LOCAL_READY.add(_source_key(self.local_model_path))
+        self.last_trace["processing"] = {
+            "stages": [
+                {"name": "inference", "status": "ok"},
+                {"name": "contract_conversion", "status": "ok"},
+            ],
+            "turn_posture": choice,
+            "confidence": confidence,
+        }
         if local_runtime is not None:
             self.last_trace["processing"]["local_runtime"] = local_runtime
         return choice

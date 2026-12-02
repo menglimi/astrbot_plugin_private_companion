@@ -261,6 +261,17 @@ class GroupReplyWebAPI:
                                 "onnx": {"ready": False, "reason": "unavailable"},
                                 "laya": {"ready": False, "mode": "", "model": "", "reason": "unavailable"},
                             }
+                        try:
+                            from .core_reply_cadence import passive_cadence_status
+                            status["passive_cadence_status"] = passive_cadence_status(
+                                data_root=getattr(controller, "data_root", None),
+                                router=getattr(session.application, "router", None),
+                            )
+                        except Exception:
+                            status["passive_cadence_status"] = {
+                                "laya": {"ready": False, "mode": "", "model": "", "reason": "unavailable"},
+                                "llm": {"ready": False, "task_kind": "", "task_label": ""},
+                            }
                 return outcome_response(result)
             except TaskError as error:
                 return outcome_response(Outcome.failed(error.code, str(error)))
