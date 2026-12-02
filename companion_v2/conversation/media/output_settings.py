@@ -103,6 +103,8 @@ DEFAULTS = {
     "group_enabled": True, "request_permission": "everyone",
     "max_calls_per_turn": DEFAULT_MAX_CALLS_PER_TURN,
     "apply_fixed_prompt_only_for_character": True,
+    "enrichment_enabled": False, "enrichment_provider_id": "",
+    "enrichment_timeout_seconds": 45, "enrichment_max_tokens": 1200,
     "proactive_enabled": False, "proactive_probability": 0.35, "proactive_max_daily": 1,
     "prompt_format": "traditional", "style": "realistic", "style_prompt": "",
     "negative_mode": "safe_default", "negative_prompt": "",
@@ -137,6 +139,10 @@ def negative_prompt_defaults(values):
 
 def configuration_fields():
     def _bounds(key, value):
+        if key == "enrichment_timeout_seconds":
+            return {"minimum": 1, "maximum": 120}
+        if key == "enrichment_max_tokens":
+            return {"minimum": 256, "maximum": 4096}
         if type(value) is float:
             return {"minimum": 0, "maximum": 1}
         if type(value) is int:
@@ -164,6 +170,16 @@ class ImageOutputConfigurationOwner(SparseConfigurationOwner):
         if type(turn_limit) is not int or (turn_limit != -1 and not 1 <= turn_limit <= 20):
             raise TaskError("image_output_configuration_invalid",
                             "max_calls_per_turn must be -1 (unlimited) or between 1 and 20")
+        for key, minimum, maximum in (("enrichment_timeout_seconds", 1, 120),
+                                      ("enrichment_max_tokens", 256, 4096)):
+            value = values.get(key, DEFAULTS[key])
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise TaskError("image_output_configuration_invalid", "invalid enrichment budget")
+        provider_id = values.get("enrichment_provider_id", "")
+        if type(provider_id) is not str or type(values.get("enrichment_enabled")) is not bool:
+            raise TaskError("image_output_configuration_invalid", "invalid enrichment provider preference")
+        if values.get("enrichment_enabled") and not provider_id.strip():
+            raise TaskError("image_output_configuration_invalid", "select an enrichment text provider before enabling it")
         if any(type(value) is str and len(value) > 4000 for value in values.values()):
             raise TaskError("image_output_configuration_invalid", "image prompt exceeds 4000 characters")
         parse_scene_presets(values.get("scene_presets_json", DEFAULTS["scene_presets_json"]))
@@ -322,7 +338,7 @@ def resolve_image_subject_intent(arguments, action, values=None, *, reference_ro
     only_for_character = bool(settings.get("apply_fixed_prompt_only_for_character", True))
     inject_fixed_prompt = (subject_mode == "character") or (not only_for_character)
     preserve_source_style = (subject_mode == "edit_preserve")
-    allow_fallback_references = (subject_mode == "character")
+    allow_fallback_references = (subject_mode == "character" and arguments.get("use_identity_reference") is not False)
     return {
         "subject_mode": subject_mode,
         "inject_fixed_prompt": inject_fixed_prompt,

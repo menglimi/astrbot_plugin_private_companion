@@ -771,6 +771,9 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 and json.loads(invocation.arguments_json).get("artifact_id", "") == ""):
             try:
                 reference_lease = ImageReferenceLease(self, invocation, role_references_only=role_references_only)
+                if (json.loads(invocation.arguments_json).get("use_identity_reference") is False
+                        and "identity" in reference_lease.selected_roles()):
+                    return self._preflight_failure(invocation, "image_identity_reference_conflict")
             except TaskError as error:
                 if error.code in _IMAGE_PREFLIGHT_LEASE_CODES:
                     return self._preflight_failure(invocation, error.code)
@@ -823,6 +826,8 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 "preserve_source_style": intent["preserve_source_style"],
                 "allow_fallback_references": intent["allow_fallback_references"],
             }
+            from .image_enrichment import enrich_image_prompts
+            await enrich_image_prompts(self, invocation, request, reference_lease, guard=guard)
         if invocation.descriptor.tool.action == TOGETHER_CREATE_ACTION:
             if self.persona_guard is None:
                 raise TaskError("native_persona_guard_missing", "room creation requires a verified host persona")

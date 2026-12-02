@@ -85,6 +85,10 @@ class NativeImageProvider:
             }
             required = ["prompt"]
             if operation in ("generate", "edit"):
+                properties["use_identity_reference"] = {
+                    "type": "boolean",
+                    "description": "角色新图默认实际上传已配置基础人设图。明确不应上传人设图时设为 false；纯风景、原图保留编辑不自动加人设图。",
+                }
                 properties["aspect_ratio"] = {
                     "type": "string",
                     "enum": list(ASPECT_RATIOS),
@@ -154,7 +158,9 @@ class NativeImageProvider:
             operation = value["action"].split(".", 1)[1]
             allowed = {"prompt", "negative_prompt", "subject_mode"}
             if operation in ("generate", "edit"):
-                allowed.add("aspect_ratio")
+                allowed.update(("aspect_ratio", "use_identity_reference"))
+            if "use_identity_reference" in args and type(args["use_identity_reference"]) is not bool:
+                raise NativeImageError("invalid_identity_reference_policy", unconfirmed=False)
             if operation == "edit":
                 allowed.update(("artifact_id", "reference_ids", "reference_indices", "reference_roles"))
             elif operation == "mask_edit":

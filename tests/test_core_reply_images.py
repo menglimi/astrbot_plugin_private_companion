@@ -670,6 +670,48 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertEqual((references[0].role, references[0].data), ("identity", payload))
         self.assert_no_reply_work(event)
 
+    async def test_default_base_identity_upload_and_explicit_opt_out(self):
+        from companion_v2.references.usage import default_usage
+        config = ReferenceConfigurationOwner(self.runtime)
+        config.write(reference_target(self.context), reference_fields(),
+            changes={REFERENCE_GROUP + ".enabled": True}, reset=(),
+            expected_revision=0, observed_at=self.clock.now())
+        payload = image_bytes("purple")
+        asset = ReferenceAsset("base-identity", ReferenceKind.REFERENCE_IMAGE,
+            ReferenceRole.IDENTITY, ContentDigest(hashlib.sha256(payload).hexdigest()),
+            len(payload), "image/png", "role-reference:test:base-identity",
+            ReferenceSource.OPERATOR, created_at=self.clock.now())
+        repository = ReferenceAssetRepository(self.runtime)
+        owner = reference_owner_key(self.context)
+        repository.put(owner, asset, created_at=self.clock.now(), payload=payload)
+        repository.update_registration(owner, asset.asset_id, label="基础图",
+            roles=(ReferenceRole.IDENTITY,), expected_revision=asset.revision,
+            updated_at=self.clock.now(), usage={**default_usage(), "base_identity": True})
+        event, request = self.prepare("native-base-default", text="来张角色自拍")
+        received = await self.call(event, request, "image.generate", {"prompt": "角色自拍"}, "default-base")
+        self.assertIsInstance(received, CallToolResult, received)
+        self.assertEqual(json.loads(received.content[0].text)["state"], "succeeded")
+        invocation, references = self.image_backend.calls[0]
+        self.assertEqual(invocation.operation, "edit")
+        self.assertEqual([(reference.role, reference.data) for reference in references], [("identity", payload)])
+        replay = await self.call(event, request, "image.generate", {"prompt": "角色自拍"}, "default-base")
+        self.assertEqual(replay.content, received.content)
+        self.assertEqual(len(self.image_backend.calls), 1)
+        event, request = self.prepare("native-base-skip", text="不用人设图画一个新人物")
+        received = await self.call(event, request, "image.generate",
+            {"prompt": "一个新人物", "use_identity_reference": False}, "skip-base")
+        self.assertEqual(json.loads(received.content[0].text)["state"], "succeeded")
+        invocation, references = self.image_backend.calls[1]
+        self.assertEqual(invocation.operation, "generate")
+        self.assertEqual(references, ())
+        self.assertFalse(invocation.envelope["image_intent"]["allow_fallback_references"])
+        conflict = await self.call(event, request, "image.edit",
+            {"prompt": "no identity", "use_identity_reference": False,
+             "reference_ids": ["base-identity"], "reference_indices": []}, "skip-conflict")
+        conflict = json.loads(conflict) if isinstance(conflict, str) else json.loads(conflict.content[0].text)
+        self.assertEqual(conflict["state"], "failed")
+        self.assertEqual(len(self.image_backend.calls), 2)
+
     async def test_mask_edit_receives_original_input_and_mask_through_native_references(self):
         mask = PILImage.new("RGB", (3, 2), "black")
         mask.putpixel((0, 0), (255, 255, 255))
