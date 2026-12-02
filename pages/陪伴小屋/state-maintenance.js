@@ -7,6 +7,7 @@ window.CompanionStateMaintenance = (() => {
   const modes={basic:"基础三阶段",six_phase:"六阶段"};
   const scheduleModes={continuous:"连续日程（HDSI）",orchestrated:"日程编排"};
   const planningDensities={sparse:"简约留白（1–3 项）",balanced:"均衡日常（4–6 项）",full_day:"充实全天（6–10 项）"};
+  const backgroundGateEngines={auto_jev:"自动优先 Laya JEV",llm:"轻量 LLM 辅助",rules_only:"仅本地规则"};
   const initialization={natural:"自然定位",unknown:"暂不定位",first_day:"从第 1 天开始"};
   const applicability={applicable:"指定当前周期日",not_applicable:"该角色不适用",unknown:"保持尚未确定",auto:"交回角色判断"};
   const discomfortChoices=Object.fromEntries(["痛经","头痛","腰酸","乏力","情绪低落","恶心"].map(value=>[value,value]));
@@ -23,6 +24,8 @@ window.CompanionStateMaintenance = (() => {
   const definitions={
     enabled:{label:"启用后台状态维护",type:"boolean"},
     maintenance_grant_scope:{label:"后台维护授权范围",type:"select",choices:{role:"整个角色（默认）",window:"仅当前私聊窗口"}},
+    background_gate_engine:{label:"后台状态与日记智能预筛引擎",type:"select",choices:backgroundGateEngines,
+      help:"控制后台状态 15 分钟对话兜底刷新与多批日记选材前的预筛方式：默认自动优先使用 Laya JEV（未配置时静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则 0ms 运行不额外调用模型。"},
     maintenance_minutes:{label:"维护间隔（分钟）",type:"number",max:1440},
     calendar_enabled:{label:"启用角色日程",type:"boolean"},
     home_show_energy:{label:"能量",type:"boolean"},
@@ -96,7 +99,7 @@ window.CompanionStateMaintenance = (() => {
   /* cycle 的前十二位顺序被 form() 的 slice(0,6)/slice(6,12) 依赖：
      前六项是开关与模式，接着六项是阶段天数。新字段一律追加在第十二位之后，
      否则「阶段时长」那一块会串到别的字段上。 */
-  const groups={home:["enabled","maintenance_grant_scope","maintenance_minutes",...Object.keys(homeFeatures).flatMap(name=>[
+  const groups={home:["enabled","maintenance_grant_scope","background_gate_engine","maintenance_minutes",...Object.keys(homeFeatures).flatMap(name=>[
       name+"_enabled","home_show_"+name,...(homeFeatures[name].special?["home_only_special_"+name]:[])])],
     intensity:["humanized_state_intensity","energy_expression_prompt"],
     maintenance:["hunger_enabled","health_enabled"],
@@ -109,7 +112,7 @@ window.CompanionStateMaintenance = (() => {
       ...Object.keys(phases).map(key=>"cycle_"+key+"_days"),"cycle_expression_prompt","cycle_link_intensity","cycle_discomfort_chance","cycle_discomfort_types",
       ...Object.keys(phases).flatMap(key=>["cycle_"+key+"_energy","cycle_"+key+"_prompt","cycle_"+key+"_mood"])],
     mood:["mood_enabled","mood_update_probability","mood_update_max_delta","mood_decay_half_life_minutes"],
-    patrol:["daily_state_patrol_enabled","daily_state_patrol_time","daily_state_patrol_retention_days"]};
+    patrol:["daily_state_patrol_enabled","daily_state_patrol_time","daily_state_patrol_retention_days","background_gate_engine"]};
   const fields=kind=>groups[kind]||[];
   const isTimezone=name=>name==="cycle_timezone"||name==="planning_timezone";
   const label=name=>definitions[name]?.label||name;
@@ -364,6 +367,7 @@ window.CompanionStateMaintenance = (() => {
     for(const name of fields(kind)){
       const field=definitions[name];let value=values[name];
       if(name==="maintenance_grant_scope"&&value===undefined)value="role";
+      if(name==="background_gate_engine"&&(value===undefined||value===""))value="auto_jev";
       if(name==="planning_density"&&value===undefined)value="sparse";
       if(name==="planning_weather_location"&&locationParts)value=weatherLocationValue(locationParts);
       if(field.type==="number"||field.type==="range")value=Number(value);
@@ -415,7 +419,7 @@ window.CompanionStateMaintenance = (() => {
     return `<section class="state-config-group"><header><span class="state-config-index">${String(index).padStart(2,"0")}</span><div><h4>${title}</h4><p>${help}</p></div></header>${content}</section>`;
   }
   function configField(name,values,e,{help="",title=null,tile=false,slider=false,stepper=false,ariaLabel=""}={}) {
-    const spec=definitions[name],id="state-config-"+name,value=name==="planning_density"&&(values[name]===undefined||values[name]==="")?"sparse":values[name],text=title||spec.label;
+    const spec=definitions[name],id="state-config-"+name,value=name==="planning_density"&&(values[name]===undefined||values[name]==="")?"sparse":name==="background_gate_engine"&&(values[name]===undefined||values[name]==="")?"auto_jev":values[name],text=title||spec.label;
     const base=`id="${id}" data-state-field="${name}"${ariaLabel?` aria-label="${e(ariaLabel)}"`:""}`;
     const copy=`<span class="state-config-copy"><span>${e(text)}</span>${help?`<small id="${id}-help">${e(help)}</small>`:""}</span>`;
     const described=help?` aria-describedby="${id}-help"`:"";
@@ -520,6 +524,7 @@ window.CompanionStateMaintenance = (() => {
       return configGroup(1,"后台状态维护","定期更新角色的身体与心理状态，设置随当前人格共享；与「每日状态巡视」不同，巡视只定时看一眼并留记录，不改数值。",
         configField("enabled",values,e,{title:"启用状态维护",help:"关闭后暂停后台更新，已有状态记录保留。"})
         +configField("maintenance_grant_scope",values,e,{title:"后台维护授权范围",help:"默认整个角色：开启一次后，该角色的其他私聊窗口自动获得维护授权；仅当前窗口：每个私聊单独授权，适合一个角色被多个用户共用。"})
+        +configField("background_gate_engine",values,e,{title:"后台状态与日记智能预筛引擎",help:"自动优先 Laya JEV（未配置时自动静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则仅走 0ms 本地过滤。"})
         +configField("maintenance_minutes",values,e,{title:"更新间隔（分钟）",help:"1–1440 分钟；保存后用于后续维护安排。"}))
         +configGroup(2,"状态模拟与首页展示","状态模拟开关控制后台是否更新这一项；首页展示只控制小屋首页是否显示，状态详情仍可查看。睡眠状态模拟与按角色作息自动入睡是两个独立开关。",
           `<div class="state-home-display-summary"><span data-state-home-count>${Object.keys(homeFeatures).filter(name=>values[name+"_enabled"]&&values["home_show_"+name]).length} 项允许展示</span><small>特殊状态依据已有记录判断</small></div><div class="state-home-feature-list">${Object.entries(homeFeatures).map(([name,spec])=>{
@@ -594,7 +599,9 @@ window.CompanionStateMaintenance = (() => {
     if(draft.kind==="mood")return configGroup(1,"心情动力学","概率决定这一轮情绪是否变化，幅度决定一次最多变化多少，半衰期决定多久回归基线。",
       configField("mood_enabled",values,e)+configField("mood_update_probability",values,e,{help:"取值 0–1；例如 0.35 表示 35%。"})+configField("mood_update_max_delta",values,e,{help:"取值 1–4；控制单轮的最大变化。"})+configField("mood_decay_half_life_minutes",values,e,{help:"取值 5–1440 分钟；半衰期越短，越快回归基线。"}));
     if(draft.kind==="patrol")return configGroup(1,"每日状态巡视","只查看并记录，不推进数值（推进见「后台状态维护」）；使用角色本地时区，超过保留天数的报告会清除。",
-      configField("daily_state_patrol_enabled",values,e)+configField("daily_state_patrol_time",values,e,{title:"巡视时刻",help:"按角色本地时区执行；建议在对话最少的时段运行。"})+configField("daily_state_patrol_retention_days",values,e,{title:"报告保留天数",stepper:true,help:"超过天数自动清除，取值范围 3–180 天。"}));
+      configField("daily_state_patrol_enabled",values,e)+configField("daily_state_patrol_time",values,e,{title:"巡视时刻",help:"按角色本地时区执行；建议在对话最少的时段运行。"})+configField("daily_state_patrol_retention_days",values,e,{title:"报告保留天数",stepper:true,help:"超过天数自动清除，取值范围 3–180 天。"}))
+      +configGroup(2,"后台智能预筛","在 15 分钟对话兜底状态刷新与多批日记选材前过滤寒暄与重复素材；显式睡眠、疲劳、生病、位置、日程与情绪变化始终放行。",
+        configField("background_gate_engine",values,e,{title:"后台状态与日记智能预筛引擎",help:"自动优先 Laya JEV（未配置时自动静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则 0ms 运行不调用模型。"}));
     const base=draft.base,current=base.timeline,dayEnabled=values.applicability==="applicable";
     const observed=current?.cycle_day?`第 ${current.cycle_day} / ${current.cycle_days} 天`:
       ({not_applicable:"不适用",unknown:"尚未定位"}[current?.applicability]||"尚未定位");
@@ -651,13 +658,13 @@ window.CompanionStateMaintenance = (() => {
     if(kind==="maintenance")return `${settings.health_enabled?"健康开启":"健康关闭"} · ${settings.hunger_enabled?"饥饿开启":"饥饿关闭"} · 当前人格共享`;
     if(kind==="health")return `${settings.health_enabled?"健康感受模拟已开启":"健康感受模拟已关闭"} · ${settings.health_expression_prompt?"已设引导":"使用默认表现"} · 当前人格共享`;
     if(kind==="hunger")return `${settings.hunger_enabled?"饥饿感受模拟已开启":"饥饿感受模拟已关闭"} · ${settings.hunger_expression_prompt?"已设引导":"使用默认表现"} · 当前人格共享`;
-    if(kind==="home")return `${settings.enabled?"状态维护已开启":"状态维护已关闭"} · 每 ${e(settings.maintenance_minutes??"未提供")} 分钟更新`;
+    if(kind==="home")return `${settings.enabled?"状态维护已开启":"状态维护已关闭"} · 每 ${e(settings.maintenance_minutes??"未提供")} 分钟更新 · 预筛：${e(backgroundGateEngines[settings.background_gate_engine||"auto_jev"]||backgroundGateEngines.auto_jev)}`;
     if(kind==="intensity")return `${e(settings.humanized_state_intensity??"未提供")} / 100 · ${settings.energy_expression_prompt?"已设精力引导":"使用默认表现"} · 当前人格共享`;
     if(kind==="cycle")return `${settings.cycle_enabled?"已开启":"未启用"} · ${e(modes[settings.cycle_mode]||"阶段模式待核对")} · ${e(Number.isFinite(days)?days:"未提供")} 天 · 当前人格共享`;
     if(kind==="align")return timeline?.cycle_day?`当前第 ${e(timeline.cycle_day)} / ${e(timeline.cycle_days)} 天 · 按实际设定校准`:
       timeline?.applicability==="not_applicable"?"当前角色标记为不适用":timeline?.applicability==="unknown"?"当前周期尚未定位":"校准当前角色的周期位置";
     if(kind==="mood")return `概率 ${e(settings.mood_update_probability??"未提供")} · 幅度 ${e(settings.mood_update_max_delta??"未提供")} · 半衰期 ${e(settings.mood_decay_half_life_minutes??"未提供")} 分钟 · 当前人格共享`;
-    if(kind==="patrol")return `${settings.daily_state_patrol_enabled?"已开启":"已关闭"} · ${e(settings.daily_state_patrol_time||"时刻待提供")} · 保留 ${e(settings.daily_state_patrol_retention_days??"未提供")} 天 · 当前人格共享`;
+    if(kind==="patrol")return `${settings.daily_state_patrol_enabled?"已开启":"已关闭"} · ${e(settings.daily_state_patrol_time||"时刻待提供")} · 保留 ${e(settings.daily_state_patrol_retention_days??"未提供")} 天 · 预筛：${e(backgroundGateEngines[settings.background_gate_engine||"auto_jev"]||backgroundGateEngines.auto_jev)}`;
     if(kind==="weather")return `${settings.planning_weather_enabled?"已开启":"已关闭"} · ${e(weatherLocationParts(settings.planning_weather_location).name||"尚未设置地点")} · 信息时效 ${e(settings.planning_weather_max_age_minutes??"未提供")} 分钟 · 当前角色共享`;
     return "查看并调整当前设置";
   }
@@ -734,6 +741,10 @@ window.CompanionStateMaintenance = (() => {
   ];
   const SEARCH_FIELD_ALIASES={
     planning_timezone:["规划时区","日程时区","小屋时区"],
+    background_gate_engine:["后台预筛","智能预筛","状态预筛","日记选材预筛","预筛引擎","Laya JEV","寒暄过滤","治理与维护"],
+  };
+  const SEARCH_CANONICAL_SECTION_OVERRIDES={
+    background_gate_engine:"home",
   };
   function searchEntries() {
     const kinds=CANONICAL_SEARCH_KINDS.filter(kind=>titles[kind]&&groups[kind]);
@@ -742,6 +753,7 @@ window.CompanionStateMaintenance = (() => {
     for(const kind of kinds) {
       for(const field of (groups[kind]||[])) {
         if(!definitions[field]||seen.has(field))continue;
+        if(SEARCH_CANONICAL_SECTION_OVERRIDES[field]&&SEARCH_CANONICAL_SECTION_OVERRIDES[field]!==kind)continue;
         seen.add(field);
         entries.push({
           group:"role.state",groupTitle:"角色状态",field,

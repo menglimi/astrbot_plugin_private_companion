@@ -22,10 +22,10 @@ import warnings
 from companion_v2.decision.contract import (CONFIGURABLE_DECISION_FIELDS, DECISION_DEFAULTS, LayaDecision,
                        DecisionContractError, deterministic_skip_reason, parse_decision)
 from companion_v2.decision.prompt import (
-    DECISION_QUESTIONS, INTERVENTION_CHOICES, TURN_COMPLETENESS_CHOICES,
+    DECISION_QUESTIONS, INTERVENTION_CHOICES, STATE_DELTA_CHOICES, TURN_COMPLETENESS_CHOICES,
     build_state, decision_questions, facts_document, intervention_question,
-    render_intervention_state, render_model_state,
-    render_turn_completeness_state, turn_completeness_question,
+    render_intervention_state, render_model_state, render_state_delta_state,
+    render_turn_completeness_state, state_delta_question, turn_completeness_question,
 )
 from companion_v2.decision.store import (
     CHAT_COMPLETIONS_ENDPOINT_REQUIRED, MODE_MODELS, SYSTEMONE_ENDPOINT_REQUIRED,
@@ -810,6 +810,71 @@ class LayaDecisionClient:
             {"name": "inference", "status": "ok"},
             {"name": "contract_conversion", "status": "ok"}],
             "turn_state": choice}
+        if local_runtime is not None:
+            self.last_trace["processing"]["local_runtime"] = local_runtime
+        return choice
+
+    async def classify_state_delta(self, facts: dict, *,
+                                   timeout_seconds: float | None = None) -> str:
+        """Run a single-head `state_delta_present` check on a new private dialogue slice."""
+        if type(facts) is not dict or facts.get("scope_kind") != "private":
+            raise LayaClientError("laya_facts_invalid", "state delta classification requires a private window")
+        dialogue = facts.get("dialogue")
+        if not isinstance(dialogue, (list, tuple)) or not dialogue:
+            raise LayaClientError("laya_facts_invalid", "state delta classification requires a non-empty dialogue slice")
+        effective_timeout = float(self.timeout_seconds)
+        if timeout_seconds is not None and type(timeout_seconds) in (int, float) and timeout_seconds > 0:
+            effective_timeout = min(effective_timeout, float(timeout_seconds))
+        self.last_trace = {}
+        questions = state_delta_question(facts)
+        state = render_state_delta_state(facts)
+        model_state = render_model_state(state)
+        self.last_trace = {
+            "request": {"model": self.model, "state": model_state, "questions": questions, "sent": False},
+            "response": None,
+            "processing": {"stages": [{"name": "request_preparation", "status": "ok"}]},
+        }
+        raw_result, local_runtime = None, None
+        if self.mode == "local":
+            _require_cuda()
+            if local_runtime_status(local_model_path=self.local_model_path)["local_runtime_state"] == "warming":
+                raise LayaClientError("laya_initializing", "Laya 本地模型正在预热")
+            try:
+                self.last_trace["request"]["sent"] = True
+                options = {"local_model_path": self.local_model_path} if self.local_model_path.strip() else {}
+                raw_result, local_runtime = await asyncio.wait_for(
+                    _run_local_predict(state, questions, **options), timeout=effective_timeout)
+            except asyncio.TimeoutError as error:
+                raise LayaClientError("laya_inference_timeout", "Laya 后台状态预筛超时") from error
+            self.last_trace["response"] = {"format": "python_object",
+                "body": _diagnostic_response_text(raw_result),
+                "value": raw_result if type(raw_result) is dict else None}
+        else:
+            self.last_trace["request"]["sent"] = True
+            if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
+                raw_body = await self._post(model_state, questions, timeout_seconds=effective_timeout)
+            else:
+                try:
+                    raw_body = await asyncio.wait_for(
+                        self._post(model_state, questions), timeout=effective_timeout)
+                except asyncio.TimeoutError as error:
+                    raise LayaClientError("laya_inference_timeout", "Laya 后台状态预筛超时") from error
+            self.last_trace["response"] = {"format": "json", "body": raw_body}
+            raw_result = self._parse_body(raw_body)
+            self.last_trace["response"]["value"] = raw_result
+        if type(raw_result) is not dict:
+            raise LayaClientError("laya_response_invalid", "Laya state delta result is not an object")
+        answers = raw_result.get("answers")
+        answer = answers.get("state_delta_present") if type(answers) is dict else None
+        choice = answer.get("choice") if type(answer) is dict and answer.get("type") == "choice" else None
+        if type(choice) is not str or choice not in STATE_DELTA_CHOICES:
+            raise LayaClientError("laya_contract_invalid", "Laya returned an unsupported state_delta_present category")
+        if self.mode == "local":
+            _LOCAL_READY.add(_source_key(self.local_model_path))
+        self.last_trace["processing"] = {"stages": [
+            {"name": "inference", "status": "ok"},
+            {"name": "contract_conversion", "status": "ok"}],
+            "state_delta_present": choice}
         if local_runtime is not None:
             self.last_trace["processing"]["local_runtime"] = local_runtime
         return choice

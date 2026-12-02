@@ -42,6 +42,12 @@ from .cycle_prompts import (
     PHASE_HINTS as CYCLE_PHASE_HINTS,
     maintenance_instruction as cycle_maintenance_instruction,
 )
+from ..background_gate import (
+    STATE_TRANSITION_RE,
+    evaluate_state_maintenance_gate,
+    has_explicit_state_transition,
+    is_trivial_phatic_dialogue,
+)
 
 
 logger = getLogger(__name__)
@@ -66,10 +72,6 @@ IDLE_REFRESH_MAX_MINUTES = 240
 DIALOGUE_STALE_PREFIX = "role.state.dialogue-stale.v1:"
 DIALOGUE_REFRESH_DEBOUNCE_SECONDS = 240
 DIALOGUE_STALE_FALLBACK_MINUTES = 15
-STATE_TRANSITION_RE = re.compile(
-    r"(?:起床|醒来|刚醒|刚起|出门|到家|回来|回屋|回家|吃完|吃好|喝完|洗完|洗好|"
-    r"晾完|晒完|做完|写完|忙完|下班|放学|下课|散完步|睡下|去睡|躺下|准备睡|去洗澡|洗漱)"
-)
 PROMPT = STATE_MAINTENANCE_GUIDANCE + STATE_MAINTENANCE_FORMAT
 STATE_INTERVENTION_INSTRUCTION = (
     "\n本轮是获授权私聊引发的角色状态复核。将 intervention_dialogue 作为连续互动，结合角色设定、previous_simulation、近期状态和实际回执，判断是否存在合理的状态变化；不要求特定说法或角色复述。"
@@ -224,6 +226,7 @@ _MAINTENANCE_SETTINGS_EXCLUDED_PREFIXES = (
 )
 _MAINTENANCE_SETTINGS_EXCLUDED_KEYS = frozenset({
     "maintenance_grant_scope",
+    "background_gate_engine",
     "maintenance_minutes",
     "online_status_enabled",
     "presence_priority",
@@ -1034,9 +1037,15 @@ class StateMaintenance:
             return False
         if self._sleep_wake_at(context, now) is not None:
             return False
-        transition_hit = bool(isinstance(text, str) and STATE_TRANSITION_RE.search(text))
+        transition_hit = has_explicit_state_transition(text)
         if not force and not transition_hit:
             if source != "dialogue":
+                return False
+            if is_trivial_phatic_dialogue(text):
+                logger.debug(
+                    "[CompanionV2] 对话状态刷新预筛忽略寒暄 schedule=%s source=%s reason=phatic_smalltalk",
+                    schedule_key[:12], source,
+                )
                 return False
             record = self.service.records.get(context, "current")
             updated_raw = record.get("updated_at") if isinstance(record, dict) else None
@@ -1059,6 +1068,7 @@ class StateMaintenance:
             "source": str(source or "dialogue"),
             "marked_at": stamp(now),
             "transition": transition_hit,
+            "forced": bool(force),
         })
         with self.runtime.transaction() as connection:
             connection.execute(
@@ -1105,10 +1115,21 @@ class StateMaintenance:
             )
             return False
 
-    def _idle_skip_reason(self, context, settings, token, now):
-        """Return ``idle_no_change`` when no dialogue, schedule, condition or body signal moved."""
-        if self._read_dialogue_stale(context) is not None:
-            return None
+    def _non_dialogue_environment_unchanged(
+        self,
+        context,
+        settings,
+        token,
+        now,
+        *,
+        record=None,
+        calendar=None,
+        activities=None,
+        sleep_execution=None,
+        cycle_timeline=None,
+        growth_refs=None,
+    ):
+        """Return ``(record, elapsed_minutes)`` when all non-dialogue state inputs are unchanged."""
         row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?",
                                     (self._idle_fingerprint_key(context),))
         if row is None:
@@ -1123,7 +1144,8 @@ class StateMaintenance:
         elapsed_minutes = (now - settled_at).total_seconds() / 60.0
         if elapsed_minutes < 0 or elapsed_minutes >= IDLE_REFRESH_MAX_MINUTES:
             return None
-        record = self.service.records.get(context, "current")
+        if record is None:
+            record = self.service.records.get(context, "current")
         if record is None or record.get("revision") != saved.get("revision"):
             return None
         for condition in record.get("values", {}).get("conditions", ()):
@@ -1138,6 +1160,36 @@ class StateMaintenance:
                 expires_at = expires_at.replace(tzinfo=now.tzinfo)
             if expires_at <= now:
                 return None
+        cal_for_check = self._calendar(context, now, start=settled_at)
+        if _calendar_transition_crossed(cal_for_check, since=settled_at, now=now):
+            return None
+        current_fp = self._idle_fingerprint(
+            context, settings, token, now,
+            calendar=calendar if calendar is not None else cal_for_check,
+            activities=activities,
+            sleep_execution=sleep_execution,
+            cycle_timeline=cycle_timeline,
+            growth_refs=growth_refs,
+        )
+        if current_fp != saved.get("fingerprint"):
+            return None
+        return record, elapsed_minutes
+
+    def _event_is_trivial_phatic(self, candidate, event):
+        try:
+            source = self.app.messages._read_source(event.source, candidate, event.capability, self.tasks.now())
+        except TaskError:
+            return False
+        return is_trivial_phatic_dialogue(source.payload)
+
+    def _idle_skip_reason(self, context, settings, token, now):
+        """Return ``idle_no_change`` when no dialogue, schedule, condition or body signal moved."""
+        if self._read_dialogue_stale(context) is not None:
+            return None
+        unchanged = self._non_dialogue_environment_unchanged(context, settings, token, now)
+        if unchanged is None:
+            return None
+        record, elapsed_minutes = unchanged
         owner = role_owner(context)
         candidates = [context]
         for binding in tuple(self.bindings.values()):
@@ -1146,29 +1198,109 @@ class StateMaintenance:
                 candidates.append(candidate)
         since = record.get("updated_at")
         for candidate in candidates:
-            if self._events(candidate, since=since):
-                return None
+            cursor_row = self.runtime.read_one(
+                "SELECT value FROM runtime_metadata WHERE key = ?",
+                (maintenance_context.cursor_key(candidate),),
+            )
+            cursor_through = ""
+            if cursor_row is not None:
+                try:
+                    cursor_through = str(json.loads(cursor_row["value"]).get("through") or "")
+                except (TypeError, ValueError):
+                    cursor_through = ""
+            event_since = max(str(since or ""), cursor_through) or None
+            for event in self._events(candidate, since=event_since):
+                if not self._event_is_trivial_phatic(candidate, event):
+                    return None
             start = maintenance_context.dialogue_start(
                 self, candidate, now,
                 lookback_days=settings.get("maintenance_dialogue_lookback_days"),
             )
-            if maintenance_context.recent_dialogue(
+            recent = maintenance_context.recent_dialogue(
                 self, candidate, now, start=start, end=stamp(now),
                 limit=settings.get("maintenance_dialogue_limit", maintenance_context.DEFAULT_DIALOGUE_LIMIT),
                 max_chars=settings.get("maintenance_dialogue_max_chars", maintenance_context.DEFAULT_DIALOGUE_MAX_CHARS),
-            ):
+            )
+            if any(not is_trivial_phatic_dialogue(item.get("text", "")) for item in recent):
                 return None
-        calendar = self._calendar(context, now, start=settled_at)
-        if _calendar_transition_crossed(calendar, since=settled_at, now=now):
-            return None
-        current_fp = self._idle_fingerprint(context, settings, token, now, calendar=calendar)
-        if current_fp != saved.get("fingerprint"):
-            return None
         logger.info(
             "[CompanionV2] 状态维护空闲跳过 schedule=%s reason=idle_no_change elapsed_min=%.1f revision=%s",
             role_schedule_key(context)[:12], elapsed_minutes, record.get("revision"),
         )
         return "idle_no_change"
+
+    def _gate_dialogue_slice(self, job):
+        items = [
+            {
+                "speaker": str(item.get("speaker") or "user"),
+                "at": str(item.get("at") or ""),
+                "text": str(item.get("text") or ""),
+            }
+            for item in (job.get("recent_dialogue") or ())
+            if isinstance(item, dict) and str(item.get("text") or "").strip()
+        ]
+        for material in job.get("materials") or ():
+            if material.purpose == "reported_conversation" and str(material.payload or "").strip():
+                items.append({
+                    "speaker": "user",
+                    "at": "",
+                    "text": str(material.payload),
+                })
+        return tuple(items)
+
+    async def _maybe_skip_by_background_gate(self, context, job, request_id):
+        """Run Tier 1 + optional Tier 2 semantic pre-gate before heavy `role.state.maintain`."""
+        if job.get("intervention") or job.get("combined_calendar_job") is not None:
+            return None
+        if job.get("revision", 0) <= 0:
+            return None
+        dialogue_stale = job.get("dialogue_stale")
+        if isinstance(dialogue_stale, dict) and (dialogue_stale.get("transition") or dialogue_stale.get("forced")):
+            return None
+        dialogue_slice = self._gate_dialogue_slice(job)
+        if not dialogue_slice:
+            return None
+        unchanged = self._non_dialogue_environment_unchanged(
+            context,
+            job["settings"],
+            job["token"],
+            job["at"],
+            record=job["record"],
+            calendar=job["calendar"],
+            activities=job["activities"],
+            sleep_execution=job["sleep_execution"],
+            cycle_timeline=job["cycle_timeline"],
+            growth_refs=job["growth_refs"],
+        )
+        if unchanged is None:
+            return None
+        decision = await evaluate_state_maintenance_gate(
+            app=self.app,
+            gateway=self.gateway,
+            context=context,
+            engine=job["settings"].get("background_gate_engine"),
+            task_kind=KIND,
+            request_id=request_id,
+            at=job["at"],
+            dialogue_slice=dialogue_slice,
+            previous=job["previous"],
+        )
+        if decision.should_run:
+            return None
+        maintenance_context.settle_dialogue(self, context, job["at"])
+        with self.runtime.transaction() as connection:
+            self._clear_dialogue_stale(connection, context, through=job["at"])
+        logger.info(
+            "[CompanionV2] 后台状态预筛跳过模型调用 schedule=%s engine=%s tier=%s reason=%s dialogue_items=%d",
+            role_schedule_key(context)[:12], decision.engine, decision.tier, decision.reason, len(dialogue_slice),
+        )
+        return {
+            "state": "skipped",
+            "reason": decision.reason,
+            "engine": decision.engine,
+            "gate_tier": decision.tier,
+            "checked_at": stamp(job["at"]),
+        }
 
     def prepare(self, context, instruction, request_id, *, intervention=False, expected_input_epoch=None,
                 combined_calendar_job=None):
@@ -1359,6 +1491,9 @@ class StateMaintenance:
                            combined_calendar_job=combined_calendar_job)
         if review_revision is not None and job["review_appointment"]["revision"] != review_revision:
             return {"state": "skipped", "reason": "state_review_changed"}
+        gated = await self._maybe_skip_by_background_gate(context, job, request_id)
+        if gated is not None:
+            return gated
         self.pending[key] = job
         try:
             require(self.tasks.submit(TaskSpec(key, context, KIND, digest(job), request_id,

@@ -29,7 +29,7 @@ from ..life.configuration import dream_settings
 from .writing_output import (JournalOutputError, derivatives_output, draft_with_inline_derivatives,
                              parse_derivatives_value)
 from .selection import (selection_output, selection_request, selection_batches, material_size,
-                        SELECTION_INPUT_BYTES)
+                        prefilter_materials, SELECTION_INPUT_BYTES)
 
 
 logger = logging.getLogger(__name__)
@@ -208,6 +208,14 @@ class RoleJournalWriter:
         """Select bounded batches of originals; every batch keeps its own model receipt."""
         if self._closed:
             return Outcome.failed("task_runner_closed", "journal writer is closed")
+        filtered = prefilter_materials(candidates.materials)
+        if len(filtered) < len(candidates.materials):
+            saved_bytes = max(0, sum(map(material_size, candidates.materials)) - sum(map(material_size, filtered)))
+            logger.info(
+                "[CompanionV2] 日记选材本地预筛去重 before=%d after=%d saved_bytes=%d",
+                len(candidates.materials), len(filtered), saved_bytes,
+            )
+            candidates = replace(candidates, materials=filtered)
         depth = 0
         while sum(map(material_size, candidates.materials)) > SELECTION_INPUT_BYTES:
             pages = selection_batches(candidates.materials)

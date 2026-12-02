@@ -14,7 +14,7 @@ from companion_v2.sources.repositories import SourceRepository
 from .material_producer import JournalMaterialPage
 from .materials import JournalMaterial, MAX_JOURNAL_MATERIALS, validate_materials
 from .models import JournalContext
-from .selection import needs_selection
+from .selection import needs_selection, prefilter_materials, raw_needs_selection
 
 
 @dataclass(frozen=True)
@@ -32,9 +32,14 @@ class JournalDayMaterials:
     def select(self, material_ids=None) -> JournalMaterialPage:
         """Select exact candidate IDs; omitted IDs mean all, never the first page."""
         if material_ids is None:
-            if self.requires_selection:
-                raise TaskError("journal_material_selection_required", "the complete inventory needs an explicit selection")
-            selected = self.materials
+            if not raw_needs_selection(self.materials):
+                selected = self.materials
+            else:
+                filtered = prefilter_materials(self.materials)
+                if raw_needs_selection(filtered):
+                    raise TaskError("journal_material_selection_required",
+                                    "the complete inventory needs an explicit selection")
+                selected = filtered
         else:
             if (not isinstance(material_ids, tuple) or len(material_ids) > MAX_JOURNAL_MATERIALS
                     or any(not isinstance(item, str) for item in material_ids)

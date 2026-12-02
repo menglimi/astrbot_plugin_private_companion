@@ -266,3 +266,35 @@ test("日程密度支持简约留白、均衡日常与充实全天，并向后�
   const summary=m.planningSummary({settings:{...base,planning_density:"full_day"},planning:{enabled:true,running:false}},String);
   assert.match(summary,/充实全天（6–10 项）/);
 });
+
+test("后台状态与日记智能预筛引擎支持三模式、状态与治理维护双入口、缺省兼容与唯一全局搜索",()=>{
+  const m=load();
+  assert.equal(m.label("background_gate_engine"),"后台状态与日记智能预筛引擎");
+  assert.ok(m.fields("home").includes("background_gate_engine"));
+  assert.ok(m.fields("patrol").includes("background_gate_engine"));
+  for(const mode of ["auto_jev","llm","rules_only"])assert.equal(m.validField("background_gate_engine",mode),true,mode);
+  for(const bad of ["","jev","auto",null,123])assert.equal(m.validField("background_gate_engine",bad),false,String(bad));
+
+  const patrolBase={daily_state_patrol_enabled:true,daily_state_patrol_time:"04:00",daily_state_patrol_retention_days:30};
+  assert.equal(m.normalized("patrol",patrolBase).background_gate_engine,"auto_jev");
+  assert.equal(m.normalized("patrol",{...patrolBase,background_gate_engine:"llm"}).background_gate_engine,"llm");
+
+  const homeForm=m.form({kind:"home",values:{enabled:true,maintenance_grant_scope:"role",maintenance_minutes:30}},String);
+  assert.match(homeForm,/data-state-field="background_gate_engine"/);
+  assert.match(homeForm,/自动优先 Laya JEV/);
+  assert.match(homeForm,/轻量 LLM 辅助/);
+  assert.match(homeForm,/仅本地规则/);
+  assert.match(homeForm,/value="auto_jev" selected/);
+
+  const patrolForm=m.form({kind:"patrol",values:{...patrolBase,background_gate_engine:"rules_only"}},String);
+  assert.match(patrolForm,/后台智能预筛/);
+  assert.match(patrolForm,/data-state-field="background_gate_engine"/);
+  assert.match(patrolForm,/value="rules_only" selected/);
+
+  const matches=m.searchEntries().filter(item=>item.field==="background_gate_engine");
+  assert.equal(matches.length,1,"background_gate_engine 在全局搜索中应仅保留唯一入口");
+  assert.equal(matches[0].label,"后台状态与日记智能预筛引擎");
+  assert.equal(matches[0].section,"home");
+  assert.ok(matches[0].aliases.includes("Laya JEV"));
+  assert.ok(matches[0].aliases.includes("后台预筛"));
+});
