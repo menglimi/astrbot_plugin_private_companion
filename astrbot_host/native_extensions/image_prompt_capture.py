@@ -45,12 +45,30 @@ def _config(root):
         return {"enabled": False, "scopes": {}}
 
 
-def _enabled(root, scope):
+RETENTION_LIMIT = 40
+
+
+def _scope_hashes(scope, legacy_scopes=()):
+    keys = []
+    seen = set()
+    for candidate in (scope, *(legacy_scopes or ())):
+        if not candidate:
+            continue
+        hashed = _scope(candidate)
+        if hashed not in seen:
+            seen.add(hashed)
+            keys.append(hashed)
+    return tuple(keys)
+
+
+def _enabled(root, scope, *, legacy_scopes=()):
     scopes = _config(root).get("scopes", {})
-    return isinstance(scopes, dict) and scopes.get(_scope(scope), False) is True
+    if not isinstance(scopes, dict):
+        return False
+    return any(scopes.get(key, False) is True for key in _scope_hashes(scope, legacy_scopes))
 
 
-def settings(data_root, scope, enabled=None):
+def settings(data_root, scope, enabled=None, *, legacy_scopes=()):
     key = _scope(scope)
     if not scope:
         raise ValueError("image_capture_scope_required")
@@ -65,20 +83,24 @@ def settings(data_root, scope, enabled=None):
             if not isinstance(scopes, dict):
                 scopes = config["scopes"] = {}
             scopes[key] = enabled
+            for alias_key in _scope_hashes("", legacy_scopes):
+                if alias_key != key:
+                    scopes.pop(alias_key, None)
             root.mkdir(parents=True, exist_ok=True)
             temp = root / "prompt-debug.json.tmp"
             temp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
             temp.replace(root / "prompt-debug.json")
-        return {"enabled": _enabled(root, scope), "retention": 40}
+        return {"enabled": _enabled(root, scope, legacy_scopes=legacy_scopes), "retention": RETENTION_LIMIT}
 
 
-def _write(root, scope, call_id, update):
-    if not _enabled(root, scope):
+def _write(root, scope, call_id, update, *, fallback_scopes=()):
+    if not _enabled(root, scope, legacy_scopes=fallback_scopes):
         return
     try:
         with _LOCK:
             directory = root / "prompt-debug"
             directory.mkdir(parents=True, exist_ok=True)
+            owner = _scope(scope)
             identifier = hashlib.sha256((str(scope) + ":" + str(call_id)).encode()).hexdigest()[:24]
             path = directory / (identifier + ".json")
             record = {}
@@ -88,7 +110,7 @@ def _write(root, scope, call_id, update):
                 except (OSError, ValueError):
                     pass
             record.update({"schema": "image.prompt-capture.v1", "id": identifier,
-                           "scope": _scope(scope), "invocation_id": str(call_id),
+                           "scope": owner, "invocation_id": str(call_id),
                            "captured_at": datetime.now(timezone.utc).isoformat()})
             update(record)
             record = _clean(record)
@@ -97,22 +119,35 @@ def _write(root, scope, call_id, update):
             temp = path.with_suffix(".json.tmp")
             temp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
             temp.replace(path)
-            files = sorted(directory.glob("*.json"), key=lambda item: item.stat().st_mtime_ns, reverse=True)
-            for old in files[40:]:
-                old.unlink()
+            owned_files = []
+            for candidate in directory.glob("*.json"):
+                if not _ID.fullmatch(candidate.stem):
+                    continue
+                try:
+                    doc = json.loads(candidate.read_text(encoding="utf-8"))
+                    if isinstance(doc, dict) and doc.get("scope") == owner:
+                        owned_files.append((str(doc.get("captured_at") or ""), candidate.stat().st_mtime_ns, candidate))
+                except (OSError, ValueError, TypeError):
+                    continue
+            owned_files.sort(key=lambda entry: (entry[0], entry[1], entry[2].name), reverse=True)
+            for _, _, old in owned_files[RETENTION_LIMIT:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    continue
     except (OSError, ValueError, TypeError):
         return
 
 
 @contextmanager
-def capture_turn(data_root, scope, call_id, prompt, negative_prompt, operation, parameters):
+def capture_turn(data_root, scope, call_id, prompt, negative_prompt, operation, parameters, *, fallback_scopes=()):
     root = _root(data_root)
-    if _enabled(root, scope):
+    if _enabled(root, scope, legacy_scopes=fallback_scopes):
         def update(record):
             record.update({"operation": operation, "model_prompt": prompt,
                            "negative_prompt": negative_prompt, "parameters": parameters})
-        _write(root, scope, call_id, update)
-        token = _ACTIVE.set((root, scope, call_id))
+        _write(root, scope, call_id, update, fallback_scopes=fallback_scopes)
+        token = _ACTIVE.set((root, scope, call_id, tuple(fallback_scopes or ())))
     else:
         token = _ACTIVE.set(None)
     try:
@@ -125,19 +160,19 @@ def write_submission(backend, prompts, *, model="", parameters=None, reference_r
     active = _ACTIVE.get()
     if active is None:
         return
-    root, scope, call_id = active
+    root, scope, call_id, fallback_scopes = active
     def update(record):
         submissions = record.setdefault("submissions", [])
         submissions.append({"backend": backend, "model": model, "boundary": boundary,
                             "prompts": prompts, "parameters": parameters or {},
                             "reference_roles": list(reference_roles),
                             "at": datetime.now(timezone.utc).isoformat()})
-    _write(root, scope, call_id, update)
+    _write(root, scope, call_id, update, fallback_scopes=fallback_scopes)
 
 
-def listing(data_root, scope):
+def listing(data_root, scope, *, legacy_scopes=()):
     root = _root(data_root)
-    owner = _scope(scope)
+    owners = set(_scope_hashes(scope, legacy_scopes))
     items = []
     with _LOCK:
         for path in (root / "prompt-debug").glob("*.json"):
@@ -145,7 +180,7 @@ def listing(data_root, scope):
                 continue
             try:
                 item = json.loads(path.read_text(encoding="utf-8"))
-                if item.get("scope") != owner:
+                if item.get("scope") not in owners:
                     continue
                 posts = item.get("submissions", [])
                 items.append({"id": item["id"], "invocation_id": item.get("invocation_id"),
@@ -155,18 +190,18 @@ def listing(data_root, scope):
             except (OSError, ValueError, TypeError, KeyError):
                 continue
     items.sort(key=lambda item: item.get("captured_at") or "", reverse=True)
-    return {**settings(data_root, scope), "items": items}
+    return {**settings(data_root, scope, legacy_scopes=legacy_scopes), "items": items}
 
 
-def clear(data_root, scope):
+def clear(data_root, scope, *, legacy_scopes=()):
     root = _root(data_root) / "prompt-debug"
-    owner = _scope(scope)
+    owners = set(_scope_hashes(scope, legacy_scopes))
     removed = 0
     with _LOCK:
         for path in root.glob("*.json"):
             try:
                 item = json.loads(path.read_text(encoding="utf-8"))
-                if item.get("scope") == owner:
+                if item.get("scope") in owners:
                     path.unlink()
                     removed += 1
             except (OSError, ValueError, TypeError):
@@ -174,13 +209,13 @@ def clear(data_root, scope):
     return {"removed": removed}
 
 
-def detail(data_root, scope, identifier):
+def detail(data_root, scope, identifier, *, legacy_scopes=()):
     if not isinstance(identifier, str) or not _ID.fullmatch(identifier):
         raise ValueError("image_capture_missing")
     try:
         item = json.loads((_root(data_root) / "prompt-debug" / (identifier + ".json")).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         raise ValueError("image_capture_missing") from None
-    if item.get("scope") != _scope(scope):
+    if item.get("scope") not in set(_scope_hashes(scope, legacy_scopes)):
         raise ValueError("image_capture_missing")
     return item

@@ -102,20 +102,20 @@ def _detect_photo_mime(content: bytes) -> str:
     return ""
 
 
-def _parse_iso_timestamp(value: Any) -> tuple[str, int]:
-    """Return ``(local_YYYY_MM_DD, unix_seconds)`` in Asia/Shanghai or ``('', 0)``."""
+def _parse_iso_timestamp(value: Any, *, tz: ZoneInfo = _SHANGHAI_TZ) -> tuple[str, int]:
+    """Return ``(local_YYYY_MM_DD, unix_seconds)`` in ``tz`` or ``('', 0)``."""
     if type(value) is not str or not value.strip():
         return "", 0
     raw = value.strip()
-    if raw.endswith("Z"):
+    if raw.endswith(("Z", "z")):
         raw = raw[:-1] + "+00:00"
     try:
         moment = datetime.fromisoformat(raw)
     except ValueError:
         return "", 0
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=_SHANGHAI_TZ)
-    local = moment.astimezone(_SHANGHAI_TZ)
+        moment = moment.replace(tzinfo=tz)
+    local = moment.astimezone(tz)
     ts = int(moment.timestamp())
     if not 0 <= ts <= 10**10:
         ts = 0
@@ -186,12 +186,27 @@ class MemoryPageUnavailable(ValueError):
         self.code = code
 
 
-def _local_today() -> str:
-    return _local_now().date().isoformat()
+def _zone_or_none(name: Any) -> ZoneInfo | None:
+    if type(name) is not str:
+        return None
+    cleaned = name.strip()
+    if not cleaned:
+        return None
+    try:
+        return ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        return None
 
 
-def _local_now() -> datetime:
-    return datetime.now(_SHANGHAI_TZ)
+def _local_today(tz: ZoneInfo | None = None) -> str:
+    now = _local_now()
+    if tz is not None:
+        now = now.astimezone(tz)
+    return now.date().isoformat()
+
+
+def _local_now(tz: ZoneInfo | None = None) -> datetime:
+    return datetime.now(tz or _SHANGHAI_TZ)
 
 
 def _date(value: Any, *, allow_empty: bool = True) -> str:
@@ -586,7 +601,7 @@ class MemoryPageAPI:
         reader = getattr(generated, "read_qzone_life_image", None)
         return reader if callable(reader) else None
 
-    def _collect_photo_candidates(self, runtime: Any) -> list[dict[str, Any]]:
+    def _collect_photo_candidates(self, runtime: Any, *, tz: ZoneInfo = _SHANGHAI_TZ) -> list[dict[str, Any]]:
         """Discover valid role-owned photo metadata without leaking filesystem paths."""
         raw_root = getattr(runtime, "data_root", None)
         if not isinstance(raw_root, (str, os.PathLike)):
@@ -624,7 +639,7 @@ class MemoryPageAPI:
                     continue
                 if not (media_root / rel_name).is_file():
                     continue
-                _, ts = _parse_iso_timestamp(photo.get("created_at"))
+                _, ts = _parse_iso_timestamp(photo.get("created_at"), tz=tz)
                 candidates.append({
                     "date": local_date,
                     "kind": "daily_outfit",
@@ -654,7 +669,7 @@ class MemoryPageAPI:
                     continue
                 rel_name = _safe_marker_name(doc.get("marker"))
                 expected_hash = str(doc.get("content_hash") or "").lower()
-                local_date, ts = _parse_iso_timestamp(doc.get("created_at"))
+                local_date, ts = _parse_iso_timestamp(doc.get("created_at"), tz=tz)
                 if (not rel_name or not local_date
                         or _HEX64_RE.fullmatch(expected_hash) is None):
                     continue
@@ -713,7 +728,7 @@ class MemoryPageAPI:
             native_rows = ()
         for row in native_rows:
             try:
-                local_date, ts = _parse_iso_timestamp(row["created_at"])
+                local_date, ts = _parse_iso_timestamp(row["created_at"], tz=tz)
                 if not local_date:
                     continue
                 descriptor = json.loads(row["descriptor_json"])
@@ -770,7 +785,7 @@ class MemoryPageAPI:
                 qzone_rows = ()
             for row in qzone_rows:
                 try:
-                    local_date, ts = _parse_iso_timestamp(row["created_at"])
+                    local_date, ts = _parse_iso_timestamp(row["created_at"], tz=tz)
                     if not local_date:
                         continue
                     record = json.loads(row["record_json"])
@@ -1039,15 +1054,78 @@ class MemoryPageAPI:
             return False
         return False
 
+    def _resolve_timezone(self, runtime: Any = None) -> ZoneInfo:
+        """Resolve the configured role/installation timezone, falling back to Asia/Shanghai."""
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        application = getattr(session, "application", None)
+        perception_settings = getattr(application, "perception_settings", None)
+        target = getattr(getattr(session, "profile", None), "target", None)
+        if perception_settings is not None and target is not None:
+            try:
+                now_fn = getattr(getattr(application, "tasks", None), "now", None)
+                at = now_fn() if callable(now_fn) else _local_now()
+                captured = perception_settings.capture(target, at)
+                settings_map = captured.get("settings") if isinstance(captured, dict) else None
+                zone = _zone_or_none(settings_map.get("calendar_timezone") if isinstance(settings_map, dict) else None)
+                if zone is not None:
+                    return zone
+            except Exception:
+                pass
+        if runtime is not None:
+            try:
+                from companion_v2.configuration.store import open_configuration_store
+
+                store = open_configuration_store(runtime) or runtime
+                rows = store.read_all(
+                    """SELECT v.value_json, t.target_json
+                       FROM configuration_values AS v
+                       JOIN configuration_targets AS t USING (target_key)
+                       WHERE v.field_id = ?
+                       ORDER BY t.updated_at DESC, t.target_key""",
+                    ("conversation.perception.calendar_timezone",),
+                )
+                installation_id = str(getattr(runtime, "installation_id", "") or "")
+                installation_zone = None
+                for row in rows:
+                    try:
+                        target_doc = json.loads(row["target_json"])
+                        raw_tz = json.loads(row["value_json"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if not isinstance(target_doc, dict):
+                        continue
+                    if installation_id and target_doc.get("installation_id") != installation_id:
+                        continue
+                    zone = _zone_or_none(raw_tz)
+                    if zone is None:
+                        continue
+                    if target_doc.get("layer") == "role":
+                        return zone
+                    if target_doc.get("layer") == "installation" and installation_zone is None:
+                        installation_zone = zone
+                if installation_zone is not None:
+                    return installation_zone
+            except Exception:
+                pass
+        for candidate in (
+            getattr(getattr(application, "messages", None), "timezone_name", None),
+            getattr(self.controller, "timezone_name", None),
+        ):
+            zone = _zone_or_none(candidate)
+            if zone is not None:
+                return zone
+        return _SHANGHAI_TZ
+
     def _export_snapshot_sync(self, runtime: Any, requested: str) -> dict[str, Any]:
         try:
+            tz = self._resolve_timezone(runtime)
             records = runtime.read_all("SELECT record_json FROM calendar_records", ())
             states = runtime.read_all(
                 "SELECT record_json FROM role_state_records ORDER BY updated_at DESC LIMIT 1", ())
             journal_dates = runtime.read_all(
                 "SELECT DISTINCT local_date FROM role_journals WHERE state = 'active'", ())
             plans, dates = _calendar_plans(records, "")
-            now = _local_now()
+            now = _local_now().astimezone(tz)
             today = now.date().isoformat()
             today_items = _calendar_plans(records, today)[0].get(today, []) if today else []
             if today_items:
@@ -1056,7 +1134,7 @@ class MemoryPageAPI:
                 text = str(row["local_date"] or "")
                 if len(text) == 10:
                     dates.add(text)
-            photo_candidates = self._collect_photo_candidates(runtime)
+            photo_candidates = self._collect_photo_candidates(runtime, tz=tz)
             for candidate in photo_candidates:
                 if candidate["date"]:
                     dates.add(candidate["date"])
@@ -1132,7 +1210,7 @@ class MemoryPageAPI:
         runtime = getattr(self.controller, "runtime", None)
         if runtime is None:
             return _empty_snapshot(generation=self.instance_generation,
-                                   selected_date=requested or _local_today())
+                                   selected_date=requested or _local_today(self._resolve_timezone(None)))
         return await asyncio.to_thread(self._export_snapshot_sync, runtime, requested)
 
     def _read_photo_sync(self, runtime: Any, photo_ref: str, record: _ExportedPhoto) -> dict[str, Any]:

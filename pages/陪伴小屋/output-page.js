@@ -1184,8 +1184,19 @@ window.CompanionOutputPage=(()=>{
     finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}
   }
   async function clearPromptCaptures(){
-    if(promptCaptureBusy||!window.confirm("清空当前角色的所有提示词记录？此操作不可撤销。"))return;
-    const id=ticket,seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";renderPromptCaptures();
+    if(promptCaptureBusy)return;
+    const id=ticket;
+    const confirmed=await window.CompanionConfirm?.({
+      title:"清空提示词记录",
+      message:"清空当前角色的所有提示词记录？此操作不可撤销。",
+      confirmText:"清空记录",
+      cancelText:"取消",
+      danger:true,
+    });
+    if(!live(id)||promptCaptureBusy)return;
+    if(confirmed==null){promptCaptureError="当前页面无法弹出确认框，未执行清空。";renderPromptCaptures();return;}
+    if(confirmed!==true)return;
+    const seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";renderPromptCaptures();
     try{await product().request("POST",promptCaptureEndpoint()+"/clear",{});if(!live(id)||seq!==promptCaptureSeq)return;promptCaptureDetail=null;promptCaptureNotice="当前角色的抓取记录已清空";promptCaptures=await product().request("GET",promptCaptureEndpoint());}
     catch{if(live(id)&&seq===promptCaptureSeq)promptCaptureError="记录未清除，请刷新核对。";}
     finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}

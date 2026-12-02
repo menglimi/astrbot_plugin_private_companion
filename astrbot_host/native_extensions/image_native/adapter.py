@@ -32,6 +32,24 @@ def scope_key(context: dict) -> str:
     return fingerprint(identity)
 
 
+def role_scope_key(context: dict | None) -> str:
+    """Return a stable capture scope shared by all windows bound to the same role."""
+    if not isinstance(context, dict):
+        return ""
+    role_binding = context.get("role_binding")
+    if not isinstance(role_binding, dict):
+        return ""
+    role = role_binding.get("role")
+    if not isinstance(role, dict) or not role.get("subject_id"):
+        return ""
+    identity = {
+        "installation_id": str(role.get("installation_id") or ""),
+        "kind": str(role.get("kind") or ""),
+        "subject_id": str(role.get("subject_id") or ""),
+    }
+    return "role:" + fingerprint(identity)
+
+
 class NativeImageProvider:
     def __init__(self, owner: NativeImageOwner, *, package_version: str = "0.5.1", artifact_hash: str | None = None,
                  wait_budget_seconds: float = 300, poll_interval_seconds: float = 0.25,
