@@ -156,7 +156,19 @@
         "type": "string",
         "default": "",
         "_special": "select_provider_stt",
-        "hint": "选择后，手机原生通话和网页房间均使用此提供商。留空时跟随房间所属 AstrBot 会话已启用的默认 STT；默认语音识别关闭时需在这里单独选择。"
+        "hint": "选择后，手机原生通话和网页房间均使用此提供商（也支持直接填 deepseek_asr 复用 AstrBot 已配置的 DeepSeek API 密钥）。留空时跟随房间所属 AstrBot 会话已启用的默认 STT；默认语音识别关闭时需在这里单独选择。"
+      },
+      "deepseek_asr_api_key": {
+        "description": "DeepSeek ASR 专属 API Key（可选）",
+        "type": "string",
+        "default": "",
+        "hint": "仅当希望为 DeepSeek ASR 使用独立密钥时填写；留空时自动复用 AstrBot 已配置的 DeepSeek 提供方密钥。"
+      },
+      "deepseek_asr_api_base": {
+        "description": "DeepSeek ASR 接口地址（可选）",
+        "type": "string",
+        "default": "",
+        "hint": "留空时自动复用 AstrBot 的 DeepSeek 接口地址（默认 https://api.deepseek.com/v1，请求 /tools/asr）。"
       },
       "stt_correction_enabled": {
         "description": "语音转写智能校对",
@@ -169,6 +181,20 @@
         "type": "string",
         "default": "zh-CN",
         "hint": "例如 zh-CN、ja-JP、en-US。"
+      },
+      "call_tts_language": {
+        "description": "语音通话朗读语种",
+        "type": "string",
+        "default": "follow_plugin_tts",
+        "options": [
+          "follow_plugin_tts",
+          "zh",
+          "ja",
+          "en",
+          "ko",
+          "auto"
+        ],
+        "hint": "默认「跟随陪伴插件 TTS 语种」（follow_plugin_tts），与私聊语音保持一致并复用发音与表演提示；也可显式切换为中文、日语、英语、韩语或自动，手机通话页也可随时切换。"
       },
       "tts_provider_id": {
         "description": "TTS Provider（留空跟随陪伴语音配置）",

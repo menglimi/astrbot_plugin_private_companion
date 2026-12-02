@@ -38,6 +38,8 @@ PLUGIN_NAME = 'astrbot_plugin_private_companion.together'
 PLUGIN_VERSION = '2.0.0'
 PAGE_API_PREFIX = f'/{PLUGIN_NAME}/page'
 DEFAULT_TTS_BROWSER_LANGUAGE = 'zh-CN'
+CALL_TTS_LANGUAGE_FOLLOW = 'follow_plugin_tts'
+CALL_TTS_LANGUAGES = ('follow_plugin_tts', 'zh', 'ja', 'en', 'ko', 'auto')
 _active_plugin: 'TogetherCompanionPlugin | None' = None
 
 class RoomIdentityError(Exception):
@@ -99,6 +101,16 @@ CALL_IDLE_HANGUP_PROMPT = """当前关闭安静时主动找话题，只判断是
 CALL_PROACTIVE_CONTINUE_PROMPT = """这是通话内主动开口判断，安静不等于需要催促。结合当前人格、关系、最近话题与共同记忆，有自然的新由头才说一到两句，可以分享联想或轻轻问一句；不报沉默时长、不盘问、不强提旧事。话题已收束、对方可能在忙或安静更舒服时继续等待。
 当前关闭模型自主结束通话，不构思告别或声称即将断开，action 必须为 continue。
 只输出 {"speak":false,"utterance":"","action":"continue"}，speak=true 时填写自然口语，安静时 utterance 为空，不加 Markdown 或判断过程。"""
+CALL_PROACTIVE_FOREIGN_ADDENDUM = (
+    '\n当前语音通话 TTS 目标语种为{language_label}（{language_code}）。'
+    '当 speak=true 且 utterance 不是{language_label}时，请在同一个 JSON 中同时输出 "spoken_utterance" 字段，'
+    '填写适合直接朗读的自然{language_label}口语（含义与语气与 utterance 一致，不解释翻译过程，不含 Markdown）；'
+    'utterance 仍保留用户可读的自然正文。speak=false 时 spoken_utterance 留空字符串。'
+)
+TTS_TRANSLATE_SPEECH_PROMPT = (
+    '你是语音通话口语转写器。把下面这句角色台词忠实转换成适合直接语音朗读的自然{language_label}（{language_code}）口语。'
+    '保持原意、语气、称呼与情绪节奏，不要加解释、括号旁白或 Markdown，只输出最终用于语音合成的{language_label}台词本身。'
+)
 WATCH_SHARED_CONTEXT_PROMPT = """你和用户从当前进度一起观看，沿用人格，自然反应或安静陪看，不逐帧解说，也不为证明在看而描述显而易见的画面。
 只根据已播放且画面、字幕支持的内容谈剧情；双方发言只证明各自反应，不反向证明人物、台词、关系或因果。理解“这个、刚才、她”等指代时结合当前画面、近期字幕与本房间已看内容，不确定就保留未知。
 带来源范围的观前无剧透背景只解释类型与公开术语，不表示共同看过，冲突时以已播放内容为准。不预读后续字幕、搜索剧情或用模型知识暗示剧透。
