@@ -1206,7 +1206,8 @@ window.CompanionOutputPage=(()=>{
     if(!draft)return "";
     return `<section class="output-capability-card"><header><h2>本地与工具后端</h2></header>${["comfyui","sd_webui"].map(name=>{
       const item=draft[name]||{};
-      return `<section class="output-local-editor"><header><h3>${BACKENDS[name]}</h3></header><div class="output-endpoint-address">${field("API 地址",name+".base_url",item.base_url||"","url")}${keyField(name,item)}</div><div class="output-local-grid">${field("等待秒数",name+".timeout_seconds",item.timeout_seconds||300,"number",'min="1" max="1800"')}</div><label class="output-native-field"><span>${name==="comfyui"?"文生图、普通改图与蒙版局部改图工作流（JSON）":"通用参数（JSON）"}</span><textarea rows="3" spellcheck="false" data-output-native-field="${name}.${name==="comfyui"?"workflows":"parameters"}"${busy?" disabled":""}>${esc(typeof item[name==="comfyui"?"workflows":"parameters"]==="string"?item[name==="comfyui"?"workflows":"parameters"]:JSON.stringify(item[name==="comfyui"?"workflows":"parameters"]||{},null,2))}</textarea>${name==="sd_webui"?'<small class="output-native-help">通用参数可在这里维护；文生图和改图的专属参数可在模型页分别覆盖。</small>':""}</label></section>`;
+      const urlPlaceholder=name==="comfyui"?"http://127.0.0.1:8188":"http://127.0.0.1:7860";
+      return `<section class="output-local-editor"><header><h3>${BACKENDS[name]}</h3></header>${field("API 地址",name+".base_url",item.base_url||"","url",`placeholder="${urlPlaceholder}"`)}<div class="output-local-grid">${keyField(name,item)}${field("等待秒数",name+".timeout_seconds",item.timeout_seconds||300,"number",'min="1" max="1800"',"范围 1–1800 秒")}</div><label class="output-native-field"><span>${name==="comfyui"?"文生图、普通改图与蒙版局部改图工作流（JSON）":"通用参数（JSON）"}</span><textarea rows="3" spellcheck="false" data-output-native-field="${name}.${name==="comfyui"?"workflows":"parameters"}"${busy?" disabled":""}>${esc(typeof item[name==="comfyui"?"workflows":"parameters"]==="string"?item[name==="comfyui"?"workflows":"parameters"]:JSON.stringify(item[name==="comfyui"?"workflows":"parameters"]||{},null,2))}</textarea>${name==="sd_webui"?'<small class="output-native-help">通用参数可在这里维护；文生图和改图的专属参数可在模型页分别覆盖。</small>':""}</label></section>`;
     }).join("")}${actions()}</section>`;
   }
   function captureStages(item){
@@ -1247,8 +1248,19 @@ window.CompanionOutputPage=(()=>{
     finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}
   }
   async function clearPromptCaptures(){
-    if(promptCaptureBusy||!window.confirm("清空当前角色的所有提示词记录？此操作不可撤销。"))return;
-    const id=ticket,seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";renderPromptCaptures();
+    if(promptCaptureBusy)return;
+    const id=ticket;
+    const confirmed=await window.CompanionConfirm?.({
+      title:"清空提示词记录",
+      message:"清空当前角色的所有提示词记录？此操作不可撤销。",
+      confirmText:"清空记录",
+      cancelText:"取消",
+      danger:true,
+    });
+    if(!live(id)||promptCaptureBusy)return;
+    if(confirmed==null){promptCaptureError="当前页面无法弹出确认框，未执行清空。";renderPromptCaptures();return;}
+    if(confirmed!==true)return;
+    const seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";renderPromptCaptures();
     try{await product().request("POST",promptCaptureEndpoint()+"/clear",{});if(!live(id)||seq!==promptCaptureSeq)return;promptCaptureDetail=null;promptCaptureNotice="当前角色的抓取记录已清空";promptCaptures=await product().request("GET",promptCaptureEndpoint());}
     catch{if(live(id)&&seq===promptCaptureSeq)promptCaptureError="记录未清除，请刷新核对。";}
     finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}

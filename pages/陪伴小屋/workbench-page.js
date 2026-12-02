@@ -1134,8 +1134,6 @@ window.CompanionWorkbench = (() => {
       const allowZero = item.quotaAllowZero !== false;
       const isDisabledVal = allowZero && numericVal === 0;
       const isCustom = !isUnlimited && !isDisabledVal;
-      const presetHint = isUnlimited ? "∞ 不限" : isDisabledVal ? "已禁止" : "";
-      const inputShown = isCustom ? shown : "";
       return `<div class="wb-quota-control" data-wb-quota-control="${e(item.name)}">`
         + `<div class="wb-quota-chips" role="group" aria-label="${e(item.label || item.name)}快捷预设">`
         + `<button type="button" class="wb-quota-chip${isUnlimited ? " is-active" : ""}" data-wb-quota-preset="-1" data-wb-quota-field="${e(item.name)}" aria-pressed="${isUnlimited}"${dis}>∞ 不限</button>`
@@ -1143,10 +1141,9 @@ window.CompanionWorkbench = (() => {
         + `<button type="button" class="wb-quota-chip${isCustom ? " is-active" : ""}" data-wb-quota-preset="custom" data-wb-quota-field="${e(item.name)}" aria-pressed="${isCustom}"${dis}>自定义</button>`
         + `</div>`
         + `<span class="wb-number wb-quota-input${isCustom ? " is-custom" : " is-preset"}">`
-        + (presetHint ? `<span class="wb-quota-badge${isDisabledVal ? " is-off" : ""}" aria-hidden="true">${presetHint}</span>` : "")
-        + `<input type="number" data-wb-field="${e(item.name)}" min="${e(minRaw)}" max="${e(maxRaw)}" step="${e(step)}" value="${shown}"${isCustom ? "" : ' tabindex="-1"'} aria-label="${e(item.label || item.name)}自定义数值"${dis}>`
+        + `<input type="number" data-wb-field="${e(item.name)}" min="${e(minRaw)}" max="${e(maxRaw)}" step="${e(step)}" value="${shown}"${isCustom ? "" : ' tabindex="-1" aria-hidden="true"'} aria-label="${e(item.label || item.name)}自定义数值"${dis}>`
         + (unit && isCustom ? `<span class="wb-unit">${e(unit)}</span>` : "")
-        + `${bounds}</span></div>`;
+        + `${isCustom ? bounds : ""}</span></div>`;
     }
     return `<span class="wb-number"><input type="number" data-wb-field="${e(item.name)}"`
       + ` min="${e(minRaw)}" max="${e(maxRaw)}"`

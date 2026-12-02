@@ -1181,5 +1181,14 @@ test("Output page redesign: top-anchored 5-tab bar, 88px hero strip, embedded wo
   // Quota chips (∞ 不限 / 禁止 / 自定义) & image_review collapse
   assert.match(workbenchJs, /data-wb-quota-preset="-1"/);
   assert.match(workbenchJs, /∞ 不限/);
+  assert.doesNotMatch(workbenchJs, /wb-quota-badge/, "must not render duplicate preset pill below quota chips");
   assert.match(workbenchJs, /data-review-collapsed="true"/);
+
+  // Quota control stacks cleanly without colliding into label; stacked help sits on row 3; local editors pair API Key + timeout cleanly
+  assert.match(outputCss, /\.wb-field:has\(\.wb-quota-control\)\s+\.wb-field-main\{grid-template-columns:minmax\(0,1fr\)/);
+  assert.match(outputCss, /\.wb-field:has\(\.wb-quota-control\)\s+\.wb-field-main>\.wb-help\{grid-column:1;grid-row:3\}/);
+  assert.match(outputCss, /\.wb-field:has\(\.wb-number\):not\(:has\(\.wb-quota-control\)\)/);
+  assert.match(outputCss, /\.output-local-editor\s+\.output-local-grid\{grid-template-columns:/);
+  assert.match(source, /http:\/\/127\.0\.0\.1:8188/);
+  assert.match(source, /http:\/\/127\.0\.0\.1:7860/);
 });
