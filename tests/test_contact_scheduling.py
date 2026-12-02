@@ -132,9 +132,13 @@ class ContactSchedulingTests(ContactScheduleFixture, unittest.IsolatedAsyncioTes
     async def test_full_task_history_blocks_repeated_contact_planning_with_reason(self):
         host, _ = await self.scheduled()
         app = host.application
-        retained = app.runtime.read_one("SELECT COUNT(*) FROM execution_tasks", ())[0]
-        with (patch.object(app.tasks, "limits", replace(app.tasks.limits, retained_tasks=retained)),
-              patch.object(app.tasks, "check_generation", return_value=Outcome.success(True))):
+        # Saturate retained_tasks with non-prunable active tasks so scheduler cannot reclaim slots.
+        with app.runtime.transaction() as connection:
+            connection.execute("UPDATE execution_tasks SET state = 'created'")
+            retained = connection.execute("SELECT COUNT(*) FROM execution_tasks").fetchone()[0]
+            capped = replace(app.tasks.limits, retained_tasks=retained)
+            connection.execute("UPDATE task_supervisor SET limits_json = ? WHERE singleton = 1", (encode(capped),))
+        with patch.object(app.tasks, "limits", capped):
             app.contact_schedule.advance()
 
         diagnostic = app.contact_schedule.diagnostic_for(
