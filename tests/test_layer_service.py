@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import tempfile
 import unittest
 
@@ -28,6 +28,13 @@ from companion_v2.foundation.refs import (
 )
 from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, AuthorizationTier
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
+from companion_v2.identity_policy.personas import (
+    ConversationRoute,
+    PersonaBinding,
+    PersonaDirectory,
+    PersonaSelector,
+    SelectorKind,
+)
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
 from companion_v2.storage.codec import encode_timestamp
 from companion_v2.storage.runtime import StorageRuntime
@@ -266,6 +273,241 @@ class ConfigurationLayerServiceTests(unittest.TestCase):
         purged = self.service.purge_ghosts(self.actor, operation_key="purge-1", observed_at=NOW).unwrap()
         self.assertEqual(purged["purged_count"], 1)
         self.assertEqual(purged["purged_keys"], [t_ghost.key])
+
+    def test_persona_directory_active_private_and_group_windows_are_not_orphaned(self) -> None:
+        """Multi-host PersonaBinding events (empty role_bindings table) must classify active chats as active."""
+        tempdir_obj = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir_obj.cleanup)
+        runtime = StorageRuntime.open(data_root=tempdir_obj.name, installation_id="inst-multi-persona")
+        self.addCleanup(runtime.close)
+        identity = PersistentIdentityDirectory(runtime)
+        policy = ObjectAccessPolicy(runtime)
+        personas = PersonaDirectory(runtime)
+
+        principal = AuthenticatedHostPrincipal("inst-multi-persona", "astrbot", "qq", "admin-user")
+        admin = SubjectRef("inst-multi-persona", SubjectKind.HUMAN, "human-admin")
+        human_chat = SubjectRef("inst-multi-persona", SubjectKind.HUMAN, "human-peer")
+        role_main = SubjectRef("inst-multi-persona", SubjectKind.BOT, "role-main")
+        role_other = SubjectRef("inst-multi-persona", SubjectKind.BOT, "role-other")
+
+        identity.bind(
+            binding_id="b-admin",
+            principal=principal,
+            subject=admin,
+            valid_from=NOW,
+            expected_revision=1,
+        )
+        policy.set_tier(admin, AuthorizationTier.CORE, expected_revision=policy.revision, observed_at=NOW)
+        actor = identity.resolve_authenticated(principal, observed_at=NOW).unwrap()
+
+        private_scope = ScopeRef(
+            "inst-multi-persona", "qq", ScopeKind.PRIVATE, "20001",
+            bot_id="bot-1", account_id="acc-1", conversation_id="conv-priv-1", session_id="20001",
+        )
+        group_active_scope = ScopeRef(
+            "inst-multi-persona", "qq", ScopeKind.GROUP, "30001",
+            bot_id="bot-1", account_id="acc-1", conversation_id="conv-grp-1", session_id="30001",
+        )
+        group_selector_scope = ScopeRef(
+            "inst-multi-persona", "qq", ScopeKind.GROUP, "30002",
+            bot_id="bot-1", account_id="acc-1", conversation_id="30002", session_id="30002",
+        )
+        group_configured_only_scope = ScopeRef(
+            "inst-multi-persona", "qq", ScopeKind.GROUP, "30003",
+            bot_id="bot-1", account_id="acc-1", conversation_id="30003", session_id="30003",
+        )
+        group_revoked_scope = ScopeRef(
+            "inst-multi-persona", "qq", ScopeKind.GROUP, "30004",
+            bot_id="bot-1", account_id="acc-1", conversation_id="conv-grp-4", session_id="30004",
+        )
+        group_expired_scope = ScopeRef(
+            "inst-multi-persona", "qq", ScopeKind.GROUP, "30005",
+            bot_id="bot-1", account_id="acc-1", conversation_id="conv-grp-5", session_id="30005",
+        )
+        group_unbound_scope = ScopeRef(
+            "inst-multi-persona", "qq", ScopeKind.GROUP, "39999",
+            bot_id="bot-1", account_id="acc-1", conversation_id="39999", session_id="39999",
+        )
+
+        # Register live multi-host conversation_routes + PersonaBindings (role_bindings remains empty!).
+        personas.register_route(ConversationRoute(private_scope, user=human_chat), observed_at=NOW)
+        personas.register_route(ConversationRoute(group_active_scope, group_id="30001"), observed_at=NOW)
+        personas.register_route(ConversationRoute(group_revoked_scope, group_id="30004"), observed_at=NOW)
+        personas.register_route(ConversationRoute(group_expired_scope, group_id="30005"), observed_at=NOW)
+
+        def session_selector(scope: ScopeRef) -> PersonaSelector:
+            return PersonaSelector(
+                installation_id=scope.installation_id,
+                kind=SelectorKind.SESSION,
+                bot_id=scope.bot_id,
+                platform=scope.platform,
+                account_id=scope.account_id,
+                conversation_kind=scope.kind,
+                conversation_id=scope.conversation_id,
+                session_id=scope.session_id,
+            )
+
+        # Active private + active group via SelectorKind.SESSION
+        personas.set_binding(
+            PersonaBinding("host-multi:priv", session_selector(private_scope), role_main, 0, NOW, "multi", "priv"),
+            expected_revision=0, observed_at=NOW,
+        )
+        personas.set_binding(
+            PersonaBinding("host-multi:grp1", session_selector(group_active_scope), role_main, 0, NOW, "multi", "grp"),
+            expected_revision=0, observed_at=NOW,
+        )
+        # Active group bound via SelectorKind.GROUP (without conversation_routes entry)
+        personas.set_binding(
+            PersonaBinding(
+                "host-multi:grp2",
+                PersonaSelector(
+                    installation_id="inst-multi-persona",
+                    kind=SelectorKind.GROUP,
+                    bot_id="bot-1",
+                    platform="qq",
+                    account_id="acc-1",
+                    group_id="30002",
+                ),
+                role_main, 0, NOW, "multi", "grp",
+            ),
+            expected_revision=0, observed_at=NOW,
+        )
+        # Revoked group binding -> must stay orphaned!
+        personas.set_binding(
+            PersonaBinding("host-multi:grp4", session_selector(group_revoked_scope), role_main, 0, NOW, "multi", "grp"),
+            expected_revision=0, observed_at=NOW,
+        )
+        personas.revoke_binding("host-multi:grp4", expected_revision=1, observed_at=NOW)
+        # Expired group binding -> must stay orphaned!
+        earlier = NOW - timedelta(hours=2)
+        personas.set_binding(
+            PersonaBinding(
+                "host-multi:grp5",
+                session_selector(group_expired_scope),
+                role_main,
+                0,
+                earlier,
+                "multi",
+                "grp",
+                effective_until=NOW - timedelta(minutes=5),
+            ),
+            expected_revision=0, observed_at=NOW,
+        )
+
+        # Verify legacy role_bindings table is truly empty.
+        self.assertEqual(runtime.read_one("SELECT COUNT(*) AS c FROM role_bindings", ())["c"], 0)
+
+        cfg = ConfigurationService(runtime, self.registry)
+        svc = ConfigurationLayerService(runtime, cfg)
+
+        targets = {
+            "role": ConfigTarget("inst-multi-persona", ConfigLayer.ROLE, role_main, bot_id="bot-1"),
+            "priv": ConfigTarget("inst-multi-persona", ConfigLayer.WINDOW, role_main, private_scope),
+            "grp1": ConfigTarget("inst-multi-persona", ConfigLayer.WINDOW, role_main, group_active_scope),
+            "grp1_stale_role": ConfigTarget("inst-multi-persona", ConfigLayer.WINDOW, role_other, group_active_scope),
+            "grp2": ConfigTarget("inst-multi-persona", ConfigLayer.WINDOW, role_main, group_selector_scope),
+            "grp3_cfg_only": ConfigTarget("inst-multi-persona", ConfigLayer.WINDOW, role_main, group_configured_only_scope),
+            "grp4_revoked": ConfigTarget("inst-multi-persona", ConfigLayer.WINDOW, role_main, group_revoked_scope),
+            "grp5_expired": ConfigTarget("inst-multi-persona", ConfigLayer.WINDOW, role_main, group_expired_scope),
+            "grp_unbound": ConfigTarget("inst-multi-persona", ConfigLayer.WINDOW, role_main, group_unbound_scope),
+        }
+        for idx, (label, tgt) in enumerate(targets.items()):
+            for cap in ("configuration.read", "configuration.write"):
+                identity.issue_grant(
+                    grant_id=f"mgrant-{idx}-{cap}",
+                    subject=admin,
+                    scope=tgt.authorization_scope,
+                    capability=cap,
+                    tier=AuthorizationTier.CORE,
+                    valid_from=NOW,
+                    expected_revision=identity.revision,
+                )
+            snap = cfg.read(actor, target=tgt, group_id="demo", observed_at=NOW).unwrap()
+            op_id = f"mop-{label}"
+            res = cfg.patch(
+                actor,
+                target=tgt,
+                group_id="demo",
+                operation=OperationRef(op_id, "configuration", tgt.authorization_scope, VersionRef(op_id, 1), op_id),
+                expected_edit_token=snap.edit_token,
+                changes={"demo.wait_ms": 2000 + idx * 100},
+                observed_at=NOW,
+            )
+            self.assertTrue(res.is_success, getattr(res, "failure", None))
+
+        # Pass configured_windows including grp3 (not yet messaged) AND a dual-role candidate
+        # for grp1 to verify runtime PersonaDirectory resolution wins over configured hints!
+        listed = svc.list_layers(
+            actor,
+            observed_at=NOW,
+            configured_roles={"role-main"},
+            configured_windows={
+                ("role-main", "private", "20001"),
+                ("role-main", "group", "30003"),
+                ("role-other", "group", "30001"),
+            },
+        ).unwrap()
+        by_key = {item["target_key"]: item for item in listed["layers"]}
+
+        # Active layers: role + private + grp1 + grp2 + configured-only grp3
+        self.assertEqual(by_key[targets["role"].key]["status"], "active")
+        self.assertEqual(by_key[targets["priv"].key]["status"], "active")
+        self.assertEqual(by_key[targets["grp1"].key]["status"], "active")
+        self.assertEqual(by_key[targets["grp2"].key]["status"], "active")
+        self.assertEqual(by_key[targets["grp3_cfg_only"].key]["status"], "active")
+
+        # Genuinely orphaned layers: wrong role on grp1, revoked grp4, expired grp5, unbound grp
+        self.assertEqual(by_key[targets["grp1_stale_role"].key]["status"], "orphaned")
+        self.assertEqual(by_key[targets["grp4_revoked"].key]["status"], "orphaned")
+        self.assertEqual(by_key[targets["grp5_expired"].key]["status"], "orphaned")
+        self.assertEqual(by_key[targets["grp_unbound"].key]["status"], "orphaned")
+        self.assertEqual(listed["summary"]["orphaned"], 4)
+
+    def test_configured_layer_bindings_extracts_multi_and_single_host_targets(self) -> None:
+        """ConfigurationWebAPI._configured_layer_bindings collects private/group targets while skipping wildcards."""
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from unittest import mock
+
+        astrbot_mod = ModuleType("astrbot")
+        astrbot_api = ModuleType("astrbot.api")
+        astrbot_web = ModuleType("astrbot.api.web")
+        astrbot_web.request = SimpleNamespace()
+        stubs = {
+            "astrbot": astrbot_mod,
+            "astrbot.api": astrbot_api,
+            "astrbot.api.web": astrbot_web,
+        }
+        with mock.patch.dict(sys.modules, {k: v for k, v in stubs.items() if k not in sys.modules}):
+            from astrbot_host.configuration_api import ConfigurationWebAPI
+
+            multi_settings = SimpleNamespace(
+                personas=(
+                    SimpleNamespace(bot_id="bot-1", role_id="role-alias"),
+                ),
+                targets=(
+                    SimpleNamespace(bot_id="bot-1", participant_id="20001"),
+                    SimpleNamespace(bot_id="bot-1", participant_id="*"),
+                ),
+                group_targets=(
+                    SimpleNamespace(bot_id="bot-1", group_id="30001"),
+                    SimpleNamespace(bot_id="bot-1", group_id="*"),
+                ),
+                canonical_role_id=lambda rid: "role-canonical" if rid == "role-alias" else rid,
+            )
+            api = ConfigurationWebAPI(SimpleNamespace(settings=multi_settings))
+            roles, windows = api._configured_layer_bindings()
+            self.assertEqual(roles, {"role-canonical"})
+            self.assertEqual(
+                windows,
+                {("role-canonical", "private", "20001"), ("role-canonical", "group", "30001")},
+            )
+
+            single_settings = SimpleNamespace(role_id="role-single", participant_id="20009")
+            api_single = ConfigurationWebAPI(SimpleNamespace(settings=single_settings))
+            s_roles, s_windows = api_single._configured_layer_bindings()
+            self.assertEqual(s_roles, {"role-single"})
+            self.assertEqual(s_windows, {("role-single", "private", "20009")})
 
 
 if __name__ == "__main__":

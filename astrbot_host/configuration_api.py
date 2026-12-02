@@ -730,6 +730,57 @@ class ConfigurationWebAPI:
             raise TaskError("staging_not_initialized", "load the V2 profile first")
         return username, controller.runtime, session.application, controller.now()
 
+    def _configured_layer_bindings(self):
+        """Return currently configured ``(active_roles, active_windows)`` from host settings.
+
+        Includes configured private and group targets that may already have window
+        configuration rows (e.g. migrated or edited via dashboard) before their first
+        live chat message registers a runtime ``conversation_routes`` entry.
+        """
+        roles = set()
+        windows = set()
+        controller = self.controller
+        settings = getattr(controller, "settings", None)
+        if settings is None and hasattr(controller, "resolved_settings"):
+            try:
+                settings = controller.resolved_settings()
+            except Exception:
+                settings = None
+        if settings is None:
+            return roles, windows
+        canonical = getattr(settings, "canonical_role_id", None)
+        canon = (lambda value: str(canonical(value) or "")) if callable(canonical) else (lambda value: str(value or ""))
+        personas = getattr(settings, "personas", None)
+        if personas is not None:
+            roles_by_bot = {}
+            for persona in personas:
+                role_id = canon(getattr(persona, "role_id", ""))
+                bot_id = str(getattr(persona, "bot_id", "") or "")
+                if role_id:
+                    roles.add(role_id)
+                    if bot_id:
+                        roles_by_bot.setdefault(bot_id, set()).add(role_id)
+            for target in getattr(settings, "targets", ()) or ():
+                pid = str(getattr(target, "participant_id", "") or "")
+                bot_id = str(getattr(target, "bot_id", "") or "")
+                if pid and pid != "*":
+                    for role_id in roles_by_bot.get(bot_id, ()):
+                        windows.add((role_id, ScopeKind.PRIVATE.value, pid))
+            for target in getattr(settings, "group_targets", ()) or ():
+                gid = str(getattr(target, "group_id", "") or "")
+                bot_id = str(getattr(target, "bot_id", "") or "")
+                if gid and gid != "*":
+                    for role_id in roles_by_bot.get(bot_id, ()):
+                        windows.add((role_id, ScopeKind.GROUP.value, gid))
+        else:
+            role_id = canon(getattr(settings, "role_id", ""))
+            if role_id:
+                roles.add(role_id)
+                pid = str(getattr(settings, "participant_id", "") or "")
+                if pid and pid != "*":
+                    windows.add((role_id, ScopeKind.PRIVATE.value, pid))
+        return roles, windows
+
     async def layers_list(self):
         from companion_v2.configuration.layer_service import ConfigurationLayerService
         from .web_api import outcome_response
@@ -737,11 +788,17 @@ class ConfigurationWebAPI:
             if request.query:
                 raise TaskError("configuration_request_invalid", "unexpected query parameters")
             username, runtime, application, observed_at = self._layer_service_context()
+            configured_roles, configured_windows = self._configured_layer_bindings()
 
             def run():
                 operator = dashboard_operator(runtime, username, at=observed_at)
                 service = ConfigurationLayerService(runtime, application.configuration)
-                return service.list_layers(operator, observed_at=observed_at)
+                return service.list_layers(
+                    operator,
+                    observed_at=observed_at,
+                    configured_roles=configured_roles,
+                    configured_windows=configured_windows,
+                )
 
             return outcome_response(await asyncio.to_thread(run))
         except (TaskError, ConfigurationError) as error:

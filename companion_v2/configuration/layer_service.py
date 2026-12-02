@@ -22,9 +22,11 @@ from companion_v2.foundation.refs import (
     SubjectKind,
     SubjectRef,
     VersionRef,
+    normalize_utc,
 )
 from companion_v2.identity_policy.models import ResolvedIdentity
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
+from companion_v2.identity_policy.personas import ConversationRoute, PersonaDirectory
 from companion_v2.storage.codec import encode_timestamp
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
@@ -205,11 +207,50 @@ class ConfigurationLayerService:
             )
         )
 
-    def _active_bindings_index(self) -> tuple[set[str], set[tuple[str, str, str]], set[tuple[str, str]]]:
+    @staticmethod
+    def _selector_window_scope(selector: dict[str, Any]) -> tuple[str, str]:
+        """Extract ``(scope_kind, native_scope_id)`` from a stored ``PersonaSelector`` document."""
+        sel_kind = str(selector.get("kind") or "")
+        if sel_kind == "session":
+            return str(selector.get("conversation_kind") or ""), str(selector.get("session_id") or "")
+        if sel_kind == "group":
+            return ScopeKind.GROUP.value, str(selector.get("group_id") or "")
+        # Fallback for legacy/synthetic selector shapes that stored scope_kind/native_scope_id directly.
+        return str(selector.get("scope_kind") or ""), str(selector.get("native_scope_id") or "")
+
+    @staticmethod
+    def _binding_effective_at(record: dict[str, Any], now: datetime) -> bool:
+        """Return whether a stored ``PersonaBinding`` event is active at ``now``."""
+        if record.get("revoked_at") or record.get("revoked"):
+            return False
+        raw_from = record.get("effective_from")
+        if isinstance(raw_from, str) and raw_from.strip():
+            try:
+                eff_from = normalize_utc(datetime.fromisoformat(raw_from), field="effective_from")
+                if eff_from > now:
+                    return False
+            except Exception:
+                pass
+        raw_until = record.get("effective_until")
+        if isinstance(raw_until, str) and raw_until.strip():
+            try:
+                eff_until = normalize_utc(datetime.fromisoformat(raw_until), field="effective_until")
+                if now >= eff_until:
+                    return False
+            except Exception:
+                pass
+        return True
+
+    def _active_bindings_index(
+        self,
+        observed_at: datetime,
+    ) -> tuple[set[str], set[tuple[str, str, str]], set[tuple[str, str]]]:
         """Collect active role IDs, bound (role_id, scope_kind, native_scope_id), and concrete routes."""
         active_roles: set[str] = set()
         bound_windows: set[tuple[str, str, str]] = set()
         known_routes: set[tuple[str, str]] = set()
+        resolved_window_scopes: set[tuple[str, str]] = set()
+        now = normalize_utc(observed_at, field="observed_at")
         try:
             rows = self.runtime.read_all(
                 """SELECT scope_kind, native_scope_id, role_id
@@ -225,8 +266,10 @@ class ConfigurationLayerService:
                 if role_id and scope_kind and native_scope_id and native_scope_id != "*":
                     bound_windows.add((role_id, scope_kind, native_scope_id))
                     known_routes.add((scope_kind, native_scope_id))
+                    resolved_window_scopes.add((scope_kind, native_scope_id))
         except Exception:
             pass
+        directory = PersonaDirectory(self.runtime)
         try:
             route_rows = self.runtime.read_all("SELECT record_json FROM conversation_routes", ())
             for row in route_rows:
@@ -234,12 +277,27 @@ class ConfigurationLayerService:
                     record = json.loads(row["record_json"])
                 except (TypeError, ValueError):
                     continue
-                scope = record.get("scope") if isinstance(record, dict) else None
-                if isinstance(scope, dict) and scope.get("installation_id") == self.runtime.installation_id:
-                    kind = str(scope.get("kind") or "")
-                    native_id = str(scope.get("native_scope_id") or "")
-                    if kind and native_id and native_id != "*":
-                        known_routes.add((kind, native_id))
+                if not isinstance(record, dict):
+                    continue
+                scope_doc = record.get("scope")
+                if not isinstance(scope_doc, dict) or scope_doc.get("installation_id") != self.runtime.installation_id:
+                    continue
+                kind = str(scope_doc.get("kind") or "")
+                native_id = str(scope_doc.get("native_scope_id") or "")
+                if kind and native_id and native_id != "*":
+                    known_routes.add((kind, native_id))
+                try:
+                    route = ConversationRoute.restore(record)
+                    resolution = directory.resolve(route.scope, observed_at=now)
+                except Exception:
+                    resolution = None
+                if resolution is not None and resolution.is_success:
+                    resolved_role = resolution.unwrap().binding.role.subject_id
+                    if resolved_role:
+                        active_roles.add(resolved_role)
+                    if resolved_role and kind and native_id and native_id != "*":
+                        bound_windows.add((resolved_role, kind, native_id))
+                        resolved_window_scopes.add((kind, native_id))
         except Exception:
             pass
         try:
@@ -256,8 +314,13 @@ class ConfigurationLayerService:
                 if isinstance(record, dict):
                     latest[str(row["binding_id"])] = record
             for record in latest.values():
-                if record.get("revoked_at") or record.get("revoked"):
+                if not self._binding_effective_at(record, now):
                     continue
+                selector = record.get("selector")
+                if isinstance(selector, dict):
+                    sel_install = selector.get("installation_id")
+                    if sel_install and sel_install != self.runtime.installation_id:
+                        continue
                 role_id = ""
                 persona = record.get("persona") or record.get("role")
                 if isinstance(persona, dict):
@@ -268,13 +331,14 @@ class ConfigurationLayerService:
                     role_id = str(record["role_id"])
                 if role_id:
                     active_roles.add(role_id)
-                selector = record.get("selector")
                 if isinstance(selector, dict) and role_id:
-                    sk = str(selector.get("scope_kind") or selector.get("kind") or "")
-                    nid = str(selector.get("native_scope_id") or "")
+                    sk, nid = self._selector_window_scope(selector)
                     if sk and nid and nid != "*":
-                        bound_windows.add((role_id, sk, nid))
                         known_routes.add((sk, nid))
+                        # If PersonaDirectory already resolved a live winning role for this
+                        # window via conversation_routes, do not resurrect a lower-precedence binding.
+                        if (sk, nid) not in resolved_window_scopes:
+                            bound_windows.add((role_id, sk, nid))
         except Exception:
             pass
         return active_roles, bound_windows, known_routes
@@ -339,11 +403,32 @@ class ConfigurationLayerService:
             return f"独立作用域 · {kind_label} {native_scope_id or ''}".strip()
         return f"设置层 ({layer})"
 
-    def list_layers(self, actor: ResolvedIdentity, *, observed_at: datetime) -> Outcome[dict[str, Any]]:
+    def list_layers(
+        self,
+        actor: ResolvedIdentity,
+        *,
+        observed_at: datetime,
+        configured_roles: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+        configured_windows: set[tuple[str, str, str]] | frozenset[tuple[str, str, str]] | tuple[tuple[str, str, str], ...] | None = None,
+    ) -> Outcome[dict[str, Any]]:
         try:
             with self.runtime.read_snapshot():
                 self._authorize(actor, "configuration.read", observed_at)
-                active_roles, bound_windows, known_routes = self._active_bindings_index()
+                active_roles, bound_windows, known_routes = self._active_bindings_index(observed_at)
+            if configured_roles:
+                active_roles.update(str(rid) for rid in configured_roles if rid)
+            if configured_windows:
+                runtime_bound_scopes = {(sk, nid) for _, sk, nid in bound_windows}
+                for rid, sk, nid in configured_windows:
+                    rid_s, sk_s, nid_s = str(rid or ""), str(sk or ""), str(nid or "")
+                    if not (rid_s and sk_s and nid_s and nid_s != "*"):
+                        continue
+                    active_roles.add(rid_s)
+                    known_routes.add((sk_s, nid_s))
+                    # Recognize configured targets that have not yet received a live message,
+                    # without overriding an explicit runtime binding to a different role.
+                    if (sk_s, nid_s) not in runtime_bound_scopes:
+                        bound_windows.add((rid_s, sk_s, nid_s))
             with self.store.read_snapshot():
                 target_rows = self.store.read_all(
                     """SELECT target_key, target_json, revision, updated_at
