@@ -27,9 +27,6 @@ from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
 PAGE_SIZE = 16
 POLL_INTERVAL = timedelta(seconds=30)
 SOURCE_OWNER = "proactive.activity"
-
-
-
 WATCH_ANSWERED_IN_CHAT = "video_watch.answered_in_chat.v1:"
 
 

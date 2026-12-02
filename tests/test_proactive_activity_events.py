@@ -146,14 +146,15 @@ class ActivityContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestC
     async def test_a_chat_answer_before_dispatch_stops_the_picked_watch_message(self):
         await self.setup_contacts()
         self.complete_watch()
-        wire = []
+        wire, refusals = [], []
         async def checked(envelope):
             if envelope.part_id.startswith("outbound-"):
                 with self.app.runtime.transaction() as connection:  # the chat asks for the same video meanwhile
                     mark_answered_in_chat(connection, "watch-1", self.clock.now())
                 try:
                     envelope.before_dispatch()
-                except TaskError:
+                except TaskError as error:
+                    refusals.append(error.code)
                     return self.receipt(envelope, "not_sent")
                 wire.append(envelope)
             return self.receipt(envelope)
@@ -162,6 +163,7 @@ class ActivityContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestC
         await self.until(lambda: len(self.contacts(self.app)) == 1)
         await self.delivery_state(self.app, self.contacts(self.app)[0]["task_id"], "failed")
         self.assertEqual(wire, [])
+        self.assertEqual(refusals, ["contact_activity_already_replied"])
 
     async def test_completed_watch_waits_until_quiet_hours_end(self):
         await self.setup_contacts(quiet_enabled=True, quiet_timezone="UTC", quiet_start="00:00", quiet_end="00:02",
