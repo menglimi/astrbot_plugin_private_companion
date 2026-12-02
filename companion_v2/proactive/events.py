@@ -29,6 +29,21 @@ POLL_INTERVAL = timedelta(seconds=30)
 SOURCE_OWNER = "proactive.activity"
 
 
+
+WATCH_ANSWERED_IN_CHAT = "video_watch.answered_in_chat.v1:"
+
+
+def mark_answered_in_chat(connection, activity_id, at):
+    """Her reaction to this Watch reached the private chat that asked for it, so it is not news there."""
+    connection.execute("INSERT OR IGNORE INTO runtime_metadata(key, value) VALUES (?, ?)",
+                       (WATCH_ANSWERED_IN_CHAT + activity_id, stamp(at)))
+
+
+def answered_in_chat(runtime, activity_id):
+    return runtime.read_one("SELECT 1 FROM runtime_metadata WHERE key = ?",
+                            (WATCH_ANSWERED_IN_CHAT + activity_id,)) is not None
+
+
 class ActivityContactEvents:
     def __init__(self, contacts, role_life):
         if contacts.runtime is not role_life.runtime:
@@ -106,8 +121,8 @@ class ActivityContactEvents:
                 "reflection_meaning": "角色读后的主观联想，不是原文事实或用户经历。"}
             return "creation", body, (receipt.source,)
         if work_kind == "video_watch":
-            if activity.from_chat:
-                raise TaskError("contact_activity_already_replied", "a chat Watch was already answered in that chat")
+            if answered_in_chat(self.runtime, activity.activity_id):
+                raise TaskError("contact_activity_already_replied", "her reaction already reached the chat that asked for it")
             return "life", {"event": "video_watch", "completed_at": stamp(activity.updated_at),
                 "activity_title": activity.description, "subjective_reflection": activity.subjective_reflection,
                 "meaning": "角色看完了视频，感想是角色自己的主观体验。"}, ()
@@ -214,6 +229,8 @@ class ActivityContactEvents:
                         if work_kind not in ("reading", "sleep", "video_watch") and activity.reading is None else None)
             if activity.work is None and artifact is None:
                 continue
+            if work_kind == "video_watch" and answered_in_chat(self.runtime, activity.activity_id):
+                continue  # cheap skip; _material still rejects it when a selected contact is validated
             candidate_purpose = ("creation" if work_kind == "reading" or artifact is not None else "life")
             if purpose is not None and purpose != candidate_purpose:
                 continue

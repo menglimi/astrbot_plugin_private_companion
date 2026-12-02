@@ -13,6 +13,7 @@ from companion_v2.capabilities.memory_push import MemoryPushRecord, PUSH_PERSONA
 from companion_v2.execution.models import TaskError, digest, encode, encode_prompt
 from companion_v2.adapters.astrbot.model_wire import strict_json, unwrap_code_fence
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind
+from companion_v2.proactive.events import mark_answered_in_chat
 from companion_v2.role_work.models import RoleActivity, RoleActivityState, VideoWatchActivity
 from companion_v2.role_work.work_models import RoleWorkSpec
 
@@ -133,6 +134,9 @@ class ExternalActivityHost:
         # and memory ID even if another window of this role also reports this Watch.
         if completed.scope != context.scope or completed.work.context_key != context.key:
             raise TaskError("video_watch_origin_unavailable", "the Watch belongs to a different private window")
+        if meta.get("source") == "chat":  # a replay to the chat, e.g. of a Browse Watch, also answers it there
+            with app.runtime.transaction() as connection:
+                mark_answered_in_chat(connection, activity_id, app.now())
         await push_memory(app.memory_push, MemoryPushRecord(
             memory_id=push_memory_id(PUSH_PERSONA_LIFE, "video_watch", activity_id),
             content=f"{completed.description}。观看后的感想：{completed.subjective_reflection}",
@@ -146,7 +150,7 @@ class ExternalActivityHost:
     @staticmethod
     def _seal_watch(app, owner, context, activity_id, request_id, meta, reply, verdict):
         # Another facade may have finished the same report during generation.
-        with app.runtime.transaction():
+        with app.runtime.transaction() as connection:
             try:
                 return app.role_life.activity(activity_id, owner=owner)
             except KeyError:
@@ -156,14 +160,15 @@ class ExternalActivityHost:
             activity = VideoWatchActivity(activity_id, owner.persona_id, context.scope,
                 at, RoleActivityState.ACTIVE, description=f"看完了《{label}》第 {meta['page']} P",
                 work=RoleWorkSpec("video_watch", context.key, request_id),
-                like=reply["like"], favorite=reply["favorite"], follow=reply["follow"],
-                from_chat=meta.get("source") == "chat")
+                like=reply["like"], favorite=reply["favorite"], follow=reply["follow"])
             app.role_life.add_activity(activity)
             completed = app.role_life.transition_activity(activity_id, owner=owner, expected_revision=1,
                 state=RoleActivityState.COMPLETED, operation_id=activity_id + ":completed",
                 checkpoint=reply["reaction"], observed_at=at)
             app.role_interests.apply_reaction(context, verdict, uploader=meta.get("uploader"),
                                               uploader_mid=meta.get("uploader_mid"), at=at)
+            if meta.get("source") == "chat":  # in the same commit, so proactive never sees it unmarked
+                mark_answered_in_chat(connection, activity_id, at)
             return completed
 
     async def _generate_reaction(self, session, routine, watch_notes, video_meta):

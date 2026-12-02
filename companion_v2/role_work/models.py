@@ -165,7 +165,6 @@ class VideoWatchActivity(RoleActivity):
     like: bool = False
     favorite: bool = False
     follow: bool = False
-    from_chat: bool = False  # her reaction already went back to the chat that asked for this Watch
 
     @property
     def subjective_reflection(self):
