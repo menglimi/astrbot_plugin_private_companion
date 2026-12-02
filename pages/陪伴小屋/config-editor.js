@@ -557,18 +557,28 @@ window.CompanionConfigEditors = (() => {
               "member_relay_max_text_chars", "member_relay_allowed_senders"],
     },
     screen: {
-      title: "屏幕解读与日记素材",
-      note: "决定截到的画面能否被解读、以及能否作为日记素材；两项都默认关闭。",
+      title: "屏幕解读、后台在场与日记素材",
+      note: "决定截到的画面能否被解读、是否开启低开销电脑在场感知，以及能否作为日记素材；各项默认关闭。",
       labels: {
         interpretation_enabled: "解读屏幕画面",
         journal_material_enabled: "允许作为日记素材",
         journal_material_max_chars: "单条素材最长字数",
+        background_presence_enabled: "后台电脑在场感知",
+        background_poll_interval_seconds: "在场状态轮询间隔（秒）",
       },
       helps: {
         interpretation_enabled: "关闭时截图仍会保存，但不做模型解读。",
         journal_material_enabled: "仍受日记本身的授权约束；关闭时不会绕过日记权限。",
+        background_presence_enabled: "仅轮询电脑活跃、观影、空闲、挂机、锁屏与熄屏状态及脱敏应用、媒体、电源与近期活动轨迹（不传截图、零视觉模型消耗），仅存内存并在私聊回复时参考。",
+        background_poll_interval_seconds: "轮询采集端在场状态的间隔，范围 30 至 600 秒；仅在开启后台电脑在场感知后生效。",
       },
-      order: ["interpretation_enabled", "journal_material_enabled", "journal_material_max_chars"],
+      order: [
+        "interpretation_enabled",
+        "journal_material_enabled",
+        "journal_material_max_chars",
+        "background_presence_enabled",
+        "background_poll_interval_seconds",
+      ],
     },
     web_understanding: {
       title: "网页理解",

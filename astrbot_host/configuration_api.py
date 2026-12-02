@@ -401,7 +401,10 @@ class ConfigurationWebAPI:
                 result = Outcome.success({"sections": sections, "section_errors": section_errors})
             else:
                 started = time.perf_counter()
+                screen_values = None
+
                 def write():
+                    nonlocal screen_values
                     operator = dashboard_operator(runtime, username, at=observed_at)
                     editor = SECTIONS[data["section"]](application, context)
                     body = {key: data[key] for key in ("operation_key", "edit_token", "changes")}
@@ -413,6 +416,22 @@ class ConfigurationWebAPI:
                     else:
                         saved = editor.configure(operator, body)
                     if saved.is_success:
+                        if data["section"] == "screen":
+                            try:
+                                from companion_v2.screen.configuration import (
+                                    GROUP as SCREEN_GROUP,
+                                    ScreenConfigurationOwner,
+                                    configuration_fields as screen_fields,
+                                    target_for as screen_target_for,
+                                )
+                                snap = ScreenConfigurationOwner(runtime).read(
+                                    screen_target_for(context), screen_fields())
+                                screen_values = {
+                                    key.removeprefix(SCREEN_GROUP + "."): item.value
+                                    for key, item in snap.fields.items()
+                                }
+                            except Exception:
+                                screen_values = dict(data["changes"])
                         # The operation receipt confirms the write. Pages refresh status
                         # separately so a slow projection cannot turn a committed write
                         # into an unconfirmed POST.
@@ -422,6 +441,11 @@ class ConfigurationWebAPI:
                 # V2 存储是同步 SQLite（单连接 + 全局锁）。放到工作线程里执行，
                 # 事务再慢也只占用那个线程，不会卡住 AstrBot 的事件循环。
                 result = await asyncio.to_thread(write)
+                if data["section"] == "screen" and result.is_success:
+                    observer = getattr(getattr(controller, "native_extensions", None), "screen_observer", None)
+                    if observer is not None:
+                        values = screen_values if isinstance(screen_values, dict) else data["changes"]
+                        observer.invalidate(scrub=not bool(values.get("background_presence_enabled")))
                 self._invalidate_section_cache()
                 elapsed_ms = round((time.perf_counter() - started) * 1000)
                 if elapsed_ms >= 500:

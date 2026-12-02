@@ -25,6 +25,7 @@ from companion_v2.conversation.date_context import (
     PERSONAL_DATE_INSTRUCTION,
     project_interaction_gap,
 )
+from companion_v2.conversation.desktop_presence import DESKTOP_PRESENCE_INSTRUCTION
 from companion_v2.conversation.device_context import DEVICE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.growth_context import ROLE_GROWTH_INSTRUCTION
 from companion_v2.conversation.health_context import HEALTH_INSTRUCTION
@@ -123,6 +124,7 @@ _PRIVATE_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
     PHONE_CONTEXT_INSTRUCTION,
     LOCATION_CONTEXT_INSTRUCTION,
     DEVICE_CONTEXT_INSTRUCTION,
+    DESKTOP_PRESENCE_INSTRUCTION,
     LEGACY_MEMORY_INSTRUCTION,
 )), key=len, reverse=True))
 _GROUP_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
@@ -162,6 +164,7 @@ _PRIVATE_RULE_ENTRIES = (
     ("phone", PHONE_CONTEXT_INSTRUCTION),
     ("location", LOCATION_CONTEXT_INSTRUCTION),
     ("device", DEVICE_CONTEXT_INSTRUCTION),
+    ("desktop_presence", DESKTOP_PRESENCE_INSTRUCTION),
     ("legacy_memory", LEGACY_MEMORY_INSTRUCTION),
 )
 _GROUP_RULE_ENTRIES = (

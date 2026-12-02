@@ -14,6 +14,7 @@ import time
 
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
 from companion_v2.conversation.awareness_context import INSTRUCTION as CROSS_WINDOW_INSTRUCTION
+from companion_v2.conversation.desktop_presence import DESKTOP_PRESENCE_INSTRUCTION
 from companion_v2.conversation.device_context import DEVICE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.growth_context import ROLE_GROWTH_INSTRUCTION
 from companion_v2.conversation.health_context import HEALTH_INSTRUCTION
@@ -48,6 +49,8 @@ from companion_v2.system_prompts.catalog import (
 from companion_v2.system_prompts.context import SystemPromptContext
 from .core_reply_health import health_perception_snapshot, reality_mobile_window_capable
 from .core_reply_mobile import (
+    desktop_presence_snapshot,
+    desktop_presence_window_capable,
     device_scene_snapshot,
     location_scene_snapshot,
     phone_scene_snapshot,
@@ -249,6 +252,7 @@ def _window_static_contract_features(application, context, settings, at) -> dict
         features["phone"] = mobile_capable
         features["location"] = mobile_capable
         features["device"] = mobile_capable
+        features["desktop_presence"] = desktop_presence_window_capable(application, context, at)
 
         memory_owner = getattr(application, "memory", None)
         legacy_owner = getattr(getattr(memory_owner, "query", None), "legacy", None)
@@ -264,7 +268,6 @@ def _window_static_contract_features(application, context, settings, at) -> dict
         features["group_core"] = True
         features["private_group_context"] = True
 
-    del at
     return features
 
 
@@ -726,6 +729,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 if screen:
                     perception_data["screen_context"] = screen
                     instructions.append(SCREEN_CONTEXT_INSTRUCTION)
+            desktop_presence = desktop_presence_snapshot(application, context, at)
+            if desktop_presence:
+                perception_data["desktop_presence"] = desktop_presence
+                instructions.append(DESKTOP_PRESENCE_INSTRUCTION)
         # Personal birthdays are explicit profile data, so they remain available
         # even when generic calendar labels are disabled. User data is included
         # only for the identified private recipient; role data is safe to share
