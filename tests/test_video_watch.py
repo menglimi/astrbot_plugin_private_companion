@@ -19,6 +19,7 @@ from companion_v2.configuration.management import DiaryAndRestManagement
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind, ScopeRef
 from companion_v2.memory.activity_receipts import RoleReceiptReader
+from companion_v2.proactive.events import answered_in_chat
 from companion_v2.role_work.life.management import RoleLifeManagement
 from companion_v2.role_work.models import RoleActivityState
 from companion_v2.role_profile.configuration import GROUP, OWNER, target_for
@@ -168,6 +169,25 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(activity.scope, self.context.scope)
             self.assertEqual(activity.checkpoint, VERDICT["reaction"])
             self.assertIn(META["title"], activity.description)
+
+    async def test_a_reaction_given_to_the_chat_marks_the_watch_answered_there(self):
+        await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
+        await self.api.react(NOTES, {**META, "page": 3, "source": "browse"})
+        owner = RoleOwnerRef(self.context.scope.installation_id, self.context.scope.bot_id,
+                             self.context.role_binding.role.subject_id)
+
+        def answered():
+            watches = self.app.role_life.activities_for_role(owner, state=RoleActivityState.COMPLETED)
+            return {activity.work.request_id: answered_in_chat(self.app.runtime, activity.activity_id)
+                    for activity in watches}
+
+        self.assertEqual(answered(), {"BV1xx411c7mD:p2": True, "BV1xx411c7mD:p3": False})
+        with patch("astrbot_host.external_activity.push_memory", AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):  # the chat never got this replay
+                await self.api.react(NOTES, {**META, "page": 3}, unified_msg_origin=ORIGIN)
+        self.assertEqual(answered(), {"BV1xx411c7mD:p2": True, "BV1xx411c7mD:p3": False})
+        await self.api.react(NOTES, {**META, "page": 3}, unified_msg_origin=ORIGIN)  # replays the Browse Watch
+        self.assertEqual(answered(), {"BV1xx411c7mD:p2": True, "BV1xx411c7mD:p3": True})
 
     async def test_distinct_watches_strengthen_only_reaction_topics_and_the_actual_creator(self):
         def verdict(topic_weight):

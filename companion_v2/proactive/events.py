@@ -27,6 +27,18 @@ from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
 PAGE_SIZE = 16
 POLL_INTERVAL = timedelta(seconds=30)
 SOURCE_OWNER = "proactive.activity"
+WATCH_ANSWERED_IN_CHAT = "video_watch.answered_in_chat.v1:"
+
+
+def mark_answered_in_chat(connection, activity_id, at):
+    """Her reaction to this Watch reached the private chat that asked for it, so it is not news there."""
+    connection.execute("INSERT OR IGNORE INTO runtime_metadata(key, value) VALUES (?, ?)",
+                       (WATCH_ANSWERED_IN_CHAT + activity_id, stamp(at)))
+
+
+def answered_in_chat(runtime, activity_id):
+    return runtime.read_one("SELECT 1 FROM runtime_metadata WHERE key = ?",
+                            (WATCH_ANSWERED_IN_CHAT + activity_id,)) is not None
 
 
 class ActivityContactEvents:
@@ -212,6 +224,8 @@ class ActivityContactEvents:
                         if work_kind not in ("reading", "sleep", "video_watch") and activity.reading is None else None)
             if activity.work is None and artifact is None:
                 continue
+            if work_kind == "video_watch" and answered_in_chat(self.runtime, activity.activity_id):
+                continue
             candidate_purpose = ("creation" if work_kind == "reading" or artifact is not None else "life")
             if purpose is not None and purpose != candidate_purpose:
                 continue
@@ -272,6 +286,10 @@ class ActivityContactEvents:
         expires = activity.updated_at + timedelta(seconds=preferences.values["event_max_age_seconds"])
         if operation_id != marker["operation_id"] or marker["expires_at"] != stamp(expires) or at >= expires:
             raise TaskError("contact_activity_expired", "the original activity opportunity is no longer current")
+        if (activity.work is not None and activity.work.kind == "video_watch"
+                and answered_in_chat(self.runtime, activity.activity_id)):
+            # Only a pending contact; a message already delivered stays in history.
+            raise TaskError("contact_activity_already_replied", "her reaction already reached the chat that asked for it")
         purpose, _, _ = self._material(context, activity, at)
         if marker["purpose"] != purpose:
             raise TaskError("contact_activity_changed", "contact cannot change its factual purpose")

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import AudienceRef, RoleOwnerRef, SourceRef, VersionRef
-from companion_v2.proactive.events import ActivityContactEvents, PAGE_SIZE
+from companion_v2.proactive.events import ActivityContactEvents, PAGE_SIZE, mark_answered_in_chat
 from companion_v2.proactive.models import ThoughtKind
 from companion_v2.relationships.models import (
     EmotionSubject,
@@ -71,14 +71,17 @@ class ActivityContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestC
         return self.app.role_life.transition_activity(identifier, owner=activity.owner, expected_revision=activity.revision,
             state=State.COMPLETED, operation_id="wake-" + identifier, observed_at=now)
 
-    def complete_watch(self):
+    def complete_watch(self, identifier="watch-1", *, title="雨声采样", answered_in_chat=False):
         now = self.clock.now()
         activity = self.app.role_life.add_activity(VideoWatchActivity(
-            "watch-1", self.origin.role_binding.role.subject_id, self.origin.scope, now, State.ACTIVE,
-            description="看完了《雨声采样》第 2 P", work=RoleWorkSpec("video_watch", self.origin.key, "BV1xx411c7mD:p2")))
+            identifier, self.origin.role_binding.role.subject_id, self.origin.scope, now, State.ACTIVE,
+            description=f"看完了《{title}》第 2 P", work=RoleWorkSpec("video_watch", self.origin.key, identifier)))
         self.app.role_life.transition_activity(activity.activity_id, owner=activity.owner,
-            expected_revision=activity.revision, state=State.COMPLETED, operation_id="complete-watch-1",
+            expected_revision=activity.revision, state=State.COMPLETED, operation_id="complete-" + identifier,
             checkpoint="我更喜欢最后几秒的雨声。", observed_at=now)
+        if answered_in_chat:
+            with self.app.runtime.transaction() as connection:
+                mark_answered_in_chat(connection, identifier, now)
 
     async def idle_scan(self, seconds=60):
         self.advance(self.app, seconds)
@@ -124,6 +127,43 @@ class ActivityContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(evidence["activity_title"], "看完了《雨声采样》第 2 P")
         self.assertEqual(evidence["subjective_reflection"], "我更喜欢最后几秒的雨声。")
         self.assertEqual(json.loads(self.contacts(self.app)[0]["record_json"])["purpose"], "life")
+
+    async def test_a_watch_from_the_chat_is_not_shared_again(self):
+        await self.setup_contacts()
+        self.complete_watch("watch-chat", title="聊天里的视频", answered_in_chat=True)
+        await self.idle_scan(60)
+        self.assertEqual(self.contact_calls(), [])
+        self.complete_watch()
+        self.advance(self.app, 60)
+        await self.automatic_delivery(self.app)
+        call, = self.contact_calls()
+        evidence, = [json.loads(m.payload) for m in call.original.context.materials if m.owner == "proactive.activity"]
+        self.assertEqual(evidence["activity_title"], "看完了《雨声采样》第 2 P")
+        with self.app.runtime.transaction() as connection:  # the chat later asks for the shared video
+            mark_answered_in_chat(connection, "watch-1", self.clock.now())
+        self.assertEqual(len(self.app.background_history.recent(self.origin).unwrap()), 1)
+
+    async def test_a_chat_answer_before_dispatch_stops_the_picked_watch_message(self):
+        await self.setup_contacts()
+        self.complete_watch()
+        wire, refusals = [], []
+        async def checked(envelope):
+            if envelope.part_id.startswith("outbound-"):
+                with self.app.runtime.transaction() as connection:  # the chat asks for the same video meanwhile
+                    mark_answered_in_chat(connection, "watch-1", self.clock.now())
+                try:
+                    envelope.before_dispatch()
+                except TaskError as error:
+                    refusals.append(error.code)
+                    return self.receipt(envelope, "not_sent")
+                wire.append(envelope)
+            return self.receipt(envelope)
+        self.send_behavior = checked
+        self.advance(self.app, 60)
+        await self.until(lambda: len(self.contacts(self.app)) == 1)
+        await self.delivery_state(self.app, self.contacts(self.app)[0]["task_id"], "failed")
+        self.assertEqual(wire, [])
+        self.assertEqual(refusals, ["contact_activity_already_replied"])
 
     async def test_completed_watch_waits_until_quiet_hours_end(self):
         await self.setup_contacts(quiet_enabled=True, quiet_timezone="UTC", quiet_start="00:00", quiet_end="00:02",

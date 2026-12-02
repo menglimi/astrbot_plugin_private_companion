@@ -13,6 +13,7 @@ from companion_v2.capabilities.memory_push import MemoryPushRecord, PUSH_PERSONA
 from companion_v2.execution.models import TaskError, digest, encode, encode_prompt
 from companion_v2.adapters.astrbot.model_wire import strict_json, unwrap_code_fence
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind
+from companion_v2.proactive.events import mark_answered_in_chat
 from companion_v2.role_work.models import RoleActivity, RoleActivityState, VideoWatchActivity
 from companion_v2.role_work.work_models import RoleWorkSpec
 
@@ -141,6 +142,11 @@ class ExternalActivityHost:
             tags=("video_watch", PUSH_PERSONA_LIFE),
             metadata=(("event_type", "video_watch"), ("bvid", bvid), ("page", page)),
         ))
+        if meta.get("source") == "chat":
+            # Marked only as the reaction goes back to the chat, new or replayed (e.g. of a Browse Watch).
+            # A contact picked before this is still stopped by the pre-send check.
+            with app.runtime.transaction() as connection:
+                mark_answered_in_chat(connection, activity_id, app.now())
         return completed.reply()
 
     @staticmethod
