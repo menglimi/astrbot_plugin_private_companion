@@ -16,8 +16,19 @@ WEEK = timedelta(weeks=1)
 CONTEXT_LIMIT = 6
 
 
-def _key(kind, name):
+def _key(kind, name, uploader_mid=None):
+    if kind == "creator" and uploader_mid is not None:
+        return kind, uploader_mid
     return (kind, name.casefold()) if kind == "topic" else (kind, name)
+
+
+def _uploader_mid(value):
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        try:
+            value = int(value)
+        except ValueError:
+            return None
+    return value if type(value) is int and value > 0 else None
 
 
 @dataclass(frozen=True)
@@ -28,11 +39,46 @@ class Interest:
     last_evidence: datetime
     evidence_count: int
     state: str
+    uploader_mid: int | None = None
+    ambiguous_creator: bool = False
+
+    @property
+    def key(self):
+        return _key(self.kind, self.name, self.uploader_mid)
 
     def at(self, now):
         age = max(now - self.last_evidence, timedelta())
         return replace(self, weight=self.weight * 0.9 ** (age / WEEK),
                        state="fading" if age >= timedelta(days=30) else self.state)
+
+    def with_history(self, prior):
+        at = max(self.last_evidence, prior.last_evidence)
+        count = self.evidence_count + prior.evidence_count
+        active = count >= 3 or "active" in (self.state, prior.state)
+        return replace(self, name=prior.name if self.kind == "topic" else self.name,
+                       uploader_mid=self.uploader_mid or prior.uploader_mid,
+                       ambiguous_creator=self.ambiguous_creator or prior.ambiguous_creator,
+                       weight=max(self.at(at).weight, prior.at(at).weight), last_evidence=at,
+                       evidence_count=count, state="active" if active else self.state)
+
+
+def _record_interest(items, signal):
+    key = signal.key
+    if signal.kind == "creator":
+        named = _key("creator", signal.name)
+        mids = {item.uploader_mid for item in items.values()
+                if item.uploader_mid is not None and item.name == signal.name}
+        if signal.uploader_mid is None:
+            if len(mids) > 1:
+                signal = replace(signal, ambiguous_creator=True)
+            elif len(mids) == 1:
+                key = _key("creator", signal.name, mids.pop())
+        elif named in items and not items[named].ambiguous_creator and not (mids - {signal.uploader_mid}):
+            # Later renames cannot disambiguate evidence collected under a shared name.
+            signal = signal.with_history(items.pop(named))
+    if key in items:
+        signal = signal.with_history(items[key])
+    items[signal.key] = signal
 
 
 def _reaction_evidence(verdict, uploader):
@@ -88,7 +134,7 @@ class RoleInterests:
         for fields in saved["items"]:
             fields["last_evidence"] = datetime.fromisoformat(fields["last_evidence"])
             item = Interest(**fields)
-            items[_key(item.kind, item.name)] = item
+            items[item.key] = item
         return tuple(tuple(seed) for seed in saved["seeds"]), items
 
     def _seeds(self, context):
@@ -96,7 +142,7 @@ class RoleInterests:
         snapshot = self.settings.read(target, (SEED_FIELD,))
         return parse_interest_seeds(snapshot.fields[SEED_FIELD_ID].value)
 
-    def _update(self, context, at, evidence):
+    def _update(self, context, at, evidence, uploader_mid=None):
         key = "role.interests.v1:" + digest(role_owner(context))
         if not evidence:
             previous, items = self._read(key)
@@ -116,27 +162,14 @@ class RoleInterests:
             for seed, name in configured.items():
                 if seed in old:
                     continue
-                prior = items.get(seed)
-                if prior is None:
-                    items[seed] = Interest(seed[0], name, 0.6, at, 0, "active")
-                else:
-                    seeded_at = max(prior.last_evidence, at)
-                    items[seed] = replace(prior, state="active", last_evidence=seeded_at,
-                                          weight=max(0.6, prior.at(seeded_at).weight))
-            for identity, (name, weight) in evidence.items():
-                prior = items.get(identity)
-                if prior is None:
-                    items[identity] = Interest(identity[0], name, weight, at, 1, "trial")
-                    continue
-                count = prior.evidence_count + 1
-                evidence_at = max(prior.last_evidence, at)
-                items[identity] = replace(prior, weight=max(prior.at(evidence_at).weight, weight),
-                                          last_evidence=evidence_at, evidence_count=count,
-                                          state="active" if count >= 3 else prior.state)
+                _record_interest(items, Interest(seed[0], name, 0.6, at, 0, "active"))
+            for (kind, _), (name, weight) in evidence.items():
+                mid = uploader_mid if kind == "creator" else None
+                _record_interest(items, Interest(kind, name, weight, at, 1, "trial", mid))
             if len(items) > MAX_INTERESTS:
                 strongest = sorted(items.values(), key=lambda item: (item.at(at).weight, item.last_evidence),
                                    reverse=True)[:MAX_INTERESTS]
-                items = {_key(item.kind, item.name): item for item in strongest}
+                items = {item.key: item for item in strongest}
             payload = encode({"seeds": seeds, "items": list(items.values())})
             connection.execute("""INSERT INTO runtime_metadata (key, value) VALUES (?, ?)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, payload))
@@ -147,8 +180,8 @@ class RoleInterests:
         return sorted((item.at(at) for item in items.values()),
                       key=lambda item: (item.weight, item.last_evidence), reverse=True)
 
-    def apply_reaction(self, context, verdict, *, uploader, at):
-        self._update(context, at, _reaction_evidence(verdict, uploader))
+    def apply_reaction(self, context, verdict, *, uploader, at, uploader_mid=None):
+        self._update(context, at, _reaction_evidence(verdict, uploader), _uploader_mid(uploader_mid))
 
     def capture(self, context, at):
         recent = [[item.kind, item.name] for item in self.list(context, at) if item.state != "fading"][:CONTEXT_LIMIT]

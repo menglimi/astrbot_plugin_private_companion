@@ -161,7 +161,8 @@ class ExternalActivityHost:
             completed = app.role_life.transition_activity(activity_id, owner=owner, expected_revision=1,
                 state=RoleActivityState.COMPLETED, operation_id=activity_id + ":completed",
                 checkpoint=reply["reaction"], observed_at=at)
-            app.role_interests.apply_reaction(context, verdict, uploader=meta.get("uploader"), at=at)
+            app.role_interests.apply_reaction(context, verdict, uploader=meta.get("uploader"),
+                                              uploader_mid=meta.get("uploader_mid"), at=at)
             return completed
 
     async def _generate_reaction(self, session, routine, watch_notes, video_meta):

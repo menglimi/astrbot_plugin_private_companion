@@ -199,11 +199,70 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(second.weight, 0.72)
         self.assertEqual((second.evidence_count, second.state), (2, "trial"))
         self.chat.return_value = verdict(0.95)
-        await self.api.react(NOTES, {**META, "page": 4}, unified_msg_origin=ORIGIN)
-        third = interests()["topic", "雨声采样"]
+        await self.api.react(NOTES, {**META, "page": 4, "title": "新雨声", "uploader": "溪流",
+                                     "uploader_mid": "123"}, unified_msg_origin=ORIGIN)
+        result = interests()
+        third = result["topic", "雨声采样"]
         self.assertEqual((third.evidence_count, third.state, third.weight), (3, "active", 0.95))
+        creator = result["creator", "溪流"]
+        self.assertEqual((creator.uploader_mid, creator.evidence_count, creator.state), (123, 3, "active"))
+        self.assertNotIn(("creator", "小溪"), result)
+        snapshot = self.app.role_interests.capture(self.context, self.clock.now())
+        self.assertIn(["creator", "溪流"], snapshot["items"])
         self.clock.advance(timedelta(days=30))
         self.assertEqual(interests()["topic", "雨声采样"].state, "fading")
+
+    async def test_legacy_creator_seed_and_evidence_adopt_a_mid_only_within_the_role(self):
+        at = self.clock.now()
+        store = self.app.role_interests
+        editor = DiaryAndRestManagement(self.app, self.context)
+        status = editor.status(self.operator).unwrap()
+        editor.configure(self.operator, {"changes": {"interest_seeds": "creator:小溪"},
+            "edit_token": status["edit_token"], "operation_key": "creator-seed"}).unwrap()
+        seed, = store.list(self.context, at)
+        self.assertEqual((seed.name, seed.evidence_count, seed.state), ("小溪", 0, "active"))
+
+        # Restore the v1 JSON shape from before MIDs were persisted.
+        with self.controller.runtime.transaction() as connection:
+            row, = connection.execute(
+                "SELECT key, value FROM runtime_metadata WHERE key LIKE 'role.interests.v1:%'")
+            saved = json.loads(row["value"])
+            saved["items"][0].pop("uploader_mid")
+            saved["items"][0].pop("ambiguous_creator")
+            saved["items"][0]["evidence_count"] = 1
+            connection.execute("UPDATE runtime_metadata SET value = ? WHERE key = ?", (json.dumps(saved), row["key"]))
+
+        self.chat.return_value = NS(completion_text=json.dumps({**VERDICT, "creator_weight": 0.5}))
+        await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
+        report = dict(META, page=3)
+        del report["uploader_mid"]
+        await self.api.react(NOTES, report, unified_msg_origin=ORIGIN)
+        creator, = store.list(self.context, at)
+        self.assertEqual((creator.uploader_mid, creator.state, creator.evidence_count, creator.weight),
+                         (123, "active", 3, 0.6))
+
+        self.window_personas[ORIGIN] = "second"
+        self.native.selections["qq-main"] = "second"
+        session = self.controller.session
+        other, _ = await session.synchronize(session.settings.target("first"))
+        store.apply_reaction(other, {"creator_weight": 1}, uploader="小溪", uploader_mid=123, at=at)
+        other_creator, = [item for item in store.list(other, at) if item.kind == "creator"]
+        self.assertEqual((other_creator.state, other_creator.evidence_count), ("trial", 1))
+        self.assertEqual(store.list(self.context, at), [creator])
+
+    async def test_same_named_mids_keep_separate_counts_with_ambiguous_name_only_evidence(self):
+        self.chat.return_value = NS(completion_text=json.dumps({**VERDICT, "creator_weight": 0.8}))
+        for page, mid in enumerate((123, 456, None, 456, False), start=1):
+            await self.api.react(NOTES, {**META, "page": page, "uploader_mid": mid}, unified_msg_origin=ORIGIN)
+        creators = [item for item in self.app.role_interests.list(self.context, self.clock.now())
+                    if item.kind == "creator"]
+        self.assertEqual({item.name for item in creators}, {"小溪"})
+        self.assertEqual({item.uploader_mid: item.evidence_count for item in creators}, {123: 1, 456: 2, None: 2})
+        await self.api.react(NOTES, {**META, "page": 6, "uploader": "溪流"}, unified_msg_origin=ORIGIN)
+        await self.api.react(NOTES, {**META, "page": 7, "uploader_mid": 456}, unified_msg_origin=ORIGIN)
+        counts = {item.uploader_mid: item.evidence_count for item in
+                  self.app.role_interests.list(self.context, self.clock.now()) if item.kind == "creator"}
+        self.assertEqual(counts, {123: 2, 456: 3, None: 2})
 
     async def test_two_facades_only_apply_the_winning_reaction(self):
         other = UnifiedCompanionExtensionAPI(self.controller)
