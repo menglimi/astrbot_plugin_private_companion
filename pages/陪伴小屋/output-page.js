@@ -1134,6 +1134,11 @@ window.CompanionOutputPage=(()=>{
         ${test?`<div class="output-endpoint-result${test.status==="succeeded"?" is-ready":""}" role="status">${test.status==="succeeded"?"最近测试通过":test.status==="unknown"?"测试结果尚未确认":"测试未通过"} · ${Math.round(test.elapsed_ms||0)/1000} 秒${test.status!=="succeeded"?` · ${esc(test.error||"请核对接口配置")}`:""}</div>`:""}</article>`;
       }).join("")||'<div class="output-endpoint-empty">尚未添加在线生图端点</div>'}</div>${actions()}</section>`;
   }
+  function upscale(){
+    if(!draft)return "";
+    const item=draft.postprocess||{mode:"off",target_long_edge:2048,timeout_seconds:60,executable:"",models_dir:"",model:"realesrgan-x4plus"};
+    return `<section class="output-capability-card"><header><h2>可选本地放大</h2></header><p class="output-native-help">默认关闭，仅用于文生图。普通改图与蒙版改图保持原图；失败、超时或超出投递预算时保留原图。</p><div class="output-local-grid"><label class="output-native-field"><span>放大方式</span><select data-output-native-field="postprocess.mode"${busy?" disabled":""}>${options({off:"关闭",lanczos:"Lanczos 普通放大（非 AI）",ncnn:"Real-ESRGAN ncnn AI 超分"},item.mode)}</select></label>${field("目标长边（像素）","postprocess.target_long_edge",item.target_long_edge,"number",'min="1" max="4096" step="1"',"默认 2048，最大 4096；只放大，不缩小原图。")}${field("AI 等待秒数","postprocess.timeout_seconds",item.timeout_seconds,"number",'min="1" max="300" step="1"')}</div><p class="output-native-help">AI 模式需管理员手动安装 Real-ESRGAN-ncnn-vulkan CLI 及模型，不自动下载。需要可用的 Vulkan GPU；资源不可用时保留原图。</p><div class="output-endpoint-address">${field("CLI 可执行文件绝对路径","postprocess.executable",item.executable,"text")}${field("模型目录绝对路径","postprocess.models_dir",item.models_dir,"text")}</div><label class="output-native-field"><span>AI 模型</span><select data-output-native-field="postprocess.model"${busy?" disabled":""}>${options({"realesrgan-x4plus":"Real-ESRGAN x4plus（通用）","realesrgan-x4plus-anime":"Real-ESRGAN x4plus anime（插画）"},item.model)}</select></label>${actions()}</section>`;
+  }
   function local(){
     if(!draft)return "";
     return `<section class="output-capability-card"><header><h2>本地与工具后端</h2></header>${["comfyui","sd_webui"].map(name=>{
@@ -1205,7 +1210,7 @@ window.CompanionOutputPage=(()=>{
       naiHost.innerHTML=naiHost.hidden?"":naiBackend();
     }
     if(queueHost)queueHost.innerHTML=queue();
-    if(localHost)localHost.innerHTML=local();
+    if(localHost)localHost.innerHTML=upscale()+local();
     renderPromptCaptures();
     root.querySelectorAll("[data-output-native-notice]").forEach(host=>{host.textContent=notice;host.hidden=!notice;host.classList.toggle("is-error",bad);});
     renderScenePresets();
