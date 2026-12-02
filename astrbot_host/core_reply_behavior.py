@@ -27,7 +27,10 @@ def execute_core_behavior(session, action, arguments, call_id):
         if session.state.get("send_attempts", 0):
             raise TaskError("group_behavior_reply_started", "select the interaction before the first send")
         admission = session.prepared.get("group_admission") or {}
-        if not admission.get("mentioned") and session.state.get("group_participation", {}).get("mode") != "reply":
+        from .core_reply_decision import group_admission_settled
+        if (not admission.get("mentioned")
+                and session.state.get("group_participation", {}).get("mode") != "reply"
+                and not group_admission_settled(session.prepared)):
             raise TaskError("group_behavior_participation_required", "choose whether to participate before planning an interaction")
         payload = owner.plan(session.context, frame, arguments, turn_id=session.turn_id, call_id=call_id, at=at)
         session.state["_behavior_plan"] = payload
