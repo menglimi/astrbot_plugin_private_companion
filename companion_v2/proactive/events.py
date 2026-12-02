@@ -121,8 +121,6 @@ class ActivityContactEvents:
                 "reflection_meaning": "角色读后的主观联想，不是原文事实或用户经历。"}
             return "creation", body, (receipt.source,)
         if work_kind == "video_watch":
-            if answered_in_chat(self.runtime, activity.activity_id):
-                raise TaskError("contact_activity_already_replied", "her reaction already reached the chat that asked for it")
             return "life", {"event": "video_watch", "completed_at": stamp(activity.updated_at),
                 "activity_title": activity.description, "subjective_reflection": activity.subjective_reflection,
                 "meaning": "角色看完了视频，感想是角色自己的主观体验。"}, ()
@@ -230,7 +228,7 @@ class ActivityContactEvents:
             if activity.work is None and artifact is None:
                 continue
             if work_kind == "video_watch" and answered_in_chat(self.runtime, activity.activity_id):
-                continue  # cheap skip; _material still rejects it when a selected contact is validated
+                continue
             candidate_purpose = ("creation" if work_kind == "reading" or artifact is not None else "life")
             if purpose is not None and purpose != candidate_purpose:
                 continue
@@ -291,6 +289,10 @@ class ActivityContactEvents:
         expires = activity.updated_at + timedelta(seconds=preferences.values["event_max_age_seconds"])
         if operation_id != marker["operation_id"] or marker["expires_at"] != stamp(expires) or at >= expires:
             raise TaskError("contact_activity_expired", "the original activity opportunity is no longer current")
+        if (activity.work is not None and activity.work.kind == "video_watch"
+                and answered_in_chat(self.runtime, activity.activity_id)):
+            # Only a pending contact; a message already delivered stays in history.
+            raise TaskError("contact_activity_already_replied", "her reaction already reached the chat that asked for it")
         purpose, _, _ = self._material(context, activity, at)
         if marker["purpose"] != purpose:
             raise TaskError("contact_activity_changed", "contact cannot change its factual purpose")

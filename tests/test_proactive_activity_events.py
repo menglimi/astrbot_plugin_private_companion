@@ -139,6 +139,9 @@ class ActivityContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestC
         call, = self.contact_calls()
         evidence, = [json.loads(m.payload) for m in call.original.context.materials if m.owner == "proactive.activity"]
         self.assertEqual(evidence["activity_title"], "看完了《雨声采样》第 2 P")
+        with self.app.runtime.transaction() as connection:  # the chat later asks for the shared video
+            mark_answered_in_chat(connection, "watch-1", self.clock.now())
+        self.assertEqual(len(self.app.background_history.recent(self.origin).unwrap()), 1)
 
     async def test_completed_watch_waits_until_quiet_hours_end(self):
         await self.setup_contacts(quiet_enabled=True, quiet_timezone="UTC", quiet_start="00:00", quiet_end="00:02",
