@@ -18,6 +18,7 @@ from companion_v2.memory.activity_receipts import RoleReceiptReader
 from companion_v2.role_work.life.management import RoleLifeManagement
 from companion_v2.role_work.models import RoleActivityState
 from companion_v2.role_profile.configuration import GROUP, OWNER, target_for
+from companion_v2.role_work.journal import JournalContext, JournalKey, JournalKind, MaterialKind
 
 
 META = {"bvid": "BV1xx411c7mD", "page": 2, "title": "雨声采样", "uploader": "小溪",
@@ -122,6 +123,15 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         material = next(item for variant in candidates.variants for item in variant
                         if item.reference.get("activity_id") == watch["activity_id"])
         self.assertEqual(json.loads(material.payload)["subjective_reflection"], VERDICT["reaction"])
+        owner = RoleOwnerRef(self.context.scope.installation_id, self.context.scope.bot_id,
+                             self.context.role_binding.role.subject_id)
+        diary = self.app.journal_material_producer.for_day(JournalContext(
+            JournalKey(owner, JournalKind.DIARY, self.clock.now().date().isoformat()), self.context.scope, "UTC"))
+        action, = [item for item in diary.materials if item.kind is MaterialKind.ACTION]
+        reflection, = [item for item in diary.materials if item.kind is MaterialKind.REFLECTION]
+        self.assertNotIn(VERDICT["reaction"], action.text)
+        self.assertEqual(reflection.text, "观看后的主观感想（不是视频事实或用户经历）：" + VERDICT["reaction"])
+        self.assertEqual(reflection.activity, action.activity)
 
     async def test_queued_report_cannot_move_to_a_new_persona_while_waiting_for_the_model(self):
         entered, release = asyncio.Event(), asyncio.Event()

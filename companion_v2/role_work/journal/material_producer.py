@@ -86,6 +86,15 @@ class RoleActivityJournalMaterialProducer:
                 source=source,
                 activity=VersionRef(activity.activity_id, activity.revision),
             ))
+            if activity.work is not None and activity.work.kind == "video_watch" and activity.subjective_reflection:
+                materials.append(JournalMaterial(
+                    material_id="role-watch-reflection-" + digest([activity.activity_id, activity.revision]),
+                    kind=MaterialKind.REFLECTION,
+                    text="观看后的主观感想（不是视频事实或用户经历）：" + activity.subjective_reflection,
+                    origin="role-activity-" + digest(activity.activity_id),
+                    local_date=local_date,
+                    activity=VersionRef(activity.activity_id, activity.revision),
+                ))
         next_cursor = records[-1].activity_id if len(records) == limit else None
         return JournalMaterialPage(tuple(materials), next_cursor)
 
