@@ -105,6 +105,10 @@ class ActivityContactEvents:
                 "subjective_reflection": receipt.reflection[:2048],
                 "reflection_meaning": "角色读后的主观联想，不是原文事实或用户经历。"}
             return "creation", body, (receipt.source,)
+        if work_kind == "video_watch":
+            return "life", {"event": "video_watch", "completed_at": stamp(activity.updated_at),
+                "activity_title": activity.description, "subjective_reflection": activity.subjective_reflection,
+                "meaning": "角色看完了视频，感想是角色自己的主观体验。"}, ()
         if work_kind == "sleep" and activity.reading is None and activity.updated_at > activity.started_at:
             return "life", {"event": "sleep_completed", "started_at": stamp(activity.started_at),
                 "completed_at": stamp(activity.updated_at),
@@ -205,7 +209,7 @@ class ActivityContactEvents:
                 continue
             work_kind = activity.work.kind if activity.work is not None else ""
             artifact = (self._artifact_for_activity(context, activity)
-                        if work_kind not in ("reading", "sleep") and activity.reading is None else None)
+                        if work_kind not in ("reading", "sleep", "video_watch") and activity.reading is None else None)
             if activity.work is None and artifact is None:
                 continue
             candidate_purpose = ("creation" if work_kind == "reading" or artifact is not None else "life")
@@ -239,6 +243,8 @@ class ActivityContactEvents:
             if artifact is not None:
                 summary = ("角色刚写完一段自己的小作品或随笔，想顺手递给对方看看、分享一点创作时的念头；"
                            "不夸大篇幅或外部发表事实，不合适就跳过。")
+            elif work_kind == "video_watch":
+                summary = "角色刚看完一个视频，可以聊聊自己在意的细节和感受；不合适就跳过。"
             elif candidate_purpose == "creation":
                 summary = ("刚完成了一段真实阅读，像合上书随手跟熟人念叨一句最触动或好玩的点，自然带出自己的感受，不写读书报告；不合适就跳过。")
             else:
