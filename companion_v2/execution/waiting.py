@@ -8,7 +8,7 @@ import asyncio
 from time import monotonic
 
 from companion_v2.foundation.outcome import Outcome
-from .models import Lane, QUEUED, require
+from .models import Lane, QUEUED, require, stamp
 
 
 class BackgroundTaskQueue:
@@ -25,19 +25,48 @@ class BackgroundTaskQueue:
         self._kinds.update(kinds)
 
     def recover(self, *, limit=32):
-        """Retire never-started jobs whose in-memory input died with an old host."""
+        """Retire never-started background jobs orphaned by a previous generation or expired deadline.
+
+        Sweeps all background ``created`` tasks with ``attempt_no = 0`` regardless of
+        whether their kind registered with this waiter (for example ``memory.reflect``
+        or ``proactive.judge``), while preserving foreground tasks and unexpired
+        durable ``background_deliveries`` that the delivery coordinator resumes
+        across restarts.
+        """
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("recovery requires a bounded page")
         generation = require(self.supervisor.check_generation())
-        if not self._kinds:
-            return ()
-        kinds = tuple(sorted(self._kinds))
-        with self.supervisor.runtime.transaction():
-            rows = self.supervisor.runtime.read_all("""SELECT task_id FROM execution_tasks
-                WHERE state = 'created' AND attempt_no = 0 AND generation < ? AND kind IN ("""
-                + ",".join("?" for _ in kinds) + ") ORDER BY task_id LIMIT ?", (generation, *kinds, limit))
+        now_stamp = stamp(self.supervisor._now())
+        with self.supervisor.runtime.transaction() as connection:
+            has_deliveries = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'background_deliveries'"
+            ).fetchone() is not None
+            if has_deliveries:
+                rows = connection.execute(
+                    """SELECT t.task_id, t.deadline_at FROM execution_tasks t
+                       WHERE t.lane = ? AND t.state = 'created' AND t.attempt_no = 0
+                         AND (t.generation < ? OR t.deadline_at <= ?)
+                         AND NOT (
+                             t.deadline_at > ?
+                             AND EXISTS (
+                                 SELECT 1 FROM background_deliveries d
+                                 WHERE d.task_id = t.task_id AND d.state = 'pending'
+                             )
+                         )
+                       ORDER BY t.task_id LIMIT ?""",
+                    (Lane.BACKGROUND.value, generation, now_stamp, now_stamp, limit),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """SELECT t.task_id, t.deadline_at FROM execution_tasks t
+                       WHERE t.lane = ? AND t.state = 'created' AND t.attempt_no = 0
+                         AND (t.generation < ? OR t.deadline_at <= ?)
+                       ORDER BY t.task_id LIMIT ?""",
+                    (Lane.BACKGROUND.value, generation, now_stamp, limit),
+                ).fetchall()
             for row in rows:
-                require(self.supervisor.discard_queued(row["task_id"], reason="owner_unavailable"))
+                reason = "owner_expired" if row["deadline_at"] <= now_stamp else "owner_unavailable"
+                require(self.supervisor.discard_queued(row["task_id"], reason=reason))
         return tuple(row["task_id"] for row in rows)
 
     def _advance(self):

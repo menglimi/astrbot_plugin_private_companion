@@ -203,7 +203,9 @@ class PersonaJudge:
             if data.get("decision") != "judge_pending":
                 return False
             data["decision"] = "skip"
-            data["skip_reason"] = data.get("skip_reason") or "persona_review"
+            data["skip_reason"] = data.get("skip_reason") or (
+                "proactive_disabled" if failure == "proactive_disabled" else "persona_review"
+            )
             data["judge"] = {**(data.get("judge") or {}), "state": "resolved", "decision": "drop",
                              "score": 0, "allowed": False, "reason": reason, "failure": failure,
                              "cached": False}

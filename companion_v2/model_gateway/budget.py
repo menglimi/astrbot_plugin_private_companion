@@ -172,8 +172,8 @@ class BudgetLedger:
                     THEN c.reserved_cost ELSE 0 END), 0) AS held_cost
             FROM model_calls c
             JOIN model_call_accounts ca ON ca.call_id = c.call_id
-            JOIN execution_tasks t ON t.task_id = c.task_id
-            WHERE ca.account_key = ? AND t.kind != ?""",
+            LEFT JOIN execution_tasks t ON t.task_id = c.task_id
+            WHERE ca.account_key = ? AND COALESCE(t.kind, '') != ?""",
             (RELEASE_RECEIPT_PREFIX + "%", RELEASE_RECEIPT_PREFIX + "%", account_key, MAIN_CHAIN_KIND))
 
     def released_usage(self, account_key: str):
@@ -182,22 +182,22 @@ class BudgetLedger:
                 COALESCE(SUM(c.reserved_tokens), 0) AS tokens,
                 COALESCE(SUM(c.reserved_cost), 0) AS cost_microusd
             FROM model_calls c JOIN model_call_accounts ca ON ca.call_id = c.call_id
-            JOIN execution_tasks t ON t.task_id = c.task_id
-            WHERE ca.account_key = ? AND t.kind != ? AND c.actual_tokens IS NULL
+            LEFT JOIN execution_tasks t ON t.task_id = c.task_id
+            WHERE ca.account_key = ? AND COALESCE(t.kind, '') != ? AND c.actual_tokens IS NULL
                 AND COALESCE(c.receipt_ref, '') LIKE ?""",
             (account_key, MAIN_CHAIN_KIND, RELEASE_RECEIPT_PREFIX + "%"))
 
     def reservation_sources(self, account_key):
         """Explain held quota separately from provider-confirmed consumption."""
-        return [dict(row) for row in self.runtime.read_all("""SELECT t.kind, c.state,
+        return [dict(row) for row in self.runtime.read_all("""SELECT COALESCE(t.kind, 'unknown') AS kind, c.state,
                 f.code AS failure, COUNT(*) AS calls,
                 SUM(c.reserved_tokens) AS held_tokens
             FROM model_calls c JOIN model_call_accounts ca USING(call_id)
-            JOIN execution_tasks t USING(task_id)
+            LEFT JOIN execution_tasks t USING(task_id)
             LEFT JOIN model_call_failures f USING(call_id)
-            WHERE ca.account_key = ? AND t.kind != ? AND c.actual_tokens IS NULL
+            WHERE ca.account_key = ? AND COALESCE(t.kind, '') != ? AND c.actual_tokens IS NULL
                 AND COALESCE(c.receipt_ref, '') NOT LIKE ?
-            GROUP BY t.kind, c.state, f.code ORDER BY held_tokens DESC, t.kind, c.state""",
+            GROUP BY COALESCE(t.kind, 'unknown'), c.state, f.code ORDER BY held_tokens DESC, kind, c.state""",
             (account_key, MAIN_CHAIN_KIND, RELEASE_RECEIPT_PREFIX + "%"))]
 
 
@@ -514,9 +514,9 @@ class BudgetLedger:
             if controller is None or controller["generation"] != supervisor.generation:
                 raise TaskError("supervisor_fenced", "only the current controller can reclaim model reservations")
             rows = connection.execute("""SELECT c.call_id, c.state, c.started_at, c.finished_at,
-                    t.kind AS kind, r.created_at AS requested_at
+                    COALESCE(t.kind, '') AS kind, r.created_at AS requested_at
                 FROM model_calls c
-                JOIN execution_tasks t ON t.task_id = c.task_id
+                LEFT JOIN execution_tasks t ON t.task_id = c.task_id
                 JOIN model_requests r ON r.task_id = c.task_id
                 WHERE c.actual_tokens IS NULL
                     AND COALESCE(c.receipt_ref, '') NOT LIKE ?

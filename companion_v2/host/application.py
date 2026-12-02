@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from pathlib import Path
+from time import monotonic
 import json
 import traceback
 
@@ -608,6 +609,7 @@ class CompanionApplication:
         if limits.foreground_slots >= 2:
             self.generator.send_stream_part = stream_sender
         self.state = "new"
+        self._started_monotonic: float | None = None
         self.failure_code = None
         self.failure_detail = None
         self._wake = asyncio.Event()
@@ -752,7 +754,27 @@ class CompanionApplication:
                     break
                 await asyncio.sleep(0)
             require(self.tasks.check_generation())
+            try:
+                stats = self.tasks.storage_stats()
+                if stats["total"] >= int(stats["retained_tasks"] * 0.85):
+                    post_prune = self.tasks.prune_terminal_tasks(
+                        emergency_evict=stats["total"] >= stats["retained_tasks"],
+                    )
+                    if post_prune.tasks_deleted:
+                        logger.info(
+                            "[CompanionV2] 启动恢复后终态任务清理完成 pruned=%d child_rows=%d remaining=%d limit=%d",
+                            post_prune.tasks_deleted,
+                            post_prune.child_rows_deleted,
+                            post_prune.remaining_total,
+                            self.tasks.limits.retained_tasks,
+                        )
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 启动恢复后终态任务清理跳过 error_type=%s",
+                    type(error).__name__,
+                )
             self.state = "running"
+            self._started_monotonic = monotonic()
             self._image_migration_task = asyncio.create_task(
                 migrate_image_payloads_in_background(self.runtime),
                 name="companion-v2:image-payload-migration",
@@ -964,7 +986,12 @@ class CompanionApplication:
             logger.warning("[CompanionV2] SQLite WAL checkpoint failed error_type=%s", type(error).__name__)
 
     def _run_periodic_telemetry_retention(self):
-        """Archive cold telemetry, prune expired ephemeral metadata, and incrementally reclaim pages."""
+        """Archive cold telemetry, prune expired ephemeral metadata and terminal tasks, and incrementally reclaim pages."""
+        from companion_v2.execution.retention import (
+            DEFAULT_RETENTION_DAYS,
+            PERIODIC_HIGH_WATER_RATIO,
+            PERIODIC_LOW_WATER_RATIO,
+        )
         from companion_v2.storage.telemetry_archive import (
             DEFAULT_TELEMETRY_TTL_DAYS,
             archive_cold_telemetry,
@@ -974,13 +1001,21 @@ class CompanionApplication:
 
         now_at = self.now()
         ttl_days = active_telemetry_ttl_days(default=DEFAULT_TELEMETRY_TTL_DAYS)
+        task_retention_days = max(DEFAULT_RETENTION_DAYS, int(ttl_days))
         archive_stats = archive_cold_telemetry(self.runtime, ttl_days=ttl_days, now=now_at)
         metadata_stats = prune_expired_runtime_metadata(self.runtime, ttl_days=ttl_days, now=now_at)
+        task_prune = self.tasks.prune_terminal_tasks(
+            retention_days=task_retention_days,
+            high_water_ratio=PERIODIC_HIGH_WATER_RATIO,
+            low_water_ratio=PERIODIC_LOW_WATER_RATIO,
+            now=now_at,
+        )
         freed_pages = 0
         did_work = (
             archive_stats.get("core_rows_archived", 0) > 0
             or archive_stats.get("laya_payloads_archived", 0) > 0
             or metadata_stats.get("total_pruned", 0) > 0
+            or task_prune.tasks_deleted > 0
         )
         if did_work:
             inc_vacuum = getattr(self.runtime, "incremental_vacuum", None)
@@ -994,17 +1029,20 @@ class CompanionApplication:
                     )
             self._checkpoint_wal_stores()
             logger.info(
-                "[CompanionV2] 定时冷遥测归档与元数据清理完成 core_archived=%d laya_archived=%d "
-                "metadata_pruned=%d freed_pages=%d ttl_days=%d",
+                "[CompanionV2] 定时冷遥测归档与历史清理完成 core_archived=%d laya_archived=%d "
+                "metadata_pruned=%d tasks_pruned=%d task_child_rows=%d freed_pages=%d ttl_days=%d",
                 archive_stats.get("core_rows_archived", 0),
                 archive_stats.get("laya_payloads_archived", 0),
                 metadata_stats.get("total_pruned", 0),
+                task_prune.tasks_deleted,
+                task_prune.child_rows_deleted,
                 freed_pages,
                 ttl_days,
             )
         return {
             "archive": archive_stats,
             "metadata_prune": metadata_stats,
+            "task_prune": task_prune.as_dict(),
             "freed_pages": freed_pages,
         }
 

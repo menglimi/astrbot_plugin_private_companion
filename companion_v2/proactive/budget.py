@@ -74,7 +74,7 @@ class ContactBudget:
                     THEN c.contact_id END) AS unresolved
             FROM proactive_contacts c
             JOIN background_deliveries d ON json_extract(d.request_json, '$.source_ref') = c.contact_id
-            JOIN execution_tasks t ON t.task_id = c.task_id
+            LEFT JOIN execution_tasks t ON t.task_id = c.task_id
             WHERE d.owner = 'proactive.contact'
                 AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
                 AND """

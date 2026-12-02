@@ -1126,6 +1126,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             "prepare_send": prepare_core_voice,
             "media_submit": getattr(observer, "submit", None),
             "application": application,
+            "astrbot_context": getattr(self, "context", None),
         }
 
     def _adopt_core_reply_delivery(self, event) -> bool:
