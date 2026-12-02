@@ -1,9 +1,12 @@
 """Natural-language image requests in AstrBot's existing core tool loop."""
 
 from collections.abc import Mapping
+import asyncio
+from datetime import datetime
 import json
 import logging
-from zoneinfo import ZoneInfo
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
 from companion_v2.conversation.media.output_settings import (effective_settings, image_request_denial,
@@ -171,6 +174,115 @@ def core_image_tools(session, offered):
     return offered, values
 
 
+def scene_time_constraint(clock):
+    text = ("当前拍摄时段（除非用户明确指定其他时间）：" + clock["local_datetime"] + " [" +
+            clock["timezone"] + "]，" + clock["period"] + "。用户指定拍摄时间优先；回忆、虚构、异地场景按其场景设定。"
+            "不得为了表现时间画出日期数字、钟表文字、窗户或天空；刚醒不等于清晨。")
+    if clock["night"]:
+        return text + "若用户未另行指定其他时间，当前为夜间场景，窗外/室外背景应为夜晚；室内可开灯，但不要加入日光或阳光。"
+    return text + "用户未指定其他时间时，场景光线符合当前本地时段；天气晴朗不代表白天。"
+
+
+def scene_weather_constraint(weather, at):
+    if not isinstance(weather, dict):
+        return ""
+    try:
+        if (weather.get("basis") != "external_current_observation"
+                or datetime.fromisoformat(weather["valid_until"]) <= at
+                or datetime.fromisoformat(weather["observed_at"]) > at):
+            return ""
+    except (KeyError, ValueError, TypeError):
+        return ""
+    selected = {key: weather[key] for key in
+                ("role_location", "condition", "temperature_c", "humidity_pct", "wind_kph",
+                 "observed_at", "valid_until") if key in weather}
+    return ("当前角色地点天气（仅作背景资料）：" + json.dumps(selected, ensure_ascii=False) +
+            "。仅用于该角色地点的当下场景，不用于旅行地、回忆或虚构场景。按字段分别处理用户要求："
+            "用户指定天气优先于天气资料，指定时间优先于当前时间，指定服装优先于温度建议。"
+            "未指定户外服装时按气温选择保暖程度，约10°C需合理叠穿，不用单薄夏装；室内可考虑暖气和居家服，"
+            "不要因室外低温强制穿厚外套。不要为展示天气强加窗户、天空、雨具或文字标签。")
+
+
+def image_scene_context_requested(session):
+    """Prefetch weather only for a clear, currently permitted image request."""
+    state = getattr(session, "state", None)
+    prepared = getattr(session, "prepared", None)
+    original = prepared.get("native_input") if isinstance(prepared, Mapping) else None
+    if not isinstance(state, dict) or original is None:
+        return False
+    command = state.get("functional_command")
+    if (getattr(command, "intent", None) in {"image_generate", "image_edit"}
+            or is_rule_image_request(getattr(original, "text", ""),
+                                     has_images=bool(getattr(original, "images", ())))):
+        try:
+            values = effective_settings(session.application.runtime, session.context)
+            return image_request_denial(session.application.runtime, session.context, values) is None
+        except Exception:
+            return False
+    return False
+
+
+async def prepare_image_scene_context(session):
+    """Snapshot current local time and one verified role-weather observation per turn."""
+    state = getattr(session, "state", None)
+    if not isinstance(state, dict):
+        return ""
+    app = session.application
+    at = app.tasks.now()
+    timezone_name = getattr(getattr(app, "messages", None), "timezone_name", None) or "Asia/Shanghai"
+    settings = getattr(app, "perception_settings", None)
+    if settings is not None:
+        try:
+            timezone_name = settings.capture(session.context, at)["settings"].get("calendar_timezone") or timezone_name
+        except Exception:
+            pass
+    try:
+        local = at.astimezone(ZoneInfo(timezone_name))
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        timezone_name = "Asia/Shanghai"
+        local = at.astimezone(ZoneInfo(timezone_name))
+    hour = local.hour
+    night = hour >= 20 or hour < 5
+    period = ("夜间" if night else "清晨" if hour < 8 else "上午" if hour < 12
+              else "中午" if hour < 14 else "下午" if hour < 18 else "傍晚")
+    clock = {"timezone": timezone_name, "local_datetime": local.isoformat(), "period": period, "night": night}
+    parts = [scene_time_constraint(clock)]
+    weather_tool = getattr(getattr(app, "tools", None), "weather", None)
+    if weather_tool is not None:
+        try:
+            class WeatherRead:
+                def validate(self):
+                    session.assert_current()
+                    from companion_v2.execution.models import require
+                    require(app.tasks.check_context_access(session.context, action="conversation.reply", observed_at=app.tasks.now()))
+            result = await asyncio.wait_for(weather_tool.execute(WeatherRead(), session.context, {}, observed_at=at), timeout=8)
+            payload = result.get("payload") if isinstance(result, dict) and result.get("state") == "succeeded" else None
+            constraint = scene_weather_constraint(payload, at)
+            if constraint:
+                state["_image_scene_weather"] = payload
+                parts.append(constraint)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.info("[CompanionV2][image] current weather unavailable error_type=%s", type(error).__name__)
+    guidance = " ".join(parts)
+    state["_image_scene_context"] = guidance
+    return guidance
+
+
+def append_image_scene_context(session, action, arguments):
+    if action not in {"image.generate", "image.edit"} or not isinstance(arguments, dict):
+        return
+    if action == "image.edit" and arguments.get("artifact_id"):
+        return
+    guidance = getattr(session, "state", {}).get("_image_scene_context", "")
+    if not guidance:
+        return
+    prompt = arguments.get("prompt")
+    if isinstance(prompt, str) and "当前拍摄时段（除非用户明确指定其他时间）：" not in prompt:
+        arguments["prompt"] = prompt.rstrip() + "\n\n" + guidance
+
+
 def _reference_date(session):
     prepared = session.prepared
     original = prepared.get("native_input") if isinstance(prepared, Mapping) else None
@@ -301,7 +413,8 @@ def inject_core_image_prompt(session, request, offered, values):
     # whole cached prefix on every image request, so it rides the turn suffix
     # applied after the host clears turn context.
     attachment_hint = _attachment_guidance(session) if "image.edit" in actions else ""
-    _record_turn_note(session, "\n".join(part for part in (rule_hint, attachment_hint) if part))
+    scene_hint = getattr(session, "state", {}).get("_image_scene_context", "")
+    _record_turn_note(session, "\n".join(part for part in (rule_hint, attachment_hint, scene_hint) if part))
     instruction = "\n".join(part for part in (
         prompt_instruction(values),
         "本轮图片工具：\n" + descriptions, _DELIVERY) if part)

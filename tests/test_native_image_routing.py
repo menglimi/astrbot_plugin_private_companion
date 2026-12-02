@@ -328,6 +328,12 @@ class NativeImageRoutingTests(unittest.TestCase):
                 self.assertEqual(resolve_platform(endpoint), expected)
                 self.assertEqual(OnlineImageBackend(endpoint).operations, operations)
 
+    def test_openai_images_exclusions_are_merged_into_supported_prompt(self):
+        from astrbot_host.native_extensions.image_native.output_routing import _prompt_with_exclusions
+        final = _prompt_with_exclusions("portrait", "watermark, extra fingers")
+        self.assertEqual(final, "portrait\nAvoid: watermark, extra fingers")
+        self.assertNotIn("negative_prompt", {"prompt": final})
+
     def test_dashscope_root_routes_to_native_multimodal_and_compatible_path_stays_openai(self):
         from astrbot_host.native_extensions.image_native.output_routing import (
             bailian_image_body, bailian_image_entries, effective_platform, operation_url)

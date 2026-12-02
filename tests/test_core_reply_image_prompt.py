@@ -13,11 +13,15 @@ from astrbot.core.provider.entities import ProviderRequest
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_image_prompt import (core_image_tool_contract, core_image_tools,
                                                   inject_core_image_prompt)
+from astrbot_host.core_reply_image_prompt import (append_image_scene_context,
+                                                  image_scene_context_requested,
+                                                  prepare_image_scene_context)
 from astrbot_host.core_reply_perception import inject_core_reply_perception_context
 from astrbot_host.core_reply_tools import native_tool_name
 from astrbot_host.native_extensions.host_events import prepare_native_host_request
 from companion_v2.conversation.media.output_settings import DEFAULTS
 from companion_v2.execution.models import TaskError
+from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, SubjectKind
 
 
@@ -317,6 +321,64 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         self.inject()
         self.assertIn(native_tool_name("image.generate"), self.request.system_prompt)
         self.assertNotIn("_image_reference_material", self.state)
+
+    async def test_scene_guidance_uses_one_verified_weather_snapshot_and_user_overrides(self):
+        at = datetime(2026, 10, 20, 16, 5, tzinfo=timezone.utc)
+        weather = {"basis": "external_current_observation", "role_location": "杭州",
+                   "condition": "小雨", "temperature_c": 10,
+                   "observed_at": at.isoformat(),
+                   "valid_until": datetime(2026, 10, 20, 17, 5, tzinfo=timezone.utc).isoformat()}
+        async def read_weather(*_args, **_kwargs):
+            return {"state": "succeeded", "payload": weather}
+        tasks = NS(now=Mock(return_value=at), check_context_access=Mock(return_value=Outcome.success(True)))
+        application = NS(tasks=tasks, messages=NS(timezone_name="Asia/Shanghai"),
+                         perception_settings=None, tools=NS(weather=NS(execute=read_weather)))
+        state = {}
+        session = NS(application=application, context=self.session.context, state=state,
+                     assert_current=lambda: None)
+        guidance = await prepare_image_scene_context(session)
+        self.assertIn("当前拍摄时段", guidance)
+        self.assertIn("小雨", guidance)
+        self.assertIn("temperature_c", guidance)
+        self.assertIn("约10°C", guidance)
+        self.assertIn("不要因室外低温强制穿厚外套", guidance)
+        self.assertIn("指定服装优先于温度建议", guidance)
+        arguments = {"prompt": "夜景自拍，明确穿短袖"}
+        append_image_scene_context(session, "image.generate", arguments)
+        self.assertIn("明确穿短袖", arguments["prompt"])
+        self.assertIn("用户指定拍摄时间优先", arguments["prompt"])
+        self.assertIs(state["_image_scene_weather"], weather)
+
+    def test_scene_context_prefetch_requires_a_clear_permitted_image_request(self):
+        with patch("astrbot_host.core_reply_image_prompt.effective_settings", return_value=DEFAULTS):
+            with patch("astrbot_host.core_reply_image_prompt.image_request_denial", return_value=None):
+                self.assertTrue(image_scene_context_requested(self.session))
+                self.prepared["native_input"].text = "晚上好"
+                self.assertFalse(image_scene_context_requested(self.session))
+                self.prepared["native_input"].text = "给我画一张穿搭照"
+                with patch("astrbot_host.core_reply_image_prompt.image_request_denial",
+                           return_value=("image_requests_disabled", "disabled")):
+                    self.assertFalse(image_scene_context_requested(self.session))
+
+    async def test_scene_guidance_survives_weather_failure(self):
+        at = datetime(2026, 10, 20, 16, 5, tzinfo=timezone.utc)
+        async def unavailable(*_args, **_kwargs):
+            raise RuntimeError("offline")
+        application = NS(tasks=NS(now=Mock(return_value=at)), messages=NS(timezone_name="Asia/Shanghai"),
+                         perception_settings=None, tools=NS(weather=NS(execute=unavailable)))
+        session = NS(application=application, context=self.session.context, state={}, assert_current=lambda: None)
+        guidance = await prepare_image_scene_context(session)
+        self.assertIn("当前拍摄时段", guidance)
+        self.assertNotIn("当前角色地点天气", guidance)
+        arguments = {"prompt": "夜景自拍"}
+        append_image_scene_context(session, "image.generate", arguments)
+        self.assertIn("当前拍摄时段", arguments["prompt"])
+
+    async def test_actual_artifact_edit_does_not_receive_new_scene_constraints(self):
+        self.session.state["_image_scene_context"] = "current time and weather"
+        arguments = {"prompt": "保留原图仅微调", "artifact_id": "imgart_existing"}
+        append_image_scene_context(self.session, "image.edit", arguments)
+        self.assertEqual(arguments["prompt"], "保留原图仅微调")
 
     async def test_disabling_images_removes_only_owned_instruction_and_reference_suffix(self):
         self.inject()

@@ -1,0 +1,186 @@
+"""Opt-in image prompt comparison captures with bounded, scope-local retention."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import threading
+
+_LOCK = threading.RLock()
+_ACTIVE = ContextVar("image_prompt_capture", default=None)
+_ID = re.compile(r"^[0-9a-f]{24}$")
+_SECRET_KEY = re.compile(r"api[_-]?key|authorization|password|secret|access[_-]?token|cookie", re.I)
+_SECRET_TEXT = re.compile(r"Bearer\s+[^\s,;\"']+|\b(?:sk|pk|pst|key|token)[_-][A-Za-z0-9._-]{8,}", re.I)
+_LOCAL_PATH = re.compile(r"(?:[A-Za-z]:\\|/(?:home|Users|tmp|var|mnt)/)[^\s,;\"']+", re.I)
+
+
+def _clean(value):
+    if isinstance(value, dict):
+        return {str(key): "[redacted]" if _SECRET_KEY.search(str(key)) else _clean(item)
+                for key, item in value.items() if str(key).lower() not in {"image", "images", "data", "base64", "file_id", "reference_path"}}
+    if isinstance(value, (tuple, list)):
+        return [_clean(item) for item in value]
+    if isinstance(value, str):
+        return _LOCAL_PATH.sub("[local-path-redacted]", _SECRET_TEXT.sub("[redacted]", value))
+    return value
+
+
+def _scope(value):
+    return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()
+
+
+def _root(data_root):
+    return Path(data_root)
+
+
+def _config(root):
+    try:
+        doc = json.loads((root / "prompt-debug.json").read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {"enabled": False, "scopes": {}}
+
+
+def _enabled(root, scope):
+    scopes = _config(root).get("scopes", {})
+    return isinstance(scopes, dict) and scopes.get(_scope(scope), False) is True
+
+
+def settings(data_root, scope, enabled=None):
+    key = _scope(scope)
+    if not scope:
+        raise ValueError("image_capture_scope_required")
+    root = _root(data_root)
+    with _LOCK:
+        if enabled is not None:
+            if type(enabled) is not bool:
+                raise ValueError("image_capture_enabled_invalid")
+            config = _config(root)
+            config["enabled"] = False
+            scopes = config.get("scopes")
+            if not isinstance(scopes, dict):
+                scopes = config["scopes"] = {}
+            scopes[key] = enabled
+            root.mkdir(parents=True, exist_ok=True)
+            temp = root / "prompt-debug.json.tmp"
+            temp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+            temp.replace(root / "prompt-debug.json")
+        return {"enabled": _enabled(root, scope), "retention": 40}
+
+
+def _write(root, scope, call_id, update):
+    if not _enabled(root, scope):
+        return
+    try:
+        with _LOCK:
+            directory = root / "prompt-debug"
+            directory.mkdir(parents=True, exist_ok=True)
+            identifier = hashlib.sha256((str(scope) + ":" + str(call_id)).encode()).hexdigest()[:24]
+            path = directory / (identifier + ".json")
+            record = {}
+            if path.exists():
+                try:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+            record.update({"schema": "image.prompt-capture.v1", "id": identifier,
+                           "scope": _scope(scope), "invocation_id": str(call_id),
+                           "captured_at": datetime.now(timezone.utc).isoformat()})
+            update(record)
+            record = _clean(record)
+            record.pop("sha256", None)
+            record["sha256"] = hashlib.sha256(json.dumps(record, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            temp = path.with_suffix(".json.tmp")
+            temp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            temp.replace(path)
+            files = sorted(directory.glob("*.json"), key=lambda item: item.stat().st_mtime_ns, reverse=True)
+            for old in files[40:]:
+                old.unlink()
+    except (OSError, ValueError, TypeError):
+        return
+
+
+@contextmanager
+def capture_turn(data_root, scope, call_id, prompt, negative_prompt, operation, parameters):
+    root = _root(data_root)
+    if _enabled(root, scope):
+        def update(record):
+            record.update({"operation": operation, "model_prompt": prompt,
+                           "negative_prompt": negative_prompt, "parameters": parameters})
+        _write(root, scope, call_id, update)
+        token = _ACTIVE.set((root, scope, call_id))
+    else:
+        token = _ACTIVE.set(None)
+    try:
+        yield
+    finally:
+        _ACTIVE.reset(token)
+
+
+def write_submission(backend, prompts, *, model="", parameters=None, reference_roles=(), boundary="provider_request"):
+    active = _ACTIVE.get()
+    if active is None:
+        return
+    root, scope, call_id = active
+    def update(record):
+        submissions = record.setdefault("submissions", [])
+        submissions.append({"backend": backend, "model": model, "boundary": boundary,
+                            "prompts": prompts, "parameters": parameters or {},
+                            "reference_roles": list(reference_roles),
+                            "at": datetime.now(timezone.utc).isoformat()})
+    _write(root, scope, call_id, update)
+
+
+def listing(data_root, scope):
+    root = _root(data_root)
+    owner = _scope(scope)
+    items = []
+    with _LOCK:
+        for path in (root / "prompt-debug").glob("*.json"):
+            if not _ID.fullmatch(path.stem):
+                continue
+            try:
+                item = json.loads(path.read_text(encoding="utf-8"))
+                if item.get("scope") != owner:
+                    continue
+                posts = item.get("submissions", [])
+                items.append({"id": item["id"], "invocation_id": item.get("invocation_id"),
+                              "captured_at": item.get("captured_at"), "operation": item.get("operation"),
+                              "backend": posts[-1].get("backend", "") if posts else "assembled",
+                              "submissions": len(posts)})
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+    items.sort(key=lambda item: item.get("captured_at") or "", reverse=True)
+    return {**settings(data_root, scope), "items": items}
+
+
+def clear(data_root, scope):
+    root = _root(data_root) / "prompt-debug"
+    owner = _scope(scope)
+    removed = 0
+    with _LOCK:
+        for path in root.glob("*.json"):
+            try:
+                item = json.loads(path.read_text(encoding="utf-8"))
+                if item.get("scope") == owner:
+                    path.unlink()
+                    removed += 1
+            except (OSError, ValueError, TypeError):
+                continue
+    return {"removed": removed}
+
+
+def detail(data_root, scope, identifier):
+    if not isinstance(identifier, str) or not _ID.fullmatch(identifier):
+        raise ValueError("image_capture_missing")
+    try:
+        item = json.loads((_root(data_root) / "prompt-debug" / (identifier + ".json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError("image_capture_missing") from None
+    if item.get("scope") != _scope(scope):
+        raise ValueError("image_capture_missing")
+    return item

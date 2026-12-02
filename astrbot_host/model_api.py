@@ -567,6 +567,10 @@ class ModelWebAPI:
             (PREFIX + "/image", self.image, ["GET"], "Read native image actions"),
             (PREFIX + "/image/save", self.image_save, ["POST"], "Save native image switches"),
             (PREFIX + "/image/test", self.image_test, ["POST"], "Check native image registration"),
+            (PREFIX + "/image/prompts", self.image_prompt_captures, ["GET"], "Read current-role image prompt captures"),
+            (PREFIX + "/image/prompts/settings", self.image_prompt_capture_settings, ["POST"], "Toggle current-role prompt capture"),
+            (PREFIX + "/image/prompts/detail", self.image_prompt_capture_detail, ["POST"], "Read one current-role prompt capture"),
+            (PREFIX + "/image/prompts/clear", self.image_prompt_capture_clear, ["POST"], "Clear current-role prompt captures"),
             (PREFIX + "/image/output", self.image_output, ["GET"], "Read the executing V2 image backend configuration"),
             (PREFIX + "/image/output/save", self.image_output_save, ["POST"], "Save the executing V2 image backend configuration"),
             (PREFIX + "/image/output/test", self.image_output_test, ["POST"], "Test one saved image API endpoint"),
@@ -2484,6 +2488,70 @@ class ModelWebAPI:
             return self._response(Outcome.failed(error.code, str(error)))
         except Exception:
             return self._response(Outcome.failed("model_image_output_failed", "image backend settings could not be read"))
+
+    def _image_capture_root(self):
+        api = self._image_extension_api()
+        directory = getattr(api, "data_dir", None)
+        if directory is None:
+            raise TaskError("model_image_output_unavailable", "the image capture store is unavailable")
+        return Path(directory)
+
+    @staticmethod
+    def _image_capture_scope(session):
+        from companion_v2.execution.models import encode
+        from .native_extensions.image_native.adapter import scope_key
+        return scope_key(json.loads(encode(session.profile.target)))
+
+    async def image_prompt_captures(self):
+        try:
+            from .native_extensions.image_prompt_capture import listing
+            payload = await self._run_authorized_read(
+                lambda session, *_: listing(self._image_capture_root(), self._image_capture_scope(session)))
+            return self._response(Outcome.success(payload))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, TypeError):
+            return self._response(Outcome.failed("image_prompt_capture_unavailable", "prompt captures could not be read"))
+
+    async def image_prompt_capture_settings(self):
+        try:
+            data = _document(await request.body(), {"enabled"}, limit=4096)
+            if type(data["enabled"]) is not bool:
+                raise ValueError("invalid setting")
+            from .native_extensions.image_prompt_capture import settings
+            async with self.controller._control_lock:
+                session, *_ = self._authorized()
+                result = settings(self._image_capture_root(), self._image_capture_scope(session), data["enabled"])
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, TypeError, KeyError):
+            return self._response(Outcome.failed("image_prompt_capture_invalid", "prompt capture setting was not saved"))
+
+    async def image_prompt_capture_clear(self):
+        try:
+            _document(await request.body(), set(), limit=1024)
+            from .native_extensions.image_prompt_capture import clear
+            async with self.controller._control_lock:
+                session, *_ = self._authorized()
+                result = clear(self._image_capture_root(), self._image_capture_scope(session))
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, TypeError):
+            return self._response(Outcome.failed("image_prompt_capture_clear_failed", "prompt captures could not be cleared"))
+
+    async def image_prompt_capture_detail(self):
+        try:
+            data = _document(await request.body(), {"id"}, limit=4096)
+            from .native_extensions.image_prompt_capture import detail
+            payload = await self._run_authorized_read(
+                lambda session, *_: detail(self._image_capture_root(), self._image_capture_scope(session), data["id"]))
+            return self._response(Outcome.success(payload))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, TypeError, KeyError):
+            return self._response(Outcome.failed("image_prompt_capture_missing", "prompt capture is unavailable in this role"))
 
     async def image_output_reconnect(self):
         try:

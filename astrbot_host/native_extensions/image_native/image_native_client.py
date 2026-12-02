@@ -96,6 +96,17 @@ class NativeClient:
         return fill_workflow(plan["workflow"], plan["mapping"], values)
 
     async def submit_comfy(self, workflow: dict, output_node: str) -> str:
+        from ..image_prompt_capture import write_submission
+        texts = {}
+        for node_id, node in workflow.items():
+            inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
+            for key, value in inputs.items():
+                lowered = str(key).lower()
+                if (isinstance(value, str) and value and any(term in lowered for term in ("text", "prompt", "string"))
+                        and not any(term in lowered for term in ("image", "mask", "file"))):
+                    texts.setdefault(str(node_id), {})[str(key)] = value
+        texts = {node: fields for node, fields in texts.items() if fields}
+        write_submission("comfyui", {"workflow_text_inputs": texts}, boundary="prompt_workflow")
         result = await self.request("POST", "/prompt", json={"client_id": self.comfy.client_id, "prompt": workflow})
         task_id = result.get("prompt_id") if isinstance(result, dict) else None
         if not isinstance(task_id, str) or not 1 <= len(task_id) <= 256:
@@ -138,6 +149,11 @@ class NativeClient:
                                inpainting_mask_invert=0, mask_blur=0, inpaint_full_res=False)
         else:
             payload.pop("denoising_strength", None)
+        from ..image_prompt_capture import write_submission
+        write_submission("sd_webui", {"prompt": payload["prompt"], "negative_prompt": payload["negative_prompt"]},
+                         parameters={key: payload[key] for key in
+                                     ("width", "height", "steps", "cfg_scale", "seed", "sampler_name") if key in payload},
+                         boundary="json_request_body")
         value = await self.request("POST", "/sdapi/v1/" + ("img2img" if plan["operation"] in {"edit", "mask_edit"} else "txt2img"),
                                    json=payload, limit=96 * 1024 * 1024,
                                    timeout=aiohttp.ClientTimeout(total=int(self.config.get("timeout_seconds", 300))))

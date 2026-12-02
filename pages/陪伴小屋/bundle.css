@@ -9112,6 +9112,12 @@ body.reduce-motion [role="button"].is-refreshing svg{
 .output-work-text{line-height:1.9;overflow-wrap:anywhere}
 .output-work-text section+section{border-top:1px solid var(--t-line);margin-top:1.2em;padding-top:1em}
 .output-work-text p{white-space:pre-wrap;margin:0}
+.output-capture-list{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.output-capture-list [aria-pressed=true]{outline:2px solid var(--t-accent);outline-offset:1px}
+.output-capture-section{margin-top:12px;min-width:0}
+.output-capture-section summary{cursor:pointer;font-weight:600;padding:8px 0}
+.output-capture-section textarea{box-sizing:border-box;width:100%;min-height:180px;max-height:65vh;resize:vertical;white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--font-mono,monospace);font-size:13px;line-height:1.55;color:var(--t-text);background:var(--t-surface);border:1px solid var(--t-line);border-radius:8px;padding:12px}
+.output-prompt-capture .output-native-actions{flex-wrap:wrap;overflow-wrap:anywhere}
 @media(max-width:620px){.output-works [data-output-works-list]{grid-template-columns:minmax(0,1fr)}}
 
 /* decision-page.css */
