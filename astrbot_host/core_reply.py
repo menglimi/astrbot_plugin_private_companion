@@ -274,6 +274,7 @@ def prepare_core_reply_event(
     media_submit: Callable | None = None,
     owner: Any = None,
     application: Any = None,
+    astrbot_context: Any = None,
     assert_connection_current: Callable[[], Any] | None = None,
     wait_connection_changed: Callable[[], Awaitable[Any]] | None = None,
 ) -> None:
@@ -351,6 +352,14 @@ def prepare_core_reply_event(
                 message = strip_internal_expression_message(message)
                 if message is None:
                     return None
+                from .core_reply_image_review_gate import enforce_group_image_review_gate
+                gate_outcome = await enforce_group_image_review_gate(
+                    event, message, source="external_tool_send"
+                )
+                if gate_outcome.blocked_count > 0:
+                    if gate_outcome.message is None:
+                        return None
+                    message = gate_outcome.message
                 send_result = await state["_original_send"](message, *args, **kwargs)
                 if send_result is not False:
                     try:
@@ -426,6 +435,15 @@ def prepare_core_reply_event(
                 # notification and no behavior record for a body that never leaves.
                 if should_drop_core_reply_duplicate(event, part):
                     continue
+                from .core_reply_image_review_gate import enforce_group_image_review_gate
+                gate_outcome = await enforce_group_image_review_gate(
+                    event, part, source="core_reply_final"
+                )
+                if gate_outcome.blocked_count > 0:
+                    if gate_outcome.message is None:
+                        release_pending_voice_claim(event)
+                        continue
+                    part = gate_outcome.message
                 current_has_record = any(isinstance(component, Record) for component in getattr(part, "chain", ()))
                 await _pace_qq_send(current_has_record=current_has_record)
                 try:
@@ -568,6 +586,31 @@ def prepare_core_reply_event(
             # AstrBot skips result decorators for an active stream with no chain.
             # Its own streaming result therefore activates the send check here.
             if not state.get("delivery_guard_active") and not is_core_reply_stream(event):
+                ext_args = list(args)
+                ext_kwargs = dict(kwargs)
+                ext_stream = ext_args[0] if ext_args else ext_kwargs.get("generator")
+                if ext_stream is not None and hasattr(ext_stream, "__aiter__"):
+                    async def _gated_external_stream():
+                        from .core_reply_image_review_gate import (
+                            chain_has_potential_group_review_media,
+                            enforce_group_image_review_gate,
+                        )
+                        async for chunk in ext_stream:
+                            chunk_chain = getattr(chunk, "chain", None)
+                            if chain_has_potential_group_review_media(chunk_chain):
+                                gate_outcome = await enforce_group_image_review_gate(
+                                    event, chunk, source="external_tool_stream"
+                                )
+                                if gate_outcome.blocked_count > 0:
+                                    if gate_outcome.message is None:
+                                        continue
+                                    chunk = gate_outcome.message
+                            yield chunk
+                    if ext_args:
+                        ext_args[0] = _gated_external_stream()
+                    else:
+                        ext_kwargs["generator"] = _gated_external_stream()
+                    return await state["_original_send_streaming"](*ext_args, **ext_kwargs)
                 return await state["_original_send_streaming"](*args, **kwargs)
             if state.get("silent_suppressed") or state.get("group_participation", {}).get("mode") == "skip":
                 notify_delivery("finished")
@@ -612,8 +655,21 @@ def prepare_core_reply_event(
 
             if stream is not None and hasattr(stream, "__aiter__"):
                 async def observed_stream():
+                    from .core_reply_image_review_gate import (
+                        chain_has_potential_group_review_media,
+                        enforce_group_image_review_gate,
+                    )
                     async for chunk in stream:
                         assert_core_reply_connection(event)
+                        chunk_chain = getattr(chunk, "chain", None)
+                        if chain_has_potential_group_review_media(chunk_chain):
+                            gate_outcome = await enforce_group_image_review_gate(
+                                event, chunk, source="core_reply_stream"
+                            )
+                            if gate_outcome.blocked_count > 0:
+                                if gate_outcome.message is None:
+                                    continue
+                                chunk = gate_outcome.message
                         if not accounted_by_parts and is_core_sendable_message(chunk):
                             start_stream()
                         chunks.append(_plain_text(chunk))
@@ -684,6 +740,7 @@ def prepare_core_reply_event(
         media_submit=media_submit,
         owner=owner,
         application=application,
+        astrbot_context=astrbot_context,
         assert_connection_current=assert_connection_current,
         wait_connection_changed=wait_connection_changed,
         delivery_guard_active=False,
@@ -737,6 +794,7 @@ def adopt_core_reply_event(
     prepare_send: PrepareSend | None = None,
     media_submit: Callable | None = None,
     application: Any = None,
+    astrbot_context: Any = None,
     assert_connection_current: Callable[[], Any] | None = None,
     wait_connection_changed: Callable[[], Awaitable[Any]] | None = None,
 ) -> bool:
@@ -773,6 +831,11 @@ def adopt_core_reply_event(
     state.update(
         prepared=prepared,
         owner=owner,
+        **(
+            {"astrbot_context": astrbot_context}
+            if astrbot_context is not None
+            else {}
+        ),
         authorize=authorize,
         _require_authorization_result=_require_authorization_result,
         on_denied=on_denied,

@@ -59,6 +59,20 @@ class _CurrentReplyContext:
             await author_core_voice_message(tool._event, message_chain)
             from .core_reply_voice import capture_core_voice_message
             message_chain = capture_core_voice_message(tool._event, message_chain)
+        from .core_reply_image_review_gate import enforce_group_image_review_gate
+        gate_outcome = await enforce_group_image_review_gate(
+            tool._event,
+            message_chain,
+            source="send_message_to_user",
+            sender_context=self._original,
+        )
+        if gate_outcome.blocked_count > 0:
+            if gate_outcome.message is None:
+                raise TaskError(
+                    "group_image_review_blocked",
+                    gate_outcome.notice or "群聊图片安全审核未通过，已拦截该图片发送。",
+                )
+            message_chain = gate_outcome.message
         voice_source = message_chain.get_plain_text()
         message_chain = present_core_reply_message(tool._event, message_chain)
         if message_chain is None:
