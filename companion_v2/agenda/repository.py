@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import json
 import sqlite3
 
-from companion_v2.storage.runtime import StorageRuntime
+from companion_v2.storage.runtime import StorageRuntime, table_exists
 
 from .models import (AgendaError, AgendaTarget, Memo, Reminder, Schedule, encode, fingerprint,
                      open_item_expiry, restore_identity, stamp)
@@ -185,6 +185,13 @@ class AgendaRepository:
                 """UPDATE agenda_occurrences SET state = 'cancelled', revision = revision + 1, updated_at = ?
                    WHERE reminder_id = ? AND state != 'cancelled'""", (stamp(now), reminder.reminder_id),
             )
+            if table_exists(self.runtime, "agenda_reminder_followups"):
+                connection.execute(
+                    """UPDATE agenda_reminder_followups
+                       SET state = 'cancelled_by_user', next_followup_at = NULL, updated_at = ?
+                       WHERE reminder_id = ? AND state IN ('pending_initial', 'active')""",
+                    (stamp(now), reminder.reminder_id),
+                )
             if reminder.state == "active":
                 self.schedule(reminder, sequence=reminder.sequence, now=now)
 

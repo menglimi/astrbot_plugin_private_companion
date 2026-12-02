@@ -323,6 +323,10 @@
     ["主动检视", "素材与主动检视", "外部素材", "主动素材池"],
     ["事实治理", "事实更正", "钉选事实", "遗忘事实"],
     ["系统提示词", "提示词预览", "核心回复策略", "上下文预算", "reply_policy", "proactive_judge"],
+    ["自然人格开口提醒", "自然提醒", "主动提醒", "人格提醒", "提醒自然开口", "reminder_persona_voice_enabled"],
+    ["未回复温和追催", "提醒追催", "未回复追催", "温和追催", "reminder_followup_enabled"],
+    ["追催间隔", "提醒追催间隔", "reminder_followup_interval_minutes"],
+    ["最多追催次数", "追催次数", "提醒追催次数", "reminder_followup_max_count"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */

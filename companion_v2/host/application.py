@@ -567,6 +567,16 @@ class CompanionApplication:
                                                     context, at)["settings"],
                                                 notify=self.notify)
         self.proactive.schedule = self.contact_schedule
+        from companion_v2.proactive.reminder_events import ReminderVoiceEvents
+        def _on_reminder_voice_pending():
+            self.contact_schedule.mark_urgent_reminder()
+            self.notify()
+        self.reminder_events = ReminderVoiceEvents(
+            self.proactive, self.agenda, self.agenda_background,
+            on_pending=_on_reminder_voice_pending,
+        )
+        self.agenda_background.reminder_voice = self.reminder_events
+        self.contact_schedule.reminder_events = self.reminder_events
         self.role_reader.attach(self.gateway, self.role_reading, require_running=self.require_running,
                                 waiting=self.background_waiting, calendar=self.calendar)
         self.journal_triggers = JournalTriggers(self.journal_writer, self.journal_material_collector,
@@ -588,7 +598,8 @@ class CompanionApplication:
                                    growth=self.role_growth_context.reader, timeline=self.role_timeline, calendar=self.calendar,
                                    relationships=self.relationship_memories, weather_port=weather_port,
                                    role_state=self.role_state, authoring=self.authoring,
-                                   web_search_factory=search_port_factory)
+                                   web_search_factory=search_port_factory,
+                                   configuration=self.configuration)
         self.messages.reply_settings = self.reply_settings
         self.messages.perception_settings = self.perception_settings
         self.acquaintance_settings = AcquaintanceSettings(self.configuration)
@@ -808,6 +819,7 @@ class CompanionApplication:
         if context.scope.kind is ScopeKind.GROUP:
             self.notify()
             return batch_id
+        self.reminder_events.cancel_on_user_reply(context.scope, at=event.received_at)
         # Schedule persistence is optional for reply admission and can wait until
         # the intake transaction has committed.
         self.memory_schedule.schedule_configuration(context, role_instruction)
@@ -1406,7 +1418,7 @@ class CompanionApplication:
                         bool(value) for name, value in maintenance.results.items()
                         if name.startswith(self.BACKGROUND_UNIT_PREFIX))
                     await asyncio.sleep(0)
-                    if loop.time() >= next_contact_schedule_check:
+                    if loop.time() >= next_contact_schedule_check or self.contact_schedule.consume_urgent_reminder():
                         await self.contact_schedule.advance_async()
                         next_contact_schedule_check = loop.time() + self.CONTACT_SCHEDULE_INTERVAL_SECONDS
                     await asyncio.sleep(0)

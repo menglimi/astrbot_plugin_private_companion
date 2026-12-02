@@ -497,8 +497,8 @@ test('the settings search catalogue exposes field metadata without reading confi
   const {window} = harness(['proactive.contact', 'knowledge']);
   const entries = plain(window.CompanionConfigEditors.searchEntries());
   const contact = entries.filter(item => item.group === 'proactive.contact');
-  assert.equal(contact.length, 173);
-  assert.equal(new Set(contact.map(item => item.field)).size, 173);
+  assert.equal(contact.length, 177);
+  assert.equal(new Set(contact.map(item => item.field)).size, 177);
   assert.ok(contact.some(item => item.field === 'morning_chain_enabled'
     && item.sectionTitle === '起床与晨间确认'));
   assert.ok(contact.some(item => item.field === 'balance_awareness_enabled'
@@ -1979,7 +1979,8 @@ const CONTACT_KINDS = {
     "meal_checkin_enabled", "news.enabled", "news_daily_hot_read_enabled", "news_share_enabled",
     "morning_chain_enabled", "morning_nudge_enabled", "morning_role_greeting_enabled",
     "official_weather_alert_enabled", "play.enabled", "poke_action_enabled",
-    "proactive_hour_activity_enabled", "quiet_enabled", "reminder.enabled", "repair.enabled",
+    "proactive_hour_activity_enabled", "quiet_enabled", "reminder.enabled",
+    "reminder_followup_enabled", "reminder_persona_voice_enabled", "repair.enabled",
     "routine_learning_enabled",
     "screen.enabled", "screen_glance_enabled", "screen_glance_followup_enabled",
     "screen_glance_goodnight_enabled", "voice_action_enabled", "weather_change_enabled",
@@ -2001,7 +2002,9 @@ const CONTACT_KINDS = {
     "proactive_burst_max_messages", "proactive_closing_contacts_threshold",
     "proactive_closing_grace_minutes", "proactive_intensity_body_chars",
     "proactive_persona_judge_cache_minutes",
-    "proactive_persona_judge_threshold", "proactive_share_probability", "screen_glance_cooldown_minutes",
+    "proactive_persona_judge_threshold", "proactive_share_probability",
+    "reminder_followup_interval_minutes", "reminder_followup_max_count",
+    "screen_glance_cooldown_minutes",
     "screen_glance_daily_limit", "screen_glance_followup_after_minutes",
     "screen_glance_followup_cooldown_minutes", "screen_glance_goodnight_delay_minutes",
     "routine_window_days", "unanswered_pause_after", "unanswered_slowdown_start",
@@ -2044,6 +2047,7 @@ const CONTACT_DEFAULTS = {
   wake_morning_start: '05:00', wake_morning_end: '11:30', morning_wake_confidence_floor: 0.25,
   dedup_policies: 'semantic,content_fingerprint,life_event,event_revision',
   contact_followup_after_minutes: 45, contact_followup_cooldown_minutes: 180,
+  reminder_followup_interval_minutes: 10, reminder_followup_max_count: 2,
   news_source_kind: 'host', news_hot_sources: 'weibo,hackernews', official_alert_min_severity: '',
   proactive_intensity_preset: 'off', balance_currency_label: '元',
   proactive_hour_activity_curve: '0.22,0.16,0.12,0.10,0.10,0.14,0.28,0.50,0.66,0.72,0.78,0.92,'
@@ -2052,6 +2056,8 @@ const CONTACT_DEFAULTS = {
 const CONTACT_BOUNDS = {
   contact_followup_after_minutes: [10, 1440],
   contact_followup_cooldown_minutes: [30, 2880],
+  reminder_followup_interval_minutes: [3, 120],
+  reminder_followup_max_count: [1, 5],
   morning_nudge_delay_minutes: [10, 90], morning_nudge_max_attempts: [0, 2],
   routine_window_days: [14, 180], wake_contact_window_minutes: [15, 240],
   wake_contact_min_confidence: [40, 100], wake_contact_max_daily: [0, 3],
@@ -2192,15 +2198,15 @@ test('a legacy pending revision conflict restores its draft without replaying th
   await drains();
 });
 
-test('the contact section renders all 173 editable fields exactly once', async () => {
+test('the contact section renders all 177 editable fields exactly once', async () => {
   const harnessed = await contactLoaded();
   const painted = harnessed.painted['proactive.contact'];
   assert.ok(painted, '主动联系偏好必须画进自己的挂载点');
   const container = harnessed.editors.state.instances[0].state.container;
   const rendered = plain(container.groups.flatMap(group => group.fields));
   const expected = plain(Object.keys(CONTACT_FIELDS));
-  assert.equal(rendered.length, 173, '173 个可编辑字段一个都不能少');
-  assert.equal(new Set(rendered).size, 173, '同一个字段不能出现在两段里');
+  assert.equal(rendered.length, 177, '177 个可编辑字段一个都不能少');
+  assert.equal(new Set(rendered).size, 177, '同一个字段不能出现在两段里');
   assert.deepEqual(rendered.slice().sort(), expected.slice().sort());
   assert.deepEqual(plain(container.order).slice().sort(), expected.slice().sort());
   /* 24 段全部画出来，段落 id 是测试能定位依赖说明的锚点。 */

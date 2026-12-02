@@ -634,6 +634,8 @@ const CONTACT_FIELDS = {
     "official_weather_alert_enabled", "planning_history_material_limit", "poke_action_cooldown_minutes",
     "poke_action_daily_limit", "poke_action_enabled", "proactive_persona_judge_cache_minutes",
     "proactive_persona_judge_threshold",
+    "reminder_followup_enabled", "reminder_followup_interval_minutes",
+    "reminder_followup_max_count", "reminder_persona_voice_enabled",
     "screen_glance_cooldown_minutes", "screen_glance_daily_limit", "screen_glance_enabled",
     "screen_glance_followup_after_minutes", "screen_glance_followup_cooldown_minutes",
     "screen_glance_followup_enabled", "screen_glance_goodnight_delay_minutes",
@@ -662,7 +664,7 @@ test('设置视图渲染出的字段清单与本页写出口完全一致', async
     assert.deepEqual(names.slice().sort(), expected.slice(),
       view + ' 的字段清单变了。加字段要连这份清单一起改；少字段说明有控件没接上。');
   }
-  assert.equal(seen.size, 137, '设置视图合起来必须是 137 个 data-field 绑定');
+  assert.equal(seen.size, 141, '设置视图合起来必须是 141 个 data-field 绑定');
   /* 强度档位共用一个字段，走 data-tier 而不是 data-field：
      只数 data-field 会把它整个漏掉。三个问候锚点同理（它们不是控件，是环上的热点）。 */
   h.element.dispatch('click', {target: {closest: sel => sel === '[data-view]' ? {dataset: {view: 'dial'}} : null}});

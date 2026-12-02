@@ -417,9 +417,16 @@ class CoreReplyToolSession:
                         action=action_name, observed_at=now,
                     ).is_success
                 )
+                from companion_v2.proactive.configuration import read_reminder_voice_settings
+                voice_enabled = read_reminder_voice_settings(
+                    getattr(app, "configuration", None), context, now,
+                )["reminder_persona_voice_enabled"]
                 offered.extend(
                     _OfferedTool(spec, "agenda")
-                    for spec in consolidated_agenda_specs(authorized_agenda)
+                    for spec in consolidated_agenda_specs(
+                        authorized_agenda,
+                        reminder_persona_voice_enabled=voice_enabled,
+                    )
                 )
             phone = getattr(app, "phone_actions", None)
             if phone is not None and phone.available(context):

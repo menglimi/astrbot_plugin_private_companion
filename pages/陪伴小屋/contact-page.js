@@ -2146,6 +2146,8 @@ window.CompanionContactPage = (() => {
     const followupOn = screenOn && value("screen_glance_followup_enabled") === true;
     const voiceOn = value("voice_action_enabled") === true;
     const pokeOn = value("poke_action_enabled") === true;
+    const reminderVoiceOn = value("reminder_persona_voice_enabled") === true;
+    const reminderFollowupOn = reminderVoiceOn && value("reminder_followup_enabled") === true;
     const judgeOn = value("enable_llm_proactive_persona_judge") === true;
     const balanceOn = value("balance_awareness_enabled") === true;
 
@@ -2235,6 +2237,12 @@ window.CompanionContactPage = (() => {
           srcNumber("appointment_lag_minutes", "约定延后量", "分钟", 0, 180, ""),
           srcNumber("appointment_pre_silence_minutes", "约定前静默", "分钟", 0, 240, "约定前先安静一段，避免连着说两遍。", {span:true}),
         ]},
+        {master:srcToggle("reminder_persona_voice_enabled", "自然人格开口提醒（默认关闭）", "开启后，私聊到期提醒会按角色人格自然开口，进入对话上下文与记忆，并由现有语音策略决定文字或语音。", {master:true}),
+          active:reminderVoiceOn, fields:[
+            srcToggle("reminder_followup_enabled", "未回复温和追催（默认关闭）", "提醒发出后若对方尚未回复，按间隔温和追催；对方回复任意消息立即取消。", {span:true}),
+            srcNumber("reminder_followup_interval_minutes", "追催间隔", "分钟", 3, 120, "未收到回复后等待多久发出下一次追催（3–120 分钟）。", {muted:!reminderFollowupOn}),
+            srcNumber("reminder_followup_max_count", "最多追催次数", "次", 1, 5, "单次提醒最多追催几次（1–5 次）；达到上限或对方回复即停止。", {muted:!reminderFollowupOn}),
+          ]},
         {title:"生成方式与历史上下文", active:true, fields:[
           srcSelect("generation_mode", "生成方式", [["single","一次调用"],["two_stage","先规划再写作"]],
             "两阶段先规划，决定发送后再写作；规划模型可在模型路由中单独设置。实际费用见运行统计。", {span:true}),

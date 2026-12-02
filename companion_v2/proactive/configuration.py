@@ -281,7 +281,10 @@ def configuration_fields():
                 "wake_morning_end": "11:30",
                 # Appointment execution (T39) and the post-draft persona judge (T41).
                 "enable_llm_proactive_persona_judge": False,
-                "proactive_persona_judge_exempt_purposes": ""}
+                "proactive_persona_judge_exempt_purposes": "",
+                # Natural persona-voiced reminders and bounded unreplied follow-ups (both default off).
+                "reminder_persona_voice_enabled": False,
+                "reminder_followup_enabled": False}
     defaults.update(PROMPT_DEFAULTS)
     for purpose in PURPOSES:
         defaults.update({purpose + ".enabled": True, purpose + ".weight": 1.0, purpose + ".pause_until": ""})
@@ -349,6 +352,8 @@ def configuration_fields():
             ("appointment_lead_minutes", 30, 0, 240),
             ("appointment_lag_minutes", 0, 0, 180),
             ("appointment_pre_silence_minutes", 20, 0, 240),
+            ("reminder_followup_interval_minutes", 10, 3, 120),
+            ("reminder_followup_max_count", 2, 1, 5),
             ("proactive_persona_judge_threshold", 62, 0, 100),
             ("proactive_persona_judge_cache_minutes", 180, 0, 720),
             # T43 morning chain: one wake-up confirmation at most, bounded window.
@@ -394,6 +399,46 @@ def with_contact_fields(registry):
 def target_for(context):
     return ConfigTarget(context.scope.installation_id, ConfigLayer.WINDOW, context.role_binding.role,
                         context.scope, subject=context.actor.subject)
+
+
+REMINDER_VOICE_DEFAULTS = MappingProxyType({
+    "reminder_persona_voice_enabled": False,
+    "reminder_followup_enabled": False,
+    "reminder_followup_interval_minutes": 10,
+    "reminder_followup_max_count": 2,
+})
+
+
+def read_reminder_voice_settings(configuration, context, observed_at):
+    """Read effective reminder persona-voice and follow-up settings for a private window.
+
+    Returns default-OFF values whenever configuration is absent, scope is not a
+    resolved private window, or the proactive contact group is unavailable.
+    """
+    defaults = dict(REMINDER_VOICE_DEFAULTS)
+    if (configuration is None or context is None
+            or context.scope.kind is not ScopeKind.PRIVATE or not context.scope.is_resolved):
+        return defaults
+    try:
+        snapshot = configuration.read(
+            context.actor, target=target_for(context), group_id=GROUP,
+            observed_at=normalize_utc(observed_at, field="reminder voice settings time"),
+        )
+        if snapshot.failure is not None:
+            return defaults
+        values = snapshot.unwrap().values
+        persona_enabled = bool(values.get(GROUP + ".reminder_persona_voice_enabled", False))
+        followup_enabled = persona_enabled and bool(values.get(GROUP + ".reminder_followup_enabled", False))
+        interval = values.get(GROUP + ".reminder_followup_interval_minutes", 10)
+        max_count = values.get(GROUP + ".reminder_followup_max_count", 2)
+        return {
+            "reminder_persona_voice_enabled": persona_enabled,
+            "reminder_followup_enabled": followup_enabled,
+            "reminder_followup_interval_minutes": interval if type(interval) is int and 3 <= interval <= 120 else 10,
+            "reminder_followup_max_count": max_count if type(max_count) is int and 1 <= max_count <= 5 else 2,
+        }
+    except (ConfigurationError, KeyError, TypeError, ValueError, AttributeError):
+        return defaults
 
 
 class ContactConfigurationOwner(SparseConfigurationOwner):
