@@ -20,6 +20,11 @@ class RoleLifeCoordinator:
         self._generation = None
         self._closed = False
 
+    def active_private_routines(self):
+        """One entry per current binding, including bindings reached via aliases."""
+        return {routine for routine in self.routines.values()
+                if routine.instruction is not None and not routine._retired and not routine._closed}
+
     def for_context(self, context):
         if context.scope.kind is not ScopeKind.PRIVATE:
             raise TaskError("life_scope_invalid", "private routines require a private context")

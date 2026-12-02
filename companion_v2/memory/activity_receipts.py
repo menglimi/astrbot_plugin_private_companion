@@ -77,7 +77,10 @@ class RoleReceiptReader:
             sources.append(activity.work.source)
         label = excerpt(activity.description or "生活活动", 220)
         statements = [f"角色活动执行端在 {stamp(activity.updated_at)} 记录了完成回执：{label}。"]
-        if activity.checkpoint:
+        if activity.work is not None and activity.work.kind == "video_watch":
+            if activity.subjective_reflection:
+                statements.append("观看后的主观感想（不作为用户事实）：" + excerpt(activity.subjective_reflection))
+        elif activity.checkpoint:
             statements.append("执行记录的进度说明：" + excerpt(activity.checkpoint))
         reading = activity.reading
         label_id = activity.activity_id if len(activity.activity_id) <= 509 else digest(activity.activity_id)

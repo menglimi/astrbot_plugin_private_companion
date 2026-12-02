@@ -241,6 +241,8 @@ class UnifiedCompanionExtensionAPI:
 
     def __init__(self, controller, *, claim=False):
         self.controller = controller
+        from .external_activity import ExternalActivityHost
+        self._external_activity = ExternalActivityHost(controller)
         self._memory_page = MemoryPageAPI(controller)
         from .mobile_together import MobileTogetherBridge
         self._mobile_together = MobileTogetherBridge(controller)
@@ -261,6 +263,9 @@ class UnifiedCompanionExtensionAPI:
             owner=self.controller,
             claim=claim,
         )
+
+    async def react(self, watch_notes, video_meta, *, unified_msg_origin=None):
+        return await self._external_activity.react(watch_notes, video_meta, unified_msg_origin=unified_msg_origin)
 
     def register_memory_provider(self, provider_id, *, plugin, read=None, write=None, summary=None,
                                  display_name="", priority=0, handles_model_memory=False,

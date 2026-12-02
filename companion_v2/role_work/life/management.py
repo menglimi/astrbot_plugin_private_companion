@@ -94,7 +94,7 @@ class RoleLifeManagement:
                 "quality_range": [a.sleep.quality_min, a.sleep.quality_max],
                 "wake_until": a.sleep.wake_until.isoformat() if a.sleep.wake_until else None,
                 "oversleep_minutes": a.sleep.oversleep_minutes} if a.sleep else None),
-            "reflection": a.reading.reflection if a.reading and unavailable is None else None,
+            "reflection": a.subjective_reflection if unavailable is None else None,
             "unavailable_reason": unavailable, "task": task,
             "view_token": self.token(operator, access, a.activity_id, a.revision)}
 

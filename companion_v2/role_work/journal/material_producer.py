@@ -71,6 +71,8 @@ class RoleActivityJournalMaterialProducer:
                 extent = ("本次提供的原文" if receipt.covers_source else
                           f"原文第 {receipt.start_offset + 1} 至 {receipt.end_offset} 个字符的片段")
                 detail = f"已完成一次阅读，实际读过{extent}；只证明该范围已读，不推断整本书读完或已经理解。"
+            elif activity.work is not None and activity.work.kind == "video_watch":
+                detail = activity.description
             if not detail:
                 continue
             kind = (MaterialKind.PLAN if activity.state in
@@ -84,6 +86,15 @@ class RoleActivityJournalMaterialProducer:
                 source=source,
                 activity=VersionRef(activity.activity_id, activity.revision),
             ))
+            if activity.work is not None and activity.work.kind == "video_watch" and activity.subjective_reflection:
+                materials.append(JournalMaterial(
+                    material_id="role-watch-reflection-" + digest([activity.activity_id, activity.revision]),
+                    kind=MaterialKind.REFLECTION,
+                    text="观看后的主观感想（不是视频事实或用户经历）：" + activity.subjective_reflection,
+                    origin="role-activity-" + digest(activity.activity_id),
+                    local_date=local_date,
+                    activity=VersionRef(activity.activity_id, activity.revision),
+                ))
         next_cursor = records[-1].activity_id if len(records) == limit else None
         return JournalMaterialPage(tuple(materials), next_cursor)
 

@@ -54,6 +54,21 @@ async def terminate(self):
 
 完整字段、回调返回值、选择优先级和失败语义见[外部记忆 Provider 接口](external-memory-provider.md)。
 
+## 实验接口：记录 B 站分 P 观看
+
+`await extension_api.react(watch_notes, video_meta)` 由 B 站扩展在看完整个分 P 后调用。观看笔记上限为 65,536 个字符，标题合并空白后最多保留 200 个字符，缺失时使用 BV 号。这个接口仍在试用，暂不在版本兼容承诺范围内。
+
+`watch_notes` 是第三方视频的客观观看笔记。`video_meta` 包含 BV 号 `bvid`、从 1 开始的分 P 号 `page`、标题 `title`、作者 `uploader` 和 `uploader_mid`、以秒计的 `duration`、标签列表 `tags`、视频页 `url` 和来源 `source`（`browse` 或 `chat`）。
+
+```python
+reply = await api.react(watch_notes, video_meta, unified_msg_origin=event.unified_msg_origin)
+# {"reaction": "我想把最后那段雨声留给下个晴天。", "like": True, "favorite": True, "follow": False}
+```
+
+陪伴插件用当前角色的档案写第一人称感想，三个布尔值分别表示她是否想点赞、收藏和关注作者。B 站扩展负责执行。角色生活必须开启并已授权。每个角色按 BV 号和分 P 号记录一次已完成的 `video_watch`，重复上报返回原感想和决定。在原窗口重复上报会用相同记忆 ID 再次推送，可补写上次未送达的感想。角色感想作为自己的生活事件经 `persona_life` 推送给已接入的记忆插件。
+
+聊天观看（`source="chat"`）必须用关键字参数 `unified_msg_origin` 传入原始事件的私聊标识；该标识只用于路由，不传给模型。未知窗口、群聊和缺少来源的观看不会进入私聊生活记录。自主浏览（`source="browse"`）仍使用两个位置参数，要求宿主只有一个已绑定的私聊窗口。归属不明确或模型无法给出感想时，调用方可保留客观观看笔记并跳过账号操作。
+
 ## 数据与身份
 
 - 读取请求包含 `context.scope`、`context.role`、`role_binding_revision`、`context.user`、`principal` 与 `audience`。把这些字段作为归属边界使用，不能仅凭昵称、查询文本或单个平台用户 ID 合并数据。
