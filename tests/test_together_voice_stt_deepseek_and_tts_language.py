@@ -330,6 +330,36 @@ class TogetherVoiceSttDeepSeekAndLanguageTests(unittest.IsolatedAsyncioTestCase)
         self.assertIn("在书房忙什么呢", added_pairs[0][1]["content"])
         self.assertEqual(len(recorded_obs), 1)
 
+        # Also verify low-coupling registration onto map_companion via get_all_stars
+        from astrbot_host.native_extensions.together.scene_chat_bridge import (
+            register_map_companion_scene_chat_bridge,
+            unregister_map_companion_scene_chat_bridge,
+        )
+
+        registered = []
+        fake_map_api = NS(register_scene_chat_handler=lambda fn: registered.append(fn))
+        fake_map_star = NS(
+            root_dir_name="astrbot_plugin_map_companion",
+            activated=True,
+            star_cls=NS(api=fake_map_api),
+        )
+        runtime.primary_user_id = "u-42"
+        runtime.context = NS(get_all_stars=lambda: [fake_map_star])
+
+        self.assertTrue(register_map_companion_scene_chat_bridge(runtime, reality_api=fake_reality_api))
+        self.assertEqual(len(registered), 1)
+        hook = registered[0]
+        hook_out = await hook(
+            {"text": "外面雨大吗？"},
+            {"place": {"name": "湖畔小屋"}, "presence": {"room_name": "客厅"}, "weather": {"condition": "阵雨", "temperature_c": 18}},
+        )
+        self.assertEqual(hook_out, {"reply": "刚在窗边听了会儿雨，你也早点休息。"})
+        # When reply_text_override is already supplied, hook returns None to prevent duplicate LLM call
+        self.assertIsNone(await hook({"text": "重复", "reply_text_override": "已生成"}, {}))
+
+        self.assertTrue(unregister_map_companion_scene_chat_bridge(runtime))
+        self.assertIsNone(registered[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -99,9 +99,23 @@ async def handle_unified_scene_chat(
 
     scene_parts: list[str] = []
     if isinstance(scene_snapshot, dict):
-        place_name = _clean(scene_snapshot.get("place_name") or scene_snapshot.get("location_name"), 60)
-        room_name = _clean(scene_snapshot.get("room_name"), 60)
+        place_obj = scene_snapshot.get("place") if isinstance(scene_snapshot.get("place"), dict) else {}
+        presence_obj = scene_snapshot.get("presence") if isinstance(scene_snapshot.get("presence"), dict) else {}
+        world_obj = scene_snapshot.get("world") if isinstance(scene_snapshot.get("world"), dict) else {}
         weather = scene_snapshot.get("weather") if isinstance(scene_snapshot.get("weather"), dict) else {}
+        place_name = _clean(
+            scene_snapshot.get("place_name")
+            or scene_snapshot.get("location_name")
+            or place_obj.get("name")
+            or world_obj.get("name"),
+            60,
+        )
+        room_name = _clean(
+            scene_snapshot.get("room_name")
+            or presence_obj.get("room_name")
+            or presence_obj.get("room_id"),
+            60,
+        )
         w_cond = _clean(weather.get("condition") or weather.get("label"), 40)
         w_temp = weather.get("temperature_c")
         if place_name:
@@ -221,4 +235,122 @@ async def handle_unified_scene_chat(
     }
 
 
-__all__ = ["handle_unified_scene_chat"]
+def _find_map_companion_registrar(context: Any) -> Any | None:
+    """Locate ``map_companion``'s ``register_scene_chat_handler`` without importing it."""
+    if context is None:
+        return None
+    getter = getattr(context, "get_all_stars", None)
+    if not callable(getter):
+        return None
+    try:
+        stars = getter()
+    except Exception:
+        return None
+    for star in stars or ():
+        ident = getattr(star, "root_dir_name", None) or getattr(star, "name", None)
+        if ident != "astrbot_plugin_map_companion":
+            continue
+        if getattr(star, "activated", True) is False:
+            continue
+        plugin_obj = getattr(star, "star_cls", None)
+        if plugin_obj is None:
+            continue
+        for candidate in (
+            getattr(plugin_obj, "api", None),
+            getattr(plugin_obj, "service", None),
+            plugin_obj,
+        ):
+            registrar = getattr(candidate, "register_scene_chat_handler", None)
+            if callable(registrar):
+                return registrar
+    return None
+
+
+def _resolve_default_private_user_id(together_service: Any, payload: dict[str, Any]) -> str:
+    explicit = _clean(payload.get("user_id") or payload.get("target_user_id"), 80)
+    if explicit:
+        return explicit
+    primary = _clean(getattr(together_service, "primary_user_id", ""), 80)
+    if primary:
+        return primary
+    controller = getattr(together_service, "controller", None)
+    cfg = getattr(controller, "config", None) if controller is not None else None
+    if isinstance(cfg, dict):
+        for key in ("primary_user_id", "owner_user_id"):
+            val = _clean(cfg.get(key), 80)
+            if val:
+                return val
+    return ""
+
+
+def register_map_companion_scene_chat_bridge(
+    together_service: Any,
+    *,
+    reality_api: Any = None,
+) -> bool:
+    """Attach the unified private-chat bridge to ``map_companion`` if installed."""
+    context = getattr(together_service, "context", None)
+    registrar = _find_map_companion_registrar(context)
+    if registrar is None:
+        return False
+
+    async def _scene_chat_bridge(
+        payload: dict[str, Any],
+        scene_snapshot: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if not isinstance(payload, dict):
+            return None
+        if str(payload.get("reply_text_override") or "").strip():
+            return None
+        text = str(payload.get("text") or payload.get("message") or "").strip()
+        if not text:
+            return None
+        uid = _resolve_default_private_user_id(together_service, payload)
+        if not uid:
+            return None
+        api = reality_api
+        if api is None:
+            getter = getattr(together_service, "v2_host_api", None)
+            if callable(getter):
+                try:
+                    api = getter()
+                except Exception:
+                    api = None
+        result = await handle_unified_scene_chat(
+            together_service=together_service,
+            user_id=uid,
+            text=text,
+            scene_snapshot=scene_snapshot if isinstance(scene_snapshot, dict) else None,
+            reality_api=api,
+        )
+        if not result or not str(result.get("reply_text") or "").strip():
+            return None
+        return {"reply": str(result["reply_text"]).strip()}
+
+    try:
+        registrar(_scene_chat_bridge)
+        logger.info("[TogetherCompanion] 已向陪伴地图挂载统一私聊室内轻语桥接")
+        return True
+    except Exception as exc:
+        logger.debug("[TogetherCompanion] 挂载陪伴地图室内轻语桥接失败: %s", _clean(exc, 160))
+        return False
+
+
+def unregister_map_companion_scene_chat_bridge(together_service: Any) -> bool:
+    """Best-effort detach of the unified scene-chat hook on runtime shutdown."""
+    context = getattr(together_service, "context", None)
+    registrar = _find_map_companion_registrar(context)
+    if registrar is None:
+        return False
+    try:
+        registrar(None)
+        return True
+    except Exception:
+        return False
+
+
+__all__ = [
+    "handle_unified_scene_chat",
+    "register_map_companion_scene_chat_bridge",
+    "unregister_map_companion_scene_chat_bridge",
+]

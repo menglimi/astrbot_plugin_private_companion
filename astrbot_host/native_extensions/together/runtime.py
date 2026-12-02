@@ -126,6 +126,11 @@ class TogetherRuntime(NativeService, TogetherSettingsMethods, TogetherRoomsMetho
         return deduped
 
     async def terminate(self) -> None:
+        try:
+            from .scene_chat_bridge import unregister_map_companion_scene_chat_bridge
+            unregister_map_companion_scene_chat_bridge(self)
+        except Exception:
+            pass
         native = self._native_provider
         self._native_provider = None
         if native is not None:
@@ -158,3 +163,8 @@ class TogetherRuntime(NativeService, TogetherSettingsMethods, TogetherRoomsMetho
     async def initialize(self):
         if self.server_enabled:
             await self._start_room_server()
+        try:
+            from .scene_chat_bridge import register_map_companion_scene_chat_bridge
+            register_map_companion_scene_chat_bridge(self)
+        except Exception as exc:
+            logger.debug('[TogetherCompanion] 室内轻语桥接初始化降级: %s', exc)
