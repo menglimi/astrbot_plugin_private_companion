@@ -2,12 +2,18 @@
 
 import asyncio
 import base64
+import inspect
 import logging
 import math
 
 from astrbot.core.message.components import Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
 
+from companion_v2.conversation.multimodal_gate import (
+    evaluate_sticker_gate,
+    evaluate_sticker_turn_gate,
+    resolve_gate_engine,
+)
 from companion_v2.execution.models import TaskError
 from companion_v2.conversation.voice_reply import separate_spoken
 from companion_v2.expression.reactions import MAX_REVIEW_ATTEMPTS
@@ -82,17 +88,47 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id):
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(core, dict):
         return
-    context = core["prepared"]["context"]
+    prepared = core["prepared"]
+    context = prepared["context"]
     capable = semantic.reaction_capable(context)
     enabled = capable and semantic.reaction_available(context, turn_id)
+    user_text = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
+    app = getattr(semantic, "app", None)
+    engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared)
+    turn_gate = evaluate_sticker_turn_gate(
+        user_text=user_text,
+        laya_decision=prepared.get("laya_decision"),
+        engine=engine,
+    )
     previous = core.get("_reaction_reply")
     previous = previous if isinstance(previous, dict) else {}
+    reason = previous.get("reason", "")
+    if enabled and not turn_gate.allow:
+        enabled = False
+        reason = "multimodal_gate:" + turn_gate.reason
+        logger.info(
+            "[CompanionV2][media] stage=gate event_ref=%s media=reaction state=turn_suppressed reason=%s tier=%s",
+            prepared.get("event_ref", "unknown"), turn_gate.reason, turn_gate.tier,
+        )
+    elif (not enabled and capable and turn_gate.allow
+          and turn_gate.tier == "laya_reply_form" and turn_gate.reply_form == "image"):
+        prefs = getattr(semantic, "reaction_preferences", None)
+        allowed_fn = getattr(prefs, "allowed", None)
+        if callable(allowed_fn) and allowed_fn(context, turn_id):
+            enabled = True
+            reason = "laya_reply_form_image"
+            logger.info(
+                "[CompanionV2][media] stage=gate event_ref=%s media=reaction state=turn_activated reply_form=image",
+                prepared.get("event_ref", "unknown"),
+            )
     core["_reaction_reply"] = previous | {
         "semantic": semantic, "context": context, "turn_id": turn_id,
         "capable": capable, "enabled": enabled,
+        "user_text": user_text,
+        "multimodal_gate": turn_gate.to_dict(),
         # Kept here so an attempted/deferred turn still has a readable reason;
         # the response observer logs it before any capture can run.
-        "reason": previous.get("reason", "")}
+        "reason": reason}
     if capable and INSTRUCTION not in (request.system_prompt or ""):
         request.system_prompt = ((request.system_prompt or "").rstrip() + "\n\n" + INSTRUCTION).lstrip()
     # The per-turn roll belongs to the current user message, not the system
@@ -123,10 +159,12 @@ def _capture_reply_intent(core, text):
     clean, intent = extract_reply_intent(text)
     decided = authored_reply_decision(text)
     reaction["review_reply"] = not decided
+    prepared = core["prepared"]
+    visible, _ = separate_spoken(clean, prepared.get("voice_reply_policy"))
+    original = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
+    reaction["reply_text"] = visible
+    reaction["user_text"] = original
     if not intent and not decided:
-        prepared = core["prepared"]
-        visible, _ = separate_spoken(clean, prepared.get("voice_reply_policy"))
-        original = getattr(prepared.get("native_input"), "text", "")
         intent = reply_context_intent(original, visible)
     reaction["intent"] = intent
     reaction["reason"] = ("intent_authored" if decided and intent else "model_declined" if decided
@@ -177,9 +215,38 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
                 reaction_cfg = None
         reaction["attempted"] = True
         await authorize()
+        prepared = core["prepared"]
+        app = getattr(semantic, "app", None)
+        engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared)
+        gate = await evaluate_sticker_gate(
+            user_text=reaction.get("user_text") or getattr(prepared.get("native_input"), "text", "") or prepared.get("text", ""),
+            reply_text=reaction.get("reply_text", ""),
+            intent_text=reaction["intent"],
+            laya_decision=prepared.get("laya_decision"),
+            engine=engine,
+            application=app,
+            context=context,
+        )
+        reaction["multimodal_gate"] = gate.to_dict()
+        if not gate.allow:
+            reaction["reason"] = "multimodal_gate:" + gate.reason
+            logger.info(
+                "[CompanionV2][media] stage=gate event_ref=%s media=reaction state=suppressed reason=%s tier=%s engine=%s",
+                prepared.get("event_ref", "unknown"), gate.reason, gate.tier, gate.engine,
+            )
+            return None
         kwargs = {"review_reply": True} if reaction.get("review_reply") else {}
+        search_fn = semantic.reactions.search_native
+        try:
+            params = inspect.signature(search_fn).parameters
+            if "gate_checked" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kwargs["gate_checked"] = True
+        except (TypeError, ValueError):
+            pass
         outer_timeout = _reaction_retrieval_timeout_seconds(settings, reaction_settings=reaction_cfg)
-        payload = await asyncio.wait_for(semantic.reactions.search_native(
+        payload = await asyncio.wait_for(search_fn(
             context, turn_id, "reply-attachment", reaction["intent"], **kwargs),
             timeout=outer_timeout)
         await authorize()

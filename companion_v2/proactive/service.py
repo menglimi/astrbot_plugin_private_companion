@@ -257,6 +257,8 @@ class ProactiveContacts:
         if self.semantics is not None or semantics.app.runtime is not self.runtime:
             raise ValueError("contact reactions require the original semantic service")
         self.semantics = semantics
+        if self.images.app is None:
+            self.images.app = semantics.app
 
     def attach_memory(self, memory):
         """Bind the relationship's memory read owner, exactly as replies do.
@@ -1486,7 +1488,12 @@ class ProactiveContacts:
             try:
                 if not self.delivery.sender.supports_images:
                     raise TaskError("proactive_image_route_unavailable", "the active delivery route does not support images")
-                self.images.check(job.context, at, job.request_hash, diagnostic=job.diagnostic_generated_image)
+                self.images.check(
+                    job.context, at, job.request_hash,
+                    diagnostic=job.diagnostic_generated_image,
+                    thought_text=job.intent.thought.summary,
+                    purpose=job.intent.purpose,
+                )
                 generated_images_available = True
             except TaskError as error:
                 if job.diagnostic_generated_image:
@@ -1818,8 +1825,14 @@ class ProactiveContacts:
                 if judge_task is not None:
                     pending_image_prompt = image_prompt.strip()
                 else:
-                    generation, generated = await self.images.generate(run, contact_id, image_prompt.strip(),
-                        job.request_hash, diagnostic=job.diagnostic_generated_image)
+                    generation, generated = await self.images.generate(
+                        run, contact_id, image_prompt.strip(),
+                        job.request_hash,
+                        diagnostic=job.diagnostic_generated_image,
+                        thought_text=job.intent.thought.summary,
+                        body_text=body,
+                        purpose=job.intent.purpose,
+                    )
                     if job.diagnostic_generated_image and generated is None:
                         body, segments, skip_reason = None, (), generation["code"]
             elif body is not None and generated_images_available:
@@ -1831,7 +1844,12 @@ class ProactiveContacts:
                     try:
                         if self._reaction_available(job.context, contact_id,
                                 diagnostic=job.diagnostic_image_intent is not None):
-                            offered = await self.semantics.reactions.select_for_contact(job.context, reaction_intent)
+                            offered = await self.semantics.reactions.select_for_contact(
+                                job.context,
+                                reaction_intent,
+                                reply_text=body,
+                                diagnostic=job.diagnostic_image_intent is not None,
+                            )
                     except (TaskError, ValueError, OSError):
                         offered = None
             if body is not None and job.diagnostic_image_intent is not None and offered is None and deferred_reaction_intent is None:
@@ -2434,7 +2452,12 @@ class ProactiveContacts:
         if allowed and pending_reaction_intent:
             try:
                 if self._reaction_available(context, contact_id, diagnostic=diagnostic_image):
-                    offered = await self.semantics.reactions.select_for_contact(context, pending_reaction_intent)
+                    offered = await self.semantics.reactions.select_for_contact(
+                        context,
+                        pending_reaction_intent,
+                        reply_text=row["body"] or "",
+                        diagnostic=diagnostic_image,
+                    )
             except (TaskError, ValueError, OSError):
                 offered = None
         if allowed and diagnostic_image and pending_reaction_intent and offered is None:
@@ -2448,7 +2471,11 @@ class ProactiveContacts:
         elif allowed and data.get("pending_image_prompt"):
             generation, generated = await self.images.generate(
                 run, contact_id, data["pending_image_prompt"], data["image_selection_seed"],
-                diagnostic=diagnostic_generated)
+                diagnostic=diagnostic_generated,
+                thought_text=data.get("thought_summary") or "",
+                body_text=row["body"] or "",
+                purpose=data.get("purpose") or "",
+            )
         send = allowed and (not diagnostic_generated or generated is not None)
         operation = OperationRef("save-" + run.task.task_id, JUDGE_KIND, context.scope,
                                  VersionRef(contact_id, 1), run.task.task_id)

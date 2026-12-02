@@ -109,6 +109,84 @@ INTERVENTION_CHOICES = frozenset({"none", "state", "calendar", "both"})
 
 TURN_COMPLETENESS_CHOICES = frozenset({"complete", "unfinished", "uncertain"})
 
+STICKER_APPROPRIATE_CHOICES = frozenset({"appropriate", "inappropriate"})
+VISUAL_SCENE_WORTHY_CHOICES = frozenset({"worthy", "skip"})
+
+MULTIMODAL_GATE_CHOICES = {
+    "sticker_appropriate": STICKER_APPROPRIATE_CHOICES,
+    "visual_scene_worthy": VISUAL_SCENE_WORTHY_CHOICES,
+}
+
+MULTIMODAL_GATE_QUESTIONS = {
+    "sticker_appropriate": {
+        "sticker_appropriate": {
+            "type": "choice",
+            "instructions": (
+                "判断当前对话回复是否适合附带一张日常表情包，只做二选一判断，不生成回复内容。"
+                "严肃冲突、悲伤倾诉、代码或技术报错排查、长篇结构化讲解或纯事务通知选 inappropriate；"
+                "轻松日常、问候、接梗、庆祝或温和陪伴且配图自然时选 appropriate。"
+            ),
+            "criteria": {
+                "appropriate": "轻松、日常或情感互动自然，适合附带一张表情包补足语气。",
+                "inappropriate": "严肃、冲突、悲伤、技术排障、长篇说理或纯信息通知，附带表情包会显得突兀或敷衍。",
+            },
+        }
+    },
+    "visual_scene_worthy": {
+        "visual_scene_worthy": {
+            "type": "choice",
+            "instructions": (
+                "判断这条主动消息是否具备清晰可绘制的视觉场景，值得消耗一次文生图配图额度。"
+                "包含具体场景、光影、静物、食物、风景、穿搭或可见动作时选 worthy；"
+                "属于纯抽象想法、待办提醒、简单问候或无明确视觉主体时选 skip。"
+            ),
+            "criteria": {
+                "worthy": "有明确具体的视觉主体、场景或氛围，适合生成配图。",
+                "skip": "偏抽象念头、事务提醒、纯文字问候或缺乏可绘制视觉画面，应跳过生图。",
+            },
+        }
+    },
+}
+
+
+def multimodal_gate_question(question_key):
+    """Build one single-head multimodal trigger gate question for Laya/JEV."""
+    if question_key not in MULTIMODAL_GATE_QUESTIONS:
+        raise ValueError(f"unsupported multimodal gate question: {question_key}")
+    return deepcopy(MULTIMODAL_GATE_QUESTIONS[question_key])
+
+
+def render_multimodal_gate_state(facts, question_key):
+    """Render a minimal bounded state for single-head multimodal trigger gating."""
+    if question_key not in MULTIMODAL_GATE_QUESTIONS:
+        raise ValueError(f"unsupported multimodal gate question: {question_key}")
+    raw = facts if isinstance(facts, dict) else {}
+    model_facts = {"message_kind": "text", "scope_kind": "private"}
+    if question_key == "sticker_appropriate":
+        model_facts["user_text"] = str(raw.get("user_text", ""))[:1200]
+        reply_text = str(raw.get("reply_text", "")).strip()
+        if reply_text:
+            model_facts["reply_text"] = reply_text[:1200]
+        intent_text = str(raw.get("intent_text", "")).strip()
+        if intent_text:
+            model_facts["sticker_intent"] = intent_text[:600]
+    else:
+        purpose = str(raw.get("purpose", "")).strip()
+        if purpose:
+            model_facts["purpose"] = purpose[:64]
+        thought_text = str(raw.get("thought_text", "")).strip()
+        body_text = str(raw.get("body_text", "")).strip()
+        prompt_text = str(raw.get("prompt_text", "")).strip()
+        model_facts["user_text"] = (prompt_text or body_text or thought_text)[:1200]
+        if thought_text:
+            model_facts["thought_summary"] = thought_text[:1000]
+        if body_text:
+            model_facts["message_body"] = body_text[:1000]
+        if prompt_text:
+            model_facts["image_prompt"] = prompt_text[:1200]
+    return json.dumps({"facts": model_facts, "decision_fields": [question_key]},
+                      ensure_ascii=False, separators=(",", ":"))
+
 TURN_COMPLETENESS_QUESTION = {
     "turn_state": {
         "type": "choice",
@@ -381,5 +459,10 @@ def render_model_state(state: str) -> str:
         parts = facts.get("input_parts")
         if isinstance(parts, list) and parts:
             model["input_parts"] = [str(item)[:600] for item in parts[-8:] if str(item).strip()]
+    if document.get("decision_fields") in (["sticker_appropriate"], ["visual_scene_worthy"]):
+        for key in ("reply_text", "sticker_intent", "purpose", "thought_summary", "message_body", "image_prompt"):
+            val = facts.get(key)
+            if isinstance(val, str) and val.strip():
+                model[key] = val.strip()[:1200]
     return json.dumps({"facts": model, "decision_fields": document.get("decision_fields", [])},
                       ensure_ascii=False, separators=(",", ":"))

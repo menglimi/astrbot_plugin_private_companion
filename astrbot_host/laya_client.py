@@ -22,10 +22,10 @@ import warnings
 from companion_v2.decision.contract import (CONFIGURABLE_DECISION_FIELDS, DECISION_DEFAULTS, LayaDecision,
                        DecisionContractError, deterministic_skip_reason, parse_decision)
 from companion_v2.decision.prompt import (
-    DECISION_QUESTIONS, INTERVENTION_CHOICES, TURN_COMPLETENESS_CHOICES,
+    DECISION_QUESTIONS, INTERVENTION_CHOICES, MULTIMODAL_GATE_CHOICES, TURN_COMPLETENESS_CHOICES,
     build_state, decision_questions, facts_document, intervention_question,
-    render_intervention_state, render_model_state,
-    render_turn_completeness_state, turn_completeness_question,
+    multimodal_gate_question, render_intervention_state, render_model_state,
+    render_multimodal_gate_state, render_turn_completeness_state, turn_completeness_question,
 )
 from companion_v2.decision.store import (
     CHAT_COMPLETIONS_ENDPOINT_REQUIRED, MODE_MODELS, SYSTEMONE_ENDPOINT_REQUIRED,
@@ -810,6 +810,76 @@ class LayaDecisionClient:
             {"name": "inference", "status": "ok"},
             {"name": "contract_conversion", "status": "ok"}],
             "turn_state": choice}
+        if local_runtime is not None:
+            self.last_trace["processing"]["local_runtime"] = local_runtime
+        return choice
+
+    async def classify_multimodal_gate(
+        self,
+        facts: dict,
+        *,
+        question_key: str,
+        timeout_seconds: float | None = None,
+    ) -> str:
+        """Run a single-head multimodal trigger gate micro-check via Laya/JEV."""
+        if question_key not in MULTIMODAL_GATE_CHOICES:
+            raise LayaClientError("laya_facts_invalid", f"unsupported multimodal gate question: {question_key}")
+        if type(facts) is not dict:
+            raise LayaClientError("laya_facts_invalid", "multimodal gate classification requires facts dict")
+        effective_timeout = float(self.timeout_seconds)
+        if timeout_seconds is not None and type(timeout_seconds) in (int, float) and timeout_seconds > 0:
+            effective_timeout = min(effective_timeout, float(timeout_seconds))
+        self.last_trace = {}
+        questions = multimodal_gate_question(question_key)
+        state = render_multimodal_gate_state(facts, question_key)
+        model_state = render_model_state(state)
+        self.last_trace = {
+            "request": {"model": self.model, "state": model_state, "questions": questions, "sent": False},
+            "response": None,
+            "processing": {"stages": [{"name": "request_preparation", "status": "ok"}]},
+        }
+        raw_result, local_runtime = None, None
+        if self.mode == "local":
+            _require_cuda()
+            if local_runtime_status(local_model_path=self.local_model_path)["local_runtime_state"] == "warming":
+                raise LayaClientError("laya_initializing", "Laya 本地模型正在预热")
+            try:
+                self.last_trace["request"]["sent"] = True
+                options = {"local_model_path": self.local_model_path} if self.local_model_path.strip() else {}
+                raw_result, local_runtime = await asyncio.wait_for(
+                    _run_local_predict(state, questions, **options), timeout=effective_timeout)
+            except asyncio.TimeoutError as error:
+                raise LayaClientError("laya_inference_timeout", "Laya 多模态门控判断超时") from error
+            self.last_trace["response"] = {"format": "python_object",
+                "body": _diagnostic_response_text(raw_result),
+                "value": raw_result if type(raw_result) is dict else None}
+        else:
+            self.last_trace["request"]["sent"] = True
+            if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
+                raw_body = await self._post(model_state, questions, timeout_seconds=effective_timeout)
+            else:
+                try:
+                    raw_body = await asyncio.wait_for(
+                        self._post(model_state, questions), timeout=effective_timeout)
+                except asyncio.TimeoutError as error:
+                    raise LayaClientError("laya_inference_timeout", "Laya 多模态门控判断超时") from error
+            self.last_trace["response"] = {"format": "json", "body": raw_body}
+            raw_result = self._parse_body(raw_body)
+            self.last_trace["response"]["value"] = raw_result
+        if type(raw_result) is not dict:
+            raise LayaClientError("laya_response_invalid", "Laya multimodal gate result is not an object")
+        answers = raw_result.get("answers")
+        answer = answers.get(question_key) if type(answers) is dict else None
+        choice = answer.get("choice") if type(answer) is dict and answer.get("type") == "choice" else None
+        allowed = MULTIMODAL_GATE_CHOICES[question_key]
+        if type(choice) is not str or choice not in allowed:
+            raise LayaClientError("laya_contract_invalid", f"Laya returned an unsupported {question_key} category")
+        if self.mode == "local":
+            _LOCAL_READY.add(_source_key(self.local_model_path))
+        self.last_trace["processing"] = {"stages": [
+            {"name": "inference", "status": "ok"},
+            {"name": "contract_conversion", "status": "ok"}],
+            question_key: choice}
         if local_runtime is not None:
             self.last_trace["processing"]["local_runtime"] = local_runtime
         return choice

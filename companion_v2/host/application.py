@@ -543,6 +543,7 @@ class CompanionApplication:
         self.memory_reflection.attach(self.memory, self.gateway, require_running=self.require_running)
         self.proactive.attach(self.gateway, self.outbound, require_running=self.require_running, notify=self.notify)
         self.proactive.images.quota = self.messages.image_quota
+        self.proactive.images.app = self
         self.proactive.history = self.background_history
         self.messages.proactive_inspirations = self.proactive.inspirations
         # The contact worker reads the same memory the reply path reads, so a

@@ -12,6 +12,7 @@ from companion_v2.foundation.refs import ScopeKind, ScopeRef
 
 from .segmentation import SegmentationPolicy
 from .segmentation import PART_GAP_MODES
+from .multimodal_gate import MULTIMODAL_GATE_DEFAULTS, MULTIMODAL_GATE_ENGINES
 from .outbound_plan import component_order
 from .private_closing import DEFAULTS as PRIVATE_CLOSING_DEFAULTS
 from .private_closing import LIMITS as PRIVATE_CLOSING_LIMITS
@@ -176,7 +177,8 @@ ROLE_SHARED_FIELDS = (frozenset(asdict(SegmentationPolicy())) | SPACING_FIELDS
     | frozenset(GROUP_SAFETY_DEFAULTS) | frozenset(SILENCE_DEFAULTS) | frozenset(OUTBOUND_DEFAULTS) | frozenset(TEXT_DEFAULTS)
     | frozenset(FORWARD_DEFAULTS) | frozenset(CONTEXT_IMAGE_DEFAULTS)
     | frozenset(IMAGE_NARRATION_DEFAULTS) | frozenset(UNDERSTANDING_DEFAULTS)
-    | frozenset(DIAGNOSTIC_DEFAULTS) | frozenset(T2I_DEFAULTS) | frozenset(GROUP_TOOL_DEFAULTS)
+    | frozenset(DIAGNOSTIC_DEFAULTS) | frozenset(T2I_DEFAULTS) | frozenset(MULTIMODAL_GATE_DEFAULTS)
+    | frozenset(GROUP_TOOL_DEFAULTS)
     | frozenset(PRIVATE_TOOL_DEFAULTS) | ROLE_PROMPT_FIELDS)
 
 
@@ -403,12 +405,13 @@ def validate(values):
     spacing = set(SPACING_DEFAULTS)
     diagnostics = set(DIAGNOSTIC_DEFAULTS)
     t2i = set(T2I_DEFAULTS)
+    multimodal_gate = set(MULTIMODAL_GATE_DEFAULTS)
     tool = set(GROUP_TOOL_DEFAULTS) | set(PRIVATE_TOOL_DEFAULTS)
     optional = set(values) - expected - {"image_position"}
     provided = set(values)
     wakeup_fields = (optional & wakeup) - {GROUP_WAKEUP_REVIEW_FIELD}
     if (not legacy_required <= provided
-            or optional - voice - air - continuation - private_closing - private_debounce - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration - understanding - spacing - diagnostics - t2i - tool
+            or optional - voice - air - continuation - private_closing - private_debounce - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration - understanding - spacing - diagnostics - t2i - multimodal_gate - tool
             or (optional & voice and not (voice - {"voice_conversion_scope"}) <= optional)
             or any(optional & block and not block <= optional for block in
                    (air, continuation, private_closing, private_debounce_timing, presentation))
@@ -427,6 +430,9 @@ def validate(values):
         t2i_mode = values.get("t2i_segmentation_mode", T2I_DEFAULTS["t2i_segmentation_mode"])
         if t2i_mode not in T2I_SEGMENTATION_MODES:
             raise ValueError("invalid t2i segmentation mode")
+        gate_engine = values.get("multimodal_gate_engine", MULTIMODAL_GATE_DEFAULTS["multimodal_gate_engine"])
+        if type(gate_engine) is not str or gate_engine not in MULTIMODAL_GATE_ENGINES:
+            raise ValueError("invalid multimodal gate engine")
         policy = SegmentationPolicy(**{key: values.get(key, default)
                                        for key, default in segmentation_defaults.items()})
         if type(values["streaming"]) is not bool or type(values["part_gap_ms"]) is not int or not 0 <= values["part_gap_ms"] <= 60000:
@@ -510,6 +516,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults.update(UNDERSTANDING_DEFAULTS)
     defaults.update(DIAGNOSTIC_DEFAULTS)
     defaults.update(T2I_DEFAULTS)
+    defaults.update(MULTIMODAL_GATE_DEFAULTS)
     defaults.update(GROUP_TOOL_DEFAULTS)
     defaults.update(PRIVATE_TOOL_DEFAULTS)
     validate(defaults)

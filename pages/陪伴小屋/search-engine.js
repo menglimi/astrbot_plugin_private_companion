@@ -323,6 +323,7 @@
     ["主动检视", "素材与主动检视", "外部素材", "主动素材池"],
     ["事实治理", "事实更正", "钉选事实", "遗忘事实"],
     ["系统提示词", "提示词预览", "核心回复策略", "上下文预算", "reply_policy", "proactive_judge"],
+    ["智能触发门控", "多模态门控", "语音门控", "表情包门控", "配图门控", "主动生图门控", "multimodal_gate_engine", "laya jev"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */
