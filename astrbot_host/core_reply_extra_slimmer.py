@@ -41,20 +41,33 @@ _MAX_INSPIRATIONS_IN_CHAT = 1
 _MAX_INSPIRATION_CHARS = 240
 
 
-def strip_metadata_shells(value: Any, *, extra_strip_keys: frozenset[str] = frozenset()) -> Any:
+def strip_metadata_shells(
+    value: Any,
+    *,
+    extra_strip_keys: frozenset[str] = frozenset(),
+    preserve_keys: frozenset[str] = frozenset(),
+) -> Any:
     """Recursively strip internal metadata shells from JSON structures without dropping content."""
-    blocked = STRIPPED_METADATA_SHELL_KEYS | extra_strip_keys
+    blocked = (STRIPPED_METADATA_SHELL_KEYS | extra_strip_keys) - preserve_keys
     if isinstance(value, list):
-        return [strip_metadata_shells(item, extra_strip_keys=extra_strip_keys) for item in value]
+        return [
+            strip_metadata_shells(item, extra_strip_keys=extra_strip_keys, preserve_keys=preserve_keys)
+            for item in value
+        ]
     if isinstance(value, tuple):
-        return [strip_metadata_shells(item, extra_strip_keys=extra_strip_keys) for item in value]
+        return [
+            strip_metadata_shells(item, extra_strip_keys=extra_strip_keys, preserve_keys=preserve_keys)
+            for item in value
+        ]
     if not isinstance(value, Mapping):
         return value
     cleaned: dict[str, Any] = {}
     for key, item in value.items():
         if key in blocked:
             continue
-        cleaned[key] = strip_metadata_shells(item, extra_strip_keys=extra_strip_keys)
+        cleaned[key] = strip_metadata_shells(
+            item, extra_strip_keys=extra_strip_keys, preserve_keys=preserve_keys
+        )
     return cleaned
 
 
@@ -203,12 +216,20 @@ def slim_group_participation_payload(compact: Any) -> Any:
     return cleaned
 
 
+_SENT_MESSAGE_PRESERVED_KEYS = frozenset({"owner"})
+
+
 def slim_sent_messages_after_last_user(
     items: list[dict[str, Any]] | tuple[dict[str, Any], ...],
     *,
     last_user_at: datetime | str | None = None,
 ) -> list[dict[str, Any]]:
-    """Keep only sent proactive items not already superseded in native history."""
+    """Keep only sent proactive items not already superseded in native history.
+
+    Preserves ``owner`` so ``core_reply_perception._confirmed_contact`` can
+    fold confirmed proactive messages into ``private_reply_context`` and sync
+    them into AstrBot's native conversation history.
+    """
     if not items:
         return []
     cutoff_iso = (
@@ -217,14 +238,17 @@ def slim_sent_messages_after_last_user(
         else str(last_user_at or "").strip()
     )
     if not cutoff_iso:
-        return [strip_metadata_shells(item) for item in items]
+        return [
+            strip_metadata_shells(item, preserve_keys=_SENT_MESSAGE_PRESERVED_KEYS)
+            for item in items
+        ]
     filtered = []
     for item in items:
         if not isinstance(item, Mapping):
             continue
         delivered = str(item.get("delivered_at") or item.get("sent_at") or item.get("created_at") or "").strip()
         if not delivered or delivered >= cutoff_iso:
-            filtered.append(strip_metadata_shells(item))
+            filtered.append(strip_metadata_shells(item, preserve_keys=_SENT_MESSAGE_PRESERVED_KEYS))
     return filtered
 
 

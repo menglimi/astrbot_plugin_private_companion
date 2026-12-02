@@ -217,14 +217,27 @@ class ExtraSlimmingAndHoistTests(unittest.IsolatedAsyncioTestCase):
 
         sent = slim_sent_messages_after_last_user(
             [
-                {"text": "old", "delivered_at": "2026-10-16T09:00:00+00:00", "owner": "x"},
-                {"text": "new", "delivered_at": "2026-10-16T10:40:00+00:00", "owner": "x"},
+                {
+                    "text": "old",
+                    "delivered_at": "2026-10-16T09:00:00+00:00",
+                    "owner": "proactive.contact",
+                    "changed_by": "internal",
+                },
+                {
+                    "text": "new",
+                    "delivered_at": "2026-10-16T10:40:00+00:00",
+                    "owner": "proactive.contact",
+                    "changed_by": "internal",
+                    "installation_id": "inst-secret",
+                },
             ],
             last_user_at=AT,
         )
         self.assertEqual(len(sent), 1)
         self.assertEqual(sent[0]["text"], "new")
-        self.assertNotIn("owner", sent[0])
+        self.assertEqual(sent[0]["owner"], "proactive.contact")
+        self.assertNotIn("changed_by", sent[0])
+        self.assertNotIn("installation_id", sent[0])
 
     def test_daily_pinned_hoist_prevents_midday_kv_cache_bust_and_rolls_over_next_day(self):
         growth_version = {"text": "上午版成长记录"}
@@ -250,8 +263,16 @@ class ExtraSlimmingAndHoistTests(unittest.IsolatedAsyncioTestCase):
             background_history=NS(
                 capture=lambda *_a, **_kw: "snap",
                 read=lambda *_a, **_kw: [
-                    {"text": "晚上记得早点睡", "delivered_at": "2026-10-16T08:30:00+00:00",
-                     "changed_by": "internal-shell", "installation_id": "inst-secret"},
+                    {
+                        "owner": "proactive.contact",
+                        "text": "晚上记得早点睡",
+                        "delivered_at": "2026-10-16T08:30:00+00:00",
+                        "changed_by": "internal-shell",
+                        "installation_id": "inst-secret",
+                        "_history_round": "delivery:sleep-reminder",
+                        "_history_part": {"sequence": 1, "part_count": 1},
+                        "_history_same_window": True,
+                    },
                 ],
             ),
             messages=_stub_messages(
@@ -283,6 +304,15 @@ class ExtraSlimmingAndHoistTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("晚上记得早点睡", p1.context_instruction)
             self.assertNotIn("internal-shell", p1.context_instruction)
             self.assertNotIn("inst-secret", p1.context_instruction)
+            # Preserving `owner` on sent_messages is required for _confirmed_contact
+            # to fold confirmed proactive turns into private_reply_context & host history.
+            from astrbot_host.core_reply_perception import _confirmed_contact
+            sent_block = next(
+                block for block in p1.context_blocks
+                if block.get("title") == "本窗口已发送的主动消息与提醒"
+            )
+            self.assertEqual(sent_block["materials"][0]["content"].get("owner"), "proactive.contact")
+            self.assertIsNotNone(_confirmed_contact(sent_block["materials"][0]))
 
             # Mid-day background DB mutation must NOT change Layer-2 stable_instruction!
             growth_version["text"] = "晚间突变成长记录"

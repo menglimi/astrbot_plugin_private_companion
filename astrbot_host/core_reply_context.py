@@ -326,7 +326,7 @@ def _ready(materials):
                  if item is not None and item.state is ContributionState.READY and item.payload)
 
 
-def _material_section(title, instruction, materials, *, slim_shells=True, transform=None):
+def _material_section(title, instruction, materials, *, slim_shells=True, preserve_keys=frozenset(), transform=None):
     from .core_reply_extra_slimmer import strip_metadata_shells
     materials = _ready(materials)
     if not materials:
@@ -338,7 +338,7 @@ def _material_section(title, instruction, materials, *, slim_shells=True, transf
         except (TypeError, ValueError):
             payload = item.payload
         if slim_shells and isinstance(payload, (dict, list)):
-            payload = strip_metadata_shells(payload)
+            payload = strip_metadata_shells(payload, preserve_keys=preserve_keys)
         if callable(transform):
             payload = transform(payload)
         visible.append({"kind": item.purpose, "content": payload})
@@ -859,7 +859,12 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     sent_rounds.setdefault(round_key, []).append(visible)
                 materials.append(ContextContribution("core-sent-" + digest(item), "delivery.history",
                     "confirmed_background_message", ContributionState.READY, encode(visible)))
-            return _material_section("本窗口已发送的主动消息与提醒", SENT_CONTINUATION_INSTRUCTION, materials)
+            return _material_section(
+                "本窗口已发送的主动消息与提醒",
+                SENT_CONTINUATION_INSTRUCTION,
+                materials,
+                preserve_keys=frozenset({"owner"}),
+            )
 
         optional("sent_messages", sent_messages)
 
