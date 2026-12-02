@@ -7,7 +7,7 @@ admits a V2 reply batch, invokes a model or starts a worker.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import logging
 import time
@@ -788,7 +788,12 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             if owner is None:
                 return ""
             settings = perception_settings()
-            cutoff = min(_input_received_at(native_input, at), at)
+            received_at = _input_received_at(native_input, at)
+            cutoff = min(received_at, at)
+            if (isinstance(received_at, datetime) and isinstance(at, datetime)
+                    and received_at < at and received_at.microsecond == 0
+                    and (at - received_at) < timedelta(seconds=1)):
+                cutoff = at
             snapshot = owner.capture(context, cutoff, action="conversation.reply",
                                      **sent_history_options(settings, cutoff))
             with validation_batch(runtime, at):
@@ -796,6 +801,9 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             materials = []
             for item in items:
                 visible = {key: value for key, value in item.items() if not key.startswith("_")}
+                image_count = item.get("_history_image_count")
+                if type(image_count) is int and image_count > 0:
+                    visible["image_count"] = image_count
                 round_key = item.get("_history_round")
                 if isinstance(round_key, str) and round_key:
                     ref = sent_round_refs.setdefault(round_key, "sent_" + str(len(sent_round_refs) + 1))

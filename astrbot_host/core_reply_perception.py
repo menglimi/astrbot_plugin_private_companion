@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import re
 from collections import Counter
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from inspect import isawaitable
 from pathlib import Path
 from urllib.parse import urlparse
@@ -82,7 +83,14 @@ from .core_reply_mobile import (
 )
 
 
+logger = logging.getLogger(__name__)
 _POLICY = CORE_REPLY_POLICY + "\n" + PRIVATE_REPLY_INSTRUCTION
+_SYNCABLE_BACKGROUND_OWNERS = frozenset({"proactive.contact", "agenda.reminder"})
+_PROACTIVE_MARKER_PREFIX = "【已送达主动消息 · "
+_PROACTIVE_MARKER_RE = re.compile(r"^【已送达主动消息 · ([^】]+)】\n")
+_PROACTIVE_SESSION_START_ANCHOR = "【会话开始 · 以下为此前已送达的主动消息】"
+_INTERNAL_PROTOCOL_TAG_RE = re.compile(r"<<[A-Z0-9_:-]+>>")
+_WHITESPACE_COLLAPSE_RE = re.compile(r"\s+")
 _CONTEXT_PREFIX = "<companion_v2_context>\n"
 _CONTEXT_SUFFIX = "\n</companion_v2_context>"
 _HOST_KB_RESULTS_MARKER = "[Related Knowledge Base Results]:"
@@ -738,9 +746,99 @@ def _host_history_keys(request):
     return keys
 
 
+def _parse_iso_moment(value):
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _normalize_sync_text(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    cleaned = _INTERNAL_PROTOCOL_TAG_RE.sub(" ", text)
+    try:
+        from companion_v2.conversation.text_processing import strip_internal_expression_protocol
+        cleaned = strip_internal_expression_protocol(cleaned)
+    except Exception:
+        pass
+    return _WHITESPACE_COLLAPSE_RE.sub(" ", cleaned).strip()
+
+
+def _format_contact_body(item) -> str:
+    text = item.get("text") if isinstance(item, Mapping) else None
+    cleaned = text.strip() if isinstance(text, str) else ""
+    image_count = item.get("image_count") if isinstance(item, Mapping) else None
+    if type(image_count) is int and image_count > 0:
+        marker = "[图片]" if image_count == 1 else f"[{image_count}张图片]"
+        if not cleaned:
+            return marker
+        if marker not in cleaned:
+            return f"{cleaned}\n{marker}"
+    return cleaned
+
+
 def _host_contact_entry(item):
     when = datetime.fromisoformat(item["at"]).isoformat(timespec="seconds")
-    return "assistant", f"【已送达主动消息 · {when}】\n{item['text'].strip()}"
+    return "assistant", f"【已送达主动消息 · {when}】\n{_format_contact_body(item)}"
+
+
+def _parse_synced_proactive_timestamp(text: str):
+    if not isinstance(text, str) or not text.startswith(_PROACTIVE_MARKER_PREFIX):
+        return None
+    match = _PROACTIVE_MARKER_RE.match(text)
+    return _parse_iso_moment(match.group(1)) if match else None
+
+
+def _scope_matches_native_conversation(context, cid) -> bool:
+    """Verify the private context owns this exact AstrBot cid (including :v2-role: suffix)."""
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE or not isinstance(cid, str) or not cid:
+        return False
+    conversation_id = getattr(scope, "conversation_id", None)
+    if not isinstance(conversation_id, str) or not conversation_id:
+        return False
+    base = "astrbot-conversation:" + cid
+    if conversation_id == base:
+        return True
+    role = getattr(getattr(context, "role_binding", None), "role", None)
+    role_id = getattr(role, "subject_id", None)
+    if isinstance(role_id, str) and role_id:
+        from companion_v2.execution.models import digest
+        return conversation_id == base + ":v2-role:" + digest(role_id)
+    return False
+
+
+def _host_entry_matches_timeline_item(host_entry, item) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    host_role, host_text = host_entry
+    if "sent_ref" in item:
+        entry = _host_contact_entry(item)
+        if entry == host_entry:
+            return True
+        return host_role == entry[0] and _normalize_sync_text(host_text) == _normalize_sync_text(entry[1])
+    if item.get("speaker") != host_role:
+        return False
+    item_text = item.get("text")
+    if not isinstance(item_text, str):
+        return False
+    if item_text.strip() == host_text:
+        return True
+    norm_host = _normalize_sync_text(host_text)
+    norm_item = _normalize_sync_text(item_text)
+    if not norm_host or not norm_item:
+        return False
+    if norm_host == norm_item:
+        return True
+    if host_role == "assistant" and len(norm_host) >= 6 and len(norm_item) >= 6:
+        return norm_host in norm_item or norm_item in norm_host
+    return False
 
 
 def _sync_native_contact_history(request, prepared, timeline):
@@ -748,38 +846,114 @@ def _sync_native_contact_history(request, prepared, timeline):
     eligible = set(prepared.get("native_contact_parts", ()))
     if not eligible:
         return
-    scope = prepared["context"].scope
+    context = prepared.get("context")
     conversation = getattr(request, "conversation", None)
     cid = getattr(conversation, "cid", None)
     contexts = getattr(request, "contexts", None)
-    if (scope.kind is not ScopeKind.PRIVATE or not isinstance(cid, str) or not cid
-            or scope.conversation_id != "astrbot-conversation:" + cid or not isinstance(contexts, list)):
+    if not _scope_matches_native_conversation(context, cid) or not isinstance(contexts, list):
         return
 
-    before = timeline["before_input"]
+    before = list(timeline.get("before_input", ()))
+    after = timeline.get("after_input", ())
+    current_inputs = timeline.get("current_inputs", ())
+    if isinstance(after, list) and after and isinstance(current_inputs, list) and len(current_inputs) > 1:
+        input_moments = [m for inp in current_inputs
+                         if isinstance(inp, Mapping) and (m := _parse_iso_moment(inp.get("received_at"))) is not None]
+        if input_moments:
+            latest_input_at = max(input_moments)
+            for item in after:
+                if (isinstance(item, Mapping) and "sent_ref" in item
+                        and (moment := _parse_iso_moment(item.get("at"))) is not None
+                        and moment <= latest_input_at):
+                    before.append(item)
+
     host = _host_history_keys(request)
-    last = host[-1] if host else None
+    dialogue_host = [
+        entry for entry in host
+        if not (entry[0] == "user" and entry[1] == _PROACTIVE_SESSION_START_ANCHOR)
+    ]
+    last = dialogue_host[-1] if dialogue_host else None
     latest = -1
     if last is not None:
-        latest = next((index for index in range(len(before) - 1, -1, -1)
-                       if (_host_contact_entry(before[index]) if "sent_ref" in before[index]
-                           else (before[index]["speaker"], before[index]["text"].strip())) == last), -1)
+        # Scan backwards from the tail until we match a timeline entry. Stop if
+        # we pass an unmatched user turn so older proactive contacts from before
+        # a newer user turn are never resurrected, while side-channel assistant
+        # notes (e.g. room/call logs) cannot mask the last passive reply.
+        for host_entry in reversed(dialogue_host):
+            matched_index = next(
+                (index for index in range(len(before) - 1, -1, -1)
+                 if _host_entry_matches_timeline_item(host_entry, before[index])),
+                -1,
+            )
+            if matched_index >= 0:
+                latest = matched_index
+                break
+            if host_entry[0] == "user":
+                break
+
     # A truncated history may have no common text with the native timeline.
-    # Its last update is sufficient to append receipts that are definitely newer.
-    updated_at = getattr(conversation, "updated_at", 0)
-    if last is not None and latest < 0 and (type(updated_at) not in (float, int) or updated_at <= 0):
-        return
-    cutoff = datetime.fromtimestamp(updated_at, timezone.utc) if last is not None and latest < 0 else None
+    # Use the latest trusted boundary (updated_at / synced proactive marker /
+    # last non-proactive turn) so only definitely newer receipts are appended.
+    cutoff = None
+    if last is not None and latest < 0:
+        updated_at = getattr(conversation, "updated_at", 0)
+        synced_moments = [
+            ts for role, text in dialogue_host
+            if role == "assistant" and (ts := _parse_synced_proactive_timestamp(text)) is not None
+        ]
+        last_synced_at = max(synced_moments) if synced_moments else None
+        native_moments = [
+            ts for item in before
+            if isinstance(item, Mapping) and "sent_ref" not in item
+            and (ts := _parse_iso_moment(item.get("at"))) is not None
+        ]
+        last_native_at = max(native_moments) if native_moments else None
+        if type(updated_at) in (float, int) and updated_at > 0:
+            cutoff = datetime.fromtimestamp(updated_at, timezone.utc)
+            if last_synced_at is not None:
+                cutoff = max(cutoff, last_synced_at)
+        elif last_native_at is not None or last_synced_at is not None:
+            cutoff = max(t for t in (last_native_at, last_synced_at) if t is not None)
+        else:
+            return
+
     seen = set(host)
+    seen_norm = {(role, _normalize_sync_text(text)) for role, text in host}
+    to_append = []
     for item in before[latest + 1:]:
-        if "sent_ref" not in item or (item["sent_ref"], item["part"]["sequence"]) not in eligible:
+        if not isinstance(item, Mapping) or "sent_ref" not in item:
             continue
-        if cutoff is not None and datetime.fromisoformat(item["at"]) <= cutoff:
+        part = item.get("part")
+        if not isinstance(part, Mapping) or (item["sent_ref"], part.get("sequence")) not in eligible:
+            continue
+        item_at = _parse_iso_moment(item.get("at"))
+        if item_at is None:
+            continue
+        if cutoff is not None and item_at <= cutoff:
+            continue
+        if not _format_contact_body(item):
             continue
         entry = _host_contact_entry(item)
-        if entry not in seen:
-            contexts.append({"role": entry[0], "content": entry[1]})
+        norm_entry = (entry[0], _normalize_sync_text(entry[1]))
+        if entry not in seen and norm_entry not in seen_norm:
+            to_append.append(entry)
             seen.add(entry)
+            seen_norm.add(norm_entry)
+
+    if not to_append:
+        return
+    # Gemini drops leading ModelContent (gemini_source.py:pop(0)), Anthropic
+    # rejects leading assistant turns, and AstrBot ContextTruncator drops
+    # pre-user fragments. Anchor brand-new empty conversations with one user
+    # boundary marker so the proactive assistant turn survives every provider.
+    has_dialogue = any(
+        (msg.get("role") if isinstance(msg, Mapping) else getattr(msg, "role", None)) in ("user", "assistant")
+        for msg in contexts
+    )
+    if not has_dialogue:
+        contexts.append({"role": "user", "content": _PROACTIVE_SESSION_START_ANCHOR})
+    for entry in to_append:
+        contexts.append({"role": entry[0], "content": entry[1]})
 
 
 def _compact_private_reply_context(context, request):
@@ -840,16 +1014,121 @@ def _compact_private_reply_context(context, request):
     return result
 
 
-def _confirmed_contact(material):
+def _confirmed_contact(material, *, eligible_parts=None):
     if not isinstance(material, Mapping) or material.get("kind") != "confirmed_background_message":
         return None
     content = material.get("content")
-    if (isinstance(content, dict) and content.get("owner") == "proactive.contact"
-            and isinstance(content.get("delivered_at"), str) and isinstance(content.get("text"), str)
-            and isinstance(content.get("ref"), str) and content["ref"]
-            and isinstance(content.get("part"), dict) and type(content["part"].get("sequence")) is int):
+    if not isinstance(content, dict):
+        return None
+    ref = content.get("ref")
+    part = content.get("part")
+    if not (isinstance(content.get("delivered_at"), str) and isinstance(content.get("text"), str)
+            and isinstance(ref, str) and ref
+            and isinstance(part, dict) and type(part.get("sequence")) is int):
+        return None
+    owner = content.get("owner")
+    if owner in _SYNCABLE_BACKGROUND_OWNERS:
+        return content
+    if owner is None and eligible_parts and (ref, part["sequence"]) in eligible_parts:
         return content
     return None
+
+
+def _fallback_timeline_from_contacts(contacts, now):
+    """Build a minimal chronological timeline when private_reply_context is disabled or unavailable."""
+    entries = []
+    for contact in contacts:
+        sent_at = _parse_iso_moment(contact.get("delivered_at"))
+        if sent_at is None or (now is not None and sent_at > now):
+            continue
+        body = _format_contact_body(contact)
+        if not body:
+            continue
+        entry = {
+            "speaker": "assistant",
+            "text": body,
+            "at": sent_at.isoformat(),
+            "turn_id": "contact:" + contact["ref"],
+            "sent_ref": contact["ref"],
+            "part": contact["part"],
+        }
+        if type(contact.get("image_count")) is int and contact["image_count"] > 0:
+            entry["image_count"] = contact["image_count"]
+        entries.append(entry)
+    entries.sort(key=lambda item: item["at"])
+    return {"before_input": entries, "after_input": [], "current_inputs": []}
+
+
+def _catchup_confirmed_contacts(application, turn_ctx, original, prepared, existing_contacts, perception_values, now):
+    """Capture confirmed proactive deliveries arriving during sub-second truncation or debounce."""
+    owner = getattr(application, "background_history", None)
+    if (owner is None or getattr(getattr(turn_ctx, "scope", None), "kind", None) is not ScopeKind.PRIVATE
+            or int(perception_values.get("sent_history_round_limit", 8) or 0) <= 0):
+        return existing_contacts, set(prepared.get("native_contact_parts", ()))
+    initial_at = _parse_iso_moment(getattr(original, "at", None) or getattr(original, "received_at", None))
+    if initial_at is None or now is None:
+        return existing_contacts, set(prepared.get("native_contact_parts", ()))
+    initial_cutoff = min(initial_at, now)
+    latest_input = initial_at
+    for item in prepared.get("debounced_inputs", ()) or ():
+        if isinstance(item, Mapping):
+            moment = _parse_iso_moment(item.get("received_at"))
+            if moment is not None and moment <= now and moment > latest_input:
+                latest_input = moment
+    effective_cutoff = min(latest_input, now)
+    if latest_input.microsecond == 0 and effective_cutoff < now:
+        effective_cutoff = min(latest_input + timedelta(microseconds=999999), now)
+    if effective_cutoff <= initial_cutoff:
+        return existing_contacts, set(prepared.get("native_contact_parts", ()))
+
+    from companion_v2.conversation.perception_settings import sent_history_options
+    from companion_v2.sources.dependencies import validation_batch
+
+    snapshot = owner.capture(turn_ctx, effective_cutoff, action="conversation.reply",
+                             **sent_history_options(perception_values, effective_cutoff))
+    runtime = getattr(application, "runtime", None)
+    with validation_batch(runtime, now):
+        items = owner.read(snapshot, turn_ctx, now, action="conversation.reply", round_metadata=True)
+    contacts = list(existing_contacts)
+    eligible = set(prepared.get("native_contact_parts", ()))
+    seen_keys = {
+        (c.get("delivered_at"), c.get("text", ""), c.get("part", {}).get("sequence"))
+        for c in contacts
+    }
+    round_refs = {}
+    next_index = len({c.get("ref") for c in contacts if isinstance(c.get("ref"), str)}) + 1
+    extra_parts = list(prepared.get("native_contact_parts", ()))
+    for item in items:
+        if item.get("owner") not in _SYNCABLE_BACKGROUND_OWNERS:
+            continue
+        part = item.get("_history_part")
+        if not isinstance(part, dict) or type(part.get("sequence")) is not int:
+            continue
+        key = (item.get("delivered_at"), item.get("text", ""), part["sequence"])
+        if key in seen_keys:
+            continue
+        round_key = item.get("_history_round") or f"catchup:{key}"
+        ref = round_refs.get(round_key)
+        if ref is None:
+            ref = f"sent_catchup_{next_index}"
+            next_index += 1
+            round_refs[round_key] = ref
+        visible = {k: v for k, v in item.items() if not k.startswith("_")}
+        image_count = item.get("_history_image_count")
+        if type(image_count) is int and image_count > 0:
+            visible["image_count"] = image_count
+        visible["ref"] = ref
+        visible["part"] = part
+        contacts.append(visible)
+        seen_keys.add(key)
+        if item.get("_history_same_window"):
+            pair = (ref, part["sequence"])
+            if pair not in eligible:
+                eligible.add(pair)
+                extra_parts.append(pair)
+    if isinstance(prepared, dict) and len(extra_parts) != len(prepared.get("native_contact_parts", ())):
+        prepared["native_contact_parts"] = tuple(extra_parts)
+    return tuple(contacts), eligible
 
 
 def request_has_host_kb_results(request) -> bool:
@@ -871,6 +1150,7 @@ def _structured_background(prepared, turn_context, private_context=None, *,
     prefix = base.strip()
     if not current.startswith(prefix):
         return _strip_hoisted_rules(current, hoisted_rules) if hoisted_rules else current
+    eligible_parts = set(prepared.get("native_contact_parts", ()))
     timeline_parts = {(entry["sent_ref"], entry["part"]["sequence"])
                       for group in ("before_input", "after_input")
                       for entry in (private_context or {}).get(group, ()) if "sent_ref" in entry}
@@ -898,10 +1178,11 @@ def _structured_background(prepared, turn_context, private_context=None, *,
             if (skip_official_kb and isinstance(material, Mapping)
                     and str(material.get("kind") or "").startswith(_OFFICIAL_KB_MATERIAL_PREFIX)):
                 continue
-            content = _confirmed_contact(material) if timeline_parts else None
+            content = (_confirmed_contact(material, eligible_parts=eligible_parts)
+                       if timeline_parts else None)
             if content is not None and (content["ref"], content["part"]["sequence"]) in timeline_parts:
                 reduced = dict(content, text_in_private_reply_context=True)
-                del reduced["text"]
+                reduced.pop("text", None)
                 material = dict(material, content=reduced)
             materials.append(material)
         if materials:
@@ -976,18 +1257,32 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     details = {}
     original = prepared.get("native_input")
     if application is not None:
+        eligible_parts = set(prepared.get("native_contact_parts", ()))
+        contacts = tuple(contact for block in prepared.get("prompt_context_blocks", ())
+                         for material in block.get("materials", ())
+                         if (contact := _confirmed_contact(material, eligible_parts=eligible_parts)) is not None)
+        synced = False
+        now = None
         try:
             from companion_v2.conversation.perception_settings import (
                 private_reply_context_options, read_perception_values,
             )
             from companion_v2.conversation.private_reply_context import capture_private_reply_context
-            contacts = tuple(contact for block in prepared.get("prompt_context_blocks", ())
-                             for material in block.get("materials", ())
-                             if (contact := _confirmed_contact(material)) is not None)
             now = application.tasks.now()
             turn_ctx = prepared.get("context")
+            perception_values = read_perception_values(application, turn_ctx, now)
+            try:
+                contacts, eligible_parts = await asyncio.to_thread(
+                    _catchup_confirmed_contacts,
+                    application, turn_ctx, original, prepared, contacts, perception_values, now,
+                )
+            except Exception as catchup_error:
+                logger.warning(
+                    "[CompanionV2] 主动消息补采降级 error_type=%s",
+                    type(catchup_error).__name__,
+                )
             reply_budget = private_reply_context_options(
-                read_perception_values(application, turn_ctx, now),
+                perception_values,
                 non_default_only=True,
             )
             private_context = await asyncio.to_thread(
@@ -996,10 +1291,24 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 confirmed_contacts=contacts, **reply_budget)
             if private_context is not None:
                 _sync_native_contact_history(request, prepared, private_context)
+                synced = True
                 details["private_reply_context"] = _compact_private_reply_context(private_context, request)
-        except Exception:
+        except Exception as error:
             # Optional chronological evidence must not block the ordinary reply.
-            pass
+            logger.warning(
+                "[CompanionV2] 私聊时序上下文准备降级 error_type=%s",
+                type(error).__name__,
+            )
+        if not synced and contacts and eligible_parts:
+            try:
+                _sync_native_contact_history(
+                    request, prepared, _fallback_timeline_from_contacts(contacts, now),
+                )
+            except Exception as sync_error:
+                logger.warning(
+                    "[CompanionV2] 主动消息历史补齐降级 error_type=%s",
+                    type(sync_error).__name__,
+                )
     from .core_reply_mentions import restore_bare_mention_prompt, restore_group_mentions
     restore_group_mentions(event, request, original, native_context)
     restore_bare_mention_prompt(request, prepared)
