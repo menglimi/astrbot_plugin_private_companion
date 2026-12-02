@@ -2087,6 +2087,16 @@ window.CompanionConfigEditors = (() => {
         if (!root) return;
         root.classList.add("config-editors");
         root.textContent = "";
+        if (typeof document !== "undefined" && typeof document.createElement === "function"
+            && names.some(kind => kind === "qzone" || kind === "proactive.contact")) {
+          const banner = document.createElement("aside");
+          banner.className = "laya-hub-jump-banner is-compact";
+          banner.setAttribute?.("role", "note");
+          banner.setAttribute?.("aria-label", "Laya 决策控制中心入口");
+          banner.innerHTML = '<span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span>'
+            + '<button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button>';
+          root.appendChild(banner);
+        }
         for (const kind of names) {
           const holder = document.createElement("div");
           holder.dataset.configHost = kind;

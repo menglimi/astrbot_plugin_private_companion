@@ -517,7 +517,8 @@ window.CompanionStateMaintenance = (() => {
     if(draft.kind==="settings")return configGroup(1,"展示开关","关闭后不再请求对应展示；授权未通过时不会发送。",
       ["typing_enabled","presence_enabled","typing_refresh_seconds"].map(name=>configField(name,values,e,{tile:name==="typing_refresh_seconds",help:name==="typing_refresh_seconds"?"取值为 1–10 秒；只在当前会话有进行中的回复时刷新。":""})).join(""));
     if(draft.kind==="home") {
-      return configGroup(1,"后台状态维护","定期更新角色的身体与心理状态，设置随当前人格共享；与「每日状态巡视」不同，巡视只定时看一眼并留记录，不改数值。",
+      return '<aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含后台状态与日记预筛）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'
+        +configGroup(1,"后台状态维护","定期更新角色的身体与心理状态，设置随当前人格共享；与「每日状态巡视」不同，巡视只定时看一眼并留记录，不改数值。",
         configField("enabled",values,e,{title:"启用状态维护",help:"关闭后暂停后台更新，已有状态记录保留。"})
         +configField("maintenance_grant_scope",values,e,{title:"后台维护授权范围",help:"默认整个角色：开启一次后，该角色的其他私聊窗口自动获得维护授权；仅当前窗口：每个私聊单独授权，适合一个角色被多个用户共用。"})
         +configField("maintenance_minutes",values,e,{title:"更新间隔（分钟）",help:"1–1440 分钟；保存后用于后续维护安排。"}))
@@ -593,7 +594,8 @@ window.CompanionStateMaintenance = (() => {
     }
     if(draft.kind==="mood")return configGroup(1,"心情动力学","概率决定这一轮情绪是否变化，幅度决定一次最多变化多少，半衰期决定多久回归基线。",
       configField("mood_enabled",values,e)+configField("mood_update_probability",values,e,{help:"取值 0–1；例如 0.35 表示 35%。"})+configField("mood_update_max_delta",values,e,{help:"取值 1–4；控制单轮的最大变化。"})+configField("mood_decay_half_life_minutes",values,e,{help:"取值 5–1440 分钟；半衰期越短，越快回归基线。"}));
-    if(draft.kind==="patrol")return configGroup(1,"每日状态巡视","只查看并记录，不推进数值（推进见「后台状态维护」）；使用角色本地时区，超过保留天数的报告会清除。",
+    if(draft.kind==="patrol")return '<aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含每日巡检与后台预筛）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'
+      +configGroup(1,"每日状态巡视","只查看并记录，不推进数值（推进见「后台状态维护」）；使用角色本地时区，超过保留天数的报告会清除。",
       configField("daily_state_patrol_enabled",values,e)+configField("daily_state_patrol_time",values,e,{title:"巡视时刻",help:"按角色本地时区执行；建议在对话最少的时段运行。"})+configField("daily_state_patrol_retention_days",values,e,{title:"报告保留天数",stepper:true,help:"超过天数自动清除，取值范围 3–180 天。"}));
     const base=draft.base,current=base.timeline,dayEnabled=values.applicability==="applicable";
     const observed=current?.cycle_day?`第 ${current.cycle_day} / ${current.cycle_days} 天`:

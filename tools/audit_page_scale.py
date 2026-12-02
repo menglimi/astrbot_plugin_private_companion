@@ -81,7 +81,9 @@ MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page
             # 2026-11-27：统一自动滚动加载状态条全部使用尺度与主题语义令牌。
             "auto-scroll-loader.css",
             # 2026-11-30：左上角自定义品牌图标与裁剪预览弹窗全部使用尺度与主题语义令牌。
-            "brand-icon.css")
+            "brand-icon.css",
+            # Laya 决策控制中心全部使用尺度与主题语义令牌。
+            "laya-control-center.css")
 # 仍在使用自有尺度的页面：只统计，不判定（逐步迁移）。
 # 2026-10-02：`shell.css` 迁入后这里是空的——`pages/陪伴小屋/*.css` 全部走尺度令牌。
 #

@@ -4,6 +4,7 @@ window.CompanionDecisionPage = (() => {
      这组接口只挂在私聊 reply 路由族下，群聊 reply 路由族没有注册它，所以它
      只在私聊窗口出现——暴露在群聊窗口里只会是一张永远读不到数据的空页。 */
   const views = [
+    ["laya", "cpu", "Laya 控制中心"],
     ["overview", "layout-dashboard", "总览"],
     ["response", "bell", "回应判断"],
     ["tempo", "clock-3", "参与节奏"],
@@ -156,6 +157,16 @@ window.CompanionDecisionPage = (() => {
     const interestCount = replyReady ? count(s.group_wakeup_interest_keywords) : null;
     const memberCount = replyReady ? count(s.group_wakeup_primary_member_ids) : null;
     return `
+      <section class="decision-laya-banner" aria-label="Laya 决策控制中心入口">
+        <div class="decision-laya-banner-copy">
+          <span class="decision-laya-banner-icon">${icon("cpu")}</span>
+          <div>
+            <strong>Laya 决策控制中心</strong>
+            <small>统一管理全站 10 项模块 Laya / JEV 决策引擎、一键全局预设与 6 项内置自动门控。</small>
+          </div>
+        </div>
+        <button type="button" class="button small primary" data-decision-open="laya">进入控制中心 ›</button>
+      </section>
       <div class="decision-stats decision-stats-five">
         ${stat("近期群聊判定", records ? `${records.length} / ${shown(limit)} 条` : "—",
           records ? "当前群聊窗口 · 不含消息正文" : "选择群聊窗口后读取")}
@@ -278,6 +289,7 @@ window.CompanionDecisionPage = (() => {
   function renderPanels() {
     if (!root) return;
     for (const [view] of views) {
+      if (view === "laya") continue;
       const panel = root.querySelector?.(`[data-decision-panel="${view}"]`);
       if (panel) panel.innerHTML = panelMarkup(view);
     }
@@ -286,6 +298,7 @@ window.CompanionDecisionPage = (() => {
       const s = setting(), g = participation();
       const replyReady = ready(s);
       const states = {
+        laya: "统一调度 · 一键预设与模块矩阵",
         overview: "四段独立 · 只回应不发起",
         response: `总闸 · ${replyReady ? on(s, "group_wakeup_enabled") ? "默认开" : "已关闭" : "读取中"}`,
         tempo: `冷群重启 · ${flag(s, "group_wakeup_cold_group_enabled")}`,
@@ -321,6 +334,18 @@ window.CompanionDecisionPage = (() => {
     if (jokeHeading) jokeHeading.hidden = view !== "safety";
     const domainLink = root.querySelector?.("[data-decision-domain-link]");
     if (domainLink) domainLink.hidden = view !== "group";
+    if (view === "laya") {
+      const layaHost = root.querySelector?.("#layaControlCenter");
+      if (layaHost) {
+        window.CompanionLayaControlCenter?.mount?.(layaHost, {
+          scopeKind,
+          harassmentApi: harassment.endpoint,
+          onSaved: () => {
+            if (harassment.endpoint && harassmentApplies()) void loadHarassment();
+          },
+        });
+      }
+    }
     if (view === "guard" && harassmentApplies()) void loadHarassment();
     window.CompanionReplyPage?.setDecisionView?.(view);
     const groupEditor = root.querySelector?.("#groupParticipationConfigWorkspace")?.companionConfigEditor;
@@ -383,7 +408,9 @@ window.CompanionDecisionPage = (() => {
        文字，而不是一片空白。 */
     const panels = views.map(([id, , label]) => `<section id="decision-panel-${id}" class="decision-panel"
       role="tabpanel" ${viewScoped(id) ? `aria-labelledby="decision-tab-${id}"` : `aria-label="${label}"`}
-      data-decision-panel="${id}"${activeView === id ? "" : " hidden"}></section>`).join("");
+      data-decision-panel="${id}"${activeView === id ? "" : " hidden"}>${id === "laya"
+        ? '<section id="layaControlCenter" class="laya-hub-host" aria-label="Laya 决策控制中心"></section>'
+        : ""}</section>`).join("");
     root.innerHTML = `<div class="decision-page" data-active-view="${activeView}">
       <nav class="decision-tabs" aria-label="群聊决策分区">
         <div class="decision-tab-list" role="tablist">${tabs}</div>
@@ -495,6 +522,7 @@ window.CompanionDecisionPage = (() => {
         ${guardField("judge_enabled", "语义判断模型（Laya / JEV 四类边界分诊，可选）", "bool", draft, disabled)}
         ${guardField("model_tag_enabled", "模型输出标签（预留，当前版本未接入）", "bool", draft, "disabled")}
       </div>
+      <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含防骚扰边界语义分诊）现已汇总至「Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-decision-open="laya">前往控制中心 ›</button></aside>
       <div class="guard-signals">${guardDetectors.map(item => `<div class="guard-signal">
         ${guardField(item.key, item.label, "bool", draft, disabled)}
         <small>${item.hint}</small>
@@ -805,6 +833,7 @@ window.CompanionDecisionPage = (() => {
   }
 
   function unmount() {
+    window.CompanionLayaControlCenter?.unmount?.();
     if (root) {
       root.removeEventListener?.("click", onClick);
       root.removeEventListener?.("keydown", onKeydown);

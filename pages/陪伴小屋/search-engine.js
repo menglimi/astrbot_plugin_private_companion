@@ -325,6 +325,7 @@
     ["系统提示词", "提示词预览", "核心回复策略", "上下文预算", "reply_policy", "proactive_judge"],
     ["技能", "内置技能", "部署技能", "技能成长", "自定义技能域", "skill", "skills", "agent skill", "companion-deployment"],
     ["gemini decision", "gemini-decision-1", "gemini_decision", "laya", "决策模型", "多模态预审"],
+    ["laya", "jev", "控制中心", "决策中心", "决策控制中心", "统一配置", "laya 控制中心", "laya 决策控制中心", "一键预设"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */
@@ -1039,6 +1040,13 @@
       return { next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform", root: "#pokePolicyWorkspace", targetField: field };
     }
     if (section === "qq_pre_reply_reaction") {
+      if (field === "picker_mode") {
+        return {
+          next: "manage", tab: "decision", subtab: "laya", decisionView: "laya",
+          root: "#layaControlCenter",
+          selector: '[data-laya-hub-row="qq_pre_reply_reaction.picker_mode"], #layaControlCenter',
+        };
+      }
       return {
         next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform",
         root: "#expression-panel-expression-platform",
@@ -1390,6 +1398,27 @@
         help: "配置角色自主联网检索使用的搜索 Provider 与连接测试。",
         aliases: ["联网搜索", "DeepSeek 搜索", "搜索服务", "网页搜索模型"],
         location: { next: "manage", tab: "models", modelsTab: "search", root: "#modelWorkspace" },
+      },
+      {
+        group: "decision.laya",
+        groupTitle: "决策",
+        section: "laya",
+        sectionTitle: "Laya 决策控制中心",
+        field: "laya_control_center",
+        label: "Laya 决策控制中心（统一管理全部模块开关与一键预设）",
+        help: "一屏查看与切换全部 10 项 Laya / JEV 模块决策引擎、一键全局预设及 6 项内置联动门控。",
+        aliases: [
+          "Laya 控制中心", "Laya 决策控制中心", "控制中心", "决策中心", "决策控制中心",
+          "统一配置", "Laya 统一配置", "JEV 控制中心", "一键预设", "laya", "jev",
+        ],
+        location: {
+          next: "manage",
+          tab: "decision",
+          subtab: "laya",
+          decisionView: "laya",
+          root: "#layaControlCenter",
+          selector: ".laya-hub-presets, #layaControlCenter",
+        },
       },
       {
         group: "models.tab",

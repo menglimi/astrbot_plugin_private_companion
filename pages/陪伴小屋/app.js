@@ -300,6 +300,7 @@ function navigationDestination(next,tab='',subtab=''){
     tab=manageTabs.some(item=>item[0]===tab)?tab:'host';
     subtab=tab==='learning'?(['overview','strategy','review','chain','expression','behavior','semantic','reflection'].includes(subtab)?subtab:'overview')
       :tab==='models'?(MODEL_TABS.includes(subtab)?subtab:'fn')
+      :tab==='decision'?(['laya','overview','response','tempo','safety','guard','group'].includes(subtab)?subtab:'')
       :tab==='expression'?(['text','segment','style','cleanup','voice','components','checks','timing','platform','reaction','group'].includes(subtab)?subtab:'')
       :tab==='maintenance'?(['diagnostics','delivery','reply-diagnostics','cache','efficiency','recent','prompts','system-prompts','logs','patrol'].includes(subtab)?subtab:'')
         :tab==='data'?(['storage','tuning','backup','migration','port'].includes(subtab)?subtab:'storage')
@@ -386,6 +387,9 @@ function navigate(next,tab,subtab='',{replace=false,scroll=true}={}){
   const inPlaceModelsTab=navigationInitialized&&!shell?.furniture&&route==='manage'&&manageTab==='models'&&shell?.section==='models'
     &&destination.next==='manage'&&destination.tab==='models'
     &&typeof window.CompanionModelsPage?.selectTab==='function'&&Boolean(document.querySelector?.('#modelWorkspace'));
+  const inPlaceDecisionView=navigationInitialized&&!shell?.furniture&&route==='manage'&&manageTab==='decision'&&shell?.section==='decision'
+    &&destination.next==='manage'&&destination.tab==='decision'&&Boolean(destination.subtab)
+    &&typeof window.CompanionDecisionPage?.setView==='function'&&Boolean(document.querySelector?.('#decisionWorkspace'));
   const commit=()=>{
     closeDetail();route=destination.next;
     if(route==='life'){
@@ -415,22 +419,25 @@ function navigate(next,tab,subtab='',{replace=false,scroll=true}={}){
     if(inPlaceModelsTab){
       window.CompanionModelsPage.selectTab(modelsPane,{notify:false});
       navigationInitialized=true;
+    }else if(inPlaceDecisionView){
+      window.CompanionDecisionPage.setView(destination.subtab);
+      navigationInitialized=true;
     }else if(!same){render();navigationInitialized=true;}
     /* 二级状态（感知分段、状态页图块）不在渲染函数里，渲染完再切一次，
        这样从地址栏进来也能落到同一屏。 */
-    if(!same&&destination.next==='manage'&&destination.tab==='perception'&&destination.subtab)
+    if(!same&&!inPlaceDecisionView&&destination.next==='manage'&&destination.tab==='perception'&&destination.subtab)
       requestAnimationFrame(()=>activatePerceptionTab('config-'+destination.subtab,{scroll:false}));
-    if(!same&&destination.next==='manage'&&destination.tab==='understanding'&&destination.subtab)
+    if(!same&&!inPlaceDecisionView&&destination.next==='manage'&&destination.tab==='understanding'&&destination.subtab)
       requestAnimationFrame(()=>window.CompanionUnderstandingPage?.select?.(destination.subtab));
-    if(!same&&destination.next==='manage'&&destination.tab==='decision'&&destination.subtab)
+    if(!same&&!inPlaceDecisionView&&destination.next==='manage'&&destination.tab==='decision'&&destination.subtab)
       requestAnimationFrame(()=>window.CompanionDecisionPage?.setView?.(destination.subtab));
-    if(!same&&destination.next==='manage'&&destination.tab==='contact'&&destination.subtab)
+    if(!same&&!inPlaceDecisionView&&destination.next==='manage'&&destination.tab==='contact'&&destination.subtab)
       requestAnimationFrame(()=>document.querySelector(`#contactWorkspace [data-view="${destination.subtab}"]`)?.click());
-    if(!same&&destination.next==='life'&&destination.tab==='state'&&destination.subtab)
+    if(!same&&!inPlaceDecisionView&&destination.next==='life'&&destination.tab==='state'&&destination.subtab)
       requestAnimationFrame(()=>window.CompanionStatePage?.openFeature?.(destination.subtab));
-    if(scroll&&!same&&!inPlaceModelsTab)window.scrollTo({top:0,behavior:'instant'});
+    if(scroll&&!same&&!inPlaceModelsTab&&!inPlaceDecisionView)window.scrollTo({top:0,behavior:'instant'});
   };
-  if(same||inPlaceModelsTab){commit();return true;}
+  if(same||inPlaceModelsTab||inPlaceDecisionView){commit();return true;}
   return afterPageLeave(ticket,commit);
 }
 /* Cross-page modules and workspace iframes use this public entry point. */
@@ -6617,6 +6624,7 @@ const searchIndex=[
   ['现实触及','屏幕读取、手机摄像头授权与米家家居','radio','manage','perception',{perceptionTab:'config-screen',aliases:['屏幕','摄像头','米家','设备授权']}],
   ['理解','图片、视频、文件、网页与合并转发理解','brain-circuit','manage','understanding',{understandingTab:'overview',aliases:['图片理解','视频理解','文件理解','网页理解','合并转发']}],
   ['决策','本轮唤醒、回复节奏、安全防护与群聊参与判断','brain','manage','decision',{decisionView:'overview',aliases:['群聊参与','唤醒','插话','安全防护']}],
+  ['Laya 决策控制中心','统一管理全部 Laya / JEV 模块开关、一键预设与内置联动门控','cpu','manage','decision',{subtab:'laya',decisionView:'laya',aliases:['Laya 控制中心','决策控制中心','控制中心','决策中心','统一配置','Laya 统一配置','Laya','JEV','laya','jev']}],
   ['行动','QQ 空间能力开关、频控与主题策略、发说说与拓展行动能力','play','manage','action',{aliases:['QQ 空间','说说','好友动态','空间','空间能力开关','频控与主题策略']}],
   ['主动联系','主动契机、强度档位、联系节律盘、晨间唤醒与开口闸门','heart-handshake','manage','contact',{contactView:'dial',aliases:['节律盘','免打扰','晨间唤醒','契机','开口闸门','强度档位','主动联系强度','联系节奏']}],
   ['主动检视','查看主动联系素材池、外部素材、历史主动记录与触发诊断','sparkles','manage','contact',{contactView:'materials',aliases:['素材与主动检视','外部素材','主动记录','主动素材池','内部记录']}],
@@ -7897,6 +7905,7 @@ document.addEventListener('click',event=>{
       el.dataset.manageSubtab,el.dataset.setupReplySection);
     else navigate(el.dataset.go,el.dataset.lifeTarget||el.dataset.manage,el.dataset.manageSubtab);
     if(el.dataset.outputTarget)activateOutputTab(el.dataset.outputTarget,{focus:true,scroll:true});
+    if(el.dataset.decisionView)requestAnimationFrame(()=>window.CompanionDecisionPage?.setView?.(el.dataset.decisionView));
     if(el.dataset.contactView)requestAnimationFrame(()=>document.querySelector(`#contactWorkspace [data-view="${el.dataset.contactView}"]`)?.click());
     if(modelTabs.includes(el.dataset.modelTabTarget))requestAnimationFrame(()=>document.querySelector(`#modelWorkspace [data-model-tab="${el.dataset.modelTabTarget}"]`)?.click());
     if(el.dataset.understandingTabTarget)requestAnimationFrame(()=>window.CompanionUnderstandingPage?.select?.(el.dataset.understandingTabTarget,{focus:true}));

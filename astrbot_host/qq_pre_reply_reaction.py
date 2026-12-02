@@ -94,7 +94,7 @@ def read_settings(config: Any) -> dict[str, Any]:
     settings["emoji_type"] = str(settings["emoji_type"] or "").strip()
     settings["scope"] = "all" if str(settings["scope"]).strip() == "all" else "companion"
     raw_picker = str(settings.get("picker_mode") or "auto_jev").strip().lower()
-    settings["picker_mode"] = "static" if raw_picker == "static" else "auto_jev"
+    settings["picker_mode"] = "static" if raw_picker in {"static", "fixed"} else "auto_jev"
     try:
         timeout = float(settings["timeout_seconds"])
     except (TypeError, ValueError):

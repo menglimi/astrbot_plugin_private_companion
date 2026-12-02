@@ -1792,7 +1792,10 @@ window.CompanionReplyPage = (() => {
       ? `<aside class="reply-scope-note" role="note" data-reply-part="scope">${perceptionScopeNote(options.perceptionModule || "overview")}</aside>`
       : '<aside class="reply-scope-note" role="note" data-reply-part="scope">' +
         expressionScopeNote(options.expressionModule) + '</aside>';
-    root.innerHTML = scopeNote + '<div data-reply-part="settings"></div>'
+    const layaJumpBanner = (options.view === "expression" || options.view === "decision")
+      ? '<aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'
+      : "";
+    root.innerHTML = scopeNote + layaJumpBanner + '<div data-reply-part="settings"></div>'
       + (options.view === "expression" || !options.view
         ? '<div data-reply-part="preview"></div>' : "") + diagnostics;
     root.addEventListener("input", onInput);
