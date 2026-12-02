@@ -221,16 +221,24 @@ class QzoneWebAPI:
         return await self._run(resolve)
 
     async def scan_comments(self):
-        """评论收件箱这一轮该回哪几条——只读，不发送、不调模型。"""
+        """评论收件箱这一轮该回哪几条——只读，不发送公开动作。"""
         async def scan(access, service, at):
             context = access.context
-            scanner, owner = await self._scanner(service, context, runtime=access.runtime)
+            scanner, owner = await self._scanner(
+                service, context, runtime=access.runtime, application=access.application,
+            )
             plan = await scanner.scan(owner=owner, context=context, at=at)
             return {"due": plan.due, "reason": plan.reason,
                     "candidates": [{"post_ref": item.post_ref, "post_id": item.post_id,
                                     "author": item.author, "author_key": item.event.author,
-                                    "text": item.text, "operation_key": item.operation_key}
+                                    "text": item.text, "operation_key": item.operation_key,
+                                    "action": item.action, "triage_tier": item.triage_tier}
                                    for item in plan.candidates],
+                    "like_only": [{"post_ref": item.post_ref, "post_id": item.post_id,
+                                   "author": item.author, "author_key": item.event.author,
+                                   "text": item.text, "operation_key": item.operation_key,
+                                   "action": item.action, "triage_tier": item.triage_tier}
+                                  for item in plan.like_only],
                     "skipped": [{"reason": reason, "event_id": event_id}
                                 for reason, event_id in plan.skipped],
                     "next_scan_at": plan.cursor.next_scan_at.isoformat() if plan.cursor.next_scan_at else None,
@@ -295,21 +303,31 @@ class QzoneWebAPI:
         session = self.controller.session or self.controller.last_session
         return session.profile.target
 
-    async def _scanner(self, service, context, *, runtime=None):
+    async def _scanner(self, service, context, *, runtime=None, application=None):
         """扫描器要三样东西：缓存好的凭据（拿空间账号）、运行库、以及角色的账本归属。
 
         账号来自凭据本身（``uin``），不猜、也不允许页面指定——账本按账号分档，
         认错账号就会把别人的回复算到这个号头上。
         """
         from companion_v2.qzone.comment_scan import CommentScanner
+        from companion_v2.qzone.hybrid_gate import QzoneHybridGate, resolve_routed_light_provider
         from companion_v2.qzone.inbox import CommentInbox
         from companion_v2.qzone.service import owner_key
 
         credential = await service.transport.credential()
         target_runtime = runtime if runtime is not None else self.controller.runtime
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        app = application if application is not None else getattr(session, "application", None)
+        laya_resolver = getattr(app, "laya_decision_resolver", None)
+        gate = QzoneHybridGate(
+            laya_resolver=laya_resolver,
+            llm_provider_resolver=lambda ctx, *, at=None, fallback_provider=None: resolve_routed_light_provider(
+                self.controller, session, app, ctx, at=at, fallback_provider=fallback_provider,
+            ),
+        )
         scanner = CommentScanner(service=service, inbox=CommentInbox(target_runtime, now=self.controller.now),
                                  runtime=target_runtime, platform=context.scope.platform,
-                                 login=str(credential.uin), now=self.controller.now)
+                                 login=str(credential.uin), now=self.controller.now, gate=gate)
         return scanner, owner_key(context)
 
     def _planner(self, runtime=None):

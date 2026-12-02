@@ -22,10 +22,10 @@ import warnings
 from companion_v2.decision.contract import (CONFIGURABLE_DECISION_FIELDS, DECISION_DEFAULTS, LayaDecision,
                        DecisionContractError, deterministic_skip_reason, parse_decision)
 from companion_v2.decision.prompt import (
-    DECISION_QUESTIONS, INTERVENTION_CHOICES, TURN_COMPLETENESS_CHOICES,
+    DECISION_QUESTIONS, INTERVENTION_CHOICES, QZONE_GATE_CHOICES, TURN_COMPLETENESS_CHOICES,
     build_state, decision_questions, facts_document, intervention_question,
-    render_intervention_state, render_model_state,
-    render_turn_completeness_state, turn_completeness_question,
+    qzone_gate_question, render_intervention_state, render_model_state,
+    render_qzone_gate_state, render_turn_completeness_state, turn_completeness_question,
 )
 from companion_v2.decision.store import (
     CHAT_COMPLETIONS_ENDPOINT_REQUIRED, MODE_MODELS, SYSTEMONE_ENDPOINT_REQUIRED,
@@ -810,6 +810,71 @@ class LayaDecisionClient:
             {"name": "inference", "status": "ok"},
             {"name": "contract_conversion", "status": "ok"}],
             "turn_state": choice}
+        if local_runtime is not None:
+            self.last_trace["processing"]["local_runtime"] = local_runtime
+        return choice
+
+    async def classify_qzone_gate(self, kind: str, facts: dict, *,
+                                  timeout_seconds: float | None = None) -> str:
+        """Run one single-head QZone semantic gate check via local Laya, SystemOne, or JEV."""
+        allowed = QZONE_GATE_CHOICES.get(kind)
+        if allowed is None:
+            raise LayaClientError("laya_facts_invalid", f"unsupported qzone gate kind: {kind}")
+        if type(facts) is not dict:
+            raise LayaClientError("laya_facts_invalid", "qzone gate classification requires a facts object")
+        effective_timeout = float(self.timeout_seconds)
+        if timeout_seconds is not None and type(timeout_seconds) in (int, float) and timeout_seconds > 0:
+            effective_timeout = min(effective_timeout, float(timeout_seconds))
+        self.last_trace = {}
+        questions = qzone_gate_question(kind)
+        state = render_qzone_gate_state(kind, facts)
+        model_state = render_model_state(state)
+        self.last_trace = {
+            "request": {"model": self.model, "state": model_state, "questions": questions, "sent": False},
+            "response": None,
+            "processing": {"stages": [{"name": "request_preparation", "status": "ok"}]},
+        }
+        raw_result, local_runtime = None, None
+        if self.mode == "local":
+            _require_cuda()
+            if local_runtime_status(local_model_path=self.local_model_path)["local_runtime_state"] == "warming":
+                raise LayaClientError("laya_initializing", "Laya 本地模型正在预热")
+            try:
+                self.last_trace["request"]["sent"] = True
+                options = {"local_model_path": self.local_model_path} if self.local_model_path.strip() else {}
+                raw_result, local_runtime = await asyncio.wait_for(
+                    _run_local_predict(state, questions, **options), timeout=effective_timeout)
+            except asyncio.TimeoutError as error:
+                raise LayaClientError("laya_inference_timeout", "Laya QQ 空间门控判断超时") from error
+            self.last_trace["response"] = {"format": "python_object",
+                "body": _diagnostic_response_text(raw_result),
+                "value": raw_result if type(raw_result) is dict else None}
+        else:
+            self.last_trace["request"]["sent"] = True
+            if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
+                raw_body = await self._post(model_state, questions, timeout_seconds=effective_timeout)
+            else:
+                try:
+                    raw_body = await asyncio.wait_for(
+                        self._post(model_state, questions), timeout=effective_timeout)
+                except asyncio.TimeoutError as error:
+                    raise LayaClientError("laya_inference_timeout", "Laya QQ 空间门控判断超时") from error
+            self.last_trace["response"] = {"format": "json", "body": raw_body}
+            raw_result = self._parse_body(raw_body)
+            self.last_trace["response"]["value"] = raw_result
+        if type(raw_result) is not dict:
+            raise LayaClientError("laya_response_invalid", "Laya qzone gate result is not an object")
+        answers = raw_result.get("answers")
+        answer = answers.get(kind) if type(answers) is dict else None
+        choice = answer.get("choice") if type(answer) is dict and answer.get("type") == "choice" else None
+        if type(choice) is not str or choice not in allowed:
+            raise LayaClientError("laya_contract_invalid", f"Laya returned an unsupported {kind} category")
+        if self.mode == "local":
+            _LOCAL_READY.add(_source_key(self.local_model_path))
+        self.last_trace["processing"] = {"stages": [
+            {"name": "inference", "status": "ok"},
+            {"name": "contract_conversion", "status": "ok"}],
+            kind: choice}
         if local_runtime is not None:
             self.last_trace["processing"]["local_runtime"] = local_runtime
         return choice

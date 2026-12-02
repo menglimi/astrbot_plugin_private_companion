@@ -19,9 +19,11 @@ V1 的对应配置是 ``enable_qzone_life_publish`` +
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
+import re
 
 from companion_v2.execution.models import digest, normalize_utc
 
@@ -44,6 +46,51 @@ MAX_RECENT_POST_CHARS = 120
 MAX_LIFE_ITEMS = 6
 MAX_ALBUM_CANDIDATES = 8
 MAX_IMAGE_PROMPT_CHARS = 1000
+SHORT_POST_THRESHOLD = 35
+MEDIUM_POST_THRESHOLD = 45
+ESSAY_HARD_LENGTH = 130
+ESSAY_SHORT_CADENCE_LENGTH = 85
+
+_LEADING_NOISE = re.compile(r"^[\s\"'“”‘’「」『』【】\[\]()（）《》<>·•\-—…,:;，。！？!?.]+")
+_GANG_OPENER = re.compile(r"^刚(?:刚|才)?")
+_JINTIAN_OPENER = re.compile(r"^今(?:天|日|早|晚|晨)")
+_REPETITIVE_DIARY_OPENERS = ("最近", "此刻", "这会儿", "原来", "其实", "忽然", "突然")
+_ESSAY_CLICHE_PATTERNS = (
+    "真是治愈",
+    "治愈的一天",
+    "生活的温柔",
+    "生活的小确幸",
+    "小确幸",
+    "岁月的静好",
+    "岁月静好",
+    "忙碌之余",
+    "内心感到无比",
+    "这一刻觉得",
+    "记录一下今天",
+    "不得不说",
+    "总的来说",
+    "总之今天",
+    "愿每一个",
+    "或许这就是",
+    "让人倍感",
+    "平淡却充实",
+    "满载而归的一天",
+    "收获满满的一天",
+)
+
+
+@dataclass(frozen=True)
+class CadenceGuidance:
+    """Deterministic anti-essay length & opener guidance derived from recent 5 posts."""
+
+    mode: str  # "short_fragment" | "medium_share" | "natural_mix"
+    min_chars: int
+    max_chars: int
+    length_hint: str
+    json_text_hint: str
+    banned_openers: tuple[str, ...]
+    opener_hint: str
+    recent_lengths: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -255,13 +302,263 @@ def _album_block(album_candidates):
     return "\n".join(lines)
 
 
+def _fp_clean(value, limit):
+    return "".join(str(value or "").split())[:limit]
+
+
+def _normalize_diaries_for_fingerprint(diaries):
+    if not diaries:
+        return []
+    if isinstance(diaries, str):
+        cleaned = _fp_clean(diaries, MAX_DIARY_CHARS)
+        return [{"local_date": "", "body": cleaned}] if cleaned else []
+    if not isinstance(diaries, (list, tuple)):
+        cleaned = _fp_clean(diaries, MAX_DIARY_CHARS)
+        return [{"local_date": "", "body": cleaned}] if cleaned else []
+    normalized = []
+    for item in diaries[:3]:
+        if isinstance(item, dict):
+            day = _fp_clean(item.get("local_date"), 20)
+            body = _fp_clean(item.get("body"), MAX_DIARY_CHARS)
+            if day or body:
+                normalized.append({"local_date": day, "body": body})
+        else:
+            body = _fp_clean(item, MAX_DIARY_CHARS)
+            if body:
+                normalized.append({"local_date": "", "body": body})
+    return normalized
+
+
+def _normalize_activities_for_fingerprint(activities):
+    if not activities or isinstance(activities, (str, bytes)):
+        return []
+    normalized = []
+    for item in tuple(activities)[:MAX_LIFE_ITEMS]:
+        if isinstance(item, dict):
+            entry = {
+                "state": _fp_clean(item.get("state"), 24),
+                "description": _fp_clean(item.get("description"), 140),
+                "checkpoint": _fp_clean(item.get("checkpoint"), 100),
+                "reflection": _fp_clean(item.get("reflection"), 120),
+                "updated_at": _fp_clean(item.get("updated_at"), 48),
+            }
+            if any(entry.values()):
+                normalized.append(entry)
+        else:
+            line = _fp_clean(item, 180)
+            if line:
+                normalized.append({"text": line})
+    return normalized
+
+
+def _normalize_schedules_for_fingerprint(schedules):
+    if not schedules or isinstance(schedules, (str, bytes)):
+        return []
+    normalized = []
+    for item in tuple(schedules)[:MAX_LIFE_ITEMS]:
+        if isinstance(item, dict):
+            entry = {
+                "state": _fp_clean(item.get("state"), 24),
+                "title": _fp_clean(item.get("title"), 100),
+                "detail": _fp_clean(item.get("detail"), 120),
+                "start": _fp_clean(item.get("start"), 32),
+                "end": _fp_clean(item.get("end"), 32),
+            }
+            if any(entry.values()):
+                normalized.append(entry)
+        else:
+            line = _fp_clean(item, 180)
+            if line:
+                normalized.append({"text": line})
+    return normalized
+
+
+def material_fingerprint(*, diaries=(), activities=(), schedules=()) -> str:
+    """Compute a deterministic fingerprint of recent diary/schedule/activity materials.
+
+    Returns ``""`` when all three life-material sources are empty so roles that
+    do not populate diary/activity/schedule tables continue to rely on normal
+    interval and recent-post dedup rather than stalling permanently.
+    """
+    norm_diaries = _normalize_diaries_for_fingerprint(diaries)
+    norm_activities = _normalize_activities_for_fingerprint(activities)
+    norm_schedules = _normalize_schedules_for_fingerprint(schedules)
+    if not norm_diaries and not norm_activities and not norm_schedules:
+        return ""
+    return digest({
+        "kind": "qzone.material_delta.v1",
+        "diaries": norm_diaries,
+        "activities": norm_activities,
+        "schedules": norm_schedules,
+    })
+
+
+def has_material_delta(fingerprint: str, last_fingerprint: str) -> bool:
+    """Return False when a non-empty material snapshot matches the last published one."""
+    current = str(fingerprint or "").strip()
+    previous = str(last_fingerprint or "").strip()
+    if not current or not previous:
+        return True
+    return current != previous
+
+
+def _leading_text(text: str) -> str:
+    return _LEADING_NOISE.sub("", str(text or "").strip())
+
+
+def _compact_len(text: str) -> int:
+    return len("".join(str(text or "").split()))
+
+
+def _detect_banned_openers(recent_posts: tuple[str, ...]) -> tuple[str, ...]:
+    if not recent_posts:
+        return ()
+    banned: list[str] = []
+
+    def add(token: str) -> None:
+        if token and token not in banned:
+            banned.append(token)
+
+    cleaned_heads = [_leading_text(post) for post in recent_posts]
+    cleaned_heads = [head for head in cleaned_heads if head]
+    if not cleaned_heads:
+        return ()
+    last = cleaned_heads[-1]
+    if _GANG_OPENER.match(last):
+        for token in ("刚", "刚刚", "刚才"):
+            add(token)
+    if _JINTIAN_OPENER.match(last):
+        for token in ("今天", "今早", "今晚", "今日"):
+            add(token)
+    for token in _REPETITIVE_DIARY_OPENERS:
+        if last.startswith(token):
+            add(token)
+    # Catch repeated 2-char openers across the last 2 posts or >=2 of last 5.
+    prefixes = [head[:2] for head in cleaned_heads if len(head) >= 2]
+    if len(prefixes) >= 2 and prefixes[-1] == prefixes[-2]:
+        add(prefixes[-1])
+    for prefix, count in Counter(prefixes).items():
+        if count >= 2:
+            add(prefix)
+    return tuple(banned[:8])
+
+
+def cadence_profile(recent_publish_texts=(), *, now=None) -> CadenceGuidance:
+    """Derive natural varied social-feed length & opener cadence from the last 5 posts."""
+    _ = now
+    if not recent_publish_texts or isinstance(recent_publish_texts, (str, bytes)):
+        recent = ()
+    else:
+        recent = tuple(
+            cleaned for item in tuple(recent_publish_texts)[-MAX_RECENT_POSTS:]
+            if (cleaned := _clean(item, MAX_RECENT_POST_CHARS))
+        )
+    lengths = tuple(_compact_len(item) for item in recent)
+    banned = _detect_banned_openers(recent)
+
+    last_len = lengths[-1] if lengths else 0
+    last_two_short = len(lengths) >= 2 and lengths[-1] <= SHORT_POST_THRESHOLD and lengths[-2] <= SHORT_POST_THRESHOLD
+    recent_heavy = (
+        last_len > SHORT_POST_THRESHOLD
+        or (len(lengths) >= 2 and sum(1 for value in lengths[-3:] if value > MEDIUM_POST_THRESHOLD) >= 2)
+    )
+
+    if recent_heavy:
+        mode = "short_fragment"
+        min_chars, max_chars = 12, 35
+        length_hint = "12 到 35 字的随手生活短句（一两句讲完当下画面、动作或念头，干脆利落，不要铺垫或结尾升华）"
+        json_text_hint = "12到35字的随手短句说说正文"
+    elif last_two_short:
+        mode = "medium_share"
+        min_chars, max_chars = 50, 100
+        length_hint = "50 到 100 字的具体生活片段（可以展开写一个小场景的细节，口语自然，依然不要写成抒情日记或总结体）"
+        json_text_hint = "50到100字的自然生活片段说说正文"
+    else:
+        mode = "natural_mix"
+        min_chars, max_chars = 12, 100
+        length_hint = "12 到 35 字的随手生活短句，或 50 到 100 字的具体小片段（随素材自然发挥，切忌硬凑字数或写成日记体小作文）"
+        json_text_hint = "12到35字短句或50到100字生活片段的说说正文"
+
+    if banned:
+        joined = " / ".join(banned)
+        opener_hint = (
+            f"禁止连续以「{joined}」开头（最近刚发过的说说已用过同类起手）；"
+            "换个切入点，直接从画面、声音、物件或当下小动作起笔。"
+        )
+    else:
+        opener_hint = (
+            "不要机械套用「今天……」「刚……」这类流水账日记开头，直接从具体画面、声音、物件或当下感受切入。"
+        )
+    return CadenceGuidance(
+        mode=mode,
+        min_chars=min_chars,
+        max_chars=max_chars,
+        length_hint=length_hint,
+        json_text_hint=json_text_hint,
+        banned_openers=banned,
+        opener_hint=opener_hint,
+        recent_lengths=lengths,
+    )
+
+
+def looks_like_ai_diary_essay(text: str, *, cadence: CadenceGuidance | None = None) -> tuple[bool, tuple[str, ...]]:
+    """0ms heuristic screening for AI-diary / essay-like QZone drafts."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False, ()
+    reasons: list[str] = []
+    compact_len = _compact_len(raw)
+    if compact_len > ESSAY_HARD_LENGTH:
+        reasons.append("overlong")
+    elif cadence is not None and cadence.mode == "short_fragment" and compact_len > ESSAY_SHORT_CADENCE_LENGTH:
+        reasons.append("exceeds_short_cadence")
+    paragraphs = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(paragraphs) >= 3:
+        reasons.append("multi_paragraph")
+    if any(pattern in raw for pattern in _ESSAY_CLICHE_PATTERNS):
+        reasons.append("essay_cliche")
+    head = _leading_text(raw)
+    if cadence is not None and cadence.banned_openers:
+        if any(head.startswith(opener) for opener in cadence.banned_openers):
+            reasons.append("banned_consecutive_opener")
+    return bool(reasons), tuple(reasons)
+
+
+def build_concise_trim_request(text: str, *, profile=None, style="", cadence: CadenceGuidance | None = None):
+    """Build a single-shot concise rewrite prompt when post-draft screening flags an essay."""
+    guidance = cadence or cadence_profile(())
+    target_band = (
+        "12 到 35 字" if guidance.mode == "short_fragment" else "20 到 75 字"
+    )
+    system = (
+        "你在帮角色把一段写得像 AI 小作文或日记总结的 QQ 空间草稿改短、改自然。"
+        "严格保留草稿里真实发生的事件与细节，绝不编造新事件、不提 AI 或提示词，"
+        "去掉抒情套话、总结升华和多余铺垫，只输出改写后的空间说说正文。"
+    )
+    parts = []
+    facts = profile_line(profile)
+    if facts:
+        parts.append("角色资料：" + facts)
+    extra = _clean(style, MAX_STYLE_CHARS)
+    if extra:
+        parts.append("口吻参考：" + extra)
+    parts.append("原草稿：\n" + str(text or "").strip())
+    parts.append(
+        f"改写要求：压到 {target_band}，像真人随手发 QQ 空间的口语片段。"
+        + guidance.opener_hint
+        + " 只输出正文，不要引号、标题、Markdown 或解释。"
+    )
+    return {"system": system, "prompt": "\n\n".join(parts)}
+
+
 def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
                   activities=(), schedules=(), album_candidates=(), can_generate_image=False):
-    """Build the life-publish drafting prompt (plain text or event-matched image+text plan)."""
+    """Build the life-publish drafting prompt with varied social-feed cadence."""
     at = normalize_utc(now, field="qzone life publish clock")
-    system = ("你就是这个人，用自己的口吻写 QQ 空间说说。只写你真实经历过或正在经历的"
+    cadence = cadence_profile(recent_publish_texts, now=at)
+    system = ("你就是这个人，用自己的口吻随手发 QQ 空间说说。只写你真实经历过或正在经历的"
               "日常、感受和观察，不编造没有发生的事，不提 AI、模型、插件或提示词，"
-              "不写系统说明，不把计划写成已经发生。")
+              "不写系统说明，不把计划写成已经发生。像真人发动态一样自然克制，不要写成散文、日记总结或鸡汤。")
     facts = profile_line(profile)
     fragments = []
     if facts:
@@ -285,6 +582,10 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
     extra = _clean(style, MAX_STYLE_CHARS)
     if extra:
         fragments.append("表达风格参考（只影响语气和用词，不改变事实）：" + extra)
+    fragments.append(
+        f"空间节奏建议（反小作文）：本次请写 {cadence.length_hint}。{cadence.opener_hint}"
+        "不要写「真是治愈的一天」「感受到生活的温柔」这类 AI 总结句，也不需要强行凑字数。"
+    )
     if can_generate_image or album_block:
         sources = []
         if can_generate_image:
@@ -294,10 +595,10 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
         sources.append("none（不配图，仅发纯文字）")
         fragments.append(
             "请先从上面的日记、生活活动或日程中挑一个具体且真实发生/正在经历的时刻，"
-            "围绕这【同一个事件】写出 60 到 150 字的第一人称空间说说正文，并决定是否配图（"
+            f"围绕这【同一个事件】写出第一人称空间说说正文（{cadence.json_text_hint}），并决定是否配图（"
             + "、".join(sources) + "），确保文案与配图画面一致。\n"
             "只输出一个 JSON 对象，不要 Markdown 代码块或额外解释，字段固定为：\n"
-            '{"event_summary":"不超过60字的事件概要","text":"60到150字的空间说说正文",'
+            '{"event_summary":"不超过60字的事件概要","text":"' + cadence.json_text_hint + '",'
             '"image_source":"' + ("generate|album|none" if (can_generate_image and album_block)
                                   else "generate|none" if can_generate_image else "album|none") + '",'
             '"album_image_id":"选用 album 时填上面的 image_id，否则留空",'
@@ -306,8 +607,10 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
             "注意：只有角色本人需要出现在画面里（如散步、读书、自拍）时 include_character 才填 true，纯景物或静物填 false。"
         )
     else:
-        fragments.append("写一条 60 到 150 字的空间说说，第一人称，具体、有生活感。"
-                         "只输出正文本身，不要标题、引号、Markdown、话题标签或解释。")
+        fragments.append(
+            f"写一条第一人称空间说说（{cadence.json_text_hint}），具体、口语、有生活感。"
+            "只输出正文本身，不要标题、引号、Markdown、话题标签或解释。"
+        )
     return {"system": system, "prompt": "\n\n".join(fragments)}
 
 
@@ -372,6 +675,8 @@ def parse_plan(raw, *, allowed_album_ids=(), allow_generate=False):
     return LifeDraft(text=parse_draft(raw))
 
 
-__all__ = ["ATTEMPT_KEY", "Decision", "KIND", "LifeDraft", "MAX_TEXT_CHARS", "SCENE", "TOPIC",
-           "build_request", "decide", "operation_key", "parse_draft", "parse_plan", "profile_line",
+__all__ = ["ATTEMPT_KEY", "CadenceGuidance", "Decision", "KIND", "LifeDraft", "MAX_TEXT_CHARS",
+           "RETRY_KEY", "SCENE", "TOPIC", "build_concise_trim_request", "build_request",
+           "cadence_profile", "decide", "has_material_delta", "looks_like_ai_diary_essay",
+           "material_fingerprint", "operation_key", "parse_draft", "parse_plan", "profile_line",
            "should_attempt"]

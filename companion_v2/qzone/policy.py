@@ -48,6 +48,7 @@ class QzoneRuntimeState:
     topic_publish_count: dict = field(default_factory=dict)
     recent_publish_texts: tuple = ()
     recent_publish_media: tuple = ()
+    last_material_fingerprint: str = ""
 
     @classmethod
     def restore(cls, value):
@@ -72,7 +73,8 @@ class QzoneRuntimeState:
                    recent_publish_texts=tuple(str(item)[:400] for item in
                                                (value.get("recent_publish_texts") or ()))[:RECENT_PUBLISH_TEXTS],
                    recent_publish_media=tuple(str(item) for item in
-                                              (value.get("recent_publish_media") or ()))[-RECENT_PUBLISH_TEXTS:])
+                                              (value.get("recent_publish_media") or ()))[-RECENT_PUBLISH_TEXTS:],
+                   last_material_fingerprint=str(value.get("last_material_fingerprint") or "")[:128])
 
     def document(self):
         return asdict(self)
@@ -311,7 +313,7 @@ def publish_reason(state, settings, *, text, at, day, topic=None, scene=None,
     return ""
 
 
-def note_publish(state, *, text, at, day, topic=None, media_key=""):
+def note_publish(state, *, text, at, day, topic=None, media_key="", material_fingerprint=None):
     recent = (tuple([*state.recent_publish_texts, str(text)[:400]])[-RECENT_PUBLISH_TEXTS:]
               if str(text or "").strip() else state.recent_publish_texts)
     count = state.publish_count + 1 if state.publish_day == day else 1
@@ -319,6 +321,8 @@ def note_publish(state, *, text, at, day, topic=None, media_key=""):
                    last_action_at={**state.last_action_at, "publish": stamp(at)})
     if media_key:
         changes["recent_publish_media"] = (*state.recent_publish_media, media_key)[-RECENT_PUBLISH_TEXTS:]
+    if material_fingerprint is not None:
+        changes["last_material_fingerprint"] = str(material_fingerprint)[:128]
     if topic is not None:
         topic_key = normalize_topic(topic).value
         topic_day = dict(state.topic_publish_day)
@@ -329,6 +333,11 @@ def note_publish(state, *, text, at, day, topic=None, media_key=""):
         changes.update(topic_last_action_at={**state.topic_last_action_at, topic_key: stamp(at)},
                        topic_publish_day=topic_day, topic_publish_count=topic_count)
     return replace(state, **changes)
+
+
+def note_material_fingerprint(state, fingerprint):
+    """Record the latest published life-material fingerprint on runtime state."""
+    return replace(state, last_material_fingerprint=str(fingerprint or "")[:128])
 
 
 class QzoneRuntimeStore:
@@ -369,4 +378,4 @@ class QzoneRuntimeStore:
 __all__ = ["COOLDOWN_STEPS", "KIND", "QzoneRuntimeState", "QzoneRuntimeStore",
            "SHORT_TEXT_SIMILARITY_CHARS", "SIMILARITY_RATIO", "SIMILARITY_THRESHOLD",
            "action_reason", "block_reason", "clear_failure", "ngram_shared", "note_action", "note_failure",
-           "note_publish", "publish_reason", "topic_reason"]
+           "note_material_fingerprint", "note_publish", "publish_reason", "topic_reason"]
