@@ -259,7 +259,7 @@ class ConversationStateContext:
             self.calendar.access.evidence(context, references[offset:offset + 8], at=at)
 
     @staticmethod
-    def instruction(materials):
+    def instruction(materials, *, cycle_guidance=None):
         blocks, simulations, schedules, intensity = [], [], [], None
         for item in materials:
             if item.purpose == "role_state":
@@ -274,7 +274,7 @@ class ConversationStateContext:
         for projection in simulations:
             simulation = projection["simulation"]
             dynamics = simulation.get("mood_dynamics") or {}
-            blocks.append(reply_instruction(simulation))
+            blocks.append(reply_instruction(simulation, guidance=cycle_guidance))
             blocks.append(mood.prompts.reply(simulation.get("values", {}).get("mood"), dynamics,
                                              neutral=dynamics.get("neutral", True)))
         blocks.extend(schedule_instruction(item) for item in schedules)

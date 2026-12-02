@@ -18,7 +18,7 @@ period 只说明一天中的时段，不说明对方此刻在上班、下班、�
 """
 
 
-CONTACT_FORMAT = """仅输出一个 JSON 对象。text 只写用户可见正文，不写任务说明、来源编号、权重、检查过程或结构化情绪元数据；pc_reaction_expression、pc_tts 等只在本轮明确启用时使用。
+CONTACT_FORMAT = """从 { 开始、到 } 结束，只输出一个 JSON 对象，前后无需说明或 Markdown 围栏。text 只写用户可见正文，不写任务说明、来源编号、权重、检查过程或结构化情绪元数据；pc_reaction_expression、pc_tts 等只在本轮明确启用时使用。
 decision 为 send 或 skip；decision_confidence 为 0 到 1，表示对该选择合适程度的把握。send 时 text 非空且省略 skip_reason；skip 时 text 为空，skip_reason 选 insufficient_context、no_natural_opening、purpose_mismatch、repetitive、respect_user_boundary 或 other，只给类别，不带隐私细节。
 示例：{"decision":"send","text":"想说的正文","decision_confidence":0.82}；或 {"decision":"skip","text":"","decision_confidence":0.91,"skip_reason":"no_natural_opening"}。
 """
@@ -37,7 +37,7 @@ CONTACT_WRITE_GUIDANCE = """这是一次已经决定开启的主动联系新回�
 """
 
 
-CONTACT_WRITE_FORMAT = """只输出一个 JSON 对象，text 是用户可见正文，不写决策、来源编号或内部说明。通常格式为 {"text":"自然的主动消息"}；本轮启用的附图、语音或戳一戳字段可按各自规则增加。"""
+CONTACT_WRITE_FORMAT = """从 { 开始、到 } 结束，只输出一个 JSON 对象，前后无需说明或 Markdown 围栏。text 是用户可见正文，不写决策、来源编号或内部说明。通常格式为 {"text":"自然的主动消息"}；本轮启用的附图、语音或戳一戳字段可按各自规则增加。"""
 
 
 STATE_MAINTENANCE_GUIDANCE = """本轮是角色状态的后台维护，只生成 role_state 数据，不给聊天对象写回复。原人格决定身体设定与生活习惯；maintenance_minutes 是观察间隔，不是状态必须变差的周期。
@@ -58,6 +58,8 @@ STATE_CYCLE_GUIDANCE = (
     "进入新阶段可以没有明显变化，信息不足时保留未知。"
 )
 
+REPLY_CYCLE_GUIDANCE = "有具体的当下感受时，按人格与本轮话题自然把握表达；当前阶段只提供背景。"
+
 STATE_MOOD_GUIDANCE = (
     "用角色自己的口吻写当下心情，平稳时一句平常的体验就够。"
     "没有新的交流时，结合实际发生的活动与自己的感受留白；"
@@ -65,6 +67,7 @@ STATE_MOOD_GUIDANCE = (
 )
 
 STATE_MAINTENANCE_FORMAT = """online_mode 是会实际改变 QQ 账号的在线状态，away 会触发 QQ 原生离开自动回复，busy 也会改变账号对外表现；本插件不会自动设置 away 或 busy。不能用这些模式表达普通困倦、待休息、看书、注意力变化或窗口暂时没有消息。这些生活感受写在 sleep/busy/presence 中。正常接话、近期仍在连续互动时保持 online；previous_simulation 中过时的 away/busy 不因沿用旧状态而续期，旧值也应通过在线状态恢复。隐身仍只在明确配置时使用。online_mode 通常只输出 online/invisible/null；null 只表示本轮不改变平台状态。
+如果角色确实有理由晚些时候再评估自己的状态，可以加 review_after_minutes，填 1 到 10080 的整数。通常省略或填 null，已有未来预约会保留。review_due_at 是已有预约，review_due 表示本轮已到复核时间。预约只决定何时再观察，届时按最新材料评估。
 仅输出 JSON：energy 为 0 到 100 的整数或 null；hunger、health、sleep、busy、mood、location、cycle、presence、online_mode 通常为简短文字或 null，mood/cycle 按本轮各自结构协议；conditions 是 kind/text/expires_at 对象数组，kind 选 hunger/health/sleep/busy/mood/cycle/other，无临时变化填空数组；可选附带与对应文字语义一致的结构化定性枚举（无明确倾向或对应项为 null 时可省略或填 null）：health_level（well/recovering/strained）、hunger_level（sated/hungry/full）、sleep_level（awake/sleepy/restless/rest）、busy_level（free/busy）。
 """
 
@@ -88,8 +91,8 @@ JOURNAL_DREAM_FORMAT = """仅输出 {"body":"记得的梦或片段","form":"梦�
 """
 
 
-JOURNAL_DERIVE_GUIDANCE = """从已保存的私人日记/梦境提取少量衍生材料，保持原人格。它们是主观书写的索引，不是事实记忆。
-忠实于 parent_journal 正文，不补新事件。创作、发布内容、阅读、计划和感想仍保留原来的语义边界。
+JOURNAL_DERIVE_GUIDANCE = """从私人日记或梦境正文提取少量衍生材料，保持原人格。它们是主观书写的索引，不是事实记忆。
+忠实于正文，不补新事件。创作、发布内容、阅读、计划和感想仍保留原来的语义边界。
 摘要保留“写到/读到/想到/梦见”等限定，不能把小说或梦中的情节简化成真实经历。
 只收存的阅读材料仍保留“收存/待阅读”的语境，没有独立阅读记录时不要改成已经读过或读完。
 可以不产生梦境碎片或连续性线索；不要从每段强行抽取，不反复包装同一意象成多条独立记忆。

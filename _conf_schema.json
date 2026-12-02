@@ -420,6 +420,12 @@
         "type": "string",
         "default": ""
       },
+      "fallback_provider_ids": {
+        "description": "全局备用模型顺序",
+        "hint": "在陪伴小屋的模型与连接中添加 AstrBot 文本模型，按从上到下的顺序尝试。旧版单个备用模型仍可读取。",
+        "type": "list",
+        "default": []
+      },
       "fallback_on_refusal": {
         "description": "明确拒答后尝试备用模型",
         "hint": "仅识别 Provider 的拒答标记或内容过滤结束信号；普通文本、解析失败和未知结果不触发替代。原模型的实际费用仍计入预算。需在回复任务中选择备用 Provider。",

@@ -468,6 +468,48 @@ class MultiHostPublisherTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         published = app.qzone.state(context)
         self.assertEqual((published.publish_day, published.publish_count), (local_day(self.clock.now()), 1))
 
+    async def test_active_sleep_skips_the_life_post_without_model_spend_or_attempt(self):
+        transport = FakeTransport()
+        with patch("astrbot_host.multi_controller.build_qzone_transport", return_value=transport):
+            app = await self.start_host()
+        session = self.controller.session
+        context, _ = await session.synchronize(session.settings.target("first"))
+        _configure_qzone_role(self.controller, context, self.clock.now(), op_prefix="sleep-window")
+        publisher = QzoneLifePublisher(self.controller, draw=lambda: 0.0)
+        with patch("companion_v2.qzone.service.rest_gate.active_sleep_execution",
+                   return_value={"resting": True}), patch.object(self.native.provider, "text_chat", AsyncMock()) as chat:
+            self.assertEqual(await publisher.tick(), {"reason": "role_sleeping"})
+        chat.assert_not_awaited()
+        self.assertEqual(transport.sent, [])
+        self.assertNotIn(life_publish.ATTEMPT_KEY, app.qzone.state(context).last_action_at)
+
+    async def test_topic_cooldown_skips_drafting_and_image_generation(self):
+        transport = FakeTransport()
+        with patch("astrbot_host.multi_controller.build_qzone_transport", return_value=transport):
+            app = await self.start_host()
+        session = self.controller.session
+        context, _ = await session.synchronize(session.settings.target("first"))
+        at = self.clock.now()
+        _configure_qzone_role(self.controller, context, at, op_prefix="life-topic-cooldown")
+        operator = dashboard_operator(self.controller.runtime, "admin", at=at)
+        topic = life_publish.TOPIC
+        _patch_role_config(app, operator, qzone_target_for(context), QZONE_GROUP, QZONE_OWNER, {
+            f"{QZONE_GROUP}.life_publish_min_interval_hours": 1,
+            f"{QZONE_GROUP}.{topic.value}_cooldown_minutes": 120,
+        }, at=at, key="life-topic-cooldown-settings-override")
+        prior = at - timedelta(minutes=61)
+        state = note_publish(app.qzone.state(context), text="窗边的旧唱片",
+                             at=prior, day=local_day(prior), topic=topic)
+        app.qzone.store.write(owner_key(context), state, at=prior)
+        publisher = QzoneLifePublisher(self.controller, draw=lambda: 0.0)
+        with patch.object(publisher, "_draft_plan", AsyncMock()) as draft, \
+                patch.object(publisher, "_prepare_images", AsyncMock()) as images:
+            self.assertEqual(await publisher.tick(), {"reason": "qzone_topic_cooldown"})
+        draft.assert_not_awaited()
+        images.assert_not_awaited()
+        self.assertEqual(transport.sent, [])
+        self.assertEqual(app.qzone.state(context), state)
+
     async def test_multi_host_resolves_context_profile_and_publishes(self):
         transport = FakeTransport()
         with patch("astrbot_host.multi_controller.build_qzone_transport", return_value=transport):

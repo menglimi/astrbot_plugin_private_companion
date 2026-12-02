@@ -11,7 +11,7 @@ from .failures import ModelFailure
 
 _MARKUP = re.compile(r"<\s*(?:/?\s*[a-z_][\w.:-]*|\|)|&&[^&\r\n]{1,80}&&", re.I)
 PARSE_STATES = frozenset({"not_received", "raw_observed", "native_parsed", "native_rejected",
-    "stream_rejected", "contract_rejected", "validated", "tools", "captured", "refusal"})
+    "stream_rejected", "contract_rejected", "validated", "salvaged", "tools", "captured", "refusal"})
 FINISH_REASONS = frozenset({"missing", "stop", "length", "tool_calls", "function_call",
     "content_filter", "unknown"})
 

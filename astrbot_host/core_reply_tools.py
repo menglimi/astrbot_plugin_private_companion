@@ -32,6 +32,8 @@ from companion_v2.execution.models import TaskContext, TaskError, digest, encode
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.model_gateway.models import ToolSpec, portable_tool_schema
+from companion_v2.role_work.state.maintenance import KIND as STATE_KIND
+from companion_v2.role_work.state.review_appointment import MAX_MINUTES as STATE_REVIEW_MAX_MINUTES
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_tool_consolidation import (
@@ -55,7 +57,7 @@ GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query
 # Stable window-level manifests.  The order is part of the cached tool prefix:
 # append new actions at the end and bump TOOL_MANIFEST_VERSION when the schema
 # changes, never splice a tool in because one message looks special.
-TOOL_MANIFEST_VERSION = "2026-11-30.1"
+TOOL_MANIFEST_VERSION = "2026-12-02.1"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
                          "reaction.search", "slang.search")
@@ -80,7 +82,7 @@ def private_tool_group(owner: str, action: str) -> str:
         return "evidence"
     if owner == "agenda":
         return "agenda"
-    if owner == "calendar":
+    if owner in ("calendar", "state_review"):
         return "calendar"
     if owner == "memory":
         return "memory"
@@ -209,6 +211,17 @@ PHONE_SCREEN_SPEC = ToolSpec(
     encode({"type": "object", "properties": {
         "question": {"type": "string", "minLength": 1, "maxLength": 500, "description": "用户对手机当前画面的具体问题。"},
     }, "required": ["question"], "additionalProperties": False}))
+
+STATE_REVIEW_SPEC = ToolSpec(
+    "schedule_state_review",
+    "预约一次你自己的状态复核。确实想晚点根据当时情况再看看自己的心情、精力或睡意时，用 set 设置或改期。"
+    "用 cancel 取消，用 status 查看当前预约。成功回执给出具体本地时间。"
+    "预约只安排后台评估，不会主动给用户发提醒。用户在说自己的心情或困意时，自然回应即可。",
+    encode({"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["set", "cancel", "status"]},
+        "after_minutes": {"type": "integer", "minimum": 1, "maximum": STATE_REVIEW_MAX_MINUTES,
+                          "description": "仅 set 提供，表示从现在到复核的分钟数。"},
+    }, "required": ["action"], "additionalProperties": False}))
 
 
 _GROUP_ADMIN_DENIAL_REASONS = {
@@ -418,6 +431,14 @@ class CoreReplyToolSession:
             calendar = getattr(tools, "calendar", None)
             if calendar is not None:
                 offered.extend(_OfferedTool(spec, "calendar") for spec in calendar.catalog_for(context))
+            maintenance = getattr(app, "state_maintenance", None)
+            if maintenance is not None:
+                try:
+                    maintenance.service.access.check(context, STATE_KIND)
+                except TaskError:
+                    pass
+                else:
+                    offered.append(_OfferedTool(STATE_REVIEW_SPEC, "state_review"))
             for owner in ("growth", "relationships", "timeline"):
                 reader = getattr(tools, owner, None)
                 if reader is not None:
@@ -807,6 +828,14 @@ class CoreReplyToolSession:
                 result = await self.evidence()
             elif offered.owner == "phone":
                 result = self._phone_task(action, arguments)
+            elif offered.owner == "state_review":
+                maintenance = self.application.state_maintenance
+                if arguments["action"] == "status":
+                    result = maintenance.review_command(self.context, **arguments)
+                else:
+                    result = executor_for(self.application).local(
+                        self, native_call_id(wrapper, action, arguments), action, arguments,
+                        lambda _: maintenance.review_command(self.context, **arguments))
             elif offered.owner == "interaction":
                 result = await self.poke(arguments)
             elif offered.owner == "game_launcher":

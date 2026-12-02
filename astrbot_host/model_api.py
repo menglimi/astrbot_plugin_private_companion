@@ -416,26 +416,28 @@ def text_provider_catalog(controller):
 
 
 def read_global_model_defaults(controller):
-    """Read plugin-wide default primary/fallback text providers (model.provider_id / fallback_provider_id)."""
+    """Read the plugin-wide primary and ordered backup providers."""
+    from .model_settings import configured_fallback_ids
+
     base = getattr(controller, "controller", controller)
     config = getattr(base, "config", None)
     model_cfg = config.get("model", {}) if isinstance(config, dict) else {}
     if not isinstance(model_cfg, dict):
         model_cfg = {}
     configured_primary = str(model_cfg.get("provider_id") or "").strip()
-    configured_fallback = str(model_cfg.get("fallback_provider_id") or "").strip()
+    configured_backups = configured_fallback_ids(model_cfg)
     settings = getattr(base, "settings", None)
     common = getattr(settings, "common", settings)
     effective_primary = configured_primary or str(getattr(common, "provider_id", "") or "").strip()
-    effective_fallback = configured_fallback or str(getattr(common, "fallback_provider_id", "") or "").strip()
-    if effective_fallback == effective_primary:
-        effective_fallback = ""
+    effective_backups = tuple(item for item in configured_backups if item != effective_primary)
     editable = isinstance(config, dict) and callable(getattr(base, "save_plugin_config", None))
     return {
         "provider_id": configured_primary,
-        "fallback_provider_id": configured_fallback,
+        "fallback_provider_id": next(iter(configured_backups), ""),
+        "fallback_provider_ids": list(configured_backups),
         "effective_provider_id": effective_primary,
-        "effective_fallback_provider_id": effective_fallback,
+        "effective_fallback_provider_id": next(iter(effective_backups), ""),
+        "effective_fallback_provider_ids": list(effective_backups),
         "editable": editable,
     }
 
@@ -455,6 +457,8 @@ def _validate_global_text_provider(base, provider_id, allowed_provider_ids=None)
 
 async def save_global_model_defaults(controller, data, *, allowed_provider_ids=None):
     """Persist plugin-wide default primary and fallback providers shared with account/setup settings."""
+    from .model_settings import configured_fallback_ids, requested_fallback_ids, write_fallback_ids
+
     base = getattr(controller, "controller", controller)
     raw_primary = data.get("provider_id")
     if type(raw_primary) is not str:
@@ -462,20 +466,8 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
     provider_id = raw_primary.strip()
     if len(provider_id) > 512:
         raise TaskError("model_defaults_invalid", "global default primary provider id is too long")
-    raw_fallback = data.get("fallback_provider_id", "")
-    if type(raw_fallback) is not str:
-        raise TaskError("model_defaults_invalid", "fallback global default provider must be a string")
-    fallback_provider_id = raw_fallback.strip()
-    if len(fallback_provider_id) > 512:
-        raise TaskError("model_defaults_invalid", "fallback global default provider id is too long")
     if provider_id:
         _validate_global_text_provider(base, provider_id, allowed_provider_ids=allowed_provider_ids)
-    fallback_cleared_duplicate = False
-    if provider_id and fallback_provider_id == provider_id:
-        fallback_provider_id = ""
-        fallback_cleared_duplicate = True
-    elif fallback_provider_id:
-        _validate_global_text_provider(base, fallback_provider_id, allowed_provider_ids=allowed_provider_ids)
     config = getattr(base, "config", None)
     save = getattr(base, "save_plugin_config", None)
     if not isinstance(config, dict) or not callable(save):
@@ -484,8 +476,17 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
     model_settings = candidate.setdefault("model", {})
     if type(model_settings) is not dict:
         raise TaskError("model_defaults_invalid", "plugin model settings have an invalid shape")
+    try:
+        backups = requested_fallback_ids(data, model_settings)
+    except ValueError as error:
+        raise TaskError("model_defaults_invalid", "check the ordered global fallback providers") from error
+    selected = tuple(item for item in backups if item != provider_id)
+    saved = configured_fallback_ids(model_settings)
+    for item in selected:
+        if item not in saved:
+            _validate_global_text_provider(base, item, allowed_provider_ids=allowed_provider_ids)
     model_settings["provider_id"] = provider_id
-    model_settings["fallback_provider_id"] = fallback_provider_id
+    write_fallback_ids(model_settings, selected)
     profiles = model_settings.get("additional_providers")
     if provider_id and type(profiles) is list:
         model_settings["additional_providers"] = [
@@ -513,7 +514,7 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
         "saved": True,
         "global_defaults": read_global_model_defaults(base),
         "restart_required": restart_required,
-        "fallback_cleared_duplicate": fallback_cleared_duplicate,
+        "fallback_cleared_duplicate": selected != backups,
     }
 
 
@@ -899,7 +900,7 @@ class ModelWebAPI:
     async def save_defaults(self):
         try:
             data = _document_optional(await request.body(), {"provider_id"},
-                optional=("fallback_provider_id",), limit=4096)
+                optional=("fallback_provider_id", "fallback_provider_ids"), limit=32768)
             async with self.controller._control_lock:
                 _session, _operator, _manager, status = self._authorized(include_status=True)
                 allowed_ids = {item["id"] for item in status.get("providers", [])

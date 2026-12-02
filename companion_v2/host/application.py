@@ -35,6 +35,7 @@ from companion_v2.conversation.style_context import ConversationExpressionStyleC
 from companion_v2.conversation.open_items_context import OpenItemsReader
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.storage.image_migration import migrate_image_payloads_in_background
+from companion_v2.storage.runtime import StorageReaderBusyError
 from companion_v2.configuration.service import ConfigurationService
 from companion_v2.conversation.delivery import LocalConversationDelivery
 from companion_v2.conversation.pokes import PokeReplyModel
@@ -1328,6 +1329,51 @@ class CompanionApplication:
         except Exception as error:
             logger.warning("[CompanionV2] 模型过期预留回收失败 error_type=%s", type(error).__name__)
 
+    def _admit_foreground_work(self, active, limit):
+        def slots_for(work):
+            batch = self.messages.batch(work.batch_id)
+            values = json.loads(batch["contributions_json"]).get("reply_settings", {}).get("settings", {})
+            if (batch["generation_task_id"] == work.task_id and values.get("enabled", False)
+                    and values.get("streaming_mode", "buffered") == "incremental"
+                    and values.get("streaming", False) and self.tasks.limits.foreground_slots >= 2):
+                return 2
+            return 1
+
+        used = sum(slots_for(work) for work in active)
+        admitted = []
+        for work in require(self.flow.advance(limit=limit, excluded=tuple(work.batch_id for work in active))):
+            slots = slots_for(work)
+            if used + slots > self.tasks.limits.foreground_slots:
+                self.flow.defer(work.batch_id)
+                continue
+            used += slots
+            admitted.append(work)
+        return admitted
+
+    async def _advance_foreground(self):
+        require(await self._run_in_thread(self.tasks.check_generation))
+        for task_id, (work, worker) in tuple(self._workers.items()):
+            if worker.done():
+                if not worker.cancelled():
+                    await self._run_in_thread(self.flow.completed, work.batch_id, worker.result())
+                del self._workers[task_id]
+        available = self.worker_limit - len(self._workers)
+        if available > 0:
+            active = tuple(work for work, _ in self._workers.values())
+            for work in await self._run_in_thread(self._admit_foreground_work, active, available):
+                worker = asyncio.create_task(self.runner.run(work.context, work.task_id),
+                                             name="companion:flow:" + work.batch_id)
+                self._workers[work.task_id] = (work, worker)
+                worker.add_done_callback(lambda done: self.notify())
+
+    def _next_drive_wake(self, excluded, *, check_flow):
+        candidates = (
+            self.flow.next_wake(excluded=excluded) if check_flow else None,
+            self.memory_schedule.next_wake(),
+            self.journal_schedule.next_wake(),
+        )
+        return min((deadline for deadline in candidates if deadline is not None), default=None)
+
     async def _drive(self):
         try:
             loop = asyncio.get_running_loop()
@@ -1339,103 +1385,75 @@ class CompanionApplication:
             next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
             while self.state == "running":
                 self._wake.clear()
-                require(self.tasks.check_generation())
-                for task_id, (work, worker) in tuple(self._workers.items()):
-                    if worker.done():
-                        del self._workers[task_id]
-                        if not worker.cancelled():
-                            self.flow.completed(work.batch_id, worker.result())
-                excluded = tuple(work.batch_id for work, _ in self._workers.values())
-                available = self.worker_limit - len(self._workers)
-                if available > 0:
-                    def slots_for(work):
-                        batch = self.messages.batch(work.batch_id)
-                        saved = json.loads(batch["contributions_json"]).get("reply_settings", {})
-                        values = saved.get("settings", {})
-                        return 2 if (batch["generation_task_id"] == work.task_id and values.get("enabled", False)
-                            and values.get("streaming_mode", "buffered") == "incremental"
-                            and values.get("streaming", False) and self.tasks.limits.foreground_slots >= 2) else 1
-
-                    used = sum(slots_for(work) for work, _ in self._workers.values())
-                    for work in require(self.flow.advance(limit=available, excluded=excluded)):
-                        slots = slots_for(work)
-                        if used + slots > self.tasks.limits.foreground_slots:
-                            self.flow.defer(work.batch_id)
-                            continue
-                        used += slots
-                        worker = asyncio.create_task(self.runner.run(work.context, work.task_id),
-                                                     name="companion:flow:" + work.batch_id)
-                        self._workers[work.task_id] = (work, worker)
-                        worker.add_done_callback(lambda done: self.notify())
-                # Receipt notifications first release completed delivery workers
-                # and admit due parts. Planners run below, after send work starts.
-                # The whole maintenance rotation is one bounded slice: the units and
-                # their order are unchanged, but a pass that runs long leaves the
-                # rest for the next one instead of holding the loop (see
-                # ``companion_v2.host.tick_budget``). Every deadline below is read
-                # from durable state, so it can be computed even when the unit that
-                # would refresh that state was deferred.
-                maintenance = await self._maintenance.advance()
-                excluded = tuple(work.batch_id for work, _ in self._workers.values())
-                deadline = self.flow.next_wake(excluded=excluded) if len(self._workers) < self.worker_limit else None
-                memory_deadline = self.memory_schedule.next_wake()
-                if memory_deadline is not None:
-                    deadline = min(deadline, memory_deadline) if deadline else memory_deadline
-                journal_deadline = self.journal_schedule.next_wake()
-                if journal_deadline is not None:
-                    deadline = min(deadline, journal_deadline) if deadline else journal_deadline
-                # A slice that ran out of budget has work ready right now, and so has
-                # a background unit that reported more pages; both mean "do not sleep".
-                more_background = not maintenance.completed or any(
-                    bool(value) for name, value in maintenance.results.items()
-                    if name.startswith(self.BACKGROUND_UNIT_PREFIX))
-                await asyncio.sleep(0)
-                if loop.time() >= next_contact_schedule_check:
-                    await self.contact_schedule.advance_async()
-                    next_contact_schedule_check = loop.time() + self.CONTACT_SCHEDULE_INTERVAL_SECONDS
-                await asyncio.sleep(0)
-                if loop.time() >= next_wal_checkpoint:
-                    checkpoint = getattr(self.runtime, "checkpoint_passive", None)
-                    config_store = getattr(self.runtime, "configuration_store", None)
-                    has_config_checkpoint = (
-                        config_store is not None
-                        and config_store is not self.runtime
-                        and callable(getattr(config_store, "checkpoint_passive", None))
-                    )
-                    worker = self._wal_checkpoint_worker
-                    if (callable(checkpoint) or has_config_checkpoint) and (worker is None or worker.done()):
-                        worker = asyncio.create_task(asyncio.to_thread(self._checkpoint_wal_stores),
-                                                     name="companion:sqlite-wal-checkpoint")
-                        worker.add_done_callback(self._report_wal_checkpoint)
-                        self._wal_checkpoint_worker = worker
-                    next_wal_checkpoint = loop.time() + self.WAL_CHECKPOINT_INTERVAL_SECONDS
-                if loop.time() >= next_telemetry_retention:
-                    retention_worker = self._telemetry_retention_worker
-                    if retention_worker is None or retention_worker.done():
-                        retention_worker = asyncio.create_task(
-                            asyncio.to_thread(self._run_periodic_telemetry_retention),
-                            name="companion:sqlite-telemetry-retention",
-                        )
-                        retention_worker.add_done_callback(self._report_telemetry_retention)
-                        self._telemetry_retention_worker = retention_worker
-                    next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INTERVAL_SECONDS
-                if loop.time() >= next_budget_reclaim:
-                    # Maintenance, not a request path: a superseded or shutting-down
-                    # controller simply leaves reclamation to the next startup.
-                    await self._reclaim_expired_reservations()
-                    next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
-                delivery_deadline = self.background.next_wake()
-                if delivery_deadline is not None:
-                    deadline = min(deadline, delivery_deadline) if deadline else delivery_deadline
-                timeout = max(0, (deadline - self.now()).total_seconds()) if deadline else None
-                timeout = 0 if more_background else min(timeout, 1.0) if timeout is not None else 1.0
-                if timeout == 0:
-                    await asyncio.sleep(0)  # Bounded pages yield to intake, cancellation and other routes.
-                    continue
                 try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=timeout)
-                except asyncio.TimeoutError:
-                    pass
+                    await self._advance_foreground()
+                    # Receipt notifications first release completed delivery workers
+                    # and admit due parts. Planners run below, after send work starts.
+                    # The whole maintenance rotation is one bounded slice: the units and
+                    # their order are unchanged, but a pass that runs long leaves the
+                    # rest for the next one instead of holding the loop (see
+                    # ``companion_v2.host.tick_budget``). Every deadline below is read
+                    # from durable state, so it can be computed even when the unit that
+                    # would refresh that state was deferred.
+                    maintenance = await self._maintenance.advance()
+                    excluded = tuple(work.batch_id for work, _ in self._workers.values())
+                    deadline = await self._run_in_thread(
+                        self._next_drive_wake, excluded, check_flow=len(self._workers) < self.worker_limit,
+                    )
+                    # A slice that ran out of budget has work ready right now, and so has
+                    # a background unit that reported more pages; both mean "do not sleep".
+                    more_background = not maintenance.completed or any(
+                        bool(value) for name, value in maintenance.results.items()
+                        if name.startswith(self.BACKGROUND_UNIT_PREFIX))
+                    await asyncio.sleep(0)
+                    if loop.time() >= next_contact_schedule_check:
+                        await self.contact_schedule.advance_async()
+                        next_contact_schedule_check = loop.time() + self.CONTACT_SCHEDULE_INTERVAL_SECONDS
+                    await asyncio.sleep(0)
+                    if loop.time() >= next_wal_checkpoint:
+                        checkpoint = getattr(self.runtime, "checkpoint_passive", None)
+                        config_store = getattr(self.runtime, "configuration_store", None)
+                        has_config_checkpoint = (
+                            config_store is not None
+                            and config_store is not self.runtime
+                            and callable(getattr(config_store, "checkpoint_passive", None))
+                        )
+                        worker = self._wal_checkpoint_worker
+                        if (callable(checkpoint) or has_config_checkpoint) and (worker is None or worker.done()):
+                            worker = asyncio.create_task(asyncio.to_thread(self._checkpoint_wal_stores),
+                                                         name="companion:sqlite-wal-checkpoint")
+                            worker.add_done_callback(self._report_wal_checkpoint)
+                            self._wal_checkpoint_worker = worker
+                        next_wal_checkpoint = loop.time() + self.WAL_CHECKPOINT_INTERVAL_SECONDS
+                    if loop.time() >= next_telemetry_retention:
+                        retention_worker = self._telemetry_retention_worker
+                        if retention_worker is None or retention_worker.done():
+                            retention_worker = asyncio.create_task(
+                                asyncio.to_thread(self._run_periodic_telemetry_retention),
+                                name="companion:sqlite-telemetry-retention",
+                            )
+                            retention_worker.add_done_callback(self._report_telemetry_retention)
+                            self._telemetry_retention_worker = retention_worker
+                        next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INTERVAL_SECONDS
+                    if loop.time() >= next_budget_reclaim:
+                        # Maintenance, not a request path: a superseded or shutting-down
+                        # controller simply leaves reclamation to the next startup.
+                        await self._reclaim_expired_reservations()
+                        next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
+                    delivery_deadline = await self._run_in_thread(self.background.next_wake)
+                    if delivery_deadline is not None:
+                        deadline = min(deadline, delivery_deadline) if deadline else delivery_deadline
+                    timeout = max(0, (deadline - self.now()).total_seconds()) if deadline else None
+                    timeout = 0 if more_background else min(timeout, 1.0) if timeout is not None else 1.0
+                    if timeout == 0:
+                        await asyncio.sleep(0)  # Bounded pages yield to intake, cancellation and other routes.
+                        continue
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        pass
+                except StorageReaderBusyError:
+                    await asyncio.sleep(0.25)
         except asyncio.CancelledError:
             raise
         except Exception as error:

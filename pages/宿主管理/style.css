@@ -555,6 +555,11 @@ dialog::backdrop { animation: fade .3s both; }
 .shared-model-panel .panel-heading { margin-bottom: 0; }
 .shared-model-intro { margin: 4px 0 0; color: var(--muted); font-size: var(--fs-tiny); line-height: 1.7; }
 .shared-model-controls { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px; }
+.shared-model-fallback-chain:empty { display: none; }
+.shared-model-fallback-chain ol { margin: 0; padding-inline-start: 1.75em; }
+.shared-model-fallback-chain li { padding-block: var(--sp-1); overflow-wrap: anywhere; }
+.shared-model-fallback-chain .shared-fallback-actions { display: inline-flex; flex-wrap: wrap; gap: var(--sp-1); margin-inline-start: var(--sp-2); }
+.shared-model-fallback-chain button { min-height: 28px; padding: var(--sp-1) var(--sp-2); }
 .shared-model-select { display: flex; flex: 1 1 280px; min-width: 0; flex-direction: column; gap: 6px; color: var(--muted); font-size: var(--fs-micro); }
 .shared-model-select select { width: 100%; min-height: 38px; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
 .shared-model-select select:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; }

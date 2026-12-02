@@ -3,8 +3,7 @@ const product = window.CompanionProduct;
 // The startup gate fixes this mode before the app loads. Standalone previews use full mode.
 const litePerformanceMode = document.documentElement?.dataset?.performanceMode === 'lite';
 /* 房间陈设的存储键。接上宿主后按「安装 + 会话对象 + 角色」隔离——同一份
-   布局不能串到另一个对象身上；目录还没读到（scopeKey 的两个字段为空）时
-   退回本地暂存键，免得每次都算出一个不同的空键把陈设丢掉。 */
+   布局不能串到另一个对象身上。独立预览继续读取原来的浏览器存储键。 */
 const layoutKey = () => product.scopeKey() || 'local-room-layout';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -109,6 +108,27 @@ let integrationSnapshot=null;
 let hostProbeVersion=0;
 function persist(){try{localStorage.setItem(KEY,JSON.stringify(state));return true;}catch{return false;}}
 function saved(message){toast(persist()?message:`${message}；此环境仅保留至页面关闭`);}
+const roomLayoutLoads = new Map();
+function loadRoomLayout(){
+  const scope=product.roomLayoutScope?.(), key=layoutKey();
+  if(!scope)return Promise.resolve(true);
+  if(roomLayoutLoads.has(key))return roomLayoutLoads.get(key);
+  const pending=product.request('GET','page/room-layout',{scope}).then(({layout})=>{
+    if(layout&&!(arrangementDraft?.role===key)){
+      state.roomLayouts[key]=layout;
+      if(layoutKey()===key){
+        refreshStageForScope();
+        updateFurnitureDirectory();
+      }
+    }
+    return true;
+  }).catch(()=>{
+    roomLayoutLoads.delete(key);
+    return false;
+  });
+  roomLayoutLoads.set(key,pending);
+  return pending;
+}
 function toast(message){clearTimeout(toastTimer);$('#toast').textContent=message;$('#toast').classList.add('show');toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),2900);}
 window.CompanionToast=toast;
 function updateProfileAvatarPreview(dataUrl){
@@ -535,6 +555,7 @@ async function probeHost(){
 function onProductChanged(reason){
   if(reason?.kind==='browser-preferences'){updateHostChrome();if(reason.message)toast(reason.message);return;}
   if(reason?.kind==='display-preferences-error'){toast(reason.message||'外观偏好没有保存成功，请检查连接后重试。');return;}
+  if(reason?.kind!=='state-refresh'&&reason?.kind!=='integration-refresh')void loadRoomLayout();
   integrationSnapshot=product.manifest;
   if(arrangementDraft||reason?.kind==='host-mappings'&&($('.product-workspace-frame')||$('#legacyMigrationWorkspace'))){
     updateHostChrome();renderShellSide();return;
@@ -680,7 +701,7 @@ function mountVoxelScene(mount){
   if(!window.PrivateCompanionHomeRoom3D)throw new Error('体素场景资源未加载');
   const saved=state.roomLayouts[layoutKey()];
   const savedTheme=roomHouseStyles.includes(saved?.houseStyle)?saved.houseStyle:null;
-  const globalTheme=roomHouseStyles.includes(state.roomHouseStyle)?state.roomHouseStyle:null;
+  const globalTheme=!product.roomLayoutScope?.()&&roomHouseStyles.includes(state.roomHouseStyle)?state.roomHouseStyle:null;
   const houseStyle=savedTheme||globalTheme;
   voxelController=window.PrivateCompanionHomeRoom3D.mount(mount,{
     layout:saved?{...saved, ...(houseStyle?{houseStyle}:{})}:null,
@@ -699,7 +720,7 @@ function mountVoxelScene(mount){
       toast(message);
     },
   });
-  if(!saved&&state.roomHouseStyle&&state.roomHouseStyle!=='classic')voxelController.setTheme(state.roomHouseStyle);
+  if(!saved&&globalTheme&&globalTheme!=='classic')voxelController.setTheme(globalTheme);
   syncFurnitureScene();
   voxelController.setAtmosphere({condition:state.weather});
   voxelController.setActive(true);
@@ -1195,7 +1216,7 @@ function updateRoleContext(){
   if(node)node.outerHTML=markup;
   else if(markup&&host&&!host.hidden)insertRoleContext(host,markup);
 }
-window.addEventListener('companion:scope-changed',()=>{updateRoleContext();refreshStageForScope();});
+window.addEventListener('companion:scope-changed',()=>{updateRoleContext();refreshStageForScope();void loadRoomLayout();});
 function paintPanel(){
   const host=$('#shellPanel');
   if(!host)return;
@@ -1655,8 +1676,8 @@ function registerPageGuards(){
   add('room-editor','布置房间',()=>{
     if(!arrangementDraft||!voxelController)return false;
     try{return JSON.stringify(voxelController.getLayout())!==JSON.stringify(arrangementDraft.layout);}catch{return false;}
-  },{fields:()=>['家具位置与朝向'],save:()=>{finishRoomEditor(true);return true;},
-    discard:()=>{finishRoomEditor(false);return true;}});
+  },{fields:()=>['小屋主题与家具布置'],save:()=>finishRoomEditor(true),
+    discard:()=>finishRoomEditor(false)});
   const page=(id,title,name)=>add(id,title,()=>window[name]?.isDirty?.()===true,{
     fields:()=>window[name]?.changedFields?.()||[],
     save:()=>window[name]?.saveBeforeLeave?.()??{error:'请回到原配置中确认保存。'},
@@ -7857,7 +7878,7 @@ document.addEventListener('click',event=>{
   if(el.dataset.furniture){openFurniture(el.dataset.furniture);return;}
   if(el.dataset.locateFurniture){
     const item=directory.find(item=>item.id===el.dataset.locateFurniture);if(!item?.station||!voxelController)return;
-    if(voxelController.getState().storedFurniture.includes(item.station)){openRoomEditor();voxelController.selectFurniture(item.station);return;}
+    if(voxelController.getState().storedFurniture.includes(item.station)){openRoomEditor(item.station);return;}
     goHomeSection('overview');voxelController.focus(item.station);toast('正在查看'+item.name+'，点击家具打开内容');return;
   }
   if(el.dataset.observation){

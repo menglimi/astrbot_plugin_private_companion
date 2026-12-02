@@ -25,6 +25,13 @@ class SetupStepsIncomplete(ValueError):
     """
 
 
+class InvalidSetupProgress(ValueError):
+    def __init__(self, code="setup_progress_invalid_shape",
+                 detail="check schema_version and the setup fields in setup/progress.json"):
+        super().__init__(detail)
+        self.code = code
+
+
 def empty_state() -> dict:
     return {"schema_version": SCHEMA_VERSION, "completed": [],
             "skipped": [], "proactive_test": None, "ready": False,
@@ -37,25 +44,39 @@ class SetupStateStore:
         self.path = self.root / "progress.json"
 
     def read(self) -> dict:
-        if not self.path.exists():
+        try:
+            payload = self.path.read_bytes()
+        except FileNotFoundError:
             return empty_state()
-        raw = self.path.read_bytes()
-        if raw.startswith(b"\xef\xbb\xbf"):
-            raise ValueError("setup progress must be UTF-8 without BOM")
-        document = json.loads(raw.decode("utf-8"))
+        return self._decode(payload)
+
+    @staticmethod
+    def _decode(payload: bytes) -> dict:
+        try:
+            document = json.loads(payload.decode("utf-8-sig"))
+        except UnicodeDecodeError as error:
+            raise InvalidSetupProgress("setup_progress_invalid_encoding",
+                                       "setup/progress.json is not valid UTF-8") from error
+        except json.JSONDecodeError as error:
+            raise InvalidSetupProgress("setup_progress_invalid_json",
+                f"setup/progress.json has invalid JSON at line {error.lineno}, column {error.colno}") from error
+        except (ValueError, RecursionError) as error:
+            raise InvalidSetupProgress("setup_progress_invalid_json",
+                                       "setup/progress.json cannot be decoded as JSON") from error
         if type(document) is not dict:
-            raise ValueError("setup progress has an unsupported shape")
+            raise InvalidSetupProgress()
         if document.get("schema_version") == 1:
             old_fields = {"schema_version", "mode", "completed", "proactive_test", "ready"}
             if set(document) != old_fields or type(document.get("completed")) is not list:
-                raise ValueError("setup progress has an unsupported shape")
+                raise InvalidSetupProgress()
             old_test = document["proactive_test"]
             if old_test is not None:
                 if type(old_test) is not dict:
-                    raise ValueError("setup test receipt is invalid")
+                    raise InvalidSetupProgress("setup_progress_invalid_receipt", "proactive_test must be an object")
                 tested_at = old_test.get("tested_at")
                 if old_test.get("state") != "delivered" or type(tested_at) is not str:
-                    raise ValueError("setup test receipt is invalid")
+                    raise InvalidSetupProgress("setup_progress_invalid_receipt",
+                                               "the legacy proactive_test state or tested_at is invalid")
                 old_test = {"state": "delivered", "attempt_id": "previous-setup",
                             "started_at": tested_at, "finished_at": tested_at}
             document = {**empty_state(), "completed": document["completed"],
@@ -63,14 +84,14 @@ class SetupStateStore:
         elif document.get("schema_version") == 2:
             old_fields = {"schema_version", "mode", "completed", "skipped", "proactive_test", "ready"}
             if set(document) != old_fields:
-                raise ValueError("setup progress has an unsupported shape")
+                raise InvalidSetupProgress()
             document = {"schema_version": SCHEMA_VERSION, "completed": document["completed"],
                         "skipped": document["skipped"], "proactive_test": document["proactive_test"],
                         "ready": document["ready"], "finished_at": None, "finished_by": None}
         elif document.get("schema_version") == 3:
             old_fields = {"schema_version", "completed", "skipped", "proactive_test", "ready"}
             if set(document) != old_fields:
-                raise ValueError("setup progress has an unsupported shape")
+                raise InvalidSetupProgress()
             document = {**document, "schema_version": SCHEMA_VERSION,
                         "finished_at": None, "finished_by": None}
         expected_fields = {
@@ -89,48 +110,71 @@ class SetupStateStore:
                 or (document["finished_at"] is not None and (type(document["finished_at"]) is not str or not document["finished_at"].strip()))
                 or (document["finished_by"] is not None and (type(document["finished_by"]) is not str or not document["finished_by"].strip()))
                 or (bool(document["finished_at"]) != bool(document["finished_by"]))):
-            raise ValueError("setup progress has an unsupported shape")
+            raise InvalidSetupProgress()
         test = document["proactive_test"]
         if test is not None:
             if (type(test) is not dict or test.get("state") not in ("started", "failed", "unknown", "delivered", "received")
                     or type(test.get("attempt_id")) is not str
                     or type(test.get("started_at")) is not str):
-                raise ValueError("setup test receipt is invalid")
+                raise InvalidSetupProgress("setup_progress_invalid_receipt",
+                                           "proactive_test state, attempt_id or started_at is invalid")
             if ("contact_enabled_before" in test
                     and type(test["contact_enabled_before"]) is not bool):
-                raise ValueError("setup contact permission receipt is invalid")
+                raise InvalidSetupProgress("setup_progress_invalid_receipt", "contact_enabled_before must be a boolean")
             if ("contact_permission_restored" in test
                     and type(test["contact_permission_restored"]) is not bool):
-                raise ValueError("setup contact permission receipt is invalid")
+                raise InvalidSetupProgress("setup_progress_invalid_receipt", "contact_permission_restored must be a boolean")
             if "route" in test and (type(test["route"]) is not dict
                     or set(test["route"]) != {"id", "label", "variant"}
                     or any(type(value) is not str for value in test["route"].values())):
-                raise ValueError("setup test route receipt is invalid")
+                raise InvalidSetupProgress("setup_progress_invalid_receipt", "proactive_test.route is invalid")
             if "stages" in test and (type(test["stages"]) is not list or len(test["stages"]) > 16
                     or any(type(item) is not dict or not {"stage", "state"} <= set(item)
                            or set(item) - {"stage", "state", "detail"}
                            or type(item["stage"]) is not str or type(item["state"]) is not str
                            or ("detail" in item and type(item["detail"]) is not str)
                            for item in test["stages"])):
-                raise ValueError("setup test stages are invalid")
+                raise InvalidSetupProgress("setup_progress_invalid_receipt", "proactive_test.stages is invalid")
             for key in ("task_id", "delivery_state", "receipt_ref"):
                 if key in test and (type(test[key]) is not str or len(test[key]) > 256):
-                    raise ValueError("setup test delivery receipt is invalid")
+                    raise InvalidSetupProgress("setup_progress_invalid_receipt", f"proactive_test.{key} is invalid")
             if test["state"] in ("failed", "unknown", "delivered") and type(test.get("finished_at")) is not str:
-                raise ValueError("setup test receipt is invalid")
+                raise InvalidSetupProgress("setup_progress_invalid_receipt", "proactive_test.finished_at is invalid")
             if ("error_code" in test and (type(test["error_code"]) is not str
                     or len(test["error_code"]) > 64
                     or any(not (char.islower() or char.isdigit() or char == "_") for char in test["error_code"]))):
-                raise ValueError("setup test receipt is invalid")
+                raise InvalidSetupProgress("setup_progress_invalid_receipt", "proactive_test.error_code is invalid")
             if test["state"] == "received" and (
                     type(test.get("confirmed_at")) is not str
                     or type(test.get("confirmed_by")) is not str or not test["confirmed_by"].strip()):
-                raise ValueError("setup test recipient confirmation is invalid")
+                raise InvalidSetupProgress("setup_progress_invalid_receipt",
+                                           "proactive_test confirmed_at or confirmed_by is invalid")
         has_test_ready = bool(test and test.get("state") in ("delivered", "received"))
         has_manual_finish = bool(document["finished_at"] and document["finished_by"])
-        if document["ready"] != (has_test_ready or has_manual_finish):
-            raise ValueError("setup completion does not match the proactive test receipt")
+        document["ready"] = has_test_ready or has_manual_finish
         return document
+
+    def reset_invalid(self) -> str | None:
+        """Back up the invalid progress before replacing it with fresh progress."""
+        try:
+            original = self.path.read_bytes()
+        except FileNotFoundError:
+            return None
+        try:
+            self._decode(original)
+        except InvalidSetupProgress:
+            pass
+        else:
+            return None
+        backup = self.root / ("progress.invalid-" + uuid4().hex + ".json")
+        with backup.open("xb") as stream:
+            stream.write(original)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if self.path.read_bytes() != original:
+            raise OSError("setup progress changed during recovery")
+        self.write(empty_state())
+        return backup.name
 
     def write(self, document: dict) -> None:
         self.root.mkdir(parents=True, exist_ok=True)

@@ -91,6 +91,7 @@ def request_for(job, entries, *, parent=None, dream=None, style=None, prompt_ove
                  overrides.get("journal_diary", JOURNAL_DIARY_GUIDANCE) if diary
                  else overrides.get("journal_dream", JOURNAL_DREAM_GUIDANCE),
                  format_rule,
+                 overrides.get("journal_derivatives", JOURNAL_DERIVE_GUIDANCE) if inline_derivatives else "",
                  INLINE_DERIVATIVES_FORMAT if inline_derivatives else "",
                  "" if diary else dream, style)
         output_format = "journal"

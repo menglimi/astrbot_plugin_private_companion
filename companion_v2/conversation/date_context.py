@@ -240,7 +240,7 @@ def period_label(hour: int) -> str:
     return "夜里"
 
 
-def _holiday_projection(day: date, country: str, configured_day=None) -> dict[str, object]:
+def holiday_projection(day: date, country: str, configured_day=None) -> dict[str, object]:
     if configured_day is not None and configured_day.makeup_workday is not None:
         return {"kind": "makeup_workday", "label": configured_day.makeup_workday,
                 "source": "operator_configured_annual_calendar"}
@@ -290,7 +290,7 @@ def project_local_date(at: datetime, timezone_name: str = "Asia/Shanghai",
         "local_time": local.strftime("%H:%M"),
         "period": period_label(local.hour),
         "fixed_gregorian_holiday": FIXED_HOLIDAYS.get((local.month, local.day)),
-        "holiday": ({"status": "available", **_holiday_projection(local.date(), holiday_country)}
+        "holiday": ({"status": "available", **holiday_projection(local.date(), holiday_country)}
                     if holiday_enabled else {"status": "disabled"}),
         "lunar_date": lunar,
         "lunar_status": ("available" if lunar is not None else "unavailable") if lunar_enabled else "disabled",
@@ -323,7 +323,7 @@ def project_local_date(at: datetime, timezone_name: str = "Asia/Shanghai",
         }
     if holiday_enabled and annual_calendars is not None and calendar is not None:
         if configured_day.holiday is not None or configured_day.makeup_workday is not None:
-            result["holiday"] = {"status": "available", **_holiday_projection(
+            result["holiday"] = {"status": "available", **holiday_projection(
                 local.date(), holiday_country, configured_day)}
     automatic = {"status": "disabled", "today": [], "upcoming": [], "source": "host_solar_term_port"}
     if automatic_solar_terms_enabled:

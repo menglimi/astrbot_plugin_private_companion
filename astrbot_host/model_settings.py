@@ -5,6 +5,7 @@ from companion_v2.adapters.astrbot.provider_catalog import TextProviderSettings
 from companion_v2.execution.models import encode
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.model_gateway.fallbacks import fallback_ids
 from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS
 from companion_v2.model_gateway.replacement_rules import checked_rules
 
@@ -13,6 +14,32 @@ from companion_v2.model_gateway.replacement_rules import checked_rules
 # 「最大输出 Token」低于它时，插件按这个下限上报 provider 能力，否则这些任务
 # 根本存不下来。管理面据此解释「为什么全局写 2048、界面显示 8192」。
 PROVIDER_OUTPUT_FLOOR = 8192
+
+
+def configured_fallback_ids(model):
+    """AstrBot inserts the new empty list into existing plugin settings."""
+    return (fallback_ids(model.get("fallback_provider_ids"))
+            or fallback_ids(model.get("fallback_provider_id")))
+
+
+def requested_fallback_ids(data, model):
+    if "fallback_provider_ids" in data:
+        if not isinstance(data["fallback_provider_ids"], list) or "fallback_provider_id" in data:
+            raise ValueError("provide one ordered fallback list")
+        return fallback_ids(data["fallback_provider_ids"], strict=True)
+    saved = configured_fallback_ids(model)
+    if "fallback_provider_id" not in data:
+        return saved
+    value = data["fallback_provider_id"]
+    if not isinstance(value, str) or any(char in value for char in "\r\n"):
+        raise ValueError("the legacy fallback must be one provider ID")
+    legacy = fallback_ids(value, strict=True)
+    return saved if legacy and legacy == saved[:1] else legacy
+
+
+def write_fallback_ids(model, ids):
+    model["fallback_provider_ids"] = list(ids)
+    model["fallback_provider_id"] = next(iter(ids), "")
 
 
 def provider_output_limit_rows(providers, *, plugin_global, primary_id, floor=PROVIDER_OUTPUT_FLOOR):
@@ -104,20 +131,15 @@ def parse_routing(model):
     ids = [provider.provider_id for provider in providers]
     if len(ids) != len(set(ids)):
         raise ValueError("saved provider overrides must have distinct IDs")
-    fallback = model.get("fallback_provider_id", "")
-    if type(fallback) is not str:
-        raise ValueError("fallback requires a provider ID")
-    fallback = fallback.strip()
-    if fallback == primary:
-        fallback = ""
+    backups = tuple(item for item in configured_fallback_ids(model) if item != primary)
     raw_rules = model.get("replacement_rules", "[]")
     rules_json = raw_rules if type(raw_rules) is str else encode(raw_rules)
     rules = checked_rules(rules_json)
     # Provider IDs are checked against the live AstrBot catalog when adapters are
     # assembled. The saved settings parser has no host catalog to consult.
     output_limit = model.get("max_output_tokens", 2048)
-    selected_ids = {rule.provider_id for rule in rules} | ({fallback} if fallback else set())
+    selected_ids = {rule.provider_id for rule in rules} | set(backups)
     if any(provider.provider_id in selected_ids and output_limit > provider.maximum_output_tokens
            for provider in providers):
         raise ValueError("reply output limit exceeds a fallback or replacement provider")
-    return tuple(providers), fallback, rules_json
+    return tuple(providers), "\n".join(backups), rules_json

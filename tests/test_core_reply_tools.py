@@ -37,6 +37,7 @@ from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.models import MAX_TOOL_CATALOG, ToolCall as ExternalToolCall
 from companion_v2.qzone.capability import CAPABILITIES, EXTENSION, PUBLISH_ACTION, package_descriptor
 from companion_v2.qzone.service import QzoneService
+from companion_v2.role_work.state.maintenance import StateMaintenance
 from tests.test_astrbot_core_reply import FakeEvent
 from tests.test_external_tools import ExternalFixture, tool_call as external_tool_call
 from tests.test_management_access import SCOPE
@@ -157,6 +158,31 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
                                                          "changes": {"body": "饭后出去"}}, "edit-memo")
         self.assertEqual(changed["payload"]["revision"], 2)
         self.assertEqual(self.runtime.read_one("SELECT COUNT(*) n FROM conversation_batches", ())["n"], 0)
+
+    async def test_native_state_review_set_replays_and_status_reads_latest_appointment(self):
+        service = StateMaintenance(self.runtime)
+        service.app = self.app
+        service.tasks = self.tasks
+        service.service = NS(access=Mock(), settings=lambda _: (
+            {"enabled": True, "planning_timezone": "Asia/Shanghai"}, "token"))
+        self.app.state_maintenance = service
+        self.app.notify = Mock()
+        event, request = self.prepare()
+
+        async def call(arguments, call_id):
+            return await self.call_native("schedule_state_review", arguments, call_id, request, event)
+
+        arguments = {"action": "set", "after_minutes": 30}
+        created = await call(arguments, "set")
+        self.assertEqual(created["state"], "succeeded")
+        self.assertTrue(created["payload"]["local_due_at"].endswith("+08:00"))
+        replayed = await call(arguments, "set")
+        self.assertTrue(replayed["replayed"])
+        self.assertEqual(service.review_status(self.context)["revision"], 1)
+        self.assertEqual((await call({"action": "status"}, "status"))["payload"]["due_at"],
+                         created["payload"]["due_at"])
+        self.assertEqual((await call({"action": "cancel"}, "cancel"))["effect"], "committed")
+        self.assertIsNone((await call({"action": "status"}, "status"))["payload"]["due_at"])
         self.assertEqual(self.runtime.read_one("SELECT COUNT(*) n FROM model_rounds", ())["n"], 0)
         self.assertEqual(self.native_event.sent, [])
 

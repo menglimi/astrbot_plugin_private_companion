@@ -24,6 +24,8 @@ import sqlite3
 import time
 from typing import Callable
 
+from companion_v2.storage.runtime import StorageReaderBusyError
+
 
 logger = logging.getLogger(__name__)
 SLOW_UNIT_WARNING_SECONDS = 0.5
@@ -156,7 +158,7 @@ class TickScheduler:
                                         continue
                                     try:
                                         scanned = b_plan.scan()
-                                    except sqlite3.OperationalError as error:
+                                    except (sqlite3.OperationalError, StorageReaderBusyError) as error:
                                         op_err = (idx, b_unit, error)
                                         break
                                     done_items.append((idx, b_unit, b_plan, scanned))
@@ -209,7 +211,7 @@ class TickScheduler:
                         results[unit.name] = await result
                     else:
                         results[unit.name] = result
-            except sqlite3.OperationalError as error:
+            except (sqlite3.OperationalError, StorageReaderBusyError) as error:
                 # A transient SQLite lock must not terminate the whole host
                 # loop. Keep the cursor on this unit so the next slice retries
                 # it; the rest of the rotation is deferred, not lost.

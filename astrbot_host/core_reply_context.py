@@ -548,8 +548,11 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     def role_state():
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
-        return (_material_section("角色当前状态", STATE_INSTRUCTION + owner.instruction(materials),
-                                  materials) if materials else "")
+        if not materials:
+            return ""
+        guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if "reply_cycle" in prompt_overrides else {}
+        return _material_section("角色当前状态", STATE_INSTRUCTION + owner.instruction(materials, **guidance),
+                                 materials)
 
     def expression_preferences():
         from companion_v2.conversation.reply_settings import GROUP

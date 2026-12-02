@@ -14,6 +14,7 @@ from astrbot.core import sp
 from companion_v2.adapters.astrbot.native import native_client_connected, route_id
 from companion_v2.execution.models import TaskError, digest
 from .management_identity import current_request_username, require_controller_management_operator
+from .model_settings import configured_fallback_ids, requested_fallback_ids, write_fallback_ids
 from .multi_settings import MultiHostSettings
 from .native import remember_session_settings
 from .settings import HostControlError, repair_host_policy_sections
@@ -63,10 +64,10 @@ class AccountSessionWebAPI:
         section = config.get("model", {}) if isinstance(config, dict) else {}
         return str(section.get("provider_id", "")) if isinstance(section, dict) else ""
 
-    def _configured_fallback_provider_id(self):
+    def _configured_fallbacks(self):
         config = getattr(self.controller, "config", {})
         section = config.get("model", {}) if isinstance(config, dict) else {}
-        return str(section.get("fallback_provider_id", "")) if isinstance(section, dict) else ""
+        return configured_fallback_ids(section) if isinstance(section, dict) else ()
 
     def _model_selection(self):
         context = getattr(self.controller, "context", None)
@@ -77,7 +78,7 @@ class AccountSessionWebAPI:
 
     def _model_view(self):
         configured = self._configured_provider_id()
-        configured_fallback = self._configured_fallback_provider_id()
+        backups = self._configured_fallbacks()
         context = getattr(self.controller, "context", None)
         expected_type = text_provider_predicate(getattr(self.controller, "native_types", None))
         selection = (resolve_bootstrap_provider(context, expected_type, configured)
@@ -93,7 +94,8 @@ class AccountSessionWebAPI:
             effective_id, source = configured, "unavailable"
         return {"provider_id": effective_id, "provider_source": source,
                 "configured_provider_id": configured,
-                "fallback_provider_id": configured_fallback,
+                "fallback_provider_id": next(iter(backups), ""),
+                "fallback_provider_ids": list(backups),
                 "providers": providers}
 
     def _view(self):
@@ -476,21 +478,13 @@ class AccountSessionWebAPI:
         try:
             self._admin()
             body = await self._body()
-            has_fallback = "fallback_provider_id" in body
             if (not body or "provider_id" not in body
-                    or set(body) - {"provider_id", "fallback_provider_id"}
-                    or type(body.get("provider_id")) is not str
-                    or (has_fallback and type(body.get("fallback_provider_id")) is not str)):
+                    or set(body) - {"provider_id", "fallback_provider_id", "fallback_provider_ids"}
+                    or type(body.get("provider_id")) is not str):
                 raise TaskError("account_model_provider_invalid", "choose a valid default model provider")
             provider_id = body["provider_id"].strip()
             if not provider_id or len(provider_id) > 512:
                 raise TaskError("account_model_provider_invalid", "the shared model provider id is invalid")
-            fallback_provider_id = body["fallback_provider_id"].strip() if has_fallback else None
-            if fallback_provider_id is not None and len(fallback_provider_id) > 512:
-                raise TaskError("account_model_provider_invalid", "the fallback model provider id is invalid")
-            if fallback_provider_id and fallback_provider_id == provider_id:
-                raise TaskError("model_fallback_duplicate",
-                                "fallback model provider must differ from the primary provider")
 
             def persist_provider_sync():
                 available = {item["id"] for item in self._model_view()["providers"]}
@@ -503,12 +497,6 @@ class AccountSessionWebAPI:
                         or not supported_text_provider(provider, expected_type)):
                     raise TaskError("host_provider_unavailable",
                                     "choose a loaded AstrBot text provider supported by V2")
-                if fallback_provider_id:
-                    fallback_provider = self.controller.context.get_provider_by_id(fallback_provider_id)
-                    if (fallback_provider_id not in available
-                            or not supported_text_provider(fallback_provider, expected_type)):
-                        raise TaskError("host_provider_unavailable",
-                                        "choose a loaded AstrBot text provider for the fallback model")
                 config = self.controller.config
                 if not isinstance(config, dict):
                     raise TaskError("account_config_persistence_unavailable",
@@ -522,6 +510,20 @@ class AccountSessionWebAPI:
                 if type(model_settings) is not dict:
                     raise TaskError("account_model_provider_invalid",
                                     "the plugin model settings have an invalid shape")
+                try:
+                    requested = requested_fallback_ids(body, model_settings)
+                except ValueError as error:
+                    raise TaskError("account_model_provider_invalid", "check the ordered fallback models") from error
+                if "fallback_provider_id" in body and provider_id in requested:
+                    raise TaskError("model_fallback_duplicate",
+                                    "fallback model provider must differ from the primary provider")
+                backups = tuple(item for item in requested if item != provider_id)
+                saved = configured_fallback_ids(model_settings)
+                for item in backups:
+                    if item not in saved and (item not in available or not supported_text_provider(
+                            self.controller.context.get_provider_by_id(item), expected_type)):
+                        raise TaskError("host_provider_unavailable",
+                                        "choose a loaded AstrBot text provider for the fallback model")
                 model_settings["provider_id"] = provider_id
                 profiles = model_settings.get("additional_providers")
                 if type(profiles) is list:
@@ -529,17 +531,14 @@ class AccountSessionWebAPI:
                         profile for profile in profiles
                         if not isinstance(profile, dict) or profile.get("provider_id") != provider_id
                     ]
-                if fallback_provider_id is not None:
-                    model_settings["fallback_provider_id"] = fallback_provider_id
-                elif model_settings.get("fallback_provider_id") == provider_id:
-                    model_settings["fallback_provider_id"] = ""
+                write_fallback_ids(model_settings, backups)
                 save(candidate)
                 refresh = getattr(self.controller, "refresh_settings", None)
                 if callable(refresh):
                     refresh()
-                return str(model_settings.get("fallback_provider_id", ""))
+                return backups
 
-            saved_fallback = await asyncio.to_thread(persist_provider_sync)
+            saved_backups = await asyncio.to_thread(persist_provider_sync)
             prepared = False
             initialization_error = None
             restart_required = False
@@ -560,7 +559,8 @@ class AccountSessionWebAPI:
                     initialization_error = getattr(error, "code", "host_initialization_failed")
             view, status = await asyncio.to_thread(lambda: (self._view(), self.controller.status()))
             return {"status": "ok", "data": {**view, "saved": True,
-                "provider_id": provider_id, "fallback_provider_id": saved_fallback, "prepared": prepared,
+                "provider_id": provider_id, "fallback_provider_id": next(iter(saved_backups), ""),
+                "fallback_provider_ids": list(saved_backups), "prepared": prepared,
                 "restart_required": restart_required,
                 "initialization_error": initialization_error,
                 "status": status}}

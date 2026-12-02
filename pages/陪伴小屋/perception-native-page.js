@@ -61,6 +61,24 @@ window.CompanionNativePerceptionPage = (() => {
     ["auto", "优先已有摘要"], ["summary", "仅已有摘要"], ["body", "原文"], ["excerpt", "原文摘录"],
     ["on_demand", "按需读取"],
   ];
+  const contextBudgetFields = [
+    ["private_reply_before_turns","输入前私聊时序轮数","number","最多 24 轮。设为 0 可省略输入前时序。"],
+    ["private_reply_after_turns","输入后私聊时序轮数","number","最多 12 轮。设为 0 可省略输入后时序。"],
+    ["private_reply_before_chars","输入前私聊历史字数","number","原生历史正文最多 3600 字符。主动消息正文使用上方的主动消息预算。"],
+    ["private_reply_after_chars","输入后私聊历史字数","number","原生历史正文最多 1800 字符。设为 0 可省略输入后时序。"],
+    ...[
+      ["relationship_context","关系理解",8,8192],
+      ["growth_context","成长材料",8,10000],
+      ["self_review_context","自我提醒",6,4000],
+      ["open_items_context","未完成事项",3,8192],
+      ["awareness_context","跨窗口近况",8,4096],
+      ["inspirations_context","主动灵感",8,8192],
+    ].flatMap(([key,label,limit,chars]) => [
+      [key+"_limit",label+"条数","number",`最多 ${limit} 条。设为 0 可省略。`],
+      [key+"_max_chars",label+"字符数","number",`最多 ${chars} 字符。设为 0 可省略。`],
+    ]),
+  ];
+  const contextBudgetNames = new Set(contextBudgetFields.map(([name]) => name));
   const fields = {
     environment:[],
     model:[
@@ -91,6 +109,7 @@ window.CompanionNativePerceptionPage = (() => {
         ["life_"+kind+"_max_chars",label+"字符数","number","最多 12000 字符，同时受总预算约束。"],
         ["life_"+kind+"_lookback_days",label+"回看天数","number","按记录更新时间回看，最多 365 天。设为 0 时仅按条数和字符预算取用。"],
       ]),
+      ...contextBudgetFields,
     ],
     news:[
       ["news_share_enabled","允许分享外部资讯","bool","只会考虑有来源、时间和链接的实际条目。"],
@@ -106,6 +125,7 @@ window.CompanionNativePerceptionPage = (() => {
     "health_enabled", "health_proactive_enabled", "screen_context_enabled", "current_time_enabled",
     "sent_history_round_limit", "sent_history_max_chars", "sent_history_lookback_hours",
     ...fields.model.filter(([name]) => name.startsWith("life_")).map(([name]) => name),
+    ...contextBudgetNames,
   ]);
   let nodes = null, path = "", scope = "", status = null, drafts = {}, notices = {}, busy = false, loading = false, refreshing = false, refreshedAt = "";
   let generation = 0, abort = null;
@@ -428,11 +448,17 @@ window.CompanionNativePerceptionPage = (() => {
     }
     const specs=sourceSection==="model"?(section==="calendar"?fields.model.slice(0,calendarFieldCount):fields.model.slice(calendarFieldCount)):fields[section];
     const title=section==="calendar"?"日期与历法":({model:"来源标识与表达偏好"})[section];
+    const budgetSpecs = section === "model"
+      ? contextBudgetFields.filter(([name]) => Object.hasOwn(draft.values, name)) : [];
+    const budgetsOpen = node.querySelector?.("[data-native-context-budgets]")?.open;
+    const disabled = pending || busy ? "disabled" : "";
     const formMarkup=`<form class="perception-settings-form native-perception-form" data-native-section="${sourceSection}">
       <div class="perception-settings-heading"><div><h4>${title}</h4></div>
         <div class="perception-settings-heading-actions">${refreshButton("刷新")}${draft.stale ? `<button class="button small" type="button" data-native-action="rebase" data-native-section="${sourceSection}" ${busy ? "disabled" : ""}>采用最新版本</button>` : ""}<button class="button primary small" type="submit" ${busy ? "disabled" : ""}>${pending ? "核对原保存" : "保存设置"}</button></div></div>
       ${sourceSection === "model" ? modelLayerBanner(section) : ""}
-      <fieldset class="perception-settings-grid native-perception-fieldset" ${pending || busy ? "disabled" : ""}>${specs.map(spec => field(sourceSection, spec, draft)).join("")}</fieldset>
+      <fieldset class="perception-settings-grid native-perception-fieldset" ${disabled}>${specs.filter(([name]) => !contextBudgetNames.has(name)).map(spec => field(sourceSection, spec, draft)).join("")}</fieldset>
+      ${budgetSpecs.length ? `<details data-native-context-budgets ${budgetsOpen ? "open" : ""}><summary>私聊上下文取量</summary>
+        <fieldset class="perception-settings-grid native-perception-fieldset" ${disabled}>${budgetSpecs.map(spec => field(sourceSection, spec, draft)).join("")}</fieldset></details>` : ""}
       <p class="perception-save-status ${draft.stale ? "native-perception-warning" : ""}" role="status" aria-live="polite">${esc(message)}</p>
     </form>`;
     node.innerHTML = `${context(section)}<details class="perception-settings-disclosure" open><summary><span>${title}</span></summary>${formMarkup}</details>`;

@@ -16,6 +16,8 @@ from .life_context import (DEFAULT_JOURNAL_LIMIT, JOURNAL_MODES, MAX_ACTIVITIES,
 # through native_history -> messages -> perception_settings).
 MAX_PRIVATE_REPLY_BEFORE_TURNS = 24
 MAX_PRIVATE_REPLY_AFTER_TURNS = 12
+MAX_PRIVATE_REPLY_BEFORE_CHARS = 3600
+MAX_PRIVATE_REPLY_AFTER_CHARS = 1800
 MAX_RELATIONSHIP_MEMORIES = 8
 MAX_RELATIONSHIP_CHARS = 8192
 MAX_GROWTH_RECORDS = 8
@@ -61,6 +63,8 @@ DEFAULTS = {
     **{f"life_{kind}_lookback_days": 0 for kind in ("activity", "diary", "dream")},
     "private_reply_before_turns": MAX_PRIVATE_REPLY_BEFORE_TURNS,
     "private_reply_after_turns": MAX_PRIVATE_REPLY_AFTER_TURNS,
+    "private_reply_before_chars": MAX_PRIVATE_REPLY_BEFORE_CHARS,
+    "private_reply_after_chars": MAX_PRIVATE_REPLY_AFTER_CHARS,
     "relationship_context_limit": MAX_RELATIONSHIP_MEMORIES,
     "relationship_context_max_chars": MAX_RELATIONSHIP_CHARS,
     "growth_context_limit": MAX_GROWTH_RECORDS,
@@ -84,6 +88,8 @@ CONTEXT_LIMITS = {
     **{f"life_{kind}_lookback_days": 365 for kind in ("activity", "diary", "dream")},
     "private_reply_before_turns": MAX_PRIVATE_REPLY_BEFORE_TURNS,
     "private_reply_after_turns": MAX_PRIVATE_REPLY_AFTER_TURNS,
+    "private_reply_before_chars": MAX_PRIVATE_REPLY_BEFORE_CHARS,
+    "private_reply_after_chars": MAX_PRIVATE_REPLY_AFTER_CHARS,
     "relationship_context_limit": MAX_RELATIONSHIP_MEMORIES,
     "relationship_context_max_chars": MAX_RELATIONSHIP_CHARS,
     "growth_context_limit": MAX_GROWTH_RECORDS,
@@ -124,6 +130,8 @@ def private_reply_context_options(values, *, non_default_only=False):
     return _budget_options(values, (
         ("before_turns", "private_reply_before_turns"),
         ("after_turns", "private_reply_after_turns"),
+        ("before_chars", "private_reply_before_chars"),
+        ("after_chars", "private_reply_after_chars"),
     ), non_default_only=non_default_only)
 
 

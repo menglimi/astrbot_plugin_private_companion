@@ -522,6 +522,11 @@ window.CompanionProduct = (() => {
   };
   const scopeKey = () => JSON.stringify([catalog?.installation_id, catalog?.operator_id,
     selected.bot_id, selected.target_id, selected.role_id]);
+  const roomLayoutScope = () => bridgeReady && (!loading || catalog)
+    ? JSON.stringify(catalog
+      ? [catalog.installation_id, selected.bot_id, selected.target_id, selected.role_id]
+      : [null, null, null, null])
+    : null;
   function browserPreferencesFeedback(message) {
     if (browserPreferenceNotice === message) return;
     browserPreferenceNotice = message;
@@ -1833,7 +1838,7 @@ window.CompanionProduct = (() => {
     roleSelection,windowRole,roleChoiceKey,selectionNotice:()=>selectionNotice,
     browserPreferences:()=>JSON.parse(JSON.stringify(browserPreferenceValues)),saveBrowserPreferences,
     browserPreferencesIdentity:()=>browserPreferenceIdentity,browserPreferencesNotice:()=>browserPreferenceNotice,
-    scopeKey,role,target,roleTarget,roleChoices,identity,connection,renderScope,scopeVisible,
+    scopeKey,roomLayoutScope,role,target,roleTarget,roleChoices,identity,connection,renderScope,scopeVisible,
     /* 首次使用引导走同一套桥接与错误翻译，别让它自己再实现一遍超时与判据。 */
     request:api,acquaintanceDirectory,refreshDirectory:refreshDirectoryAfterMapping,
     errorLabel:code=>errors[code]||"当前设置未能确认，请刷新并核对账号、人格与模型。",

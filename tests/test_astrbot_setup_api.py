@@ -87,6 +87,32 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["status"], "ok", status)
         self.assertNotIn("mode", status["data"])
 
+    async def test_invalid_progress_diagnosis_and_confirmed_backup_reset(self):
+        path = self.api.progress.path
+        path.parent.mkdir(parents=True)
+        original = '{"completed": ["已保存的步骤"],'.encode("utf-8")
+        path.write_bytes(original)
+        config_before = deepcopy(self.config)
+
+        status = await self.call("status")
+        self.assertEqual(status["data"]["code"], "setup_progress_invalid_json")
+        self.assertIn("setup/progress.json", status["reason"])
+        self.assertIn("line 1, column", status["reason"])
+        denied = await self.call("reset_progress", {"confirm": True}, username="api_key:fixture")
+        self.assertEqual(denied["data"]["code"], "dashboard_identity_required")
+        unconfirmed = await self.call("reset_progress", {"confirm": False})
+        self.assertEqual(unconfirmed["data"]["code"], "setup_progress_reset_confirmation_required")
+        self.assertEqual(path.read_bytes(), original)
+
+        result = await self.call("reset_progress", {"confirm": True})
+        self.assertEqual(result["status"], "ok", result)
+        self.assertTrue(result["data"]["reset"])
+        self.assertEqual((path.parent / result["data"]["backup"]).read_bytes(), original)
+        self.assertEqual(self.config, config_before)
+        self.assertFalse(self.api.progress.read()["ready"])
+        self.assertEqual((await self.call("status"))["data"]["completed"], [])
+        self.assertFalse((await self.call("reset_progress", {"confirm": True}))["data"]["reset"])
+
     def prepare_contact_model(self, text="想起你说过的航行计划。"):
         async def behavior(_payload, _tools):
             return completion(json.dumps({"decision": "send", "text": text,

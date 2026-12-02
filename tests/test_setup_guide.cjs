@@ -628,6 +628,27 @@ test('confirming the core window advances to model without preparing early', asy
   assert.ok(!page.calls.some(item => item.route === 'setup/prepare'));
 });
 
+test('invalid setup progress exposes a confirmed backup and reset action', async () => {
+  const invalid = Object.assign(new Error('setup_progress_invalid_json'), {code: 'setup_progress_invalid_json'});
+  const restored = {step: 'binding', binding_confirmed: false, ready: false};
+  const page = harness({status: restored, responses: {
+    'GET setup/status': [invalid, restored],
+    'POST setup/progress/reset': {reset: true, backup: 'progress.invalid-fixture.json'},
+  }});
+  page.mount();
+  await settle();
+  assert.match(page.html, /setup\/progress\.json 的 JSON 格式有误/);
+  assert.match(page.html, /备份并重置引导进度/);
+
+  page.click('reset-progress');
+  await settle();
+  assert.match(page.prompts.at(-1).message, /备份到插件的 setup 目录/);
+  assert.equal(page.calls.find(item => item.route === 'setup/progress/reset').body.confirm, true);
+  assert.match(page.html, /原文件已备份到 setup\/progress\.invalid-fixture\.json/);
+  assert.doesNotMatch(page.html, /备份并重置引导进度/);
+  page.unmount();
+});
+
 test('fixed profile binding conflicts remain visible after plugin reload', async () => {
   const reason = '固定运行档的绑定条件发生变化，请检查：Bot 账号、私聊对象。模型参数变化不会阻止连接。';
   const page = harness({status: {step: 'model', mode: {accounts: 'single', personas: 'single'},

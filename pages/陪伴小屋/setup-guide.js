@@ -174,18 +174,29 @@ window.CompanionSetup = (() => {
   const $ = (selector, root = document) => root.querySelector(selector);
   const escape = value => String(value ?? "").replace(/[&<>"']/g, c =>
     ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"}[c]));
+  const progressErrors = {
+    setup_progress_invalid_encoding: "setup/progress.json 的编码无效。可用 UTF-8 重新保存，或备份原文件后重置引导。",
+    setup_progress_invalid_json: "setup/progress.json 的 JSON 格式有误。可修正文件后重新读取，也可备份原文件后重置引导。",
+    setup_progress_invalid_shape: "setup/progress.json 的版本或步骤字段有误。可核对文件内容，或备份原文件后重置引导。",
+    setup_progress_invalid_receipt: "setup/progress.json 里的主动联系测试记录有误。可核对 proactive_test 字段，或备份原文件后重置引导。",
+  };
   const errorText = (error, fallback) => {
     const code = typeof error?.code === "string" ? error.code : typeof error?.message === "string" ? error.message : "";
     const messages = {
       dashboard_identity_required: "请从已登录的 AstrBot 管理页面打开。",
       core_access_required: "当前账号没有管理权限。",
       staging_not_initialized: "角色数据尚未就绪，请先在账号与会话中初始化。",
+      host_context_unavailable: "角色私聊尚未就绪。请确认 Bot 在线，用已绑定的管理员账号发一条私聊消息，再重新读取。",
+      host_native_session_unavailable: "AstrBot 尚未发现这个私聊窗口。请用已绑定的管理员账号给 Bot 发一条消息，再重新读取。",
       staging_host_terminated: "插件已停止，请重新打开插件页面。",
       supervisor_fenced: "宿主刚刚重启或重载，刚才的保存没有生效；已重新读取档案，请再保存一次。",
       supervisor_generation_conflict: "宿主状态已更新，刚才的保存没有生效；已重新读取档案，请再保存一次。",
       bridge_timeout: "连接超时，请重新读取；原操作结果需要核对。",
       invalid_response: "服务返回的数据不完整，请重新读取。",
       setup_progress_unavailable: "读取设置进度失败（已保留上次结果）；点「重新读取」再试一次，仍失败请查看 AstrBot 日志。",
+      ...progressErrors,
+      setup_progress_reset_test_running: "主动联系测试正在运行，结束后再重置进度。",
+      setup_progress_reset_failed: "重置未完成。请检查插件数据目录的写入权限，再重新读取进度。",
       setup_model_invalid: "请选择当前已加载的文本模型后再试。",
       setup_model_apply_failed: "模型已通过校验，但保存或初始化没有完成。请查看 AstrBot 日志并重新读取状态。",
       setup_model_required: "请先选择一个可用的插件通用模型。",
@@ -230,6 +241,7 @@ window.CompanionSetup = (() => {
   let legacyDataRequestId = 0;
   let legacyDataRefreshing = false;
   let notice = "";
+  let progressError = "";
   let migrationProgress = "";
   let modelDraft = "";
   let modelTouched = false;
@@ -3406,9 +3418,10 @@ window.CompanionSetup = (() => {
 
   function renderUnavailable() {
     return `<section class="setup-stage">
-      <p class="setup-kicker">连接状态</p><h3>暂时读不到设置进度</h3>
-      <p>${escape(notice || "Dashboard 与当前版本管理接口暂时没有连通。")}</p>
-      <div class="setup-actions">${button("refresh", "重新读取", {primary: true})}</div>
+      <h3>${progressError ? "设置进度文件需要修复" : "暂时读不到设置进度"}</h3>
+      <p>${escape(notice || progressErrors[progressError] || "Dashboard 与当前版本管理接口暂时没有连通。")}</p>
+      <div class="setup-actions">${button("refresh", "重新读取", {primary: true})}
+        ${progressError ? button("reset-progress", "备份并重置引导进度") : ""}</div>
     </section>`;
   }
 
@@ -3545,7 +3558,7 @@ window.CompanionSetup = (() => {
 
   function render() {
     if (!root) return;
-    if (migrationOnly || !state?.prepared || advancedOpen || (state.ready && !wizardReopened)
+    if (migrationOnly || progressError || !state?.prepared || advancedOpen || (state.ready && !wizardReopened)
         || (state.upgrade?.present && !state.upgrade?.configured) || !STEP_EDITORS[currentStep()]) stopStepEditor();
     for (const details of root.querySelectorAll?.("[data-migration-detail]") || []) {
       if (details.open) legacyOpenDetails.add(details.dataset.migrationDetail);
@@ -3568,8 +3581,8 @@ window.CompanionSetup = (() => {
       if (entering || pendingMigrationFocus) legacyCommitStep(entering);
       return;
     }
-    if (!state) {
-      root.innerHTML = `<div class="setup-shell setup-complete-shell">${notice ? renderUnavailable()
+    if (progressError || !state) {
+      root.innerHTML = `<div class="setup-shell setup-complete-shell">${notice || progressError ? renderUnavailable()
         : `<p class="setup-loading" role="status">正在读取设置进度…</p>`}</div>`;
       return;
     }
@@ -3707,6 +3720,7 @@ window.CompanionSetup = (() => {
       const result = await api("GET", "/status");
       if (ticket !== generation) return;
       state = result;
+      progressError = "";
       if (result?.memory_companion) {
         window.CompanionMemoryCompanionHint?.seed?.(result.memory_companion);
       }
@@ -3738,6 +3752,8 @@ window.CompanionSetup = (() => {
       if (result?.proactive_test?.state === "started") void watchProactive();
     } catch (error) {
       if (ticket !== generation) return;
+      const code = error?.code || error?.message;
+      progressError = Object.hasOwn(progressErrors, code) ? code : "";
       notice = errorText(error, "当前版本管理接口暂时没有连通。");
       render();
     }
@@ -4381,7 +4397,7 @@ window.CompanionSetup = (() => {
       const deferred = saved?.init_deferred === true || saved?.data?.init_deferred === true;
       const visionApplied = Array.isArray(saved?.vision_applied) ? saved.vision_applied : [];
       notice = deferred
-        ? `陪伴通用模型（全局默认）已保存。${(saved?.init_reason || saved?.data?.init_reason) || "配置的 Bot 账号当前未连接 AstrBot。"}账号连上后回到这一步再点一次即可完成初始化。`
+        ? `陪伴通用模型已保存。${(saved?.init_reason || saved?.data?.init_reason) || "Bot 上线后，请重新应用模型以完成初始化。"}`
         : saved?.restart_required || saved?.data?.restart_required
         ? "陪伴通用模型（全局默认）已保存；当前宿主仍在运行，重载插件后生效。"
         : visionApplied.length
@@ -4426,6 +4442,22 @@ window.CompanionSetup = (() => {
         await api("POST", "/binding/reset", {confirm: true});
         setupHealth = null;
         notice = "已解除确认。核对下面的窗口信息后，点「确认此窗口」重新绑定。";
+      } else if (action === "reset-progress") {
+        const accepted = typeof window.CompanionConfirm === "function"
+          && await window.CompanionConfirm({
+            title: "备份并重置引导进度？",
+            message: "原进度文件会备份到插件的 setup 目录。确认后，引导从初始进度重新开始。",
+            confirmText: "备份并重置", cancelText: "取消", danger: true});
+        if (!accepted || mountGeneration !== activeGeneration) return;
+        const result = await api("POST", "/progress/reset", {confirm: true});
+        if (mountGeneration !== activeGeneration) return;
+        activeStep = "";
+        wizardReopened = false;
+        advancedOpen = false;
+        setupHealth = null;
+        await refresh();
+        if (result?.backup && !progressError) notice = `进度已重置，原文件已备份到 setup/${result.backup}。`;
+        return;
       } else if (action === "prepare-upgrade") {
         const result = await api("POST", "/upgrade", {confirmed: true, plan_token: state?.upgrade?.plan_token});
         if (!result.started) throw new Error(result.startup_error || "旧版连接已保存，请核对运行状态。");
@@ -4446,7 +4478,11 @@ window.CompanionSetup = (() => {
       } else if (action === "complete-step" || action === "skip-step") {
         const step = currentStep();
         if (step === "model" && action === "complete-step" && isModelDirty()) {
-          await saveSelectedModel({silentNotice: true});
+          const saved = await saveSelectedModel({silentNotice: true});
+          if (saved?.init_deferred) {
+            notice = `陪伴通用模型已保存。${saved.init_reason || "Bot 上线后，请重新应用模型。"}`;
+            return;
+          }
         }
         if (action === "complete-step" && STEP_EDITORS[step]) {
           if (!stepEditor?.state?.instances?.length) throw new Error("请先读取这一步的设置，或选择暂时跳过。");
@@ -4459,7 +4495,11 @@ window.CompanionSetup = (() => {
             }
           }
         }
-        await api("POST", "/complete", {step, skipped: action === "skip-step"});
+        const completed = await api("POST", "/complete", {step, skipped: action === "skip-step"});
+        if (completed?.init_deferred) {
+          notice = `陪伴通用模型已保存。${completed.init_reason || "Bot 上线后，请重新应用模型。"}`;
+          return;
+        }
         setupHealth = null;
         if (wizardReopened) {
           const nextIdx = stepIndex(step) + 1;
@@ -4471,7 +4511,7 @@ window.CompanionSetup = (() => {
         const result = await api("POST", "/finish", {start_host: true});
         if (result?.health && Array.isArray(result.health.checks)) setupHealth = result.health;
         if (result?.init_deferred) {
-          notice = `核心配置已保存，但 Bot 账号暂未上线：${result.init_reason || "等待连接"}。连上后点这里即可完成启动。`;
+          notice = `核心配置已保存。${result.init_reason || "Bot 上线后，请重试启动。"}`;
         } else {
           wizardReopened = false;
           activeStep = "";
@@ -4521,6 +4561,7 @@ window.CompanionSetup = (() => {
       } else {
         const result = await api("GET", "/status");
         state = result;
+        progressError = "";
         if (result?.memory_companion) {
           window.CompanionMemoryCompanionHint?.seed?.(result.memory_companion);
         }
@@ -4558,7 +4599,16 @@ window.CompanionSetup = (() => {
         ? legacyDisplayText(errorText(error, "操作未完成，请重新读取状态。"))
         : errorText(error, "操作未完成，请重新读取状态。");
       if (!migrationOnly) {
-        try { state = await api("GET", "/status"); } catch { /* Keep the current step and its unsaved fields. */ }
+        try {
+          state = await api("GET", "/status");
+          progressError = "";
+        } catch (error) {
+          const code = error?.code || error?.message;
+          if (Object.hasOwn(progressErrors, code)) {
+            progressError = code;
+            if (action !== "reset-progress") notice = progressErrors[code];
+          }
+        }
       }
       render();
     } finally {
@@ -5459,6 +5509,7 @@ window.CompanionSetup = (() => {
     root.addEventListener("input", onInput);
     state = null;
     notice = "";
+    progressError = "";
     modelDraft = "";
     modelTouched = false;
     fallbackModelDraft = "";

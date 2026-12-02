@@ -33,6 +33,13 @@ class SleepPhysiologyTests(unittest.TestCase):
         self.assertLess(second["sleep_debt_minutes"], first["sleep_debt_minutes"])
         self.assertLess(recovered["sleep_debt_minutes"], second["sleep_debt_minutes"])
 
+    def test_cancelled_schedule_does_not_change_the_sleep_profile(self):
+        short = episode("short", at=NOW - timedelta(days=2), slept=360)
+        cancelled = episode("cancelled", at=NOW - timedelta(days=1),
+                            state=State.CANCELLED, slept=36)
+        self.assertEqual(sleep_profile((short, cancelled), workload_score=0, now=NOW),
+                         sleep_profile((short,), workload_score=0, now=NOW))
+
     def test_pressure_tracks_awake_time_debt_and_observed_workload(self):
         last = episode("last", at=NOW - timedelta(hours=8))
         rested = sleep_profile((last,), workload_score=0, now=NOW)

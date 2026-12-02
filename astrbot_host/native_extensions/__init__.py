@@ -1011,7 +1011,8 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 invocation.context.scope, VersionRef(invocation.invocation_id, 1), self.now())
             source = SourceRecord(reference, invocation.context.audience, digest(payload), payload,
                                   GovernanceState.REVOKED if unavailable_code else GovernanceState.ACTIVE)
-        resolved_error = _normalize_error_code(error_code, native.state) if native.state != "succeeded" else None
+        resolved_error = (_normalize_error_code(error_code, native.state) if native.state != "succeeded"
+                          else unavailable_code if unavailable_code == "host_image_limit" else None)
         return ExternalToolResponse(invocation.invocation_id, invocation.context.key, invocation.arguments_hash,
             invocation.descriptor.binding, native.state, native.effect, source=source,
             operation_id=native.operation_id, receipt_ref=native.receipt_ref, error_code=resolved_error)

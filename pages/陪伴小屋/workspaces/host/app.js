@@ -142,6 +142,7 @@
   let topologySessionFilter = "all";
   let bindingConfig = null;
   let modelConfig = null;
+  let sharedFallbackDraft = null;
   let modelSaving = false;
   let modelRestartRequired = false;
   let bindingsDirty = false;
@@ -1334,6 +1335,49 @@
     const config = modelConfig || {};
     return config.providers?.find(item => item.id === providerId)?.name || providerId || "未选择";
   }
+  function renderSharedFallbacks(container, select, choices, primary, optionMarkup) {
+    const backups = (sharedFallbackDraft ?? modelConfig.fallback_provider_ids).filter(id => id !== primary);
+    const available = choices.filter(item => !backups.includes(item.id));
+    const disabled = busy || modelSaving;
+    const button = (action, index, label, shown, blocked = false) =>
+      `<button class="button" type="button" data-shared-fallback-action="${action}" data-shared-fallback-index="${index}" aria-label="${escapeHTML(label)}" title="${escapeHTML(label)}" ${disabled || blocked ? "disabled" : ""}>${shown}</button>`;
+    if (container) container.innerHTML = backups.length ? `<ol>${backups.map((provider, index) => {
+      const name = modelProviderName(provider);
+      return `<li>${escapeHTML(name)}<span class="shared-fallback-actions">
+        ${button("up", index, `提高 ${name} 的优先级`, "↑", index === 0)}
+        ${button("down", index, `降低 ${name} 的优先级`, "↓", index === backups.length - 1)}
+        ${button("remove", index, `移除 ${name}`, "移除")}</span></li>`;
+    }).join("")}</ol>${button("clear", -1, "清空备用模型", "清空")}` : "";
+    select.innerHTML = `<option value="">${backups.length >= 8 ? "已添加 8 个备用模型" : "添加备用模型…"}</option>${available.map(optionMarkup).join("")}`;
+    select.value = "";
+    select.disabled = disabled || backups.length >= 8 || !available.length;
+  }
+  function editSharedFallbacks(action, value) {
+    if (busy || modelSaving || !Array.isArray(modelConfig?.fallback_provider_ids)) return;
+    const primary = $("shared-model-provider")?.value;
+    const backups = (sharedFallbackDraft ?? modelConfig.fallback_provider_ids).filter(id => id !== primary);
+    let index = Number(value);
+    if (action === "add") {
+      if (!value || value === primary || backups.includes(value) || backups.length >= 8) return;
+      backups.push(value);
+    } else if (action === "clear") {
+      backups.length = 0;
+    } else if (index >= 0 && index < backups.length) {
+      if (action === "remove") backups.splice(index, 1);
+      else {
+        const next = index + (action === "up" ? -1 : 1);
+        if (next < 0 || next >= backups.length) return;
+        [backups[index], backups[next]] = [backups[next], backups[index]];
+        index = next;
+      }
+    } else return;
+    sharedFallbackDraft = backups;
+    renderSharedModel();
+    const container = $("shared-model-fallback-chain");
+    const focused = container?.querySelector(`[data-shared-fallback-action="${action}"][data-shared-fallback-index="${index}"]:not([disabled])`);
+    const alternative = container?.querySelector(`[data-shared-fallback-index="${index}"]:not([disabled])`);
+    (focused || alternative || $("shared-model-fallback"))?.focus();
+  }
   function renderSharedModel() {
     const select = $("shared-model-provider"), fallbackSelect = $("shared-model-fallback"),
       save = $("save-shared-model"), note = $("shared-model-note");
@@ -1351,7 +1395,9 @@
     }
     const providers = Array.isArray(modelConfig?.providers) ? modelConfig.providers : [];
     const current = String(modelConfig?.provider_id || "");
-    const savedFallback = String(modelConfig?.fallback_provider_id || "");
+    const savedBackups = modelConfig.fallback_provider_ids ?? (modelConfig.fallback_provider_id ? [modelConfig.fallback_provider_id] : []);
+    const savedFallback = savedBackups[0] || "";
+    const backupNames = savedBackups.filter(id => id !== current).map(modelProviderName).join(" → ");
     const source = String(modelConfig?.provider_source || "");
     const previous = select.value;
     const optionMarkup = provider => {
@@ -1365,7 +1411,10 @@
       : providers.some(item => item.id === current) ? current : "";
     select.value = desired;
     select.disabled = busy || modelSaving || !providers.length;
-    if (fallbackSelect) {
+    if (fallbackSelect && Array.isArray(modelConfig.fallback_provider_ids)) {
+      renderSharedFallbacks($("shared-model-fallback-chain"), fallbackSelect,
+        providers.filter(item => item.id !== desired), desired, optionMarkup);
+    } else if (fallbackSelect) {
       const prevFallback = fallbackSelect.dataset?.touched === "1" ? fallbackSelect.value : savedFallback;
       const fallbackChoices = providers.filter(item => item.id !== desired);
       fallbackSelect.innerHTML = `<option value="">不使用备用模型</option>${fallbackChoices.map(optionMarkup).join("")}`;
@@ -1385,8 +1434,8 @@
       note.textContent = "已保存的陪伴通用模型不可用，已自动改用 AstrBot 当前模型。";
       note.dataset.kind = "info";
     } else if (source === "auto") {
-      note.textContent = savedFallback
-        ? `主模型已自动跟随 AstrBot 当前模型；当前全局备用模型：${modelProviderName(savedFallback)}。`
+      note.textContent = backupNames
+        ? `主模型已自动跟随 AstrBot 当前模型，备用顺序为 ${backupNames}。`
         : "已自动跟随 AstrBot 当前模型；无需手动保存，可直接准备并启动。";
       note.dataset.kind = "info";
     } else if (!providers.some(item => item.id === current)) {
@@ -1394,11 +1443,11 @@
       note.dataset.kind = "error";
     } else {
       const running = isAccepting() || status?.state === "running";
-      const fallbackText = savedFallback ? ` · 备用：${modelProviderName(savedFallback)}` : "";
+      const fallbackText = backupNames ? ` · 备用 ${backupNames}` : "";
       note.textContent = running
         ? (modelRestartRequired
           ? `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。已保存，需重载插件后生效。`
-          : `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。宿主运行中，保存后将即时热生效。`)
+          : `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。宿主已在运行，保存后会更新模型路由。`)
         : `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。保存角色映射后即可点「准备并启动」。`;
       note.dataset.kind = "info";
     }
@@ -1412,7 +1461,10 @@
     const savedFallback = String(modelConfig?.fallback_provider_id || "");
     const fallbackValue = fallbackSelect ? String(fallbackSelect.value || "") : "";
     const fallbackChanged = Boolean(fallbackSelect && (fallbackSelect.dataset?.touched === "1" || fallbackValue !== savedFallback));
-    const body = fallbackChanged
+    const body = Array.isArray(modelConfig?.fallback_provider_ids)
+      ? {provider_id: providerId, fallback_provider_ids: (sharedFallbackDraft ?? modelConfig.fallback_provider_ids)
+          .filter(id => id !== providerId)}
+      : fallbackChanged
       ? {provider_id: providerId, fallback_provider_id: fallbackValue === providerId ? "" : fallbackValue}
       : {provider_id: providerId};
     modelSaving = true;
@@ -1422,6 +1474,7 @@
     try {
       const result = await api("POST", `${accountApi}/model-provider`, body, 60000);
       if (result?.model) modelConfig = result.model;
+      sharedFallbackDraft = null;
       modelRestartRequired = Boolean(result?.restart_required);
       if (fallbackSelect?.dataset) delete fallbackSelect.dataset.touched;
       let refreshed = true;
@@ -2307,8 +2360,16 @@
   $("start-host")?.addEventListener("click", startHost);
   $("shared-model-provider")?.addEventListener("change", renderSharedModel);
   $("shared-model-fallback")?.addEventListener("change", event => {
+    if (Array.isArray(modelConfig?.fallback_provider_ids)) {
+      editSharedFallbacks("add", event.target.value);
+      return;
+    }
     if (event.target?.dataset) event.target.dataset.touched = "1";
     renderSharedModel();
+  });
+  $("shared-model-fallback-chain")?.addEventListener("click", event => {
+    const button = event.target.closest("[data-shared-fallback-action]");
+    if (button) editSharedFallbacks(button.dataset.sharedFallbackAction, button.dataset.sharedFallbackIndex);
   });
   $("save-shared-model")?.addEventListener("click", saveSharedModel);
   $("topology-session-prev").addEventListener("click", () => changeTopologySessionPage(-1));

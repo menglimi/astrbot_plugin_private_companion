@@ -33,6 +33,7 @@ from companion_v2.qzone.images import image_batch
 from companion_v2.qzone.agenda_link import (APPLIED, DISMISSED, MAX_PENDING, SuggestionStore)
 from companion_v2.qzone.topics import (AgendaProposal, QzoneScene, QzoneTopic, normalize_scene,
     normalize_topic, topic_spec, validate_confidence)
+from companion_v2.role_work.life import rest_gate
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
 
@@ -597,10 +598,22 @@ class QzoneService:
         return {"status": "done", "message": "回复已发布", "post_ref": post_ref,
                 "operation_id": operation.operation_id, "receipt_ref": operation.operation_id}
 
+    def automatic_life_pause_reason(self, context, settings, at):
+        pause = life_publish_pause_reason(settings, at)
+        if pause:
+            return pause
+        if rest_gate.active_sleep_execution(self.runtime, context, now=at)["resting"]:
+            return "role_sleeping"
+        rest = rest_gate.read_settings(self.runtime, context)
+        if rest.enable_rest_reply_simulation and rest_gate.sleep_context(
+                self.runtime, context, now=at, settings=rest)["resting"]:
+            return "role_sleeping"
+        return ""
+
     def _life_publish_settings(self, context, at):
         try:
             settings = self.configuration(context, at)
-            return settings, life_publish_pause_reason(settings, at)
+            return settings, self.automatic_life_pause_reason(context, settings, at)
         except (ConfigurationError, TaskError):
             return {}, "qzone_settings_unavailable"
 
@@ -620,8 +633,10 @@ class QzoneService:
         """
         at = self.now()
         settings = self._settings_gate(context, at)
-        if automatic_life and (pause := life_publish_pause_reason(settings, at)):
-            return {"status": "skipped", "reason": pause}
+        if automatic_life:
+            pause = await asyncio.to_thread(self.automatic_life_pause_reason, context, settings, at)
+            if pause:
+                return {"status": "skipped", "reason": pause}
         self.require_publish_authorization(context)
         images = image_batch(images)
         body = "" if images and isinstance(text, str) and not text.strip() else P.clean_text(
@@ -663,7 +678,7 @@ class QzoneService:
             raise TaskError("qzone_action_blocked", reason)
         credential = await self._credential(context, at)
         if automatic_life and images:
-            _, pause = self._life_publish_settings(context, self.now())
+            _, pause = await asyncio.to_thread(self._life_publish_settings, context, self.now())
             if pause:
                 return {"status": "skipped", "reason": pause}
         parameters = {"text": body, "topic": normalized_topic.value, "scene": normalized_scene.value,
@@ -718,7 +733,7 @@ class QzoneService:
             # Credential lookup and image upload can cross a cutoff or local midnight.
             at = self.now()
             day = local_day(at)
-            settings, pause = self._life_publish_settings(context, at)
+            settings, pause = await asyncio.to_thread(self._life_publish_settings, context, at)
             if not pause:
                 state = self.state(context)
                 if life_publish_daily_limit_reached(state, settings, day=day):

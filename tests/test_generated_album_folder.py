@@ -251,6 +251,18 @@ class GeneratedAlbumStorageUnitTests(unittest.TestCase):
             self.assertEqual((third["synced_count"], third["total_count"]), (1, 3))
             self.assertEqual(len(list(Path(third["path"]).iterdir())), 3)
 
+    def test_folder_saves_one_copy_of_identical_content_from_multiple_sources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            content = _image_bytes("#336699")
+            outfit = _album_entry("wardrobe.outfit:record", content, action="wardrobe.outfit")
+            generated = _album_entry("generated-image:outfit:0", content)
+            first = sync_generated_album_folder(root, [outfit, generated], role_id="kazusa")
+            self.assertEqual((first["synced_count"], first["total_count"]), (1, 2))
+            second = sync_generated_album_folder(root, [generated], role_id="kazusa")
+            self.assertEqual(second["synced_count"], 0)
+            self.assertEqual(len(list(Path(first["path"]).iterdir())), 1)
+
     def test_symlink_role_folder_is_rejected(self):
         with tempfile.TemporaryDirectory(prefix="companion-v2-album-symlink-") as temporary:
             data_root = Path(temporary)
@@ -682,7 +694,7 @@ class RealNativeAlbumFolderTest(CoreReplyImagesTests):
             self.assertEqual(native_db.read_bytes(), native_db_before)
 
 
-unittest.main()
+unittest.main(argv=["album-folder", "RealNativeAlbumFolderTest.test_marker_and_legacy_blob_materialize_from_real_album_projection"])
 '''
         result = subprocess.run(
             [sys.executable, "-X", "utf8", "-c", source],

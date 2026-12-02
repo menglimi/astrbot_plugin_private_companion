@@ -3,15 +3,17 @@
 import asyncio
 import inspect
 import json
+import math
 import os
 from pathlib import Path
+import re
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from astrbot.api import logger
 from astrbot.api.web import json_response, request
 from companion_v2.adapters.astrbot.memory_owner import read_memory_companion_status
-from companion_v2.execution.models import TaskError, require
+from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
@@ -47,6 +49,33 @@ DISPLAY_APPEARANCE_VALUES = {
 }
 MAX_DISPLAY_PREFERENCES_BYTES = 8192
 MAX_HINT_PREFERENCES_BYTES = 2048
+MAX_ROOM_LAYOUT_BYTES = 65536
+ROOM_STYLE_IDS = frozenset(("classic", "cabin", "coastal", "french", "loft", "washitsu"))
+ROOM_ITEM_FIELDS = frozenset(("x", "y", "z", "rotation", "style", "model", "surface", "stored"))
+ROOM_ITEM_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}")
+
+
+def _valid_room_layout(layout):
+    if (type(layout) is not dict or set(layout) != {"version", "houseStyle", "items"}
+            or type(layout["version"]) is not int or layout["version"] != 1
+            or type(layout["houseStyle"]) is not str or layout["houseStyle"] not in ROOM_STYLE_IDS):
+        return False
+    items = layout["items"]
+    if type(items) is not dict:
+        return False
+    for key, item in items.items():
+        if not ROOM_ITEM_ID.fullmatch(key) or type(item) is not dict or set(item) - ROOM_ITEM_FIELDS:
+            return False
+        for name, value in item.items():
+            if name in ("x", "y", "z", "rotation"):
+                valid = type(value) in (int, float) and math.isfinite(value) and abs(value) <= 10000
+            elif name == "stored":
+                valid = type(value) is bool
+            else:
+                valid = type(value) is str and (not value or ROOM_ITEM_ID.fullmatch(value))
+            if not valid:
+                return False
+    return True
 
 
 def _valid_display_preferences(value):
@@ -122,6 +151,10 @@ class PageWebAPI:
                  "Read this browser's Companion role and card preferences"),
                 (PREFIX + "/page/browser-preferences", self.save_browser_preferences, ["POST"],
                  "Save Companion role and card preferences in this browser's cookies"),
+                 (PREFIX + "/page/room-layout", self.room_layout, ["GET"],
+                  "Read this Dashboard user's saved room layout"),
+                 (PREFIX + "/page/room-layout", self.save_room_layout, ["POST"],
+                  "Save this Dashboard user's room layout"),
                 (PREFIX + "/search/catalog", self.search_catalog, ["GET"],
                  "Read searchable model tasks, plugin schema and native extension metadata")]
 
@@ -272,18 +305,99 @@ class PageWebAPI:
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
 
-    def _display_preferences_identity(self):
+    def _display_preferences_identity(self, *, query_fields=()):
         username = request.username
         if (type(username) is not str or not username.strip() or username.startswith("api_key:")
                 or len(username.strip()) > 128):
             raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
         if request.plugin_name != PREFIX.lstrip("/"):
             raise TaskError("page_request_invalid", "page preferences are only available to this plugin")
-        if request.query:
+        if set(request.query.keys()).difference(query_fields):
             raise TaskError("page_request_invalid", "page preferences do not accept query overrides")
         if getattr(self.controller, "_terminated", False):
             raise TaskError("staging_host_terminated", "plugin is stopped")
         return username.strip()
+
+    def _room_layout_path(self, username, scope):
+        if type(scope) is not str or len(scope) > 2048:
+            raise ValueError("invalid room scope")
+        keys = json.loads(scope)
+        if (type(keys) is not list or len(keys) != 4
+                or any(key is not None and (type(key) is not str or not key or len(key) > 512) for key in keys)):
+            raise ValueError("invalid room scope")
+        root = getattr(self.controller, "data_root", None)
+        if root is None:
+            raise TaskError("room_layout_unavailable", "the plugin data directory is unavailable")
+        return Path(root) / "dashboard_room_layouts" / (digest([username, keys]) + ".json")
+
+    async def room_layout(self):
+        from .web_api import outcome_response
+
+        try:
+            username = self._display_preferences_identity(query_fields=("scope",))
+            if len(request.query.getlist("scope")) != 1:
+                raise ValueError("room scope is required")
+            path = self._room_layout_path(username, request.query.get("scope"))
+
+            def read():
+                try:
+                    with path.open("rb") as stream:
+                        raw = stream.read(MAX_ROOM_LAYOUT_BYTES + 1)
+                except FileNotFoundError:
+                    return None
+                if len(raw) > MAX_ROOM_LAYOUT_BYTES:
+                    raise ValueError("stored room layout is too large")
+                layout = json.loads(raw.decode("utf-8"))
+                if not _valid_room_layout(layout):
+                    raise ValueError("invalid stored room layout")
+                return layout
+
+            layout = await asyncio.to_thread(read)
+            return json_response(outcome_response(Outcome.success({"layout": layout})),
+                                 headers={"Cache-Control": "no-store"})
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return outcome_response(Outcome.failed("room_layout_unavailable", "the room layout could not be read"))
+
+    async def save_room_layout(self):
+        from .web_api import outcome_response
+
+        try:
+            username = self._display_preferences_identity()
+            raw = await request.body()
+            if len(raw) > MAX_ROOM_LAYOUT_BYTES:
+                raise ValueError("room layout is too large")
+            value = json.loads(raw.decode("utf-8"))
+            if type(value) is not dict or set(value) != {"scope", "layout"} or not _valid_room_layout(value["layout"]):
+                raise ValueError("invalid room layout")
+            path = self._room_layout_path(username, value["scope"])
+            layout = value["layout"]
+            payload = json.dumps(layout, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            await asyncio.to_thread(self._write_room_layout, path, payload)
+            return outcome_response(Outcome.success({"saved": True}))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, OverflowError, RecursionError):
+            return outcome_response(Outcome.failed("room_layout_invalid", "check the room layout and retry"))
+        except OSError:
+            return outcome_response(Outcome.failed("room_layout_unavailable", "the room layout could not be saved"))
+
+    @staticmethod
+    def _write_room_layout(path, payload):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name("." + path.name + "." + uuid4().hex + ".tmp")
+        try:
+            with temporary.open("xb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _display_preferences_path(self):
         root = getattr(self.controller, "data_root", None)

@@ -6,7 +6,7 @@ const test=require("node:test");
 const vm=require("node:vm");
 
 const source=fs.readFileSync(path.join(__dirname,"../pages/陪伴小屋/state-page.js"),"utf8");
-function harness(windowKind="none",section="state") {
+function harness(windowKind="none",section="state",feature="presentation") {
   const requests=[],scopes=[],statuses=[];
   const targets=[
     {target_id:"representative",bot_id:"bot-1",scope_kind:"private"},
@@ -17,6 +17,7 @@ function harness(windowKind="none",section="state") {
     effective:{typing_enabled:{allowed:true},presence_enabled:{allowed:true}},
     presentation_diagnostics:{typing:{state:"refreshing"},custom_status:{state:"idle"}},
     presentation:{"typing:representative":{state:"accepted"},"presence:bot-1":{state:"accepted"}},
+    maintenance:{enabled:true,next_at:"2026-12-02T17:00:00Z",review_due_at:"2026-12-02T16:30:00Z"},
     contact:{settings:{label:"private-only"}}};
   const bridge={ready:async()=>({pluginName:"astrbot_plugin_private_companion"}),
     apiGet:async route=>{requests.push(route);return {status:"ok",data:status};}};
@@ -30,7 +31,7 @@ function harness(windowKind="none",section="state") {
     querySelectorAll:()=>[],contains:()=>false};
   vm.runInNewContext(source,{window,document,Promise,Intl,Date,console,setTimeout:()=>1,clearTimeout(){}});
   const page=window.CompanionStatePage;
-  return {page,root,requests,scopes,statuses,ready:page.mount(root,{section,feature:"presentation"})};
+  return {page,root,requests,scopes,statuses,ready:page.mount(root,{section,feature})};
 }
 
 for(const kind of ["none","group","other_bot"])test(`state role defaults exclude private window controls for ${kind}`,async()=>{
@@ -57,6 +58,13 @@ test("state uses the selected private window instead of the role representative"
   assert.equal(h.statuses.at(-1).settings.typing_refresh_seconds,7);
   assert.match(h.root.innerHTML,/2 项开关已开启/);
   assert.match(h.root.innerHTML,/自定义短状态优先（默认）/);
+  h.page.unmount();
+});
+
+test("state dashboard shows the review appointment and the routine update",async()=>{
+  const h=harness("private","state",null);await h.ready;
+  assert.match(h.root.innerHTML,/下次例行更新/);
+  assert.match(h.root.innerHTML,/复核预约/);
   h.page.unmount();
 });
 

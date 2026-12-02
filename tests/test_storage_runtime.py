@@ -16,7 +16,9 @@ from companion_v2.storage.repositories import (
     NamespaceRepository,
     OperationRepository,
 )
-from companion_v2.storage.runtime import SCHEMA_VERSION, StorageOpenError, StoragePathError, StorageRuntime
+from companion_v2.storage.runtime import (
+    SCHEMA_VERSION, StorageOpenError, StoragePathError, StorageReaderBusyError, StorageRuntime,
+)
 
 
 NOW = datetime(2026, 9, 21, 0, 0, tzinfo=timezone.utc)
@@ -43,6 +45,34 @@ def operation() -> OperationRef:
 
 
 class StorageRuntimeTests(unittest.TestCase):
+    def test_exhausted_read_pool_times_out_and_recovers_after_release(self) -> None:
+        with TemporaryDirectory(prefix="companion-v2-storage-") as temporary:
+            with StorageRuntime.open(data_root=Path(temporary), installation_id=INSTALLATION_ID) as runtime:
+                runtime._reader_pool_size = 1
+                runtime.READER_POOL_WAIT_SECONDS = 0.04
+                entered, release = threading.Event(), threading.Event()
+
+                def occupy_reader():
+                    with runtime.read_snapshot():
+                        entered.set()
+                        release.wait(2)
+
+                worker = threading.Thread(target=occupy_reader)
+                worker.start()
+                try:
+                    self.assertTrue(entered.wait(2))
+                    with self.assertLogs("companion_v2.storage.runtime", level="WARNING") as captured:
+                        for _ in range(2):
+                            with self.assertRaises(StorageReaderBusyError):
+                                runtime.read_one("SELECT 1", ())
+                    self.assertEqual(len(captured.output), 1)
+                    self.assertIn("active=1 idle=0 all=1 creating=0 capacity=1", captured.output[0])
+                finally:
+                    release.set()
+                    worker.join(2)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(runtime.read_one("SELECT 1", ())[0], 1)
+
     def test_finished_worker_readers_are_reaped_and_closed(self) -> None:
         with TemporaryDirectory(prefix="companion-v2-storage-") as temporary:
             connections = []

@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 from companion_v2.conversation import debounce_log
+from companion_v2.conversation.media.models import MAX_INPUT_IMAGES
 from companion_v2.conversation.private_debounce import Policy, merge_texts, quiet_seconds
 
 
@@ -37,7 +38,7 @@ class Pending:
     wake_logged: bool = False
     followups_logged: int = 0
     force_ready: bool = False
-    sealed_media: bool = False
+    attachments: list[Any] = field(default_factory=list)
     context: Any = None
     event_ref: str | None = None
     last_judged_text: str | None = None
@@ -80,19 +81,16 @@ class PrivateDebounce:
         self._resolution_timeout = (float(resolution_timeout)
                                     if resolution_timeout is not None and resolution_timeout > 0 else None)
         self._pending: dict[str, Pending] = {}
-        self._sealed: dict[int, Pending] = {}
         self._lock = asyncio.Lock()
         self._sequence = 0
         self._closed = False
 
     def _is_live(self, pending):
-        return (self._pending.get(pending.key) is pending
-                or self._sealed.get(id(pending)) is pending)
+        return self._pending.get(pending.key) is pending
 
     def _detach(self, pending):
         if self._pending.get(pending.key) is pending:
             self._pending.pop(pending.key, None)
-        self._sealed.pop(id(pending), None)
 
     @property
     def closed(self):
@@ -133,20 +131,7 @@ class PrivateDebounce:
                 timing_text=self._timing(pending),
             )
 
-    def has_pending_text(self, key, *, received_at=None):
-        """Return True when a non-media private debounce window is actively collecting."""
-        if self._closed or not isinstance(key, str) or not key:
-            return False
-        pending = self._pending.get(key)
-        if pending is None or pending.state not in {"collecting", "active"} or pending.sealed_media:
-            return False
-        received = self._clock() if received_at is None else received_at
-        if (pending.state == "collecting" and self._resolution_timeout is not None
-                and (received - pending.latest_received) >= self._resolution_timeout):
-            return False
-        return True
-
-    def reserve(self, key, event, text, *, received_at=None, seal_media=False):
+    def reserve(self, key, event, text, *, received_at=None, attachments=()):
         """Register an event before the handler's first await.
 
         AstrBot's event loop runs this synchronous method atomically, preserving
@@ -172,11 +157,8 @@ class PrivateDebounce:
             pending.wake.set()
             self._pending.pop(key, None)
             pending = None
-        if (pending is None or pending.state in {"finished", "aborted", "closed", "bypass"}
-                or pending.sealed_media):
-            if seal_media:
-                # A trailing image only coalesces onto an already-pending text burst;
-                # standalone images keep their immediate delivery path.
+        if pending is None or pending.state in {"finished", "aborted", "closed", "bypass"}:
+            if attachments:
                 return None
             policy = self.policy
             pending = Pending(
@@ -193,6 +175,14 @@ class PrivateDebounce:
             self._pending[key] = pending
             return Reservation(pending, ticket)
 
+        if attachments:
+            combined_types = [getattr(part.type, "value", part.type)
+                              for part in (*pending.attachments, *attachments)]
+            if combined_types.count("Image") > MAX_INPUT_IMAGES or combined_types.count("Reply") > 1:
+                return None
+        if pending.attachments and pending.state == "active" and pending.owner is not event:
+            self._transfer_attachment_files(pending.attachments, pending.owner, event)
+        pending.attachments.extend(attachments)
         pending.entries.append((event, text, created_at))
         pending.tickets.append(ticket)
         pending.created = min(pending.created, received)
@@ -200,12 +190,6 @@ class PrivateDebounce:
         pending.owner = event
         pending.owner_ticket = ticket
         pending.latest_received = received
-        if seal_media:
-            pending.sealed_media = True
-            pending.force_ready = True
-            if self._pending.get(key) is pending:
-                self._pending.pop(key, None)
-            self._sealed[id(pending)] = pending
         pending.wake.set()
         if pending.state == "active":
             self._log_followups(pending)
@@ -246,13 +230,8 @@ class PrivateDebounce:
         return text if text.strip() else None
 
     @staticmethod
-    def private_trailing_image_text(event):
-        """Return optional caption text when ``event`` is a single-image private message.
-
-        Allows a single trailing sticker/image arriving during an active private
-        text debounce window to merge onto the pending text turn instead of
-        splitting into two back-to-back replies.
-        """
+    def private_trailing_media(event):
+        """Read the caption and native image or quote components of a trailing message."""
         message_obj = getattr(event, "message_obj", None)
         kind = getattr(getattr(message_obj, "type", None), "value",
                        getattr(message_obj, "type", None))
@@ -267,22 +246,34 @@ class PrivateDebounce:
         getter = getattr(event, "get_platform_name", None)
         official = callable(getter) and getter() in {"qq_official", "qq_official_webhook"}
         texts = []
-        image_count = 0
+        attachments = []
         for part in parts:
             part_kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
-            if part_kind == "Image":
-                image_count += 1
-                if image_count > 1:
-                    return None
+            if part_kind in ("Image", "Reply"):
+                attachments.append(part)
             elif part_kind == "Plain" and isinstance(getattr(part, "text", None), str):
                 texts.append(part.text)
             elif official and part_kind == "At" and getattr(part, "qq", None) == "qq_official":
                 continue
             else:
                 return None
-        if image_count != 1:
-            return None
-        return "".join(texts)
+        return ("".join(texts), attachments) if attachments else None
+
+    @staticmethod
+    def _transfer_attachment_files(attachments, source, destination):
+        """Move cleanup responsibility for paths AstrBot tracked on the prior event."""
+        owned = getattr(source, "_temporary_local_files", ())
+        untrack = getattr(source, "untrack_temporary_local_file", None)
+        track = getattr(destination, "track_temporary_local_file", None)
+        if not owned or not callable(untrack) or not callable(track):
+            return
+        for attachment in attachments:
+            for part in (attachment, *(getattr(attachment, "chain", None) or ())):
+                for attr in ("file", "path", "url"):
+                    path = getattr(part, attr, None)
+                    if isinstance(path, str) and path in owned:
+                        track(path)
+                        untrack(path)
 
     @staticmethod
     def replace_private_plain_text(event, text):
@@ -353,6 +344,10 @@ class PrivateDebounce:
                 return "active"
             pending.policy = policy
             pending.state = "active"
+            if pending.attachments:
+                for prior, _, _ in pending.entries:
+                    if prior is not event:
+                        self._transfer_attachment_files(pending.attachments, prior, event)
             pending.version += 1
             pending.wake.set()
             self._ensure_wake_logged(pending)
@@ -550,9 +545,8 @@ class PrivateDebounce:
     async def close(self):
         async with self._lock:
             self._closed = True
-            pending = (*self._pending.values(), *self._sealed.values())
+            pending = tuple(self._pending.values())
             self._pending.clear()
-            self._sealed.clear()
             for item in pending:
                 item.state = "closed"
                 item.wake.set()
