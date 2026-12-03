@@ -34,12 +34,15 @@ DEFAULT_PRESENCE_PRIORITY = "custom_first"
 PRESENCE_PRIORITIES = frozenset({"custom_first", "online_first"})
 DEFAULT_STATE_INJECTION_MODE = "full"
 STATE_INJECTION_MODES = frozenset({"full", "feeling_only"})
+DEFAULT_REPLY_CYCLE_HINT_MODE = "default"
+REPLY_CYCLE_HINT_MODES = frozenset({"default", "phase_preference", "off"})
 DEFAULTS = {"enabled": False, "maintenance_grant_scope": DEFAULT_GRANT_SCOPE,
     "maintenance_minutes": 30, "hunger_enabled": True,
     "health_enabled": True, "cycle_enabled": False, "calendar_enabled": True,
     "energy_enabled": True, "sleep_enabled": True, "busy_enabled": True, "location_enabled": True,
     "reply_state_injection_mode": DEFAULT_STATE_INJECTION_MODE,
     "proactive_state_injection_mode": DEFAULT_STATE_INJECTION_MODE,
+    "reply_cycle_hint_mode": DEFAULT_REPLY_CYCLE_HINT_MODE,
     "energy_expression_prompt": "", "hunger_expression_prompt": "", "health_expression_prompt": "",
     "home_show_energy": True, "home_show_health": True, "home_show_hunger": True,
     "home_show_sleep": True, "home_show_cycle": True, "home_show_busy": True,
@@ -102,6 +105,15 @@ def validate_injection_modes(values):
                 "state_injection_mode_invalid",
                 f"{name} must be 'full' or 'feeling_only'",
             )
+
+
+def validate_reply_cycle_hint_mode(values):
+    mode = values.get("reply_cycle_hint_mode", DEFAULT_REPLY_CYCLE_HINT_MODE)
+    if type(mode) is not str or mode not in REPLY_CYCLE_HINT_MODES:
+        raise ConfigurationError(
+            "state_cycle_hint_mode_invalid",
+            "reply_cycle_hint_mode must be 'default', 'phase_preference', or 'off'",
+        )
 
 
 def validate_maintenance_context(values):
@@ -273,6 +285,7 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
         validate_grant_scope(values)
         validate_presence_priority(values)
         validate_injection_modes(values)
+        validate_reply_cycle_hint_mode(values)
         validate_maintenance_context(values)
         return result
 
@@ -300,6 +313,7 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
             validate_grant_scope(proposed)
             validate_presence_priority(proposed)
             validate_injection_modes(proposed)
+            validate_reply_cycle_hint_mode(proposed)
             validate_maintenance_context(proposed)
             saved = super().write(target, fields, changes=changes, reset=reset,
                                   expected_revision=expected_revision, observed_at=observed_at)

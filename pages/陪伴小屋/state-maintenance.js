@@ -7,6 +7,7 @@ window.CompanionStateMaintenance = (() => {
   const modes={basic:"基础三阶段",six_phase:"六阶段"};
   const scheduleModes={continuous:"连续日程（HDSI）",orchestrated:"日程编排"};
   const stateInjectionModes={full:"完整状态（含数值与时间线 · 默认）",feeling_only:"仅带当前感受（省略数值与数值说明）"};
+  const replyCycleHintModes={default:"保留默认（角色阶段偏好 + 内置阶段建议）",phase_preference:"仅用角色阶段偏好（省略内置阶段建议）",off:"关闭额外阶段建议（仅保留当前感受）"};
   const planningDensities={sparse:"简约留白（1–3 项）",balanced:"均衡日常（4–6 项）",full_day:"充实全天（6–10 项）"};
   const initialization={natural:"自然定位",unknown:"暂不定位",first_day:"从第 1 天开始"};
   const applicability={applicable:"指定当前周期日",not_applicable:"该角色不适用",unknown:"保持尚未确定",auto:"交回角色判断"};
@@ -75,6 +76,8 @@ window.CompanionStateMaintenance = (() => {
     cycle_discomfort_chance:{label:"参考概率",type:"range",min:0,max:100},
     cycle_discomfort_types:{label:"可选体感",type:"checklist",choices:discomfortChoices},
     cycle_expression_prompt:{label:"角色表达偏好",type:"textarea"},
+    reply_cycle_hint_mode:{label:"普通聊天阶段表达建议",type:"select",choices:replyCycleHintModes,
+      help:"仅影响普通聊天，不影响后台状态维护：保留默认会带入内置阶段建议；仅用角色阶段偏好只保留上方所填阶段引导（同轮出现 1 次）；关闭后仍保留后台记录的当前感受。"},
     /* 心情动力学的三项主参数。mood_enabled 是总闸，这三项决定它怎么动：
        概率控制“这一轮情绪到底动没动”，步长控制“一次最多动多少”，
        半衰期控制“多久回归基线”。*/
@@ -114,7 +117,8 @@ window.CompanionStateMaintenance = (() => {
     planning:["calendar_enabled","schedule_simulation_mode","planning_enabled","planning_density","planning_outfit_prompt_enabled","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items","planning_annual_calendars","planning_prompt"],
     cycle:["cycle_enabled","cycle_mode","cycle_timezone","cycle_initialization","cycle_variation_enabled","cycle_discomfort_enabled",
       ...Object.keys(phases).map(key=>"cycle_"+key+"_days"),"cycle_expression_prompt","cycle_link_intensity","cycle_discomfort_chance","cycle_discomfort_types",
-      ...Object.keys(phases).flatMap(key=>["cycle_"+key+"_energy","cycle_"+key+"_prompt","cycle_"+key+"_mood"])],
+      ...Object.keys(phases).flatMap(key=>["cycle_"+key+"_energy","cycle_"+key+"_prompt","cycle_"+key+"_mood"]),
+      "reply_cycle_hint_mode"],
     mood:["mood_enabled","mood_update_probability","mood_update_max_delta","mood_decay_half_life_minutes"],
     patrol:["daily_state_patrol_enabled","daily_state_patrol_time","daily_state_patrol_retention_days"]};
   const fields=kind=>groups[kind]||[];
@@ -372,6 +376,7 @@ window.CompanionStateMaintenance = (() => {
       const field=definitions[name];let value=values[name];
       if(name==="maintenance_grant_scope"&&value===undefined)value="role";
       if((name==="reply_state_injection_mode"||name==="proactive_state_injection_mode")&&value===undefined)value="full";
+      if(name==="reply_cycle_hint_mode"&&value===undefined)value="default";
       if(name==="planning_density"&&value===undefined)value="sparse";
       if(name==="planning_weather_location"&&locationParts)value=weatherLocationValue(locationParts);
       if(field.type==="number"||field.type==="range")value=Number(value);
@@ -427,6 +432,7 @@ window.CompanionStateMaintenance = (() => {
     const rawVal=values[name];
     const value=name==="planning_density"&&(rawVal===undefined||rawVal==="")?"sparse"
       :(name==="reply_state_injection_mode"||name==="proactive_state_injection_mode")&&(rawVal===undefined||rawVal==="")?"full"
+      :name==="reply_cycle_hint_mode"&&(rawVal===undefined||rawVal==="")?"default"
       :rawVal;
     const text=title||spec.label;
     const base=`id="${id}" data-state-field="${name}"${ariaLabel?` aria-label="${e(ariaLabel)}"`:""}`;
@@ -603,7 +609,7 @@ window.CompanionStateMaintenance = (() => {
           <p class="state-phase-help">${e(phaseDescriptions[phase])}。氛围词不是情绪结论，实际表达仍以角色当下感受和话题为准。</p>
           <div class="state-config-grid">${configField("cycle_"+phase+"_energy",values,e,{tile:true,help:"取值 −50 至 30；负值表示该阶段精力偏低。"})}${configField("cycle_"+phase+"_mood",values,e,{tile:true,help:"最多 80 字，作为语气参考。"})}</div>
           ${configField("cycle_"+phase+"_prompt",values,e,{help:"最多 512 字，留空使用默认表现。"})}
-        </fieldset>`)}${configGroup(2,"整体表达偏好","所有阶段共用的柔性提示，不会覆盖角色原人格。",configField("cycle_expression_prompt",values,e,{help:"最多 2048 字，可留空使用默认表达。"}))}</div>`;
+        </fieldset>`)}${configGroup(2,"整体表达偏好","所有阶段共用的柔性提示，不会覆盖角色原人格。",configField("cycle_expression_prompt",values,e,{help:"最多 2048 字，可留空使用默认表达。"}))}${configGroup(3,"普通聊天阶段表达建议（仅影响聊天）","仅控制普通私聊中是否附带当前阶段的额外表达建议，不影响后台状态维护。",configField("reply_cycle_hint_mode",values,e,{tile:true,help:"保留默认：同时带入角色阶段偏好与内置阶段建议；仅用角色阶段偏好：省略内置建议，同轮只保留 1 份角色阶段偏好；关闭额外阶段建议：不带入阶段建议，仍保留后台记录的当前感受。"}))}</div>`;
       return `${viewTabs}<div id="state-cycle-view-panel" class="state-cycle-view-panel" role="tabpanel" tabindex="0" aria-labelledby="state-cycle-view-${selectedCycleView}">${selectedCycleView==="expression"?expressionView:planView}</div>`;
     }
     if(draft.kind==="mood")return configGroup(1,"心情动力学","概率决定这一轮情绪是否变化，幅度决定一次最多变化多少，半衰期决定多久回归基线。",
@@ -751,6 +757,7 @@ window.CompanionStateMaintenance = (() => {
     planning_timezone:["规划时区","日程时区","小屋时区"],
     reply_state_injection_mode:["私聊状态注入","仅带当前感受","feeling_only","状态仅感受","省略情绪数值"],
     proactive_state_injection_mode:["主动状态注入","主动联系仅带当前感受","主动仅带当前感受","proactive feeling_only"],
+    reply_cycle_hint_mode:["普通聊天阶段表达建议","聊天阶段建议","周期阶段建议","仅用角色阶段偏好","关闭额外阶段建议","phase_preference"],
   };
   function searchEntries() {
     const kinds=CANONICAL_SEARCH_KINDS.filter(kind=>titles[kind]&&groups[kind]);

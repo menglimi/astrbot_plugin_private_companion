@@ -559,6 +559,49 @@ def _resolve_state_injection_block(block, *, state_values, field_name, channel_l
             "jump_target": jump_target,
         }
 
+    raw_cycle_hint = values.get("reply_cycle_hint_mode", "default")
+    cycle_hint_mode = raw_cycle_hint if raw_cycle_hint in ("default", "phase_preference", "off") else "default"
+    cycle_hint_extra = {"cycle_hint_mode": cycle_hint_mode} if field_name == "reply_state_injection_mode" else {}
+
+    if field_name == "reply_state_injection_mode" and cycle_hint_mode != "default":
+        source_field = "role.state.reply_cycle_hint_mode"
+        jump_target = _jump_setting("role.state", "cycle", "reply_cycle_hint_mode")
+        if cycle_hint_mode == "phase_preference":
+            trigger = f"{channel_label} · 完整状态模式（表达强度 {intensity}/100 · 周期阶段建议 = 仅用角色阶段偏好，省略内置阶段建议）"
+            text = (
+                f"完整状态注入（表达强度 {intensity}/100）；普通私聊仅使用角色在周期设置中填写的阶段偏好"
+                "（同轮只出现 1 次），已省略内置阶段建议句，后台状态维护不受影响。"
+            )
+        else:
+            trigger = f"{channel_label} · 完整状态模式（表达强度 {intensity}/100 · 周期阶段建议 = 关闭额外阶段建议，保留当前感受）"
+            text = (
+                f"完整状态注入（表达强度 {intensity}/100）；普通私聊已关闭周期额外阶段建议与内置阶段句，"
+                "仍完整保留后台维护记录的当前主观感受，后台状态维护不受影响。"
+            )
+        return {
+            "dynamic_kind": block["dynamic_kind"],
+            "label": block["label"],
+            "placeholder": text,
+            "condition": block.get("condition", ""),
+            "trigger_condition": trigger,
+            "injection_slot": slot,
+            "injection_slot_label": slot_label,
+            "kind": "placeholder",
+            "state": "custom",
+            "active": True,
+            "feature_active": True,
+            "inactive_reason": "",
+            "text": text,
+            "chars": len(text),
+            "raw_chars": len(text),
+            "estimated_tokens": 0,
+            "editable": True,
+            "source_field": source_field,
+            "edit_target": source_field,
+            "jump_target": jump_target,
+            **cycle_hint_extra,
+        }
+
     source_field = f"role.state.{field_name}"
     text = (
         f"完整状态注入（含精力数值、四轴情绪数值与回归参考、sleep_pressure/清醒分钟/睡眠债、"
@@ -585,6 +628,7 @@ def _resolve_state_injection_block(block, *, state_values, field_name, channel_l
         "source_field": source_field,
         "edit_target": source_field,
         "jump_target": _jump_setting("role.state", "home", field_name),
+        **cycle_hint_extra,
     }
 
 

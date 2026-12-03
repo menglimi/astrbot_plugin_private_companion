@@ -204,7 +204,13 @@ def _window_static_contract_features(application, context, settings, at) -> dict
                 features["role_state_feeling_only"] = bool(state_on and feeling_only)
                 features["state_band"] = bool(state_on and not zero_intensity)
                 features["mood"] = bool(state_on and not feeling_only and state_values.get("mood_enabled", False))
-                features["cycle"] = bool(state_on and not feeling_only and state_values.get("cycle_enabled", False))
+                cycle_hint_mode = state_values.get("reply_cycle_hint_mode", "default")
+                features["cycle"] = bool(
+                    state_on
+                    and not feeling_only
+                    and state_values.get("cycle_enabled", False)
+                    and cycle_hint_mode != "off"
+                )
                 features["schedule"] = bool(state_on and state_values.get("calendar_enabled", True))
             except Exception:
                 features.update(role_state=True, role_state_feeling_only=False, state_band=True,

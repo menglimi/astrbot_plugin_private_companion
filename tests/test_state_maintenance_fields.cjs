@@ -91,9 +91,10 @@ test("cycle 分组前十二位保持开关/模式/天数/表达偏好的既有�
     "cycle_variation_enabled","cycle_discomfort_enabled"]);
   sameList(names.slice(6,12),PHASES.map(phase=>`cycle_${phase}_days`));
   assert.equal(names[12],"cycle_expression_prompt");
-  /* 第十二位之后：六阶段 × (能量 + 提示词 + 氛围词)。 */
-  assert.equal(names.length,16+PHASES.length*3);
+  /* 第十二位之后：六阶段 × (能量 + 提示词 + 氛围词) + 普通聊天阶段表达建议。 */
+  assert.equal(names.length,17+PHASES.length*3);
   sameList(names.slice(13,16),["cycle_link_intensity","cycle_discomfort_chance","cycle_discomfort_types"]);
+  assert.equal(names[names.length-1],"reply_cycle_hint_mode");
 });
 
 test("心情动力学三项有界，概率按 0–1 判定",()=>{
@@ -294,4 +295,28 @@ test("普通私聊与主动联系状态注入模式支持完整状态与仅带�
   const search=m.searchEntries();
   assert.ok(search.some(item=>item.field==="reply_state_injection_mode"&&item.aliases.includes("仅带当前感受")));
   assert.ok(search.some(item=>item.field==="proactive_state_injection_mode"&&item.aliases.includes("主动联系仅带当前感受")));
+});
+
+test("普通聊天阶段表达建议支持默认/仅角色阶段偏好/关闭，且兼容缺省快照",()=>{
+  const m=load();
+  assert.ok(m.fields("cycle").includes("reply_cycle_hint_mode"));
+  assert.equal(m.validField("reply_cycle_hint_mode","default"),true);
+  assert.equal(m.validField("reply_cycle_hint_mode","phase_preference"),true);
+  assert.equal(m.validField("reply_cycle_hint_mode","off"),true);
+  assert.equal(m.validField("reply_cycle_hint_mode","invalid"),false);
+
+  // Legacy cycle snapshot omitting reply_cycle_hint_mode defaults cleanly to "default".
+  const legacy=cycleValues();
+  assert.equal(m.normalized("cycle",legacy).reply_cycle_hint_mode,"default");
+  assert.equal(m.normalized("cycle",{...legacy,reply_cycle_hint_mode:"phase_preference"}).reply_cycle_hint_mode,"phase_preference");
+  assert.equal(m.normalized("cycle",{...legacy,reply_cycle_hint_mode:"off"}).reply_cycle_hint_mode,"off");
+
+  m.selectCycleView("expression");
+  const form=m.form({kind:"cycle",values:{...legacy,reply_cycle_hint_mode:"phase_preference"}},String);
+  assert.match(form,/普通聊天阶段表达建议（仅影响聊天）/);
+  assert.match(form,/data-state-field="reply_cycle_hint_mode"/);
+  assert.match(form,/仅用角色阶段偏好/);
+  assert.match(form,/关闭额外阶段建议/);
+  const search=m.searchEntries();
+  assert.ok(search.some(item=>item.field==="reply_cycle_hint_mode"&&item.section==="cycle"&&item.aliases.includes("仅用角色阶段偏好")));
 });
