@@ -177,7 +177,7 @@ class HarassmentGuard:
                 unique.append(reason)
         return unique, "；".join(details)
 
-    def record_model_tag(self, runtime, *, scope, user_id, reason="", now=None):
+    def record_model_tag(self, runtime, *, scope, user_id, reason="", level="harassment", now=None):
         """Record an optional post-reply model boundary tag when model_tag_enabled is on.
 
         Feeds the same strike/decay/dry-run/audit/action ladder as deterministic
@@ -206,7 +206,9 @@ class HarassmentGuard:
         state.last_strike = now
         reasons = ["model_tag"]
         clean_reason = " ".join(str(reason or "").split())[:120]
-        detail = f"模型边界标记：{clean_reason}" if clean_reason else "模型边界标记"
+        clean_level = str(level or "harassment").strip().lower()
+        prefix = "模型边界标记(push)" if clean_level == "push" else "模型边界标记"
+        detail = f"{prefix}：{clean_reason}" if clean_reason else prefix
         action, hours = harassment.action_for(settings, state.strikes, strong=False)
         evidence = harassment.evidence_text(reasons, detail)
         dry = bool(settings.get("dry_run"))

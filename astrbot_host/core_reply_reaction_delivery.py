@@ -12,7 +12,8 @@ from companion_v2.execution.models import TaskError
 from companion_v2.conversation.voice_reply import separate_spoken
 from companion_v2.expression.reactions import MAX_REVIEW_ATTEMPTS
 from companion_v2.expression.reply_intent import (
-    INSTRUCTION, TURN_INSTRUCTION, authored_reply_decision, extract_reply_intent, reply_context_intent,
+    INSTRUCTION, TURN_INSTRUCTION, authored_reply_decision, extract_reply_intent,
+    extract_reply_reaction_meta, reply_context_intent,
 )
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 
@@ -116,13 +117,36 @@ def capture_core_reaction_intent(event, message):
         _capture_reply_intent(core, text)
 
 
+def _trailing_meta_reaction(core):
+    meta = core.get("_trailing_meta") if isinstance(core, dict) else None
+    if meta is None:
+        prepared = core.get("prepared") if isinstance(core, dict) else None
+        meta = prepared.get("trailing_meta") if isinstance(prepared, dict) else None
+    if meta is None:
+        return None
+    reaction = getattr(meta, "reaction", None) if not isinstance(meta, dict) else meta.get("reaction")
+    return reaction if isinstance(reaction, dict) else None
+
+
 def _capture_reply_intent(core, text):
     reaction = core.get("_reaction_reply")
     if not isinstance(reaction, dict) or not reaction.get("enabled") or reaction.get("attempted"):
         return
-    clean, intent = extract_reply_intent(text)
-    decided = authored_reply_decision(text)
+    clean, intent, appropriate, decided = extract_reply_reaction_meta(text)
+    if not decided:
+        meta_reaction = _trailing_meta_reaction(core)
+        if meta_reaction is not None:
+            appropriate = meta_reaction.get("appropriate") if type(meta_reaction.get("appropriate")) is bool else None
+            intent = "" if appropriate is False else str(meta_reaction.get("intent") or "")
+            decided = True
     reaction["review_reply"] = not decided
+    if type(appropriate) is bool:
+        reaction["appropriate"] = appropriate
+        reaction["skip_appropriateness_check"] = True
+        if not appropriate:
+            reaction["intent"] = ""
+            reaction["reason"] = "model_declined"
+            return
     if not intent and not decided:
         prepared = core["prepared"]
         visible, _ = separate_spoken(clean, prepared.get("voice_reply_policy"))
@@ -140,7 +164,7 @@ def observe_core_reaction_response(event, response):
             or getattr(response, "role", None) != "assistant"):
         return
     source = getattr(response, "completion_text", "") or ""
-    cleaned, intent = extract_reply_intent(source)
+    cleaned, intent, appropriate, decided = extract_reply_reaction_meta(source)
     # Strip before any side effect: capture/logging used to abort on a missing
     # reason and leave the protocol in text AstrBot was about to send.
     if cleaned != source:
@@ -150,13 +174,14 @@ def observe_core_reaction_response(event, response):
                 part.text = extract_reply_intent(part.text)[0]
     reaction = core.get("_reaction_reply")
     try:
-        if (intent and isinstance(reaction, dict) and reaction.get("enabled")
+        if (intent and appropriate is not False and isinstance(reaction, dict) and reaction.get("enabled")
                 and not getattr(response, "tools_call_name", ())):
             reaction["intent"] = intent
         if isinstance(reaction, dict) and reaction.get("enabled") and not getattr(response, "tools_call_name", ()):
             _capture_reply_intent(core, source)
+            authored = bool(intent) or (decided and appropriate is False) or bool(_trailing_meta_reaction(core))
             logger.info("[CompanionV2][media] stage=response event_ref=%s media=reaction authored_intent=%s lookup=%s reason=%s",
-                        core["prepared"].get("event_ref", "unknown"), bool(intent),
+                        core["prepared"].get("event_ref", "unknown"), authored,
                         bool(reaction.get("intent")), reaction.get("reason", "unset"))
     except Exception:
         logger.debug("[CompanionV2][media] reaction observer degraded", exc_info=True)

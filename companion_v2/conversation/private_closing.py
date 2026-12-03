@@ -31,7 +31,10 @@ import re
 import unicodedata
 
 from companion_v2.configuration.models import ConfigurationError
-from companion_v2.conversation.text_processing import has_closing_tag, strip_closing_protocol
+from companion_v2.conversation.text_processing import (
+    has_closing_tag, strip_closing_protocol, strip_trailing_meta_protocol,
+)
+from companion_v2.conversation.trailing_meta import extract_trailing_meta
 
 
 CLOSING_TAG_INSTRUCTION = (
@@ -255,13 +258,16 @@ def role_closed(text, *, explicit_closing=False):
     """Whether the role's own message is a strong, non-question closing.
 
     The message may contain other content, but it must end in a strong closing
-    (or carry a validated model-authored ``<pc_closing/>`` marker) and must not
-    ask or request anything.  A bare acknowledgement is not enough: the user's
-    first goodnight still deserves one reply.
+    (or carry a validated model-authored ``<pc_closing/>`` / ``<pc_meta>``
+    ``closing: true`` marker) and must not ask or request anything. An explicit
+    ``<pc_meta>{"closing": false}</pc_meta>`` authoritatively declines closing.
     """
     raw = str(text or "")
-    tagged = bool(explicit_closing) or has_closing_tag(raw)
-    visible = strip_closing_protocol(raw)
+    _, meta = extract_trailing_meta(raw)
+    if not explicit_closing and meta.closing is False:
+        return False
+    tagged = bool(explicit_closing) or meta.closing is True or has_closing_tag(raw)
+    visible = strip_closing_protocol(strip_trailing_meta_protocol(raw))
     if not visible.strip():
         return False
     if _QUESTION_OR_REQUEST.search(visible):

@@ -6,6 +6,7 @@ same role and conversation may then update the rules that were in that prompt.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 import json
 import logging
@@ -47,6 +48,45 @@ _POSITIVE = re.compile(
     r"(?:(?:好喜欢|很喜欢).{0,8}(?:你这样|这个语气|你这么说))",
     re.IGNORECASE,
 )
+_PLAYFUL_BANTER = re.compile(
+    r"(?:哈哈|嘿嘿|嘻嘻|笑死|开玩笑|逗你|闹着玩|狗头|😂|🤣|😆|🐶)",
+    re.IGNORECASE,
+)
+_AUTHORITATIVE_POLARITY = {
+    "pos": "positive",
+    "positive": "positive",
+    "neg": "negative",
+    "negative": "negative",
+}
+
+
+def _resolve_authoritative_style_signal(authoritative_feedback):
+    """Interpret Main LLM ``user_feedback`` when explicitly supplied.
+
+    Returns ``(is_authoritative, signal)`` where ``signal`` is ``"positive"``,
+    ``"negative"``, or ``""`` (meaning authoritative NO style feedback, so
+    regex heuristics must NOT fire a false strike).
+    """
+    if authoritative_feedback is None:
+        return False, ""
+    if authoritative_feedback is False:
+        return True, ""
+    if not isinstance(authoritative_feedback, Mapping):
+        return False, ""
+    if authoritative_feedback.get("evaluated") is True and "user_feedback" in authoritative_feedback:
+        nested = authoritative_feedback.get("user_feedback")
+        if nested is None:
+            return True, ""
+        authoritative_feedback = nested if isinstance(nested, Mapping) else {}
+    if not authoritative_feedback:
+        return True, ""
+    target = str(authoritative_feedback.get("target") or "").strip().lower()
+    if target != "style":
+        return True, ""
+    polarity = _AUTHORITATIVE_POLARITY.get(
+        str(authoritative_feedback.get("polarity") or "").strip().lower(), "",
+    )
+    return True, polarity
 
 
 def _json(value):
@@ -202,6 +242,8 @@ def classify(text):
     if not cleaned:
         return ""
     if _NEGATIVE.search(cleaned):
+        if _PLAYFUL_BANTER.search(cleaned):
+            return ""
         return "negative"
     return "positive" if _POSITIVE.search(cleaned) else ""
 
@@ -251,12 +293,13 @@ def usage(runtime, owner_key, scope_key):
     return result
 
 
-def consume_feedback(connection, *, owner_key, scope_key, channel, text, received_at):
+def consume_feedback(connection, *, owner_key, scope_key, channel, text, received_at,
+                     authoritative_feedback=None):
     """Apply one same-conversation input to the prior delivered rule set, if eligible.
 
-    The delivery receipt already staged only the scope family's rules, so a
-    rewritten conversation keeps counting the same rule under the one scope it
-    was learned in instead of losing it or copying it into the current window.
+    When ``authoritative_feedback`` is supplied by the Main LLM trailing
+    ``<pc_meta>`` block, it is strictly authoritative over regex heuristics so
+    playful banter (e.g. "你闭嘴啦哈哈") never falsely strikes adopted rules.
     """
     key = pending_key(owner_key, scope_key)
     pending = _read(connection, key)
@@ -286,10 +329,11 @@ def consume_feedback(connection, *, owner_key, scope_key, channel, text, receive
         connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (key,))
         return {}
 
-    signal = classify(text)
+    is_authoritative, auth_signal = _resolve_authoritative_style_signal(authoritative_feedback)
+    signal = auth_signal if is_authoritative else classify(text)
     seen_after = pending["seen_after"] + 1
     if not signal:
-        if is_ambiguous_negative(text):
+        if not is_authoritative and is_ambiguous_negative(text):
             _record_soft_candidate(
                 connection, owner_key=owner_key, scope_key=scope_key,
                 signal_ids=pending["signal_ids"], at=received_at,
@@ -312,6 +356,32 @@ def consume_feedback(connection, *, owner_key, scope_key, channel, text, receive
     )
     connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (key,))
     return {"signal": signal, "updated_rules": updated, "demoted_rules": demoted}
+
+
+def apply_authoritative_user_feedback(
+    connection,
+    *,
+    owner_key,
+    scope_key,
+    channel="private",
+    user_feedback,
+    received_at,
+):
+    """Apply Main LLM trailing ``user_feedback`` directly when targeting ``style``."""
+    is_authoritative, signal = _resolve_authoritative_style_signal(
+        {"evaluated": True, "user_feedback": user_feedback},
+    )
+    if not is_authoritative or not signal:
+        return {}
+    return consume_feedback(
+        connection,
+        owner_key=owner_key,
+        scope_key=scope_key,
+        channel=channel,
+        text="",
+        received_at=received_at,
+        authoritative_feedback=user_feedback,
+    )
 
 
 def _record_soft_candidate(connection, *, owner_key, scope_key, signal_ids, at):

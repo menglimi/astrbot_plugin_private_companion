@@ -751,13 +751,16 @@ class NativeExtensionRegistry(AstrBotToolPort):
                     continue
         return None
 
-    async def generate_role_image(self, run, prompt, identity, *, invocation_id, call_id, on_dispatch=None):
+    async def generate_role_image(self, run, prompt, identity, *, invocation_id, call_id, on_dispatch=None,
+                                  subject_mode=None):
         context = run.task.spec.context
         declaration = self.role_image_route(context, identity)
         if declaration is None:
             code = "daily_outfit_image_unavailable" if call_id == DAILY_OUTFIT_CALL_ID else "proactive_image_route_unavailable"
             raise TaskError(code, "the role has no active Image route")
         arguments = {"prompt": prompt}
+        if isinstance(subject_mode, str) and subject_mode in ("character", "scene_only", "edit_preserve"):
+            arguments["subject_mode"] = subject_mode
         if declaration.descriptor.tool.action == "image.edit":
             arguments.update(reference_ids=[identity], reference_indices=[], reference_roles=["identity"])
         if on_dispatch is None:

@@ -27,11 +27,16 @@ from companion_v2.model_gateway.task_failure_summary import read_task_failure_su
 from companion_v2.identity_policy.private_domain import as_source_ref
 from companion_v2.identity_policy.interventions import (REST_WAKE_INTERVENTION,
     STATE_INTERVENTION, require_capability)
+from companion_v2.role_work.background_gate import (
+    STATE_TRANSITION_RE,
+    evaluate_state_maintain_gate,
+)
 from companion_v2.role_work.growth.configuration import skills_enabled
 from companion_v2.role_work.life.scheduling import sleep_schedule_summary
 from .service import FIELDS
 from . import cycle
 from . import maintenance_context
+from .model_wire import sanitize_location_enums
 from . import review_appointment
 from .configuration import FEATURE_SWITCHES
 from .ownership import role_owner, role_schedule_key
@@ -66,10 +71,6 @@ IDLE_REFRESH_MAX_MINUTES = 240
 DIALOGUE_STALE_PREFIX = "role.state.dialogue-stale.v1:"
 DIALOGUE_REFRESH_DEBOUNCE_SECONDS = 240
 DIALOGUE_STALE_FALLBACK_MINUTES = 15
-STATE_TRANSITION_RE = re.compile(
-    r"(?:起床|醒来|刚醒|刚起|出门|到家|回来|回屋|回家|吃完|吃好|喝完|洗完|洗好|"
-    r"晾完|晒完|做完|写完|忙完|下班|放学|下课|散完步|睡下|去睡|躺下|准备睡|去洗澡|洗漱)"
-)
 PROMPT = STATE_MAINTENANCE_GUIDANCE + STATE_MAINTENANCE_FORMAT
 STATE_INTERVENTION_INSTRUCTION = (
     "\n本轮是获授权私聊引发的角色状态复核。将 intervention_dialogue 作为连续互动，结合角色设定、previous_simulation、近期状态和实际回执，判断是否存在合理的状态变化；不要求特定说法或角色复述。"
@@ -1015,11 +1016,15 @@ class StateMaintenance:
         if not isinstance(marked_at, str) or marked_at <= stamp(through):
             connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (key,))
 
-    def mark_dialogue_stale(self, context, *, text="", source="dialogue", at=None, force=False):
+    def mark_dialogue_stale(self, context, *, text="", source="dialogue", at=None, force=False, state_delta=None):
         """Mark role state stale after meaningful private dialogue or proactive updates.
 
-        Debounces the scheduled maintenance round to ``now + DIALOGUE_REFRESH_DEBOUNCE_SECONDS``
-        without pulling an already-earlier schedule backward or interrupting active sleep.
+        When the foreground Main LLM supplies ``state_delta["needs_maintain"]`` in
+        its trailing ``<pc_meta>`` block, that decision is strictly authoritative:
+        ``False`` suppresses false-positive triggers without pulling maintenance
+        earlier, while ``True`` marks the state stale with bounded mood/activity
+        hints. Without ``state_delta``, falls back to ``STATE_TRANSITION_RE`` and
+        the ``DIALOGUE_STALE_FALLBACK_MINUTES`` window.
         """
         if (self.closed or self.app is None or self.tasks is None
                 or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE):
@@ -1034,7 +1039,12 @@ class StateMaintenance:
             return False
         if self._sleep_wake_at(context, now) is not None:
             return False
-        transition_hit = bool(isinstance(text, str) and STATE_TRANSITION_RE.search(text))
+        gate = evaluate_state_maintain_gate(
+            text=text, state_delta=state_delta, force=force, include_clues=False,
+        )
+        if gate.source == "trailing_meta" and not gate.should_run:
+            return False
+        transition_hit = gate.should_run and gate.source in ("trailing_meta", "heuristic")
         if not force and not transition_hit:
             if source != "dialogue":
                 return False
@@ -1054,12 +1064,18 @@ class StateMaintenance:
         due_at = stamp(now + timedelta(seconds=DIALOGUE_REFRESH_DEBOUNCE_SECONDS))
         already_marked = self._read_dialogue_stale(context) is not None
         pulled_earlier = row["next_at"] > due_at
-        marker = encode({
+        marker_doc = {
             "reason": "stale_by_dialogue",
             "source": str(source or "dialogue"),
             "marked_at": stamp(now),
             "transition": transition_hit,
-        })
+        }
+        if gate.source == "trailing_meta" and (gate.mood_shift or gate.activity):
+            marker_doc["state_delta"] = {
+                "mood_shift": gate.mood_shift,
+                "activity": gate.activity,
+            }
+        marker = encode(marker_doc)
         with self.runtime.transaction() as connection:
             connection.execute(
                 """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
@@ -1425,6 +1441,7 @@ class StateMaintenance:
                     data[level_key] = normalized
                     continue
             data.pop(level_key, None)
+        sanitize_location_enums(data)
 
     def _retain_previous_mood(self, job, data):
         """Isolate a malformed mood field so it cannot discard the rest of a valid round."""
@@ -1508,6 +1525,8 @@ class StateMaintenance:
             "simulation_history": job["simulation_history"],
             "recent_dialogue": job["recent_dialogue"],
             **({"dialogue_refresh_reason": "stale_by_dialogue"} if job.get("dialogue_stale") else {}),
+            **({"dialogue_state_delta": job["dialogue_stale"]["state_delta"]}
+               if isinstance(job.get("dialogue_stale"), dict) and job["dialogue_stale"].get("state_delta") else {}),
         }
         if job["settings"]["cycle_enabled"]:
             basis_document["cycle_phase_hint"] = cycle_phase_hint

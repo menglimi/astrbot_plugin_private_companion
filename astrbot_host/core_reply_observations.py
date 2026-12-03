@@ -27,6 +27,7 @@ class CoreReplyObservations:
         self._intervention_latest = {}
         self._intervention_locks = {}
         self._intervention_tasks = set()
+        self._latest_state_delta = {}
         self._closed = False
 
     def _schedule(self, work, *, context_key=None, before=None):
@@ -192,6 +193,10 @@ class CoreReplyObservations:
             domains.discard("state")
         if not state_settings.get("calendar_enabled"):
             domains.discard("calendar")
+        saved_delta = self._latest_state_delta.get(context.key)
+        current_epoch = getattr(app.state_maintenance, "_input_epochs", {}).get(context.key, 0)
+        if saved_delta is not None and saved_delta[0] == current_epoch and saved_delta[1] is False:
+            domains.discard("state")
         if not domains:
             return
         resting = await asyncio.to_thread(self._resting, context, at)
@@ -302,6 +307,12 @@ class CoreReplyObservations:
 
     def output(self, prepared, text, *, state="output_observed"):
         context, at = prepared["context"], self.session.now()
+        trailing_meta = prepared.get("trailing_meta")
+        state_delta = trailing_meta.get("state_delta") if isinstance(trailing_meta, dict) else None
+        if isinstance(state_delta, dict) and type(state_delta.get("needs_maintain")) is bool:
+            epochs = getattr(getattr(self.session.application, "state_maintenance", None), "_input_epochs", None)
+            epoch = epochs.get(context.key, 0) if isinstance(epochs, dict) else 0
+            self._latest_state_delta[context.key] = (epoch, state_delta["needs_maintain"])
 
         def record():
             self.session.authorize(context)
@@ -311,7 +322,10 @@ class CoreReplyObservations:
                 mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
                 if callable(mark_stale):
                     try:
-                        mark_stale(context, text=text, source="dialogue", at=at)
+                        try:
+                            mark_stale(context, text=text, source="dialogue", at=at, state_delta=state_delta)
+                        except TypeError:
+                            mark_stale(context, text=text, source="dialogue", at=at)
                     except Exception as error:
                         logger.debug("[CompanionV2] 私聊回复状态刷新标记跳过 error_type=%s", type(error).__name__)
             return reference

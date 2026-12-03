@@ -180,6 +180,7 @@ def _window_static_contract_features(application, context, settings, at) -> dict
         "almanac": bool(calendar_on and settings.get("almanac_enabled", False)),
         "personal_date": True,
         "emoji": True,
+        "trailing_meta": True,
         "cross_window": getattr(messages, "cross_window_context", None) is not None,
         "knowledge": getattr(messages, "knowledge", None) is not None,
         "knowledge_member": getattr(messages, "knowledge", None) is not None,

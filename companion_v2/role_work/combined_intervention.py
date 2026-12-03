@@ -25,6 +25,10 @@ from companion_v2.agenda.planning_output import (
 )
 from companion_v2.conversation.foreground import PromptMaterial
 from companion_v2.execution.models import TaskError, digest, encode_prompt
+from companion_v2.role_work.state.model_wire import (
+    LOCATION_ENUM_FORMAT_HINT,
+    sanitize_location_enums,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -49,7 +53,7 @@ FALLBACK_DEGRADATION_CODES = frozenset({
 COMBINED_INTERVENTION_INSTRUCTION = (
     "\n本轮同时获授权复核角色状态与角色日程。请一次返回单个联合 JSON 对象，"
     '顶层精确包含 "state" 和 "calendar_changes" 两个字段：\n'
-    '- "state"：按上述状态维护 JSON 协议输出完整角色状态对象；\n'
+    '- "state"：按上述状态维护 JSON 协议输出完整角色状态对象（' + LOCATION_ENUM_FORMAT_HINT + "）；\n"
     '- "calendar_changes"：按下面日程干预协议输出变更数组（对应原 changes 数组；无日程调整时输出 []）。\n'
     "先结合对话与回执判断角色状态变化，再基于更新后的状态判断角色自身 role_plan 的最小日程调整，"
     "确保状态与日程完全一致；不得修改 user_report、commitment、他人日程、权限或人格。\n"
@@ -130,6 +134,7 @@ def parse_combined_intervention_output(raw_text: str, *, calendar_job):
             "combined_intervention_output_invalid",
             "combined intervention output must provide state object and calendar_changes list",
         )
+    sanitize_location_enums(data["state"])
     calendar_items, calendar_rejected = parse_intervention({"changes": data["calendar_changes"]}, calendar_job)
     return data["state"], calendar_items, calendar_rejected
 
@@ -140,6 +145,10 @@ def apply_combined_calendar_changes(app, context, calendar_job, items, *, task_i
         op_key = f"{task_id}:cal:{index}"
         if change["action"] == "create":
             identifier = "planned-intervention-" + digest([task_id, "cal", index])
+            planning_meta = {"mode": "intervention", "slot": calendar_job["slot"]}
+            for extra_key in ("interruptibility", "room_category", "outing_kind"):
+                if change.get(extra_key):
+                    planning_meta[extra_key] = change[extra_key]
             app.calendar.command(
                 context,
                 identifier=identifier,
@@ -148,7 +157,7 @@ def apply_combined_calendar_changes(app, context, calendar_job, items, *, task_i
                 operation_key=op_key,
                 data=change["data"],
                 sources=calendar_job["sources"],
-                planning={"mode": "intervention", "slot": calendar_job["slot"]},
+                planning=planning_meta,
             )
         else:
             app.calendar.command(

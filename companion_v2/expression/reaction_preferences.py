@@ -1,5 +1,6 @@
 """Per-speaker reaction boundaries and feedback from confirmed deliveries."""
 
+from collections.abc import Mapping
 import json
 import re
 from datetime import datetime
@@ -77,18 +78,67 @@ class ReactionPreferences:
             db.execute("INSERT OR REPLACE INTO reaction_turns VALUES (?,?,?,?)",
                        (batch_id, owner, actor, int(requested)))
 
-    def prepare_native(self, context, turn_id, *, event_id, text, at):
+    def prepare_native(self, context, turn_id, *, event_id, text, at, authoritative_feedback=None):
         self.service.check(context)
         owner, actor = self.service.owner(context), self.actor(context)
-        self._observe(owner, actor, "native:" + digest([context.key, event_id]), text, at.timestamp())
+        self._observe(owner, actor, "native:" + digest([context.key, event_id]), text, at.timestamp(),
+                      authoritative_feedback=authoritative_feedback)
         requested = matches(REQUEST, text) and not matches(OPT_OUT, text)
         with self.store.db() as db:
             db.execute("INSERT OR REPLACE INTO reaction_turns VALUES (?,?,?,?)",
                        (turn_id, owner, actor, int(requested)))
 
-    def _observe(self, owner, actor, event_key, text, received_at):
+    @staticmethod
+    def _authoritative_sticker_signal(authoritative_feedback):
+        if authoritative_feedback is None:
+            return False, ""
+        if authoritative_feedback is False:
+            return True, ""
+        if not isinstance(authoritative_feedback, Mapping):
+            return False, ""
+        if authoritative_feedback.get("evaluated") is True and "user_feedback" in authoritative_feedback:
+            nested = authoritative_feedback.get("user_feedback")
+            if nested is None:
+                return True, ""
+            authoritative_feedback = nested if isinstance(nested, Mapping) else {}
+        if not authoritative_feedback:
+            return True, ""
+        target = str(authoritative_feedback.get("target") or "").strip().lower()
+        if target != "sticker":
+            return True, ""
+        polarity = str(authoritative_feedback.get("polarity") or "").strip().lower()
+        if polarity in ("pos", "positive"):
+            return True, "positive"
+        if polarity in ("neg", "negative"):
+            return True, "negative"
+        return True, ""
+
+    def apply_authoritative_feedback(self, context, *, event_key, user_feedback, at):
+        """Apply authoritative Main LLM ``user_feedback`` for sticker affinity."""
+        is_authoritative, signal = self._authoritative_sticker_signal(
+            {"evaluated": True, "user_feedback": user_feedback},
+        )
+        if not is_authoritative or not signal:
+            return False
+        self.service.check(context)
+        owner, actor = self.service.owner(context), self.actor(context)
+        received_at = at.timestamp() if hasattr(at, "timestamp") else float(at)
+        key = "pc-meta:" + digest([context.key, str(event_key or "")])
+        with self.store.db() as db:
+            if not db.execute("""INSERT OR IGNORE INTO reaction_inputs
+                (owner,event_key,actor,received_at,signal) VALUES (?,?,?,?,?)""",
+                (owner, key, actor, received_at, signal)).rowcount:
+                return False
+            self._assign_feedback(db, owner, actor, key, received_at, signal)
+        return True
+
+    def _observe(self, owner, actor, event_key, text, received_at, *, authoritative_feedback=None):
         out, enabled = matches(OPT_OUT, text), matches(OPT_IN, text)
-        signal = "negative" if out or matches(NEGATIVE, text) else "positive" if matches(POSITIVE, text) else ""
+        is_authoritative, auth_signal = self._authoritative_sticker_signal(authoritative_feedback)
+        if is_authoritative:
+            signal = auth_signal
+        else:
+            signal = "negative" if out or matches(NEGATIVE, text) else "positive" if matches(POSITIVE, text) else ""
         with self.store.db() as db:
             if not db.execute("""INSERT OR IGNORE INTO reaction_inputs
                 (owner,event_key,actor,received_at,signal) VALUES (?,?,?,?,?)""",

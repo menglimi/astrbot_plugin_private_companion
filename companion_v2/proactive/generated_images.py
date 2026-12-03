@@ -43,7 +43,7 @@ class ProactiveImages:
                 raise
             return False
 
-    async def generate(self, run, contact_id, prompt, request_hash, *, diagnostic=False):
+    async def generate(self, run, contact_id, prompt, request_hash, *, diagnostic=False, subject_mode=None):
         context, at = run.task.spec.context, run.supervisor.now()
         reservation = None
         try:
@@ -58,8 +58,15 @@ class ProactiveImages:
                         run.begin_effect()
                     reservation = slot
 
-            result = await self.port.generate_role_image(
-                run, prompt, None, invocation_id=contact_id, call_id="proactive-image", on_dispatch=guard)
+            kwargs = {"invocation_id": contact_id, "call_id": "proactive-image", "on_dispatch": guard}
+            if subject_mode in ("character", "scene_only", "edit_preserve"):
+                try:
+                    result = await self.port.generate_role_image(
+                        run, prompt, None, subject_mode=subject_mode, **kwargs)
+                except TypeError:
+                    result = await self.port.generate_role_image(run, prompt, None, **kwargs)
+            else:
+                result = await self.port.generate_role_image(run, prompt, None, **kwargs)
             if result.state != "succeeded" or not result.images:
                 if result.effect == "not_committed" and reservation is not None:
                     self.quota.release_proactive_message(reservation)
