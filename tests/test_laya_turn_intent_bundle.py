@@ -425,6 +425,102 @@ class AntiFalsePositiveConsumerTests(unittest.IsolatedAsyncioTestCase):
         inject_core_image_prompt(session_gen, NS(system_prompt=""), offered, values)
         self.assertIn("已命中图片请求规则", session_gen.state["_turn_notes"]["image"])
 
+    def test_text_only_bundle_overrides_non_slash_functional_image_command_while_keeping_slash_command(self):
+        from astrbot_host.core_reply_image_delivery import offer_generated_images
+        from astrbot_host.core_reply_image_prompt import is_effective_image_request
+        from astrbot_host.functional_commands import (
+            classify_functional_command,
+            parse_functional_command,
+        )
+        from astrbot_host.turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
+
+        bundle_text_only = _bundle(media_request="text_only")
+        non_slash_gen = parse_functional_command("陪伴画图 先别画，光文字聊聊吧", channel="private")
+        self.assertIsNotNone(non_slash_gen)
+        self.assertEqual(non_slash_gen.intent, "image_generate")
+        self.assertFalse(non_slash_gen.is_slash)
+
+        non_slash_edit = parse_functional_command("陪伴合照 别改图了纯文字说明", channel="private")
+        self.assertIsNotNone(non_slash_edit)
+        self.assertEqual(non_slash_edit.intent, "image_edit")
+        self.assertFalse(non_slash_edit.is_slash)
+
+        slash_gen = parse_functional_command("/陪伴画图 星空下的猫", channel="private")
+        self.assertIsNotNone(slash_gen)
+        self.assertEqual(slash_gen.intent, "image_generate")
+        self.assertTrue(slash_gen.is_slash)
+
+        slash_edit = parse_functional_command("/陪伴 合照 海边夕阳", channel="private")
+        self.assertIsNotNone(slash_edit)
+        self.assertEqual(slash_edit.intent, "image_edit")
+        self.assertTrue(slash_edit.is_slash)
+
+        # 1. text_only bundle overrides non-slash functional_command image intents across ALL gates.
+        for cmd, raw_text in ((non_slash_gen, "陪伴画图 先别画，光文字聊聊吧"), (non_slash_edit, "陪伴合照 别改图了纯文字说明")):
+            self.assertFalse(
+                is_effective_image_request(raw_text, command=cmd, turn_intent_bundle=bundle_text_only)
+            )
+            sess = NS(
+                state={"functional_command": cmd},
+                prepared={"native_input": NS(text=raw_text, images=()), "laya_turn_bundle": bundle_text_only},
+                application=NS(runtime=None, messages=NS(reference_materials=None)),
+                context=NS(scope=NS(kind=ScopeKind.PRIVATE)),
+                image_locators=(),
+            )
+            self.assertFalse(image_scene_context_requested(sess))
+            offer_generated_images(sess, "image.generate", "call-1", ("art-1",))
+            self.assertNotIn("_generated_image_delivery", sess.state)
+            inject_core_image_prompt(
+                sess,
+                NS(system_prompt=""),
+                (NS(spec=NS(action="image.generate")),),
+                {"allow_user_requests": True, "trigger_mode": "rules", "prompt_format": "traditional", "scene_presets_json": "[]"},
+            )
+            self.assertEqual(sess.state.get("_turn_notes", {}).get("image"), "")
+
+        # 2. Explicit "/" slash commands are STILL honored even when bundle says text_only!
+        for cmd, raw_text in ((slash_gen, "/陪伴画图 星空下的猫"), (slash_edit, "/陪伴 合照 海边夕阳")):
+            self.assertTrue(
+                is_effective_image_request(raw_text, command=cmd, turn_intent_bundle=bundle_text_only)
+            )
+            sess_slash = NS(
+                state={"functional_command": cmd},
+                prepared={"native_input": NS(text=raw_text, images=()), "laya_turn_bundle": bundle_text_only},
+                application=NS(runtime=None, messages=NS(reference_materials=None)),
+                context=NS(scope=NS(kind=ScopeKind.PRIVATE)),
+                image_locators=(),
+            )
+            offer_generated_images(sess_slash, "image.generate", "call-slash", ("art-slash",))
+            self.assertIn("_generated_image_delivery", sess_slash.state)
+            inject_core_image_prompt(
+                sess_slash,
+                NS(system_prompt=""),
+                (NS(spec=NS(action="image.generate")),),
+                {"allow_user_requests": True, "trigger_mode": "rules", "prompt_format": "traditional", "scene_presets_json": "[]"},
+            )
+            self.assertIn("已命中图片请求规则", sess_slash.state["_turn_notes"]["image"])
+
+        # 3. Non-slash functional_command still works when bundle is absent or non-text_only.
+        self.assertTrue(is_effective_image_request("陪伴画图 星空", command=non_slash_gen, turn_intent_bundle=None))
+        self.assertTrue(is_effective_image_request("陪伴画图 星空", command=non_slash_gen, turn_intent_bundle=_bundle(media_request="none")))
+
+        # 4. classify_functional_command also respects text_only for non-slash while keeping slash!
+        ev_non_slash = NS(
+            message_str="陪伴画图 不要画图用文字说",
+            message_obj=NS(message_str="陪伴画图 不要画图用文字说", message=[]),
+            get_extra=lambda k, d=None: bundle_text_only if k == TURN_INTENT_BUNDLE_EXTRA else d,
+        )
+        self.assertIsNone(classify_functional_command(ev_non_slash, channel="private"))
+        ev_slash = NS(
+            message_str="/陪伴画图 星空",
+            message_obj=NS(message_str="/陪伴画图 星空", message=[]),
+            get_extra=lambda k, d=None: bundle_text_only if k == TURN_INTENT_BUNDLE_EXTRA else d,
+        )
+        parsed_slash = classify_functional_command(ev_slash, channel="private")
+        self.assertIsNotNone(parsed_slash)
+        self.assertEqual(parsed_slash.intent, "image_generate")
+        self.assertTrue(parsed_slash.is_slash)
+
     def test_voice_singing_and_language_anti_false_positives(self):
         policy = VoiceReplyPolicy(trigger_mode="request", generation_mode="model_tag", language="zh")
 

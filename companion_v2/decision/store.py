@@ -59,7 +59,9 @@ DEFAULTS = {
     # 0 disables the host-side gate. Values are percentages because the model
     # page exposes a familiar 0-100 control; Laya reports a 0-1 probability.
     "followup_confidence_threshold": 0,
-    # Opt-in single-pass multi-head turn intent router when Laya is enabled.
+    # Opt-in single-pass multi-head turn intent router when Laya is enabled
+    # (exposed in Laya settings UI/API; kept False by default for backward
+    # compatibility with legacy group-only Laya decision setups).
     "turn_intent_bundle_enabled": False,
     "decision_fields": DEFAULT_DECISION_FIELDS,
 }
