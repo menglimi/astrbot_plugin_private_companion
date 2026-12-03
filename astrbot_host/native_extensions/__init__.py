@@ -644,6 +644,40 @@ class NativeExtensionRegistry(AstrBotToolPort):
     def outfit_image_route(self, context, identity=None):
         return self.role_image_route(context, identity)
 
+    def image_prompt_backend_info(self, context=None, *, operation="generate"):
+        """Read-only summary of whether the active image route is tag-based or natural-language."""
+        from companion_v2.references.prompt_authoring import (
+            _profile_from_backend_object,
+            _profile_from_output_configuration,
+        )
+
+        api = self.image_extension_api()
+        if api is not None and callable(getattr(api, "output_configuration", None)):
+            try:
+                profile = _profile_from_output_configuration(api.output_configuration(), operation=operation)
+                if profile is not None:
+                    return {
+                        "mode": profile.mode,
+                        "backend": profile.backend,
+                        "prompt_format": profile.prompt_format,
+                        "tag_based": profile.is_tag_based,
+                    }
+            except Exception:
+                pass
+        for declaration, lease in self._entries.values():
+            if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
+                continue
+            backend = getattr(getattr(lease.port, "owner", None), "backend", None)
+            profile = _profile_from_backend_object(backend, operation=operation)
+            if profile is not None:
+                return {
+                    "mode": profile.mode,
+                    "backend": profile.backend,
+                    "prompt_format": profile.prompt_format,
+                    "tag_based": profile.is_tag_based,
+                }
+        return {"mode": "natural", "backend": "unknown", "prompt_format": "", "tag_based": False}
+
     def read_qzone_life_image(self, spec, operation_id, receipt_ref, *, load_content=True):
         from companion_v2.qzone.life_images import CALL_ID
 
