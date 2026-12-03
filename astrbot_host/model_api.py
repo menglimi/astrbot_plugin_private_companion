@@ -428,8 +428,22 @@ def read_global_model_defaults(controller):
     configured_backups = configured_fallback_ids(model_cfg)
     settings = getattr(base, "settings", None)
     common = getattr(settings, "common", settings)
-    effective_primary = configured_primary or str(getattr(common, "provider_id", "") or "").strip()
-    effective_backups = tuple(item for item in configured_backups if item != effective_primary)
+    live_auto_primary = ""
+    if not configured_primary:
+        context = getattr(base, "context", None)
+        if context is not None:
+            try:
+                from .bootstrap_provider import resolve_bootstrap_provider, text_provider_predicate
+                expected_type = text_provider_predicate(getattr(base, "native_types", None))
+                selection = resolve_bootstrap_provider(context, expected_type, "")
+                if selection.source == "auto" and selection.provider_id:
+                    live_auto_primary = selection.provider_id
+            except Exception:
+                live_auto_primary = ""
+    effective_primary = configured_primary or live_auto_primary or str(getattr(common, "provider_id", "") or "").strip()
+    from companion_v2.model_gateway.fallbacks import fallback_ids
+    raw_backups = configured_backups or fallback_ids(getattr(common, "fallback_provider_id", ""))
+    effective_backups = tuple(item for item in raw_backups if item != effective_primary)
     editable = isinstance(config, dict) and callable(getattr(base, "save_plugin_config", None))
     return {
         "provider_id": configured_primary,

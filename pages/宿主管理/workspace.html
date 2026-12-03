@@ -32,7 +32,7 @@
 
     <section class="status-panel shared-model-panel" id="shared-model-panel" aria-labelledby="shared-model-heading">
       <div class="panel-heading">
-        <div><h2 id="shared-model-heading">陪伴通用模型（全局默认）</h2><p class="shared-model-intro">原称「共享启动模型」· 插件内部后台任务默认使用的主/备模型。主模型默认自动跟随 AstrBot 当前文本模型，也可在此固定并配置全局备用模型。</p></div>
+        <div><h2 id="shared-model-heading">陪伴通用模型（全局默认）</h2><p class="shared-model-intro">原称「共享启动模型」· 插件内部后台任务默认使用的主/备模型。主模型默认始终跟随上级（AstrBot 当前模型），也可在此固定并配置全局备用模型；如需按任务自由勾选哪些默认跟随上级，请前往「模型与连接 → 任务模型」。</p></div>
       </div>
       <div class="shared-model-controls">
         <label class="shared-model-select"><span>陪伴通用模型（主模型）</span><select id="shared-model-provider" aria-label="陪伴通用模型（全局默认）"></select></label>

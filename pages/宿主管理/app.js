@@ -1399,31 +1399,53 @@
     const savedFallback = savedBackups[0] || "";
     const backupNames = savedBackups.filter(id => id !== current).map(modelProviderName).join(" → ");
     const source = String(modelConfig?.provider_source || "");
-    const previous = select.value;
+    const hasConfigured = Object.hasOwn(modelConfig || {}, "configured_provider_id");
+    const configured = hasConfigured
+      ? String(modelConfig.configured_provider_id ?? "")
+      : (source === "auto" ? "" : current);
+    const hasFollowTarget = Boolean(providers.length && (current || source === "auto" || configured));
+    const touched = select.dataset?.touched === "1";
+    const previous = touched
+      ? select.value
+      : (providers.some(item => item.id === select.value) ? select.value : null);
     const optionMarkup = provider => {
       const name = String(provider.name || "");
       const label = name && name !== provider.id
         ? `${escapeHTML(name)}（${escapeHTML(provider.id)}）` : escapeHTML(provider.id);
       return `<option value="${escapeHTML(provider.id)}">${label}</option>`;
     };
-    select.innerHTML = `<option value="">请选择已加载的文本模型</option>${providers.map(optionMarkup).join("")}`;
-    const desired = providers.some(item => item.id === previous) ? previous
-      : providers.some(item => item.id === current) ? current : "";
+    const emptyOptionLabel = hasFollowTarget
+      ? (current ? `始终跟随上级（AstrBot 当前模型：${escapeHTML(current)}）` : "始终跟随上级（AstrBot 当前模型）")
+      : "请选择已加载的文本模型";
+    select.innerHTML = `<option value="">${emptyOptionLabel}</option>${providers.map(optionMarkup).join("")}`;
+    const desired = previous !== null
+      ? (previous === "" || providers.some(item => item.id === previous) ? previous : "")
+      : (configured && providers.some(item => item.id === configured) ? configured : "");
     select.value = desired;
     select.disabled = busy || modelSaving || !providers.length;
-    if (fallbackSelect && Array.isArray(modelConfig.fallback_provider_ids)) {
+    const effectivePrimary = desired || current;
+    const hasFallbackChain = Array.isArray(modelConfig.fallback_provider_ids);
+    if (fallbackSelect && hasFallbackChain) {
       renderSharedFallbacks($("shared-model-fallback-chain"), fallbackSelect,
-        providers.filter(item => item.id !== desired), desired, optionMarkup);
+        providers.filter(item => item.id !== effectivePrimary), effectivePrimary, optionMarkup);
     } else if (fallbackSelect) {
       const prevFallback = fallbackSelect.dataset?.touched === "1" ? fallbackSelect.value : savedFallback;
-      const fallbackChoices = providers.filter(item => item.id !== desired);
+      const fallbackChoices = providers.filter(item => item.id !== effectivePrimary);
       fallbackSelect.innerHTML = `<option value="">不使用备用模型</option>${fallbackChoices.map(optionMarkup).join("")}`;
       const desiredFallback = fallbackChoices.some(item => item.id === prevFallback) ? prevFallback : "";
       fallbackSelect.value = desiredFallback;
       fallbackSelect.disabled = busy || modelSaving || !providers.length;
     }
-    save.disabled = busy || modelSaving || !providers.length || !select.value;
-    save.textContent = source === "auto" ? "固定陪伴通用模型" : "保存陪伴通用模型";
+    const providerChanged = select.value !== configured;
+    const fallbackChanged = hasFallbackChain
+      ? sharedFallbackDraft !== null
+      : Boolean(fallbackSelect
+        && (fallbackSelect.dataset?.touched === "1" || String(fallbackSelect.value || "") !== savedFallback));
+    const canSaveEmpty = select.value === "" && hasFollowTarget && (providerChanged || fallbackChanged);
+    save.disabled = busy || modelSaving || !providers.length || (select.value === "" ? !canSaveEmpty : false);
+    save.textContent = select.value === "" && configured
+      ? "改回跟随上级"
+      : (select.value !== "" && !configured ? "固定陪伴通用模型" : "保存陪伴通用模型");
     if (!providers.length) {
       note.textContent = "AstrBot 没有读取到已加载的文本模型。请先在 AstrBot 模型配置中添加并启用一个 Provider。";
       note.dataset.kind = "error";
@@ -1433,22 +1455,23 @@
     } else if (source === "fallback") {
       note.textContent = "已保存的陪伴通用模型不可用，已自动改用 AstrBot 当前模型。";
       note.dataset.kind = "info";
-    } else if (source === "auto") {
+    } else if (source === "auto" || !configured) {
       note.textContent = backupNames
-        ? `主模型已自动跟随 AstrBot 当前模型，备用顺序为 ${backupNames}。`
-        : "已自动跟随 AstrBot 当前模型；无需手动保存，可直接准备并启动。";
+        ? `主模型已始终跟随上级（AstrBot 当前模型：${modelProviderName(current)}）；当前全局备用模型：${backupNames}。可前往「模型与连接 → 任务模型」选择哪些子任务默认跟随上级。`
+        : `主模型已始终跟随上级（AstrBot 当前模型：${modelProviderName(current)}）；切换 AstrBot 模型时会自动跟随。可前往「模型与连接 → 任务模型」选择哪些子任务默认跟随上级。`;
       note.dataset.kind = "info";
     } else if (!providers.some(item => item.id === current)) {
       note.textContent = `已保存的陪伴通用模型 ${current} 当前不可用，请重新选择。`;
       note.dataset.kind = "error";
     } else {
       const running = isAccepting() || status?.state === "running";
-      const fallbackText = backupNames ? ` · 备用 ${backupNames}` : "";
+      const restartPending = typeof modelRestartRequired !== "undefined" && modelRestartRequired;
+      const fallbackText = backupNames ? ` · 备用：${backupNames}` : "";
       note.textContent = running
-        ? (modelRestartRequired
+        ? (restartPending
           ? `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。已保存，需重载插件后生效。`
-          : `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。宿主已在运行，保存后会更新模型路由。`)
-        : `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。保存角色映射后即可点「准备并启动」。`;
+          : `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。宿主已在运行，保存后将即时热生效；如需按任务控制是否跟随上级，请前往「模型与连接 → 任务模型」。`)
+        : `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。保存角色映射后即可点「准备并启动」；也可随时切回「始终跟随上级」。`;
       note.dataset.kind = "info";
     }
   }
@@ -1457,25 +1480,36 @@
     const select = $("shared-model-provider"), fallbackSelect = $("shared-model-fallback"),
       button = $("save-shared-model");
     const providerId = String(select?.value || "");
-    if (!providerId) { notice("请先选择一个已加载的文本模型。", "error"); return; }
+    const source = String(modelConfig?.provider_source || "");
+    const hasConfigured = Object.hasOwn(modelConfig || {}, "configured_provider_id");
+    const configured = hasConfigured
+      ? String(modelConfig.configured_provider_id ?? "")
+      : (source === "auto" ? "" : String(modelConfig?.provider_id || ""));
+    const canFollowParent = Boolean(
+      Array.isArray(modelConfig?.providers) && modelConfig.providers.length
+      && (modelConfig?.provider_id || source === "auto" || configured)
+    );
+    if (!providerId && !canFollowParent) { notice("请先选择一个已加载的文本模型。", "error"); return; }
+    const effectivePrimary = providerId || String(modelConfig?.provider_id || "");
     const savedFallback = String(modelConfig?.fallback_provider_id || "");
     const fallbackValue = fallbackSelect ? String(fallbackSelect.value || "") : "";
     const fallbackChanged = Boolean(fallbackSelect && (fallbackSelect.dataset?.touched === "1" || fallbackValue !== savedFallback));
     const body = Array.isArray(modelConfig?.fallback_provider_ids)
       ? {provider_id: providerId, fallback_provider_ids: (sharedFallbackDraft ?? modelConfig.fallback_provider_ids)
-          .filter(id => id !== providerId)}
+          .filter(id => id !== effectivePrimary)}
       : fallbackChanged
-      ? {provider_id: providerId, fallback_provider_id: fallbackValue === providerId ? "" : fallbackValue}
+      ? {provider_id: providerId, fallback_provider_id: fallbackValue === effectivePrimary ? "" : fallbackValue}
       : {provider_id: providerId};
     modelSaving = true;
     setLoading(button, true);
     setBusy(true);
-    notice("正在保存陪伴通用模型（全局默认）…", "info");
+    notice(providerId ? "正在保存陪伴通用模型（全局默认）…" : "正在切回始终跟随上级（AstrBot 当前模型）…", "info");
     try {
       const result = await api("POST", `${accountApi}/model-provider`, body, 60000);
       if (result?.model) modelConfig = result.model;
       sharedFallbackDraft = null;
-      modelRestartRequired = Boolean(result?.restart_required);
+      if (typeof modelRestartRequired !== "undefined") modelRestartRequired = Boolean(result?.restart_required);
+      if (select?.dataset) delete select.dataset.touched;
       if (fallbackSelect?.dataset) delete fallbackSelect.dataset.touched;
       let refreshed = true;
       try { await readStatus(); } catch { refreshed = false; }
@@ -2358,7 +2392,10 @@
     finally { setBusy(false); setLoading($("refresh"), false); }
   });
   $("start-host")?.addEventListener("click", startHost);
-  $("shared-model-provider")?.addEventListener("change", renderSharedModel);
+  $("shared-model-provider")?.addEventListener("change", event => {
+    if (event.target?.dataset) event.target.dataset.touched = "1";
+    renderSharedModel();
+  });
   $("shared-model-fallback")?.addEventListener("change", event => {
     if (Array.isArray(modelConfig?.fallback_provider_ids)) {
       editSharedFallbacks("add", event.target.value);

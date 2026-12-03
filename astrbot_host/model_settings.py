@@ -1,12 +1,14 @@
 """Parse native provider profiles and reply routing without loading credentials."""
 
+from collections.abc import Mapping
+
 from companion_v2.adapters.astrbot.provider import UsageTariff
 from companion_v2.adapters.astrbot.provider_catalog import TextProviderSettings
 from companion_v2.execution.models import encode
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.fallbacks import fallback_ids
-from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS
+from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS, provider_supports_task
 from companion_v2.model_gateway.replacement_rules import checked_rules
 
 
@@ -67,12 +69,63 @@ def provider_output_limit_rows(providers, *, plugin_global, primary_id, floor=PR
     return rows
 
 
-def conversation_provider_resolver(native_context):
-    """Follow AstrBot's per-session model for replies and proactive dialogue."""
-    def resolve(context, profile):
-        if profile.kind not in ("conversation.reply", "conversation.poke_reply",
-                                "proactive.plan", "proactive.compose"):
+CONVERSATION_PROVIDER_KINDS = frozenset((
+    "conversation.reply",
+    "conversation.poke_reply",
+    "proactive.plan",
+    "proactive.compose",
+))
+
+
+def live_global_auto_provider(native_context, *, config_reader, native_types=None, provider_resolver=None):
+    """Resolve AstrBot's live default text provider for background tasks when global provider_id is blank."""
+    def resolve(_context, profile):
+        if native_context is None:
             return None
+        config = config_reader() if callable(config_reader) else config_reader
+        model_cfg = config.get("model", {}) if isinstance(config, Mapping) else {}
+        configured_id = str(model_cfg.get("provider_id") or "").strip() if isinstance(model_cfg, Mapping) else ""
+        if configured_id:
+            return None
+        from .bootstrap_provider import (
+            provider_capabilities,
+            resolve_bootstrap_provider,
+            text_provider_predicate,
+        )
+        expected_type = text_provider_predicate(native_types)
+        selection = resolve_bootstrap_provider(native_context, expected_type, "")
+        if selection.source != "auto" or not selection.provider_id:
+            return None
+        candidate_id = selection.provider_id
+        required_caps = tuple(getattr(profile, "capabilities", ()) or ("text",))
+        if callable(provider_resolver):
+            local = provider_resolver(candidate_id)
+            if local is None or not provider_supports_task(profile.kind, required_caps, local):
+                return None
+            return candidate_id
+        getter = getattr(native_context, "get_provider_by_id", None)
+        native = getter(candidate_id) if callable(getter) else None
+        if native is not None:
+            video_type = getattr(native_types, "video_provider_type", None)
+            caps = set(provider_capabilities(native, video_type=video_type))
+            if not set(required_caps).issubset(caps):
+                return None
+        return candidate_id
+    return resolve
+
+
+def conversation_provider_resolver(native_context, *, global_auto_provider=None):
+    """Follow AstrBot's per-session model for replies and proactive dialogue.
+
+    When ``global_auto_provider`` is supplied, background tasks without an
+    explicit override also follow AstrBot's live default text provider whenever
+    plugin ``model.provider_id`` is left blank.
+    """
+    def resolve(context, profile):
+        if profile.kind not in CONVERSATION_PROVIDER_KINDS:
+            if not callable(global_auto_provider):
+                return None
+            return global_auto_provider(context, profile)
         scope = context.scope
         message_type = {ScopeKind.PRIVATE: "FriendMessage", ScopeKind.GROUP: "GroupMessage"}.get(scope.kind)
         if message_type is None:
