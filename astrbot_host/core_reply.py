@@ -332,6 +332,85 @@ def prepare_core_reply_event(
 
                 state["_private_input_signal"] = watch_private_window_input(runtime, scope)
 
+        def _is_qq_platform() -> bool:
+            platform_getter = getattr(event, "get_platform_name", None)
+            return callable(platform_getter) and platform_getter() in _QQ_PACE_PLATFORMS
+
+        async def _pace_qq_send(*, current_has_record: bool) -> None:
+            if not _is_qq_platform() or QQ_RECORD_PART_PACE_SECONDS <= 0:
+                return
+            last_at = state.get("_qq_last_send_monotonic")
+            last_had_record = bool(state.get("_qq_last_send_had_record", False))
+            if last_at is None or not (last_had_record or current_has_record):
+                return
+            remaining = QQ_RECORD_PART_PACE_SECONDS - (time.monotonic() - last_at)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
+        def _record_qq_send(*, had_record: bool) -> None:
+            if _is_qq_platform():
+                state["_qq_last_send_monotonic"] = time.monotonic()
+                state["_qq_last_send_had_record"] = had_record
+
+        async def deliver_deferred_reaction(*args: Any, **kwargs: Any) -> tuple[bool, Any]:
+            """Retrieve and deliver an optional separate-after reaction sticker."""
+            signal = state.get("_private_input_signal")
+            if signal is not None and signal.is_set():
+                return False, None
+            from astrbot.core.message.components import Record
+            from .core_reply_media_delivery import native_wire_message
+            from .core_reply_voice import release_pending_voice_claim
+            from .core_reply_idempotency import record_core_reply_delivery
+            from .core_reply_reaction_delivery import prepare_deferred_core_reaction_image
+            attachment = await prepare_deferred_core_reaction_image(
+                event, authorize=authorize_delivery)
+            if attachment is None:
+                return False, None
+            part = attachment
+            attachment_has_record = any(
+                isinstance(component, Record) for component in getattr(part, "chain", ())
+            )
+            await _pace_qq_send(current_has_record=attachment_has_record)
+            try:
+                await authorize_delivery()
+                wire = await native_wire_message(event, part)
+                assert_core_reply_connection(event)
+            except BaseException:
+                release_pending_voice_claim(event)
+                raise
+            if private_reply_interrupted(state):
+                release_pending_voice_claim(event)
+                return False, None
+            arm_private_reply_interrupt()
+            state["send_attempts"] += 1
+            notify_delivery("started")
+            from .core_reply_behavior import observe_core_behavior_delivery
+            observe_core_behavior_delivery(event, part, "started")
+            try:
+                send_result = await state["_original_send"](wire, *args, **kwargs)
+            except BaseException:
+                state["send_unknown"] += 1
+                notify_delivery("unknown")
+                observe_core_behavior_delivery(event, part, "unknown")
+                raise
+            if send_result is False:
+                release_pending_voice_claim(event)
+                state["send_failed"] += 1
+                notify_delivery("failed")
+                observe_core_behavior_delivery(event, part, "failed")
+                raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
+            _record_qq_send(had_record=attachment_has_record)
+            state["send_returns"] += 1
+            record_core_reply_delivery(event, part)
+            notify_delivery("returned")
+            observe_core_behavior_delivery(event, part, "returned")
+            try:
+                from .core_reply_reaction_delivery import observe_core_reaction_returned
+                observe_core_reaction_returned(event, part, submit=state.get("media_submit"))
+            except Exception:
+                pass
+            return True, send_result
+
         async def guarded_send(message: Any, *args: Any, **kwargs: Any) -> Any:
             if getattr(message, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
                 return await state["_original_send"](message, *args, **kwargs)
@@ -406,24 +485,6 @@ def prepare_core_reply_event(
             result = None
             outbound_parts = native_reply_messages(event, message)
             from astrbot.core.message.components import Record
-            platform_getter = getattr(event, "get_platform_name", None)
-            is_qq_platform = callable(platform_getter) and platform_getter() in _QQ_PACE_PLATFORMS
-
-            async def _pace_qq_send(*, current_has_record: bool) -> None:
-                if not is_qq_platform or QQ_RECORD_PART_PACE_SECONDS <= 0:
-                    return
-                last_at = state.get("_qq_last_send_monotonic")
-                last_had_record = bool(state.get("_qq_last_send_had_record", False))
-                if last_at is None or not (last_had_record or current_has_record):
-                    return
-                remaining = QQ_RECORD_PART_PACE_SECONDS - (time.monotonic() - last_at)
-                if remaining > 0:
-                    await asyncio.sleep(remaining)
-
-            def _record_qq_send(*, had_record: bool) -> None:
-                if is_qq_platform:
-                    state["_qq_last_send_monotonic"] = time.monotonic()
-                    state["_qq_last_send_had_record"] = had_record
 
             for part in outbound_parts:
                 if private_reply_interrupted(state):
@@ -497,56 +558,10 @@ def prepare_core_reply_event(
             # accepted by the platform.  Retrieve the optional image only now,
             # then deliver it as its own native message so retrieval latency
             # cannot delay the final text segment.
-            signal = state.get("_private_input_signal")
-            if ((signal is None or not signal.is_set())
-                    and any(sent_core_text(part).strip() for part in outbound_parts)):
-                from .core_reply_reaction_delivery import prepare_deferred_core_reaction_image
-                attachment = await prepare_deferred_core_reaction_image(
-                    event, authorize=authorize_delivery)
-                if attachment is not None:
-                    part = attachment
-                    attachment_has_record = any(
-                        isinstance(component, Record) for component in getattr(part, "chain", ())
-                    )
-                    await _pace_qq_send(current_has_record=attachment_has_record)
-                    try:
-                        await authorize_delivery()
-                        wire = await native_wire_message(event, part)
-                        assert_core_reply_connection(event)
-                    except BaseException:
-                        release_pending_voice_claim(event)
-                        raise
-                    if private_reply_interrupted(state):
-                        release_pending_voice_claim(event)
-                        return result
-                    arm_private_reply_interrupt()
-                    state["send_attempts"] += 1
-                    notify_delivery("started")
-                    from .core_reply_behavior import observe_core_behavior_delivery
-                    observe_core_behavior_delivery(event, part, "started")
-                    try:
-                        result = await state["_original_send"](wire, *args, **kwargs)
-                    except BaseException:
-                        state["send_unknown"] += 1
-                        notify_delivery("unknown")
-                        observe_core_behavior_delivery(event, part, "unknown")
-                        raise
-                    if result is False:
-                        release_pending_voice_claim(event)
-                        state["send_failed"] += 1
-                        notify_delivery("failed")
-                        observe_core_behavior_delivery(event, part, "failed")
-                        raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
-                    _record_qq_send(had_record=attachment_has_record)
-                    state["send_returns"] += 1
-                    record_core_reply_delivery(event, part)
-                    notify_delivery("returned")
-                    observe_core_behavior_delivery(event, part, "returned")
-                    try:
-                        from .core_reply_reaction_delivery import observe_core_reaction_returned
-                        observe_core_reaction_returned(event, part, submit=state.get("media_submit"))
-                    except Exception:
-                        pass
+            if any(sent_core_text(part).strip() for part in outbound_parts):
+                delivered_attachment, attachment_result = await deliver_deferred_reaction(*args, **kwargs)
+                if delivered_attachment:
+                    result = attachment_result
             return result
 
         def notify_delivery(stage: str) -> None:
@@ -626,24 +641,27 @@ def prepare_core_reply_event(
             original_args = list(args)
             original_kwargs = dict(kwargs)
             stream = original_args[0] if original_args else original_kwargs.get("generator")
-            from .core_reply_segmentation import send_group_stream, uses_managed_group_stream
+            from .core_reply_segmentation import send_managed_core_stream, uses_managed_core_stream
             from .core_reply_presentation import (
                 core_reply_presentation, present_core_reply_stream, presented_stream,
                 strip_internal_expression_stream,
             )
-            managed_group_stream = hasattr(stream, "__aiter__") and uses_managed_group_stream(event)
+            managed_core_stream = hasattr(stream, "__aiter__") and uses_managed_core_stream(event)
             presentation = core_reply_presentation(event)
             platform_getter = getattr(event, "get_platform_name", None)
             platform = (platform_getter() if callable(platform_getter)
                         else getattr(getattr(event, "platform_meta", None), "name", None))
             native_bubbles = presentation is not None and platform == "aiocqhttp"
-            if stream is not None and hasattr(stream, "__aiter__"):
+            # Managed core streams run their own protocol filter with live
+            # reaction/voice capture hooks so tags are stripped without losing
+            # <pc_tts> / <pc_reaction_expression> intent.
+            if stream is not None and hasattr(stream, "__aiter__") and not managed_core_stream:
                 stream = strip_internal_expression_stream(stream)
-            prepared_stream = (presentation if not managed_group_stream and not native_bubbles
+            prepared_stream = (presentation if not managed_core_stream and not native_bubbles
                                and hasattr(stream, "__aiter__") else None)
             if prepared_stream is not None:
                 stream = present_core_reply_stream(event, stream)
-            accounted_by_parts = managed_group_stream or native_bubbles
+            accounted_by_parts = managed_core_stream or native_bubbles
             state["_stream_send_accounted_by_parts"] = accounted_by_parts
 
             def start_stream() -> None:
@@ -683,9 +701,13 @@ def prepare_core_reply_event(
                 if not hasattr(stream, "__aiter__") and is_core_sendable_message(stream):
                     start_stream()
                 try:
-                    if managed_group_stream:
+                    if managed_core_stream:
+                        if event.send == state["_original_send"]:
+                            event.send = state["_send_wrapper"]
+                            from .core_reply_tracking import activate_core_reply_tracking
+                            activate_core_reply_tracking(event)
                         generator = original_args[0] if original_args else original_kwargs["generator"]
-                        result = await send_group_stream(event, generator)
+                        result = await send_managed_core_stream(event, generator)
                     else:
                         with presented_stream(prepared_stream):
                             result = await state["_original_send_streaming"](*original_args, **original_kwargs)
@@ -707,6 +729,11 @@ def prepare_core_reply_event(
                     # QQ implements streaming through event.send. Count its
                     # real send invocations once, rather than the outer stream.
                     state["send_attempts"] -= 1
+                try:
+                    from .qq_pre_reply_reaction import clear_pre_reply_reaction
+                    await clear_pre_reply_reaction(event)
+                except Exception:
+                    pass
                 notify_delivery("finished")
                 state["_presence_stream_active"] = False
                 restore_core_reply_event(event)
@@ -716,6 +743,7 @@ def prepare_core_reply_event(
         state["_authorize_delivery"] = authorize_delivery
         state["_notify_delivery"] = notify_delivery
         state["_notify_sent"] = notify_sent
+        state["_deliver_deferred_reaction"] = deliver_deferred_reaction
 
     state.pop("_text_presentation", None)
     state.pop("_text_presentation_removed", None)
@@ -778,8 +806,6 @@ def prepare_core_reply_event(
         event.send_streaming = state["_streaming_wrapper"]
     from .core_reply_voice import prepare_core_reply_voice
     prepare_core_reply_voice(event)
-    if isinstance(prepared, Mapping) and prepared.get("reaction_reply_enabled"):
-        event.set_extra("enable_streaming", False)
 
 
 def adopt_core_reply_event(

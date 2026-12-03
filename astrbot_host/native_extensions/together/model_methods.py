@@ -11,6 +11,7 @@ from .native_context import (
     room_work_context,
 )
 from .native_transcripts import received_input
+from companion_v2.conversation.text_processing import InternalExpressionProtocolFilter
 
 ROOM_MEMORY_RECALL_TOOL_NAME = "together_private_memory_recall"
 MAX_ROOM_MEMORY_TOOL_STEPS = 2
@@ -641,6 +642,7 @@ class TogetherModelMethods:
         stream_method = getattr(provider, 'text_chat_stream', None)
         if callable(stream_method):
             stream_started = time.perf_counter()
+            protocol_filter = InternalExpressionProtocolFilter() if stream_to_room else None
             try:
                 async with asyncio.timeout(150):
                     async for response in stream_method(prompt=prompt, contexts=contexts, system_prompt=system_prompt, image_urls=image_urls):
@@ -650,10 +652,16 @@ class TogetherModelMethods:
                             continue
                         if bool(getattr(response, 'is_chunk', False)):
                             chunks.append(text)
-                            if stream_to_room:
-                                await self.send_room_payload(room, {'type': 'bot_delta', 'text': text})
+                            if protocol_filter is not None:
+                                visible = protocol_filter.feed(text)
+                                if visible:
+                                    await self.send_room_payload(room, {'type': 'bot_delta', 'text': visible})
                         else:
                             final_text = text
+                if protocol_filter is not None:
+                    tail = protocol_filter.finish()
+                    if tail:
+                        await self.send_room_payload(room, {'type': 'bot_delta', 'text': tail})
             except (NotImplementedError, AttributeError):
                 chunks.clear()
                 final_text = ''
@@ -664,6 +672,10 @@ class TogetherModelMethods:
                 self._record_token_usage(provider, task=usage_task, prompt=usage_prompt, completion=''.join(chunks), started_at=stream_started, success=False, error=str(exc), response=stream_response)
                 stream_recorded = True
                 if chunks:
+                    if protocol_filter is not None:
+                        tail = protocol_filter.finish()
+                        if tail:
+                            await self.send_room_payload(room, {'type': 'bot_delta', 'text': tail})
                     logger.debug('[TogetherCompanion] 流式回复中断，保留已生成文本', exc_info=True)
                 else:
                     raise
