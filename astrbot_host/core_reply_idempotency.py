@@ -42,6 +42,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
+from collections.abc import Mapping
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 
@@ -64,6 +66,10 @@ DELIVERY_SEQUENCE_KEY = "_delivery_turn_sequence"
 TEXT_COMPONENTS = frozenset({"Plain", "At", "Reply"})
 
 logger = logging.getLogger(__name__)
+
+_GROUP_TOOL_PROSE = re.compile(r"[\u3400-\u9fff0-9，。！？、,.!? ]+")
+_DEMONSTRATIVE_CLASSIFIER = re.compile(r"([这那])个(?=[\u3400-\u9fff])")
+_PLURAL_PARTICLE = re.compile(r"([两三四五六七八九十2-9][个条张件段位][我你他她]?)都(?=[\u3400-\u9fff])")
 
 
 def begin_core_reply_delivery_turn(event) -> bool:
@@ -151,8 +157,8 @@ def should_drop_native_tool_duplicate(event, part) -> bool:
     A model may call ``send_message_to_user`` for an ordinary text turn and then
     repeat the same message as its final answer.  The tool send and the final
     send are two platform calls; without this check the user sees the same
-    bubbles twice.  Only an exact body + decoration match is removed, only once,
-    and only while the turn's delivery is known to have succeeded.
+    bubbles twice. Group replies also recognize minor wording changes in
+    Chinese prose. Decorations must match and the send must be confirmed.
     """
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(core, dict) or core.get("send_unknown") or core.get("send_failed"):
@@ -161,14 +167,34 @@ def should_drop_native_tool_duplicate(event, part) -> bool:
     if key is None:
         return False
     keys = core.get(NATIVE_TOOL_KEYS_KEY)
-    if not isinstance(keys, list) or key not in keys:
+    if not isinstance(keys, list):
         return False
-    keys.remove(key)
+    matched = key if key in keys else _matching_group_tool_body(core, key, keys)
+    if matched is None:
+        return False
+    keys.remove(matched)
     core[NATIVE_TOOL_KEYS_KEY] = keys
-    logger.info("[CompanionV2] 工具已发送的相同正文不再重复 reason=native_tool_duplicate "
+    logger.info("[CompanionV2] 已确认送达的工具正文已去重 reason=native_tool_duplicate "
                 "turn=%s event_ref=%s digest=%s",
                 _turn_label(core), _event_ref(core), _digest(key[0]))
     return True
+
+
+def _matching_group_tool_body(core, key, sent_keys):
+    prepared = core.get("prepared")
+    if not isinstance(prepared, Mapping) or prepared.get("channel") != "group":
+        return None
+
+    def normalize(text):
+        text = text.strip()
+        if _GROUP_TOOL_PROSE.fullmatch(text):
+            text = _DEMONSTRATIVE_CLASSIFIER.sub(r"\1", text)
+            return _PLURAL_PARTICLE.sub(r"\1", text).removesuffix("。")
+        return text
+
+    body, decorations = key
+    normalized = normalize(body)
+    return next((sent for sent in sent_keys if sent[1] == decorations and normalize(sent[0]) == normalized), None)
 
 
 def should_drop_native_tool_response(event, message) -> bool:

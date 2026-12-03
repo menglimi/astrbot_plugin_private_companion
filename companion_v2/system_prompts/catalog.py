@@ -195,6 +195,12 @@ ENTRIES = (
         background.CONTACT_WRITE_GUIDANCE.strip(), can_disable=True,
     ),
     SystemPromptEntry(
+        "contact_image", "主动消息配图", "主动联系",
+        "决定生图可用时如何从正文选画面，以及何时交由表情图库。适用于单阶段生成和双阶段写作。",
+        "越积极的配图规则可能增加生图用量。",
+        background.CONTACT_IMAGE_GUIDANCE, can_disable=True,
+    ),
+    SystemPromptEntry(
         "contact_greeting", "日常问候", "主动联系",
         "管理主动联系采用日常问候时的表达。",
         "问候计划和时段由主动联系设置控制。",

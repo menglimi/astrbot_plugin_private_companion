@@ -13,7 +13,7 @@ def test_catalog_has_bounded_defaults_for_every_editable_block():
     keys = {entry.key for entry in catalog.ENTRIES}
     assert keys == {"voice_rules", "voice_drama", "voice_indextts", "background",
                     "relationship", "knowledge", "memory", "reply_style", "reply_time_style",
-                    "reply_policy", "reply_cycle", "contact_compose", "contact_continuity", "contact_plan", "contact_write",
+                    "reply_policy", "reply_cycle", "contact_compose", "contact_continuity", "contact_plan", "contact_write", "contact_image",
                     "contact_greeting", "contact_night_greeting", "proactive_judge",
                     "state_maintenance", "state_expression", "state_cycle", "state_mood",
                     "journal_common", "journal_diary", "journal_dream", "journal_derivatives"}
