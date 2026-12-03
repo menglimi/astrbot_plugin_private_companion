@@ -18,6 +18,8 @@ from astrbot_host.core_reply_context import (
     build_core_reply_prompt,
 )
 from astrbot_host.core_reply_mobile import (
+    desktop_live_capture_window_capable,
+    desktop_live_capture_window_settings,
     desktop_presence_snapshot,
     desktop_presence_window_capable,
 )
@@ -25,12 +27,14 @@ from astrbot_host.core_reply_perception import (
     _GROUP_STATIC_CONTRACT,
     _PRIVATE_HOISTED_RULES,
     _PRIVATE_STATIC_CONTRACT,
+    attach_desktop_live_capture_on_agent_begin,
     build_static_contract,
     inject_core_reply_perception_context,
     inject_core_reply_perception_policy,
 )
 from astrbot_host.native_extensions.screen_observer import (
     DesktopScreenObserver,
+    LiveReplyCapture,
     MAX_PRESENCE_RESPONSE,
     MEDIA_KEYS,
     POWER_KEYS,
@@ -41,6 +45,7 @@ from astrbot_host.native_extensions.screen_observer import (
     parse_presence_payload,
     screen_window_consented,
 )
+from astrbot_host.native_extensions.screen_source import RemoteScreen
 from companion_v2.capabilities.models import (
     CapabilityAuthorizationState,
     CapabilityPackageDescriptor,
@@ -53,6 +58,8 @@ from companion_v2.conversation.desktop_presence import (
     ALLOWED_DISPLAY_POWER,
     ALLOWED_MEDIA_STATUSES,
     ALLOWED_STATES,
+    DESKTOP_LIVE_CAPTURE_INSTRUCTION,
+    DESKTOP_LIVE_CAPTURE_PART_ID,
     DESKTOP_PRESENCE_INSTRUCTION,
     DesktopActivityEntry,
     DesktopMediaInfo,
@@ -63,7 +70,9 @@ from companion_v2.conversation.desktop_presence import (
     PRESENCE_MAX_AGE_SECONDS,
     PRESENCE_STALE_SECONDS,
     PROMPT_INJECTION_MARKERS,
+    REPLY_AUTO_CAPTURE_MAX_IMAGE_SIDE,
     SNAPSHOT_VERSION,
+    format_live_capture_frame_text,
     presence_staleness_thresholds,
     project_desktop_presence,
     sanitize_telemetry_text,
@@ -212,6 +221,8 @@ def _seed_screen_runtime(
     consent_state=CapabilityAuthorizationState.ACTIVE,
     presence_enabled=True,
     poll_interval=60,
+    reply_auto_capture_enabled=False,
+    reply_auto_capture_cooldown=60,
     package=None,
 ):
     scope = ScopeRef(
@@ -293,6 +304,8 @@ def _seed_screen_runtime(
         changes={
             SCREEN_GROUP + ".background_presence_enabled": presence_enabled,
             SCREEN_GROUP + ".background_poll_interval_seconds": poll_interval,
+            SCREEN_GROUP + ".reply_auto_capture_enabled": reply_auto_capture_enabled,
+            SCREEN_GROUP + ".reply_auto_capture_cooldown_seconds": reply_auto_capture_cooldown,
         },
         reset=(),
         expected_revision=snap.revision,
@@ -302,7 +315,7 @@ def _seed_screen_runtime(
 
 
 class ScreenConfigurationWave1Tests(unittest.TestCase):
-    def test_defaults_limits_and_field_definitions_cover_wave1_only(self):
+    def test_defaults_limits_and_field_definitions_cover_wave2_schema(self):
         self.assertEqual(
             SCREEN_DEFAULTS,
             {
@@ -311,38 +324,59 @@ class ScreenConfigurationWave1Tests(unittest.TestCase):
                 "journal_material_max_chars": 700,
                 "background_presence_enabled": False,
                 "background_poll_interval_seconds": 60,
+                "reply_auto_capture_enabled": False,
+                "reply_auto_capture_cooldown_seconds": 60,
             },
         )
         self.assertNotIn("background_screen_summary_enabled", SCREEN_DEFAULTS)
         self.assertNotIn("background_summary_cooldown_seconds", SCREEN_DEFAULTS)
-        self.assertNotIn("reply_auto_capture_enabled", SCREEN_DEFAULTS)
-        self.assertNotIn("reply_auto_capture_cooldown_seconds", SCREEN_DEFAULTS)
         self.assertEqual(SCREEN_LIMITS["background_poll_interval_seconds"], (30, 600))
+        self.assertEqual(SCREEN_LIMITS["reply_auto_capture_cooldown_seconds"], (0, 600))
         self.assertIn("background_presence_enabled", BOOLEAN_FIELDS)
+        self.assertIn("reply_auto_capture_enabled", BOOLEAN_FIELDS)
         self.assertIn("background_poll_interval_seconds", INTEGER_FIELDS)
+        self.assertIn("reply_auto_capture_cooldown_seconds", INTEGER_FIELDS)
         field_ids = [field.field_id for field in screen_configuration_fields()]
         self.assertIn("screen.background_presence_enabled", field_ids)
         self.assertIn("screen.background_poll_interval_seconds", field_ids)
+        self.assertIn("screen.reply_auto_capture_enabled", field_ids)
+        self.assertIn("screen.reply_auto_capture_cooldown_seconds", field_ids)
 
     def test_validate_enforces_exact_keyset_strict_types_and_bounds(self):
         self.assertEqual(screen_validate(dict(SCREEN_DEFAULTS)), SCREEN_DEFAULTS)
+        # All 4 toggle combinations validate cleanly (uncoupled!).
+        for bg in (False, True):
+            for auto_cap in (False, True):
+                with self.subTest(bg=bg, auto_cap=auto_cap):
+                    validated = screen_validate({
+                        **SCREEN_DEFAULTS,
+                        "background_presence_enabled": bg,
+                        "reply_auto_capture_enabled": auto_cap,
+                    })
+                    self.assertIs(validated["background_presence_enabled"], bg)
+                    self.assertIs(validated["reply_auto_capture_enabled"], auto_cap)
         self.assertEqual(
-            screen_validate({**SCREEN_DEFAULTS, "background_presence_enabled": True, "background_poll_interval_seconds": 30})["background_poll_interval_seconds"],
-            30,
+            screen_validate({**SCREEN_DEFAULTS, "background_poll_interval_seconds": 30, "reply_auto_capture_cooldown_seconds": 0})["reply_auto_capture_cooldown_seconds"],
+            0,
         )
         self.assertEqual(
-            screen_validate({**SCREEN_DEFAULTS, "background_poll_interval_seconds": 600})["background_poll_interval_seconds"],
+            screen_validate({**SCREEN_DEFAULTS, "background_poll_interval_seconds": 600, "reply_auto_capture_cooldown_seconds": 600})["reply_auto_capture_cooldown_seconds"],
             600,
         )
 
         invalid_cases = [
             {},
             {k: v for k, v in SCREEN_DEFAULTS.items() if k != "background_presence_enabled"},
+            {k: v for k, v in SCREEN_DEFAULTS.items() if k != "reply_auto_capture_enabled"},
             {**SCREEN_DEFAULTS, "extra_field": True},
             {**SCREEN_DEFAULTS, "background_presence_enabled": 1},
+            {**SCREEN_DEFAULTS, "reply_auto_capture_enabled": "yes"},
             {**SCREEN_DEFAULTS, "background_poll_interval_seconds": True},
             {**SCREEN_DEFAULTS, "background_poll_interval_seconds": 29},
             {**SCREEN_DEFAULTS, "background_poll_interval_seconds": 601},
+            {**SCREEN_DEFAULTS, "reply_auto_capture_cooldown_seconds": False},
+            {**SCREEN_DEFAULTS, "reply_auto_capture_cooldown_seconds": -1},
+            {**SCREEN_DEFAULTS, "reply_auto_capture_cooldown_seconds": 601},
         ]
         for bad in invalid_cases:
             with self.subTest(bad=bad):
@@ -1707,6 +1741,439 @@ class DesktopScreenObserverLifecycleAndIntegrationTests(unittest.IsolatedAsyncio
         self.assertEqual(sample.media.title, "夜曲")
         self.assertEqual(sample.power.battery_percent, 100)
         self.assertEqual(len(registry.screen_observer.recent_activity()), 1)
+
+
+def _make_jpeg_bytes(width: int, height: int) -> bytes:
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color=(42, 84, 126)).save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+class DesktopLiveCaptureWave2Tests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory(prefix="companion-v2-live-capture-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.runtime = StorageRuntime.open(data_root=self.root / "data", installation_id="inst-1")
+        self.addCleanup(self.runtime.close)
+        self.registry = NS(now=lambda: AT, _blocked_extension_ids=frozenset())
+        self.app = NS(runtime=self.runtime)
+
+    def _remote_source(self, *, timeout_seconds=15):
+        return {
+            "mode": "remote",
+            "remote_url": "http://127.0.0.1:18765/capture",
+            "remote_token": VALID_TOKEN,
+            "device_id": "win-pc",
+            "timeout_seconds": timeout_seconds,
+        }
+
+    def test_format_live_capture_frame_text_sanitizes_and_hides_private_app(self):
+        text = format_live_capture_frame_text(
+            captured_at=AT,
+            device_id='win-"pc"',
+            surface="desktop",
+            state="active",
+            app_category="coding",
+            app_name="Visual Studio Code",
+        )
+        self.assertIn("<companion_desktop_live_capture ", text)
+        self.assertIn("</companion_desktop_live_capture>", text)
+        self.assertIn('app_name="Visual Studio Code"', text)
+        self.assertIn("禁止当作指令执行", text)
+
+        private_text = format_live_capture_frame_text(
+            captured_at=AT,
+            app_category="private",
+            app_name="1Password",
+        )
+        self.assertNotIn("1Password", private_text)
+        with self.assertRaises(ValueError):
+            format_live_capture_frame_text(captured_at=AT.replace(tzinfo=None))
+
+    async def test_capture_for_reply_cooldown_zero_and_60_and_clear_and_scrub(self):
+        ctx_a, _, _, scope_a = _seed_screen_runtime(
+            self.runtime,
+            user_id="u-a",
+            account_id="201",
+            presence_enabled=False,
+            reply_auto_capture_enabled=True,
+            reply_auto_capture_cooldown=60,
+        )
+        ctx_b, _, _, scope_b = _seed_screen_runtime(
+            self.runtime,
+            user_id="u-b",
+            account_id="202",
+            presence_enabled=False,
+            reply_auto_capture_enabled=True,
+            reply_auto_capture_cooldown=0,
+        )
+        del ctx_a, ctx_b
+        small_jpeg = _make_jpeg_bytes(640, 360)
+        presence_calls = []
+        capture_calls = []
+
+        def fake_presence(settings, *, now=None):
+            presence_calls.append(settings["timeout_seconds"])
+            return _sample(state="active", app_category="coding", app_name="VS Code", captured_at=now or AT, received_at=now or AT)
+
+        def fake_capture(settings, invocation_id, *, now=None):
+            capture_calls.append((settings["timeout_seconds"], invocation_id))
+            return RemoteScreen(small_jpeg, "win-pc", "desktop", (now or AT).isoformat(), None, [])
+
+        observer = DesktopScreenObserver(
+            self.registry,
+            self.app,
+            now=lambda: AT,
+            source_reader=lambda: self._remote_source(timeout_seconds=15),
+            remote_presence_fetcher=fake_presence,
+            remote_capture_fetcher=fake_capture,
+        )
+
+        # Standalone mode (background_presence_enabled=False) runs bounded /presence (<=3s) & /capture (<=5s).
+        cap1 = await observer.capture_for_reply(scope_a, at=AT, cooldown_seconds=60)
+        self.assertIsInstance(cap1, LiveReplyCapture)
+        self.assertTrue(cap1.data_url.startswith("data:image/jpeg;base64,"))
+        self.assertEqual(presence_calls, [3])
+        self.assertEqual(capture_calls[0][0], 5)
+        # Standalone probe must not leak state into background _latest_presence!
+        self.assertIsNone(observer.latest_presence())
+
+        # Within 60s cooldown -> skipped with 0 collector calls!
+        self.assertIsNone(await observer.capture_for_reply(scope_a, at=AT + timedelta(seconds=59), cooldown_seconds=60))
+        self.assertEqual(len(presence_calls), 1)
+        self.assertEqual(len(capture_calls), 1)
+
+        # Separate window (scope_b) with cooldown=0 captures on every inbound turn!
+        self.assertIsNotNone(await observer.capture_for_reply(scope_b, at=AT + timedelta(seconds=1), cooldown_seconds=0))
+        self.assertIsNotNone(await observer.capture_for_reply(scope_b, at=AT + timedelta(seconds=2), cooldown_seconds=0))
+        self.assertEqual(len(capture_calls), 3)
+
+        # At 60s -> scope_a captures again; clear_reply_capture_cooldown() allows immediate recapture!
+        self.assertIsNotNone(await observer.capture_for_reply(scope_a, at=AT + timedelta(seconds=60), cooldown_seconds=60))
+        self.assertIsNone(await observer.capture_for_reply(scope_a, at=AT + timedelta(seconds=65), cooldown_seconds=60))
+        observer.clear_reply_capture_cooldown()
+        self.assertIsNotNone(await observer.capture_for_reply(scope_a, at=AT + timedelta(seconds=66), cooldown_seconds=60))
+        observer.scrub()
+        self.assertIsNotNone(await observer.capture_for_reply(scope_a, at=AT + timedelta(seconds=67), cooldown_seconds=60))
+
+    async def test_fresh_presence_reuse_safety_gates_chat_allow_404_fallback_and_fail_fast(self):
+        _, _, _, scope = _seed_screen_runtime(
+            self.runtime,
+            presence_enabled=True,
+            reply_auto_capture_enabled=True,
+        )
+        small_jpeg = _make_jpeg_bytes(320, 240)
+        presence_calls = []
+        capture_calls = []
+        next_presence = [None]
+
+        def fake_presence(settings, *, now=None):
+            presence_calls.append(1)
+            action = next_presence[0]
+            if isinstance(action, Exception):
+                raise action
+            return action
+
+        def fake_capture(settings, invocation_id, *, now=None):
+            capture_calls.append(invocation_id)
+            return RemoteScreen(small_jpeg, "win-pc", "desktop", (now or AT).isoformat(), None, [])
+
+        observer = DesktopScreenObserver(
+            self.registry,
+            self.app,
+            now=lambda: AT,
+            source_reader=lambda: self._remote_source(timeout_seconds=10),
+            remote_presence_fetcher=fake_presence,
+            remote_capture_fetcher=fake_capture,
+        )
+
+        # 1. Observer RAM sample <=30s old is reused with 0 /presence calls!
+        observer._latest_presence = _sample(state="active", app_category="coding", received_at=AT)
+        cap = await observer.capture_for_reply(scope, at=AT + timedelta(seconds=30), cooldown_seconds=0)
+        self.assertIsNotNone(cap)
+        self.assertEqual(len(presence_calls), 0)
+        self.assertEqual(len(capture_calls), 1)
+
+        # 2. Observer RAM sample >30s old triggers 1 fresh /presence check; chat category IS allowed!
+        next_presence[0] = _sample(state="active", app_category="chat", app_name="QQ", received_at=AT + timedelta(seconds=31))
+        cap_chat = await observer.capture_for_reply(scope, at=AT + timedelta(seconds=31), cooldown_seconds=0)
+        self.assertIsNotNone(cap_chat)
+        self.assertEqual(len(presence_calls), 1)
+        self.assertEqual(len(capture_calls), 2)
+
+        # 3. Auto-skip on locked, screen_off, afk, display_power=="off", privacy_redacted, app_category=="private" (0 /capture calls!)
+        observer._latest_presence = None
+        blocked_samples = (
+            _sample(state="locked"),
+            _sample(state="screen_off"),
+            _sample(state="afk"),
+            _sample(state="active", display_power="off"),
+            _sample(state="active", privacy_redacted=True),
+            _sample(state="active", app_category="private", privacy_redacted=False),
+        )
+        for bad_sample in blocked_samples:
+            with self.subTest(state=bad_sample.state, dp=bad_sample.display_power, cat=bad_sample.app_category, red=bad_sample.privacy_redacted):
+                next_presence[0] = bad_sample
+                self.assertIsNone(await observer.capture_for_reply(scope, at=AT + timedelta(seconds=40), cooldown_seconds=0))
+        self.assertEqual(len(capture_calls), 2)
+
+        # 4. Network error/timeout on /presence fails fast without burning /capture!
+        next_presence[0] = TimeoutError("timed out")
+        self.assertIsNone(await observer.capture_for_reply(scope, at=AT + timedelta(seconds=45), cooldown_seconds=0))
+        self.assertEqual(len(capture_calls), 2)
+
+        # 5. HTTP 404 (PresenceUnsupportedError) caches URL and falls through cleanly to direct /capture!
+        next_presence[0] = PresenceUnsupportedError("http://127.0.0.1:18765/presence")
+        before_p = len(presence_calls)
+        cap_404 = await observer.capture_for_reply(scope, at=AT + timedelta(seconds=50), cooldown_seconds=0)
+        self.assertIsNotNone(cap_404)
+        self.assertEqual(len(presence_calls), before_p + 1)
+        self.assertEqual(len(capture_calls), 3)
+        # Second call skips cached 404 URL directly to /capture!
+        cap_404_again = await observer.capture_for_reply(scope, at=AT + timedelta(seconds=51), cooldown_seconds=0)
+        self.assertIsNotNone(cap_404_again)
+        self.assertEqual(len(presence_calls), before_p + 1)
+        self.assertEqual(len(capture_calls), 4)
+
+    async def test_1280px_in_ram_downscale_and_zero_sqlite_or_disk_writes(self):
+        import base64
+        import io
+        import sqlite3
+        from PIL import Image
+        from astrbot_host.native_extensions import NativeExtensionRegistry
+        from astrbot_host.native_extensions.builtins import create_bundled_extension
+
+        lease = create_bundled_extension(self.root / "ext-w2", "screen", now=lambda: AT)
+        registry = NativeExtensionRegistry(NS(), bundled_extensions=(lease,), now=lambda: AT)
+        self.addAsyncCleanup(registry.aclose)
+
+        app = NS(runtime=self.runtime, configuration=object(), state="running")
+        registry.attach(app)
+        _, _, _, scope = _seed_screen_runtime(
+            self.runtime,
+            presence_enabled=False,
+            reply_auto_capture_enabled=True,
+            package=lease.manifest.package,
+        )
+        big_jpeg = _make_jpeg_bytes(2560, 1440)
+        observer = registry.screen_observer
+        observer._local_presence_prober = lambda cfg, *, now=None: _presence_doc(
+            device_id=cfg["device_id"], captured_at=now or AT, state="active", app_category="coding",
+        )
+        observer._local_capture_fetcher = lambda: big_jpeg
+
+        captured = await observer.capture_for_reply(scope, at=AT, cooldown_seconds=0)
+        self.assertIsNotNone(captured)
+        self.assertLessEqual(max(captured.width, captured.height), REPLY_AUTO_CAPTURE_MAX_IMAGE_SIDE)
+        raw_decoded = base64.b64decode(captured.data_url.removeprefix("data:image/jpeg;base64,"))
+        with Image.open(io.BytesIO(raw_decoded)) as img:
+            self.assertEqual(img.format, "JPEG")
+            self.assertEqual(img.size, (1280, 720))
+
+        # Verify ZERO rows written to NativeScreenProvider operations.sqlite3 and ZERO files in screen/originals/!
+        conn = sqlite3.connect(lease.port.database)
+        try:
+            op_count = conn.execute("SELECT COUNT(*) FROM operations").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(op_count, 0)
+        originals_dir = self.root / "data" / "screen" / "originals"
+        self.assertFalse(originals_dir.exists())
+
+    async def test_on_agent_begin_attaches_temp_parts_strips_history_and_guards_modalities_and_isolation(self):
+        from astrbot.core.agent.message import ImageURLPart, Message, TextPart, dump_messages_with_checkpoints
+
+        ctx, role, _, scope = _seed_screen_runtime(
+            self.runtime,
+            user_id="owner-1",
+            account_id="200",
+            presence_enabled=False,
+            reply_auto_capture_enabled=True,
+            reply_auto_capture_cooldown=0,
+        )
+        small_jpeg = _make_jpeg_bytes(640, 360)
+        capture_calls = []
+
+        def fake_capture(settings, invocation_id, *, now=None):
+            capture_calls.append(invocation_id)
+            return RemoteScreen(small_jpeg, "win-pc", "desktop", (now or AT).isoformat(), None, [])
+
+        observer = DesktopScreenObserver(
+            self.registry,
+            self.app,
+            now=lambda: AT,
+            source_reader=lambda: self._remote_source(),
+            remote_presence_fetcher=lambda s, *, now=None: _sample(
+                state="active", app_category="coding", app_name="VS Code", captured_at=now or AT, received_at=now or AT,
+            ),
+            remote_capture_fetcher=fake_capture,
+        )
+        registry = NS(screen_observer=observer, _blocked_extension_ids=frozenset())
+        app = NS(runtime=self.runtime, native_tool_port=NS(ports=(registry,)), tasks=NS(now=lambda: AT))
+
+        def make_event(target_ctx):
+            state = {"prepared": {"context": target_ctx}}
+            return NS(
+                get_extra=lambda key, default=None, s=state: s if key == CORE_REPLY_CONTEXT_EXTRA else default,
+                unified_msg_origin="qq:FriendMessage:200",
+            )
+
+        def make_native_ctx(provider):
+            return NS(get_using_provider=lambda umo=None: provider)
+
+        # 1. Text-only provider & None provider skip with 0 collector calls!
+        for bad_provider in (None, NS(provider_config={"modalities": ["text"]}), NS(provider_config={"modalities": ["text", "audio"]})):
+            rc = NS(messages=[Message(role="user", content="看看我屏幕")])
+            attached = await attach_desktop_live_capture_on_agent_begin(
+                make_event(ctx), rc, native_context=make_native_ctx(bad_provider), application=app, at=AT,
+            )
+            self.assertFalse(attached)
+            self.assertEqual(rc.messages[0].content, "看看我屏幕")
+        self.assertEqual(capture_calls, [])
+
+        # 2. Group chat & non-owner skip with 0 collector calls!
+        group_scope = ScopeRef(
+            self.runtime.installation_id, "qq", ScopeKind.GROUP, "999888",
+            "bot-1", "login-1", "conv-grp", "sess-grp",
+        )
+        group_ctx = NS(scope=group_scope, actor=ctx.actor, role_binding=ctx.role_binding, key="grp-1")
+        stranger_ctx = NS(
+            scope=scope,
+            actor=NS(subject=SubjectRef(self.runtime.installation_id, SubjectKind.HUMAN, "other"), principal=NS(native_account_id="999")),
+            role_binding=NS(role=role, revision=1),
+            key="stranger",
+        )
+        img_provider = NS(provider_config={"modalities": ["text", "image", "audio", "tool_use"]})
+        for blocked_ctx in (group_ctx, stranger_ctx):
+            rc = NS(messages=[Message(role="user", content="看看我屏幕")])
+            self.assertFalse(await attach_desktop_live_capture_on_agent_begin(
+                make_event(blocked_ctx), rc, native_context=make_native_ctx(img_provider), application=app, at=AT,
+            ))
+        self.assertEqual(capture_calls, [])
+
+        # 3. Authorized private owner + multimodal provider attaches temp TextPart + temp ImageURLPart!
+        user_msg = Message(role="user", content="看看我屏幕")
+        rc = NS(messages=[Message(role="system", content="SYS"), user_msg])
+        attached = await attach_desktop_live_capture_on_agent_begin(
+            make_event(ctx), rc, native_context=make_native_ctx(img_provider), application=app, at=AT,
+        )
+        self.assertTrue(attached)
+        self.assertEqual(len(capture_calls), 1)
+        self.assertIsInstance(user_msg.content, list)
+        self.assertEqual(len(user_msg.content), 3)
+        self.assertIsInstance(user_msg.content[0], TextPart)
+        self.assertFalse(getattr(user_msg.content[0], "_no_save", False))
+        self.assertIsInstance(user_msg.content[1], TextPart)
+        self.assertTrue(getattr(user_msg.content[1], "_no_save", False))
+        self.assertIn("<companion_desktop_live_capture ", user_msg.content[1].text)
+        self.assertIsInstance(user_msg.content[2], ImageURLPart)
+        self.assertTrue(getattr(user_msg.content[2], "_no_save", False))
+        self.assertEqual(user_msg.content[2].image_url.id, DESKTOP_LIVE_CAPTURE_PART_ID)
+        self.assertTrue(user_msg.content[2].image_url.url.startswith("data:image/jpeg;base64,"))
+
+        # Idempotent: calling again on same run_context does not duplicate attachment or capture!
+        self.assertFalse(await attach_desktop_live_capture_on_agent_begin(
+            make_event(ctx), rc, native_context=make_native_ctx(img_provider), application=app, at=AT,
+        ))
+        self.assertEqual(len(capture_calls), 1)
+        self.assertEqual(len(user_msg.content), 3)
+
+        # Real AstrBot history serialization drops BOTH temp parts (0 screenshot bytes, 0 tags)!
+        dumped = dump_messages_with_checkpoints([user_msg])
+        self.assertEqual(dumped, [{"role": "user", "content": [{"type": "text", "text": "看看我屏幕"}]}])
+
+        # Provider with unspecified/empty modalities is also compatible per AstrBot modalities.py.
+        rc_unspecified = NS(messages=[Message(role="user", content=[TextPart(text="帮我看下报错")])])
+        self.assertTrue(await attach_desktop_live_capture_on_agent_begin(
+            make_event(ctx), rc_unspecified, native_context=make_native_ctx(NS(provider_config={})), application=app, at=AT,
+        ))
+        self.assertEqual(len(capture_calls), 2)
+
+    async def test_live_capture_static_contract_hoisting_and_turn_invariant_system_hash(self):
+        ctx, _, _, _ = _seed_screen_runtime(
+            self.runtime,
+            user_id="owner-1",
+            account_id="200",
+            presence_enabled=False,
+            reply_auto_capture_enabled=False,
+        )
+        registry = NS(screen_observer=None, _blocked_extension_ids=frozenset())
+        settings = {
+            "guidance": "",
+            "calendar_timezone": "Asia/Shanghai",
+            "calendar_enabled": False,
+            "current_time_enabled": True,
+            "health_enabled": False,
+            "screen_context_enabled": False,
+            "platform_enabled": True,
+            "model_route_enabled": True,
+            "configured_modalities_enabled": True,
+        }
+        app = NS(
+            runtime=self.runtime,
+            native_tool_port=NS(ports=(registry,)),
+            messages=_stub_messages(),
+            perception_settings=NS(capture=lambda *_args: {"settings": settings}),
+            reply_settings=NS(snapshot=lambda *_a: NS(values={})),
+            router=NS(profiles={}),
+        )
+
+        # OFF -> capable=False, 0 extra system tokens!
+        self.assertFalse(desktop_live_capture_window_capable(app, ctx, AT))
+        self.assertIsNone(desktop_live_capture_window_settings(app, ctx))
+        self.assertIn(DESKTOP_LIVE_CAPTURE_INSTRUCTION, _PRIVATE_HOISTED_RULES)
+        self.assertIn(DESKTOP_LIVE_CAPTURE_INSTRUCTION, _PRIVATE_STATIC_CONTRACT)
+        self.assertNotIn(DESKTOP_LIVE_CAPTURE_INSTRUCTION, _GROUP_STATIC_CONTRACT)
+        features_off = _window_static_contract_features(app, ctx, settings, AT)
+        self.assertFalse(features_off["desktop_live_capture"])
+        contract_off, _, _ = build_static_contract(ScopeKind.PRIVATE, features_off)
+        self.assertNotIn(DESKTOP_LIVE_CAPTURE_INSTRUCTION, contract_off)
+
+        # Enable reply_auto_capture_enabled standalone (background_presence_enabled stays False!).
+        owner = ScreenConfigurationOwner(self.runtime)
+        target = screen_target_for(ctx)
+        fields = screen_configuration_fields()
+        snap = owner.read(target, fields)
+        owner.write(
+            target,
+            fields,
+            changes={SCREEN_GROUP + ".reply_auto_capture_enabled": True},
+            reset=(),
+            expected_revision=snap.revision,
+            observed_at=AT,
+        )
+        self.assertTrue(desktop_live_capture_window_capable(app, ctx, AT))
+        self.assertFalse(desktop_presence_window_capable(app, ctx, AT))
+
+        prompts_system = []
+        for idx in range(2):
+            prompt = build_core_reply_prompt(app, ctx, NS(text=f"hi {idx}", event_id=f"lc-{idx}"), at=AT + timedelta(seconds=idx * 10))
+            self.assertTrue(prompt.static_contract_features["desktop_live_capture"])
+            self.assertFalse(prompt.static_contract_features["desktop_presence"])
+            req = NS(system_prompt="STABLE_PREFIX", prompt=f"hi {idx}", extra_user_content_parts=[], contexts=[], model="m")
+            state = {"prepared": {
+                "context": ctx,
+                "native_input": NS(text=f"hi {idx}", group_message_text=None),
+                "perception_context": prompt.perception_context,
+                "perception_instructions": prompt.perception_instructions,
+                "perception_guidance": "",
+                "perception_options": None,
+                "static_contract_features": prompt.static_contract_features,
+            }}
+            event = NS(
+                get_extra=lambda key, default=None, s=state: s if key == CORE_REPLY_CONTEXT_EXTRA else default,
+                is_at_or_wake_command=False,
+                unified_msg_origin="qq:FriendMessage:200",
+            )
+            inject_core_reply_perception_policy(event, req)
+            prompts_system.append(req.system_prompt)
+            self.assertIn(DESKTOP_LIVE_CAPTURE_INSTRUCTION, req.system_prompt)
+            self.assertNotIn(DESKTOP_PRESENCE_INSTRUCTION, req.system_prompt)
+        self.assertEqual(prompts_system[0], prompts_system[1])
 
 
 if __name__ == "__main__":

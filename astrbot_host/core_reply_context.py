@@ -49,6 +49,7 @@ from companion_v2.system_prompts.catalog import (
 from companion_v2.system_prompts.context import SystemPromptContext
 from .core_reply_health import health_perception_snapshot, reality_mobile_window_capable
 from .core_reply_mobile import (
+    desktop_live_capture_window_capable,
     desktop_presence_snapshot,
     desktop_presence_window_capable,
     device_scene_snapshot,
@@ -253,6 +254,7 @@ def _window_static_contract_features(application, context, settings, at) -> dict
         features["location"] = mobile_capable
         features["device"] = mobile_capable
         features["desktop_presence"] = desktop_presence_window_capable(application, context, at)
+        features["desktop_live_capture"] = desktop_live_capture_window_capable(application, context, at)
 
         memory_owner = getattr(application, "memory", None)
         legacy_owner = getattr(getattr(memory_owner, "query", None), "legacy", None)

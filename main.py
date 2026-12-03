@@ -2439,6 +2439,24 @@ class PrivateCompanionV2StagingPlugin(Star):
                            type(error).__name__)
             return {}
 
+    @filter.on_agent_begin(priority=250000)
+    async def attach_companion_desktop_live_capture(self, event: AstrMessageEvent, run_context):
+        from .astrbot_host.core_reply_perception import attach_desktop_live_capture_on_agent_begin
+
+        application = getattr(getattr(self.staging, "session", None), "application", None)
+        if application is None:
+            return
+        try:
+            await attach_desktop_live_capture_on_agent_begin(
+                event,
+                run_context,
+                native_context=getattr(self.staging, "context", None),
+                application=application,
+                at=self.staging.now(),
+            )
+        except Exception as error:
+            logger.warning("[CompanionV2] 入站实时桌面附屏跳过 error_type=%s", type(error).__name__)
+
     @filter.on_agent_begin(priority=-1000000)
     async def observe_companion_core_agent_begin(self, event: AstrMessageEvent, run_context):
         agent_presence_begin(event)

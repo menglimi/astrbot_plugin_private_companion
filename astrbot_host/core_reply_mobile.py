@@ -159,8 +159,12 @@ def _screen_observer(application):
     return getattr(application, "screen_observer", None)
 
 
-def _desktop_presence_window_settings(application, context):
-    """Verify private-owner scope, active Screen role/consent, and background_presence_enabled."""
+def screen_observer_for(application):
+    return _screen_observer(application)
+
+
+def _authorized_screen_window_settings(application, context):
+    """Verify private-owner scope and active Screen role/consent; return Screen settings or None."""
     scope = getattr(context, "scope", None)
     if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
         return None
@@ -193,13 +197,40 @@ def _desktop_presence_window_settings(application, context):
     snapshot = ScreenConfigurationOwner(runtime).read(
         screen_target_for(context), screen_configuration_fields(),
     )
-    values = validate_screen_snapshot({
+    return validate_screen_snapshot({
         key.removeprefix(SCREEN_GROUP + "."): item.value
         for key, item in snapshot.fields.items()
     })
-    if values.get("background_presence_enabled") is not True:
+
+
+def _desktop_presence_window_settings(application, context):
+    """Verify private-owner scope, active Screen role/consent, and background_presence_enabled."""
+    values = _authorized_screen_window_settings(application, context)
+    if values is None or values.get("background_presence_enabled") is not True:
         return None
     return values
+
+
+def desktop_live_capture_window_settings(application, context):
+    """Verify private-owner scope, active Screen role/consent, and reply_auto_capture_enabled."""
+    values = _authorized_screen_window_settings(application, context)
+    if values is None or values.get("reply_auto_capture_enabled") is not True:
+        return None
+    return values
+
+
+def desktop_live_capture_window_capable(application, context, at=None) -> bool:
+    """Return True when this private owner window opts into inbound live desktop screenshots.
+
+    Strictly turn-invariant: depends ONLY on private-owner scope, active
+    ``companion.screen.native`` role/consent, and window ``screen.reply_auto_capture_enabled``,
+    never inspecting live RAM presence, cooldowns, or collector availability.
+    """
+    del at
+    try:
+        return desktop_live_capture_window_settings(application, context) is not None
+    except Exception:
+        return False
 
 
 def desktop_presence_window_capable(application, context, at) -> bool:
@@ -246,10 +277,13 @@ def desktop_presence_snapshot(application, context, at):
 
 
 __all__ = [
+    "desktop_live_capture_window_capable",
+    "desktop_live_capture_window_settings",
     "desktop_presence_snapshot",
     "desktop_presence_window_capable",
     "device_scene_snapshot",
     "location_scene_snapshot",
     "phone_scene_snapshot",
+    "screen_observer_for",
     "screen_scene_snapshot",
 ]

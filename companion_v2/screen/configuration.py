@@ -23,14 +23,22 @@ DEFAULTS = {
     # 0-token background desktop active/AFK presence polling (RAM-only, private owner only).
     "background_presence_enabled": False,
     "background_poll_interval_seconds": 60,
+    # Opt-in inbound-message ephemeral live desktop screenshot attachment (0 secondary VLM, RAM-only).
+    "reply_auto_capture_enabled": False,
+    "reply_auto_capture_cooldown_seconds": 60,
 }
 LIMITS = {
     "journal_material_max_chars": (200, 1600),
     "background_poll_interval_seconds": (30, 600),
+    "reply_auto_capture_cooldown_seconds": (0, 600),
 }
 INTERPRETATION_FIELDS = ("interpretation_enabled", "journal_material_enabled")
-BOOLEAN_FIELDS = (*INTERPRETATION_FIELDS, "background_presence_enabled")
-INTEGER_FIELDS = ("journal_material_max_chars", "background_poll_interval_seconds")
+BOOLEAN_FIELDS = (*INTERPRETATION_FIELDS, "background_presence_enabled", "reply_auto_capture_enabled")
+INTEGER_FIELDS = (
+    "journal_material_max_chars",
+    "background_poll_interval_seconds",
+    "reply_auto_capture_cooldown_seconds",
+)
 
 
 def target_for(context):

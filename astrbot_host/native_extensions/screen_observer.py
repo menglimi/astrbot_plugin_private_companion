@@ -11,17 +11,20 @@ Zero disk/DB/JPEG writes, zero VLM calls, zero PROACTIVE anchors.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
+import io
 import json
 import logging
 from pathlib import Path
 import threading
 from urllib import error as url_error, parse, request as url_request
+from uuid import uuid4
 
 from companion_v2.capabilities.models import CapabilityDesiredState
 from companion_v2.capabilities.privacy import is_core
@@ -39,6 +42,10 @@ from companion_v2.conversation.desktop_presence import (
     MAX_IDLE_SECONDS,
     MAX_RECENT_ACTIVITY_ENTRIES,
     MAX_TELEMETRY_TEXT_CHARS,
+    REPLY_AUTO_CAPTURE_JPEG_QUALITY,
+    REPLY_AUTO_CAPTURE_MAX_IMAGE_SIDE,
+    REPLY_AUTO_CAPTURE_MAX_TIMEOUT_SECONDS,
+    REPLY_AUTO_CAPTURE_PRESENCE_FRESH_SECONDS,
     presence_staleness_thresholds,
     sanitize_telemetry_text,
 )
@@ -55,7 +62,13 @@ from companion_v2.screen.configuration import (
 from companion_v2.screen.models import SCREEN_EXTENSION, SCREEN_PROCESS, SCREEN_READ
 from companion_v2.storage.codec import scope_values
 
-from .screen_source import unique_json, validate as validate_screen_source
+from .screen_provider import capture_local_screen
+from .screen_source import (
+    MAX_BYTES as MAX_SCREEN_BYTES,
+    capture_remote,
+    unique_json,
+    validate as validate_screen_source,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -82,6 +95,8 @@ MEDIA_KEYS = frozenset(("status", "title", "artist", "source_app"))
 POWER_KEYS = frozenset(("has_battery", "on_ac", "battery_percent", "charging", "battery_saver"))
 _MIN_POLL_SECONDS, _MAX_POLL_SECONDS = SCREEN_LIMITS["background_poll_interval_seconds"]
 _COLLAPSED_ACTIVITY_STATES = frozenset(("locked", "screen_off", "afk", "unknown"))
+_LIVE_CAPTURE_SKIP_STATES = frozenset(("locked", "screen_off", "afk"))
+_LIVE_CAPTURE_PRESENCE_MAX_TIMEOUT = 3
 
 
 class PresenceUnsupportedError(Exception):
@@ -99,6 +114,68 @@ class _EligibleWindow:
     role: SubjectRef
     scope: ScopeRef
     poll_interval_seconds: int
+
+
+@dataclass(frozen=True)
+class LiveReplyCapture:
+    """One ephemeral in-RAM desktop JPEG prepared for a single foreground reply."""
+
+    data_url: str
+    captured_at: datetime
+    device_id: str
+    surface: str
+    width: int | None = None
+    height: int | None = None
+    byte_size: int = 0
+    presence: DesktopPresenceSample | None = None
+
+
+def _presence_blocks_live_capture(sample: DesktopPresenceSample) -> bool:
+    """Auto-skip live screenshots on locked/screen_off/afk/off/private (never chat)."""
+    return (
+        sample.state in _LIVE_CAPTURE_SKIP_STATES
+        or sample.display_power == "off"
+        or sample.privacy_redacted is True
+        or sample.app_category == "private"
+    )
+
+
+def _downscale_jpeg_bytes(
+    raw_bytes: bytes,
+    *,
+    max_side: int = REPLY_AUTO_CAPTURE_MAX_IMAGE_SIDE,
+    quality: int = REPLY_AUTO_CAPTURE_JPEG_QUALITY,
+) -> tuple[bytes, int | None, int | None]:
+    """In-RAM Pillow thumbnail downscale to max_side JPEG; graceful fallback if Pillow absent."""
+    if type(raw_bytes) is not bytes or not 0 < len(raw_bytes) <= MAX_SCREEN_BYTES:
+        raise ValueError("reply auto-capture image bytes are invalid")
+    try:
+        from PIL import Image
+    except ImportError:
+        return raw_bytes, None, None
+    with Image.open(io.BytesIO(raw_bytes)) as image:
+        orig_w, orig_h = image.size
+        if orig_w < 1 or orig_h < 1:
+            raise ValueError("reply auto-capture image dimensions are invalid")
+        if image.format == "JPEG" and max(orig_w, orig_h) <= max_side:
+            return raw_bytes, orig_w, orig_h
+        rgb = image.convert("RGB")
+        rgb.thumbnail((max_side, max_side))
+        out = io.BytesIO()
+        rgb.save(out, format="JPEG", quality=quality, optimize=True)
+        final = out.getvalue()
+        if not 0 < len(final) <= MAX_SCREEN_BYTES:
+            raise ValueError("reply auto-capture downscaled image size is invalid")
+        return final, rgb.size[0], rgb.size[1]
+
+
+def _scope_cooldown_key(scope: object) -> str:
+    if isinstance(scope, str) and scope.strip():
+        return scope.strip()
+    key = getattr(scope, "key", None)
+    if isinstance(key, str) and key.strip():
+        return key.strip()
+    return str(id(scope))
 
 
 def presence_url_for(remote_url: str) -> str:
@@ -413,6 +490,8 @@ class DesktopScreenObserver:
         source_reader=None,
         remote_presence_fetcher=None,
         local_presence_prober=None,
+        remote_capture_fetcher=None,
+        local_capture_fetcher=None,
     ) -> None:
         self.registry = registry
         self.application = application
@@ -421,10 +500,14 @@ class DesktopScreenObserver:
         self._source_reader = source_reader
         self._remote_presence_fetcher = remote_presence_fetcher or fetch_remote_presence
         self._local_presence_prober = local_presence_prober
+        self._remote_capture_fetcher = remote_capture_fetcher or capture_remote
+        self._local_capture_fetcher = local_capture_fetcher or capture_local_screen
 
         self._lock = threading.RLock()
         self._latest_presence: DesktopPresenceSample | None = None
         self._recent_activity: deque[DesktopActivityEntry] = deque(maxlen=MAX_RECENT_ACTIVITY_ENTRIES)
+        self._last_reply_capture_at: dict[str, datetime] = {}
+        self._reply_capture_inflight: set[str] = set()
         self._source_fp: str | None = None
         self._unsupported_remote_urls: set[str] = set()
         self._last_error_key: str | None = None
@@ -476,12 +559,21 @@ class DesktopScreenObserver:
             ended_at=sample_at,
         ))
 
+    def clear_reply_capture_cooldown(self, scope_key: str | None = None) -> None:
+        """Clear per-window RAM cooldown timestamps for inbound live capture."""
+        with self._lock:
+            if scope_key is None:
+                self._last_reply_capture_at.clear()
+            else:
+                self._last_reply_capture_at.pop(scope_key, None)
+
     def scrub(self, *, clear_unsupported: bool = False) -> None:
         """Immediately erase all in-memory presence state and fence in-flight probes."""
         with self._lock:
             self._generation += 1
             self._latest_presence = None
             self._recent_activity.clear()
+            self._last_reply_capture_at.clear()
             self._last_error_key = None
             if clear_unsupported:
                 self._unsupported_remote_urls.clear()
@@ -665,6 +757,7 @@ class DesktopScreenObserver:
                 self._generation += 1
                 self._latest_presence = None
                 self._recent_activity.clear()
+                self._last_reply_capture_at.clear()
                 self._last_error_key = None
                 self._unsupported_remote_urls.clear()
             self._source_fp = fingerprint
@@ -763,6 +856,180 @@ class DesktopScreenObserver:
                 self._last_error_key = None
             return sample
 
+    async def _fresh_presence_for_reply(
+        self,
+        settings: Mapping[str, object],
+        current: datetime,
+    ) -> tuple[bool, DesktopPresenceSample | None]:
+        """Obtain fresh (<=30s) /presence before live capture; fail fast on network errors, 404 falls through."""
+        with self._lock:
+            cached = self._latest_presence
+        if cached is not None:
+            age = (current - cached.received_at.astimezone(timezone.utc)).total_seconds()
+            if 0 <= age <= REPLY_AUTO_CAPTURE_PRESENCE_FRESH_SECONDS:
+                if _presence_blocks_live_capture(cached):
+                    return False, cached
+                return True, cached
+
+        presence_timeout = max(1, min(int(settings["timeout_seconds"]), _LIVE_CAPTURE_PRESENCE_MAX_TIMEOUT))
+        mode = settings["mode"]
+        sample: DesktopPresenceSample | None = None
+        if mode == "remote":
+            target_url = presence_url_for(settings["remote_url"])
+            with self._lock:
+                if target_url in self._unsupported_remote_urls:
+                    return True, None
+            probe_settings = {**settings, "timeout_seconds": presence_timeout}
+            try:
+                sample = await asyncio.wait_for(
+                    asyncio.to_thread(self._remote_presence_fetcher, probe_settings, now=current),
+                    timeout=float(presence_timeout),
+                )
+            except PresenceUnsupportedError:
+                with self._lock:
+                    first_seen = target_url not in self._unsupported_remote_urls
+                    self._unsupported_remote_urls.add(target_url)
+                if first_seen:
+                    logger.info(
+                        "[CompanionV2][screen_observer] 远程采集端不支持 /presence（404），入站附屏降级直采 url=%s",
+                        target_url,
+                    )
+                return True, None
+            except Exception as exc:
+                self._log_error_once(
+                    f"reply-presence:{type(exc).__name__}",
+                    f"入站附屏前 /presence 快速探测失败，跳过本轮附屏 error_type={type(exc).__name__}",
+                )
+                return False, None
+        elif mode == "local":
+            try:
+                sample = await asyncio.wait_for(
+                    asyncio.to_thread(self._probe_local, settings, current),
+                    timeout=float(presence_timeout),
+                )
+            except Exception as exc:
+                self._log_error_once(
+                    f"reply-local-presence:{type(exc).__name__}",
+                    f"本地入站附屏前在场探测失败，跳过本轮附屏 error_type={type(exc).__name__}",
+                )
+                return False, None
+            if sample is None:
+                return True, None
+        else:
+            return False, None
+
+        if sample is not None and _presence_blocks_live_capture(sample):
+            return False, sample
+        return True, sample
+
+    async def capture_for_reply(
+        self,
+        scope,
+        *,
+        at: datetime | None = None,
+        cooldown_seconds: int = 60,
+        now: datetime | None = None,
+    ) -> LiveReplyCapture | None:
+        """Capture one ephemeral, in-RAM JPEG for an authorized inbound private reply.
+
+        Zero disk/DB/operations.sqlite3/screen_originals writes and zero secondary VLM calls.
+        """
+        if self._closed:
+            return None
+        raw_now = at if isinstance(at, datetime) else (now if isinstance(now, datetime) else self.now())
+        current = (raw_now.replace(tzinfo=timezone.utc) if raw_now.tzinfo is None else raw_now.astimezone(timezone.utc))
+        scope_key = _scope_cooldown_key(scope)
+        effective_cooldown = max(0, int(cooldown_seconds))
+
+        with self._lock:
+            if self._closed or scope_key in self._reply_capture_inflight:
+                return None
+            if effective_cooldown > 0:
+                last_at = self._last_reply_capture_at.get(scope_key)
+                if last_at is not None and 0 <= (current - last_at).total_seconds() < effective_cooldown:
+                    return None
+            self._reply_capture_inflight.add(scope_key)
+
+        try:
+            if self.runtime is not None and not await asyncio.to_thread(self._screen_installation_active):
+                return None
+            try:
+                settings = await asyncio.to_thread(self._read_source)
+            except Exception as exc:
+                self._log_error_once(
+                    f"reply-source:{type(exc).__name__}",
+                    f"读取入站附屏来源配置失败 error_type={type(exc).__name__}",
+                )
+                return None
+            if settings is None:
+                return None
+
+            with self._lock:
+                if self._closed:
+                    return None
+                generation = self._generation
+
+            proceed, presence = await self._fresh_presence_for_reply(settings, current)
+            if not proceed:
+                return None
+
+            capture_timeout = max(1, min(int(settings["timeout_seconds"]), REPLY_AUTO_CAPTURE_MAX_TIMEOUT_SECONDS))
+            mode = settings["mode"]
+            raw_bytes: bytes | None = None
+            try:
+                if mode == "remote":
+                    capture_settings = {**settings, "timeout_seconds": capture_timeout}
+                    invocation_id = "reply-auto-" + uuid4().hex
+                    remote = await asyncio.wait_for(
+                        asyncio.to_thread(self._remote_capture_fetcher, capture_settings, invocation_id, now=current),
+                        timeout=float(capture_timeout),
+                    )
+                    raw_bytes = remote.content if hasattr(remote, "content") else remote
+                    device_id = str(getattr(remote, "device_id", "") or settings.get("device_id") or "").strip() or "remote-desktop"
+                    surface = str(getattr(remote, "surface", "") or "desktop").strip() or "desktop"
+                    raw_cap = getattr(remote, "captured_at", None)
+                    captured_at = datetime.fromisoformat(raw_cap).astimezone(timezone.utc) if isinstance(raw_cap, str) else current
+                elif mode == "local":
+                    raw_bytes = await asyncio.wait_for(
+                        asyncio.to_thread(self._local_capture_fetcher),
+                        timeout=float(capture_timeout),
+                    )
+                    device_id = str(settings.get("device_id") or "").strip() or "local-desktop"
+                    surface = "desktop"
+                    captured_at = current
+                else:
+                    return None
+
+                jpeg_bytes, width, height = await asyncio.to_thread(_downscale_jpeg_bytes, raw_bytes)
+            except Exception as exc:
+                self._log_error_once(
+                    f"reply-capture:{type(exc).__name__}",
+                    f"入站实时截屏失败，本轮降级为纯文本回复 error_type={type(exc).__name__}",
+                )
+                return None
+            finally:
+                raw_bytes = None
+
+            data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
+            byte_size = len(jpeg_bytes)
+            with self._lock:
+                if self._closed or self._generation != generation:
+                    return None
+                self._last_reply_capture_at[scope_key] = current
+            return LiveReplyCapture(
+                data_url=data_url,
+                captured_at=captured_at,
+                device_id=device_id,
+                surface=surface,
+                width=width,
+                height=height,
+                byte_size=byte_size,
+                presence=presence,
+            )
+        finally:
+            with self._lock:
+                self._reply_capture_inflight.discard(scope_key)
+
     async def _run_loop(self) -> None:
         while not self._closed:
             wake = self._wake
@@ -799,6 +1066,7 @@ class DesktopScreenObserver:
 
 __all__ = [
     "DesktopScreenObserver",
+    "LiveReplyCapture",
     "MAX_PRESENCE_RESPONSE",
     "MEDIA_KEYS",
     "POWER_KEYS",

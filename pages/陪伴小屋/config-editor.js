@@ -557,20 +557,24 @@ window.CompanionConfigEditors = (() => {
               "member_relay_max_text_chars", "member_relay_allowed_senders"],
     },
     screen: {
-      title: "屏幕解读、后台在场与日记素材",
-      note: "决定截到的画面能否被解读、是否开启低开销电脑在场感知，以及能否作为日记素材；各项默认关闭。",
+      title: "屏幕解读、桌面在场、入站看屏与日记素材",
+      note: "决定截到的画面能否被解读、是否开启低开销桌面在场感知、是否在私聊入站回复时自动附带临时实时截屏，以及能否作为日记素材；各项默认关闭。",
       labels: {
         interpretation_enabled: "解读屏幕画面",
         journal_material_enabled: "允许作为日记素材",
         journal_material_max_chars: "单条素材最长字数",
         background_presence_enabled: "后台电脑在场感知",
         background_poll_interval_seconds: "在场状态轮询间隔（秒）",
+        reply_auto_capture_enabled: "入站回复自动附带实时截屏",
+        reply_auto_capture_cooldown_seconds: "入站截屏最小冷却时长（秒）",
       },
       helps: {
         interpretation_enabled: "关闭时截图仍会保存，但不做模型解读。",
         journal_material_enabled: "仍受日记本身的授权约束；关闭时不会绕过日记权限。",
         background_presence_enabled: "仅轮询电脑活跃、观影、空闲、挂机、锁屏与熄屏状态及脱敏应用、媒体、电源与近期活动轨迹（不传截图、零视觉模型消耗），仅存内存并在私聊回复时参考。",
         background_poll_interval_seconds: "轮询采集端在场状态的间隔，范围 30 至 600 秒；仅在开启后台电脑在场感知后生效。",
+        reply_auto_capture_enabled: "本人私聊发来消息时，直接抓取一张仅存内存的临时实时截屏附给支持图像的前台回复模型（零额外视觉模型消耗，不落盘、不写入历史记录）；锁屏、熄屏、挂机或私密应用时自动跳过，可单独开启，也可与后台电脑在场感知配合使用。",
+        reply_auto_capture_cooldown_seconds: "同一私聊窗口两次入站自动截屏之间的最短冷却时长，范围 0 至 600 秒（0 表示不限冷却、每轮入站均尝试附带）；仅在开启入站回复自动附带实时截屏后生效。",
       },
       order: [
         "interpretation_enabled",
@@ -578,6 +582,8 @@ window.CompanionConfigEditors = (() => {
         "journal_material_max_chars",
         "background_presence_enabled",
         "background_poll_interval_seconds",
+        "reply_auto_capture_enabled",
+        "reply_auto_capture_cooldown_seconds",
       ],
     },
     web_understanding: {

@@ -54,6 +54,8 @@ const EXPECTED_ORDER = [
   "journal_material_max_chars",
   "background_presence_enabled",
   "background_poll_interval_seconds",
+  "reply_auto_capture_enabled",
+  "reply_auto_capture_cooldown_seconds",
 ];
 
 const EXPECTED_LABELS = {
@@ -62,23 +64,28 @@ const EXPECTED_LABELS = {
   journal_material_max_chars: "单条素材最长字数",
   background_presence_enabled: "后台电脑在场感知",
   background_poll_interval_seconds: "在场状态轮询间隔（秒）",
+  reply_auto_capture_enabled: "入站回复自动附带实时截屏",
+  reply_auto_capture_cooldown_seconds: "入站截屏最小冷却时长（秒）",
 };
 
 const EXPECTED_BOOLEAN_FIELDS = [
   "interpretation_enabled",
   "journal_material_enabled",
   "background_presence_enabled",
+  "reply_auto_capture_enabled",
 ];
 
-test("spec.screen 声明 Wave 1 全部字段的中文标题、说明、标签、帮助与顺序", () => {
+const EXPECTED_SCREEN_TITLE = "屏幕解读、桌面在场、入站看屏与日记素材";
+
+test("spec.screen 声明 Wave 1 与 Wave 2 全部字段的中文标题、说明、标签、帮助与顺序", () => {
   const ctx = loadWebuiContext();
   const screen = ctx.window.CompanionConfigEditors.spec.screen;
   assert.ok(screen, "config-editor.js 缺少 spec.screen");
-  assert.equal(screen.title, "屏幕解读、后台在场与日记素材");
+  assert.equal(screen.title, EXPECTED_SCREEN_TITLE);
   assert.match(screen.title, CJK_RE);
   assert.equal(
     screen.note,
-    "决定截到的画面能否被解读、是否开启低开销电脑在场感知，以及能否作为日记素材；各项默认关闭。",
+    "决定截到的画面能否被解读、是否开启低开销桌面在场感知、是否在私聊入站回复时自动附带临时实时截屏，以及能否作为日记素材；各项默认关闭。",
   );
   assert.match(screen.note, CJK_RE);
   assert.deepEqual(plain(screen.order), EXPECTED_ORDER);
@@ -92,7 +99,11 @@ test("spec.screen 声明 Wave 1 全部字段的中文标题、说明、标签、
     assert.match(label, CJK_RE, `screen.labels.${field} 必须包含中文`);
   }
 
-  for (const field of [...EXPECTED_BOOLEAN_FIELDS, "background_poll_interval_seconds"]) {
+  for (const field of [
+    ...EXPECTED_BOOLEAN_FIELDS,
+    "background_poll_interval_seconds",
+    "reply_auto_capture_cooldown_seconds",
+  ]) {
     const help = screen.helps[field];
     assert.equal(typeof help, "string", `screen.helps.${field} 必须为字符串`);
     assert.ok(help.trim().length > 0, `screen.helps.${field} 不能为空`);
@@ -108,6 +119,14 @@ test("spec.screen 声明 Wave 1 全部字段的中文标题、说明、标签、
   assert.match(screen.helps.background_presence_enabled, /零视觉模型消耗/);
   assert.match(screen.helps.background_poll_interval_seconds, /30/);
   assert.match(screen.helps.background_poll_interval_seconds, /600/);
+
+  assert.match(screen.helps.reply_auto_capture_enabled, /零额外视觉模型消耗/);
+  assert.match(screen.helps.reply_auto_capture_enabled, /前台回复模型/);
+  assert.match(screen.helps.reply_auto_capture_enabled, /不落盘/);
+  assert.match(screen.helps.reply_auto_capture_enabled, /锁屏、熄屏、挂机或私密应用时自动跳过/);
+  assert.match(screen.helps.reply_auto_capture_enabled, /可单独开启/);
+  assert.match(screen.helps.reply_auto_capture_cooldown_seconds, /0/);
+  assert.match(screen.helps.reply_auto_capture_cooldown_seconds, /600/);
 });
 
 test("workbench-page.js 与 config-editor.js 的 errors 键集保持严格一致并更新 screen_configuration_invalid", () => {
@@ -123,7 +142,7 @@ test("workbench-page.js 与 config-editor.js 的 errors 键集保持严格一致
   assert.equal(Object.keys(ceErrors).length, Object.keys(wbErrors).length);
   assert.equal(
     wbErrors.screen_configuration_invalid,
-    "请核对屏幕开关、字数上限以及轮询间隔范围。",
+    "请核对屏幕开关、字数上限以及轮询与冷却时长范围。",
   );
   assert.match(wbErrors.screen_configuration_invalid, CJK_RE);
 });
@@ -134,7 +153,7 @@ test("app.js 正确绑定 #screenConfigWorkspace 标题、搜索跳转与「全�
 
   assert.match(
     appSrc,
-    /configEditors\('screenConfigWorkspace',\['screen'\],'屏幕解读、后台在场与日记素材'\)/,
+    /configEditors\('screenConfigWorkspace',\['screen'\],'屏幕解读、桌面在场、入站看屏与日记素材'\)/,
     "app.js 必须使用更新后的 #screenConfigWorkspace 中文标签",
   );
 
@@ -164,7 +183,7 @@ test("app.js 正确绑定 #screenConfigWorkspace 标题、搜索跳转与「全�
   );
 
   for (const entry of screenEntries) {
-    assert.equal(entry.groupTitle, "屏幕解读、后台在场与日记素材");
+    assert.equal(entry.groupTitle, EXPECTED_SCREEN_TITLE);
     assert.match(entry.label, CJK_RE);
     const loc = ctx.window.__search.configSearchLocation(entry);
     assert.ok(loc, `screen.${entry.field} 缺少搜索跳转位置`);
@@ -209,6 +228,8 @@ test("app.js 正确绑定 #screenConfigWorkspace 标题、搜索跳转与「全�
         journal_material_max_chars: 700,
         background_presence_enabled: false,
         background_poll_interval_seconds: 60,
+        reply_auto_capture_enabled: false,
+        reply_auto_capture_cooldown_seconds: 60,
       },
       fields: {
         interpretation_enabled: {kind: "boolean", default: false, write_layer: "window"},
@@ -216,6 +237,8 @@ test("app.js 正确绑定 #screenConfigWorkspace 标题、搜索跳转与「全�
         journal_material_max_chars: {kind: "integer", default: 700, write_layer: "window"},
         background_presence_enabled: {kind: "boolean", default: false, write_layer: "window"},
         background_poll_interval_seconds: {kind: "integer", default: 60, write_layer: "window"},
+        reply_auto_capture_enabled: {kind: "boolean", default: false, write_layer: "window"},
+        reply_auto_capture_cooldown_seconds: {kind: "integer", default: 60, write_layer: "window"},
       },
     },
   };
@@ -225,6 +248,7 @@ test("app.js 正确绑定 #screenConfigWorkspace 标题、搜索跳转与「全�
       interpretation_enabled: false,
       journal_material_enabled: false,
       background_presence_enabled: false,
+      reply_auto_capture_enabled: false,
     },
   };
   ctx.window.__all.state.loaded = true;
@@ -253,4 +277,5 @@ test("app.js 正确绑定 #screenConfigWorkspace 标题、搜索跳转与「全�
   const html = ctx.window.__all.render();
   assert.doesNotMatch(html, /<code>([^<]+)<\/code><small>\1<\/small>/);
   assert.match(html, /后台电脑在场感知/);
+  assert.match(html, /入站回复自动附带实时截屏/);
 });

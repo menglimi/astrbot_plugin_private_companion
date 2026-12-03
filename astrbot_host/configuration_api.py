@@ -446,6 +446,10 @@ class ConfigurationWebAPI:
                     if observer is not None:
                         values = screen_values if isinstance(screen_values, dict) else data["changes"]
                         observer.invalidate(scrub=not bool(values.get("background_presence_enabled")))
+                        if not bool(values.get("reply_auto_capture_enabled")):
+                            clear_cooldown = getattr(observer, "clear_reply_capture_cooldown", None)
+                            if callable(clear_cooldown):
+                                clear_cooldown()
                 self._invalidate_section_cache()
                 elapsed_ms = round((time.perf_counter() - started) * 1000)
                 if elapsed_ms >= 500:
