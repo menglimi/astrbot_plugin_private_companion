@@ -154,10 +154,11 @@ class NativeScreenFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(base64.b64decode(image.data_base64), self.jpeg)
         self.assertEqual(image.source.owner, "screen")
         self.assertIn("screen_capture", self.called[-1].original.instruction)
-        perception = build_wire(self.called[-1]).messages[1]["content"]
+        wire = build_wire(self.called[-1])
+        perception = "\n".join(message["content"] for message in wire.messages if message["role"] == "system")
         self.assertIn("已收到按需采集的屏幕画面", perception)
         self.assertIn("采集时刻、画面覆盖范围", perception)
-        self.assertNotIn("成功返回屏幕画面前，不能声称看到了屏幕", perception)
+        self.assertNotIn("成功返回前，不能声称看到了屏幕", perception)
         self.assertEqual(host.application.messages.reply_images.read(
             host.application.messages.batch(batch), context, self.clock.now())[0], ())
         row = self.runtime.read_one("SELECT * FROM extension_tool_invocations", ())
