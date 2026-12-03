@@ -861,5 +861,314 @@ class BackgroundImageNAIIntegrationTests(NativeImageFixture, HostFixture, unitte
         self.assertIn("still life", captured_prompts[0])
 
 
+class ComfyUIProactiveAndSafetyHardeningTests(unittest.IsolatedAsyncioTestCase):
+    """Dedicated tests for ComfyUI tag-vs-natural proactive authoring, pure-scene fixed-prompt guard,
+    embedded snapshot append warnings, and cross-backend NAI weight syntax diagnostics.
+    """
+
+    @staticmethod
+    def _make_comfy_workflow(*, ckpt_name="anima-turbo.safetensors", positive_text="",
+                             class_type="CheckpointLoaderSimple", input_key="ckpt_name",
+                             extra_nodes=None):
+        wf = {
+            "1": {"class_type": class_type, "inputs": {input_key: ckpt_name}},
+            "2": {"class_type": "CLIPTextEncode", "inputs": {"text": positive_text, "clip": ["1", 1]}},
+            "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "lowres, watermark", "clip": ["1", 1]}},
+            "4": {"class_type": "KSampler", "inputs": {
+                "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0], "seed": 42,
+            }},
+            "5": {"class_type": "SaveImage", "inputs": {"images": ["4", 0]}},
+        }
+        if extra_nodes:
+            wf.update(extra_nodes)
+        return wf
+
+    async def test_comfyui_tag_vs_natural_checkpoints_and_proactive_pure_scene_guard(self):
+        from companion_v2.conversation.media.output_settings import DEFAULTS as OUTPUT_DEFAULTS, apply_prompts
+        from companion_v2.references.prompt_authoring import _profile_from_output_configuration
+
+        # 1. Tag-based ComfyUI checkpoints (ANIMA, Illustrious, NoobAI, Pony, SDXL) classify as tag mode.
+        for ckpt in (
+            "anima_turbo_v1.safetensors",
+            "illustrious-xl-v2.safetensors",
+            "noobai-xl-eps.safetensors",
+            "ponyDiffusionV6XL.safetensors",
+            "sdxl_base_1.0.safetensors",
+        ):
+            wf = self._make_comfy_workflow(ckpt_name=ckpt)
+            cfg = {
+                "settings": {
+                    "backend": "comfyui",
+                    "operation_routes": {"generate": ["comfyui"], "edit": []},
+                    "comfyui": {
+                        "base_url": "http://127.0.0.1:8188",
+                        "workflows": {
+                            "generate": {
+                                "workflow": wf,
+                                "mapping": {"fields": {"positive_prompt": {
+                                    "node_id": "2", "input_name": "text", "kind": "prompt", "mode": "replace",
+                                }}, "output_node": "5"},
+                            }
+                        },
+                    },
+                }
+            }
+            profile = _profile_from_output_configuration(cfg, operation="generate")
+            self.assertIsNotNone(profile, ckpt)
+            self.assertTrue(profile.is_tag_based, f"Expected tag mode for ComfyUI checkpoint {ckpt}")
+            self.assertEqual(profile.backend, "comfyui")
+
+        # 2. Natural-language ComfyUI checkpoints (Flux, Qwen-Image) stay natural mode even when mapping omits format.
+        for ckpt, loader, key in (
+            ("flux1-dev.safetensors", "UNETLoader", "unet_name"),
+            ("qwen-image-v1.safetensors", "UNETLoader", "unet_name"),
+        ):
+            wf = self._make_comfy_workflow(ckpt_name=ckpt, class_type=loader, input_key=key)
+            cfg = {
+                "settings": {
+                    "backend": "comfyui",
+                    "operation_routes": {"generate": ["comfyui"], "edit": []},
+                    "comfyui": {
+                        "base_url": "http://127.0.0.1:8188",
+                        "workflows": {
+                            "generate": {
+                                "workflow": wf,
+                                "mapping": {"fields": {"positive_prompt": {
+                                    "node_id": "2", "input_name": "text", "kind": "prompt", "mode": "replace",
+                                }}, "output_node": "5"},
+                            }
+                        },
+                    },
+                }
+            }
+            profile = _profile_from_output_configuration(cfg, operation="generate")
+            self.assertIsNotNone(profile, ckpt)
+            self.assertFalse(profile.is_tag_based, f"Expected natural mode for ComfyUI checkpoint {ckpt}")
+            self.assertEqual(profile.mode, "natural")
+            self.assertEqual(profile.backend, "comfyui")
+
+        # 3. ProactiveImages.generate() on tag-based ComfyUI (ANIMA) converts Chinese pure room/still-life
+        # prompt to pure English Danbooru tags with `no humans` and passes `subject_mode='scene_only'`,
+        # AND apply_prompts() NEVER forces character text2img_fixed_prompt!
+        scene_cn = "夜晚的小房间一角，桌上斜放着画板与铅笔，台灯发出暖光，窗外有夜色"
+        tag_calls = []
+
+        async def _fake_comfy_gen(run, prompt, identity, *, invocation_id, call_id,
+                                  on_dispatch=None, subject_mode=None):
+            tag_calls.append({"prompt": prompt, "subject_mode": subject_mode})
+            if callable(on_dispatch):
+                on_dispatch()
+            return NS(state="failed", effect="not_committed", images=(), error_code="mock")
+
+        fake_context = NS(key="ctx-comfy-proactive")
+        fake_run = NS(
+            task=NS(spec=NS(context=fake_context)),
+            supervisor=NS(now=lambda: NOW),
+            validate=lambda: None,
+            begin_effect=lambda: None,
+        )
+        from contextlib import nullcontext
+        proactive_tag = ProactiveImages(NS(transaction=nullcontext))
+        proactive_tag.check = lambda *a, **k: 1
+        proactive_tag.quota = NS(
+            admit_proactive_message=lambda *a, **k: None,
+            reserve_proactive_message=lambda *a, **k: "slot",
+            release_proactive_message=lambda *a, **k: None,
+        )
+        proactive_tag.port = NS(
+            application=None,
+            role_image_route=lambda ctx: True,
+            image_prompt_backend_info=lambda ctx, operation="generate": {
+                "mode": "tag", "backend": "comfyui", "prompt_format": "traditional", "tag_based": True,
+            },
+            generate_role_image=_fake_comfy_gen,
+        )
+        await proactive_tag.generate(fake_run, "contact-comfy-tag", scene_cn, "h-tag", diagnostic=False)
+        self.assertEqual(len(tag_calls), 1)
+        sent_tag = tag_calls[0]["prompt"]
+        self.assertFalse(_CJK_RE.search(sent_tag), f"Chinese leaked to ComfyUI ANIMA: {sent_tag!r}")
+        self.assertIn("no humans", sent_tag)
+        self.assertEqual(tag_calls[0]["subject_mode"], "scene_only")
+
+        # Verify apply_prompts() never forces character text2img_fixed_prompt on pure room/still-life scene.
+        role_prefs = {
+            **OUTPUT_DEFAULTS,
+            "prompt_format": "traditional",
+            "style": "custom",
+            "style_prompt": "",
+            "text2img_fixed_prompt": "1girl, pink hair, leaning against wall, signature character",
+            "apply_fixed_prompt_only_for_character": True,
+        }
+        applied_pure = apply_prompts(
+            {"prompt": sent_tag, "subject_mode": tag_calls[0]["subject_mode"]},
+            "image.generate",
+            role_prefs,
+        )
+        self.assertNotIn("pink hair", applied_pure["prompt"])
+        self.assertNotIn("leaning against wall", applied_pure["prompt"])
+        self.assertIn("no humans", applied_pure["prompt"])
+
+        # Even if subject_mode were omitted, `no humans` alone still prevents text2img_fixed_prompt injection.
+        applied_no_humans_only = apply_prompts({"prompt": sent_tag}, "image.generate", role_prefs)
+        self.assertNotIn("pink hair", applied_no_humans_only["prompt"])
+
+        # 4. ProactiveImages.generate() on Flux/Qwen-Image keeps natural language intact while STILL
+        # marking pure room/still-life scenes as `subject_mode='scene_only'`.
+        natural_calls = []
+
+        async def _fake_flux_gen(run, prompt, identity, *, invocation_id, call_id,
+                                 on_dispatch=None, subject_mode=None):
+            natural_calls.append({"prompt": prompt, "subject_mode": subject_mode})
+            if callable(on_dispatch):
+                on_dispatch()
+            return NS(state="failed", effect="not_committed", images=(), error_code="mock")
+
+        proactive_nat = ProactiveImages(NS(transaction=nullcontext))
+        proactive_nat.check = lambda *a, **k: 1
+        proactive_nat.quota = proactive_tag.quota
+        proactive_nat.port = NS(
+            application=None,
+            role_image_route=lambda ctx: True,
+            image_prompt_backend_info=lambda ctx, operation="generate": {
+                "mode": "natural", "backend": "comfyui", "prompt_format": "natural", "tag_based": False,
+            },
+            generate_role_image=_fake_flux_gen,
+        )
+        await proactive_nat.generate(fake_run, "contact-comfy-flux", scene_cn, "h-flux", diagnostic=False)
+        self.assertEqual(len(natural_calls), 1)
+        self.assertEqual(natural_calls[0]["prompt"], scene_cn)
+        self.assertEqual(natural_calls[0]["subject_mode"], "scene_only")
+        applied_flux = apply_prompts(
+            {"prompt": natural_calls[0]["prompt"], "subject_mode": natural_calls[0]["subject_mode"]},
+            "image.generate",
+            {**role_prefs, "prompt_format": "natural"},
+        )
+        self.assertNotIn("pink hair", applied_flux["prompt"])
+        self.assertIn("画板与铅笔", applied_flux["prompt"])
+
+    def test_comfyui_embedded_snapshot_append_warnings_surfaced(self):
+        from astrbot_host.native_extensions.image_native.comfyui_service import ComfyUIService
+        from astrbot_host.native_extensions.image_native.comfyui_workflows import (
+            append_prompt_warnings,
+            infer_mapping,
+        )
+
+        stale_artist_text = "0.65::artist:sample_a::, 1.2::artist:sample_b::, masterpiece"
+        wf = self._make_comfy_workflow(positive_text=stale_artist_text)
+        inferred = infer_mapping(wf)
+        self.assertEqual(inferred["fields"]["positive_prompt"]["mode"], "append")
+        self.assertTrue(any("append" in w and "positive_prompt" in w for w in inferred["warnings"]))
+        self.assertTrue(any("sample_a" in w for w in inferred["warnings"]))
+        pos_append = [item for item in inferred["append_warnings"] if item["slot"] == "positive_prompt"]
+        self.assertEqual(len(pos_append), 1)
+        self.assertTrue(pos_append[0]["has_nai_weight_syntax"])
+        self.assertIn("0.65::artist:sample_a::", pos_append[0]["nai_weight_samples"])
+
+        with TemporaryDirectory(prefix="comfy-append-warn-") as tmp:
+            svc = ComfyUIService(
+                {
+                    "base_url": "http://127.0.0.1:8188",
+                    "workflows": [{"name": "anima_plain.json", "workflow": wf}],
+                },
+                Path(tmp),
+            )
+            inspection = svc.inspect_workflow("anima_plain.json")
+            self.assertTrue(any("append" in msg and "2.text" in msg for msg in inspection["warnings"]))
+            self.assertTrue(any(item["slot"] == "positive_prompt" for item in inspection["append_warnings"]))
+
+            validated = svc.validate_mapping("anima_plain.json", inferred, save=False)
+            self.assertTrue(validated["ok"])
+            self.assertTrue(any("append" in msg for msg in validated["warnings"]))
+
+            # Switching mode to "replace" eliminates the positive_prompt append warning.
+            replaced = {
+                "output_node": inferred["output_node"],
+                "fields": {
+                    **inferred["fields"],
+                    "positive_prompt": {**inferred["fields"]["positive_prompt"], "mode": "replace"},
+                },
+            }
+            self.assertEqual(
+                [item for item in append_prompt_warnings(wf, replaced) if not item["is_negative"]],
+                [],
+            )
+
+    def test_cross_backend_nai_weight_guard_in_diagnostics_and_prompt_capture(self):
+        from astrbot_host.native_extensions.image_prompt_capture import (
+            capture_turn,
+            detail,
+            listing,
+            settings as capture_settings,
+            write_submission,
+        )
+        from companion_v2.references.prompt_authoring import (
+            detect_cross_backend_nai_weight_warnings,
+            find_nai_weight_expressions,
+        )
+
+        sample_style = "0.65::artist:alpha_one::, 1.2::artist:beta two::, 0.7::artist:gamma, artist:delta::"
+        found = find_nai_weight_expressions(sample_style)
+        self.assertEqual(len(found), 3)
+        self.assertIn("0.65::artist:alpha_one::", found)
+        self.assertIn("1.2::artist:beta two::", found)
+        self.assertIn("0.7::artist:gamma, artist:delta::", found)
+        # Standard ComfyUI weight syntax, plain Danbooru tags, URLs, and clocks must NOT false-positive.
+        self.assertEqual(find_nai_weight_expressions("(masterpiece:1.2), artist:plain_tag, 12:30:00"), [])
+
+        prefs = {
+            "style_prompt": sample_style,
+            "text2img_fixed_prompt": "1.5::detailed lighting::, clean composition",
+        }
+        comfy_warns = detect_cross_backend_nai_weight_warnings(prefs, backend="comfyui", prompt_format="traditional")
+        self.assertEqual({w["field"] for w in comfy_warns}, {"style_prompt", "text2img_fixed_prompt"})
+        # Valid NAI workflows produce ZERO warnings.
+        self.assertEqual(detect_cross_backend_nai_weight_warnings(prefs, backend="nai", prompt_format="nai"), [])
+
+        with TemporaryDirectory(prefix="nai-weight-capture-") as tmp:
+            root = Path(tmp)
+            scope = "role-cross-backend-scope"
+            capture_settings(root, scope, True)
+
+            # Non-NAI ComfyUI capture flags style_prompt, text2img_fixed_prompt, and workflow_text_inputs.
+            with capture_turn(
+                root, scope, "call-comfy-1", "no humans, cozy desk", "lowres", "generate", {},
+                prompt_sources={
+                    "style_prompt": sample_style,
+                    "text2img_fixed_prompt": "1.5::clean_lines::",
+                    "prompt_format": "traditional",
+                },
+            ):
+                write_submission(
+                    "comfyui",
+                    {"workflow_text_inputs": {"2": {"text": sample_style + ", no humans, cozy desk"}}},
+                    boundary="prompt_workflow",
+                )
+
+            # Valid NAI capture records ZERO NAI-weight warnings.
+            with capture_turn(
+                root, scope, "call-nai-1", "1girl, solo", "lowres", "generate", {},
+                prompt_sources={
+                    "style_prompt": sample_style,
+                    "text2img_fixed_prompt": "1.5::clean_lines::",
+                    "prompt_format": "nai",
+                },
+            ):
+                write_submission(
+                    "nai",
+                    {"positive": "1.2::artist:alpha_one::, 1girl, solo", "negative": "lowres"},
+                    boundary="provider_request",
+                )
+
+            listed = listing(root, scope)["items"]
+            by_inv = {item["invocation_id"]: item for item in listed}
+            self.assertGreaterEqual(by_inv["call-comfy-1"]["warning_count"], 2)
+            self.assertEqual(by_inv["call-nai-1"]["warning_count"], 0)
+
+            comfy_detail = detail(root, scope, by_inv["call-comfy-1"]["id"])
+            self.assertTrue(any(w["code"] == "nai_weight_syntax_on_non_nai_backend" for w in comfy_detail["warnings"]))
+            nai_detail = detail(root, scope, by_inv["call-nai-1"]["id"])
+            self.assertEqual(nai_detail.get("warnings", []), [])
+
+
 if __name__ == "__main__":
     unittest.main()

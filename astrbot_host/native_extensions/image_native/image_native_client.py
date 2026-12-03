@@ -9,7 +9,7 @@ from typing import Callable
 import aiohttp
 
 from .comfyui_service import ComfyUIService
-from .comfyui_workflows import fill_workflow, validate_mapping
+from .comfyui_workflows import append_prompt_warnings, fill_workflow, validate_mapping
 from .image_operations import inspect_image
 from .image_preparation_task import PreparationError
 
@@ -23,6 +23,7 @@ class NativeClient:
         self.backend, self.config = backend, config
         self.comfy = ComfyUIService(config, directory) if backend == "comfyui" else None
         self.session = None
+        self._pending_comfy_warnings: list[dict] = []
 
     async def close(self):
         if self.comfy is not None:
@@ -103,6 +104,10 @@ class NativeClient:
                 values[binding["slot"]] = "/".join(v for v in (str(uploaded.get("subfolder", "")), uploaded["name"]) if v)
                 record_upload(binding["input_id"])
             check()
+        self._pending_comfy_warnings = [
+            item for item in append_prompt_warnings(plan["workflow"], mapping)
+            if not item.get("is_negative")
+        ]
         return fill_workflow(plan["workflow"], mapping, values)
 
     async def submit_comfy(self, workflow: dict, output_node: str) -> str:
@@ -116,7 +121,14 @@ class NativeClient:
                         and not any(term in lowered for term in ("image", "mask", "file"))):
                     texts.setdefault(str(node_id), {})[str(key)] = value
         texts = {node: fields for node, fields in texts.items() if fields}
-        write_submission("comfyui", {"workflow_text_inputs": texts}, boundary="prompt_workflow")
+        comfy_warnings = list(self._pending_comfy_warnings)
+        self._pending_comfy_warnings = []
+        write_submission(
+            "comfyui",
+            {"workflow_text_inputs": texts},
+            boundary="prompt_workflow",
+            warnings=comfy_warnings or None,
+        )
         result = await self.request("POST", "/prompt", json={"client_id": self.comfy.client_id, "prompt": workflow})
         task_id = result.get("prompt_id") if isinstance(result, dict) else None
         if not isinstance(task_id, str) or not 1 <= len(task_id) <= 256:

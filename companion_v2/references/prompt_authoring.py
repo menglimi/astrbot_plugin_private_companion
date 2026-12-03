@@ -52,8 +52,35 @@ NATURAL_MODEL_HINTS = (
     "flux", "grok-imagine", "seedream", "doubao", "wanx", "qwen-image", "minimax",
 )
 TAG_MODEL_HINTS = (
-    "nai", "novelai", "sdxl", "sd15", "sd-1", "stable-diffusion", "pony",
+    "nai", "novelai", "anima", "sdxl", "sd15", "sd-1", "stable-diffusion", "pony",
     "illustrious", "noobai", "animagine", "comfy",
+)
+_COMFY_TAG_MODEL_HINTS = (
+    "anima", "illustrious", "noobai", "pony", "sdxl", "sd15", "sd-1",
+    "animagine", "wai", "nai", "novelai", "kohaku", "hassaku", "counterfeit",
+)
+_COMFY_NATURAL_MODEL_HINTS = (
+    "flux", "qwen-image", "qwen_image", "qwenimage", "hidream", "sd3",
+    "auraflow", "lumina", "kolors", "hunyuan", "chroma", "z-image", "z_image",
+)
+_COMFY_NATURAL_NODE_CLASSES = frozenset({
+    "EmptyFlux2LatentImage", "FluxGuidance", "ModelSamplingFlux",
+    "CLIPTextEncodeFlux", "CLIPTextEncodeQwenImage",
+})
+_COMFY_TAG_NODE_CLASSES = frozenset({
+    "AnimaPromptPlusClipEncode",
+})
+NAI_WEIGHT_SYNTAX_RE = re.compile(r"(?<!\w)-?\d+(?:\.\d+)?::(?:(?!::)[^\r\n])+::")
+_NON_CHARACTER_SCENE_RE = re.compile(
+    r"\bno[\s_-]*humans?\b|\bno[\s_-]*people\b|\bno[\s_-]*person\b"
+    r"|\b(?:scenery|landscape|still[\s_-]*life|object|background)[\s_-]*only\b"
+    r"|无人物|没有人物|没有人|不含人物|不含角色|纯风景|纯景物|纯静物|纯物件|纯背景"
+    r"|不要人物|不要角色|别画人|别画角色|不要画人|不要画角色",
+    re.IGNORECASE,
+)
+_SELFIE_SCENE_RE = re.compile(r"自拍|selfie|self[\s._-]*portrait|合照|同框", re.IGNORECASE)
+_INJECTED_HOST_SUFFIX_RE = re.compile(
+    r"\n\n(?:用户原话（最高优先）：|从属于原请求的可选画面细节：|当前拍摄时段（|当前角色地点天气（)",
 )
 
 MAX_TAG_COUNT = 55
@@ -403,8 +430,22 @@ _SCENE_LEXICON: tuple[tuple[str, str], ...] = (
     ("阳台", "sunlit balcony"),
     ("卧室", "cozy bedroom interior"),
     ("客厅", "warm living room interior"),
+    ("小房间", "cozy small room interior"),
+    ("房间", "cozy room interior"),
+    ("厨房", "warm home kitchen interior"),
     ("书桌", "wooden desk"),
     ("木桌", "wooden table"),
+    ("桌上", "on wooden desk"),
+    ("桌子", "wooden desk"),
+    ("画板", "drawing board, sketchbook"),
+    ("画架", "wooden easel"),
+    ("铅笔", "pencils"),
+    ("台灯", "warm desk lamp"),
+    ("暖光", "warm ambient glow"),
+    ("窗外", "night view outside window"),
+    ("窗户", "window"),
+    ("笔记本", "open notebook"),
+    ("书架", "wooden bookshelf"),
     ("居家", "cozy indoor room"),
     # Still-life objects & actions
     ("热茶", "cup of hot tea, gentle steam"),
@@ -642,7 +683,150 @@ def compact_visual_persona(persona: str, *, max_chars: int = MAX_VISUAL_PERSONA_
     return joined
 
 
-def _classify_route_name(route: str, *, settings: Mapping[str, Any], nai: Mapping[str, Any]) -> ImageBackendProfile | None:
+def _classify_comfyui_workflow_mode(workflows: Any, *, operation: str = "generate") -> str:
+    """Classify a ComfyUI workflow config as ``'tag'`` or ``'natural'``."""
+    if isinstance(workflows, str):
+        try:
+            workflows = json.loads(workflows)
+        except (TypeError, ValueError):
+            return "tag"
+    entries: list[Mapping[str, Any]] = []
+    if isinstance(workflows, Mapping):
+        if "workflow" in workflows or "mapping" in workflows:
+            entries.append(workflows)
+        else:
+            op_key = "generate" if operation == "generate" else operation
+            preferred = workflows.get(op_key)
+            if isinstance(preferred, Mapping):
+                entries.append(preferred)
+            for key, value in workflows.items():
+                if key != op_key and isinstance(value, Mapping):
+                    entries.append(value)
+    elif isinstance(workflows, (list, tuple)):
+        for item in workflows:
+            if isinstance(item, Mapping):
+                entries.append(item)
+    if not entries:
+        return "tag"
+
+    # 1. Explicit prompt mapping format declaration takes highest priority.
+    formats: set[str] = set()
+    for op_cfg in entries:
+        mapping = op_cfg.get("mapping")
+        fields = mapping.get("fields") if isinstance(mapping, Mapping) else None
+        if isinstance(fields, Mapping):
+            for field in fields.values():
+                if isinstance(field, Mapping) and field.get("kind") == "prompt":
+                    fmt = str(field.get("format") or "").strip().lower()
+                    if fmt in {"natural", "tags"}:
+                        formats.add(fmt)
+    if formats == {"natural"}:
+        return "natural"
+    if "tags" in formats:
+        return "tag"
+
+    # 2. Inspect checkpoint / UNET / node-class hints in the active ComfyUI graph.
+    saw_tag_hint = False
+    saw_natural_hint = False
+    for op_cfg in entries:
+        graph = op_cfg.get("workflow") if isinstance(op_cfg.get("workflow"), Mapping) else op_cfg
+        if not isinstance(graph, Mapping):
+            continue
+        for node in graph.values():
+            if not isinstance(node, Mapping):
+                continue
+            cls = str(node.get("class_type") or "").strip()
+            if cls in _COMFY_TAG_NODE_CLASSES or "anima" in cls.lower():
+                saw_tag_hint = True
+            elif cls in _COMFY_NATURAL_NODE_CLASSES or "flux" in cls.lower() or "qwenimage" in cls.lower():
+                saw_natural_hint = True
+            inputs = node.get("inputs")
+            if not isinstance(inputs, Mapping):
+                continue
+            for key, value in inputs.items():
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                k_low = str(key).lower()
+                if not any(tok in k_low for tok in ("ckpt", "unet", "model", "checkpoint", "diffusion", "clip", "type")):
+                    continue
+                v_low = value.strip().lower()
+                if any(hint in v_low for hint in _COMFY_TAG_MODEL_HINTS):
+                    saw_tag_hint = True
+                if any(hint in v_low for hint in _COMFY_NATURAL_MODEL_HINTS):
+                    saw_natural_hint = True
+        if saw_tag_hint or saw_natural_hint:
+            break
+    if saw_natural_hint and not saw_tag_hint:
+        return "natural"
+    return "tag"
+
+
+def infer_scene_includes_character(scene_prompt: str) -> bool:
+    """Return whether a background/proactive scene description implies the character appears."""
+    cleaned = " ".join(str(scene_prompt or "").split())
+    if not cleaned:
+        return False
+    if _SELFIE_SCENE_RE.search(cleaned):
+        return True
+    if _NON_CHARACTER_SCENE_RE.search(cleaned):
+        return False
+    return bool(_CHARACTER_HINT_RE.search(cleaned))
+
+
+def find_nai_weight_expressions(text: str, *, limit: int = 5) -> list[str]:
+    """Return NovelAI weight expressions (e.g. ``1.2::artist:foo::``) found in ``text``."""
+    if not isinstance(text, str) or "::" not in text:
+        return []
+    found: list[str] = []
+    for match in NAI_WEIGHT_SYNTAX_RE.finditer(text):
+        snippet = match.group(0).strip()
+        if snippet and snippet not in found:
+            found.append(snippet[:90])
+            if len(found) >= limit:
+                break
+    return found
+
+
+def detect_cross_backend_nai_weight_warnings(
+    preferences: Mapping[str, Any] | None,
+    *,
+    backend: str = "",
+    prompt_format: str = "",
+) -> list[dict[str, Any]]:
+    """Detect NAI numeric ``::`` weight syntax in role prompts when targeting non-NAI backends."""
+    backend_low = str(backend or "").strip().lower()
+    format_low = str(prompt_format or "").strip().lower()
+    if backend_low in {"nai", "nai_image", "novelai"} or format_low == "nai":
+        return []
+    if not isinstance(preferences, Mapping):
+        return []
+    target_label = backend_low or "non-nai"
+    warnings: list[dict[str, Any]] = []
+    for field in ("style_prompt", "text2img_fixed_prompt", "selfie_fixed_prompt", "edit_fixed_prompt"):
+        raw = preferences.get(field)
+        samples = find_nai_weight_expressions(raw) if isinstance(raw, str) else []
+        if not samples:
+            continue
+        warnings.append({
+            "code": "nai_weight_syntax_on_non_nai_backend",
+            "field": field,
+            "backend": target_label,
+            "samples": samples,
+            "message": (
+                f"角色生图配置 {field} 包含 NovelAI 权重语法（{', '.join(samples[:3])}），"
+                f"但当前生图后端为 {target_label}（非 NAI）；这些前缀会被原样拼进提示词并干扰画面，请清理或改用当前后端语法。"
+            ),
+        })
+    return warnings
+
+
+def _classify_route_name(
+    route: str,
+    *,
+    settings: Mapping[str, Any],
+    nai: Mapping[str, Any],
+    operation: str = "generate",
+) -> ImageBackendProfile | None:
     if not isinstance(route, str) or not route:
         return None
     normalized = route.strip().lower()
@@ -662,28 +846,10 @@ def _classify_route_name(route: str, *, settings: Mapping[str, Any], nai: Mappin
         comfy_cfg = settings.get("comfyui")
         if isinstance(comfy_cfg, Mapping) and not comfy_cfg.get("base_url") and settings.get("backend") != "comfyui":
             return None
-        # Respect explicit natural-language workflow mappings (e.g. Flux) when declared.
         if isinstance(comfy_cfg, Mapping):
-            workflows = comfy_cfg.get("workflows")
-            if isinstance(workflows, str):
-                try:
-                    workflows = json.loads(workflows)
-                except (TypeError, ValueError):
-                    workflows = None
-            if isinstance(workflows, Mapping):
-                formats = set()
-                for op_cfg in workflows.values():
-                    if not isinstance(op_cfg, Mapping):
-                        continue
-                    fields = (op_cfg.get("mapping") or {}).get("fields") if isinstance(op_cfg.get("mapping"), Mapping) else None
-                    if isinstance(fields, Mapping):
-                        for field in fields.values():
-                            if isinstance(field, Mapping) and field.get("kind") == "prompt":
-                                fmt = str(field.get("format") or "").strip().lower()
-                                if fmt:
-                                    formats.add(fmt)
-                if formats == {"natural"}:
-                    return ImageBackendProfile(mode="natural", backend="comfyui", prompt_format="natural")
+            mode = _classify_comfyui_workflow_mode(comfy_cfg.get("workflows"), operation=operation)
+            if mode == "natural":
+                return ImageBackendProfile(mode="natural", backend="comfyui", prompt_format="natural")
         return ImageBackendProfile(mode="tag", backend="comfyui", prompt_format="traditional")
     if normalized.startswith("online:"):
         endpoint_id = route[7:]
@@ -733,7 +899,7 @@ def _profile_from_output_configuration(config: Mapping[str, Any], *, operation: 
                     if isinstance(settings.get(local), Mapping) and settings[local].get("base_url"):
                         routes.append(local)
     for route in routes:
-        profile = _classify_route_name(route, settings=settings, nai=nai)
+        profile = _classify_route_name(route, settings=settings, nai=nai, operation=operation)
         if profile is not None:
             return profile
     return None
@@ -752,7 +918,12 @@ def _profile_from_backend_object(backend: Any, *, operation: str = "generate") -
         return ImageBackendProfile(mode="tag", backend="nai", prompt_format="nai")
     backend_attr = str(getattr(backend, "backend", "") or "").strip().lower()
     if "nativetransportbackend" in cls_name and backend_attr in ("sd_webui", "comfyui"):
-        return _classify_route_name(backend_attr, settings={backend_attr: getattr(backend, "config", {})}, nai={})
+        return _classify_route_name(
+            backend_attr,
+            settings={backend_attr: getattr(backend, "config", {})},
+            nai={},
+            operation=operation,
+        )
     if "onlineimagebackend" in cls_name:
         cfg = getattr(backend, "config", {})
         platform = str(cfg.get("platform") or "online_api").strip().lower() if isinstance(cfg, Mapping) else "online_api"
@@ -1515,7 +1686,7 @@ async def author_scene_image_prompt(
 
     effective_include_char = (
         include_character if type(include_character) is bool
-        else bool(_CHARACTER_HINT_RE.search(cleaned))
+        else infer_scene_includes_character(cleaned)
     )
 
     # If the prompt is already pure English Danbooru tags and does not need character injection, reuse directly.
@@ -1532,6 +1703,11 @@ async def author_scene_image_prompt(
                             [*missing[:8], *_split_tag_candidates(already_tags)],
                             max_chars=MAX_LLM_TAG_PROMPT_CHARS,
                         )
+            elif not _NON_CHARACTER_SCENE_RE.search(already_tags) and not _CHARACTER_HINT_RE.search(already_tags):
+                already_tags = _join_tags_bounded(
+                    ["no humans", *_split_tag_candidates(already_tags)],
+                    max_chars=MAX_LLM_TAG_PROMPT_CHARS,
+                )
             return AuthoredPrompt(
                 prompt=already_tags,
                 mode="tag",
@@ -1560,6 +1736,15 @@ async def author_scene_image_prompt(
     if raw:
         validated = normalize_and_validate_tag_prompt(raw)
         if validated is not None:
+            if (
+                not effective_include_char
+                and not _NON_CHARACTER_SCENE_RE.search(validated)
+                and not re.search(r"\b(?:1girl|1boy|solo|portrait|selfie)\b", validated, re.IGNORECASE)
+            ):
+                validated = _join_tags_bounded(
+                    ["no humans", *_split_tag_candidates(validated)],
+                    max_chars=MAX_LLM_TAG_PROMPT_CHARS,
+                )
             return AuthoredPrompt(
                 prompt=validated,
                 mode="tag",
@@ -1600,6 +1785,14 @@ def sanitize_polluted_nai_prompt(prompt: str) -> tuple[str, str]:
     if not stripped:
         return stripped, ""
 
+    suffix_match = _INJECTED_HOST_SUFFIX_RE.search(stripped)
+    stripped_suffix = False
+    if suffix_match is not None and suffix_match.start() > 0:
+        prefix = stripped[:suffix_match.start()].rstrip()
+        if prefix:
+            stripped = prefix
+            stripped_suffix = True
+
     has_json_blob = _looks_like_raw_json_blob(stripped)
     oversized = len(stripped) > 1500
     cjk_ratio = (_cjk_count(stripped) / max(1, len(stripped))) if stripped else 0.0
@@ -1610,6 +1803,8 @@ def sanitize_polluted_nai_prompt(prompt: str) -> tuple[str, str]:
         reason = "raw_json_blob"
     elif oversized and (cjk_ratio >= 0.15 or has_meta_dump):
         reason = "oversized_cjk_or_meta_dump"
+    elif stripped_suffix:
+        return stripped, "injected_host_scene_context"
     else:
         return prompt, ""
 
@@ -1676,6 +1871,7 @@ def sanitize_polluted_nai_prompt(prompt: str) -> tuple[str, str]:
 __all__ = [
     "AuthoredPrompt",
     "ImageBackendProfile",
+    "NAI_WEIGHT_SYNTAX_RE",
     "PROMPT_AUTHORING_KIND",
     "TAG_BASED_BACKENDS",
     "author_daily_outfit_prompt",
@@ -1683,8 +1879,11 @@ __all__ = [
     "build_deterministic_daily_outfit_tags",
     "build_deterministic_scene_tags",
     "compact_visual_persona",
+    "detect_cross_backend_nai_weight_warnings",
     "detect_image_prompt_mode",
     "extract_appearance_tags",
+    "find_nai_weight_expressions",
+    "infer_scene_includes_character",
     "normalize_and_validate_natural_prompt",
     "normalize_and_validate_tag_prompt",
     "sanitize_polluted_nai_prompt",

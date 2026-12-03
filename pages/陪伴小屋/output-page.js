@@ -1139,11 +1139,60 @@ window.CompanionOutputPage=(()=>{
     const item=draft.postprocess||{mode:"off",target_long_edge:2048,timeout_seconds:60,executable:"",models_dir:"",model:"realesrgan-x4plus"};
     return `<section class="output-capability-card"><header><h2>可选本地放大</h2></header><p class="output-native-help">默认关闭，仅用于文生图。普通改图与蒙版改图保持原图；失败、超时或超出投递预算时保留原图。</p><div class="output-local-grid"><label class="output-native-field"><span>放大方式</span><select data-output-native-field="postprocess.mode"${busy?" disabled":""}>${options({off:"关闭",lanczos:"Lanczos 普通放大（非 AI）",ncnn:"Real-ESRGAN ncnn AI 超分"},item.mode)}</select></label>${field("目标长边（像素）","postprocess.target_long_edge",item.target_long_edge,"number",'min="1" max="4096" step="1"',"默认 2048，最大 4096；只放大，不缩小原图。")}${field("AI 等待秒数","postprocess.timeout_seconds",item.timeout_seconds,"number",'min="1" max="300" step="1"')}</div><p class="output-native-help">AI 模式需管理员手动安装 Real-ESRGAN-ncnn-vulkan CLI 及模型，不自动下载。需要可用的 Vulkan GPU；资源不可用时保留原图。</p><div class="output-endpoint-address">${field("CLI 可执行文件绝对路径","postprocess.executable",item.executable,"text")}${field("模型目录绝对路径","postprocess.models_dir",item.models_dir,"text")}</div><label class="output-native-field"><span>AI 模型</span><select data-output-native-field="postprocess.model"${busy?" disabled":""}>${options({"realesrgan-x4plus":"Real-ESRGAN x4plus（通用）","realesrgan-x4plus-anime":"Real-ESRGAN x4plus anime（插画）"},item.model)}</select></label>${actions()}</section>`;
   }
+  function findNaiWeights(text){
+    if(typeof text!=="string"||!text.includes("::"))return [];
+    const found=[],re=/(?:^|[^\w])(-?\d+(?:\.\d+)?::(?:(?!::)[^\r\n])+::)/g;
+    let m;
+    while((m=re.exec(text))!==null){
+      const sample=m[1].trim();
+      if(sample&&!found.includes(sample)){found.push(sample.slice(0,90));if(found.length>=4)break;}
+    }
+    return found;
+  }
+  function comfyuiAppendWarnings(raw){
+    let workflows=raw;
+    if(typeof workflows==="string"){try{workflows=JSON.parse(workflows);}catch{return [];}}
+    if(!workflows||typeof workflows!=="object")return [];
+    const entries=(workflows.workflow&&workflows.mapping)?[["default",workflows]]:Object.entries(workflows);
+    const out=[];
+    for(const [op,cfg] of entries){
+      if(!cfg||typeof cfg!=="object")continue;
+      const graph=cfg.workflow,fields=cfg.mapping?.fields;
+      if(!graph||typeof graph!=="object"||!fields||typeof fields!=="object")continue;
+      for(const [slot,spec] of Object.entries(fields)){
+        if(!spec||spec.kind!=="prompt"||spec.mode!=="append"||String(slot).startsWith("negative_prompt"))continue;
+        const text=graph?.[String(spec.node_id)]?.inputs?.[String(spec.input_name)];
+        if(typeof text!=="string"||!text.trim())continue;
+        const trimmed=text.trim(),preview=trimmed.length>90?trimmed.slice(0,90)+"…":trimmed;
+        const nai=findNaiWeights(trimmed);
+        out.push(`工作流快照 ${op}.${slot}（节点 ${spec.node_id}.${spec.input_name}）为 append 模式且含 ${trimmed.length} 字内嵌文本（清理本地 JSON 文件不会同步更新此快照）：「${preview}」${nai.length?`；且含 NAI 权重语法（${nai.slice(0,2).join(", ")}）`:""}`);
+      }
+    }
+    return out;
+  }
+  function activeHasNonNaiBackend(){
+    if(!draft)return false;
+    const routes=[...(draft.operation_routes?.generate||[]),...(draft.operation_routes?.edit||[])];
+    if(routes.length)return routes.some(r=>r&&r!=="nai");
+    if(draft.backend&&draft.backend!=="nai")return Boolean(draft.comfyui?.base_url||draft.sd_webui?.base_url||draft.endpoints?.some(e=>e?.enabled));
+    return false;
+  }
+  function liveNaiWeightPreviewWarnings(){
+    if(!activeHasNonNaiBackend()||!root?.querySelector)return [];
+    const out=[];
+    for(const [field,label] of [["style_prompt","补充风格提示词 (style_prompt)"],["text2img_fixed_prompt","文生图固定提示词 (text2img_fixed_prompt)"]]){
+      const node=root.querySelector(`[data-wb-field="${field}"]`);
+      const samples=findNaiWeights(node?.value||"");
+      if(samples.length)out.push(`角色配置「${label}」检测到 NovelAI 权重语法（${samples.slice(0,3).join(", ")}），但当前路由包含非 NAI 后端；发送时会被原样拼接并影响画面。`);
+    }
+    return out;
+  }
   function local(){
     if(!draft)return "";
     return `<section class="output-capability-card"><header><h2>本地与工具后端</h2></header>${["comfyui","sd_webui"].map(name=>{
       const item=draft[name]||{};
-      return `<section class="output-local-editor"><header><h3>${BACKENDS[name]}</h3></header><div class="output-endpoint-address">${field("API 地址",name+".base_url",item.base_url||"","url")}${keyField(name,item)}</div><div class="output-local-grid">${field("等待秒数",name+".timeout_seconds",item.timeout_seconds||300,"number",'min="1" max="1800"')}</div><label class="output-native-field"><span>${name==="comfyui"?"文生图、普通改图与蒙版局部改图工作流（JSON）":"通用参数（JSON）"}</span><textarea rows="3" spellcheck="false" data-output-native-field="${name}.${name==="comfyui"?"workflows":"parameters"}"${busy?" disabled":""}>${esc(typeof item[name==="comfyui"?"workflows":"parameters"]==="string"?item[name==="comfyui"?"workflows":"parameters"]:JSON.stringify(item[name==="comfyui"?"workflows":"parameters"]||{},null,2))}</textarea>${name==="sd_webui"?'<small class="output-native-help">通用参数可在这里维护；文生图和改图的专属参数可在模型页分别覆盖。</small>':""}</label></section>`;
+      const appendWarnings=name==="comfyui"?comfyuiAppendWarnings(item.workflows):[];
+      return `<section class="output-local-editor"><header><h3>${BACKENDS[name]}</h3></header><div class="output-endpoint-address">${field("API 地址",name+".base_url",item.base_url||"","url")}${keyField(name,item)}</div><div class="output-local-grid">${field("等待秒数",name+".timeout_seconds",item.timeout_seconds||300,"number",'min="1" max="1800"')}</div><label class="output-native-field"><span>${name==="comfyui"?"文生图、普通改图与蒙版局部改图工作流（JSON）":"通用参数（JSON）"}</span><textarea rows="3" spellcheck="false" data-output-native-field="${name}.${name==="comfyui"?"workflows":"parameters"}"${busy?" disabled":""}>${esc(typeof item[name==="comfyui"?"workflows":"parameters"]==="string"?item[name==="comfyui"?"workflows":"parameters"]:JSON.stringify(item[name==="comfyui"?"workflows":"parameters"]||{},null,2))}</textarea>${name==="sd_webui"?'<small class="output-native-help">通用参数可在这里维护；文生图和改图的专属参数可在模型页分别覆盖。</small>':""}</label>${appendWarnings.length?`<div class="output-config-unavailable" data-output-comfyui-append-warnings role="status">${appendWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}</section>`;
     }).join("")}${actions()}</section>`;
   }
   function captureStages(item){
@@ -1152,15 +1201,25 @@ window.CompanionOutputPage=(()=>{
     for(const [index,sub] of (item.submissions||[]).entries())rows.push([`第 ${index+1} 次提交 · ${sub.backend} · ${sub.boundary||""}`,sub.prompts]);
     return rows;
   }
+  function captureWarnings(item){
+    const messages=[];
+    const collect=list=>{if(!Array.isArray(list))return;for(const w of list){const msg=typeof w==="string"?w:w?.message;if(msg&&!messages.includes(msg))messages.push(msg);}};
+    collect(item?.warnings);
+    for(const sub of (item?.submissions||[]))collect(sub?.warnings);
+    return messages;
+  }
   function renderPromptCaptures(){
     const host=root?.querySelector("#outputPromptCaptureWorkspace");if(!host)return;
     const items=promptCaptures?.items||[];
     const sections=promptCaptureDetail?captureStages(promptCaptureDetail):[];
+    const detailWarnings=promptCaptureDetail?captureWarnings(promptCaptureDetail):[];
+    const previewWarnings=liveNaiWeightPreviewWarnings();
     host.innerHTML=`<header><h2>完整提示词对照</h2><button class="button small" type="button" data-output-native-action="capture-refresh"${promptCaptureBusy?" disabled":""}>刷新记录</button></header>
       <p class="output-native-help">开启后仅记录当前角色后续生图请求的完整提示词，保留最近 ${promptCaptures?.retention||40} 份。记录会脱敏且不保存图片载荷；提示词可能包含个人内容，请按需开启。</p>
+      ${previewWarnings.length?`<div class="output-config-unavailable" data-output-nai-weight-preview-warnings role="status">${previewWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}
       <div class="output-native-actions"><button class="button small${promptCaptures?.enabled?"":" primary"}" type="button" data-output-native-action="capture-toggle"${promptCaptureBusy||!promptCaptures?" disabled":""}>${promptCaptures?.enabled?"关闭抓取":"开启抓取"}</button>${items.length?'<button class="button small" type="button" data-output-native-action="capture-clear"'+(promptCaptureBusy?' disabled':'')+'>清空当前角色记录</button>':''}<span>${promptCaptures?promptCaptures.enabled?"抓取已开启":"抓取已关闭":"正在读取抓取状态"}</span><span role="status">${esc(promptCaptureError||promptCaptureNotice)}</span></div>
-      <div class="output-capture-list">${items.map(item=>`<button class="button small" type="button" data-output-native-action="capture-open" data-capture-id="${esc(item.id)}" aria-pressed="${promptCaptureDetail?.id===item.id}"${promptCaptureBusy?" disabled":""}>${esc(formatClock(new Date(item.captured_at)))} · ${esc(item.backend||item.operation||"生图")} · ${item.submissions||0} 次提交</button>`).join("")||'<p class="output-native-help">还没有记录。开启抓取后执行一次生图，再刷新记录。</p>'}</div>
-      ${promptCaptureDetail?`<div class="output-native-actions"><button class="button small" type="button" data-output-native-action="capture-copy">复制完整对照</button><button class="button small" type="button" data-output-native-action="capture-download">下载 JSON</button></div>${sections.map(([label,value],index)=>`<details class="output-capture-section"${index===sections.length-1?" open":""}><summary>${esc(label)}</summary><textarea readonly rows="8" spellcheck="false" aria-label="${esc(label)}">${esc(typeof value==="string"?value:JSON.stringify(value,null,2))}</textarea></details>`).join("")}`:""}`;
+      <div class="output-capture-list">${items.map(item=>`<button class="button small" type="button" data-output-native-action="capture-open" data-capture-id="${esc(item.id)}" aria-pressed="${promptCaptureDetail?.id===item.id}"${promptCaptureBusy?" disabled":""}>${esc(formatClock(new Date(item.captured_at)))} · ${esc(item.backend||item.operation||"生图")} · ${item.submissions||0} 次提交${item.warning_count?` · ${item.warning_count} 条诊断提示`:""}</button>`).join("")||'<p class="output-native-help">还没有记录。开启抓取后执行一次生图，再刷新记录。</p>'}</div>
+      ${promptCaptureDetail?`${detailWarnings.length?`<div class="output-config-unavailable" data-output-capture-warnings role="status">${detailWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}<div class="output-native-actions"><button class="button small" type="button" data-output-native-action="capture-copy">复制完整对照</button><button class="button small" type="button" data-output-native-action="capture-download">下载 JSON</button></div>${sections.map(([label,value],index)=>`<details class="output-capture-section"${index===sections.length-1?" open":""}><summary>${esc(label)}</summary><textarea readonly rows="8" spellcheck="false" aria-label="${esc(label)}">${esc(typeof value==="string"?value:JSON.stringify(value,null,2))}</textarea></details>`).join("")}`:""}`;
   }
   async function loadPromptCaptures(){
     if(promptCaptureBusy||!product()?.role()?.model_api)return;

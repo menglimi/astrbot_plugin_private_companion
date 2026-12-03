@@ -84,7 +84,8 @@ class NativeImageOwner:
             from ..image_prompt_capture import capture_turn
             with capture_turn(self.directory.parent, invocation.scope_key, invocation.invocation_id,
                               invocation.prompt, invocation.negative_prompt, invocation.operation,
-                              dict(invocation.parameters)):
+                              dict(invocation.parameters),
+                              prompt_sources=invocation.envelope.get("image_prompt_sources")):
                 result = await self.backend.execute(invocation, tuple(references), dispatch)
             self._live()
             current = self.store.get(invocation.scope_key, operation["id"])

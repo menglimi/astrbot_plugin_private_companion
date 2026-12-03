@@ -1071,3 +1071,135 @@ test("Album origin filter chips query backend origin_kind & group origin_scope_i
 
   s.page.unmount();
 });
+
+test("ComfyUI append snapshot warning and cross-backend NAI weight preview warnings render cleanly", async () => {
+  const localHost = {innerHTML: ""};
+  const captureHost = {innerHTML: ""};
+  const styleField = {value: "1.2::artist:demo_artist::, soft lighting"};
+  const fixedField = {value: "clean composition"};
+  const nodes = new Map(selectors.map(selector => [selector, [{textContent: "", hidden: false, classList: {toggle() {}}}]]));
+  const single = new Map([
+    ["#outputAlbumWorkspace", {innerHTML: "", hidden: false}],
+    ["#outputAlbumLightbox", {innerHTML: "", hidden: true}],
+    ["[data-output-preview-image]", {hidden: true, src: "", alt: "", removeAttribute() {}}],
+    [".output-image-frame", {dataset: {}}],
+    [".output-image-status span", {textContent: ""}],
+    ["[data-output-native-selector]", {innerHTML: ""}],
+    ["#outputNaiWorkspace", {innerHTML: ""}],
+    ["#outputLocalWorkspace", localHost],
+    ["#outputPromptCaptureWorkspace", captureHost],
+    ["#outputObservationWorkspace", {innerHTML: ""}],
+    ['[data-wb-field="style_prompt"]', styleField],
+    ['[data-wb-field="text2img_fixed_prompt"]', fixedField],
+  ]);
+  const listeners = new Map();
+  let activeSettings = {
+    backend: "comfyui",
+    enabled: true,
+    endpoints: [],
+    operation_routes: {generate: ["comfyui"], edit: []},
+    comfyui: {
+      base_url: "http://127.0.0.1:8188",
+      timeout_seconds: 300,
+      workflows: {
+        generate: {
+          workflow: {
+            "2": {class_type: "CLIPTextEncode", inputs: {text: "0.65::artist:stale_tag::, masterpiece"}},
+          },
+          mapping: {
+            fields: {
+              positive_prompt: {node_id: "2", input_name: "text", kind: "prompt", mode: "append"},
+            },
+            output_node: "5",
+          },
+        },
+      },
+    },
+    sd_webui: {},
+  };
+  const windowObj = {
+    CompanionConfirm: async () => true,
+    CompanionProduct: {
+      scopeKey: () => "role-a",
+      role: () => ({role_id: "role-a", model_api: "model", image_material_api: "image-materials"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint, body) {
+        if (endpoint === "model/image/output") return {settings: activeSettings, nai: null, revision: "r1", host_registered: true};
+        if (endpoint === "model/image/observability") return {images: {total: 0, items: []}, content: {available: false}};
+        if (endpoint === "model/image/review/providers") return {providers: []};
+        if (endpoint === "image-materials/album") return {items: [], next_cursor: null};
+        if (endpoint === "model/image/prompts") {
+          return {
+            enabled: true,
+            retention: 40,
+            items: [{
+              id: "aaaaaaaaaaaaaaaaaaaaaaaa",
+              captured_at: "2026-10-12T04:05:00Z",
+              operation: "generate",
+              backend: "comfyui",
+              submissions: 1,
+              warning_count: 1,
+            }],
+          };
+        }
+        if (endpoint === "model/image/prompts/detail") {
+          return {
+            id: "aaaaaaaaaaaaaaaaaaaaaaaa",
+            model_prompt: "no humans, cozy desk",
+            warnings: [{code: "nai_weight_syntax_on_non_nai_backend", message: "检测到 NovelAI 权重语法（1.2::artist:demo_artist::）"}],
+            submissions: [{backend: "comfyui", boundary: "prompt_workflow", prompts: {workflow_text_inputs: {"2": {text: "0.65::artist:stale_tag::"}}}}],
+          };
+        }
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    document: {createElement: () => ({click() {}, remove() {}}), body: {appendChild() {}}},
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(t, fn) { listeners.set(t, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => single.get(sel) || null,
+    querySelectorAll: sel => nodes.get(sel) || [],
+  };
+  const ctx = {window: windowObj, document: windowObj.document, crypto: {randomUUID: () => "op"}, console, AbortController, Event, setTimeout, clearTimeout, Promise, Math, Date, JSON, Object, String, Array, Map, Set, Error};
+  vm.runInNewContext(source, ctx, {filename: "output-page.js"});
+
+  const settle = async () => {
+    for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+
+  assert.match(localHost.innerHTML, /data-output-comfyui-append-warnings/);
+  assert.match(localHost.innerHTML, /generate\.positive_prompt/);
+  assert.match(localHost.innerHTML, /0\.65::artist:stale_tag::/);
+  assert.match(captureHost.innerHTML, /data-output-nai-weight-preview-warnings/);
+  assert.match(captureHost.innerHTML, /1\.2::artist:demo_artist::/);
+  assert.match(captureHost.innerHTML, /1 条诊断提示/);
+
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "capture-open", captureId: "aaaaaaaaaaaaaaaaaaaaaaaa"}})}});
+  await settle();
+  assert.match(captureHost.innerHTML, /data-output-capture-warnings/);
+  assert.match(captureHost.innerHTML, /检测到 NovelAI 权重语法/);
+
+  // Switching to NAI-only route clears preview warning without breaking NAI workflows.
+  activeSettings = {
+    backend: "nai",
+    enabled: true,
+    endpoints: [],
+    operation_routes: {generate: ["nai"], edit: ["nai"]},
+    comfyui: {base_url: "", workflows: {}},
+    sd_webui: {},
+  };
+  windowObj.CompanionOutputPage.unmount();
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+  assert.doesNotMatch(captureHost.innerHTML, /data-output-nai-weight-preview-warnings/);
+  assert.doesNotMatch(localHost.innerHTML, /data-output-comfyui-append-warnings/);
+
+  windowObj.CompanionOutputPage.unmount();
+});

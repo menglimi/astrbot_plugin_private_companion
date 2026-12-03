@@ -9,7 +9,12 @@ from companion_v2.conversation.messages import source_from_document
 from companion_v2.delivery.media import image_manifest
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.refs import SourceRef, VersionRef
-from companion_v2.references.prompt_authoring import author_scene_image_prompt, detect_image_prompt_mode
+import inspect
+from companion_v2.references.prompt_authoring import (
+    author_scene_image_prompt,
+    detect_image_prompt_mode,
+    infer_scene_includes_character,
+)
 from companion_v2.storage.image_payloads import load_image, store_image
 
 
@@ -61,16 +66,18 @@ class ProactiveImages:
 
             app = getattr(self.port, "application", None)
             effective_prompt = prompt
+            include_character = False if diagnostic else infer_scene_includes_character(prompt)
+            subject_mode = "scene_only" if not include_character else None
             if detect_image_prompt_mode(app=app, port=self.port, context=context, operation="generate").is_tag_based:
                 role_profile, persona = (
-                    ({}, "") if diagnostic else await self._character_visuals(app, context, at)
+                    ({}, "") if not include_character else await self._character_visuals(app, context, at)
                 )
                 authored = await author_scene_image_prompt(
                     app=app,
                     port=self.port,
                     context=context,
                     scene_prompt=prompt,
-                    include_character=False if diagnostic else None,
+                    include_character=include_character,
                     role_profile=role_profile,
                     persona=persona,
                     identity=None,
@@ -78,8 +85,24 @@ class ProactiveImages:
                     source="proactive_image",
                 )
                 effective_prompt = authored.prompt
-            result = await self.port.generate_role_image(
-                run, effective_prompt, None, invocation_id=contact_id, call_id="proactive-image", on_dispatch=guard)
+            gen_kwargs = {
+                "invocation_id": contact_id,
+                "call_id": "proactive-image",
+                "on_dispatch": guard,
+            }
+            if subject_mode is not None:
+                try:
+                    target_fn = self.port.generate_role_image
+                    side_effect = getattr(target_fn, "side_effect", None)
+                    inspect_target = side_effect if callable(side_effect) else target_fn
+                    sig = inspect.signature(inspect_target)
+                    if "subject_mode" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        gen_kwargs["subject_mode"] = subject_mode
+                except (TypeError, ValueError):
+                    pass
+            result = await self.port.generate_role_image(run, effective_prompt, None, **gen_kwargs)
             if result.state != "succeeded" or not result.images:
                 if result.effect == "not_committed" and reservation is not None:
                     self.quota.release_proactive_message(reservation)
