@@ -171,6 +171,8 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(completed.sent, [])
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.create_task(pipeline(delay=True))
+        await asyncio.sleep(0)
+        plugin._record_no_reply.assert_called_once()
         timed_out = plugin._record_no_reply.call_args.args[0]
         self.assertEqual(plugin._record_no_reply.call_args.args[1], "core_pipeline_stalled")
         await asyncio.gather(*plugin._silent_core_notices)
