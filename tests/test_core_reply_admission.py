@@ -416,14 +416,15 @@ class PrivateCoreReplyAdmissionTests(MultiFixture, unittest.IsolatedAsyncioTestC
                          "竟然发现这么漂亮的星图")
         self.assertNotIn('\\"items\\"', request.extra_user_content_parts[-1].text)
 
-    async def test_private_calendar_uses_configured_timezone_without_calling_external_port(self):
+    async def test_private_calendar_uses_configured_timezone_with_automatic_solar_terms_disabled(self):
         from companion_v2.conversation.perception_settings import DEFAULTS
 
         self.app.perception_settings.capture = Mock(return_value={"settings": {
             **DEFAULTS, "calendar_timezone": "UTC", "guidance": "自然地说起当下的时间",
+            "automatic_solar_terms_enabled": False,
         }})
-        external = Mock(side_effect=AssertionError("ordinary core reply must not invoke perception provider"))
-        self.app.messages.solar_term_port = NS(lookup=external)
+        lookup = Mock(side_effect=AssertionError("solar terms are disabled in this window"))
+        self.app.messages.solar_term_port = NS(lookup=lookup)
 
         prepared = (await self.controller.prepare_core_reply(self.event(identifier="core-calendar"))).unwrap()
 
@@ -432,7 +433,7 @@ class PrivateCoreReplyAdmissionTests(MultiFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(prepared["perception_guidance"], "自然地说起当下的时间")
         self.assertTrue(any("current_local_time" in item for item in prepared["perception_instructions"]))
         self.assertIn("perception", prepared["context_sections"])
-        external.assert_not_called()
+        lookup.assert_not_called()
 
     async def test_disabled_calendar_keeps_local_time_without_calendar_or_empty_inspirations(self):
         from companion_v2.conversation.perception_settings import DEFAULTS
