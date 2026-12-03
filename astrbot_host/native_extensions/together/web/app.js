@@ -54,10 +54,12 @@
     audioQueue: [],
     currentAudio: null,
     currentAudioUrl: "",
+    pendingAfterPlaybackAction: "",
     ttsVolume: 1,
     browserUtterance: null,
     draftNode: null,
     cancellableUtterances: new Map(),
+    streamTurnMessages: new Map(),
     objectVideoUrl: "",
     videoSourceLabel: "",
     videoQualityLabel: "",
@@ -598,6 +600,11 @@
         clearDraft();
         clearCancellableUtterances();
         const visibleBotText = sanitizeBotDisplayText(message.text);
+        if (message.replace_stream_bubble && message.stream_turn_id && updateStreamTurnMessage(String(message.stream_turn_id), visibleBotText, true)) {
+          showFullscreenSpeech(visibleBotText);
+          scheduleCallIdleTimer();
+          break;
+        }
         addMessage(
           "bot",
           visibleBotText,
@@ -605,6 +612,17 @@
         );
         showFullscreenSpeech(visibleBotText);
         scheduleCallIdleTimer();
+        break;
+      case "after_playback_action":
+        if (message.action) {
+          if (state.audioQueue.length) {
+            state.audioQueue[state.audioQueue.length - 1].after_playback_action = message.action;
+          } else if (state.currentAudio) {
+            state.pendingAfterPlaybackAction = String(message.action);
+          } else {
+            runAfterPlaybackAction(message.action);
+          }
+        }
         break;
       case "audio":
         clearDraft();
@@ -2309,12 +2327,69 @@
     };
   }
 
+  function updateStreamTurnMessage(turnId, text, replace = false) {
+    const key = String(turnId || "");
+    const content = sanitizeBotDisplayText(text);
+    if (!key || !content) return false;
+    const entry = state.streamTurnMessages.get(key);
+    if (!entry) return false;
+    const nextText = replace ? content : (entry.text ? `${entry.text} ${content}` : content);
+    entry.text = nextText;
+    entry.spans.forEach((span) => {
+      span.textContent = nextText;
+      if (span.parentElement?.parentElement) {
+        span.parentElement.parentElement.scrollTop = span.parentElement.parentElement.scrollHeight;
+      }
+    });
+    return true;
+  }
+
+  function appendStreamTurnMessage(turnId, text, label = "") {
+    const key = String(turnId || "");
+    const content = sanitizeBotDisplayText(text);
+    if (!content) return "";
+    if (key && updateStreamTurnMessage(key, content, false)) {
+      return state.streamTurnMessages.get(key)?.text || content;
+    }
+    const spans = [];
+    transcriptNodes().forEach((container) => {
+      const item = document.createElement("div");
+      item.className = "message bot";
+      if (label) {
+        const small = document.createElement("small");
+        small.textContent = label;
+        item.appendChild(small);
+      }
+      const span = document.createElement("span");
+      span.textContent = content;
+      item.appendChild(span);
+      spans.push(span);
+      container.appendChild(item);
+      while (container.children.length > 40) container.firstElementChild?.remove();
+      container.scrollTop = container.scrollHeight;
+    });
+    if (key) {
+      state.streamTurnMessages.set(key, { text: content, spans });
+      while (state.streamTurnMessages.size > 16) {
+        const oldest = state.streamTurnMessages.keys().next().value;
+        state.streamTurnMessages.delete(oldest);
+      }
+    }
+    return content;
+  }
+
   function revealSpeechMessage(message) {
     if (!message || message.revealed) return;
     message.revealed = true;
     const visible = sanitizeBotDisplayText(message.display_text || message.text);
     if (!visible) return;
-    addMessage("bot", visible, message.source === "watch_comment" ? "观影" : "");
+    const label = message.source === "watch_comment" ? "观影" : "";
+    if (message.stream_turn_id) {
+      const merged = appendStreamTurnMessage(message.stream_turn_id, visible, label);
+      showFullscreenSpeech(merged || visible);
+      return;
+    }
+    addMessage("bot", visible, label);
     showFullscreenSpeech(visible);
   }
 
@@ -2352,6 +2427,9 @@
       text: message.text,
       display_text: message.display_text,
       source: message.source,
+      stream_turn_id: message.stream_turn_id ? String(message.stream_turn_id) : "",
+      seq: Number.isInteger(message.seq) ? message.seq : null,
+      stream_final: Boolean(message.stream_final),
       after_playback_action: message.after_playback_action,
       revealed: false,
     });
@@ -2404,7 +2482,12 @@
     if (state.currentAudio !== audio) return;
     state.currentAudioUrl = "";
     state.currentAudio = null;
-    if (!(playbackCompleted && runAfterPlaybackAction(item?.after_playback_action))) playNextAudio();
+    let action = item?.after_playback_action || "";
+    if (!action && !state.audioQueue.length && state.pendingAfterPlaybackAction) {
+      action = state.pendingAfterPlaybackAction;
+      state.pendingAfterPlaybackAction = "";
+    }
+    if (!(playbackCompleted && runAfterPlaybackAction(action))) playNextAudio();
   }
 
   function speakInBrowser(text, language = "", displayText = "", source = "", afterPlaybackAction = "") {
@@ -2442,6 +2525,7 @@
 
   function stopAudio(preserveFullscreenSpeech = false) {
     state.audioQueue.length = 0;
+    state.pendingAfterPlaybackAction = "";
     const audio = state.currentAudio;
     const audioUrl = state.currentAudioUrl;
     state.currentAudio = null;
