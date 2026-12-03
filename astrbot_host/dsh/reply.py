@@ -97,39 +97,30 @@ async def deliver_report(service, session, report):
     runtime = getattr(getattr(staging, "session", None), "runtime", None)
     if runtime is None or has_inflight_turn(runtime, session["role_key"]):
         return
+    background_ids = []
+    notice = None
+    if report["payload"].get("kind") == "turn_ended":
+        from .report_gate import prepare_end_report
+        gated = await prepare_end_report(service, session, report)
+        if gated is None:
+            return
+        progress, background_ids = gated
+    else:
+        # Urgent notices/errors bypass summary and decision gates.
+        if report["payload"].get("kind") == "interaction":
+            notices = (await service.client.request("session.getNotices", identity(session))).get("notices", [])
+            notice = next((n for n in notices if n.get("noticeId") == report["payload"].get("notice_id")
+                           and n.get("status") == "open" and n.get("responseRequired")), None)
+            if notice is None:
+                service.store.report_state(report["id"], "expired")
+                return
+        progress = {"current_status": report["payload"].get("status", "waiting_input"),
+                    "event": report["payload"], "interpretation": "直接简短汇报这个事件，原始问题和选项由程序附上，不推断任务已完成。"}
+    # Negative decisions cannot reach event preparation, role hooks or chat construction.
     event = make_event(service, session, report)
     target = staging.target_for_event(event)
     if target is None:
         return
-    notice = None
-    if report["payload"].get("kind") == "interaction":
-        notices = (await service.client.request("session.getNotices", identity(session))).get("notices", [])
-        notice = next((n for n in notices if n.get("noticeId") == report["payload"].get("notice_id")
-                       and n.get("status") == "open" and n.get("responseRequired")), None)
-        if notice is None:
-            service.store.report_state(report["id"], "expired")
-            return
-    if report["payload"].get("kind") == "turn_ended":
-        from .summaries import summarize_progress, judge_completion
-        progress = service.store.observation(report["owner"], session["externalSessionId"], "end_summary:" + report["id"])
-        if progress is None:
-            raw = await read_progress(service.client, session)
-            progress = await summarize_progress(service, report["owner"], session, raw)
-            service.store.observe(report["owner"], session["externalSessionId"], "end_summary:" + report["id"], progress)
-        decision = service.store.observation(report["owner"], session["externalSessionId"], "end_judgment:milestone-v1:" + report["id"])
-        if decision is None:
-            previous_report = service.store.observation(report["owner"], session["externalSessionId"], "last_report")
-            decision = await judge_completion(service, {**progress, "previous_delivered_report": previous_report})
-            service.store.observe(report["owner"], session["externalSessionId"], "end_judgment:milestone-v1:" + report["id"], decision)
-        if not decision["notify"]:
-            service.store.report_state(report["id"], "suppressed")
-            return
-        progress = {**progress, "completion_assessment": decision,
-                    "caution": "判断只是基于摘要的建议，不是独立验收。unknown时必须说明完成情况待确认。"}
-    else:
-        # Urgent notices/errors never wait for summary or completion models.
-        progress = {"current_status": report["payload"].get("status", "waiting_input"),
-                    "event": report["payload"], "interpretation": "直接简短汇报这个事件，原始问题和选项由程序附上，不推断任务已完成。"}
     if has_inflight_turn(runtime, session["role_key"]):
         return
     import asyncio
@@ -169,6 +160,8 @@ async def deliver_report(service, session, report):
         config = MainAgentBuildConfig(tool_call_timeout=15, streaming_response=False,
                                       computer_use_runtime="none", add_cron_tools=False,
                                       provider_settings={}, subagent_orchestrator={})
+        from .report_gate import logger as gate_logger
+        gate_logger.info("[CompanionV2] DSH chat model build report=%s kind=%s", report["id"], report["payload"].get("kind"))
         built = await build_main_agent(event=event, plugin_context=service.context, config=config,
                                        req=request, apply_reset=False)
         if built is None or built.reset_coro is None:
@@ -226,6 +219,9 @@ async def deliver_report(service, session, report):
         if notice is not None and "作答目标：" + str(notice["noticeId"]) not in confirmed:
             return
         service.store.report_state(report["id"], "sent")
+        if background_ids:
+            from .report_gate import consume_background
+            consume_background(service.store, report["owner"], session["externalSessionId"], report["id"], background_ids)
         service.store.observe(report["owner"], session["externalSessionId"], "last_report",
                               {"id": report["id"], "text": safe_text(text, 12000), "time": time.time()})
         if notice is not None:
