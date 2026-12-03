@@ -821,9 +821,10 @@ class LayaDecisionClient:
                 "supported": "摘要提供明确的结果与验证证据，且没有未完成事项。",
                 "partial": "已有进展，但仍有明确未完成或未验证事项。",
                 "unknown": "缺少可靠证据，无法确认是否完成。"}},
-            "notification": {"type": "choice", "instructions": "决定是否向主人汇报这次普通轮次结束。新结果、实质进展、需要行动或完成仍待确认时应汇报；仅重复且无新进展可以跳过。审批、问题、错误由程序直接通知，不由此决定。", "criteria": {
-                "send": "有实质结果、进展、待确认事项或需要主人行动。",
-                "skip": "纯重复且没有新事实、待确认变化或行动需求。"}}
+            "notification": {"type": "choice", "instructions": "普通轮次结束仅在确认整个任务已完成，或相对上次已送达汇报取得重大进展时通知。重大进展须有可核实的新里程碑，例如关键阻塞已解决、核心功能跑通、关键验证通过或可用交付物产出。一般代码修改、继续调查、小步推进、轮次结束、完成待确认均不通知。已汇报的同一成果不可重复通知。资料不足选skip。审批、问题、错误由程序直接通知，不由此决定。", "criteria": {
+                "completed": "整个任务有明确完成与验证证据，没有未完成事项，且是新的完成结果。",
+                "major_progress": "尚未完全完成，但有明确证据支持此前尚未汇报的重大里程碑。",
+                "skip": "小幅进展、无证据、未知完成、重复结果或未达到重大里程碑。"}}
         }
         state = json.dumps({"source": "dsh_bounded_summary", "evidence": summary}, ensure_ascii=False, separators=(",", ":"))
         if len(state) > 20000:
@@ -849,7 +850,8 @@ class LayaDecisionClient:
             if choice not in question["criteria"]:
                 raise LayaClientError("laya_contract_invalid", "Laya returned an unsupported DSH category")
             result[name] = choice
-        return {"completion": result["completion"], "notify": result["notification"] == "send"}
+        return {"completion": result["completion"], "notify": result["notification"] != "skip",
+                "notification": result["notification"]}
 
     async def probe(self, *, enabled_fields=None) -> LayaDecision:
         return await self.decide({

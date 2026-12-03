@@ -49,14 +49,28 @@ class Summaries(unittest.IsolatedAsyncioTestCase):
   with patch('astrbot_host.dsh.summaries.native_decision',AsyncMock(return_value={'status':'ok','completion':'supported','notify':True})):
    result=await judge_completion(self.service,{'evidence':[]})
   self.assertEqual(result['completion'],'unknown')
- async def test_judge_failure_notifies(self):
+ async def test_judge_failure_suppresses_routine_notification(self):
   with patch('astrbot_host.dsh.summaries.native_decision',AsyncMock(side_effect=TimeoutError)):
    result=await judge_completion(self.service,{})
-  self.assertTrue(result['notify']);self.assertEqual(result['completion'],'unknown')
+  self.assertFalse(result['notify']);self.assertEqual(result['completion'],'unknown')
  async def test_actual_model_call_has_no_history_or_tools(self):
   provider=NS(text_chat=AsyncMock(return_value=NS(completion_text='{"summary":"test"}',tools_call_name=[])))
   self.service.context=NS(get_provider_by_id=lambda identifier:provider)
   await model_json(self.service,'system',{'bounded':'data'})
   args=provider.text_chat.call_args.kwargs
   self.assertEqual(args['contexts'],[]);self.assertNotIn('func_tool',args);self.assertEqual(args['max_tokens'],1200)
+ async def test_only_verified_completion_or_major_milestone_notifies(self):
+  cases=[
+   ('supported','completed',['all checks passed'],[],True),
+   ('supported','completed',[],[],False),
+   ('supported','completed',['some checks passed'],['remaining acceptance'],False),
+   ('partial','major_progress',['core flow now passes'],['other work'],True),
+   ('partial','major_progress',[],['other work'],False),
+   ('partial','skip',['edited a small file'],['other work'],False),
+   ('unknown','skip',[],[],False)]
+  for completion,notification,evidence,remaining,expected in cases:
+   with self.subTest(completion=completion,notification=notification,evidence=evidence,remaining=remaining):
+    with patch('astrbot_host.dsh.summaries.native_decision',AsyncMock(return_value={'status':'ok','completion':completion,'notification':notification,'notify':notification!='skip'})):
+     actual=await judge_completion(self.service,{'evidence':evidence,'remaining':remaining})
+    self.assertEqual(actual['notify'],expected)
 if __name__=='__main__':unittest.main()

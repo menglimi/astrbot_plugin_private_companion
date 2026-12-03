@@ -88,7 +88,7 @@ async def native_decision(service, summary):
 
 
 async def judge_completion(service, summary):
-    fallback = {"completion": "unknown", "notify": True, "reason": "完成情况待确认；内部决策模型暂不可用。"}
+    fallback = {"completion": "unknown", "notify": False, "reason": "内部决策模型暂不可用；普通结束事件不主动通知。"}
     try:
         result = await native_decision(service, summary)
         if result.get("status") != "ok" or result.get("completion") not in {"supported", "partial", "unknown"} or type(result.get("notify")) is not bool:
@@ -96,7 +96,13 @@ async def judge_completion(service, summary):
         completion = result["completion"]
         if completion == "supported" and (not summary.get("evidence") or summary.get("remaining")):
             completion = "unknown"
-        return {"completion": completion, "notify": result["notify"], "source": "plugin_internal_laya", "reason": "内部决策模型基于有界摘要进行判断；不等同于独立验收。"}
+        notification = result.get("notification", "skip")
+        verified = bool(summary.get("evidence")) and not summary.get("summary_unavailable")
+        notify = result["notify"] and verified and (
+            notification == "completed" and completion == "supported"
+            or notification == "major_progress")
+        return {"completion": completion, "notify": bool(notify), "notification": notification,
+                "source": "plugin_internal_laya", "reason": "仅有证据的新完成结果或重大进展主动汇报。"}
     except asyncio.CancelledError:
         raise
     except Exception as error:

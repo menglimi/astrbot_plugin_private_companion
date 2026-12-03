@@ -116,10 +116,11 @@ async def deliver_report(service, session, report):
             raw = await read_progress(service.client, session)
             progress = await summarize_progress(service, report["owner"], session, raw)
             service.store.observe(report["owner"], session["externalSessionId"], "end_summary:" + report["id"], progress)
-        decision = service.store.observation(report["owner"], session["externalSessionId"], "end_judgment:laya:" + report["id"])
+        decision = service.store.observation(report["owner"], session["externalSessionId"], "end_judgment:milestone-v1:" + report["id"])
         if decision is None:
-            decision = await judge_completion(service, progress)
-            service.store.observe(report["owner"], session["externalSessionId"], "end_judgment:laya:" + report["id"], decision)
+            previous_report = service.store.observation(report["owner"], session["externalSessionId"], "last_report")
+            decision = await judge_completion(service, {**progress, "previous_delivered_report": previous_report})
+            service.store.observe(report["owner"], session["externalSessionId"], "end_judgment:milestone-v1:" + report["id"], decision)
         if not decision["notify"]:
             service.store.report_state(report["id"], "suppressed")
             return
