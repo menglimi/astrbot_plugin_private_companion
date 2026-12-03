@@ -16,6 +16,7 @@ from .bridge import BridgeClient, BridgeError
 from .progress import read_progress, safe_text
 from .provenance import is_internal
 from .store import BridgeStore
+from .task_selection import confirm_clarification, resolve_continue
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,8 @@ class DshTasks:
         self._report_tasks = {}
         from weakref import WeakKeyDictionary
         self._presentations = WeakKeyDictionary()
+        self._continue_offers = WeakKeyDictionary()
+        self._continue_clarifications = {}
 
     @staticmethod
     def notice_version(notice):
@@ -51,14 +54,19 @@ class DshTasks:
         return stable_id(notice.get("noticeId", notice.get("notice_id")), notice.get("revision"), actions)
 
     def decorate_response(self, event, response):
+        if not response or getattr(response, "role", None) != "assistant" or getattr(response, "tools_call_name", None):
+            return
         offered = self._presentations.get(event, ())
-        if not offered or not response or getattr(response, "role", None) != "assistant" or getattr(response, "tools_call_name", None):
+        clarification = self._continue_offers.get(event)
+        choice = clarification[0].prompt if clarification and clarification[1] else ""
+        if not offered and not choice:
             return
         from .reply import render_notice
-        appendix = "\n\n".join(render_notice(notice) for _, notice in offered)
+        notices = "\n\n".join(render_notice(notice) for _, notice in offered)
         text = str(getattr(response, "completion_text", "") or "")
-        if appendix and appendix not in text:
-            response.completion_text = text + "\n\n" + appendix
+        appendix = [part for part in (notices, choice) if part and part not in text]
+        if appendix:
+            response.completion_text = "\n\n".join([text, *appendix] if text else appendix)
             for part in getattr(getattr(response, "result_chain", None), "chain", ()) or ():
                 if type(getattr(part, "text", None)) is str:
                     part.text = response.completion_text
@@ -71,6 +79,7 @@ class DshTasks:
         for session, notice in self._presentations.get(event, ()):
             if "作答目标：" + str(notice["noticeId"]) in text:
                 self.confirm_notice(event.unified_msg_origin, session, notice)
+        confirm_clarification(self, event, text)
 
     @staticmethod
     def control_text(text, session, notice, *, require_task=False, require_notice=False):
@@ -179,11 +188,11 @@ class DshTasks:
                            "peer_id": str(event.get_sender_id())}
                 self.store.bind(owner, session)
                 return {"ok": True, "bound": task_id}
-            resolved_continue = None
+            clarification = None
             if operation == "continue":
-                from .task_selection import resolve_continue
-                resolved_continue = resolve_continue(self, owner, context, event.message_str, task_id)
-            session = resolved_continue[0] if resolved_continue else self.select(owner, task_id)
+                session, clarification = resolve_continue(self, event, context, task_id)
+            else:
+                session = self.select(owner, task_id)
             self.check_binding(session, context)
             if operation == "progress":
                 from .summaries import detailed_requested, summarize_progress
@@ -223,9 +232,10 @@ class DshTasks:
                     shown = self.store.observation(owner, session["externalSessionId"], "presented:" + str(notice["noticeId"]))
                     if shown != self.notice_version(notice):
                         raise BridgeError("这个请求尚未向你完整展示或内容已变化，请先查询任务进度。")
-                text = resolved_continue[1] if resolved_continue else self.control_text(str(event.message_str or ""), session, notice,
-                                         require_task=len(self.store.bindings(owner)) > 1,
-                                         require_notice=len(pending) > 1 and notice is not None)
+                text = "继续" if operation == "continue" else self.control_text(
+                    str(event.message_str or ""), session, notice,
+                    require_task=len(self.store.bindings(owner)) > 1, require_notice=len(pending) > 1,
+                )
                 data = json.loads(input_json) if input_json else None
                 authorize_control(text, operation, notice, data)
                 current_context = await self.authorize(event)
@@ -233,15 +243,20 @@ class DshTasks:
                 self.check_binding(live_session, current_context)
                 if identity(live_session) != identity(session):
                     raise BridgeError("任务绑定已变化，请重新查询任务进度。")
+                if operation == "continue":
+                    selected, current_clarification = resolve_continue(self, event, current_context, task_id)
+                    if selected != live_session or current_clarification is not clarification:
+                        raise BridgeError("任务选择已变化，请重新发送继续指令。")
                 # One mutation per authenticated human platform message, even
                 # if the model changes the target/decision on its second call.
                 key = stable_id("control", owner, str(event.message_obj.message_id))
-                if not self.store.reserve(key):
-                    return {"ok": False, "receipt": self.store.receipt(key),
+                intent_key = stable_id("control", owner, clarification.message_id) if clarification else None
+                if not self.store.reserve(key, intent_key=intent_key):
+                    receipt = self.store.receipt(key) or (self.store.receipt(intent_key) if intent_key else None)
+                    return {"ok": False, "receipt": receipt,
                             "message": "本条用户消息已提交过操作；结果未知时请先查询，不得再次执行。"}
-                if resolved_continue:
-                    from .task_selection import consume_clarification
-                    consume_clarification(self, resolved_continue[2])
+                if clarification:
+                    self._continue_clarifications.pop(clarification.scope)
                 if operation == "continue":
                     result = await self.client.request("session.startTurn", {
                         **identity(session), "content": "请继续先前尚未完成的任务，先检查当前状态，避免重复已经完成的操作。",
@@ -250,7 +265,7 @@ class DshTasks:
                     result = await self.client.request("session.respondInteraction", {
                         **identity(session), "noticeId": notice["noticeId"], "actionId": operation,
                         **({"inputData": data} if operation == "submit" else {})})
-                self.store.finish(key, result)
+                self.store.finish(key, result, intent_key=intent_key)
                 return {"ok": result.get("ok") is not False and result.get("accepted", True), "receipt": result}
         except (BridgeError, ValueError, KeyError) as error:
             return {"ok": False, "error": safe_text(str(error), 500)}
