@@ -471,6 +471,47 @@ class ExplicitStickerRequestRegexTests(unittest.TestCase):
                 requested = matches(REQUEST, text) and not matches(OPT_OUT, text)
                 self.assertFalse(requested, f"Opt-out must suppress explicit request for: {text!r}")
 
+    def test_multi_clause_natural_explicit_sticker_requests_and_opt_out_precedence(self):
+        multi_clause_positives = (
+            "你帮我看看你现在房间里摆了什么，窗外天气怎么样呀？顺便给我发个表情包试试",
+            "你看看房间里有什么？顺便给我发个表情包试试",
+            "天气真冷，对了给这条消息贴个表情包试试",
+            "天气真冷，对了，给这条消息贴个表情包试试",
+            "今天好累\n另外来张表情包看看",
+            "晚饭吃什么呀；还有给我配个表情包吧",
+            "这题终于写完了！然后再发个表情包试试",
+            "明天降温了，可以顺便给我发个表情包吗？",
+            "外面在下雪，而且也想看表情包呀",
+            "最后表情包来一张！",
+        )
+        for text in multi_clause_positives:
+            with self.subTest(text=text):
+                self.assertTrue(matches(REQUEST, text), f"Expected multi-clause explicit request match for: {text!r}")
+                self.assertFalse(matches(OPT_OUT, text), f"Unexpected opt-out match for: {text!r}")
+
+        multi_clause_non_requests = (
+            "这个表情包好搞笑",
+            "刚才那个表情包不错",
+            "哈哈，这个表情包好搞笑，刚才那个表情包不错",
+            "今天聊得真开心，对了刚才那个表情包不错",
+            "表情包，我最近存了好多",
+            "你帮我看看房间里有什么？平时你会发表情包吗",
+        )
+        for text in multi_clause_non_requests:
+            with self.subTest(text=text):
+                self.assertFalse(matches(REQUEST, text), f"False positive multi-clause request for: {text!r}")
+
+        opt_out_conflicts = (
+            "别发表情包，给我发个表情包",
+            "顺便给我发个表情包试试，算了别发表情包",
+            "天气真冷，不要再发表情包了，对了给这条消息贴个表情包试试",
+            "以后别贴表情包；顺便给我发个表情包试试",
+        )
+        for text in opt_out_conflicts:
+            with self.subTest(text=text):
+                self.assertTrue(matches(OPT_OUT, text), f"Expected opt-out match for: {text!r}")
+                self.assertFalse(matches(REQUEST, text), f"Opt-out must suppress multi-clause REQUEST for: {text!r}")
+
     def test_prepare_native_sets_explicit_request_flag_and_bypasses_zero_probability(self):
         import sqlite3
         from contextlib import contextmanager
@@ -527,11 +568,21 @@ class ExplicitStickerRequestRegexTests(unittest.TestCase):
         self.assertEqual(prefs.state(context, "turn-req"), (False, True))
         self.assertTrue(prefs.available(context, "turn-req", zero_prob_settings))
 
+        prefs.prepare_native(
+            context,
+            "turn-multi-req",
+            event_id="1249814033",
+            text="你看看房间里有什么？顺便给我发个表情包试试",
+            at=now,
+        )
+        self.assertEqual(prefs.state(context, "turn-multi-req"), (False, True))
+        self.assertTrue(prefs.available(context, "turn-multi-req", zero_prob_settings))
+
         prefs.prepare_native(context, "turn-casual", event_id="1249814034", text="这个表情包真好玩", at=now)
         self.assertEqual(prefs.state(context, "turn-casual"), (False, False))
         self.assertFalse(prefs.available(context, "turn-casual", zero_prob_settings))
 
-        prefs.prepare_native(context, "turn-optout", event_id="1249814035", text="别发表情包", at=now)
+        prefs.prepare_native(context, "turn-optout", event_id="1249814035", text="别发表情包，给我发个表情包", at=now)
         self.assertEqual(prefs.state(context, "turn-optout"), (True, False))
         self.assertFalse(prefs.available(context, "turn-optout", zero_prob_settings))
         conn.close()
