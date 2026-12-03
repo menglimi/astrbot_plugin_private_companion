@@ -223,6 +223,7 @@ class RecallSendDenialStopEventTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_non_silent_send_denial_still_raises_without_silent_suppression(self):
         event = _FakeEvent(message_id=12345)
+        req = NS(conversation=NS(cid="cid-non-silent"))
         prepared = {
             "channel": "group",
             "event_id": "12345",
@@ -233,13 +234,18 @@ class RecallSendDenialStopEventTests(unittest.IsolatedAsyncioTestCase):
             return Outcome.failed("core_reply_context_changed", "context changed")
 
         prepare_core_reply_event(event, prepared, authorize=authorize)
+        event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_active_provider_request"] = req
         activate_core_reply_delivery_guard(event)
 
         with self.assertRaises(TaskError) as raised:
             await event.send(MessageChain([Plain("hello")]))
         self.assertEqual(raised.exception.code, "core_reply_context_changed")
-        self.assertFalse(event.is_stopped())
+        # Non-silent send denials still raise (not silently swallowed), while also
+        # stopping event + clearing req.conversation so unsent turns never leak into history.
+        self.assertTrue(event.is_stopped())
+        self.assertIsNone(req.conversation)
         self.assertFalse(event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["silent_suppressed"])
+        self.assertTrue(event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["denial_notified"])
         restore_core_reply_event(event)
 
 
@@ -807,6 +813,134 @@ class MainRecallAndReactionHookTests(unittest.IsolatedAsyncioTestCase):
         plugin.staging.authorize_core_reply.assert_not_called()
         ENTRY.restore_core_reply_event(event)
         self.assertEqual(entry_core_reply.active_core_reply_count(), 0)
+
+    async def test_all_suppressed_and_denied_paths_block_history_leak(self):
+        import sys
+        from tests.test_main_no_reply import ENTRY
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        plugin.staging = NS(session=None, now=lambda: datetime.now(timezone.utc), target_for_event=lambda _ev: None)
+        plugin._private_reply_followups = lambda: NS(finish=lambda _ev: None)
+        plugin._observe_core_phase = lambda *_a, **_k: None
+        plugin._watch_empty_core_reply = lambda *_a, **_k: None
+        plugin._adopt_core_reply_delivery = lambda _ev: None
+        plugin._apply_private_follow_ups_to_request = lambda _ev, _req: None
+        plugin._record_no_reply = lambda *_a, **_k: None
+
+        # 1. Request-phase denials (source_revoked, source_expired, delivery_lease_lost, role_changed)
+        for code in ("source_revoked", "source_expired", "delivery_lease_lost", "role_changed"):
+            with self.subTest(request_denial=code):
+                ev = _FakeEvent(message_id=77001)
+                req = NS(contexts=[], conversation=NS(cid=f"cid-{code}"), func_tool=None, system_prompt="")
+                plugin.staging.authorize_core_reply = AsyncMock(return_value=Outcome.failed(code, f"denied: {code}"))
+                ENTRY.prepare_core_reply_event(
+                    ev,
+                    {"channel": "group", "event_id": "77001", "context": NS(scope=_make_scope())},
+                    authorize=AsyncMock(return_value=Outcome.success(True)),
+                )
+                await plugin.prepare_companion_core_request(ev, req)
+                self.assertTrue(ev.is_stopped())
+                self.assertIsNone(req.conversation)
+                ENTRY.restore_core_reply_event(ev)
+
+        # 2. Send-phase group_participation skip (sync & streaming) and _text_presentation_removed
+        for streaming in (False, True):
+            with self.subTest(group_skip_streaming=streaming):
+                ev = _FakeEvent(message_id=77002, streaming=streaming)
+                req = NS(conversation=NS(cid="cid-skip"))
+                prepare_core_reply_event(
+                    ev,
+                    {"channel": "group", "event_id": "77002", "context": NS(scope=_make_scope())},
+                    authorize=AsyncMock(return_value=Outcome.success(True)),
+                )
+                st = ev.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+                st["_active_provider_request"] = req
+                st["group_participation"] = {"mode": "skip"}
+                activate_core_reply_delivery_guard(ev)
+                if streaming:
+                    await ev.send_streaming("stream")
+                else:
+                    await ev.send(MessageChain([Plain("skipped")]))
+                self.assertTrue(ev.is_stopped())
+                self.assertIsNone(req.conversation)
+                restore_core_reply_event(ev)
+
+        # 3. Streaming non-silent send denial (e.g. delivery_lease_lost / role_changed)
+        ev_stream_deny = _FakeEvent(message_id=77003, streaming=True)
+        req_stream_deny = NS(conversation=NS(cid="cid-stream-deny"))
+        prepare_core_reply_event(
+            ev_stream_deny,
+            {"channel": "private", "event_id": "77003", "context": NS(scope=_make_scope(kind=ScopeKind.PRIVATE))},
+            authorize=AsyncMock(return_value=Outcome.failed("delivery_lease_lost", "lease lost")),
+        )
+        ev_stream_deny.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_active_provider_request"] = req_stream_deny
+        activate_core_reply_delivery_guard(ev_stream_deny)
+        with self.assertRaises(TaskError):
+            await ev_stream_deny.send_streaming("stream")
+        self.assertTrue(ev_stream_deny.is_stopped())
+        self.assertIsNone(req_stream_deny.conversation)
+        restore_core_reply_event(ev_stream_deny)
+
+        # 4. on_agent_done suppresses history for group skip, _text_presentation_removed, and denial_notified
+        for label, patch_state in (
+            ("group_skip", {"group_participation": {"mode": "skip"}}),
+            ("text_removed", {"_text_presentation_removed": True}),
+            ("denial_notified", {"denial_notified": True}),
+        ):
+            with self.subTest(agent_done=label):
+                ev = _FakeEvent(message_id=77004)
+                req = NS(conversation=NS(cid=f"cid-done-{label}"))
+                runner = _FakeRunner(ev, req=req)
+                ENTRY.prepare_core_reply_event(
+                    ev,
+                    {"channel": "group", "event_id": "77004", "context": NS(scope=_make_scope())},
+                    authorize=AsyncMock(return_value=Outcome.success(True)),
+                )
+                st = ev.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+                st["_active_provider_request"] = req
+                st.update(patch_state)
+                await plugin.observe_companion_core_agent_done(
+                    ev, runner.run_context, NS(role="assistant", completion_text="unsent"),
+                )
+                self.assertTrue(ev.is_stopped())
+                self.assertIsNone(req.conversation)
+                ENTRY.restore_core_reply_event(ev)
+
+    async def test_negative_onebot_forward_id_passes_signed_int_to_get_forward_msg(self):
+        from astrbot_host.core_reply_forwards import _fetch_forward_nodes
+
+        calls: list[dict] = []
+
+        async def call_action(action: str, **params):
+            self.assertEqual(action, "get_forward_msg")
+            calls.append(dict(params))
+            # Simulate typed OneBot server that only accepts integer message_id/id.
+            if isinstance(params.get("message_id"), int):
+                return {"data": {"messages": [{"sender": {"nickname": "A"}, "content": "hi"}]}}
+            return {"data": {"messages": []}}
+
+        nodes = await _fetch_forward_nodes(
+            call_action,
+            "-2066291913",
+            fetch_timeout=2.0,
+            deadline=10.0,
+            clock=lambda: 0.0,
+        )
+        self.assertIsNotNone(nodes)
+        self.assertEqual(len(nodes), 1)
+        self.assertIn({"message_id": -2066291913}, calls)
+
+        # Zero must never emit integer 0 params.
+        zero_calls: list[dict] = []
+
+        async def call_action_zero(action: str, **params):
+            zero_calls.append(dict(params))
+            return {}
+
+        await _fetch_forward_nodes(
+            call_action_zero, "0", fetch_timeout=2.0, deadline=10.0, clock=lambda: 0.0,
+        )
+        self.assertEqual(zero_calls, [{"message_id": "0"}, {"id": "0"}])
 
 
 if __name__ == "__main__":

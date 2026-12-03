@@ -672,6 +672,8 @@ def prepare_core_reply_event(
                     _clear_suppressed_result_chain(event)
                     suppress_recalled_turn_history(event, req=active_req)
                     return None
+                if state.get("denial_notified"):
+                    suppress_recalled_turn_history(event, req=active_req)
                 raise
 
         def arm_private_reply_interrupt() -> None:
@@ -724,6 +726,7 @@ def prepare_core_reply_event(
                         pass
                 return send_result
             if state.get("silent_suppressed") or state.get("group_participation", {}).get("mode") == "skip":
+                suppress_recalled_turn_history(event)
                 return None
             if private_reply_interrupted(state):
                 return None
@@ -742,6 +745,8 @@ def prepare_core_reply_event(
             voice_source = getattr(message, "_companion_v2_voice_source", _plain_text(message))
             message = present_core_reply_message(event, message, from_stream=True)
             if message is None:
+                if state.get("_text_presentation_removed"):
+                    suppress_recalled_turn_history(event)
                 return None
             if state.get("_voice_authored") and hasattr(message, "chain"):
                 object.__setattr__(message, "_companion_v2_voice_source", voice_source)
@@ -937,6 +942,8 @@ def prepare_core_reply_event(
                     _clear_suppressed_result_chain(event)
                     suppress_recalled_turn_history(event, req=active_req)
                     return None
+                if state.get("denial_notified"):
+                    suppress_recalled_turn_history(event, req=active_req)
                 raise
 
         async def guarded_streaming(*args: Any, **kwargs: Any) -> Any:
@@ -970,6 +977,7 @@ def prepare_core_reply_event(
                     return await state["_original_send_streaming"](*ext_args, **ext_kwargs)
                 return await state["_original_send_streaming"](*args, **kwargs)
             if state.get("silent_suppressed") or state.get("group_participation", {}).get("mode") == "skip":
+                suppress_recalled_turn_history(event)
                 notify_delivery("finished")
                 restore_core_reply_event(event)
                 return None

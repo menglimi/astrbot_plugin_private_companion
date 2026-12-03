@@ -6,7 +6,7 @@
 
 边界约束：
 - 仅在 OneBot / aiocqhttp 平台且存在 ``bot.call_action`` 时暴露，非 OneBot 平台完全隐藏；
-- 目标 ``message_id`` 接受有符号非零整数（兼容 SnowLuma / NapCat 的负数 ID），严格拒绝 0；
+- 目标 ``message_id`` 接受有符号非零整数（兼容 OneBot v11 / NapCat / QQNT 的负数 ID），严格拒绝 0；
 - 单轮每条目标消息最多贴 1 次；调用未确认或异常时不重试，返回结构化反馈，绝不中断回复。
 """
 
@@ -76,7 +76,7 @@ TOOL_PARAMETERS: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-# QQNT / NapCat / SnowLuma 常用系统表情 ID（emoji_type="1"）。
+# OneBot v11 / NapCat / QQNT 常用系统表情 ID（emoji_type="1"）。
 _EMOJI_ALIAS_GROUPS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (76, ("赞", "点赞", "强", "棒", "好棒", "thumbs_up", "thumbsup", "like", "good", "👍")),
     (66, ("爱心", "心", "红心", "喜欢", "比心", "heart", "love", "❤", "♥", "💖", "💗")),

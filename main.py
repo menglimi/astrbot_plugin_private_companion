@@ -2107,10 +2107,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._record_no_reply(event, "core_reply_authorization_changed", origin_key=origin_key,
                                   channel=channel, event_ref=event_ref, stage="model_request",
                                   turn=event_ref, code=code or "authorization_denied")
-            if code in SILENT_SEND_DENIAL_CODES:
-                suppress_recalled_turn_history(event, req=req)
-            else:
-                event.stop_event()
+            suppress_recalled_turn_history(event, req=req)
             unregister_active_core_reply(event)
             return
         state["_active_provider_request"] = req
@@ -2544,7 +2541,14 @@ class PrivateCompanionV2StagingPlugin(Star):
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         runner = active_core_runner(event, run_context)
         recall_aborted = isinstance(state, dict) and bool(state.get("recall_aborted"))
-        if recall_aborted or (isinstance(state, dict) and state.get("silent_suppressed")):
+        turn_suppressed = isinstance(state, dict) and (
+            recall_aborted
+            or bool(state.get("silent_suppressed"))
+            or (state.get("group_participation") or {}).get("mode") == "skip"
+            or bool(state.get("_text_presentation_removed"))
+            or bool(state.get("denial_notified"))
+        )
+        if turn_suppressed:
             suppress_recalled_turn_history(event, runner=runner)
         if not recall_aborted:
             await complete_generated_image_delivery(event, response, runner=runner)
