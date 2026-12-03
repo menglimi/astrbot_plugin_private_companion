@@ -263,6 +263,24 @@ class BridgeTransportTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(self.client.connected)
             connect.assert_not_awaited()
 
+    async def test_cancelled_initialization_requires_a_new_handshake(self):
+        started = asyncio.Event()
+
+        async def wait_for_initialization(*_args, **_kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(self.client, "request", side_effect=wait_for_initialization):
+            task = asyncio.create_task(self.client.connect())
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertFalse(self.client.connected)
+        self.assertEqual(self.client.features, {})
+        self.assertEqual(await self.client.request("ping"), {"echo": {}})
+        self.assertEqual([call["method"] for call in self.requests], ["initialize", "ping"])
+
     async def test_ipv6_loopback_is_allowed_by_endpoint_policy(self):
         self.write_endpoint(host="::1")
         with patch.object(bridge.asyncio, "open_connection", new_callable=AsyncMock,

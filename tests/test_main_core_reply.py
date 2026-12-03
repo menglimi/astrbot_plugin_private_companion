@@ -130,7 +130,7 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         plugin._record_no_reply = Mock()
         prepared = {"event_ref": "silent-event", "origin_key": "origin", "channel": "private"}
 
-        async def pipeline(*, request_seen=False, sent=False, stopped=False):
+        async def pipeline(*, request_seen=False, sent=False, stopped=False, delay=False):
             event = CoreReplyEvent()
             event.get_sender_id = lambda: "200"
             ENTRY.prepare_core_reply_event(event, prepared, authorize=AsyncMock())
@@ -140,6 +140,9 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
             event._has_send_oper = sent
             if stopped:
                 event.stop_event()
+            if delay:
+                plugin._watch_core_handoff_delay(event, prepared["event_ref"], timeout_seconds=0)
+                await asyncio.sleep(0.001)
             return event
 
         for options in ({"request_seen": True}, {"sent": True}, {"stopped": True}):
@@ -161,6 +164,18 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         await asyncio.gather(*plugin._silent_core_notices)
         self.assertEqual(denied.sent, [])
+
+        plugin.staging.authorize_core_reply.return_value = Outcome.success(True)
+        plugin._record_no_reply.reset_mock()
+        completed = await asyncio.create_task(pipeline(request_seen=True, delay=True))
+        self.assertEqual(completed.sent, [])
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.create_task(pipeline(delay=True))
+        timed_out = plugin._record_no_reply.call_args.args[0]
+        self.assertEqual(plugin._record_no_reply.call_args.args[1], "core_pipeline_stalled")
+        await asyncio.gather(*plugin._silent_core_notices)
+        self.assertEqual(len(timed_out.sent), 1)
+        self.assertIn("可以再发一次", timed_out.sent[0].chain[0].text)
 
     async def test_same_native_message_id_is_suppressed_before_a_second_turn(self):
         plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)

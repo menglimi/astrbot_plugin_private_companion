@@ -239,6 +239,22 @@ class DshServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.receipt_for(event))
         self.assertIn("session.getState", [method for method, _ in self.client.calls])
 
+    async def test_unbinding_during_control_revalidation_prevents_the_effect(self):
+        calls = 0
+
+        async def changing_authorization(_event):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.service.store.unbind(OWNER_UMO, TASK)
+            return role_context()
+
+        self.service.authorize = changing_authorization
+        event = FakeEvent()
+        self.assert_denied(await self.service.tool(event, "continue", TASK))
+        self.assertEqual(self.client.effects, [])
+        self.assertIsNone(self.receipt_for(event))
+
     async def test_continue_requires_explicit_real_message_short_command(self):
         for text in ["不要继续", "他说继续", "继续吗？", "如果失败就继续", "继续但先等一下"]:
             with self.subTest(text=text):

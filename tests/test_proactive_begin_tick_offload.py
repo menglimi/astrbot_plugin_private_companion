@@ -86,6 +86,7 @@ class ProactiveTickOffloadAndCoveringScanTests(unittest.IsolatedAsyncioTestCase)
         coord._workers = {}
         coord._judges = {}
         coord._maintenance_contexts = {}
+        coord._candidate_pages = {}
         coord._cursor = 0
         coord._native_cursor = 0
         coord._role_cursor = 0

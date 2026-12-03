@@ -68,7 +68,7 @@ from companion_v2.adapters.astrbot.voice_stt import (
     trusted_stt_extra_with_source,
 )
 
-from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+from .core_reply import CORE_REPLY_CONTEXT_EXTRA, assert_core_reply_connection
 from .core_reply_context import (
     CURRENT_TIME_MEANING,
     GROUP_INSTRUCTION,
@@ -1549,15 +1549,9 @@ def rewrite_core_reply_video_state(request):
 
 def _provider_supports_image(provider) -> bool:
     """Return True when the foreground provider is present and compatible with image input."""
-    if provider is None:
-        return False
     config = getattr(provider, "provider_config", None)
-    if not isinstance(config, Mapping):
-        return True
-    modalities = config.get("modalities")
-    if isinstance(modalities, (list, tuple)) and len(modalities) > 0:
-        return any(isinstance(item, str) and item.strip().casefold() == "image" for item in modalities)
-    return True
+    modalities = config.get("modalities") if isinstance(config, Mapping) else None
+    return isinstance(modalities, (list, tuple)) and "image" in modalities
 
 
 def _message_has_live_capture_part(content) -> bool:
@@ -1639,6 +1633,12 @@ async def attach_desktop_live_capture_on_agent_begin(
     )
     if capture is None:
         return False
+    # Authorization or the host connection can change while the collector runs.
+    if await asyncio.to_thread(desktop_live_capture_window_settings, application, context) is None:
+        return False
+    if getter(CORE_REPLY_CONTEXT_EXTRA) is not state or state.get("prepared") is not prepared:
+        return False
+    assert_core_reply_connection(event)
 
     from astrbot.core.agent.message import ImageURLPart, TextPart
 

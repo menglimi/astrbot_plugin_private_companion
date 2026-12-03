@@ -225,7 +225,10 @@ class DshTasks:
                 data = json.loads(input_json) if input_json else None
                 authorize_control(text, operation, notice, data)
                 current_context = await self.authorize(event)
-                self.check_binding(session, current_context)
+                live_session = self.select(owner, session["externalSessionId"])
+                self.check_binding(live_session, current_context)
+                if identity(live_session) != identity(session):
+                    raise BridgeError("任务绑定已变化，请重新查询任务进度。")
                 # One mutation per authenticated human platform message, even
                 # if the model changes the target/decision on its second call.
                 key = stable_id("control", owner, str(event.message_obj.message_id))

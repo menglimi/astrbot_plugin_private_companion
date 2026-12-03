@@ -48,7 +48,8 @@ def configuration(value=None) -> dict:
 def _resize(raw: bytes, size: tuple[int, int]) -> bytes:
     with Image.open(io.BytesIO(raw)) as image:
         image.load()
-        image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+        has_alpha = "A" in image.getbands() or "transparency" in image.info
+        image = image.convert("RGBA" if has_alpha else "RGB")
         image = image.resize(size, Image.Resampling.LANCZOS)
         output = io.BytesIO()
         image.save(output, format="PNG")

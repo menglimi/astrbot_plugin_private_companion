@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import Mock, patch
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_context import (
@@ -2026,7 +2027,8 @@ class DesktopLiveCaptureWave2Tests(unittest.IsolatedAsyncioTestCase):
             return NS(get_using_provider=lambda umo=None: provider)
 
         # 1. Text-only provider & None provider skip with 0 collector calls!
-        for bad_provider in (None, NS(provider_config={"modalities": ["text"]}), NS(provider_config={"modalities": ["text", "audio"]})):
+        for bad_provider in (None, NS(provider_config={}), NS(provider_config={"modalities": ["text"]}),
+                             NS(provider_config={"modalities": ["text", "audio"]})):
             rc = NS(messages=[Message(role="user", content="看看我屏幕")])
             attached = await attach_desktop_live_capture_on_agent_begin(
                 make_event(ctx), rc, native_context=make_native_ctx(bad_provider), application=app, at=AT,
@@ -2086,12 +2088,31 @@ class DesktopLiveCaptureWave2Tests(unittest.IsolatedAsyncioTestCase):
         dumped = dump_messages_with_checkpoints([user_msg])
         self.assertEqual(dumped, [{"role": "user", "content": [{"type": "text", "text": "看看我屏幕"}]}])
 
-        # Provider with unspecified/empty modalities is also compatible per AstrBot modalities.py.
-        rc_unspecified = NS(messages=[Message(role="user", content=[TextPart(text="帮我看下报错")])])
-        self.assertTrue(await attach_desktop_live_capture_on_agent_begin(
-            make_event(ctx), rc_unspecified, native_context=make_native_ctx(NS(provider_config={})), application=app, at=AT,
-        ))
-        self.assertEqual(len(capture_calls), 2)
+        # A revocation or disconnect during capture keeps the input text-only.
+        original_capture = observer.capture_for_reply
+        for changes in ("consent", "connection"):
+            fresh_event = make_event(ctx)
+            fresh_context = NS(messages=[Message(role="user", content="帮我看下报错")])
+            if changes == "connection":
+                state = fresh_event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+                state["assert_connection_current"] = Mock(side_effect=RuntimeError("connection changed"))
+            with patch.object(observer, "capture_for_reply", wraps=original_capture) as capture:
+                if changes == "consent":
+                    from astrbot_host.core_reply_perception import desktop_live_capture_window_settings
+                    settings = desktop_live_capture_window_settings(app, ctx)
+                    with patch("astrbot_host.core_reply_perception.desktop_live_capture_window_settings",
+                               side_effect=(settings, None)):
+                        attached = await attach_desktop_live_capture_on_agent_begin(
+                            fresh_event, fresh_context, native_context=make_native_ctx(img_provider), application=app, at=AT,
+                        )
+                    self.assertFalse(attached)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "connection changed"):
+                        await attach_desktop_live_capture_on_agent_begin(
+                            fresh_event, fresh_context, native_context=make_native_ctx(img_provider), application=app, at=AT,
+                        )
+                capture.assert_awaited_once()
+            self.assertEqual(fresh_context.messages[0].content, "帮我看下报错")
 
     async def test_live_capture_static_contract_hoisting_and_turn_invariant_system_hash(self):
         ctx, _, _, _ = _seed_screen_runtime(

@@ -552,13 +552,15 @@ class PrivateCompanionV2StagingPlugin(Star):
                     done_event, prepared, event_ref=event_ref, channel=channel,
                     reason="follow_up_captured")
                 return
-            if done_task.cancelled():
+            state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+            stalled = isinstance(state, dict) and state.get("_core_handoff_timeout") is True
+            if done_task.cancelled() and not stalled:
                 self._cleanup_captured_core_followup(
                     done_event, prepared, event_ref=event_ref, channel=channel,
                     reason="task_cancelled")
                 return
             try:
-                failed = done_task.exception() is not None
+                failed = not done_task.cancelled() and done_task.exception() is not None
             except Exception:
                 failed = False
             if failed:
@@ -566,7 +568,6 @@ class PrivateCompanionV2StagingPlugin(Star):
                     done_event, prepared, event_ref=event_ref, channel=channel,
                     reason="task_failed")
                 return
-            state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
             is_stopped = getattr(done_event, "is_stopped", None)
             if (channel == "private" and isinstance(prepared, dict) and event_ref
                     and isinstance(state, dict) and state.get("prepared") is prepared
@@ -575,10 +576,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                     and not getattr(done_event, "_has_send_oper", False)
                     and not getattr(done_event, "call_llm", False)
                     and event_will_enter_astrbot_llm(done_event)):
+                reason = "core_pipeline_stalled" if stalled else "core_pipeline_silent"
                 self._cleanup_captured_core_followup(
-                    done_event, prepared, event_ref=event_ref, channel=channel,
-                    reason="core_pipeline_silent")
-                self._record_no_reply(done_event, "core_pipeline_silent",
+                    done_event, prepared, event_ref=event_ref, channel=channel, reason=reason)
+                self._record_no_reply(done_event, reason,
                     origin_key=prepared.get("origin_key"), channel=channel,
                     event_ref=event_ref, stage="core_handoff", turn=event_ref)
                 if callable(getattr(self.staging, "authorize_core_reply", None)):
@@ -619,19 +620,26 @@ class PrivateCompanionV2StagingPlugin(Star):
                            prepared.get("event_ref"), type(error).__name__)
 
     @staticmethod
-    def _watch_core_handoff_delay(event, event_ref):
+    def _watch_core_handoff_delay(event, event_ref, *, timeout_seconds=60):
         owner = asyncio.current_task()
         if owner is None:
             return
+        admitted = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
 
-        def report():
+        def expire():
             state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-            if (not owner.done() and not event.is_stopped() and not getattr(event, "_has_send_oper", False)
-                    and isinstance(state, dict) and state.get("_core_request_seen") is not True):
-                logger.warning("[CompanionV2] 私聊已交接 60 秒，尚未进入模型请求 event_ref=%s code=core_pipeline_stalled",
-                               event_ref)
+            get_result = getattr(event, "get_result", None)
+            if (owner.done() or getattr(owner, "cancelling", lambda: 0)() or event.is_stopped()
+                    or getattr(event, "_has_send_oper", False) or getattr(event, "call_llm", False)
+                    or not isinstance(state, dict) or state is not admitted or state.get("_core_request_seen")
+                    or state.get("send_attempts") or (callable(get_result) and get_result() is not None)):
+                return
+            state["_core_handoff_timeout"] = True
+            logger.warning("[CompanionV2] 私聊交接等待超时 event_ref=%s seconds=%s code=core_pipeline_stalled",
+                           event_ref, timeout_seconds)
+            owner.cancel()
 
-        handle = asyncio.get_running_loop().call_later(60, report)
+        handle = asyncio.get_running_loop().call_later(timeout_seconds, expire)
         owner.add_done_callback(lambda _: handle.cancel())
 
     async def _guard_passthrough_core_reply(self, event, *, event_ref="", channel=""):
@@ -2468,9 +2476,10 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_agent_begin(priority=250000)
     async def attach_companion_desktop_live_capture(self, event: AstrMessageEvent, run_context):
         from .astrbot_host.core_reply_perception import attach_desktop_live_capture_on_agent_begin
+        from .astrbot_host.dsh.provenance import is_internal
 
         application = getattr(getattr(self.staging, "session", None), "application", None)
-        if application is None:
+        if application is None or is_internal(event):
             return
         try:
             await attach_desktop_live_capture_on_agent_begin(

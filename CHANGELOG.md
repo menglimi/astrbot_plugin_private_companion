@@ -1,6 +1,11 @@
 ## 7.5.2
 
-- Generate images with MiniMax-H3-Image or MiniMax-H3-Image-Highspeed by selecting the MiniMax platform and setting the base URL to `https://api.minimax.io/v1` or `https://api.minimax.cn/v1` for your account region.
+- MiniMax 生图支持 `MiniMax-H3-Image` 和 `MiniMax-H3-Image-Highspeed`，可按账号区域选择 API 地址（#1032）。
+- 生图支持可选的本地放大、角色级画面补全模型和基础人设参考图（#1030、#1031）。
+- 支持可选的 DSH 任务进度和审批，以及私聊桌面在场感知与临时截屏（#1029、#1033）。
+- 群聊工具已送达正文时，会去掉仅有少量虚词差异的重复回复（#1034）。
+- 系统提示词可单独配置主动消息配图。单阶段生成和双阶段写作共用该设置（#1025）。
+- 私聊交接 60 秒仍未进入模型请求时，记录超时并提示用户重发（#1019）。
 
 ## 7.5.1 - 2026-12-03
 

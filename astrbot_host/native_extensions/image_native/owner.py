@@ -127,12 +127,13 @@ class NativeImageOwner:
         if "generation_prompt" in operation["receipt"]:
             receipt.setdefault("generation_prompt", operation["receipt"]["generation_prompt"])
         if result.images:
-            from .local_upscale import postprocess
             config = getattr(self.backend, "config", {})
-            images, metadata = await postprocess(tuple(result.images), operation["request"]["operation"],
-                                                 config.get("postprocess") if isinstance(config, dict) else None)
-            self._live()
-            receipt["postprocess"] = metadata
+            options = config.get("postprocess") if isinstance(config, dict) else None
+            images = tuple(result.images)
+            if isinstance(options, dict) and options.get("mode", "off") != "off":
+                from .local_upscale import postprocess
+                images, receipt["postprocess"] = await postprocess(images, operation["request"]["operation"], options)
+                self._live()
             return self.store.complete(operation["scope"], operation["id"], images, receipt)
         if result.locator:
             return self.store.state(operation["scope"], operation["id"], "pending",

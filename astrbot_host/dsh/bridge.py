@@ -61,6 +61,9 @@ class BridgeClient:
                 self.features = result.get("features", {})
                 if not isinstance(self.features, dict) or not self.features.get("sessionDiscovery"):
                     raise ValueError("missing discovery capability")
+            except asyncio.CancelledError:
+                await self.close()
+                raise
             except Exception:
                 await self.close()
                 raise BridgeError("DSH 本机桥接不可用，或协议不兼容；请检查远程控制模块。") from None
