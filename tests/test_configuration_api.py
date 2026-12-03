@@ -34,7 +34,7 @@ from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import SubjectKind, SubjectRef
 from companion_v2.role_work.growth.configuration import skill_settings
 from companion_v2.role_profile.configuration import FIELD_LIMITS
-from companion_v2.screen.configuration import (ScreenSettings, ScreenConfigurationOwner,
+from companion_v2.screen.configuration import (DEFAULTS as SCREEN_DEFAULTS, ScreenSettings, ScreenConfigurationOwner,
     configuration_fields as screen_configuration_fields, target_for as screen_target_for)
 from types import SimpleNamespace as NS
 
@@ -998,7 +998,7 @@ class ConfigurationWebAPITests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             app = self.controller.session.application
             context = self.controller.authority.context("first", "role-a")
             settings = ScreenSettings(app.configuration).read(context, self.clock.now())
-            self.assertEqual(settings, {"interpretation_enabled": True,
+            self.assertEqual(settings, {**SCREEN_DEFAULTS, "interpretation_enabled": True,
                 "journal_material_enabled": True, "journal_material_max_chars": 840})
             other_scope = replace(context.scope, native_scope_id="another-person-window",
                 conversation_id="another-person-conversation", session_id="another-person-session")

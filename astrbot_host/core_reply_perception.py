@@ -25,6 +25,12 @@ from companion_v2.conversation.date_context import (
     PERSONAL_DATE_INSTRUCTION,
     project_interaction_gap,
 )
+from companion_v2.conversation.desktop_presence import (
+    DESKTOP_LIVE_CAPTURE_INSTRUCTION,
+    DESKTOP_LIVE_CAPTURE_PART_ID,
+    DESKTOP_PRESENCE_INSTRUCTION,
+    format_live_capture_frame_text,
+)
 from companion_v2.conversation.device_context import DEVICE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.growth_context import ROLE_GROWTH_INSTRUCTION
 from companion_v2.conversation.health_context import HEALTH_INSTRUCTION
@@ -69,6 +75,10 @@ from .core_reply_context import (
     LEGACY_MEMORY_INSTRUCTION,
     PRIVATE_GROUP_CONTEXT_INSTRUCTION,
     SENT_CONTINUATION_INSTRUCTION,
+)
+from .core_reply_mobile import (
+    desktop_live_capture_window_settings,
+    screen_observer_for,
 )
 
 
@@ -123,6 +133,8 @@ _PRIVATE_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
     PHONE_CONTEXT_INSTRUCTION,
     LOCATION_CONTEXT_INSTRUCTION,
     DEVICE_CONTEXT_INSTRUCTION,
+    DESKTOP_PRESENCE_INSTRUCTION,
+    DESKTOP_LIVE_CAPTURE_INSTRUCTION,
     LEGACY_MEMORY_INSTRUCTION,
 )), key=len, reverse=True))
 _GROUP_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
@@ -162,6 +174,8 @@ _PRIVATE_RULE_ENTRIES = (
     ("phone", PHONE_CONTEXT_INSTRUCTION),
     ("location", LOCATION_CONTEXT_INSTRUCTION),
     ("device", DEVICE_CONTEXT_INSTRUCTION),
+    ("desktop_presence", DESKTOP_PRESENCE_INSTRUCTION),
+    ("desktop_live_capture", DESKTOP_LIVE_CAPTURE_INSTRUCTION),
     ("legacy_memory", LEGACY_MEMORY_INSTRUCTION),
 )
 _GROUP_RULE_ENTRIES = (
@@ -1530,4 +1544,132 @@ def rewrite_core_reply_video_state(request):
         target["text"] = text
     else:
         target.text = text
+    return True
+
+
+def _provider_supports_image(provider) -> bool:
+    """Return True when the foreground provider is present and compatible with image input."""
+    if provider is None:
+        return False
+    config = getattr(provider, "provider_config", None)
+    if not isinstance(config, Mapping):
+        return True
+    modalities = config.get("modalities")
+    if isinstance(modalities, (list, tuple)) and len(modalities) > 0:
+        return any(isinstance(item, str) and item.strip().casefold() == "image" for item in modalities)
+    return True
+
+
+def _message_has_live_capture_part(content) -> bool:
+    if not isinstance(content, (list, tuple)):
+        return False
+    for part in content:
+        nested = part.get("image_url") if isinstance(part, Mapping) else getattr(part, "image_url", None)
+        part_id = nested.get("id") if isinstance(nested, Mapping) else getattr(nested, "id", None)
+        if part_id == DESKTOP_LIVE_CAPTURE_PART_ID:
+            return True
+    return False
+
+
+async def attach_desktop_live_capture_on_agent_begin(
+    event,
+    run_context,
+    *,
+    native_context=None,
+    application=None,
+    at=None,
+) -> bool:
+    """Attach one ephemeral live desktop JPEG onto the final user message at agent_begin.
+
+    Runs AFTER AstrBot's ``prepare_request_images`` (preventing ``data/temp`` JPEG leaks
+    and user-image renumbering) and marks both framing text and ``ImageURLPart`` as
+    temporary (``_no_save=True``) so ``dump_messages_with_checkpoints`` never persists
+    desktop screenshots into conversation history.
+    """
+    if application is None:
+        return False
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    prepared = state.get("prepared") if isinstance(state, dict) else None
+    if not isinstance(prepared, Mapping):
+        return False
+    context = prepared.get("context")
+    if context is None:
+        return False
+    messages = getattr(run_context, "messages", None)
+    if not isinstance(messages, list) or not messages:
+        return False
+
+    settings = await asyncio.to_thread(desktop_live_capture_window_settings, application, context)
+    if settings is None:
+        return False
+
+    provider = await _selected_provider(native_context, event)
+    if not _provider_supports_image(provider):
+        return False
+
+    observer = screen_observer_for(application)
+    if observer is None or not callable(getattr(observer, "capture_for_reply", None)):
+        return False
+
+    user_message = None
+    for message in reversed(messages):
+        role = message.get("role") if isinstance(message, Mapping) else getattr(message, "role", None)
+        if role == "user":
+            user_message = message
+            break
+    if user_message is None:
+        return False
+
+    content = user_message.get("content") if isinstance(user_message, Mapping) else getattr(user_message, "content", None)
+    if _message_has_live_capture_part(content):
+        return False
+
+    if isinstance(at, datetime):
+        current_at = at
+    else:
+        tasks = getattr(application, "tasks", None)
+        now_fn = getattr(tasks, "now", None) if tasks is not None else None
+        current_at = now_fn() if callable(now_fn) else datetime.now(timezone.utc)
+
+    capture = await observer.capture_for_reply(
+        context.scope,
+        at=current_at,
+        cooldown_seconds=settings["reply_auto_capture_cooldown_seconds"],
+    )
+    if capture is None:
+        return False
+
+    from astrbot.core.agent.message import ImageURLPart, TextPart
+
+    presence = capture.presence
+    frame_text = format_live_capture_frame_text(
+        captured_at=capture.captured_at,
+        device_id=capture.device_id,
+        surface=capture.surface,
+        state=getattr(presence, "state", None) if presence is not None else None,
+        app_category=getattr(presence, "app_category", None) if presence is not None else None,
+        app_name=getattr(presence, "app_name", None) if presence is not None else None,
+    )
+    text_part = TextPart(text=frame_text).mark_as_temp()
+    image_part = ImageURLPart(
+        image_url=ImageURLPart.ImageURL(url=capture.data_url, id=DESKTOP_LIVE_CAPTURE_PART_ID)
+    ).mark_as_temp()
+
+    if isinstance(content, list):
+        content.extend((text_part, image_part))
+    elif isinstance(content, str):
+        updated = [TextPart(text=content), text_part, image_part] if content else [text_part, image_part]
+        if isinstance(user_message, dict):
+            user_message["content"] = updated
+        else:
+            user_message.content = updated
+    elif content is None:
+        updated = [text_part, image_part]
+        if isinstance(user_message, dict):
+            user_message["content"] = updated
+        else:
+            user_message.content = updated
+    else:
+        return False
     return True

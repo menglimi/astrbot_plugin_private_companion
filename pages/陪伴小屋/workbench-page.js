@@ -167,7 +167,7 @@ window.CompanionWorkbench = (() => {
     recall_configuration_invalid: "请核对转写条数、字数与时间窗的取值范围。",
     screen_scope_invalid: "屏幕解读按会话生效，请选择一个已初始化的私聊对象。",
     screen_target_changed: "当前对象或角色绑定已变化，请重新读取。",
-    screen_configuration_invalid: "请核对开关与素材字数上限。",
+    screen_configuration_invalid: "请核对屏幕开关、字数上限以及轮询与冷却时长范围。",
     device_phone_scope_invalid: "手机感知设置按会话生效，请选择一个已初始化的私聊对象。",
     device_phone_target_changed: "当前对象或角色绑定已变化，请重新读取。",
     device_phone_configuration_invalid: "请核对手机感知开关与隐私配置参数。",

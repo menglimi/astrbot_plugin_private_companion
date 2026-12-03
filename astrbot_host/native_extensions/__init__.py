@@ -244,6 +244,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
         self.application = self.runtime = self.role_guard = self.persona_guard = None
         self.content = None
         self.screen = None
+        self.screen_observer = None
         self.camera = None
         self._entries, discovered_issues = discover(context, excluded_extensions=managed_extensions)
         self.managed_extensions = frozenset(managed_extensions)
@@ -348,6 +349,10 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 lease.begin_start()
             elif lease.state != "inactive":
                 await self._replace_service(lease)
+            if extension_id == "companion.screen.native" and self.screen_observer is not None:
+                current_lease = self._lease(extension_id)
+                active = current_lease is not None and self._should_start(current_lease)
+                self.screen_observer.invalidate(scrub=not active)
 
     async def configure_service(self, extension_id, updates, revision):
         async with self._services_lock:
@@ -371,6 +376,8 @@ class NativeExtensionRegistry(AstrBotToolPort):
             self._ensure_installation(lease)
             if self._should_start(lease):
                 lease.begin_start()
+        if not self._closed and self.screen_observer is not None:
+            self.screen_observer.start()
         # 目录/准入排查用：一次打印自带的模块、声明数量与状态。
         summary = []
         for lease in self._bundled_extensions:
@@ -421,9 +428,12 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 extension_id, acquired.failure.code)
 
     async def aclose(self):
+        observer = self.screen_observer
         self.close()
         tasks = [lease._close_task for lease in self._bundled_extensions if lease._close_task is not None]
         tasks.extend(lease.aclose() for lease in self._bundled_extensions if lease._close_task is None)
+        if observer is not None:
+            tasks.append(observer.aclose())
         if self._start_task is not None:
             tasks.append(self._start_task)
         if tasks:
@@ -494,6 +504,11 @@ class NativeExtensionRegistry(AstrBotToolPort):
         if (self.screen is None and tasks is not None and getattr(tasks, "identity", None) is not None
                 and any(entry[0].descriptor.tool.action == SCREEN_ACTION for entry in self._entries.values())):
             self.screen = ScreenAdopter(self, application)
+        if (self.screen_observer is None
+                and getattr(application, "configuration", None) is not None
+                and self._lease("companion.screen.native") is not None):
+            from .screen_observer import DesktopScreenObserver
+            self.screen_observer = DesktopScreenObserver(self, application, now=self.now)
         if self.camera is None and any(entry[0].descriptor.tool.action == REALITY_CAMERA_ACTION
                                        for entry in self._entries.values()):
             self.camera = RealityCameraGuard(self, application)
@@ -1028,6 +1043,8 @@ class NativeExtensionRegistry(AstrBotToolPort):
     def close(self):
         if self._start_task is not None and not self._start_task.done():
             self._start_task.cancel()
+        if self.screen_observer is not None:
+            self.screen_observer.close()
         if self.content is not None:
             self.content.close()
         for lease in self._bundled_extensions:
@@ -1036,7 +1053,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
             except Exception:
                 pass
         self._closed = True
-        self.application = self.runtime = self.role_guard = self.persona_guard = self.screen = None
+        self.application = self.runtime = self.role_guard = self.persona_guard = self.screen = self.screen_observer = None
 
 
 __all__ = ["NativeExtensionRegistry"]
