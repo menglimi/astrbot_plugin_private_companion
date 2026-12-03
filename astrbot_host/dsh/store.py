@@ -77,7 +77,7 @@ class BridgeStore:
         return [{**dict(row), "payload": json.loads(row["payload"])} for row in rows]
 
     def report_state(self, event_id, state):
-        if state not in {"pending", "unknown", "sent", "expired"}:
+        if state not in {"pending", "unknown", "sent", "expired", "suppressed"}:
             raise ValueError("unknown report state")
         with self.db:
             self.db.execute("UPDATE reports SET state=? WHERE id=?", (state, event_id))
