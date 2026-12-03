@@ -11,11 +11,16 @@ from companion_v2.conversation.foreground import BackgroundPromptTrigger, Prompt
 from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDefinition,
     TaskError, TaskRegistration, TaskResult, TaskSpec, digest, encode, require, stamp)
 from companion_v2.execution.runner import ExactTaskRunner
+from companion_v2.execution.sap_json_repair import validate_against_schema_hint
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.interventions import (CALENDAR_INTERVENTION,
     REST_WAKE_INTERVENTION, require_capability)
 from companion_v2.model_gateway.models import ModelTaskProfile
+from companion_v2.model_gateway.service import (
+    BackgroundValidationError,
+    MAX_BACKGROUND_VALIDATION_RETRIES,
+)
 from companion_v2.role_work.state.ownership import role_schedule_key
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
@@ -31,8 +36,10 @@ from . import planning_observation
 from .planning_output import (
     INSTRUCTION,
     INTERVENTION_INSTRUCTION,
+    decode as decode_planning_output,
     mode_instruction,
     parse_output,
+    planning_schema_hint,
 )
 from .models import AgendaError
 logger = logging.getLogger(__name__)
@@ -407,13 +414,49 @@ class CalendarPlanning:
         request = PromptRequest(trigger, job["instruction"], SealedForegroundContext(
             tuple(materials), (), ()),
             prompt_instruction, context.role_binding, output_format="calendar_planning", response_format="json_object")
-        completion = await self.gateway.generate(run, request)
+        schema_hint = planning_schema_hint(job["mode"], include_outfit=outfit is not None)
+
+        def _validate_planning_attempt(attempt_completion):
+            if attempt_completion.draft is None:
+                err = TaskError("planning_output_invalid", "planning needs a complete result")
+                raise BackgroundValidationError(err, "empty model draft", parsed_json=False)
+            attempt_outfit = {} if outfit is not None else None
+            attempt_queries = [] if planned_queries is not None else None
+            try:
+                parsed_items, parsed_rejected = parse_output(
+                    attempt_completion.draft.text,
+                    job,
+                    outfit=attempt_outfit,
+                    exploration_queries=attempt_queries,
+                )
+            except TaskError as error:
+                if error.code != "planning_output_invalid":
+                    raise
+                parsed_json = False
+                details = [str(error)]
+                try:
+                    decoded = decode_planning_output(attempt_completion.draft.text, schema_hint=schema_hint)
+                    parsed_json = True
+                    schema_errors = validate_against_schema_hint(decoded, schema_hint)
+                    if schema_errors:
+                        details.extend(schema_errors[:3])
+                except TaskError:
+                    pass
+                raise BackgroundValidationError(error, "; ".join(details), parsed_json=parsed_json) from error
+            return parsed_items, parsed_rejected, attempt_outfit, attempt_queries
+
+        async def _before_retry():
+            await self.guard(context, job["instruction"])
+            run.validate()
+
+        completion, (items, rejected, outfit, planned_queries) = await self.gateway.generate_with_validation_retry(
+            run,
+            request,
+            _validate_planning_attempt,
+            max_validation_retries=MAX_BACKGROUND_VALIDATION_RETRIES,
+            before_retry=_before_retry,
+        )
         try:
-            if completion.draft is None:
-                raise TaskError("planning_output_invalid", "planning needs a complete result")
-            items, rejected = parse_output(
-                completion.draft.text, job, outfit=outfit, exploration_queries=planned_queries,
-            )
             await self.guard(context, job["instruction"])
             receipts = []
             replaced = 0

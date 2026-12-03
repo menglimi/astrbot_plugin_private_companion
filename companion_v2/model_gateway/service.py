@@ -5,15 +5,17 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from datetime import timedelta
+import inspect
 import json
 from logging import getLogger
 import math
 from time import perf_counter
 from uuid import uuid4
 
-from companion_v2.conversation.foreground import ModelDraft, PromptRequest
+from companion_v2.conversation.foreground import BackgroundPromptTrigger, ModelDraft, PromptRequest
 from companion_v2.execution.models import Lane, TaskContext, TaskDeferred, TaskError, digest, encode, require, stamp
 from companion_v2.execution.runner import TaskRun
+from companion_v2.execution.sap_json_repair import format_validation_feedback
 from companion_v2.execution.service import TaskSupervisor, outcome
 from companion_v2.role_profile.task_reference import TaskRoleReference
 from companion_v2.sources.repositories import SourceRepository
@@ -93,6 +95,9 @@ _CONNECT_FAILED_TYPES = frozenset({"ConnectError", "UnsupportedProtocol"})
 ACCOUNT_OFFLINE_DEFER_SECONDS = 15.0
 TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({429, 500, 502, 503, 504, 520, 521, 522, 524, 530})
 CALENDAR_FALLBACK_MIN_SECONDS = 5
+BACKGROUND_VALIDATION_RETRY_FORMATS = frozenset({"calendar_planning", "role_state"})
+MAX_BACKGROUND_VALIDATION_RETRIES = 1
+VALIDATION_RETRY_MIN_SECONDS = 5
 
 
 def _classify_not_started(attempts: list[dict]) -> tuple[str, str, dict]:
@@ -224,6 +229,22 @@ class _PhoneFormatRejected(Exception):
         self.timeout_seconds = timeout_seconds
 
 
+class _BackgroundFormatRejected(Exception):
+    def __init__(self, provider_position: int, timeout_seconds: float):
+        self.provider_position = provider_position
+        self.timeout_seconds = timeout_seconds
+
+
+class BackgroundValidationError(Exception):
+    """Structured parse/schema validation error returned by a background task validator."""
+
+    def __init__(self, original: Exception, feedback: str, *, parsed_json: bool = False):
+        super().__init__(feedback)
+        self.original = original
+        self.feedback = feedback
+        self.parsed_json = bool(parsed_json)
+
+
 def _redact_prompt_media(value):
     if isinstance(value, list):
         return [_redact_prompt_media(item) for item in value]
@@ -288,6 +309,175 @@ class LocalModelGateway:
         # ModelSession's first-round context check compares like with like.
         return await session.generate(session.plan.envelope.original,
                                       allow_ceiling_retry=allow_ceiling_retry)
+
+    async def generate_with_validation_retry(
+        self,
+        run: TaskRun,
+        request: PromptRequest,
+        validator,
+        *,
+        max_validation_retries: int = MAX_BACKGROUND_VALIDATION_RETRIES,
+        allow_ceiling_retry: bool | None = None,
+        before_retry=None,
+    ):
+        """Generate and validate a non-interactive background structured payload with <= 1 retry.
+
+        Strictly forbidden for interactive foreground conversation turns. When native
+        strict ``json_schema`` is not enforced (or was downgraded by an upstream
+        provider/proxy) and schema/parse validation still fails after SAP repair,
+        performs at most one bounded retry passing concise error feedback in
+        ``user_instruction`` (preserving the static system prompt prefix).
+        """
+        registration = run.supervisor.registrations.get(run.task.spec.kind)
+        is_background_lane = (
+            registration is not None and registration.definition.lane is Lane.BACKGROUND
+        )
+        if (request.output_format == "conversation"
+                or request.output_format not in BACKGROUND_VALIDATION_RETRY_FORMATS
+                or not isinstance(request.event, BackgroundPromptTrigger)
+                or not is_background_lane):
+            raise ValueError(
+                "bounded validation retries are permitted strictly for non-interactive background structured tasks"
+            )
+        if (type(max_validation_retries) is not int
+                or not 0 <= max_validation_retries <= MAX_BACKGROUND_VALIDATION_RETRIES):
+            raise ValueError(
+                f"max_validation_retries must be between 0 and {MAX_BACKGROUND_VALIDATION_RETRIES}"
+            )
+
+        session = self.open_session(run, request)
+        base_request = session.plan.envelope.original
+        completion = await session.generate(
+            base_request,
+            allow_ceiling_retry=allow_ceiling_retry,
+            allow_background_format_retry=(max_validation_retries > 0),
+        )
+        first_error: BackgroundValidationError | None = None
+        try:
+            validated = validator(completion)
+            return completion, validated
+        except BackgroundValidationError as caught:
+            first_error = caught
+        except BaseException:
+            await asyncio.to_thread(self.ledger.discard, completion.call_id)
+            raise
+        assert first_error is not None
+
+        def _round_stats():
+            row = self.runtime.read_one(
+                "SELECT COUNT(*) AS n, COALESCE(MAX(round_no), -1) AS max_round "
+                "FROM model_rounds WHERE task_id = ?",
+                (run.task.task_id,),
+            )
+            return (int(row["n"]), int(row["max_round"])) if row is not None else (0, -1)
+
+        round_count, max_round = await asyncio.to_thread(_round_stats)
+        strict_schema_enforced = (
+            base_request.response_format == "json_schema"
+            and not completion.response_format_downgraded
+        )
+        downgraded_or_unconstrained = (
+            completion.response_format_downgraded
+            or base_request.response_format == "text"
+        )
+        eligible_for_retry = (
+            max_validation_retries > 0
+            and round_count <= 1
+            and completion.usage_known
+            and not strict_schema_enforced
+            and (downgraded_or_unconstrained or first_error.parsed_json)
+        )
+        if not eligible_for_retry:
+            await asyncio.to_thread(
+                self.ledger.discard,
+                completion.call_id,
+                failure=ModelFailure.WIRE_DECODE,
+                observed_at=self.tasks.now(),
+            )
+            raise first_error.original from None
+
+        if before_retry is not None:
+            try:
+                guard_result = before_retry()
+                if inspect.isawaitable(guard_result):
+                    await guard_result
+            except BaseException:
+                await asyncio.to_thread(self.ledger.discard, completion.call_id)
+                raise
+
+        try:
+            remaining = (run.validate().spec.deadline_at - self.tasks.now()).total_seconds()
+        except BaseException:
+            await asyncio.to_thread(self.ledger.discard, completion.call_id)
+            raise
+
+        timeout_seconds = min(
+            float(session.plan.audit["timeout_seconds"]),
+            remaining - VALIDATION_RETRY_MIN_SECONDS,
+        )
+        if timeout_seconds < VALIDATION_RETRY_MIN_SECONDS:
+            await asyncio.to_thread(
+                self.ledger.discard,
+                completion.call_id,
+                failure=ModelFailure.WIRE_DECODE,
+                observed_at=self.tasks.now(),
+            )
+            raise first_error.original from None
+
+        await asyncio.to_thread(
+            self.ledger.discard,
+            completion.call_id,
+            failure=ModelFailure.WIRE_DECODE,
+            observed_at=self.tasks.now(),
+        )
+        feedback = format_validation_feedback(first_error.feedback)
+        retry_user_instruction = (
+            (base_request.user_instruction + "\n\n" + feedback)
+            if base_request.user_instruction else feedback
+        )
+        retry_request = replace(base_request, user_instruction=retry_user_instruction)
+        retry_round = max_round + 1
+        retry_envelope = replace(session.plan.envelope, original=retry_request, tools=(), tool_history=())
+        logger.warning(
+            "[CompanionV2] 后台结构化输出校验失败，附校验反馈重试 1 次 task=%s output_format=%s downgraded=%s",
+            run.task.task_id, base_request.output_format, completion.response_format_downgraded,
+        )
+        try:
+            retry_completion = await self._generate_chain(
+                run,
+                session.plan,
+                retry_envelope,
+                retry_round,
+                tuple(enumerate(session.plan.providers)),
+                allow_fallback=False,
+                allow_ceiling_retry=False,
+                allow_background_format_retry=False,
+                retry_round=True,
+                record_deferral=False,
+                timeout_seconds=timeout_seconds,
+                begin_round=lambda: self._begin_round(run, session.plan, retry_envelope, retry_round),
+            )
+        except BudgetDeferral:
+            raise first_error.original from None
+        except TaskError as retry_error:
+            if retry_error.code in CEILING_RETRY_REFUSAL_CODES:
+                raise first_error.original from None
+            raise
+
+        try:
+            validated = validator(retry_completion)
+            return retry_completion, validated
+        except BackgroundValidationError as retry_validation_error:
+            await asyncio.to_thread(
+                self.ledger.discard,
+                retry_completion.call_id,
+                failure=ModelFailure.WIRE_DECODE,
+                observed_at=self.tasks.now(),
+            )
+            raise retry_validation_error.original from None
+        except BaseException:
+            await asyncio.to_thread(self.ledger.discard, retry_completion.call_id)
+            raise
 
     def _task_role_request(self, run: TaskRun, request: PromptRequest) -> PromptRequest:
         """Use the self page as the task role, with the captured persona as fallback."""
@@ -418,7 +608,7 @@ class LocalModelGateway:
         return ModelSession(self, run, plan, tools, independent_plans=plans)
 
     async def _generate(self, run, plan, envelope, round_no, on_reply_prefix=None, reply_prefix_ready=None,
-                        allow_ceiling_retry=False):
+                        allow_ceiling_retry=False, allow_background_format_retry=False):
         """Dispatch the provider chain, and once more wider when thinking ate the budget.
 
         The first attempt is exactly the pre-existing chain. A ``length`` cut whose
@@ -435,6 +625,7 @@ class LocalModelGateway:
             return await self._generate_chain(
                 run, plan, envelope, round_no, tuple(enumerate(plan.providers)),
                 allow_fallback=True, allow_ceiling_retry=allow_ceiling_retry,
+                allow_background_format_retry=allow_background_format_retry,
                 on_reply_prefix=on_reply_prefix, reply_prefix_ready=reply_prefix_ready)
         except _PhoneFormatRejected as error:
             retry_round = round_no + 1
@@ -447,6 +638,26 @@ class LocalModelGateway:
             return await self._generate_chain(
                 run, plan, retry, retry_round, tuple(enumerate(plan.providers))[error.provider_position:],
                 allow_fallback=True, retry_round=True, record_deferral=False, timeout_seconds=error.timeout_seconds,
+                begin_round=lambda: self._begin_round(run, plan, retry, retry_round))
+        except _BackgroundFormatRejected as error:
+            retry_round = round_no + 1
+            request = envelope.original
+            feedback = format_validation_feedback(
+                "response could not be parsed as a valid JSON object after response_format downgrade"
+            )
+            retry_user_instruction = (
+                (request.user_instruction + "\n\n" + feedback)
+                if request.user_instruction else feedback
+            )
+            retry = replace(envelope, original=replace(request, user_instruction=retry_user_instruction))
+            logger.warning(
+                "[CompanionV2] 后台结构化降级输出无法解析 JSON，附校验反馈重试 1 次 task=%s output_format=%s",
+                run.task.task_id, request.output_format,
+            )
+            return await self._generate_chain(
+                run, plan, retry, retry_round, tuple(enumerate(plan.providers))[error.provider_position:],
+                allow_fallback=True, allow_ceiling_retry=False, allow_background_format_retry=False,
+                retry_round=True, record_deferral=False, timeout_seconds=error.timeout_seconds,
                 begin_round=lambda: self._begin_round(run, plan, retry, retry_round))
         except _CeilingCut as cut:
             retry = cut.retry
@@ -494,7 +705,8 @@ class LocalModelGateway:
             return completion
 
     async def _generate_chain(self, run, plan, envelope, round_no, providers, *, allow_fallback,
-                              allow_ceiling_retry=False, timeout_seconds=None, record_deferral=True,
+                              allow_ceiling_retry=False, allow_background_format_retry=False,
+                              timeout_seconds=None, record_deferral=True,
                               begin_round=None, retry_round=False,
                               on_reply_prefix=None, reply_prefix_ready=None):
         def before_dispatch():
@@ -762,7 +974,10 @@ class LocalModelGateway:
                             run.task.task_id, round_no))
 
                 await asyncio.to_thread(_complete_round_sync)
-                return ModelCompletion(call_id, draft, usage_known, response.tool_calls, captured)
+                return ModelCompletion(
+                    call_id, draft, usage_known, response.tool_calls, captured,
+                    response_format_downgraded=response.response_format_downgraded,
+                )
             if not prefix_committed and response.status == "not_started":
                 diagnostics = response.diagnostics
                 failure = response.failure or (diagnostics.failure if diagnostics is not None else None)
@@ -839,6 +1054,15 @@ class LocalModelGateway:
                     seconds = min(plan.audit["timeout_seconds"], remaining - 5)
                     if seconds >= 5:
                         raise _PhoneFormatRejected(provider_position, seconds)
+                if (round_no == 0 and allow_background_format_retry
+                        and envelope.original.output_format in BACKGROUND_VALIDATION_RETRY_FORMATS
+                        and failure is ModelFailure.WIRE_DECODE and usage_known and not prefix_committed
+                        and not envelope.tools and not response.tool_calls
+                        and (response.response_format_downgraded or envelope.original.response_format == "text")):
+                    remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
+                    seconds = min(plan.audit["timeout_seconds"], remaining - VALIDATION_RETRY_MIN_SECONDS)
+                    if seconds >= VALIDATION_RETRY_MIN_SECONDS:
+                        raise _BackgroundFormatRejected(provider_position, seconds)
                 if (allow_fallback and not prefix_committed and not response.tool_calls
                         and failure is ModelFailure.WIRE_DECODE and usage_known
                         and provider_position + 1 < len(plan.providers)):
@@ -1030,7 +1254,7 @@ class ModelSession:
         raise TaskError("model_context_mismatch", "continuation must preserve its original authorized context")
 
     async def generate(self, request, *, history=(), owner_refresh=None, media_refresh=None, on_reply_prefix=None,
-                       allow_ceiling_retry=None,
+                       allow_ceiling_retry=None, allow_background_format_retry=False,
                        reply_prefix_ready=None):
         if self.closed or self.busy or self.round_no > 8:
             raise TaskError("model_session_closed", "original model session cannot generate again")
@@ -1096,7 +1320,8 @@ class ModelSession:
             completion = await self.gateway._generate(self.run, self.plan, envelope, self.round_no,
                                                       on_reply_prefix, reply_prefix_ready,
                                                       allow_ceiling_retry=(not self.independent_plans)
-                                                      if allow_ceiling_retry is None else allow_ceiling_retry)
+                                                      if allow_ceiling_retry is None else allow_ceiling_retry,
+                                                      allow_background_format_retry=allow_background_format_retry)
             self.history = history
             self.pending = completion.tool_calls
             self.round_no += 1

@@ -496,17 +496,32 @@ def decode_text_response(raw_text, wire):
     try:
         value = strict_json(json_text)
     except json.JSONDecodeError:
-        if wire.output_format != "proactive_contact" or len(raw_text) > 65536:
+        if wire.output_format in ("calendar_planning", "role_state") and len(raw_text) <= 65536:
+            from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
+
+            sap = parse_json_dict_tolerant(
+                raw_text,
+                allow_truncation_repair=(wire.output_format == "role_state"),
+                reject_duplicate_keys=True,
+                reject_nonfinite=True,
+            )
+            if not sap.ok or type(sap.value) is not dict:
+                raise
+            json_text = encode(sap.value)
+            value = sap.value
+            raw_text = json_text
+        elif wire.output_format != "proactive_contact" or len(raw_text) > 65536:
             raise
-        start, end = json_text.find("{"), json_text.rfind("}")
-        if (start < 0 or end < start
-                or any(char in "{}[]" for char in json_text[:start] + json_text[end + 1:])):
-            raise
-        # A single complete object may be surrounded by a fence or commentary.
-        # Parsing the whole span also rejects two objects or incomplete outer JSON.
-        json_text = json_text[start:end + 1]
-        value = strict_json(json_text)
-        raw_text = json_text
+        else:
+            start, end = json_text.find("{"), json_text.rfind("}")
+            if (start < 0 or end < start
+                    or any(char in "{}[]" for char in json_text[:start] + json_text[end + 1:])):
+                raise
+            # A single complete object may be surrounded by a fence or commentary.
+            # Parsing the whole span also rejects two objects or incomplete outer JSON.
+            json_text = json_text[start:end + 1]
+            value = strict_json(json_text)
+            raw_text = json_text
     if wire.output_format != "conversation":
         if not isinstance(value, dict) or len(raw_text) > 65536:
             raise ValueError("private writing requires a bounded structured result")

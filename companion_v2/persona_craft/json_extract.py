@@ -13,6 +13,13 @@ from __future__ import annotations
 import json
 import re
 
+from companion_v2.execution.sap_json_repair import (
+    MAX_SAP_CANDIDATES,
+    _scan_balanced_or_truncated_span,
+    parse_json_dict_tolerant,
+    repair_json_text,
+)
+
 
 MAX_JSON_DECODE_ATTEMPTS = 256
 _FENCE_BLOCK = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -56,46 +63,97 @@ def extract_json_object(raw: str, *, max_attempts: int = MAX_JSON_DECODE_ATTEMPT
     text = raw.strip()
     stripped_think = _THINK_BLOCK.sub("\n", text).strip()
 
-    search_spaces: list[str] = []
-    if stripped_think and stripped_think != text:
+    primary_spaces: list[str] = []
+    fallback_spaces: list[str] = []
+    has_think_stripped = bool(stripped_think and stripped_think != text)
+    if has_think_stripped:
         for match in _FENCE_BLOCK.finditer(stripped_think):
             inner = match.group(1).strip()
             if inner:
-                search_spaces.append(inner)
+                primary_spaces.append(inner)
+        primary_spaces.append(stripped_think)
     for match in _FENCE_BLOCK.finditer(text):
         inner = match.group(1).strip()
         if inner:
-            search_spaces.append(inner)
-    if stripped_think and stripped_think != text:
-        search_spaces.append(stripped_think)
-    search_spaces.append(text)
+            fallback_spaces.append(inner)
+    fallback_spaces.append(text)
 
     seen_spaces: set[str] = set()
     last_error: Exception | None = None
-    for space in search_spaces:
-        if space in seen_spaces:
-            continue
-        seen_spaces.add(space)
-        pos = 0
-        attempts = 0
-        while attempts < max_attempts:
-            start = space.find("{", pos)
-            if start < 0:
-                break
-            attempts += 1
-            try:
-                parsed, _end = decoder.raw_decode(space, start)
-            except json.JSONDecodeError as error:
-                last_error = error
-                pos = start + 1
+
+    def _scan_strict(spaces: list[str]) -> dict | None:
+        nonlocal last_error
+        for space in spaces:
+            if space in seen_spaces:
                 continue
-            if type(parsed) is dict:
-                return parsed
-            last_error = ValueError("response is not a JSON object")
-            pos = start + 1
+            seen_spaces.add(space)
+            pos = 0
+            attempts = 0
+            while attempts < max_attempts:
+                start = space.find("{", pos)
+                if start < 0:
+                    break
+                attempts += 1
+                try:
+                    parsed, _end = decoder.raw_decode(space, start)
+                except json.JSONDecodeError as error:
+                    last_error = error
+                    # Before advancing into any nested `{`, check whether the
+                    # outermost span starting at `start` is a repairable JSON
+                    # object (e.g. trailing comma, single quotes, or truncated
+                    # closing braces) so a nested sub-dict cannot hijack it.
+                    span_info = _scan_balanced_or_truncated_span(space, start, allow_truncated=True)
+                    if span_info is not None:
+                        repaired_text, _, _ = repair_json_text(span_info[0], allow_truncation_repair=True)
+                        if repaired_text:
+                            try:
+                                repaired_obj = json.loads(
+                                    repaired_text,
+                                    object_pairs_hook=_unique_pairs,
+                                    parse_constant=_reject_nonfinite,
+                                )
+                            except json.JSONDecodeError:
+                                repaired_obj = None
+                            if type(repaired_obj) is dict:
+                                return repaired_obj
+                    pos = start + 1
+                    continue
+                if type(parsed) is dict:
+                    return parsed
+                last_error = ValueError("response is not a JSON object")
+                pos = start + 1
+        return None
+
+    sap_budget = min(max_attempts, MAX_SAP_CANDIDATES)
+    if has_think_stripped:
+        strict_outside = _scan_strict(primary_spaces)
+        if strict_outside is not None:
+            return strict_outside
+        sap_outside = parse_json_dict_tolerant(
+            stripped_think,
+            allow_truncation_repair=True,
+            reject_duplicate_keys=True,
+            reject_nonfinite=True,
+            max_candidates=sap_budget,
+        )
+        if sap_outside.ok and type(sap_outside.value) is dict:
+            return sap_outside.value
+
+    strict_any = _scan_strict(fallback_spaces)
+    if strict_any is not None:
+        return strict_any
+    sap_result = parse_json_dict_tolerant(
+        raw,
+        allow_truncation_repair=True,
+        reject_duplicate_keys=True,
+        reject_nonfinite=True,
+        max_candidates=sap_budget,
+    )
+    if sap_result.ok and type(sap_result.value) is dict:
+        return sap_result.value
     if last_error is not None:
         raise last_error
-    raise ValueError("no JSON object found")
+    raise ValueError(sap_result.error or "no JSON object found")
 
 
 __all__ = ["MAX_JSON_DECODE_ATTEMPTS", "extract_json_object"]
