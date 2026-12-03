@@ -163,7 +163,7 @@ window.CompanionLayaControlCenter = (() => {
           field: "picker_mode",
           kind: "enum",
           options: PICKER_OPTIONS,
-          title: "QQ 回复前表情挑选",
+          title: "QQ 消息气泡贴回应（回复前）",
           description: "回复生成前按入站消息语气动态挑选贴表情（严肃语境自动跳过），或始终用固定表情。",
           jump: { next: "manage", tab: "expression", subtab: "platform", label: "平台动作" },
         },

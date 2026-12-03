@@ -272,6 +272,8 @@ test("1-click presets fan out cleanly to all 10 switches and preserve unrelated 
   // Initial state matches rules_only across all 10 switches
   assert.match(h.root.innerHTML, /data-laya-preset="rules_only"/);
   assert.match(h.root.innerHTML, /本页可控：<b>10 \/ 10 项<\/b>/);
+  assert.match(h.root.innerHTML, /QQ 消息气泡贴回应（回复前）/);
+  assert.doesNotMatch(h.root.innerHTML, /QQ 回复前表情挑选/);
 
   // Click preset 1: auto_laya
   h.root.click("[data-laya-hub-preset]", { layaHubPreset: "auto_laya" });
