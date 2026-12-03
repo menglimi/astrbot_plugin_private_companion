@@ -354,6 +354,7 @@ class SemanticWebAPI:
                   "reset_collection_failures": (),
                   "scan_reaction_duplicates": ("include_similar",),
                   "cleanup_reaction_duplicates": ("edit_token", "mode", "remove_awaiting_ids", "merge_pairs"),
+                  "ignore_reaction_similar_pair": ("edit_token", "left_id", "right_id"),
                   "clear_reaction_tombstones": ("edit_token", "reason")}
         if action not in fields or set(data) - {"target_id", "role_id", "session_id", "global", "action", *fields[action]}:
             raise ValueError("unsupported action or fields")
@@ -661,11 +662,13 @@ class SemanticWebAPI:
         backfill = service.store.backfill_reaction_fingerprints(owner, now=now)
         entries = service.store.list_reactions_with_fingerprints(owner)
         usage_counts, affinity_scores = service.store.reaction_usage_and_affinity_stats(owner)
+        ignored_pairs = service.store.list_ignored_reaction_pairs(owner) if include_similar else ()
         scan = scan_catalog_duplicates(
             entries,
             usage_counts=usage_counts,
             affinity_scores=affinity_scores,
             include_similar=include_similar,
+            ignored_pairs=ignored_pairs,
         )
         self._attach_scan_thumbnails(service, owner, scan)
         return {
@@ -794,6 +797,31 @@ class SemanticWebAPI:
             "edit_token": service.store.reaction_dedup_state_token(owner),
         }
 
+    def _ignore_reaction_similar_pair_sync(self, service, owner, data, validate):
+        left_id = data.get("left_id")
+        right_id = data.get("right_id")
+        if (type(left_id) is not str or not 0 < len(left_id) <= 200
+                or type(right_id) is not str or not 0 < len(right_id) <= 200
+                or left_id == right_id):
+            raise ValueError("distinct reaction IDs required")
+        validate()
+        self._verify_dedup_edit_token(service, owner, data)
+        # Ensure both reactions belong to this owner's catalog before recording the pair.
+        service.store.get(owner, "reaction", left_id)
+        service.store.get(owner, "reaction", right_id)
+        a, b = service.store.add_ignored_reaction_pair(
+            owner,
+            left_id,
+            right_id,
+            now=service.reactions._now_timestamp(),
+        )
+        return {
+            "ignored": True,
+            "left_id": a,
+            "right_id": b,
+            "edit_token": service.store.reaction_dedup_state_token(owner),
+        }
+
     def _clear_reaction_tombstones_sync(self, service, owner, data, validate):
         reason = data.get("reason")
         if reason is not None and (type(reason) is not str or reason not in TOMBSTONE_REASONS):
@@ -833,7 +861,7 @@ class SemanticWebAPI:
             is_reaction_action = (action in ("import", "analyze", "confirm_reaction", "reject_reaction",
                                              "batch_confirm_reactions", "batch_reject_reactions",
                                              "scan_reaction_duplicates", "cleanup_reaction_duplicates",
-                                             "clear_reaction_tombstones")
+                                             "ignore_reaction_similar_pair", "clear_reaction_tombstones")
                                   or (action in ("edit", "delete", "search") and data.get("kind") == "reaction"))
             if context is None and not (is_reaction_action and reaction_owner is not None):
                 settings = self.controller.settings
@@ -865,6 +893,8 @@ class SemanticWebAPI:
                 result = await asyncio.to_thread(self._scan_reaction_duplicates_sync, service, owner, data, validate)
             elif action == "cleanup_reaction_duplicates":
                 result = await asyncio.to_thread(self._cleanup_reaction_duplicates_sync, service, owner, data, validate)
+            elif action == "ignore_reaction_similar_pair":
+                result = await asyncio.to_thread(self._ignore_reaction_similar_pair_sync, service, owner, data, validate)
             elif action == "clear_reaction_tombstones":
                 result = await asyncio.to_thread(self._clear_reaction_tombstones_sync, service, owner, data, validate)
             elif action == "search":

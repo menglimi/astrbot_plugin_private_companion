@@ -141,8 +141,11 @@ window.CompanionSemanticPage = (() => {
   /* 这一页发送所有可编辑字段（不是只发改动），而 revision 冲突后必须重读
      才能拿到新版本号。重读会把 state 换成服务端的值，所以本地草稿要单独留一份，
      否则用户刚填的值会被服务端旧值覆盖。 */
+  const SOFT_MERGE_UNDO_MS = 6000;
+  const scheduleTimer = (fn, ms) => typeof setTimeout === "function" ? setTimeout(fn, ms) : (typeof window?.setTimeout === "function" ? window.setTimeout(fn, ms) : 0);
+  const cancelTimer = id => { if (!id) return; if (typeof clearTimeout === "function") clearTimeout(id); else if (typeof window?.clearTimeout === "function") window.clearTimeout(id); };
   let root,scope,abort,state,kind="reaction",view="all",collectionFilter="all",selectedReactionIds=new Set(),after={},loaded={},deletedIds=new Set(),sessionId="",busy=false,refreshing=false,refreshedAt="",editing=null,result=null,message="",generation=0,draft=null,conflict=false,selectedTarget=null,selectedSelection=null,selectedScopeKey="",globalSettingsOnly=false;
-  let dedupScan=null,dedupKeepOverrides={};
+  let dedupScan=null,dedupKeepOverrides={},dedupSoftKeepOverrides={},dedupIgnoredSoftPairs=new Set(),dedupSimilarOpen=false,pendingSoftMerge=null;
   let drawerEl=null,drawerCloseTimer=0,drawerOpenFrame=0;
   let autoLoader=null,appendError=false,appendErrorText="";
   function destroyAutoLoader(){
@@ -350,6 +353,63 @@ window.CompanionSemanticPage = (() => {
     const removals=allMembers.filter(member=>member.id!==chosen.id);
     return {group_id:group.group_id,keep:chosen,remove:removals};
   }
+  function softPairKey(leftId,rightId){
+    const a=String(leftId||""),b=String(rightId||"");
+    return a<b?`${a}::${b}`:`${b}::${a}`;
+  }
+  function softPrimaryScore(entry){
+    const enabled=entry?.enabled?1:0;
+    const animated=entry?.is_animated?1:0;
+    const usage=Number(entry?.usage_count||0);
+    const affinity=Math.max(0,Number(entry?.affinity_score||0));
+    const meta=Number(entry?.metadata_score||0);
+    const area=Number(entry?.width||0)*Number(entry?.height||0);
+    const bytes=Number(entry?.byte_count||0);
+    return [enabled,animated,usage+affinity,usage,meta,area,bytes];
+  }
+  function pickDefaultSoftPrimary(pair){
+    const leftScore=softPrimaryScore(pair?.left);
+    const rightScore=softPrimaryScore(pair?.right);
+    for(let idx=0;idx<leftScore.length;idx++){
+      if(leftScore[idx]!==rightScore[idx])return leftScore[idx]>rightScore[idx]?pair.left:pair.right;
+    }
+    return pair.left;
+  }
+  function resolveSoftPair(pair){
+    const pairKey=softPairKey(pair?.left?.id,pair?.right?.id);
+    const overrideId=dedupSoftKeepOverrides[pairKey];
+    let keep;
+    if(overrideId&&String(overrideId)===String(pair.left.id))keep=pair.left;
+    else if(overrideId&&String(overrideId)===String(pair.right.id))keep=pair.right;
+    else keep=pickDefaultSoftPrimary(pair);
+    const remove=String(keep.id)===String(pair.left.id)?pair.right:pair.left;
+    return {pairKey,pair,keep,remove};
+  }
+  function visibleSoftPairs(){
+    const raw=Array.isArray(dedupScan?.similar_pairs)?dedupScan.similar_pairs:[];
+    const pendingRemoveId=pendingSoftMerge?String(pendingSoftMerge.remove.id):"";
+    return raw.filter(pair=>{
+      if(!pair?.left?.id||!pair?.right?.id)return false;
+      const key=softPairKey(pair.left.id,pair.right.id);
+      if(dedupIgnoredSoftPairs.has(key))return false;
+      if(pendingRemoveId&&(String(pair.left.id)===pendingRemoveId||String(pair.right.id)===pendingRemoveId))return false;
+      return true;
+    });
+  }
+  function renderSoftMergeToast(){
+    if(!pendingSoftMerge||kind!=="reaction")return "";
+    const keepTitle=pendingSoftMerge.keep?.title||"主图";
+    const removeTitle=pendingSoftMerge.remove?.title||"副本";
+    const committing=Boolean(pendingSoftMerge.committing);
+    return '<div class="semantic-undo-toast" role="status" aria-live="polite">'
+      +'<div class="semantic-undo-toast-copy">'
+      +'<span class="semantic-undo-toast-tag">已合并</span>'
+      +'<span>保留《'+escape(keepTitle)+'》，移除《'+escape(removeTitle)+'》'+(committing?'（正在提交…）':'')+'</span>'
+      +'</div>'
+      +'<div class="semantic-undo-toast-actions">'
+      +'<button type="button" class="button small" data-semantic="undo-soft-merge" '+(committing?'disabled':'')+'>撤销</button>'
+      +'</div></div>';
+  }
   function dedupMetaLine(entry){
     const bits=[];
     if(entry.resolution)bits.push(entry.resolution);
@@ -364,7 +424,7 @@ window.CompanionSemanticPage = (() => {
     const rawGroups=Array.isArray(dedupScan.library_duplicate_groups)?dedupScan.library_duplicate_groups:[];
     const groups=rawGroups.map(resolveDedupGroup);
     const totalMergeRemovals=groups.reduce((sum,g)=>sum+g.remove.length,0);
-    const similarPairs=Array.isArray(dedupScan.similar_pairs)?dedupScan.similar_pairs:[];
+    const similarPairs=visibleSoftPairs();
     const tombTotal=Number(dedupScan.tombstone_stats?.total??state?.catalog?.reaction?.tombstone_count??0);
     let html='<section class="semantic-dedup-panel" role="region" aria-label="表情库去重审查">'
       +'<header class="semantic-dedup-head"><div><h4>表情库去重审查</h4><p>已扫描 '+Number(dedupScan.total_scanned||0)+' 项 · 待确认重复 '+awaitingDups.length+' 项 · 库内重复 '+groups.length+' 组'+(tombTotal?' · 已记住拒绝 '+tombTotal+' 条':'')+'</p></div>'
@@ -403,10 +463,24 @@ window.CompanionSemanticPage = (() => {
         }).join("")+'</div></div>';
     }
     if(similarPairs.length){
-      html+='<details class="semantic-dedup-similar"><summary>疑似相似 / 换字变体 ('+similarPairs.length+' 对 · 仅提示参考，不会自动删除)</summary><ul class="semantic-dedup-similar-list">'+similarPairs.slice(0,12).map(pair=>{
+      const canAction=Boolean(dedupScan?.edit_token);
+      html+='<details class="semantic-dedup-similar"'+(dedupSimilarOpen?' open':'')+'><summary>疑似相似 / 换字变体 ('+similarPairs.length+' 对 · 可按需保留主图合并或忽略)</summary><ul class="semantic-dedup-similar-list">'+similarPairs.slice(0,12).map(pair=>{
+        const resolved=resolveSoftPair(pair);
         const pct=Math.round(Number(pair.similarity||0)*100);
-        return '<li><span><strong>'+escape(pair.left.title)+'</strong> ↔ <strong>'+escape(pair.right.title)+'</strong> · '+escape(pair.label||'疑似相似')+' ('+pct+'%)</span>'
-          +'<div class="semantic-dedup-similar-actions"><button type="button" class="button small" data-semantic-open="'+escape(pair.left.id)+'" data-semantic-kind="reaction">查看左项</button><button type="button" class="button small" data-semantic-open="'+escape(pair.right.id)+'" data-semantic-kind="reaction">查看右项</button></div></li>';
+        const leftIsPrimary=String(resolved.keep.id)===String(pair.left.id);
+        const leftBadge=leftIsPrimary?'<span class="semantic-dedup-tag is-keep">主图</span>':'';
+        const rightBadge=!leftIsPrimary?'<span class="semantic-dedup-tag is-keep">主图</span>':'';
+        return '<li class="semantic-dedup-similar-row"><div class="semantic-dedup-similar-info">'
+          +'<span class="semantic-dedup-similar-side">'+dedupThumbMarkup(pair.left)+'<span>'+leftBadge+'<strong>'+escape(pair.left.title)+'</strong></span></span>'
+          +'<span class="semantic-dedup-similar-meta">↔ '+escape(pair.label||'疑似相似')+' ('+pct+'%)</span>'
+          +'<span class="semantic-dedup-similar-side">'+dedupThumbMarkup(pair.right)+'<span>'+rightBadge+'<strong>'+escape(pair.right.title)+'</strong></span></span>'
+          +'</div><div class="semantic-dedup-similar-actions">'
+          +'<button type="button" class="button small primary" data-semantic-soft-merge="'+escape(resolved.pairKey)+'" title="保留《'+escape(resolved.keep.title)+'》并合并移除《'+escape(resolved.remove.title)+'》" '+(busy||!canAction?'disabled':'')+'>保留主图合并</button>'
+          +'<button type="button" class="button small" data-semantic-soft-swap="'+escape(resolved.pairKey)+'" '+(busy?'disabled':'')+'>切换主图</button>'
+          +'<button type="button" class="button small" data-semantic-soft-ignore="'+escape(resolved.pairKey)+'" '+(busy||!canAction?'disabled':'')+'>标记为不同（忽略）</button>'
+          +'<button type="button" class="button small" data-semantic-open="'+escape(pair.left.id)+'" data-semantic-kind="reaction">查看左项</button>'
+          +'<button type="button" class="button small" data-semantic-open="'+escape(pair.right.id)+'" data-semantic-kind="reaction">查看右项</button>'
+          +'</div></li>';
       }).join("")+'</ul></details>';
     }
     html+='</section>';
@@ -562,6 +636,7 @@ window.CompanionSemanticPage = (() => {
           '<button type="button" role="tab" class="semantic-filter-tab'+(collectionFilter===value?' is-active':'')+(highlight?' is-highlight':'')+'" aria-selected="'+(collectionFilter===value?'true':'false')+'" data-semantic-filter="'+value+'">'+escape(label)+'</button>'
         ).join("")+'</div>';
         html+='<div class="semantic-catalog-tools"><label class="semantic-import button"><span>导入素材</span><input id="semanticFile" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif" '+(busy?"disabled":"")+'></label>'+batchAnalyzeButton()+'<button class="button" type="button" data-semantic="scan-duplicates" '+(busy?'disabled':'')+'>扫描去重</button></div>';
+        html+=renderSoftMergeToast();
         html+=renderDedupPanel();
         if(collectionFilter==="awaiting_confirmation"&&(state.items||[]).length){
           const pageIds=(state.items||[]).map(item=>String(item.id));
@@ -824,8 +899,200 @@ window.CompanionSemanticPage = (() => {
     }
     finally { if (active(ticket)) { busy = false; refreshing = false; render(); if (scrollTop !== null) restoreScroll(scrollTop); } }
   }
+  function clearPendingSoftMergeTimer(job){
+    if(job?.timerId)cancelTimer(job.timerId);
+    if(job)job.timerId=0;
+  }
+  function restorePendingSoftMergeItem(job){
+    if(!job?.removedCatalogItem||!state)return;
+    const items=Array.isArray(state.items)?state.items.slice():[];
+    if(!items.some(item=>String(item.id)===String(job.removedCatalogItem.id))){
+      const idx=Math.max(0,Math.min(items.length,Number(job.removedCatalogIndex||0)));
+      items.splice(idx,0,job.removedCatalogItem);
+      state={...state,items};
+    }
+  }
+  function resetDedupState(){
+    dedupScan=null;
+    dedupKeepOverrides={};
+    dedupSoftKeepOverrides={};
+    dedupIgnoredSoftPairs=new Set();
+    dedupSimilarOpen=false;
+  }
+  async function commitPendingSoftMerge(options={}){
+    const job=pendingSoftMerge;
+    if(!job)return true;
+    if(job.commitPromise)return job.commitPromise;
+    clearPendingSoftMergeTimer(job);
+    job.committing=true;
+    const onUnmount=options.onUnmount===true;
+    const skipReload=options.skipReload===true;
+    const ticket=generation;
+    if(!onUnmount&&current())render();
+    const promise=(async ()=>{
+      try{
+        const pairPayload={
+          keep_id:job.keep.id,
+          remove_id:job.remove.id,
+          ...(Number.isInteger(job.keep.revision)?{keep_revision:job.keep.revision}:{}),
+          ...(Number.isInteger(job.remove.revision)?{remove_revision:job.remove.revision}:{}),
+        };
+        const data=await api("POST",{
+          ...job.selection,
+          action:"cleanup_reaction_duplicates",
+          edit_token:job.editToken,
+          mode:"merge_library",
+          merge_pairs:[pairPayload],
+        });
+        if(pendingSoftMerge===job)pendingSoftMerge=null;
+        if(onUnmount||!active(ticket))return true;
+        const removedId=String(job.remove.id);
+        deletedIds.add(removedId);
+        selectedReactionIds.delete(removedId);
+        if(state){
+          state={...state,items:(state.items||[]).filter(item=>String(item.id)!==removedId)};
+        }
+        if(dedupScan){
+          const nextToken=data?.edit_token||dedupScan.edit_token;
+          const mergedMeta=Array.isArray(data?.merged_pairs)?data.merged_pairs[0]:null;
+          const nextKeepRev=Number.isInteger(mergedMeta?.keep_revision)?mergedMeta.keep_revision:job.keep.revision;
+          const patchEntry=entry=>entry&&String(entry.id)===String(job.keep.id)&&Number.isInteger(nextKeepRev)
+            ?{...entry,revision:nextKeepRev}:entry;
+          dedupScan={
+            ...dedupScan,
+            edit_token:nextToken,
+            awaiting_duplicates:(dedupScan.awaiting_duplicates||[])
+              .filter(p=>String(p?.awaiting?.id)!==removedId&&String(p?.matched?.id)!==removedId)
+              .map(p=>({...p,awaiting:patchEntry(p.awaiting),matched:patchEntry(p.matched)})),
+            library_duplicate_groups:(dedupScan.library_duplicate_groups||[])
+              .map(g=>{
+                const members=[g.keep,...(g.remove||[])].filter(m=>String(m?.id)!==removedId).map(patchEntry);
+                if(members.length<2)return null;
+                return {...g,keep:members[0],remove:members.slice(1)};
+              }).filter(Boolean),
+            similar_pairs:(dedupScan.similar_pairs||[])
+              .filter(p=>String(p?.left?.id)!==removedId&&String(p?.right?.id)!==removedId)
+              .map(p=>({...p,left:patchEntry(p.left),right:patchEntry(p.right)})),
+          };
+        }
+        message=`已合并相似表情：保留《${job.keep.title}》`;
+        if(!skipReload&&!busy){
+          await load("refresh");
+        }else{
+          render();
+        }
+        return true;
+      }catch(error){
+        if(pendingSoftMerge===job)pendingSoftMerge=null;
+        if(!onUnmount&&active(ticket)){
+          restorePendingSoftMergeItem(job);
+          message=localized(error,"合并失败，请刷新核对。");
+          render();
+        }
+        return false;
+      }
+    })();
+    job.commitPromise=promise;
+    return promise;
+  }
+  async function stageSoftMerge(pairKey){
+    if(busy||!current()||!dedupScan?.edit_token)return;
+    if(pendingSoftMerge){
+      const ok=await commitPendingSoftMerge({skipReload:true});
+      if(!ok||!current()||!dedupScan?.edit_token)return;
+    }
+    const targetPair=visibleSoftPairs().find(p=>softPairKey(p.left.id,p.right.id)===pairKey);
+    if(!targetPair)return;
+    const resolved=resolveSoftPair(targetPair);
+    const removeId=String(resolved.remove.id);
+    let removedCatalogItem=null,removedCatalogIndex=-1;
+    if(state&&Array.isArray(state.items)){
+      removedCatalogIndex=state.items.findIndex(item=>String(item.id)===removeId);
+      if(removedCatalogIndex>=0){
+        removedCatalogItem=state.items[removedCatalogIndex];
+        state={...state,items:state.items.filter(item=>String(item.id)!==removeId)};
+      }
+    }
+    dedupSimilarOpen=true;
+    const job={
+      pairKey:resolved.pairKey,
+      pair:targetPair,
+      keep:{...resolved.keep},
+      remove:{...resolved.remove},
+      editToken:dedupScan.edit_token,
+      selection:selection(),
+      removedCatalogItem,
+      removedCatalogIndex,
+      committing:false,
+      commitPromise:null,
+      timerId:0,
+    };
+    pendingSoftMerge=job;
+    message="";
+    job.timerId=scheduleTimer(()=>{
+      if(pendingSoftMerge===job&&!job.committing)commitPendingSoftMerge();
+    },SOFT_MERGE_UNDO_MS);
+    render();
+  }
+  function undoSoftMerge(){
+    const job=pendingSoftMerge;
+    if(!job||job.committing)return;
+    clearPendingSoftMergeTimer(job);
+    pendingSoftMerge=null;
+    restorePendingSoftMergeItem(job);
+    dedupSimilarOpen=true;
+    message=`已撤销合并，已保留《${job.remove.title}》`;
+    render();
+  }
+  async function ignoreSoftPair(pairKey){
+    if(busy||!current()||!dedupScan?.edit_token)return;
+    if(pendingSoftMerge){
+      const ok=await commitPendingSoftMerge({skipReload:true});
+      if(!ok||!current()||!dedupScan?.edit_token)return;
+    }
+    const targetPair=visibleSoftPairs().find(p=>softPairKey(p.left.id,p.right.id)===pairKey);
+    if(!targetPair)return;
+    const key=softPairKey(targetPair.left.id,targetPair.right.id);
+    dedupSimilarOpen=true;
+    dedupIgnoredSoftPairs.add(key);
+    const ticket=++generation;
+    busy=true;message="正在标记为不同…";conflict=false;render();
+    try{
+      const data=await api("POST",{
+        ...selection(),
+        action:"ignore_reaction_similar_pair",
+        edit_token:dedupScan.edit_token,
+        left_id:targetPair.left.id,
+        right_id:targetPair.right.id,
+      });
+      if(!active(ticket))return;
+      if(dedupScan){
+        dedupScan={
+          ...dedupScan,
+          edit_token:data?.edit_token||dedupScan.edit_token,
+          similar_pairs:(dedupScan.similar_pairs||[]).filter(p=>softPairKey(p?.left?.id,p?.right?.id)!==key),
+        };
+      }
+      message="已标记为不同，后续扫描将忽略此对";
+      busy=false;render();
+    }catch(error){
+      if(!active(ticket))return;
+      dedupIgnoredSoftPairs.delete(key);
+      busy=false;
+      message=localized(error,"标记忽略失败，请刷新核对。");
+      render();
+    }
+  }
   async function run(action,payload={}){
     if(busy||!current())return;
+    if(pendingSoftMerge){
+      const prevToken=pendingSoftMerge.editToken;
+      const ok=await commitPendingSoftMerge({skipReload:true});
+      if(!ok||!current())return;
+      if(payload&&payload.edit_token&&payload.edit_token===prevToken&&dedupScan?.edit_token){
+        payload={...payload,edit_token:dedupScan.edit_token};
+      }
+    }
     const ticket=++generation;
     busy=true;message="正在处理…";conflict=false;render();
     try{
@@ -835,10 +1102,15 @@ window.CompanionSemanticPage = (() => {
       if(action==="scan_reaction_duplicates"){
         dedupScan=data;
         dedupKeepOverrides={};
+        dedupSoftKeepOverrides={};
+        dedupIgnoredSoftPairs=new Set();
         const awaitingCount=Array.isArray(data?.awaiting_duplicates)?data.awaiting_duplicates.length:0;
         const groupCount=Array.isArray(data?.library_duplicate_groups)?data.library_duplicate_groups.length:0;
+        const similarCount=Array.isArray(data?.similar_pairs)?data.similar_pairs.length:0;
+        dedupSimilarOpen=!awaitingCount&&!groupCount&&similarCount>0;
         message=awaitingCount||groupCount
           ?`扫描完成：发现 ${awaitingCount} 项待确认重复、${groupCount} 组库内重复`
+          :similarCount?`扫描完成：未发现完全重复项，发现 ${similarCount} 对疑似相似表情`
           :"扫描完成：未发现重复表情素材";
         busy=false;render();return;
       }
@@ -899,15 +1171,13 @@ window.CompanionSemanticPage = (() => {
           const removedSet=new Set(removedIds.map(String));
           state={...state,items:(state.items||[]).filter(item=>!removedSet.has(String(item.id)))};
         }
-        dedupScan=null;
-        dedupKeepOverrides={};
+        resetDedupState();
       }
       if(action==="clear_reaction_tombstones"&&dedupScan){
         dedupScan={...dedupScan,edit_token:data?.edit_token||dedupScan.edit_token,tombstone_stats:data?.tombstone_stats||dedupScan.tombstone_stats};
       }
       if(["delete","reject_reaction","batch_reject_reactions","confirm_reaction","batch_confirm_reactions","import","edit"].includes(action)){
-        dedupScan=null;
-        dedupKeepOverrides={};
+        resetDedupState();
       }
       await load(action === "import" ? {mode:"refresh", afterImport:true} : "refresh");
     }catch(error){
@@ -935,7 +1205,7 @@ window.CompanionSemanticPage = (() => {
   function mount(node,options={}){
     unmount();root=node;selectedTarget=options.target||null;selectedSelection=options.selection||null;selectedScopeKey=typeof options.scopeKey==="string"?options.scopeKey:"";
     globalSettingsOnly=options.globalSettingsOnly===true;
-    scope=selectedScopeKey||product.scopeKey();state=null;result=null;dedupScan=null;dedupKeepOverrides={};collectionFilter="all";selectedReactionIds=new Set();after={};loaded={};deletedIds=new Set();sessionId="";editing=null;message="";busy=false;
+    scope=selectedScopeKey||product.scopeKey();state=null;result=null;resetDedupState();collectionFilter="all";selectedReactionIds=new Set();after={};loaded={};deletedIds=new Set();sessionId="";editing=null;message="";busy=false;
     view=["learning","expression"].includes(options?.view)?options.view:"all";
     kind=view==="learning"&&target()?.scope_kind==="group"?"slang":"reaction";abort=new AbortController();
     for(const type of ["focusin","focusout","pointerover","pointerout"])
@@ -944,6 +1214,11 @@ window.CompanionSemanticPage = (() => {
     if(typeof document!=="undefined"&&typeof document.addEventListener==="function"){
       document.addEventListener("keydown",event=>{
         if(event.key==="Escape"&&editing&&current()){event.preventDefault();editing=null;render();}
+      },{signal:abort.signal});
+    }
+    if(typeof window!=="undefined"&&typeof window.addEventListener==="function"){
+      window.addEventListener("pagehide",()=>{
+        if(pendingSoftMerge&&!pendingSoftMerge.committing)commitPendingSoftMerge({onUnmount:true});
       },{signal:abort.signal});
     }
     node.addEventListener("click",async event=>{
@@ -1008,11 +1283,41 @@ window.CompanionSemanticPage = (() => {
         if(accepted&&ticket===generation)run("cleanup_reaction_duplicates",{edit_token:dedupScan.edit_token,mode:"merge_library",merge_pairs:pairs});
         return;
       }
+      const softMergeBtn=event.target.closest("[data-semantic-soft-merge]");
+      if(softMergeBtn){
+        const pairKey=softMergeBtn.dataset.semanticSoftMerge;
+        if(pairKey)await stageSoftMerge(pairKey);
+        return;
+      }
+      const softSwapBtn=event.target.closest("[data-semantic-soft-swap]");
+      if(softSwapBtn){
+        const pairKey=softSwapBtn.dataset.semanticSoftSwap;
+        const targetPair=visibleSoftPairs().find(p=>softPairKey(p.left.id,p.right.id)===pairKey);
+        if(targetPair){
+          const resolved=resolveSoftPair(targetPair);
+          dedupSoftKeepOverrides[pairKey]=resolved.remove.id;
+          dedupSimilarOpen=true;
+          render();
+        }
+        return;
+      }
+      const softIgnoreBtn=event.target.closest("[data-semantic-soft-ignore]");
+      if(softIgnoreBtn){
+        const pairKey=softIgnoreBtn.dataset.semanticSoftIgnore;
+        if(pairKey)await ignoreSoftPair(pairKey);
+        return;
+      }
+      const similarSummary=event.target.closest(".semantic-dedup-similar > summary");
+      if(similarSummary){
+        dedupSimilarOpen=!Boolean(similarSummary.parentElement?.open);
+        return;
+      }
       const item=event.target.closest("[data-semantic-open]");if(item){kind=item.dataset.semanticKind||kind;open(item.dataset.semanticOpen);return;}
-      const tab=event.target.closest("[data-semantic-kind]");if(tab){kind=tab.dataset.semanticKind;collectionFilter="all";selectedReactionIds.clear();result=null;dedupScan=null;dedupKeepOverrides={};editing=null;after={};loaded={};message="";load();return;}
+      const tab=event.target.closest("[data-semantic-kind]");if(tab){if(pendingSoftMerge&&!pendingSoftMerge.committing)await commitPendingSoftMerge({skipReload:true});kind=tab.dataset.semanticKind;collectionFilter="all";selectedReactionIds.clear();result=null;resetDedupState();editing=null;after={};loaded={};message="";load();return;}
       const command=event.target.closest("[data-semantic]")?.dataset.semantic;
+      if(command==="undo-soft-merge"){undoSoftMerge();return;}
       if(command==="close"){editing=null;render();}
-      if(command==="close-dedup"){dedupScan=null;dedupKeepOverrides={};render();return;}
+      if(command==="close-dedup"){resetDedupState();render();return;}
       if(command==="scan-duplicates"){run("scan_reaction_duplicates",{include_similar:true});return;}
       if(command==="cleanup-awaiting-dups"&&dedupScan?.edit_token){
         const ids=(dedupScan.awaiting_duplicates||[]).map(pair=>pair.awaiting.id).filter(Boolean);
@@ -1052,7 +1357,7 @@ window.CompanionSemanticPage = (() => {
         return;
       }
       if(command==="retry")load();
-      if(command==="refresh")load({mode:"refresh", manual:true});
+      if(command==="refresh"){if(pendingSoftMerge&&!pendingSoftMerge.committing)await commitPendingSoftMerge({skipReload:true});load({mode:"refresh", manual:true});return;}
       if(command==="more")load("append");
       if(command==="reindex")run("reindex");
       if(command==="reset-collection-failures")run("reset_collection_failures",{});
@@ -1167,8 +1472,8 @@ window.CompanionSemanticPage = (() => {
         render();
         return;
       }
-      if(event.target.id==="semanticSession"){sessionId=event.target.value;collectionFilter="all";selectedReactionIds.clear();result=null;dedupScan=null;dedupKeepOverrides={};editing=null;after={};loaded={};message="";load();return;}
-      if(event.target.name==="kind"){kind=event.target.value;collectionFilter="all";selectedReactionIds.clear();result=null;dedupScan=null;dedupKeepOverrides={};editing=null;return;}
+      if(event.target.id==="semanticSession"){if(pendingSoftMerge&&!pendingSoftMerge.committing)commitPendingSoftMerge({onUnmount:true});sessionId=event.target.value;collectionFilter="all";selectedReactionIds.clear();result=null;resetDedupState();editing=null;after={};loaded={};message="";load();return;}
+      if(event.target.name==="kind"){if(pendingSoftMerge&&!pendingSoftMerge.committing)commitPendingSoftMerge({onUnmount:true});kind=event.target.value;collectionFilter="all";selectedReactionIds.clear();result=null;resetDedupState();editing=null;return;}
       if(event.target.id!=="semanticFile"||!event.target.files?.length)return;
       const files=Array.from(event.target.files);
       try{event.target.value="";}catch(_){}
@@ -1273,7 +1578,7 @@ window.CompanionSemanticPage = (() => {
     });
   }
   function shownValue(id){return (draft?{...state.settings,...draft}:state.settings)[id];}
-  function unmount(){destroyAutoLoader();appendError=false;appendErrorText="";clearDrawerTimers();drawerEl=null;if(root)window.CompanionWorkbench.dismissScopeHints(root);generation++;abort?.abort();abort=null;root=null;scope=null;state=null;dedupScan=null;dedupKeepOverrides={};collectionFilter="all";selectedReactionIds=new Set();editing=null;busy=false;refreshing=false;refreshedAt="";selectedTarget=null;selectedSelection=null;selectedScopeKey="";globalSettingsOnly=false;}
+  function unmount(){if(pendingSoftMerge&&!pendingSoftMerge.committing){commitPendingSoftMerge({onUnmount:true});}else if(pendingSoftMerge){clearPendingSoftMergeTimer(pendingSoftMerge);pendingSoftMerge=null;}destroyAutoLoader();appendError=false;appendErrorText="";clearDrawerTimers();drawerEl=null;if(root)window.CompanionWorkbench.dismissScopeHints(root);generation++;abort?.abort();abort=null;root=null;scope=null;state=null;resetDedupState();collectionFilter="all";selectedReactionIds=new Set();editing=null;busy=false;refreshing=false;refreshedAt="";selectedTarget=null;selectedSelection=null;selectedScopeKey="";globalSettingsOnly=false;}
   /* 页面级未保存守卫（page-guards.js）：草稿存在就说明有未提交的改法。
      unmount 已经把 draft 之外的引用清掉，这里跟着 root 一起判断。 */
   function isDirty(){return !!draft&&!!root;}

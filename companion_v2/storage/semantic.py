@@ -320,6 +320,12 @@ class SemanticStore:
                 PRIMARY KEY(owner_key, fingerprint_key))""")
             db.execute("CREATE INDEX IF NOT EXISTS reaction_dedup_tombstones_owner_sha ON reaction_dedup_tombstones(owner_key, sha256)")
             db.execute("CREATE INDEX IF NOT EXISTS reaction_dedup_tombstones_expires ON reaction_dedup_tombstones(owner_key, expires_at)")
+            db.execute("""CREATE TABLE IF NOT EXISTS reaction_dedup_ignored_pairs (
+                owner_key TEXT NOT NULL,
+                left_id TEXT NOT NULL,
+                right_id TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY(owner_key, left_id, right_id))""")
             db.execute("PRAGMA user_version=9")
             row = db.execute("SELECT revision, payload, explicit FROM settings WHERE id=1").fetchone()
             configured = json.loads(row["payload"])
@@ -742,6 +748,10 @@ class SemanticStore:
             if kind == "reaction":
                 db.execute("DELETE FROM reaction_frames WHERE owner=? AND id=?", (owner, identifier))
                 db.execute("DELETE FROM reaction_fingerprints WHERE owner_key=? AND item_id=?", (owner, identifier))
+                db.execute(
+                    "DELETE FROM reaction_dedup_ignored_pairs WHERE owner_key=? AND (left_id=? OR right_id=?)",
+                    (owner, identifier, identifier),
+                )
                 db.execute("DELETE FROM uses WHERE owner=? AND id=?", (owner, identifier))
                 db.execute("DELETE FROM reaction_deliveries WHERE owner=? AND id=?", (owner, identifier))
                 db.execute("DELETE FROM reaction_affinity WHERE owner=? AND id=?", (owner, identifier))
@@ -830,6 +840,10 @@ class SemanticStore:
                 (owner_key,fingerprint_key,sha256,phash,dhash,thumb64_rgb,aspect_ratio,is_animated,keyframe_hashes_json,reason,expires_at,created_at)
                 SELECT ?,fingerprint_key,sha256,phash,dhash,thumb64_rgb,aspect_ratio,is_animated,keyframe_hashes_json,reason,expires_at,created_at
                 FROM reaction_dedup_tombstones WHERE owner_key=?""", (target_owner, source_owner))
+            db.execute("""INSERT OR IGNORE INTO reaction_dedup_ignored_pairs
+                (owner_key,left_id,right_id,created_at)
+                SELECT ?,left_id,right_id,created_at
+                FROM reaction_dedup_ignored_pairs WHERE owner_key=?""", (target_owner, source_owner))
             for row in db.execute("SELECT batch,call,payload FROM offers WHERE owner=?", (source_owner,)).fetchall():
                 try:
                     payload = json.loads(row["payload"])
@@ -1328,6 +1342,18 @@ class SemanticStore:
                 if not str(keep_payload.get(field) or "").strip() and str(remove_payload.get(field) or "").strip():
                     keep_payload[field] = remove_payload[field]
                     payload_changed = True
+            existing_similar = keep_payload.get("similar_items")
+            if isinstance(existing_similar, list):
+                filtered_similar = [
+                    entry for entry in existing_similar
+                    if not (isinstance(entry, dict) and str(entry.get("id") or "") == remove_id)
+                ]
+                if len(filtered_similar) != len(existing_similar):
+                    if filtered_similar:
+                        keep_payload["similar_items"] = filtered_similar
+                    else:
+                        keep_payload.pop("similar_items", None)
+                    payload_changed = True
             keep_revision = int(keep_row["revision"])
             if payload_changed:
                 keep_payload["text"] = "；".join(str(keep_payload.get(k) or "") for k in metadata_fields)
@@ -1342,6 +1368,10 @@ class SemanticStore:
             db.execute("DELETE FROM vectors WHERE owner=? AND kind='reaction' AND id=?", (owner, remove_id))
             db.execute("DELETE FROM reaction_frames WHERE owner=? AND id=?", (owner, remove_id))
             db.execute("DELETE FROM reaction_fingerprints WHERE owner_key=? AND item_id=?", (owner, remove_id))
+            db.execute(
+                "DELETE FROM reaction_dedup_ignored_pairs WHERE owner_key=? AND (left_id=? OR right_id=?)",
+                (owner, remove_id, remove_id),
+            )
             db.execute("DELETE FROM uses WHERE owner=? AND id=?", (owner, remove_id))
             db.execute("DELETE FROM reaction_deliveries WHERE owner=? AND id=?", (owner, remove_id))
             db.execute("DELETE FROM reaction_affinity WHERE owner=? AND id=?", (owner, remove_id))
@@ -1355,3 +1385,39 @@ class SemanticStore:
             "merged_affinity": merged_affinity,
             "metadata_enriched": payload_changed,
         }
+
+    def add_ignored_reaction_pair(self, owner, left_id, right_id, *, now=None) -> tuple[str, str]:
+        """Mark two reactions as distinct so future dedup scans suppress soft-match suggestions."""
+        if (type(left_id) is not str or type(right_id) is not str
+                or not left_id or not right_id or left_id == right_id):
+            raise ValueError("left_id and right_id must be distinct non-empty IDs")
+        a, b = (left_id, right_id) if left_id < right_id else (right_id, left_id)
+        ts = float(time.time() if now is None else now)
+        with self.db() as db:
+            db.execute(
+                """INSERT INTO reaction_dedup_ignored_pairs (owner_key, left_id, right_id, created_at)
+                   VALUES (?,?,?,?)
+                   ON CONFLICT(owner_key, left_id, right_id) DO UPDATE SET
+                     created_at=excluded.created_at""",
+                (owner, a, b, ts),
+            )
+        return a, b
+
+    def list_ignored_reaction_pairs(self, owner) -> frozenset[tuple[str, str]]:
+        """Return canonical ``(left_id, right_id)`` pairs explicitly marked distinct."""
+        with self.db(read_only=True) as db:
+            rows = db.execute(
+                "SELECT left_id, right_id FROM reaction_dedup_ignored_pairs WHERE owner_key=?",
+                (owner,),
+            ).fetchall()
+        return frozenset((str(row["left_id"]), str(row["right_id"])) for row in rows)
+
+    def remove_ignored_reaction_pair(self, owner, left_id, right_id) -> int:
+        if type(left_id) is not str or type(right_id) is not str or not left_id or not right_id:
+            return 0
+        a, b = (left_id, right_id) if left_id < right_id else (right_id, left_id)
+        with self.db() as db:
+            return db.execute(
+                "DELETE FROM reaction_dedup_ignored_pairs WHERE owner_key=? AND left_id=? AND right_id=?",
+                (owner, a, b),
+            ).rowcount

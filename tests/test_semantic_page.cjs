@@ -20,6 +20,14 @@ function catalog(kind, name) {
 
 function harness(group = false) {
   const requests = [];
+  let nextTimerId = 1;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, {id, fn, ms});
+    return id;
+  };
+  const fakeClearTimeout = id => { timers.delete(id); };
   const window = {
     CompanionProduct: {
       hosted: () => true, scopeKey: () => 'same-role',
@@ -51,7 +59,10 @@ function harness(group = false) {
     readAsDataURL(file) { this.result = file.dataUrl; this.onload?.(); }
   }
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/workbench-page.js"), "utf8"), {window});
-  vm.runInNewContext(source, {window, AbortController, FormData: FormDataStub, FileReader: FileReaderStub});
+  vm.runInNewContext(source, {
+    window, AbortController, FormData: FormDataStub, FileReader: FileReaderStub,
+    setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
+  });
   function root() {
     const handlers = {};
     return {
@@ -71,7 +82,17 @@ function harness(group = false) {
       },
     };
   }
-  return {page: window.CompanionSemanticPage, requests, root};
+  return {
+    page: window.CompanionSemanticPage,
+    requests,
+    root,
+    timers,
+    flushTimers() {
+      const pending = Array.from(timers.values());
+      timers.clear();
+      for (const entry of pending) entry.fn();
+    },
+  };
 }
 
 test('late response from a previous mount cannot overwrite the current catalog', async () => {
@@ -1328,5 +1349,174 @@ test('scan duplicates panel previews pairs, allows keeper swap, and cleans up wi
   requests[3].resolve({...settingsCatalog(), catalog: {reaction: {total: 3, enabled: 1, disabled: 2, awaiting_confirmation: 2}}, items: []});
   await flush();
   assert.match(node.innerHTML, /已合并 1 项库内重复表情/);
+  page.unmount();
+});
+
+test('soft-match quick merge supports non-blocking undo toast, primary swap, and delayed commit', async () => {
+  const {page, requests, root, timers, flushTimers} = harness();
+  const node = root();
+  page.mount(node, {view: 'expression'});
+
+  const token1 = 'e'.repeat(64);
+  const token2 = 'f'.repeat(64);
+  const itemPrimary = {id: 'lib-main', kind: 'reaction', revision: 4, enabled: true, payload: {name: '高清原版'}};
+  const itemVariant = {id: 'lib-cap', kind: 'reaction', revision: 2, enabled: true, payload: {name: '换字副本'}};
+  requests[0].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 2, enabled: 2, disabled: 0, dedup_edit_token: token1}},
+    items: [itemPrimary, itemVariant],
+  });
+  await flush();
+
+  node.click('[data-semantic]', {semantic: 'scan-duplicates'});
+  requests[1].resolve({
+    edit_token: token1,
+    total_scanned: 2,
+    backfilled: 0,
+    awaiting_duplicates: [],
+    library_duplicate_groups: [],
+    similar_pairs: [
+      {
+        left: {id: 'lib-cap', revision: 2, enabled: true, title: '换字副本', width: 256, height: 256, usage_count: 1, affinity_score: 0},
+        right: {id: 'lib-main', revision: 4, enabled: true, title: '高清原版', width: 512, height: 512, usage_count: 8, affinity_score: 3},
+        kind: 'caption_variant',
+        label: '疑似同底图换字变体',
+        similarity: 0.94,
+      },
+    ],
+    tombstone_stats: {total: 0},
+  });
+  await flush();
+
+  assert.match(node.innerHTML, /保留主图合并/);
+  assert.match(node.innerHTML, /标记为不同（忽略）/);
+  assert.match(node.innerHTML, /切换主图/);
+  const pairKey = 'lib-cap::lib-main';
+
+  // 1. Click 「保留主图合并」: opens non-blocking 「已合并 · 撤销」 toast, optimistically hides duplicate, ZERO POST yet!
+  await node.click('[data-semantic-soft-merge]', {semanticSoftMerge: pairKey});
+  assert.equal(requests.length, 2, 'soft merge must wait for undo window before committing destructive POST');
+  assert.equal(timers.size, 1, 'undo window timer must be armed');
+  assert.match(node.innerHTML, /semantic-undo-toast/);
+  assert.match(node.innerHTML, /已合并/);
+  assert.match(node.innerHTML, /保留《高清原版》，移除《换字副本》/);
+  assert.match(node.innerHTML, /data-semantic="undo-soft-merge"[^>]*>撤销</);
+  assert.doesNotMatch(node.innerHTML, /data-semantic-open="lib-cap"/, 'removed sticker optimistically hidden');
+
+  // 2. Click 「撤销」 within undo window: cancels timer, sends ZERO POST, restores both catalog row and soft pair!
+  node.click('[data-semantic]', {semantic: 'undo-soft-merge'});
+  assert.equal(timers.size, 0, 'undo must cancel commit timer');
+  assert.equal(requests.length, 2, 'undo must never send a merge POST');
+  assert.doesNotMatch(node.innerHTML, /semantic-undo-toast/);
+  assert.match(node.innerHTML, /已撤销合并/);
+  assert.match(node.innerHTML, /data-semantic-open="lib-cap"/, 'removed sticker restored to catalog');
+  assert.match(node.innerHTML, /data-semantic-soft-merge="lib-cap::lib-main"/, 'soft pair restored');
+
+  // 3. Swap primary to lib-cap, click 「保留主图合并」, and let undo window timer expire -> commits merge with swapped primary!
+  node.click('[data-semantic-soft-swap]', {semanticSoftSwap: pairKey});
+  await node.click('[data-semantic-soft-merge]', {semanticSoftMerge: pairKey});
+  assert.match(node.innerHTML, /保留《换字副本》，移除《高清原版》/);
+  assert.equal(requests.length, 2);
+
+  flushTimers();
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].values.action, 'cleanup_reaction_duplicates');
+  assert.equal(requests[2].values.edit_token, token1);
+  assert.equal(requests[2].values.mode, 'merge_library');
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[2].values.merge_pairs)), [
+    {keep_id: 'lib-cap', remove_id: 'lib-main', keep_revision: 2, remove_revision: 4},
+  ]);
+  requests[2].resolve({
+    removed_awaiting_ids: [], removed_awaiting_count: 0,
+    merged_pairs: [{keep_id: 'lib-cap', remove_id: 'lib-main', keep_revision: 3}],
+    merged_count: 1, skipped: [], edit_token: token2,
+  });
+  await flush();
+  assert.equal(requests[3].method, 'GET');
+  requests[3].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 1, enabled: 1, disabled: 0, dedup_edit_token: token2}},
+    items: [itemVariant],
+  });
+  await flush();
+  assert.doesNotMatch(node.innerHTML, /semantic-undo-toast/);
+  assert.match(node.innerHTML, /已合并相似表情：保留《换字副本》/);
+  page.unmount();
+});
+
+test('soft-match ignore persists via ignore_reaction_similar_pair and flushes any pending soft merge first', async () => {
+  const {page, requests, root} = harness();
+  const node = root();
+  page.mount(node, {view: 'expression'});
+
+  const token1 = '1'.repeat(64);
+  const token2 = '2'.repeat(64);
+  const token3 = '3'.repeat(64);
+  requests[0].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 3, enabled: 3, disabled: 0, dedup_edit_token: token1}},
+    items: [
+      {id: 'r-a', kind: 'reaction', revision: 1, enabled: true, payload: {name: '主图甲'}},
+      {id: 'r-b', kind: 'reaction', revision: 1, enabled: true, payload: {name: '相似乙'}},
+      {id: 'r-c', kind: 'reaction', revision: 1, enabled: true, payload: {name: '换字丙'}},
+    ],
+  });
+  await flush();
+
+  node.click('[data-semantic]', {semantic: 'scan-duplicates'});
+  requests[1].resolve({
+    edit_token: token1,
+    total_scanned: 3,
+    backfilled: 0,
+    awaiting_duplicates: [],
+    library_duplicate_groups: [],
+    similar_pairs: [
+      {
+        left: {id: 'r-a', revision: 1, enabled: true, title: '主图甲', usage_count: 5},
+        right: {id: 'r-b', revision: 1, enabled: true, title: '相似乙', usage_count: 1},
+        kind: 'similar_visual',
+        label: '疑似视觉相似',
+        similarity: 0.91,
+      },
+      {
+        left: {id: 'r-a', revision: 1, enabled: true, title: '主图甲', usage_count: 5},
+        right: {id: 'r-c', revision: 1, enabled: true, title: '换字丙', usage_count: 2},
+        kind: 'caption_variant',
+        label: '疑似同底图换字变体',
+        similarity: 0.90,
+      },
+    ],
+    tombstone_stats: {total: 0},
+  });
+  await flush();
+
+  // Stage merge on (r-a, r-b), then immediately click 「标记为不同（忽略）」 on (r-a, r-c)
+  await node.click('[data-semantic-soft-merge]', {semanticSoftMerge: 'r-a::r-b'});
+  assert.equal(requests.length, 2);
+
+  const ignorePromise = node.click('[data-semantic-soft-ignore]', {semanticSoftIgnore: 'r-a::r-c'});
+  // Must flush pending merge first using token1
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].values.action, 'cleanup_reaction_duplicates');
+  assert.equal(requests[2].values.edit_token, token1);
+  requests[2].resolve({
+    removed_awaiting_ids: [], removed_awaiting_count: 0,
+    merged_pairs: [{keep_id: 'r-a', remove_id: 'r-b', keep_revision: 2}],
+    merged_count: 1, skipped: [], edit_token: token2,
+  });
+  await flush();
+
+  // Then submits ignore_reaction_similar_pair with the fresh token2!
+  assert.equal(requests.length, 4);
+  assert.equal(requests[3].values.action, 'ignore_reaction_similar_pair');
+  assert.equal(requests[3].values.edit_token, token2);
+  assert.equal(requests[3].values.left_id, 'r-a');
+  assert.equal(requests[3].values.right_id, 'r-c');
+  requests[3].resolve({ignored: true, left_id: 'r-a', right_id: 'r-c', edit_token: token3});
+  await ignorePromise;
+  await flush();
+
+  assert.match(node.innerHTML, /已标记为不同，后续扫描将忽略此对/);
+  assert.doesNotMatch(node.innerHTML, /data-semantic-soft-ignore="r-a::r-c"/);
   page.unmount();
 });

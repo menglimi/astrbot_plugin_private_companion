@@ -786,6 +786,637 @@ def compare_fingerprints(
     )
 
 
+def _is_micro_fingerprint(fp: ReactionFingerprint) -> bool:
+    """Return True for degenerate <8x8 micro-images excluded from perceptual matching."""
+    return fp.width > 0 and fp.height > 0 and min(fp.width, fp.height) < MIN_PERCEPTUAL_SIDE
+
+
+def _fingerprint_phash_values(fp: ReactionFingerprint) -> tuple[int, ...]:
+    """Return all 64-bit pHashes participating in compare_fingerprints (primary + keyframes)."""
+    if fp.is_animated and fp.keyframe_hashes:
+        seen = {fp.phash}
+        values = [fp.phash]
+        for kf_ph, _ in fp.keyframe_hashes:
+            if kf_ph not in seen:
+                seen.add(kf_ph)
+                values.append(kf_ph)
+        return tuple(values)
+    return (fp.phash,)
+
+
+def _fingerprint_dhash_values(fp: ReactionFingerprint) -> tuple[int, ...]:
+    """Return all 64-bit dHashes participating in compare_fingerprints (primary + keyframes)."""
+    if fp.is_animated and fp.keyframe_hashes:
+        seen = {fp.dhash}
+        values = [fp.dhash]
+        for _, kf_dh in fp.keyframe_hashes:
+            if kf_dh not in seen:
+                seen.add(kf_dh)
+                values.append(kf_dh)
+        return tuple(values)
+    return (fp.dhash,)
+
+
+def _hamming_masks_up_to(width: int, radius: int) -> tuple[int, ...]:
+    """Precompute all bit-flip masks of Hamming weight 0..radius for a *width*-bit band."""
+    masks = [0]
+    if radius >= 1:
+        for b in range(width):
+            masks.append(1 << b)
+    if radius >= 2:
+        for hi in range(1, width):
+            bhi = 1 << hi
+            for lo in range(hi):
+                masks.append(bhi | (1 << lo))
+    if radius >= 3:
+        for hi in range(2, width):
+            bhi = 1 << hi
+            for mid in range(1, hi):
+                bhim = bhi | (1 << mid)
+                for lo in range(mid):
+                    masks.append(bhim | (1 << lo))
+    return tuple(masks)
+
+
+def _half_masks_by_msb(width: int, radius: int) -> tuple[tuple[int, ...], ...]:
+    """Group non-zero bit-flip masks (weight 1..radius) by MSB position.
+
+    For any band key ``k`` and mask ``m`` with MSB ``hi``, ``(k ^ m) > k`` holds
+    if and only if bit ``hi`` of ``k`` is ``0``. Iterating only those groups visits
+    every unordered key pair within band radius *radius* exactly once.
+    """
+    groups: list[list[int]] = [[] for _ in range(width)]
+    if radius >= 1:
+        for b in range(width):
+            groups[b].append(1 << b)
+    if radius >= 2:
+        for hi in range(1, width):
+            bhi = 1 << hi
+            for lo in range(hi):
+                groups[hi].append(bhi | (1 << lo))
+    if radius >= 3:
+        for hi in range(2, width):
+            bhi = 1 << hi
+            for mid in range(1, hi):
+                bhim = bhi | (1 << mid)
+                for lo in range(mid):
+                    groups[hi].append(bhim | (1 << lo))
+    return tuple(tuple(group) for group in groups)
+
+
+def _build_mih_band_plan(
+    widths: tuple[int, ...],
+    radii: tuple[int, ...],
+    max_distance: int,
+) -> tuple[tuple[int, int, int, int, tuple[int, ...], tuple[tuple[int, ...], ...]], ...]:
+    """Build and verify a Pigeonhole-complete Multi-Index Hashing (MIH) band plan.
+
+    Returns tuples of ``(shift, bitmask, width, radius, all_masks, half_masks_by_msb)``.
+    Exact recall proof: if a pair missed every band, its Hamming distance would be at
+    least ``sum(r + 1 for r in radii)``, which is strictly greater than *max_distance*.
+    """
+    if sum(widths) != 64:
+        raise ValueError("MIH band widths must partition all 64 bits")
+    if len(widths) != len(radii):
+        raise ValueError("MIH band widths and radii must match in length")
+    if sum(r + 1 for r in radii) <= max_distance:
+        raise ValueError("MIH band radii violate Pigeonhole exact-recall bound")
+    plan = []
+    shift = 0
+    for width, radius in zip(widths, radii):
+        bmask = (1 << width) - 1
+        plan.append((
+            shift,
+            bmask,
+            width,
+            radius,
+            _hamming_masks_up_to(width, radius),
+            _half_masks_by_msb(width, radius),
+        ))
+        shift += width
+    return tuple(plan)
+
+
+# Exact-recall MIH plans verified by Pigeonhole Principle:
+# - Hard-only pHash (<= 6): 4x16-bit bands, radii (1, 1, 1, 0) -> 2+2+2+1 = 7 > 6.
+# - Soft pHash (<= 14, also covers <= 12): 6 bands (12, 12, 12, 10, 9, 9), radii (2, 2, 2, 1, 1, 1) -> 3*3+3*2 = 15 > 14.
+# - Soft dHash (<= 12): 6 bands (14, 10, 10, 10, 10, 10), radii (2, 1, 1, 1, 1, 1) -> 3+5*2 = 13 > 12.
+_MIH_HARD_PHASH_PLAN = _build_mih_band_plan((16, 16, 16, 16), (1, 1, 1, 0), HARD_PHASH_MAX)
+_MIH_SOFT_PHASH_PLAN = _build_mih_band_plan((12, 12, 12, 10, 9, 9), (2, 2, 2, 1, 1, 1), SOFT_RECALL_MAX)
+_MIH_SOFT_DHASH_PLAN = _build_mih_band_plan((14, 10, 10, 10, 10, 10), (2, 1, 1, 1, 1, 1), SOFT_DHASH_MAX)
+
+
+class HammingMIHIndex:
+    """Exact pure-Python Multi-Index Hashing (MIH) pre-filter for ReactionFingerprint.
+
+    Indexes Tier 0 exact SHA-256 digests alongside 64-bit pHash / dHash bands
+    (including all animated keyframe hashes) so ``query()`` returns a mathematically
+    complete superset of every target for which ``compare_fingerprints()`` can match.
+    """
+
+    def __init__(self, *, allow_soft: bool = True):
+        self.allow_soft = bool(allow_soft)
+        self._sha_buckets: dict[str, list[int]] = {}
+        self._ph_plan = _MIH_SOFT_PHASH_PLAN if self.allow_soft else _MIH_HARD_PHASH_PLAN
+        self._ph_radius = SOFT_RECALL_MAX if self.allow_soft else HARD_PHASH_MAX
+        self._ph_tables: tuple[dict[int, int | list[int]], ...] = tuple({} for _ in self._ph_plan)
+        self._ph_slot_items: list[int] = []
+        self._ph_slot_hashes: list[int] = []
+        if self.allow_soft:
+            self._dh_plan = _MIH_SOFT_DHASH_PLAN
+            self._dh_radius = SOFT_DHASH_MAX
+            self._dh_tables: tuple[dict[int, int | list[int]], ...] = tuple({} for _ in self._dh_plan)
+            self._dh_slot_items: list[int] = []
+            self._dh_slot_hashes: list[int] = []
+        else:
+            self._dh_plan = ()
+            self._dh_radius = 0
+            self._dh_tables = ()
+            self._dh_slot_items = []
+            self._dh_slot_hashes = []
+
+    @classmethod
+    def build(cls, fingerprints, *, allow_soft: bool = True) -> "HammingMIHIndex":
+        index = cls(allow_soft=allow_soft)
+        for item_index, fp in enumerate(fingerprints):
+            index.add(item_index, fp)
+        return index
+
+    def add(self, item_index: int, fp: ReactionFingerprint) -> None:
+        if fp.sha256:
+            bucket = self._sha_buckets.get(fp.sha256)
+            if bucket is None:
+                self._sha_buckets[fp.sha256] = [item_index]
+            else:
+                bucket.append(item_index)
+        if _is_micro_fingerprint(fp):
+            return
+
+        for ph in _fingerprint_phash_values(fp):
+            slot = len(self._ph_slot_items)
+            self._ph_slot_items.append(item_index)
+            self._ph_slot_hashes.append(ph)
+            for (shift, bmask, _w, _r, _all_m, _half_m), tbl in zip(self._ph_plan, self._ph_tables):
+                key = (ph >> shift) & bmask
+                cur = tbl.get(key)
+                if cur is None:
+                    tbl[key] = slot
+                elif type(cur) is int:
+                    tbl[key] = [cur, slot]
+                else:
+                    cur.append(slot)
+
+        if self.allow_soft:
+            for dh in _fingerprint_dhash_values(fp):
+                slot = len(self._dh_slot_items)
+                self._dh_slot_items.append(item_index)
+                self._dh_slot_hashes.append(dh)
+                for (shift, bmask, _w, _r, _all_m, _half_m), tbl in zip(self._dh_plan, self._dh_tables):
+                    key = (dh >> shift) & bmask
+                    cur = tbl.get(key)
+                    if cur is None:
+                        tbl[key] = slot
+                    elif type(cur) is int:
+                        tbl[key] = [cur, slot]
+                    else:
+                        cur.append(slot)
+
+    @staticmethod
+    def _probe_tables(
+        query_hashes: tuple[int, ...],
+        plan,
+        tables,
+        slot_items: list[int],
+        slot_hashes: list[int],
+        max_dist: int,
+        hits: set[int],
+    ) -> None:
+        for qh in query_hashes:
+            for (shift, bmask, _w, _r, all_masks, _half_m), tbl in zip(plan, tables):
+                if not tbl:
+                    continue
+                key = (qh >> shift) & bmask
+                get = tbl.get
+                for mask in all_masks:
+                    bucket = get(key ^ mask)
+                    if bucket is None:
+                        continue
+                    if type(bucket) is int:
+                        if (qh ^ slot_hashes[bucket]).bit_count() <= max_dist:
+                            hits.add(slot_items[bucket])
+                    else:
+                        for slot in bucket:
+                            if (qh ^ slot_hashes[slot]).bit_count() <= max_dist:
+                                hits.add(slot_items[slot])
+
+    def query(self, fp: ReactionFingerprint) -> list[int]:
+        """Return sorted distinct indexed item positions that may match *fp*."""
+        hits: set[int] = set()
+        if fp.sha256:
+            sha_hits = self._sha_buckets.get(fp.sha256)
+            if sha_hits:
+                hits.update(sha_hits)
+        if _is_micro_fingerprint(fp):
+            return sorted(hits)
+
+        if self._ph_slot_hashes:
+            self._probe_tables(
+                _fingerprint_phash_values(fp),
+                self._ph_plan,
+                self._ph_tables,
+                self._ph_slot_items,
+                self._ph_slot_hashes,
+                self._ph_radius,
+                hits,
+            )
+        if self.allow_soft and self._dh_slot_hashes:
+            self._probe_tables(
+                _fingerprint_dhash_values(fp),
+                self._dh_plan,
+                self._dh_tables,
+                self._dh_slot_items,
+                self._dh_slot_hashes,
+                self._dh_radius,
+                hits,
+            )
+        return sorted(hits)
+
+
+def _emit_hash_bucket_matches(
+    pairs: set[tuple[int, int]],
+    bi,
+    oi,
+    ha: int,
+    hb: int,
+    bh,
+    oh,
+) -> None:
+    """Resolve item index pairs for matching raw hashes inside multi-item buckets."""
+    if type(bh) is int:
+        ia = bi
+        for idx_b, y in enumerate(oh):
+            if y == hb:
+                ib = oi[idx_b]
+                if ia != ib:
+                    pairs.add((ia, ib) if ia < ib else (ib, ia))
+        return
+    if type(oh) is int:
+        ib = oi
+        for idx_a, x in enumerate(bh):
+            if x == ha:
+                ia = bi[idx_a]
+                if ia != ib:
+                    pairs.add((ia, ib) if ia < ib else (ib, ia))
+        return
+    for idx_a, x in enumerate(bh):
+        if x == ha:
+            ia = bi[idx_a]
+            for idx_b, y in enumerate(oh):
+                if y == hb:
+                    ib = oi[idx_b]
+                    if ia != ib:
+                        pairs.add((ia, ib) if ia < ib else (ib, ia))
+
+
+def _mih_sweep_all_pairs(
+    slot_items: list[int],
+    slot_hashes: list[int],
+    plan,
+    max_dist: int,
+    pairs: set[tuple[int, int]],
+) -> None:
+    """Exact all-pairs Hamming pre-filter via hash-direct single-insert + half-mask sweeps."""
+    n_slots = len(slot_hashes)
+    if n_slots < 2:
+        return
+
+    for shift, bmask, width, radius, _all_masks, half_masks in plan:
+        use_array = n_slots >= 512 and width <= 14
+        if use_array:
+            size = 1 << width
+            tbl_h: list[int | list[int] | None] = [None] * size
+            tbl_i: list[int | list[int] | None] = [None] * size
+            keys: list[int] = []
+            for s in range(n_slots):
+                h = slot_hashes[s]
+                item = slot_items[s]
+                k = (h >> shift) & bmask
+                cur = tbl_h[k]
+                if cur is None:
+                    tbl_h[k] = h
+                    tbl_i[k] = item
+                    keys.append(k)
+                elif type(cur) is int:
+                    tbl_h[k] = [cur, h]
+                    tbl_i[k] = [tbl_i[k], item]
+                else:
+                    cur.append(h)
+                    tbl_i[k].append(item)
+
+            if radius == 0:
+                for k in keys:
+                    bh = tbl_h[k]
+                    if type(bh) is list:
+                        bi = tbl_i[k]
+                        nb = len(bh)
+                        for a in range(nb - 1):
+                            ha = bh[a]
+                            for b_i in range(a + 1, nb):
+                                if (ha ^ bh[b_i]).bit_count() <= max_dist:
+                                    ia, ib = bi[a], bi[b_i]
+                                    if ia != ib:
+                                        pairs.add((ia, ib) if ia < ib else (ib, ia))
+                continue
+
+            if radius == 1:
+                for k in keys:
+                    bh = tbl_h[k]
+                    if type(bh) is int:
+                        inv = (~k) & bmask
+                        while inv:
+                            lsb = inv & -inv
+                            inv ^= lsb
+                            nk = k ^ lsb
+                            oh = tbl_h[nk]
+                            if oh is None:
+                                continue
+                            if type(oh) is int:
+                                if (bh ^ oh).bit_count() <= max_dist:
+                                    ia, ib = tbl_i[k], tbl_i[nk]
+                                    if ia != ib:
+                                        pairs.add((ia, ib) if ia < ib else (ib, ia))
+                            else:
+                                for hb in oh:
+                                    if (bh ^ hb).bit_count() <= max_dist:
+                                        _emit_hash_bucket_matches(pairs, tbl_i[k], tbl_i[nk], bh, hb, bh, oh)
+                    else:
+                        nb = len(bh)
+                        for a in range(nb - 1):
+                            ha = bh[a]
+                            for b_i in range(a + 1, nb):
+                                if (ha ^ bh[b_i]).bit_count() <= max_dist:
+                                    bi = tbl_i[k]
+                                    ia, ib = bi[a], bi[b_i]
+                                    if ia != ib:
+                                        pairs.add((ia, ib) if ia < ib else (ib, ia))
+                        inv = (~k) & bmask
+                        while inv:
+                            lsb = inv & -inv
+                            inv ^= lsb
+                            nk = k ^ lsb
+                            oh = tbl_h[nk]
+                            if oh is None:
+                                continue
+                            if type(oh) is int:
+                                for ha in bh:
+                                    if (ha ^ oh).bit_count() <= max_dist:
+                                        _emit_hash_bucket_matches(pairs, tbl_i[k], tbl_i[nk], ha, oh, bh, oh)
+                            else:
+                                for ha in bh:
+                                    for hb in oh:
+                                        if (ha ^ hb).bit_count() <= max_dist:
+                                            _emit_hash_bucket_matches(pairs, tbl_i[k], tbl_i[nk], ha, hb, bh, oh)
+                continue
+
+            # radius >= 2 (array table)
+            for k in keys:
+                bh = tbl_h[k]
+                if type(bh) is int:
+                    inv = (~k) & bmask
+                    while inv:
+                        lsb = inv & -inv
+                        hi = lsb.bit_length() - 1
+                        inv ^= lsb
+                        for mask in half_masks[hi]:
+                            nk = k ^ mask
+                            oh = tbl_h[nk]
+                            if oh is None:
+                                continue
+                            if type(oh) is int:
+                                if (bh ^ oh).bit_count() <= max_dist:
+                                    ia, ib = tbl_i[k], tbl_i[nk]
+                                    if ia != ib:
+                                        pairs.add((ia, ib) if ia < ib else (ib, ia))
+                            else:
+                                for hb in oh:
+                                    if (bh ^ hb).bit_count() <= max_dist:
+                                        _emit_hash_bucket_matches(pairs, tbl_i[k], tbl_i[nk], bh, hb, bh, oh)
+                else:
+                    nb = len(bh)
+                    for a in range(nb - 1):
+                        ha = bh[a]
+                        for b_i in range(a + 1, nb):
+                            if (ha ^ bh[b_i]).bit_count() <= max_dist:
+                                bi = tbl_i[k]
+                                ia, ib = bi[a], bi[b_i]
+                                if ia != ib:
+                                    pairs.add((ia, ib) if ia < ib else (ib, ia))
+                    inv = (~k) & bmask
+                    while inv:
+                        lsb = inv & -inv
+                        hi = lsb.bit_length() - 1
+                        inv ^= lsb
+                        for mask in half_masks[hi]:
+                            nk = k ^ mask
+                            oh = tbl_h[nk]
+                            if oh is None:
+                                continue
+                            if type(oh) is int:
+                                for ha in bh:
+                                    if (ha ^ oh).bit_count() <= max_dist:
+                                        _emit_hash_bucket_matches(pairs, tbl_i[k], tbl_i[nk], ha, oh, bh, oh)
+                            else:
+                                for ha in bh:
+                                    for hb in oh:
+                                        if (ha ^ hb).bit_count() <= max_dist:
+                                            _emit_hash_bucket_matches(pairs, tbl_i[k], tbl_i[nk], ha, hb, bh, oh)
+        else:
+            dict_h: dict[int, int | list[int]] = {}
+            dict_i: dict[int, int | list[int]] = {}
+            for s in range(n_slots):
+                h = slot_hashes[s]
+                item = slot_items[s]
+                k = (h >> shift) & bmask
+                cur = dict_h.get(k)
+                if cur is None:
+                    dict_h[k] = h
+                    dict_i[k] = item
+                elif type(cur) is int:
+                    dict_h[k] = [cur, h]
+                    dict_i[k] = [dict_i[k], item]
+                else:
+                    cur.append(h)
+                    dict_i[k].append(item)
+            get_h = dict_h.get
+
+            if radius == 0:
+                for k, bh in dict_h.items():
+                    if type(bh) is list:
+                        bi = dict_i[k]
+                        nb = len(bh)
+                        for a in range(nb - 1):
+                            ha = bh[a]
+                            for b_i in range(a + 1, nb):
+                                if (ha ^ bh[b_i]).bit_count() <= max_dist:
+                                    ia, ib = bi[a], bi[b_i]
+                                    if ia != ib:
+                                        pairs.add((ia, ib) if ia < ib else (ib, ia))
+                continue
+
+            if radius == 1:
+                for k, bh in dict_h.items():
+                    if type(bh) is int:
+                        inv = (~k) & bmask
+                        while inv:
+                            lsb = inv & -inv
+                            inv ^= lsb
+                            nk = k ^ lsb
+                            oh = get_h(nk)
+                            if oh is None:
+                                continue
+                            if type(oh) is int:
+                                if (bh ^ oh).bit_count() <= max_dist:
+                                    ia, ib = dict_i[k], dict_i[nk]
+                                    if ia != ib:
+                                        pairs.add((ia, ib) if ia < ib else (ib, ia))
+                            else:
+                                for hb in oh:
+                                    if (bh ^ hb).bit_count() <= max_dist:
+                                        _emit_hash_bucket_matches(pairs, dict_i[k], dict_i[nk], bh, hb, bh, oh)
+                    else:
+                        nb = len(bh)
+                        for a in range(nb - 1):
+                            ha = bh[a]
+                            for b_i in range(a + 1, nb):
+                                if (ha ^ bh[b_i]).bit_count() <= max_dist:
+                                    bi = dict_i[k]
+                                    ia, ib = bi[a], bi[b_i]
+                                    if ia != ib:
+                                        pairs.add((ia, ib) if ia < ib else (ib, ia))
+                        inv = (~k) & bmask
+                        while inv:
+                            lsb = inv & -inv
+                            inv ^= lsb
+                            nk = k ^ lsb
+                            oh = get_h(nk)
+                            if oh is None:
+                                continue
+                            if type(oh) is int:
+                                for ha in bh:
+                                    if (ha ^ oh).bit_count() <= max_dist:
+                                        _emit_hash_bucket_matches(pairs, dict_i[k], dict_i[nk], ha, oh, bh, oh)
+                            else:
+                                for ha in bh:
+                                    for hb in oh:
+                                        if (ha ^ hb).bit_count() <= max_dist:
+                                            _emit_hash_bucket_matches(pairs, dict_i[k], dict_i[nk], ha, hb, bh, oh)
+                continue
+
+            # radius >= 2 (dict table, small N)
+            for k, bh in dict_h.items():
+                if type(bh) is int:
+                    inv = (~k) & bmask
+                    while inv:
+                        lsb = inv & -inv
+                        hi = lsb.bit_length() - 1
+                        inv ^= lsb
+                        for mask in half_masks[hi]:
+                            nk = k ^ mask
+                            oh = get_h(nk)
+                            if oh is None:
+                                continue
+                            if type(oh) is int:
+                                if (bh ^ oh).bit_count() <= max_dist:
+                                    ia, ib = dict_i[k], dict_i[nk]
+                                    if ia != ib:
+                                        pairs.add((ia, ib) if ia < ib else (ib, ia))
+                            else:
+                                for hb in oh:
+                                    if (bh ^ hb).bit_count() <= max_dist:
+                                        _emit_hash_bucket_matches(pairs, dict_i[k], dict_i[nk], bh, hb, bh, oh)
+                else:
+                    nb = len(bh)
+                    for a in range(nb - 1):
+                        ha = bh[a]
+                        for b_i in range(a + 1, nb):
+                            if (ha ^ bh[b_i]).bit_count() <= max_dist:
+                                bi = dict_i[k]
+                                ia, ib = bi[a], bi[b_i]
+                                if ia != ib:
+                                    pairs.add((ia, ib) if ia < ib else (ib, ia))
+                    inv = (~k) & bmask
+                    while inv:
+                        lsb = inv & -inv
+                        hi = lsb.bit_length() - 1
+                        inv ^= lsb
+                        for mask in half_masks[hi]:
+                            nk = k ^ mask
+                            oh = get_h(nk)
+                            if oh is None:
+                                continue
+                            if type(oh) is int:
+                                for ha in bh:
+                                    if (ha ^ oh).bit_count() <= max_dist:
+                                        _emit_hash_bucket_matches(pairs, dict_i[k], dict_i[nk], ha, oh, bh, oh)
+                            else:
+                                for ha in bh:
+                                    for hb in oh:
+                                        if (ha ^ hb).bit_count() <= max_dist:
+                                            _emit_hash_bucket_matches(pairs, dict_i[k], dict_i[nk], ha, hb, bh, oh)
+
+
+def _find_mih_candidate_pairs(
+    entries: list[dict],
+    *,
+    allow_soft: bool,
+) -> list[tuple[int, int]]:
+    """Return sorted ``(i, j)`` (``i < j``) candidate pairs with 100% exact recall."""
+    n = len(entries)
+    if n < 2:
+        return []
+
+    pairs: set[tuple[int, int]] = set()
+    sha_buckets: dict[str, list[int]] = {}
+    ph_slot_items: list[int] = []
+    ph_slot_hashes: list[int] = []
+    dh_slot_items: list[int] = []
+    dh_slot_hashes: list[int] = []
+
+    for idx, entry in enumerate(entries):
+        fp: ReactionFingerprint = entry["fingerprint"]
+        if fp.sha256:
+            bucket = sha_buckets.get(fp.sha256)
+            if bucket is None:
+                sha_buckets[fp.sha256] = [idx]
+            else:
+                bucket.append(idx)
+        if _is_micro_fingerprint(fp):
+            continue
+        for ph in _fingerprint_phash_values(fp):
+            ph_slot_items.append(idx)
+            ph_slot_hashes.append(ph)
+        if allow_soft:
+            for dh in _fingerprint_dhash_values(fp):
+                dh_slot_items.append(idx)
+                dh_slot_hashes.append(dh)
+
+    for bucket in sha_buckets.values():
+        nb = len(bucket)
+        if nb >= 2:
+            for a in range(nb - 1):
+                ia = bucket[a]
+                for b_i in range(a + 1, nb):
+                    pairs.add((ia, bucket[b_i]))
+
+    if allow_soft:
+        _mih_sweep_all_pairs(ph_slot_items, ph_slot_hashes, _MIH_SOFT_PHASH_PLAN, SOFT_RECALL_MAX, pairs)
+        _mih_sweep_all_pairs(dh_slot_items, dh_slot_hashes, _MIH_SOFT_DHASH_PLAN, SOFT_DHASH_MAX, pairs)
+    else:
+        _mih_sweep_all_pairs(ph_slot_items, ph_slot_hashes, _MIH_HARD_PHASH_PLAN, HARD_PHASH_MAX, pairs)
+
+    return sorted(pairs)
+
+
 def evaluate_dedup(
     candidate: ReactionFingerprint,
     catalog_entries,
@@ -793,16 +1424,32 @@ def evaluate_dedup(
     *,
     mode: str = DEFAULT_DEDUP_MODE,
     max_similar: int = 3,
+    catalog_index: HammingMIHIndex | None = None,
+    tombstone_index: HammingMIHIndex | None = None,
 ) -> DedupDecision:
     """Evaluate a candidate against all catalog fingerprints and active tombstones.
 
     *catalog_entries* is an iterable of ``(item_id, title, ReactionFingerprint)``.
     *tombstone_entries* is an iterable of ``(fingerprint_key, reason, ReactionFingerprint)``.
+    Optional *catalog_index* / *tombstone_index* (built via ``HammingMIHIndex.build``)
+    accelerate repeated candidate evaluations against large catalogs with 100% exact recall.
     """
     effective_mode = mode if mode in DEDUP_MODES else DEFAULT_DEDUP_MODE
 
+    if catalog_index is not None:
+        cat_seq = catalog_entries if isinstance(catalog_entries, (list, tuple)) else tuple(catalog_entries)
+        cat_subset = [cat_seq[idx] for idx in catalog_index.query(candidate)]
+    else:
+        cat_subset = catalog_entries
+
+    if tombstone_index is not None:
+        tomb_seq = tombstone_entries if isinstance(tombstone_entries, (list, tuple)) else tuple(tombstone_entries)
+        tomb_subset = [tomb_seq[idx] for idx in tombstone_index.query(candidate)]
+    else:
+        tomb_subset = tombstone_entries
+
     # Tier 0: Exact SHA-256 across all catalog buckets first
-    for item_id, title, fp in catalog_entries:
+    for item_id, title, fp in cat_subset:
         if candidate.sha256 and fp.sha256 == candidate.sha256:
             match = DedupMatch(
                 item_id=item_id,
@@ -822,7 +1469,7 @@ def evaluate_dedup(
             return DedupDecision("skip_duplicate", match, (), candidate)
 
     # Tier 0: Exact SHA-256 across active tombstones
-    for fp_key, reason, fp in tombstone_entries:
+    for fp_key, reason, fp in tomb_subset:
         if candidate.sha256 and fp.sha256 == candidate.sha256:
             match = DedupMatch(
                 item_id=None,
@@ -848,7 +1495,7 @@ def evaluate_dedup(
     # Tier 1 + Tier 2 across catalog fingerprints
     best_hard: DedupMatch | None = None
     soft_matches: list[DedupMatch] = []
-    for item_id, title, fp in catalog_entries:
+    for item_id, title, fp in cat_subset:
         match = compare_fingerprints(
             candidate,
             fp,
@@ -870,7 +1517,7 @@ def evaluate_dedup(
 
     # Tier 1 + Tier 2 across active tombstones (hard duplicates only)
     best_tombstone: DedupMatch | None = None
-    for fp_key, reason, fp in tombstone_entries:
+    for fp_key, reason, fp in tomb_subset:
         match = compare_fingerprints(
             candidate,
             fp,
@@ -973,14 +1620,24 @@ def scan_catalog_duplicates(
     affinity_scores: dict[str, int] | None = None,
     include_similar: bool = True,
     max_similar_pairs: int = 30,
+    ignored_pairs=None,
 ) -> dict:
     """Scan an owner's reaction catalog for pending-vs-library and intra-library duplicates.
+
+    Uses a pure-Python Multi-Index Hashing (MIH) Hamming pre-filter with 100% exact
+    recall across Tier 0 SHA-256, Tier 1 pHash/dHash (including animated keyframes),
+    and Tier 2 tile verification.
 
     Each element of *entries* must have keys:
     ``id``, ``revision``, ``enabled``, ``payload``, ``fingerprint`` (ReactionFingerprint).
     """
     usage = usage_counts or {}
     affinity = affinity_scores or {}
+    ignored = (
+        frozenset((min(str(a), str(b)), max(str(a), str(b))) for a, b in ignored_pairs)
+        if ignored_pairs
+        else frozenset()
+    )
 
     normalized: list[dict] = []
     for idx, entry in enumerate(entries):
@@ -1014,7 +1671,7 @@ def scan_catalog_duplicates(
         if not include_similar or len(similar_pairs) >= max_similar_pairs:
             return
         pair_key = (min(a["id"], b["id"]), max(a["id"], b["id"]))
-        if pair_key in seen_similar_pairs:
+        if pair_key in ignored or pair_key in seen_similar_pairs:
             return
         seen_similar_pairs.add(pair_key)
         similar_pairs.append({
@@ -1028,90 +1685,100 @@ def scan_catalog_duplicates(
             "max_block_mae": round(match.max_block_mae, 4),
         })
 
-    for awaiting in awaiting_items:
-        best_target = None
-        best_match: DedupMatch | None = None
-        for lib in library_items:
-            match = compare_fingerprints(
-                awaiting["fingerprint"],
-                lib["fingerprint"],
-                target_item_id=lib["id"],
-                target_title=str(lib["payload"].get("name") or ""),
-                allow_soft=include_similar,
-            )
-            if match is None:
-                continue
-            if match.is_hard:
-                if best_match is None or (
-                    0 if lib["enabled"] else 1,
-                    match.mae,
-                    -match.similarity,
-                ) < (
-                    0 if best_target["enabled"] else 1,
-                    best_match.mae,
-                    -best_match.similarity,
-                ):
-                    best_target = lib
-                    best_match = match
-            else:
-                _record_similar(awaiting, lib, match)
-        if best_target is not None and best_match is not None:
-            matched_awaiting_ids.add(awaiting["id"])
-            awaiting_duplicates.append({
-                "awaiting": _item_summary(awaiting),
-                "matched": _item_summary(
-                    best_target,
-                    usage_count=usage.get(best_target["id"], 0),
-                    affinity_score=affinity.get(best_target["id"], 0),
-                ),
-                "match_tier": best_match.match_tier,
-                "similarity": round(best_match.similarity, 4),
-                "phash_distance": best_match.phash_distance,
-                "dhash_distance": best_match.dhash_distance,
-                "mae": round(best_match.mae, 5),
-                "max_block_mae": round(best_match.max_block_mae, 5),
-                "ncc": round(best_match.ncc, 5),
-            })
+    if awaiting_items and library_items:
+        library_index = HammingMIHIndex.build(
+            (lib["fingerprint"] for lib in library_items),
+            allow_soft=include_similar,
+        )
+        for awaiting in awaiting_items:
+            best_target = None
+            best_match: DedupMatch | None = None
+            for lib_idx in library_index.query(awaiting["fingerprint"]):
+                lib = library_items[lib_idx]
+                match = compare_fingerprints(
+                    awaiting["fingerprint"],
+                    lib["fingerprint"],
+                    target_item_id=lib["id"],
+                    target_title=str(lib["payload"].get("name") or ""),
+                    allow_soft=include_similar,
+                )
+                if match is None:
+                    continue
+                if match.is_hard:
+                    if best_match is None or (
+                        0 if lib["enabled"] else 1,
+                        match.mae,
+                        -match.similarity,
+                    ) < (
+                        0 if best_target["enabled"] else 1,
+                        best_match.mae,
+                        -best_match.similarity,
+                    ):
+                        best_target = lib
+                        best_match = match
+                else:
+                    _record_similar(awaiting, lib, match)
+            if best_target is not None and best_match is not None:
+                matched_awaiting_ids.add(awaiting["id"])
+                awaiting_duplicates.append({
+                    "awaiting": _item_summary(awaiting),
+                    "matched": _item_summary(
+                        best_target,
+                        usage_count=usage.get(best_target["id"], 0),
+                        affinity_score=affinity.get(best_target["id"], 0),
+                    ),
+                    "match_tier": best_match.match_tier,
+                    "similarity": round(best_match.similarity, 4),
+                    "phash_distance": best_match.phash_distance,
+                    "dhash_distance": best_match.dhash_distance,
+                    "mae": round(best_match.mae, 5),
+                    "max_block_mae": round(best_match.max_block_mae, 5),
+                    "ncc": round(best_match.ncc, 5),
+                })
 
     # Also detect duplicates among remaining awaiting items themselves (keep best/earliest).
     remaining_awaiting = [e for e in awaiting_items if e["id"] not in matched_awaiting_ids]
-    kept_awaiting: list[dict] = []
-    for awaiting in remaining_awaiting:
-        best_target = None
-        best_match = None
-        for prior in kept_awaiting:
-            match = compare_fingerprints(
-                awaiting["fingerprint"],
-                prior["fingerprint"],
-                target_item_id=prior["id"],
-                target_title=str(prior["payload"].get("name") or ""),
-                allow_soft=include_similar,
-            )
-            if match is None:
-                continue
-            if match.is_hard:
-                if best_match is None or match.mae < best_match.mae:
-                    best_target = prior
-                    best_match = match
+    if len(remaining_awaiting) > 1:
+        kept_awaiting: list[dict] = []
+        kept_index = HammingMIHIndex(allow_soft=include_similar)
+        for awaiting in remaining_awaiting:
+            best_target = None
+            best_match = None
+            for prior_idx in kept_index.query(awaiting["fingerprint"]):
+                prior = kept_awaiting[prior_idx]
+                match = compare_fingerprints(
+                    awaiting["fingerprint"],
+                    prior["fingerprint"],
+                    target_item_id=prior["id"],
+                    target_title=str(prior["payload"].get("name") or ""),
+                    allow_soft=include_similar,
+                )
+                if match is None:
+                    continue
+                if match.is_hard:
+                    if best_match is None or match.mae < best_match.mae:
+                        best_target = prior
+                        best_match = match
+                else:
+                    _record_similar(awaiting, prior, match)
+            if best_target is not None and best_match is not None:
+                matched_awaiting_ids.add(awaiting["id"])
+                awaiting_duplicates.append({
+                    "awaiting": _item_summary(awaiting),
+                    "matched": _item_summary(best_target),
+                    "match_tier": best_match.match_tier,
+                    "similarity": round(best_match.similarity, 4),
+                    "phash_distance": best_match.phash_distance,
+                    "dhash_distance": best_match.dhash_distance,
+                    "mae": round(best_match.mae, 5),
+                    "max_block_mae": round(best_match.max_block_mae, 5),
+                    "ncc": round(best_match.ncc, 5),
+                })
             else:
-                _record_similar(awaiting, prior, match)
-        if best_target is not None and best_match is not None:
-            matched_awaiting_ids.add(awaiting["id"])
-            awaiting_duplicates.append({
-                "awaiting": _item_summary(awaiting),
-                "matched": _item_summary(best_target),
-                "match_tier": best_match.match_tier,
-                "similarity": round(best_match.similarity, 4),
-                "phash_distance": best_match.phash_distance,
-                "dhash_distance": best_match.dhash_distance,
-                "mae": round(best_match.mae, 5),
-                "max_block_mae": round(best_match.max_block_mae, 5),
-                "ncc": round(best_match.ncc, 5),
-            })
-        else:
-            kept_awaiting.append(awaiting)
+                kept_index.add(len(kept_awaiting), awaiting["fingerprint"])
+                kept_awaiting.append(awaiting)
 
-    # 2. Intra-library duplicate clusters (inside enabled items) via Union-Find.
+    # 2. Intra-library duplicate clusters (inside enabled items) via MIH pre-filter + Union-Find.
     parent = {e["id"]: e["id"] for e in enabled_items}
     pair_matches: dict[tuple[str, str], DedupMatch] = {}
 
@@ -1126,10 +1793,9 @@ def scan_catalog_duplicates(
         if rx != ry:
             parent[ry] = rx
 
-    count_enabled = len(enabled_items)
-    for i in range(count_enabled):
-        left = enabled_items[i]
-        for j in range(i + 1, count_enabled):
+    if len(enabled_items) > 1:
+        for i, j in _find_mih_candidate_pairs(enabled_items, allow_soft=include_similar):
+            left = enabled_items[i]
             right = enabled_items[j]
             match = compare_fingerprints(
                 left["fingerprint"],
