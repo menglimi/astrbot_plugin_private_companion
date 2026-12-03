@@ -161,6 +161,32 @@ class ImageOutputSettingsTests(unittest.TestCase):
         for kind in ("text2img", "selfie", "edit"):
             self.assertEqual(values[kind + "_negative_prompt"], DEFAULTS[kind + "_negative_prompt"])
 
+    def test_enrichment_configuration_requires_a_provider_and_bounded_budget(self):
+        temporary = TemporaryDirectory(prefix="image-enrichment-config-")
+        self.addCleanup(temporary.cleanup)
+        installation = "image-enrichment-config"
+        runtime = StorageRuntime.open(data_root=Path(temporary.name) / "v2", installation_id=installation)
+        self.addCleanup(runtime.close)
+        role = SubjectRef(installation, SubjectKind.BOT, "role-a")
+        target = ConfigTarget(installation, ConfigLayer.ROLE, role, bot_id="bot-a")
+        owner, fields = ImageOutputConfigurationOwner(runtime), configuration_fields()
+        for changes in ({"enrichment_enabled": True}, {"enrichment_provider_id": 42},
+                        {"enrichment_timeout_seconds": 0}, {"enrichment_timeout_seconds": 121},
+                        {"enrichment_max_tokens": 255}, {"enrichment_max_tokens": 4097}):
+            with self.subTest(changes=changes), self.assertRaises(TaskError):
+                owner.write(target, fields, reset=(), expected_revision=0,
+                    observed_at=datetime(2026, 10, 31, tzinfo=timezone.utc),
+                    changes={GROUP + "." + key: value for key, value in changes.items()})
+        owner.write(target, fields, reset=(), expected_revision=0,
+            observed_at=datetime(2026, 10, 31, tzinfo=timezone.utc), changes={
+                GROUP + ".enrichment_enabled": True, GROUP + ".enrichment_provider_id": "planner",
+                GROUP + ".enrichment_timeout_seconds": 30, GROUP + ".enrichment_max_tokens": 1024})
+        values = effective_settings(runtime, NS(scope=NS(installation_id=installation, bot_id="bot-a"),
+                                               role_binding=NS(role=role)))
+        self.assertTrue(values["enrichment_enabled"])
+        self.assertEqual(values["enrichment_provider_id"], "planner")
+        self.assertEqual(values["enrichment_max_tokens"], 1024)
+
     def test_scene_presets_reject_duplicate_and_unbounded_values(self):
         duplicate = '[{"id":"home","name":"居家","prompt":"room"},{"id":"home","name":"卧室","prompt":"bedroom"}]'
         with self.assertRaises(TaskError):
