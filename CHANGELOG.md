@@ -1,3 +1,7 @@
+## 7.5.2
+
+- Generate images with MiniMax-H3-Image or MiniMax-H3-Image-Highspeed by selecting the MiniMax platform and setting the base URL to `https://api.minimax.io/v1` or `https://api.minimax.cn/v1` for your account region.
+
 ## 7.5.1 - 2026-12-03
 
 - 修复小屋布局在禁用浏览器存储的管理页中无法保存的问题。布局由宿主按角色记住。

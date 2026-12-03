@@ -16,8 +16,8 @@ import aiohttp
 
 from .backends import NativeTransportBackend
 from .nai_backend import NAIImageBackend
-from .output_configuration import (XAI_PLATFORM, accepted_request_fields, image_model_family,
-                                   is_xai_image_host)
+from .output_configuration import (XAI_PLATFORM, accepted_request_fields, endpoint_timeout_seconds,
+                                   image_model_family, is_xai_image_host, uses_minimax_h3)
 from .owner import checked
 from .types import (MAX_REFERENCE_IMAGES, BackendResult, NativeImageError,
                     aspect_ratio_dimensions, fingerprint)
@@ -283,7 +283,7 @@ class Rejected(NativeImageError):
         super().__init__(code, diagnostics=(diagnostic,), unconfirmed=False)
 
 
-def operation_url(base: str, operation: str, platform: str) -> str:
+def operation_url(base: str, operation: str, platform: str, *, minimax_h3: bool = False) -> str:
     """Return the final request URL without nesting a second operation path.
 
     An admin may paste a root address, a complete operation URL or a URL that
@@ -303,8 +303,8 @@ def operation_url(base: str, operation: str, platform: str) -> str:
         return urlunsplit((parsed.scheme, parsed.netloc, path + BAILIAN_IMAGE_SUFFIX,
                            parsed.query, ""))
     if platform == "minimax":
-        suffix = MINIMAX_IMAGE_SUFFIX
-        known = (MINIMAX_IMAGE_SUFFIX,)
+        suffix = "/images/generations" if minimax_h3 else MINIMAX_IMAGE_SUFFIX
+        known = (MINIMAX_IMAGE_SUFFIX, "/images/generations")
     else:
         suffix = "/images/edits" if operation == "edit" else "/images/generations"
         known = OPENAI_IMAGE_SUFFIXES
@@ -312,6 +312,8 @@ def operation_url(base: str, operation: str, platform: str) -> str:
         if path.endswith(candidate):
             path = path[:-len(candidate)]
             break
+    if minimax_h3 and not path:
+        path = "/v1"
     return urlunsplit((parsed.scheme, parsed.netloc, path + suffix, parsed.query, ""))
 
 
@@ -366,6 +368,23 @@ def openai_aspect_size(config: dict, aspect_ratio: str) -> str:
         base_height=int(config.get("height", 1024) or 1024),
     )
     return f"{width}x{height}"
+
+
+def minimax_h3_image_entries(payload, config, secrets):
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(entries, list):
+        images = [item for item in entries if isinstance(item, dict) and "error" not in item
+                  and (item.get("b64_json") or item.get("url"))]
+        if images:
+            return images
+        # A single-image call with a per-image error was definitively rejected.
+        if len(entries) == 1 and isinstance(entries[0], dict):
+            error = entries[0].get("error")
+            if isinstance(error, dict) and error.get("code"):
+                detail = _error_detail(json.dumps({"error": error}).encode(), secrets)
+                diagnostic = _diagnostic(config, 200, "image_failed", detail, scope=failure_scope(422, detail))
+                raise NativeImageError("native_endpoint_rejected", unconfirmed=False, diagnostics=(diagnostic,))
+    raise NativeImageError("backend_result_unconfirmed")
 
 
 def bailian_image_entries(payload: dict) -> list:
@@ -468,7 +487,7 @@ def resolve_platform(config):
     host = urlsplit(base).hostname or ""
     if host == "x.ai" or host.endswith(".x.ai"):
         return XAI_PLATFORM
-    if "minimax" in host or model in {"image-01", "image-01-live"}:
+    if uses_minimax_h3(config) or "minimax" in host or model in {"image-01", "image-01-live"}:
         return "minimax"
     if "openrouter.ai" in host:
         return "openrouter"
@@ -577,9 +596,26 @@ class OnlineImageBackend:
             raise NativeImageError("unsupported_image_operation", unconfirmed=False)
         if platform not in OPENAI_COMPATIBLE_PLATFORMS and platform not in {"minimax", XAI_PLATFORM, "bailian"}:
             raise NativeImageError("unsupported_image_platform", unconfirmed=False)
-        url = operation_url(base, invocation.operation, platform)
+        minimax_h3 = platform == "minimax" and uses_minimax_h3(config)
+        url = operation_url(base, invocation.operation, platform, minimax_h3=minimax_h3)
         requested_ratio = invocation.parameters.get("aspect_ratio")
-        if platform == "bailian":
+        if minimax_h3:
+            body = {"model": config["model"], "n": 1, "response_format": "b64_json",
+                    "prompt": _prompt_with_exclusions(invocation.prompt, invocation.negative_prompt)}
+            ratio = requested_ratio or config.get("ratio")
+            if ratio:
+                # H3 defaults to 4K when only a ratio is provided. Use the
+                # largest supported area within the saved canvas budget.
+                pixels = config["width"] * config["height"]
+                area = "1K"
+                if pixels >= 4096**2:
+                    area = "4K"
+                elif pixels >= 2048**2:
+                    area = "2K"
+                body.update(aspect_ratio=ratio, area=area)
+            else:
+                body["size"] = f"{config['width']}x{config['height']}"
+        elif platform == "bailian":
             if requested_ratio:
                 bailian_w, bailian_h = aspect_ratio_dimensions(
                     requested_ratio,
@@ -675,7 +711,7 @@ class OnlineImageBackend:
         if isinstance(custom_headers, dict):
             headers.update(custom_headers)
         secrets = _secrets(config, invocation.prompt, invocation.negative_prompt)
-        timeout = aiohttp.ClientTimeout(total=config.get("timeout_seconds", 180))
+        timeout = aiohttp.ClientTimeout(total=endpoint_timeout_seconds(config))
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
             uploaded = ()
             request_started = False
@@ -698,14 +734,18 @@ class OnlineImageBackend:
                 else:
                     final_prompts = {"prompt": body.get("prompt", "")}
                     parameters = {key: body[key] for key in
-                                  ("size", "quality", "aspect_ratio", "resolution", "n") if key in body}
+                                  ("size", "quality", "aspect_ratio", "area", "resolution", "n") if key in body}
                 write_submission("online:" + platform, final_prompts, model=config.get("model", ""),
                                  parameters=parameters, reference_roles=[ref.role for ref in references],
                                  boundary="http_request_body")
                 request_started = True
                 async with session.post(url, headers=headers, allow_redirects=False, **kwargs) as response:
                     if response.status >= 300:
-                        raise await self._failure(response, secrets)
+                        failure = await self._failure(response, secrets)
+                        if minimax_h3 and isinstance(failure, Rejected):
+                            # Never automatically resubmit an H3 generation.
+                            failure.switchable = False
+                        raise failure
                     raw = await self._read(response)
             except NativeImageError:
                 raise
@@ -727,7 +767,10 @@ class OnlineImageBackend:
                 payload = json.loads(raw)
             except (ValueError, UnicodeError) as exc:
                 raise NativeImageError("backend_result_unconfirmed") from exc
-            entries = bailian_image_entries(payload) if platform == "bailian" else payload.get("data", [])
+            if minimax_h3:
+                entries = minimax_h3_image_entries(payload, config, secrets)
+            else:
+                entries = bailian_image_entries(payload) if platform == "bailian" else payload.get("data", [])
             if isinstance(entries, dict):
                 entries = [{"b64_json":item} for item in entries.get("image_base64", [])] or [
                     {"url":item} for item in entries.get("image_urls", [])]

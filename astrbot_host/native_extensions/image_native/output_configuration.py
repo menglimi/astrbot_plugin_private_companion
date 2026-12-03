@@ -52,6 +52,18 @@ LOCAL_ROUTES = {"comfyui", "sd_webui", "nai"}
 # budget and 1800s is the documented maximum an endpoint may configure.
 DEFAULT_TASK_TIMEOUT_SECONDS = 300
 MAX_TASK_TIMEOUT_SECONDS = 1800
+MINIMAX_H3_MODELS = ("MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed")
+MINIMAX_H3_TIMEOUT_SECONDS = 600
+
+
+def uses_minimax_h3(endpoint) -> bool:
+    return (endpoint.get("platform", "auto") in ("auto", "minimax")
+            and endpoint.get("model") in MINIMAX_H3_MODELS)
+
+
+def endpoint_timeout_seconds(endpoint, default=180) -> int:
+    seconds = _configured_timeout(endpoint.get("timeout_seconds")) or default
+    return max(seconds, MINIMAX_H3_TIMEOUT_SECONDS) if uses_minimax_h3(endpoint) else seconds
 
 
 def task_timeout_seconds(config) -> int:
@@ -68,7 +80,7 @@ def task_timeout_seconds(config) -> int:
     budget = DEFAULT_TASK_TIMEOUT_SECONDS
     for endpoint in config.get("endpoints") or ():
         if isinstance(endpoint, dict) and endpoint.get("enabled") is True:
-            budget = max(budget, _configured_timeout(endpoint.get("timeout_seconds")))
+            budget = max(budget, endpoint_timeout_seconds(endpoint, default=0))
     for name in ("sd_webui", "comfyui"):
         connection = config.get(name)
         if isinstance(connection, dict) and connection.get("base_url"):
