@@ -53,6 +53,23 @@ class NativeImageRoutingTests(unittest.TestCase):
                 "platform": "openai", "model": model, "width": 1024, "height": 1024,
                 "base_url": "https://api.example.test/v1", "timeout_seconds": 60}
 
+    def test_postprocess_defaults_strict_save_public_and_partial_save_preservation(self):
+        current = self.api.output_configuration()
+        self.assertEqual(current["settings"]["postprocess"]["mode"], "off")
+        self.assertEqual(current["settings"]["postprocess"]["target_long_edge"], 2048)
+        saved = self.api.save_output_configuration(current["revision"], {
+            "postprocess": {"mode": "lanczos", "target_long_edge": 3072}})
+        self.assertEqual(saved["settings"]["postprocess"]["mode"], "lanczos")
+        saved = self.api.save_output_configuration(saved["revision"], {"enabled": False})
+        self.assertEqual(saved["settings"]["postprocess"]["target_long_edge"], 3072)
+        projected = self.api.save_output_configuration(saved["revision"], saved["settings"])
+        self.assertEqual(projected["revision"], saved["revision"])
+        self.assertEqual(self.api.companion_v2_native().owner.backend.config["postprocess"]["mode"], "lanczos")
+        for invalid in ({"mode": "AI"}, {"target_long_edge": 4097}, {"timeout_seconds": True},
+                        {"argv": ["bad"]}, {"model": "custom"}, {"mode": "ncnn"}):
+            with self.subTest(invalid=invalid), self.assertRaises(NativeImageError):
+                self.api.save_output_configuration(projected["revision"], {"postprocess": invalid})
+
     def test_legacy_image_configuration_gets_independent_default_queues(self):
         plugin = NS(config={"native_v2": {"output": {
             "enabled": True, "backend": "auto", "endpoints": [{"id": "legacy"}],

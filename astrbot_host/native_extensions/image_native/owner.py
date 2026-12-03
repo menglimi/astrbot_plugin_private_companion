@@ -90,7 +90,7 @@ class NativeImageOwner:
             current = self.store.get(invocation.scope_key, operation["id"])
             if current["state"] != "dispatching":
                 raise NativeImageError("backend_missing_dispatch_fence")
-            return self._accept(current, result)
+            return await self._accept(current, result)
         except asyncio.CancelledError:
             self._interrupted(invocation.scope_key, operation["id"], "execution_interrupted")
             raise
@@ -120,14 +120,20 @@ class NativeImageOwner:
             receipt["diagnostics"] = [dict(item) for item in diagnostics]
         return self.store.state(scope, operation_id, state, error=error, receipt=receipt or None)
 
-    def _accept(self, operation: dict, result: BackendResult) -> dict:
+    async def _accept(self, operation: dict, result: BackendResult) -> dict:
         if not isinstance(result, BackendResult):
             raise NativeImageError("backend_result_invalid")
         receipt = dict(result.receipt)
         if "generation_prompt" in operation["receipt"]:
             receipt.setdefault("generation_prompt", operation["receipt"]["generation_prompt"])
         if result.images:
-            return self.store.complete(operation["scope"], operation["id"], tuple(result.images), receipt)
+            from .local_upscale import postprocess
+            config = getattr(self.backend, "config", {})
+            images, metadata = await postprocess(tuple(result.images), operation["request"]["operation"],
+                                                 config.get("postprocess") if isinstance(config, dict) else None)
+            self._live()
+            receipt["postprocess"] = metadata
+            return self.store.complete(operation["scope"], operation["id"], images, receipt)
         if result.locator:
             return self.store.state(operation["scope"], operation["id"], "pending",
                                     locator=dict(result.locator), receipt=receipt)
@@ -157,7 +163,7 @@ class NativeImageOwner:
             # operation; revocation still prevents further reads and adoption.
             self._live()
             current = self.store.get(scope, operation_id)
-            return self._accept(current, result)
+            return await self._accept(current, result)
         except asyncio.CancelledError:
             # A cancelled GET does not lose the confirmed backend task locator.
             raise
