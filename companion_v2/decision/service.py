@@ -569,6 +569,23 @@ class LayaDecisionService:
         self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
 
+    async def classify_dsh_task(self, summary: dict) -> dict:
+        """Reuse the global decision backend without granting task actions."""
+        values = self.store.raw()
+        if not values["enabled"]:
+            return {"status": "skipped", "reason": "laya_disabled"}
+        started = perf_counter()
+        try:
+            result = await self._client(values).classify_dsh_task(summary)
+        except Exception as error:
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                         reason_code=getattr(error, "code", type(error).__name__),
+                         reason="DSH completion classification unavailable")
+            raise
+        self._record(values, "ok", round((perf_counter() - started) * 1000),
+                     decision={"task": "dsh_completion", **result})
+        return {"status": "ok", **result}
+
     def _observations_available(self) -> bool:
         try:
             from companion_v2.storage.runtime import table_exists
