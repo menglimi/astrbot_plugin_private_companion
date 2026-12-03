@@ -5,9 +5,11 @@ current persona; interrupted model work is never silently replayed.
 """
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import asdict, replace
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from difflib import SequenceMatcher
+import inspect
 import json
 import logging
 import re
@@ -18,7 +20,8 @@ from companion_v2.capabilities.memory_push import (DEFAULT_MEMORY_PUSH, PUSH_PRO
     push_memory, push_memory_id, resolve_push_user_name, sanitize_memory_push_id)
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.conversation.foreground import (
-    BackgroundPromptTrigger, ModelDraft, PromptMaterial, PromptRequest, SealedForegroundContext,
+    BackgroundPromptTrigger, ContextContribution, ContributionState, ModelDraft, PromptMaterial, PromptRequest,
+    SealedForegroundContext,
 )
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.conversation.reply_preparation import observed_statements, trim_blank_edges
@@ -51,7 +54,7 @@ from companion_v2.storage.repositories import OperationRepository
 
 from companion_v2.conversation.native_turns import private_window_input_after
 
-from .configuration import GROUP
+from .configuration import GROUP, PURPOSES
 from .budget import DIAGNOSTIC_TASK_PREFIX, ContactBudget, local_day_start
 from .contact_models import ContactIntent, ContactJob, contact_window_input_changed
 from .generated_images import DIAGNOSTIC_PROMPT, ProactiveImages
@@ -62,8 +65,8 @@ from .platform_circuit import ProactivePlatformCircuit
 from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER, news_provenance
 from .planner import ProactivePlanner
 from .preferences import ProactivePreferences
-from .prompts import (contact_output, dedup_guidance, history_round_groups, local_time_fields, news_presentation_instruction,
-                      prompt_sections, request_for)
+from .prompts import (_recent_timing, contact_output, dedup_guidance, history_round_groups, local_time_fields,
+                      news_presentation_instruction, prompt_sections, request_for)
 from .staged_prompts import plan_output, plan_request_for, write_output, write_request_for
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER, attribution_suffix
 
@@ -209,6 +212,130 @@ def _segmentation_policy(settings):
                                  for key, default in _SEGMENTATION_DEFAULTS.items()})
 
 
+EXTERNAL_MEMORY_TIMEOUT_SECONDS = 8.0
+EXTERNAL_MEMORY_LIMIT = 8
+EXTERNAL_MEMORY_MAX_CHARS = 2400
+EXTERNAL_MEMORY_QUERY_MAX_CHARS = 360
+_EXTERNAL_MEMORY_ITEM_FIELDS = (
+    "id", "content", "occurred_at", "source",
+    "source_session_id", "source_user_id", "source_bot_id", "source_original_bot_id",
+)
+
+
+def _compact_query_text(text, *, max_chars):
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return ""
+    return cleaned[:max_chars].strip()
+
+
+def _evidence_query_summary(records, *, max_chars=80):
+    parts, seen = [], set()
+    used = 0
+    for record in records[:3]:
+        payload = getattr(record, "payload", "")
+        if not isinstance(payload, str) or not payload.strip():
+            continue
+        candidates = []
+        try:
+            data = json.loads(payload)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, Mapping):
+            for key in ("place", "previous_place", "title", "headline", "summary",
+                        "activity_note", "meaning", "text", "body"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    candidates.append(value)
+        else:
+            candidates.append(payload)
+        for candidate in candidates:
+            snippet = _compact_query_text(candidate, max_chars=48)
+            if not snippet or snippet in seen:
+                continue
+            extra = len(snippet) + (1 if parts else 0)
+            if used + extra > max_chars:
+                remaining = max_chars - used - (1 if parts else 0)
+                if remaining >= 8:
+                    snippet = snippet[:remaining].strip()
+                    if snippet and snippet not in seen:
+                        parts.append(snippet)
+                        seen.add(snippet)
+                return " ".join(parts)
+            parts.append(snippet)
+            seen.add(snippet)
+            used += extra
+    return " ".join(parts)
+
+
+def _recent_user_query_summary(dialogue, *, max_items=3, max_chars=120):
+    parts, seen = [], set()
+    used = 0
+    for item in reversed(dialogue or ()):
+        if not isinstance(item, Mapping):
+            continue
+        messages = item.get("messages")
+        entries = tuple(reversed(messages)) if isinstance(messages, (list, tuple)) else (item,)
+        for message in entries:
+            if not isinstance(message, Mapping) or message.get("role") != "user":
+                continue
+            snippet = _compact_query_text(message.get("text", ""), max_chars=60)
+            if not snippet or snippet in seen:
+                continue
+            extra = len(snippet) + (1 if parts else 0)
+            if used + extra > max_chars:
+                remaining = max_chars - used - (1 if parts else 0)
+                if remaining >= 8:
+                    snippet = snippet[:remaining].strip()
+                    if snippet and snippet not in seen:
+                        parts.append(snippet)
+                        seen.add(snippet)
+                return " ".join(parts)
+            parts.append(snippet)
+            seen.add(snippet)
+            used += extra
+            if len(parts) >= max_items:
+                return " ".join(parts)
+    return " ".join(parts)
+
+
+def _proactive_memory_query(local_fields, purpose, thought_summary, records, dialogue,
+                            *, max_chars=EXTERNAL_MEMORY_QUERY_MAX_CHARS):
+    """Build a bounded, high-recall proactive query anchored on the local date."""
+    segments = []
+    if isinstance(local_fields, Mapping):
+        local_date = str(local_fields.get("local_date") or "").strip()
+        if local_date:
+            segments.append(local_date)
+            minutes_until_midnight = local_fields.get("minutes_until_midnight")
+            if isinstance(minutes_until_midnight, int) and 0 <= minutes_until_midnight <= 180:
+                try:
+                    segments.append((date.fromisoformat(local_date) + timedelta(days=1)).isoformat())
+                except ValueError:
+                    pass
+        for key in ("weekday", "period", "holiday"):
+            value = str(local_fields.get(key) or "").strip()
+            if value:
+                segments.append(value)
+    purpose_label = PURPOSES.get(purpose, "")
+    if purpose_label:
+        segments.append(purpose_label)
+    thought = _compact_query_text(thought_summary, max_chars=80)
+    if thought:
+        segments.append(thought)
+    evidence = _evidence_query_summary(records, max_chars=80)
+    if evidence:
+        segments.append(evidence)
+    utterances = _recent_user_query_summary(dialogue, max_items=3, max_chars=120)
+    if utterances:
+        segments.append(utterances)
+    deduped = []
+    for segment in segments:
+        if segment and segment not in deduped:
+            deduped.append(segment)
+    return " ".join(deduped)[:max_chars].strip()
+
+
 class ProactiveContacts:
     def __init__(self, configuration, memory_push=None):
         self.configuration, self.runtime = configuration, configuration.runtime
@@ -225,6 +352,7 @@ class ProactiveContacts:
         # contact exactly as it was, and a memory failure never withholds a
         # message the user may be waiting for.
         self.memory_context = None
+        self.external_memory_reader = None
         self.role_state = self.life_context = self.calendar = None
         self.expression_context = self.expression_review = None
         self.persona_judge = PersonaJudge(self.runtime)
@@ -273,32 +401,110 @@ class ProactiveContacts:
             raise ValueError("proactive memory owner cannot be replaced")
         self.memory_context = memory.context
 
-    def _memory_materials(self, job, records):
-        """Recall this relationship's memory for one contact, or nothing.
+    def attach_external_memory(self, reader):
+        """Bind an optional async read-only external memory bridge for background contacts."""
+        if reader is not None and not callable(reader):
+            raise ValueError("external memory reader must be callable or None")
+        self.external_memory_reader = reader
+
+    def _internal_memory_materials(self, context, records, *, session_key, deadline_at):
+        """Recall this relationship's V2 memory for one contact or judge pass, or nothing.
 
         Read-only and best effort: a disabled memory, a moved role binding, a
         forgotten source or any storage failure degrades to "no material"
-        instead of stopping the message. ``job.context.actor`` is already the
-        authenticated owner of this opportunity, and every read rechecks it.
+        instead of stopping the message.
         """
         if self.memory_context is None:
             return ()
         try:
             sources = tuple(record.reference for record in records)
-            session_key = "memory-contact-" + digest(job.request_hash)
-            # The opportunity's own possibility and the exact selected source
-            # bodies are this contact's current evidence, so topical recall and
-            # the habit candidates see the same source material a reply would
-            # see. The key stays bounded because it is
-            # derived from the task itself, never from model text.
-            snapshot = self.memory_context.contact_capture(job.context, session_key, sources, job.deadline_at)
-            return self.memory_context.contact_contributions(snapshot, job.context)
+            snapshot = self.memory_context.contact_capture(context, session_key, sources, deadline_at)
+            return self.memory_context.contact_contributions(snapshot, context)
         except Exception as error:
             # Memory is optional material for a message the user may already be
             # waiting for: an unavailable owner or an unexpected storage failure
             # must degrade to "no material", never to a withheld contact.
             logger.warning("V2 proactive memory recall was unavailable: %s", type(error).__name__)
             return ()
+
+    def _memory_materials(self, job, records):
+        """Recall this relationship's memory for one contact, or nothing."""
+        return self._internal_memory_materials(
+            job.context, records,
+            session_key="memory-contact-" + digest(job.request_hash),
+            deadline_at=job.deadline_at,
+        )
+
+    async def _external_memory_materials(self, context, *, query=""):
+        """Recall bounded read-only external memory outside any SQLite transaction (fail-open)."""
+        reader = self.external_memory_reader
+        if reader is None or context.scope.kind is not ScopeKind.PRIVATE:
+            return ()
+        try:
+            raw = reader(
+                context,
+                query=query,
+                purpose="recall",
+                limit=EXTERNAL_MEMORY_LIMIT,
+                max_chars=EXTERNAL_MEMORY_MAX_CHARS,
+            )
+            if inspect.isawaitable(raw):
+                raw = await asyncio.wait_for(raw, timeout=EXTERNAL_MEMORY_TIMEOUT_SECONDS)
+        except Exception as error:
+            logger.warning("V2 proactive external memory recall was unavailable: %s", type(error).__name__)
+            return ()
+        if not isinstance(raw, Mapping):
+            return ()
+        raw_items = raw.get("items")
+        if not isinstance(raw_items, (list, tuple)) or not raw_items:
+            return ()
+        provider_id = str(raw.get("provider_id") or "external").strip() or "external"
+        items, remaining = [], EXTERNAL_MEMORY_MAX_CHARS
+        for value in raw_items[:EXTERNAL_MEMORY_LIMIT]:
+            if not isinstance(value, Mapping) or not isinstance(value.get("content"), str):
+                continue
+            item = {key: value[key] for key in _EXTERNAL_MEMORY_ITEM_FIELDS if isinstance(value.get(key), str)}
+            if not item.get("content", "").strip():
+                continue
+            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+            if size > remaining:
+                continue
+            items.append(item)
+            remaining -= size
+        if not items:
+            return ()
+        payload = json.dumps(
+            {
+                "provider_id": provider_id,
+                "items": items,
+                "meaning": "external_memory_reference_data",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return (
+            ContextContribution(
+                "memory:external:" + digest([provider_id, payload]),
+                "memory",
+                "external_memory",
+                ContributionState.READY,
+                payload,
+            ),
+        )
+
+    async def _all_memory_materials(self, context, records, *, session_key, deadline_at,
+                                    local_fields, purpose, thought_summary, dialogue):
+        """Combine internal V2 memory and read-only external memory outside any DB transaction."""
+        internal = self._internal_memory_materials(
+            context, records, session_key=session_key, deadline_at=deadline_at,
+        )
+        if self.external_memory_reader is None:
+            return internal
+        query = _proactive_memory_query(local_fields, purpose, thought_summary, records, dialogue)
+        external = await self._external_memory_materials(context, query=query)
+        return tuple(internal) + tuple(external)
 
     def _capture_expression(self, context, at):
         if self.expression_context is None:
@@ -1345,7 +1551,17 @@ class ProactiveContacts:
         if not job.administrator_test and self.history is not None and preferences.values["dedup_last_message_enabled"]:
             last_reply = self.history.latest_reply(job.context, at,
                 within_minutes=preferences.values["dedup_last_message_window_minutes"], action=GROUP)
-        memory = () if job.administrator_test else self._memory_materials(job, records)
+        annual_calendars = self._annual_calendars(job.context)
+        local_fields = local_time_fields(at, preferences.values["quiet_timezone"], annual_calendars)
+        memory = () if job.administrator_test else await self._all_memory_materials(
+            job.context, records,
+            session_key="memory-contact-" + digest(job.request_hash),
+            deadline_at=job.deadline_at,
+            local_fields=local_fields,
+            purpose=job.intent.purpose,
+            thought_summary=job.intent.thought.summary,
+            dialogue=dialogue,
+        )
         invitation_schedule = (self._invitation_schedule(job.context, at, preferences.values["quiet_timezone"])
                                if job.intent.purpose == "invitation" and not job.administrator_test else None)
         base = request_for(job, records, preferences, history, last_reply=last_reply,
@@ -1353,7 +1569,7 @@ class ProactiveContacts:
             rhythm_snapshot=None if job.administrator_test else self.budget.rhythm_snapshot(job.context, preferences, at),
             role_state=None if job.administrator_test else role_state_for_prompt(
                 self._role_state_summary(job.context, at), job.intent.purpose),
-            invitation_schedule=invitation_schedule, annual_calendars=self._annual_calendars(job.context))
+            invitation_schedule=invitation_schedule, annual_calendars=annual_calendars)
         request = plan_request_for(base, job, records, prompt_overrides=prompt_overrides,
                                    history_count=history_count)
         fits, detail = self._contact_request_fits(run, request)
@@ -1558,7 +1774,17 @@ class ProactiveContacts:
                 self._pending[run.task.task_id] = job
             presentation = text_policy(job.presentation_settings or {})
             segmentation = _segmentation_policy(job.segmentation_settings)
-            memory_materials = () if job.administrator_test else self._memory_materials(job, records)
+            annual_calendars = self._annual_calendars(job.context)
+            local_fields = local_time_fields(at, preferences.values["quiet_timezone"], annual_calendars)
+            memory_materials = () if job.administrator_test else await self._all_memory_materials(
+                job.context, records,
+                session_key="memory-contact-" + digest(job.request_hash),
+                deadline_at=job.deadline_at,
+                local_fields=local_fields,
+                purpose=job.intent.purpose,
+                thought_summary=job.intent.thought.summary,
+                dialogue=dialogue,
+            )
             expression_materials = self._expression_materials(job, contact_id)
             rhythm_snapshot = (None if job.administrator_test else
                                self.budget.rhythm_snapshot(job.context, preferences, at))
@@ -1576,7 +1802,7 @@ class ProactiveContacts:
                 voice_available=voice_available, poke_available=poke_available,
                 memory=memory_materials, expression=expression_materials,
                 rhythm_snapshot=rhythm_snapshot, role_state=role_state, recent_life=recent_life,
-                invitation_schedule=invitation_schedule, annual_calendars=self._annual_calendars(job.context),
+                invitation_schedule=invitation_schedule, annual_calendars=annual_calendars,
                 prompt_overrides=prompt_overrides)
             stable_extra = "\n".join(text for text in
                 (segmentation.instruction, presentation.instruction) if text)
@@ -1744,7 +1970,9 @@ class ProactiveContacts:
                     dedup_reason = matched_dedup
             judge, judge_task = None, None
             if body is not None:
-                judge, judge_task = self._judge_plan(job, body, preferences, self.tasks.now())
+                judge, judge_task = self._judge_plan(
+                    job, body, preferences, self.tasks.now(), memory_materials=memory_materials,
+                )
                 if judge is not None and not judge.allowed and not judge.pending:
                     body, reaction_intent = None, None
                     segments = ()
@@ -2188,7 +2416,7 @@ class ProactiveContacts:
             self.delivery_confirmed(row["delivery_id"])
         return len(rows)
 
-    def _judge_plan(self, job, body, preferences, at):
+    def _judge_plan(self, job, body, preferences, at, *, memory_materials=()):
         """Decide whether this sealed body needs a model judgement before it may leave.
 
         Returns the resolved verdict, or the pending judge task the commit will
@@ -2198,11 +2426,20 @@ class ProactiveContacts:
         values = preferences.values
         if not values["enable_llm_proactive_persona_judge"]:
             return None, None
-        signature = signature_for(job.intent.purpose, body, review_context={
+        ready_memory = tuple(
+            (item.owner, item.purpose, item.payload)
+            for item in (memory_materials or ())
+            if getattr(item, "state", None) is ContributionState.READY
+        )
+        review_context = {
             "role_instruction": job.role_instruction, "preference_token": job.preference_token,
             "sources": job.intent.thought.evidence.sources, "source_hashes": job.source_hashes,
             "thought": job.intent.thought.summary,
-            "dialogue_history": job.dialogue_history, "history": job.history, "last_reply": job.last_reply})
+            "dialogue_history": job.dialogue_history, "history": job.history, "last_reply": job.last_reply,
+        }
+        if ready_memory:
+            review_context["memory_digest"] = digest(ready_memory)
+        signature = signature_for(job.intent.purpose, body, review_context=review_context)
         if job.intent.purpose in exempt_purposes(preferences):
             return JudgeVerdict("send", 100, "该联系目的按配置豁免主动人格判定", signature, True), None
         cached = self.persona_judge.cached(job.context, signature, at,
@@ -2310,13 +2547,41 @@ class ProactiveContacts:
                 last_reply = self.history.verify_reply(data["last_reply"], context, at)
         dedup_instruction, dedup_cutoff = (("", None) if data.get("administrator_test") else
             dedup_guidance(preferences, data["purpose"], origin))
+        local_fields = local_time_fields(
+            at, preferences.values["quiet_timezone"], self._annual_calendars(context),
+        )
+        recent_timing = _recent_timing(
+            dialogue, history, last_reply, at, timezone_name=preferences.values["quiet_timezone"],
+        )
+        judge_memory = ()
+        if not data.get("administrator_test"):
+            judge_deadline = None
+            if isinstance(data.get("expires_at"), str):
+                try:
+                    parsed_expiry = datetime.fromisoformat(data["expires_at"])
+                    if parsed_expiry > at:
+                        judge_deadline = parsed_expiry
+                except ValueError:
+                    judge_deadline = None
+            if judge_deadline is None:
+                judge_deadline = at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS)
+            judge_memory = await self._all_memory_materials(
+                context, records,
+                session_key="memory-judge-" + digest(run.task.task_id),
+                deadline_at=judge_deadline,
+                local_fields=local_fields,
+                purpose=data["purpose"],
+                thought_summary=data.get("thought_summary") or "",
+                dialogue=dialogue,
+            )
         entry = {"context": context, "purpose": data["purpose"], "body": row["body"], "at": stamp(at),
                  "note": preferences.values["note"], "confidence": data.get("decision_confidence", 1.0),
                  "role_instruction": batch["role_instruction"], "observed_at": at,
                  # Same instant, same zone, same vocabulary as compose: the judge
                  # must not have to reconstruct local time from a UTC stamp.
-                 "local": local_time_fields(at, preferences.values["quiet_timezone"],
-                                             self._annual_calendars(context)),
+                 "local": local_fields,
+                 "recent_timing": recent_timing,
+                 "memory": judge_memory,
                  "records": records, "thought": data.get("thought_summary"),
                  "cause_id": run.task.task_id, "history": history, "dialogue": dialogue, "last_reply": last_reply,
                  "awaiting_user_reply": self._awaiting_user_reply(last_reply, data.get("interaction")),

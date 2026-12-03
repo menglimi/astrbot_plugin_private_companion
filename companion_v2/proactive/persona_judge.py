@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 import json
 
-from companion_v2.conversation.foreground import (BackgroundPromptTrigger, PromptMaterial,
-                                                  PromptRequest, SealedForegroundContext)
+from companion_v2.conversation.foreground import (BackgroundPromptTrigger, ContributionState,
+                                                  PromptMaterial, PromptRequest, SealedForegroundContext)
 from companion_v2.conversation.private_history import INSTRUCTION as DIALOGUE_INSTRUCTION
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION
 from companion_v2.execution.models import digest, encode, stamp
@@ -15,7 +15,8 @@ from companion_v2.system_prompts.background_rules import (
 )
 
 from .configuration import GROUP, PURPOSES, judge_exempt_purposes
-from .prompts import TOPIC_CONTINUITY_INSTRUCTION, evidence_materials, history_materials
+from .prompts import (MEMORY_INSTRUCTION, TIMING_ANCHOR_INSTRUCTION, TOPIC_CONTINUITY_INSTRUCTION,
+                      _recent_timing, evidence_materials, history_materials)
 
 
 KIND = "proactive.judge"
@@ -69,15 +70,28 @@ class JudgeVerdict:
 def judge_request(job, *, prompt_overrides=None):
     """Review the finished body against the verified conversation."""
     overrides = prompt_overrides or {}
+    local_fields = job.get("local") or {}
     draft = {
         "purpose": PURPOSES[job["purpose"]], "purpose_id": job["purpose"],
         "draft_body": job["body"], "contact_now": job["at"],
         # Judging "may this leave now" needs the same local vocabulary compose
         # used. A bare UTC stamp is not that: the judge has to turn a wrong part
         # of the day into a wrong verdict about a correct body.
-        **job["local"],
+        **local_fields,
         "draft_decision_confidence": job["confidence"],
         "preference_note": job["note"]}
+    recent_timing = job.get("recent_timing")
+    if recent_timing is None and job.get("observed_at") is not None:
+        timezone_name = local_fields.get("timezone") if isinstance(local_fields, dict) else None
+        recent_timing = _recent_timing(
+            job.get("dialogue", ()),
+            job.get("history", ()),
+            job.get("last_reply"),
+            job["observed_at"],
+            timezone_name=timezone_name,
+        )
+    if recent_timing:
+        draft["recent_timing"] = recent_timing
     if job.get("role_state"):
         draft["role_state"] = job["role_state"]
     if job.get("invitation_schedule") is not None:
@@ -95,6 +109,12 @@ def judge_request(job, *, prompt_overrides=None):
     dedup_instruction = job.get("dedup_instruction", "")
     materials = [PromptMaterial(GROUP, DRAFT_PURPOSE, json.dumps(draft, ensure_ascii=False))]
     materials.extend(evidence_materials(job.get("records", ())))
+    memory_materials = tuple(
+        item if isinstance(item, PromptMaterial) else PromptMaterial(item.owner, item.purpose, item.payload)
+        for item in (job.get("memory") or ())
+        if isinstance(item, PromptMaterial) or getattr(item, "state", None) is ContributionState.READY
+    )
+    materials.extend(memory_materials)
     materials.extend(history_materials(job.get("history", ()), dialogue=job.get("dialogue", ()),
                                        last_reply=job.get("last_reply"), dedup_active=bool(dedup_instruction),
                                        sent_cutoff=job.get("dedup_cutoff"), reply_for_dedup=bool(dedup_instruction)))
@@ -111,6 +131,8 @@ def judge_request(job, *, prompt_overrides=None):
         continuity,
         DIALOGUE_INSTRUCTION,
         CONTEXT_INSTRUCTION,
+        MEMORY_INSTRUCTION if memory_materials else "",
+        TIMING_ANCHOR_INSTRUCTION if recent_timing else "",
         EXPRESSION_REVIEW_INSTRUCTION if expression_rules else "",
         (dedup_instruction + "确认草稿只是重述时，给出 drop。") if dedup_instruction else "",
     )))

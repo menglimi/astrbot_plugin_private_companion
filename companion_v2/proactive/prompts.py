@@ -434,7 +434,10 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         **local_time_fields(preferences.observed_at, preferences.values["quiet_timezone"],
                             annual_calendars),
     }
-    recent_timing = _recent_timing(dialogue, history, last_reply, preferences.observed_at)
+    recent_timing = _recent_timing(
+        dialogue, history, last_reply, preferences.observed_at,
+        timezone_name=preferences.values["quiet_timezone"],
+    )
     if recent_timing:
         contact_intent["recent_timing"] = recent_timing
     if rhythm_snapshot is not None and not administrator_test:
@@ -573,9 +576,10 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
 
 
 TIMING_ANCHOR_INSTRUCTION = (
-    "核对时间间隔时区分 recent_timing 中的真实私聊时间（latest_dialogue_at / minutes_since_latest_dialogue）"
-    "与上次主动联系时间（latest_proactive_at / minutes_since_latest_proactive），"
+    "核对时间间隔时区分 recent_timing 中的真实私聊时间（latest_dialogue_at / latest_dialogue_local_at / minutes_since_latest_dialogue）"
+    "与上次主动联系时间（latest_proactive_at / latest_proactive_local_at / minutes_since_latest_proactive），"
     "不要把刚刚发出的主动气泡误当成刚结束的一轮双向对话；"
+    "历史条目中的 +00:00 时间戳是 UTC 机器时间，核对间隔和本地钟点一律以 recent_timing 中的 minutes_since_* 与 *_local_at 为准，勿把 UTC 钟点误当本地时间；"
     "若真实私聊中的进展比 role_state 更新，以 recent_private_dialogue 中的最新互动为准，不复述已过时的旧状态。"
 )
 
@@ -592,7 +596,7 @@ def _parse_timing_entries(raw):
     return parsed
 
 
-def _recent_timing(dialogue, history, last_reply, now):
+def _recent_timing(dialogue, history, last_reply, now, *, timezone_name=None):
     if now.tzinfo is None or now.utcoffset() is None:
         return None
     dialogue_raw = []
@@ -624,7 +628,7 @@ def _recent_timing(dialogue, history, last_reply, now):
     latest_dialogue = latest(dialogue_parsed)
     latest_user = latest(dialogue_parsed, "user")
     latest_proactive = latest(proactive_parsed)
-    return {
+    timing = {
         "latest_message_role": most_recent[0],
         "latest_message_at": most_recent[1].isoformat(),
         "minutes_since_latest_message": age_minutes(most_recent),
@@ -638,6 +642,28 @@ def _recent_timing(dialogue, history, last_reply, now):
         "latest_proactive_at": latest_proactive[1].isoformat() if latest_proactive else None,
         "minutes_since_latest_proactive": age_minutes(latest_proactive) if latest_proactive else None,
     }
+    if isinstance(timezone_name, str) and timezone_name:
+        try:
+            local_zone = ZoneInfo(timezone_name)
+        except Exception:
+            local_zone = None
+        if local_zone is not None:
+            timing.update({
+                "latest_message_local_at": most_recent[1].astimezone(local_zone).isoformat(),
+                "latest_assistant_message_local_at": (
+                    latest_assistant[1].astimezone(local_zone).isoformat() if latest_assistant else None
+                ),
+                "latest_dialogue_local_at": (
+                    latest_dialogue[1].astimezone(local_zone).isoformat() if latest_dialogue else None
+                ),
+                "latest_user_message_local_at": (
+                    latest_user[1].astimezone(local_zone).isoformat() if latest_user else None
+                ),
+                "latest_proactive_local_at": (
+                    latest_proactive[1].astimezone(local_zone).isoformat() if latest_proactive else None
+                ),
+            })
+    return timing
 
 
 def contact_output(text, *, official_alert=None, require_confidence=False):
