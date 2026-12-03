@@ -49,6 +49,8 @@ from .astrbot_host.core_reply import (
     repair_tool_call_history,
     restore_core_reply_event,
     restore_core_reply_prepared,
+    suppress_recalled_turn_history,
+    unregister_active_core_reply,
 )
 from .astrbot_host.core_reply_tools import (
     inject_core_reply_tools,
@@ -2085,6 +2087,10 @@ class PrivateCompanionV2StagingPlugin(Star):
         if removed:
             logger.warning("[CompanionV2] 修复缺少工具结果的历史轮次 batches=%s", removed)
         prepared = state.get("prepared")
+        if state.get("recall_aborted"):
+            suppress_recalled_turn_history(event, req=req)
+            unregister_active_core_reply(event)
+            return
         try:
             with measure_core_preparation(event, "request_authorization", now=self.staging.now):
                 target = self.staging.target_for_event(event)
@@ -2101,8 +2107,13 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._record_no_reply(event, "core_reply_authorization_changed", origin_key=origin_key,
                                   channel=channel, event_ref=event_ref, stage="model_request",
                                   turn=event_ref, code=code or "authorization_denied")
-            event.stop_event()
+            if code in SILENT_SEND_DENIAL_CODES:
+                suppress_recalled_turn_history(event, req=req)
+            else:
+                event.stop_event()
+            unregister_active_core_reply(event)
             return
+        state["_active_provider_request"] = req
         with measure_core_preparation(event, "prompt_injection", now=self.staging.now):
             inject_core_reply_perception_policy(event, req)
             inject_core_reply_prompt(event, req)
@@ -2158,6 +2169,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                 logger.warning("[CompanionV2] 核心回复统计暂不可用，继续回复 error_type=%s", type(error).__name__)
         from .astrbot_host.dsh.tools import inject_tools as inject_dsh_tools
         inject_dsh_tools(getattr(self, "_dsh_tasks", None), event, req)
+        from .astrbot_host.qq_emoji_react import inject_qq_emoji_react_tool
+        inject_qq_emoji_react_tool(event, req)
         from .astrbot_host.core_reply_presentation import capture_core_reply_tool_names
         capture_core_reply_tool_names(event, req)
 
@@ -2528,7 +2541,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
         self._private_reply_followups().finish(event)
         restore_core_voice_authoring(event)
-        await complete_generated_image_delivery(event, response, runner=active_core_runner(event, run_context))
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        runner = active_core_runner(event, run_context)
+        recall_aborted = isinstance(state, dict) and bool(state.get("recall_aborted"))
+        if recall_aborted or (isinstance(state, dict) and state.get("silent_suppressed")):
+            suppress_recalled_turn_history(event, runner=runner)
+        if not recall_aborted:
+            await complete_generated_image_delivery(event, response, runner=runner)
         await close_core_reply_turn(event, response, release=True)
         from .astrbot_host.core_reply import track_private_reply_history
         track_private_reply_history(event, run_context, response)
@@ -2536,8 +2555,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         restore_core_tool_dispatch(event, run_context)
         observe_core_agent_done(event, run_context, response)
         agent_presence_done(event, response)
-        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         prepared = state.get("prepared") if isinstance(state, dict) else None
+        if recall_aborted:
+            from .astrbot_host.qq_pre_reply_reaction import clear_pre_reply_reaction
+            await clear_pre_reply_reaction(event, reason="recall_aborted")
+            unregister_active_core_reply(event)
         self._observe_core_phase(prepared, "completed" if getattr(response, "role", None) == "assistant" else "failed")
         # Empty/error results can end the runner without a final send hook.
         # A subsequent native delivery reopens the observation phase itself.
