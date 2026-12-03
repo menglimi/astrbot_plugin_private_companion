@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from astrbot.core.provider.entities import ProviderRequest
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, inject_core_reply_prompt
+from astrbot_host.core_reply_perception import inject_core_reply_perception_context
 from astrbot_host.core_reply_telemetry import prepare_core_reply_telemetry
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.execution.models import digest
@@ -15,6 +16,10 @@ from tests.group_host_support import GroupFixture
 
 MEMBER_BACKGROUND = "偏好安静地聊观星，习惯先听别人说完；以前一起聊过秋天的星空。"
 LOCAL_KNOWLEDGE = "本群的观星活动通常在周末，聊天时先征求大家的时间。"
+
+
+def request_text(request):
+    return "\n".join((request.system_prompt, *(part.text for part in request.extra_user_content_parts)))
 
 
 class CoreReplyKnowledgeTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
@@ -61,6 +66,7 @@ class CoreReplyKnowledgeTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         request = ProviderRequest(prompt=text, system_prompt="AstrBot 当前人格",
                                   contexts=[{"role": "assistant", "content": "已有的原生会话历史"}])
         inject_core_reply_prompt(event, request)
+        await inject_core_reply_perception_context(event, request, native_context=self.native, application=self.app)
         return prepared, request, event
 
     def assert_core_only(self):
@@ -71,7 +77,7 @@ class CoreReplyKnowledgeTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
     def states(self, prepared):
         return {item["purpose"]: item["state"] for item in prepared["context_materials"]}
 
-    async def test_migrated_descriptions_and_local_knowledge_reach_actual_system_prompt(self):
+    async def test_migrated_descriptions_and_local_knowledge_reach_request_context(self):
         self.store(entries=(EntryDocument("group-worldbook", LOCAL_KNOWLEDGE),))
         self.configure({"knowledge.source_ids": "kb:keep-native"})
         official_reader = Mock(side_effect=AssertionError("official KB belongs to AstrBot"))
@@ -79,14 +85,18 @@ class CoreReplyKnowledgeTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
 
         prepared, request, event = await self.prepare("knowledge-injected")
 
-        self.assertIn(MEMBER_BACKGROUND, request.system_prompt)
-        self.assertIn(LOCAL_KNOWLEDGE, request.system_prompt)
-        self.assertIn("当前发言者（账号 200 由运行时认证", request.system_prompt)
+        context_text = request_text(request)
+        self.assertIn(MEMBER_BACKGROUND, context_text)
+        self.assertIn(LOCAL_KNOWLEDGE, context_text)
+        self.assertIn("当前发言者（账号 200 由运行时认证", context_text)
+        self.assertNotIn(MEMBER_BACKGROUND, request.system_prompt)
+        self.assertNotIn(LOCAL_KNOWLEDGE, request.system_prompt)
         self.assertTrue(request.system_prompt.startswith("AstrBot 当前人格\n\n"))
         self.assertEqual(request.prompt, "晚上好")
         self.assertEqual(request.contexts, [{"role": "assistant", "content": "已有的原生会话历史"}])
         inject_core_reply_prompt(event, request)
-        self.assertEqual(request.system_prompt.count(MEMBER_BACKGROUND), 1)
+        await inject_core_reply_perception_context(event, request, native_context=self.native, application=self.app)
+        self.assertEqual(request_text(request).count(MEMBER_BACKGROUND), 1)
         state = prepare_core_reply_telemetry(event, request, application=self.app,
                                             submit=lambda job: None, now=self.clock.now)
         material_states = {item["purpose"]: item["state"] for item in state["record"]["materials"]}
@@ -105,20 +115,21 @@ class CoreReplyKnowledgeTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         for target in ("group-b", "group-c"):
             with self.subTest(target=target):
                 prepared, request, _ = await self.prepare("knowledge-isolation-" + target, target=target)
-                self.assertNotIn(MEMBER_BACKGROUND, request.system_prompt)
-                self.assertNotIn(LOCAL_KNOWLEDGE, request.system_prompt)
+                self.assertNotIn(MEMBER_BACKGROUND, request_text(request))
+                self.assertNotIn(LOCAL_KNOWLEDGE, request_text(request))
                 self.assertEqual(self.states(prepared)["knowledge_member_clue"], "empty")
         event = self.group_event(identifier="knowledge-other-persona")
-        self.native.selections[event.unified_msg_origin] = "second"
+        self.window_personas[event.unified_msg_origin] = "second"
         prepared, request, _ = await self.prepare("knowledge-other-persona", event=event)
-        self.assertNotIn(MEMBER_BACKGROUND, request.system_prompt)
-        self.assertNotIn(LOCAL_KNOWLEDGE, request.system_prompt)
+        self.assertNotEqual(prepared["context"].role_binding.role, self.context.role_binding.role)
+        self.assertNotIn(MEMBER_BACKGROUND, request_text(request))
+        self.assertNotIn(LOCAL_KNOWLEDGE, request_text(request))
         self.assertEqual(self.states(prepared)["knowledge_member_clue"], "empty")
-        self.native.selections[event.unified_msg_origin] = "original"
+        self.window_personas[event.unified_msg_origin] = "original"
         private = self.event(identifier="knowledge-private-isolation", text="晚上好")
         _, request, _ = await self.prepare("knowledge-private-isolation", event=private)
-        self.assertNotIn(MEMBER_BACKGROUND, request.system_prompt)
-        self.assertNotIn(LOCAL_KNOWLEDGE, request.system_prompt)
+        self.assertNotIn(MEMBER_BACKGROUND, request_text(request))
+        self.assertNotIn(LOCAL_KNOWLEDGE, request_text(request))
         self.assert_core_only()
 
     async def test_v1_learning_profile_and_impression_reach_a_native_reply_without_name_trigger(self):
@@ -136,7 +147,7 @@ class CoreReplyKnowledgeTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
             role_id=self.context.role_binding.role.subject_id), members=members)
         prepared, request, _ = await self.prepare("learning-social-member", text="今天有点累")
         for material in ("偏爱安静的聊天", "常聊观星", "不喜欢拿昵称开玩笑", "习惯先听别人讲完"):
-            self.assertIn(material, request.system_prompt)
+            self.assertIn(material, request_text(request))
         self.assertEqual(self.states(prepared)["knowledge_member_clue"], "ready")
         self.assert_core_only()
 
@@ -145,12 +156,12 @@ class CoreReplyKnowledgeTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         event = self.group_event(identifier="knowledge-name-only", sender="201", text="晚上好")
         event.message_obj.sender.nickname = "阿岚"
         prepared, request, _ = await self.prepare("knowledge-name-only", event=event)
-        self.assertNotIn(MEMBER_BACKGROUND, request.system_prompt)
+        self.assertNotIn(MEMBER_BACKGROUND, request_text(request))
         self.assertEqual(self.states(prepared)["knowledge_member_clue"], "empty")
         _, request, _ = await self.prepare("knowledge-mentioned", sender="201", text="岚岚会来吗")
-        self.assertIn(MEMBER_BACKGROUND, request.system_prompt)
-        self.assertIn("按本轮提及选出，未归属于当前发言者", request.system_prompt)
-        self.assertNotIn("当前发言者（账号 200 由运行时认证", request.system_prompt)
+        self.assertIn(MEMBER_BACKGROUND, request_text(request))
+        self.assertIn("按本轮提及选出，未归属于当前发言者", request_text(request))
+        self.assertNotIn("当前发言者（账号 200 由运行时认证", request_text(request))
         self.assert_core_only()
 
     async def test_ambiguous_alias_and_duplicated_declared_account_never_pick_a_person(self):
@@ -161,50 +172,50 @@ class CoreReplyKnowledgeTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
                         content="另一个成员喜欢热闹的活动。"),
         ))
         _, request, _ = await self.prepare("knowledge-ambiguous", sender="201", text="岚岚今天在吗")
-        self.assertIn("称呼无法唯一确定", request.system_prompt)
-        self.assertNotIn(MEMBER_BACKGROUND, request.system_prompt)
-        self.assertNotIn("另一个成员喜欢热闹的活动", request.system_prompt)
+        self.assertIn("称呼无法唯一确定", request_text(request))
+        self.assertNotIn(MEMBER_BACKGROUND, request_text(request))
+        self.assertNotIn("另一个成员喜欢热闹的活动", request_text(request))
         self.store(members=(
             MemberEntry("alan", name="阿岚", declared_account_ids=("200",), content=MEMBER_BACKGROUND),
             MemberEntry("other", name="小岚", declared_account_ids=("200",), content="另一个候选项。"),
         ))
         prepared, request, _ = await self.prepare("knowledge-duplicated-account")
-        self.assertNotIn(MEMBER_BACKGROUND, request.system_prompt)
-        self.assertNotIn("另一个候选项", request.system_prompt)
+        self.assertNotIn(MEMBER_BACKGROUND, request_text(request))
+        self.assertNotIn("另一个候选项", request_text(request))
         self.assertEqual(self.states(prepared)["knowledge_member_clue"], "empty")
         self.assert_core_only()
 
     async def test_window_disable_and_source_retraction_remove_material_on_next_turn(self):
         binding = self.store(entries=(EntryDocument("group-worldbook", LOCAL_KNOWLEDGE),))
         _, enabled, _ = await self.prepare("knowledge-before-disable")
-        self.assertIn(MEMBER_BACKGROUND, enabled.system_prompt)
+        self.assertIn(MEMBER_BACKGROUND, request_text(enabled))
         self.configure({"knowledge.member_recognition_enabled": False, "knowledge.inject_enabled": False},
                        context=self.context)
         prepared, disabled, _ = await self.prepare("knowledge-disabled")
-        self.assertNotIn(MEMBER_BACKGROUND, disabled.system_prompt)
-        self.assertNotIn(LOCAL_KNOWLEDGE, disabled.system_prompt)
+        self.assertNotIn(MEMBER_BACKGROUND, request_text(disabled))
+        self.assertNotIn(LOCAL_KNOWLEDGE, request_text(disabled))
         self.assertEqual(self.states(prepared)["knowledge_member_clue"], "empty")
         self.assertEqual(self.states(prepared)["knowledge_reference"], "empty")
         self.configure({"knowledge.member_recognition_enabled": True, "knowledge.inject_enabled": True},
                        context=self.context)
         self.catalog.retire(binding, "v1-members", at=self.clock.now())
         _, retired, _ = await self.prepare("knowledge-retired")
-        self.assertNotIn(MEMBER_BACKGROUND, retired.system_prompt)
-        self.assertNotIn(LOCAL_KNOWLEDGE, retired.system_prompt)
+        self.assertNotIn(MEMBER_BACKGROUND, request_text(retired))
+        self.assertNotIn(LOCAL_KNOWLEDGE, request_text(retired))
         self.assert_core_only()
 
     async def test_knowledge_and_member_failures_are_independent_optional_sections(self):
         self.store(entries=(EntryDocument("group-worldbook", LOCAL_KNOWLEDGE),))
         owner = self.app.messages.knowledge
-        with patch.object(owner, "background_contributions", side_effect=OSError("knowledge unavailable")):
+        with patch.object(owner, "core_background_contributions", side_effect=OSError("knowledge unavailable")):
             prepared, request, _ = await self.prepare("knowledge-background-failed")
-        self.assertIn(MEMBER_BACKGROUND, request.system_prompt)
+        self.assertIn(MEMBER_BACKGROUND, request_text(request))
         self.assertEqual(self.states(prepared)["knowledge_reference"], "unavailable")
         self.assertEqual(self.states(prepared)["knowledge_member_clue"], "ready")
         with patch.object(owner, "member_contribution", side_effect=OSError("members unavailable")):
             prepared, request, _ = await self.prepare("knowledge-members-failed")
-        self.assertIn(LOCAL_KNOWLEDGE, request.system_prompt)
-        self.assertNotIn(MEMBER_BACKGROUND, request.system_prompt)
+        self.assertIn(LOCAL_KNOWLEDGE, request_text(request))
+        self.assertNotIn(MEMBER_BACKGROUND, request_text(request))
         self.assertEqual(self.states(prepared)["knowledge_reference"], "ready")
         self.assertEqual(self.states(prepared)["knowledge_member_clue"], "unavailable")
         self.assert_core_only()
@@ -219,9 +230,9 @@ class CoreReplyKnowledgeTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
                    entries=(EntryDocument("role-worldbook", "角色喜欢用轻松的语气聊书。"),), code="")
         private = self.event(identifier="knowledge-private-role", text="晚上好")
         prepared, request, _ = await self.prepare("knowledge-private-role", event=private)
-        self.assertIn("喜欢在私聊里慢慢分享读书感想", request.system_prompt)
-        self.assertIn("角色喜欢用轻松的语气聊书", request.system_prompt)
-        self.assertNotIn(MEMBER_BACKGROUND, request.system_prompt)
+        self.assertIn("喜欢在私聊里慢慢分享读书感想", request_text(request))
+        self.assertIn("角色喜欢用轻松的语气聊书", request_text(request))
+        self.assertNotIn(MEMBER_BACKGROUND, request_text(request))
         self.assertEqual(self.states(prepared)["knowledge_member_clue"], "ready")
         self.assert_core_only()
 
