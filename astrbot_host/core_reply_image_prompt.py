@@ -211,9 +211,12 @@ def image_scene_context_requested(session):
     if not isinstance(state, dict) or original is None:
         return False
     command = state.get("functional_command")
+    bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, Mapping) else None
+    image_kwargs = {"has_images": bool(getattr(original, "images", ()))}
+    if bundle is not None:
+        image_kwargs["turn_intent_bundle"] = bundle
     if (getattr(command, "intent", None) in {"image_generate", "image_edit"}
-            or is_rule_image_request(getattr(original, "text", ""),
-                                     has_images=bool(getattr(original, "images", ())))):
+            or is_rule_image_request(getattr(original, "text", ""), **image_kwargs)):
         try:
             values = effective_settings(session.application.runtime, session.context)
             return image_request_denial(session.application.runtime, session.context, values) is None
@@ -457,8 +460,12 @@ def inject_core_image_prompt(session, request, offered, values):
         prepared = getattr(session, "prepared", None)
         original = prepared.get("native_input") if isinstance(prepared, Mapping) else None
         text = getattr(original, "text", "")
+        bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, Mapping) else None
+        image_kwargs = {"has_images": bool(getattr(original, "images", ()))}
+        if bundle is not None:
+            image_kwargs["turn_intent_bundle"] = bundle
         matched = command_intent in {"image_generate", "image_edit"} or is_rule_image_request(
-            text, has_images=bool(getattr(original, "images", ())))
+            text, **image_kwargs)
         if matched:
             rule_hint = (
                 "本轮用户文本已命中图片请求规则。若这句话确实是在要新图、自拍或改图，"

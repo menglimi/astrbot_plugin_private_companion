@@ -237,7 +237,12 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
             return result
     resolver = getattr(application, "laya_decision_resolver", None)
     service = None
-    prior = (prepared.get("group_admission") or {}).get("semantic_review")
+    bundled_decision = prepared.get("_laya_bundle_decision")
+    prior = (
+        bundled_decision
+        if isinstance(bundled_decision, dict)
+        else (prepared.get("group_admission") or {}).get("semantic_review")
+    )
     result = prior if isinstance(prior, dict) else {"status": "skipped", "reason": "laya_resolver_unavailable"}
     try:
         if not isinstance(prior, dict) and callable(resolver):

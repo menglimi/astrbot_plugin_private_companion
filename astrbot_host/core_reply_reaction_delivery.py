@@ -8,6 +8,7 @@ import math
 from astrbot.core.message.components import Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
 
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.conversation.voice_reply import separate_spoken
 from companion_v2.expression.reactions import MAX_REVIEW_ATTEMPTS
@@ -60,12 +61,34 @@ def _reaction_retrieval_timeout_seconds(settings, *, reaction_settings=None) -> 
     )
 
 
-def prepare_reaction_turn(semantic, context, original, turn_id):
+def prepare_reaction_turn(semantic, context, original, turn_id, *, turn_intent_bundle=None):
     """Freeze eligibility before AstrBot selects its streaming mode."""
     if semantic is None or original is None:
         return False
-    semantic.reaction_preferences.prepare_native(context, turn_id, event_id=original.event_id,
-                                                 text=original.text, at=original.at)
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None:
+        try:
+            semantic.reaction_preferences.prepare_native(
+                context, turn_id, event_id=original.event_id,
+                text=original.text, at=original.at, turn_intent_bundle=bundle)
+        except TypeError:
+            semantic.reaction_preferences.prepare_native(
+                context, turn_id, event_id=original.event_id,
+                text=original.text, at=original.at)
+    else:
+        semantic.reaction_preferences.prepare_native(
+            context, turn_id, event_id=original.event_id,
+            text=original.text, at=original.at)
+    if bundle is not None and bundle.is_laya_bundle:
+        if bundle.has_head("media_request") and bundle.media_request == "text_only":
+            return False
+        explicit_sticker = (
+            (bundle.has_head("sticker_pref_signal") and bundle.sticker_pref_signal == "explicit_request")
+            or (bundle.has_head("media_request") and bundle.media_request == "sticker")
+        )
+        if (not explicit_sticker and bundle.has_head("turn_posture")
+                and bundle.turn_posture in {"distressed", "hostile"}):
+            return False
     return semantic.reaction_available(context, turn_id)
 
 

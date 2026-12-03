@@ -498,7 +498,7 @@ def _voice_only_plain_fallback_speech(core, prepared, visible, policy, *, checke
     if isinstance(prepared, Mapping):
         original = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
         from .core_reply_voice_authoring import is_text_only_request
-        if is_text_only_request(original):
+        if is_text_only_request(original, turn_intent_bundle=prepared.get("laya_turn_bundle")):
             return ""
     detected = detected_speech_language(visible)
     if policy.language != "zh" and detected and detected != policy.language:

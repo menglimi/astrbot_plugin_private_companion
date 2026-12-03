@@ -7,6 +7,7 @@ import logging
 from companion_v2.adapters.astrbot.memory_providers import (
     PROVIDER_API_VERSION, memory_context_document, memory_provider_registry,
 )
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
 
@@ -15,15 +16,19 @@ logger = logging.getLogger(__name__)
 SOURCE_PLUGIN = "astrbot_plugin_private_companion"
 
 
-def memory_read_request(context, *, purpose, query="", limit=8, max_chars=2400):
+def memory_read_request(context, *, purpose, query="", limit=8, max_chars=2400, turn_intent_bundle=None):
     if (context.scope.kind is not ScopeKind.PRIVATE
             or context.audience.recipients != (context.actor.subject,)):
         raise TaskError("memory_private_context_required", "external recall requires the original private audience")
     # Use the same serialized identities as the core; native user, bot, account,
     # persona and window identifiers must never be inferred from a query string.
-    return {"schema": PROVIDER_API_VERSION, "source_plugin": SOURCE_PLUGIN,
-            "purpose": purpose, "query": query, "limit": limit, "max_chars": max_chars,
-            "context": memory_context_document(context)}
+    payload = {"schema": PROVIDER_API_VERSION, "source_plugin": SOURCE_PLUGIN,
+               "purpose": purpose, "query": query, "limit": limit, "max_chars": max_chars,
+               "context": memory_context_document(context)}
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle:
+        payload["laya_turn_bundle"] = bundle.memory_bridge_payload()
+    return payload
 
 
 def authorize_memory_request(application, context, registry, entry, request):
@@ -45,7 +50,8 @@ def validate_memory_request(registry, request):
 
 
 async def _read_external_memory(native_context, application, context, *, query="", purpose="recall",
-                                respect_model_memory_owner=True, limit=None, max_chars=None):
+                                respect_model_memory_owner=True, limit=None, max_chars=None,
+                                turn_intent_bundle=None):
     registry = memory_provider_registry(native_context)
     if registry is None or context.scope.kind is not ScopeKind.PRIVATE:
         return None
@@ -74,7 +80,8 @@ async def _read_external_memory(native_context, application, context, *, query="
             return None
         request = memory_read_request(context, purpose=purpose,
             query=str(query or "")[-policy.query_chars:],
-            limit=effective_limit, max_chars=effective_chars)
+            limit=effective_limit, max_chars=effective_chars,
+            turn_intent_bundle=turn_intent_bundle)
         request = authorize_memory_request(application, context, registry, entry, request)
         result = await registry.invoke(entry, "read", request)
         validate_memory_request(registry, request)
@@ -107,13 +114,14 @@ async def _read_external_memory(native_context, application, context, *, query="
         return None
 
 
-async def prepare_external_memory(native_context, application, context, native_input):
+async def prepare_external_memory(native_context, application, context, native_input, *, turn_intent_bundle=None):
     """Foreground core-reply external memory recall (defers to handles_model_memory=True)."""
     return await _read_external_memory(
         native_context, application, context,
         query=str(getattr(native_input, "text", "") or ""),
         purpose="recall",
         respect_model_memory_owner=True,
+        turn_intent_bundle=turn_intent_bundle,
     )
 
 

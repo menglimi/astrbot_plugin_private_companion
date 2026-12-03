@@ -1,0 +1,680 @@
+"""Single-pass multi-head turn intent bundle contract, composer, and parser.
+
+Pure domain module (zero host / AstrBot imports). Composes one compact Laya
+question batch containing always-active core heads plus only the conditional
+heads whose feature or turn state is actually active, then parses and validates
+the returned choices strictly with offline-safe fallback semantics.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping
+from copy import deepcopy
+from dataclasses import dataclass
+import json
+import re
+from typing import Any
+
+from .contract import REPLY_INTENTS, REPLY_STYLES
+from .prompt import DECISION_QUESTIONS
+
+
+BUNDLE_SCHEMA_VERSION = "turn_intent_bundle.v1"
+
+TURN_POSTURE_CHOICES = ("casual", "playful", "serious", "distressed", "hostile")
+MEDIA_REQUEST_CHOICES = (
+    "none",
+    "text_only",
+    "voice",
+    "voice_sing",
+    "image_gen",
+    "image_edit",
+    "sticker",
+    "qq_bubble_react",
+)
+TURN_TONE_CHOICES = ("warm", "neutral", "playful", "stressed", "upset", "distant")
+MEMORY_RECALL_NEED_CHOICES = ("none", "light", "deep")
+
+STICKER_PREF_SIGNAL_CHOICES = ("none", "opt_out", "opt_in", "explicit_request")
+VOICE_LANG_CHOICES = ("auto", "zh", "ja", "en")
+WAKE_URGENCY_CHOICES = ("normal", "urgent", "quiet_respect")
+PRIVATE_CLOSING_INTENT_CHOICES = ("continue", "closing", "playful_goodnight")
+GROUP_MOOD_CHOICES = ("calm", "playful_tease", "heated", "help_request")
+HOST_TOOL_HINT_CHOICES = (
+    "none",
+    "recall_query",
+    "camera_peek",
+    "alarm_control",
+    "relay_confirm",
+    "relay_reject",
+    "map_look",
+)
+
+CORE_HEADS = ("turn_posture", "media_request", "turn_tone", "memory_recall_need")
+CONDITIONAL_HEADS = (
+    "sticker_pref_signal",
+    "voice_lang",
+    "wake_urgency",
+    "private_closing_intent",
+    "group_mood",
+    "host_tool_hint",
+    "reply_intent",
+    "reply_style",
+)
+ALL_BUNDLE_HEADS = CORE_HEADS + CONDITIONAL_HEADS
+BUNDLE_SOURCES = frozenset({"laya_bundle", "fallback"})
+
+HEAD_CHOICES: dict[str, frozenset[str]] = {
+    "turn_posture": frozenset(TURN_POSTURE_CHOICES),
+    "media_request": frozenset(MEDIA_REQUEST_CHOICES),
+    "turn_tone": frozenset(TURN_TONE_CHOICES),
+    "memory_recall_need": frozenset(MEMORY_RECALL_NEED_CHOICES),
+    "sticker_pref_signal": frozenset(STICKER_PREF_SIGNAL_CHOICES),
+    "voice_lang": frozenset(VOICE_LANG_CHOICES),
+    "wake_urgency": frozenset(WAKE_URGENCY_CHOICES),
+    "private_closing_intent": frozenset(PRIVATE_CLOSING_INTENT_CHOICES),
+    "group_mood": frozenset(GROUP_MOOD_CHOICES),
+    "host_tool_hint": frozenset(HOST_TOOL_HINT_CHOICES),
+    "reply_intent": REPLY_INTENTS,
+    "reply_style": REPLY_STYLES,
+}
+
+# Hard safety crisis override: strictly scoped to acute self-harm / suicide /
+# imminent physical self-danger signals. Never demoted by any model bundle.
+_HARD_CRISIS_PATTERN = re.compile(
+    r"自杀|轻生|不想活|割腕|跳楼|自残|服毒|上吊|吞药"
+    r"|\b(?:suicide|suicidal|kill\s+myself|end\s+my\s+life|self[\s_-]*harm)\b",
+    re.IGNORECASE,
+)
+
+
+def has_hard_crisis_signal(text: Any) -> bool:
+    """Return True strictly for acute self-harm / suicide crisis expressions."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    compact = re.sub(r"\s+", " ", text).strip()
+    return bool(_HARD_CRISIS_PATTERN.search(compact))
+
+
+# Laya enforces a small per-option token budget (~48 tokens); keep the core
+# semantic distinction right at the front of every option.
+_CORE_QUESTIONS: dict[str, dict[str, Any]] = {
+    "turn_posture": {
+        "type": "choice",
+        "instructions": (
+            "判断用户本轮发言的真实交流姿态，结合语气与主语，区分玩笑、转述他人和本人情绪。"
+            "例：“我朋友分手了哈哈”“笑死我真的生气了”属于 playful/casual，不是 serious 或 distressed。"
+        ),
+        "criteria": {
+            "casual": "日常闲聊、普通问答或轻松交流。",
+            "playful": "打趣、调侃、玩梗、撒娇或带笑意的玩笑。",
+            "serious": "认真讨论、正式求助、郑重边界或严肃话题。",
+            "distressed": "用户本人当下明显难过、焦虑、委屈、害怕或情绪低落。",
+            "hostile": "用户对机器人表达明显厌恶、敌意、斥责或强硬排斥。",
+        },
+    },
+    "media_request": {
+        "type": "choice",
+        "instructions": (
+            "判断用户本轮是否明确要求特定媒体形态，结合上下文并警惕惯用语、否定和裸确认词。"
+            "单纯“继续”“好啊”“可以”“给我发一下”若无明确画图/改图指向选 none；"
+            "“别唱双簧”“别唱衰”等惯用语或否定唱歌选 none。"
+        ),
+        "criteria": {
+            "none": "普通聊天或无明确媒体形式要求（含无图指代的“继续/好啊/可以”及非唱歌惯用语）。",
+            "text_only": "明确要求只用文字回复、不要发语音或音频。",
+            "voice": "明确要求发语音、念/读出来或用语音说话。",
+            "voice_sing": "明确且非否定地要求唱歌或哼唱一段（不含“唱双簧/唱衰”等比喻）。",
+            "image_gen": "明确要求画图、生图、来张自拍/照片/头像或全新配图。",
+            "image_edit": "明确要求修改、重画或基于附图/刚生成的图做局部调整。",
+            "sticker": "明确要求发一张表情包、梗图、反应图或贴纸。",
+            "qq_bubble_react": "明确要求给某条消息气泡贴 QQ 回应表情。",
+        },
+    },
+    "turn_tone": {
+        "type": "choice",
+        "instructions": (
+            "判断用户本人对当下对话流露的情绪基调，不把转述他人的状态当成本人情绪。"
+            "例：“同事说他好累好难过”选 neutral；嘴硬撒娇如“才没有想你”选 warm 或 playful。"
+        ),
+        "criteria": {
+            "warm": "亲近、关心、感谢、温柔或表达想念（含轻微口是心非的亲近）。",
+            "neutral": "平和、客观、日常叙事或仅转述第三方情绪。",
+            "playful": "轻松幽默、搞笑吐槽、起哄或开玩笑。",
+            "stressed": "本人正面临压力、焦急、疲惫、忙碌或紧绷。",
+            "upset": "本人感到伤心、委屈、烦躁、生气或受挫。",
+            "distant": "冷淡、敷衍、疏离或有意保持距离。",
+        },
+    },
+    "memory_recall_need": {
+        "type": "choice",
+        "instructions": "判断本轮回应是否需要检索历史长期记忆，避免纯寒暄触发重检索。",
+        "criteria": {
+            "none": "纯寒暄、附和、道别或仅凭当前句就能自然回应，无需查长期记忆。",
+            "light": "日常续聊或提及近况，轻量背景记忆有助于连贯回应。",
+            "deep": "明确追问往事、约定、长期偏好、人际细节或要求回忆具体历史事件。",
+        },
+    },
+}
+
+_STICKER_PREF_QUESTION: dict[str, Any] = {
+    "type": "choice",
+    "instructions": (
+        "判断用户本人是否在向机器人调整表情包偏好或明确要表情包。"
+        "严禁把转述第三方的句子当成本人退订：例如“他说别发表情包”“我朋友说不用发图”必须选 none！"
+    ),
+    "criteria": {
+        "none": "未要求开关表情包，或只是转述第三方看法（如“他说别发表情包”）或普通闲聊。",
+        "opt_out": "用户本人直接要求机器人以后不要/停止自动发表情包。",
+        "opt_in": "用户本人明确要求恢复或重新开启机器人发表情包。",
+        "explicit_request": "用户本人明确要求机器人本轮发一张表情包、梗图或反应图。",
+    },
+}
+
+_VOICE_LANG_QUESTION: dict[str, Any] = {
+    "type": "choice",
+    "instructions": (
+        "判断用户本轮是否明确要求机器人改用特定语种朗读/语音回复。"
+        "问词义、翻译或谈论外语（如“用英语讲的那个词啥意思”）选 auto；"
+        "明确要求用某语种或方言口音念/说（如“用大阪腔念一句”→ja）选对应语种。"
+    ),
+    "criteria": {
+        "auto": "未明确要求切换本轮朗读语种，或只是询问外语词义/翻译，沿用默认语种。",
+        "zh": "明确要求本轮用中文/普通话语音说或唱。",
+        "ja": "明确要求本轮用日语/日本方言（如大阪腔、关西腔）语音说或唱。",
+        "en": "明确要求本轮用英语语音说或唱。",
+    },
+}
+
+_WAKE_URGENCY_QUESTION: dict[str, Any] = {
+    "type": "choice",
+    "instructions": (
+        "角色当前处于休息或忙碌状态，判断用户本轮消息是否值得立刻打断/叫醒，还是应保持安静。"
+        "区分口语夸张与真实急事：“今天急着买奶茶”“轻轻摔了一下没事”选 normal；"
+        "区分转述他人与要求机器人安静：“我妈叫我别说话”选 normal，直接让机器人别回/继续睡才选 quiet_respect。"
+    ),
+    "criteria": {
+        "normal": "普通闲聊、无紧急需求的日常分享、口语化“急/摔”或转述第三方（如“我妈叫我别说话”）。",
+        "urgent": "真实急事、求助、安全风险、身体明显不适、情绪崩溃或明确叫醒机器人立即回复。",
+        "quiet_respect": "用户本人直接告诉机器人不用回复、先别理我、安静点或继续睡。",
+    },
+}
+
+_PRIVATE_CLOSING_QUESTION: dict[str, Any] = {
+    "type": "choice",
+    "instructions": (
+        "私聊刚刚已有收尾/道别上下文，判断用户本轮是否真的结束对话。"
+        "带新问题或追问的道别（如“晚安玛卡巴卡，对了明天几点”）必须选 continue！"
+    ),
+    "criteria": {
+        "continue": "包含新问题、新话题、具体请求或明显期待继续聊（含带追问的晚安）。",
+        "closing": "纯粹收尾、互道晚安、道别、致谢或礼貌应声，无需再回复拉长对话。",
+        "playful_goodnight": "带调侃、撒娇或玩笑意味的道晚安/催睡（如“去睡吧哈哈”），适合轻接一句。",
+    },
+}
+
+_GROUP_MOOD_QUESTION: dict[str, Any] = {
+    "type": "choice",
+    "instructions": (
+        "判断当前群聊这条发言的现场氛围，区分玩笑反话与真实冲突或实质求助。"
+        "例：“笑死我真的生气了”“救命这也太好看了”属于 playful_tease，不是 heated 或 help_request。"
+    ),
+    "criteria": {
+        "calm": "平常讨论、信息分享或中性对话。",
+        "playful_tease": "打趣、玩梗、夸张夸赞（如“救命太好看了”）或带笑意的反话调侃。",
+        "heated": "真实争执、不满情绪升级、严肃摩擦或冒犯冲突。",
+        "help_request": "实质性的公开提问、排障或需要解答的真实求助。",
+    },
+}
+
+_HOST_TOOL_HINT_CRITERIA: dict[str, str] = {
+    "none": "普通聊天，不涉及下列宿主动作，或虽含相似词但语境无关（如“代码撤回”非查QQ消息撤回）。",
+    "recall_query": "明确询问当前聊天窗口刚才谁撤回了什么消息内容。",
+    "camera_peek": "明确要求拍照、看一眼现实画面或调用现实相机查看。",
+    "alarm_control": "明确要求设闹钟、取消、推迟、贪睡或关闭叫醒闹钟。",
+    "relay_confirm": "针对待确认的递话/转告请求，用户整体明确同意转告给发起人。",
+    "relay_reject": "针对待确认的递话/转告请求，用户拒绝、取消或转折否定转告（如“可以啊但不要转告他”）。",
+    "map_look": "明确要求查看角色位置、房间状态或地图所在地点。",
+}
+
+_HOST_TOOL_HINT_INSTRUCTIONS = (
+    "仅在用户本轮明确触发下列已启用/待确认的宿主意图时选择对应项，否则选 none。"
+    "注意转折与否定：如“可以啊但不要转告他”整体拒绝转告，应选 relay_reject；"
+    "如“刚才谁把代码撤回了”谈论代码回滚而非聊天撤回记录，应选 none。"
+)
+
+_CAPABILITY_ALIASES: dict[str, str] = {
+    "voice": "voice",
+    "tts": "voice",
+    "singsing": "voice",
+    "reactions": "reactions",
+    "reaction": "reactions",
+    "sticker": "reactions",
+    "stickers": "reactions",
+    "image": "image",
+    "image_gen": "image",
+    "image_edit": "image",
+    "qq_reaction": "qq_reaction",
+    "qq_emoji": "qq_reaction",
+    "qq_bubble_react": "qq_reaction",
+}
+
+_HOST_SIGNAL_ALIASES: dict[str, tuple[str, ...]] = {
+    "recall": ("recall_query",),
+    "recall_query": ("recall_query",),
+    "camera": ("camera_peek",),
+    "camera_peek": ("camera_peek",),
+    "alarm": ("alarm_control",),
+    "alarm_control": ("alarm_control",),
+    "relay": ("relay_confirm", "relay_reject"),
+    "relay_permission": ("relay_confirm", "relay_reject"),
+    "relay_confirm": ("relay_confirm",),
+    "relay_reject": ("relay_reject",),
+    "map": ("map_look",),
+    "map_look": ("map_look",),
+}
+
+
+def _normalize_scope_kind(scope_kind: Any) -> str:
+    raw = str(getattr(scope_kind, "value", scope_kind) or "private").strip().lower()
+    return raw if raw in {"private", "group", "test"} else "private"
+
+
+def _normalize_capabilities(active_capabilities: Collection[str] | Mapping[str, bool] | None) -> frozenset[str]:
+    if not active_capabilities:
+        return frozenset()
+    enabled: set[str] = set()
+    if isinstance(active_capabilities, Mapping):
+        items = [str(key) for key, flag in active_capabilities.items() if flag]
+    elif isinstance(active_capabilities, str):
+        items = [active_capabilities]
+    else:
+        items = [str(item) for item in active_capabilities if item]
+    for raw in items:
+        canonical = _CAPABILITY_ALIASES.get(raw.strip().lower())
+        if canonical:
+            enabled.add(canonical)
+    return frozenset(enabled)
+
+
+def _normalize_host_signals(pending_host_signals: Collection[str] | Mapping[str, bool] | None) -> tuple[str, ...]:
+    if not pending_host_signals:
+        return ()
+    if isinstance(pending_host_signals, Mapping):
+        items = [str(key) for key, flag in pending_host_signals.items() if flag]
+    elif isinstance(pending_host_signals, str):
+        items = [pending_host_signals]
+    else:
+        items = [str(item) for item in pending_host_signals if item]
+    resolved: list[str] = []
+    for raw in items:
+        for canonical in _HOST_SIGNAL_ALIASES.get(raw.strip().lower(), ()):
+            if canonical not in resolved:
+                resolved.append(canonical)
+    return tuple(resolved)
+
+
+@dataclass(frozen=True)
+class TurnIntentBundle:
+    """Typed single-pass turn intent classification produced by Laya (or safe fallback)."""
+
+    turn_posture: str = "casual"
+    media_request: str = "none"
+    turn_tone: str = "neutral"
+    memory_recall_need: str = "light"
+    sticker_pref_signal: str | None = None
+    voice_lang: str | None = None
+    wake_urgency: str | None = None
+    private_closing_intent: str | None = None
+    group_mood: str | None = None
+    host_tool_hint: str | None = None
+    reply_intent: str | None = None
+    reply_style: str | None = None
+    source: str = "fallback"
+    scope_kind: str = "private"
+    evaluated_heads: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.source not in BUNDLE_SOURCES:
+            raise ValueError(f"unsupported turn intent bundle source: {self.source!r}")
+        if self.scope_kind not in {"private", "group", "test"}:
+            raise ValueError(f"unsupported scope_kind: {self.scope_kind!r}")
+        for head in CORE_HEADS:
+            val = getattr(self, head)
+            if type(val) is not str or val not in HEAD_CHOICES[head]:
+                raise ValueError(f"invalid {head}: {val!r}")
+        for head in CONDITIONAL_HEADS:
+            val = getattr(self, head)
+            if val is not None and (type(val) is not str or val not in HEAD_CHOICES[head]):
+                raise ValueError(f"invalid {head}: {val!r}")
+        if any(head not in HEAD_CHOICES for head in self.evaluated_heads):
+            raise ValueError("evaluated_heads contains unknown head name")
+
+    @property
+    def is_laya_bundle(self) -> bool:
+        return self.source == "laya_bundle"
+
+    def has_head(self, head: str) -> bool:
+        """True only when this bundle came from Laya AND explicitly evaluated ``head``."""
+        return self.source == "laya_bundle" and head in self.evaluated_heads
+
+    def memory_bridge_payload(self) -> dict[str, str]:
+        """Compact, bridge-safe payload shared with external memory providers."""
+        return {
+            "schema": BUNDLE_SCHEMA_VERSION,
+            "source": self.source,
+            "memory_recall_need": self.memory_recall_need,
+            "turn_tone": self.turn_tone,
+            "turn_posture": self.turn_posture,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "schema": BUNDLE_SCHEMA_VERSION,
+            "source": self.source,
+            "scope_kind": self.scope_kind,
+            "evaluated_heads": list(self.evaluated_heads),
+            "turn_posture": self.turn_posture,
+            "media_request": self.media_request,
+            "turn_tone": self.turn_tone,
+            "memory_recall_need": self.memory_recall_need,
+        }
+        for head in CONDITIONAL_HEADS:
+            value = getattr(self, head)
+            if value is not None:
+                doc[head] = value
+        return doc
+
+    @classmethod
+    def fallback(cls, *, scope_kind: str = "private") -> TurnIntentBundle:
+        return cls(source="fallback", scope_kind=_normalize_scope_kind(scope_kind), evaluated_heads=())
+
+
+def compose_turn_intent_questions(
+    *,
+    scope_kind: str = "private",
+    active_capabilities: Collection[str] | Mapping[str, bool] = (),
+    rest_or_busy_active: bool = False,
+    prior_closing_active: bool = False,
+    has_recent_sticker: bool = False,
+    narrow_style_rules_present: bool = False,
+    pending_host_signals: Collection[str] | Mapping[str, bool] = (),
+) -> dict[str, dict[str, Any]]:
+    """Compose one single-pass question dict with zero wasted conditional heads."""
+    scope = _normalize_scope_kind(scope_kind)
+    caps = _normalize_capabilities(active_capabilities)
+    host_signals = _normalize_host_signals(pending_host_signals)
+
+    questions: dict[str, dict[str, Any]] = {
+        name: deepcopy(spec) for name, spec in _CORE_QUESTIONS.items()
+    }
+    for question in questions.values():
+        question["instructions"] = (
+            "当前消息是唯一待判断发言；历史仅用于理解指代与话题衔接，不重答旧消息。"
+            + question["instructions"]
+        )
+
+    if "reactions" in caps or bool(has_recent_sticker):
+        questions["sticker_pref_signal"] = deepcopy(_STICKER_PREF_QUESTION)
+
+    if "voice" in caps:
+        questions["voice_lang"] = deepcopy(_VOICE_LANG_QUESTION)
+
+    if rest_or_busy_active:
+        questions["wake_urgency"] = deepcopy(_WAKE_URGENCY_QUESTION)
+
+    if scope == "private" and prior_closing_active:
+        questions["private_closing_intent"] = deepcopy(_PRIVATE_CLOSING_QUESTION)
+
+    if scope == "group":
+        questions["group_mood"] = deepcopy(_GROUP_MOOD_QUESTION)
+
+    if host_signals:
+        criteria = {"none": _HOST_TOOL_HINT_CRITERIA["none"]}
+        for signal in host_signals:
+            if signal in _HOST_TOOL_HINT_CRITERIA:
+                criteria[signal] = _HOST_TOOL_HINT_CRITERIA[signal]
+        questions["host_tool_hint"] = {
+            "type": "choice",
+            "instructions": _HOST_TOOL_HINT_INSTRUCTIONS,
+            "criteria": criteria,
+        }
+
+    if narrow_style_rules_present:
+        questions["reply_intent"] = deepcopy(DECISION_QUESTIONS["reply_intent"])
+        questions["reply_style"] = deepcopy(DECISION_QUESTIONS["reply_style"])
+
+    return questions
+
+
+def render_turn_intent_state(
+    facts: Mapping[str, Any],
+    questions: Mapping[str, Any],
+    *,
+    bundle_context: Mapping[str, Any] | None = None,
+) -> str:
+    """Build a bounded, secret-free JSON state compatible with all Laya transports."""
+    model_facts: dict[str, Any] = {
+        "message_kind": str(facts.get("message_kind") or "text")[:32],
+        "scope_kind": _normalize_scope_kind(facts.get("scope_kind")),
+        "user_text": str(facts.get("user_text") or "")[:4000],
+    }
+    for flag in ("mentioned", "native_wakeup", "mentions_others", "has_image", "has_audio", "has_video"):
+        if facts.get(flag) is True:
+            model_facts[flag] = True
+    if facts.get("candidate_reason"):
+        model_facts["candidate_reason"] = str(facts["candidate_reason"])[:64]
+    if isinstance(facts.get("group_continuation"), Mapping):
+        model_facts["group_continuation"] = {
+            key: facts["group_continuation"][key]
+            for key in ("enabled", "used_turns", "pending_turns", "max_turns", "seconds", "limit_reached")
+            if key in facts["group_continuation"]
+        }
+    if isinstance(facts.get("group_participation_policy"), Mapping):
+        model_facts["group_participation_policy"] = {
+            key: facts["group_participation_policy"][key]
+            for key in (
+                "question_enabled",
+                "interjection_enabled",
+                "mention_force_reply_enabled",
+                "question_threshold",
+                "cooldown_seconds",
+            )
+            if key in facts["group_participation_policy"]
+        }
+    if isinstance(facts.get("question_reference"), Mapping):
+        model_facts["question_reference"] = {"score": facts["question_reference"].get("score", 0)}
+    if isinstance(facts.get("recent_private_messages"), (list, tuple)):
+        model_facts["recent_private_messages"] = [
+            {
+                "role": item.get("role"),
+                "text": str(item.get("text") or "")[:360],
+            }
+            for item in facts["recent_private_messages"][-4:]
+            if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+        ]
+    if isinstance(facts.get("recent_group_messages"), (list, tuple)):
+        model_facts["recent_group_messages"] = [
+            {
+                "speaker_id": item.get("speaker_id"),
+                "text": str(item.get("text") or "")[:320],
+                "received_at": str(item.get("received_at") or "")[:64],
+            }
+            for item in facts["recent_group_messages"][-4:]
+            if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+        ]
+    if isinstance(facts.get("recent_group_bot_messages"), (list, tuple)):
+        model_facts["recent_group_bot_messages"] = [
+            {
+                "text": str(item.get("text") or "")[:320],
+                "returned_at": str(item.get("returned_at") or "")[:64],
+            }
+            for item in facts["recent_group_bot_messages"][-3:]
+            if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+        ]
+    if isinstance(facts.get("role_state_summary"), Mapping) and facts["role_state_summary"]:
+        model_facts["role_state_summary"] = {
+            str(key)[:40]: (val if type(val) in (bool, int) else str(val)[:80])
+            for key, val in facts["role_state_summary"].items()
+        }
+    if isinstance(bundle_context, Mapping) and bundle_context:
+        clean_ctx: dict[str, Any] = {}
+        for key, value in bundle_context.items():
+            if type(value) is bool:
+                clean_ctx[str(key)[:48]] = value
+            elif isinstance(value, (list, tuple)):
+                clean_ctx[str(key)[:48]] = [str(item)[:48] for item in value[:12]]
+            elif isinstance(value, str) and value.strip():
+                clean_ctx[str(key)[:48]] = value.strip()[:120]
+        if clean_ctx:
+            model_facts["bundle_context"] = clean_ctx
+    document = {
+        "current_message": model_facts["user_text"],
+        "facts": model_facts,
+        "decision_fields": list(questions.keys()),
+    }
+    return json.dumps(document, ensure_ascii=False, separators=(",", ":"))
+
+
+def _extract_choice(answer: Any) -> str | None:
+    if isinstance(answer, str):
+        cleaned = answer.strip()
+        return cleaned or None
+    if isinstance(answer, Mapping):
+        if answer.get("type") not in (None, "choice"):
+            return None
+        choice = answer.get("choice")
+        if isinstance(choice, str) and choice.strip():
+            return choice.strip()
+    return None
+
+
+def parse_turn_intent_bundle(
+    raw_result: Any,
+    *,
+    asked_questions: Mapping[str, Any] | None = None,
+    scope_kind: str = "private",
+) -> TurnIntentBundle:
+    """Strictly parse and validate Laya batch answers into a ``TurnIntentBundle``.
+
+    Invalid or unexpected values are safely dropped instead of corrupting
+    downstream consumers. If no valid head can be extracted, returns a
+    ``TurnIntentBundle`` with ``source="fallback"``.
+    """
+    scope = _normalize_scope_kind(scope_kind)
+    if not isinstance(raw_result, Mapping):
+        return TurnIntentBundle.fallback(scope_kind=scope)
+    answers = raw_result.get("answers") if isinstance(raw_result.get("answers"), Mapping) else raw_result
+    if not isinstance(answers, Mapping) or not answers:
+        return TurnIntentBundle.fallback(scope_kind=scope)
+
+    parsed: dict[str, str] = {}
+    evaluated: list[str] = []
+    for head in ALL_BUNDLE_HEADS:
+        if asked_questions is not None and head not in asked_questions:
+            continue
+        if head not in answers:
+            continue
+        choice = _extract_choice(answers.get(head))
+        if choice is None or choice not in HEAD_CHOICES[head]:
+            continue
+        if asked_questions is not None:
+            criteria = (asked_questions.get(head) or {}).get("criteria")
+            if isinstance(criteria, Mapping) and choice not in criteria:
+                continue
+        parsed[head] = choice
+        evaluated.append(head)
+
+    if not evaluated:
+        return TurnIntentBundle.fallback(scope_kind=scope)
+
+    return TurnIntentBundle(
+        turn_posture=parsed.get("turn_posture", "casual"),
+        media_request=parsed.get("media_request", "none"),
+        turn_tone=parsed.get("turn_tone", "neutral"),
+        memory_recall_need=parsed.get("memory_recall_need", "light"),
+        sticker_pref_signal=parsed.get("sticker_pref_signal"),
+        voice_lang=parsed.get("voice_lang"),
+        wake_urgency=parsed.get("wake_urgency"),
+        private_closing_intent=parsed.get("private_closing_intent"),
+        group_mood=parsed.get("group_mood"),
+        host_tool_hint=parsed.get("host_tool_hint"),
+        reply_intent=parsed.get("reply_intent"),
+        reply_style=parsed.get("reply_style"),
+        source="laya_bundle",
+        scope_kind=scope,
+        evaluated_heads=tuple(evaluated),
+    )
+
+
+def coerce_turn_intent_bundle(value: Any) -> TurnIntentBundle | None:
+    """Coerce a ``TurnIntentBundle`` or serialized mapping into a validated bundle."""
+    if isinstance(value, TurnIntentBundle):
+        return value
+    if not isinstance(value, Mapping):
+        return None
+    source = value.get("source")
+    if source not in BUNDLE_SOURCES:
+        return None
+    scope = _normalize_scope_kind(value.get("scope_kind"))
+    if source == "fallback":
+        return TurnIntentBundle.fallback(scope_kind=scope)
+    raw_heads = value.get("evaluated_heads")
+    parsed: dict[str, str] = {}
+    evaluated: list[str] = []
+    if isinstance(raw_heads, (list, tuple, set, frozenset)):
+        candidate_heads = [str(h) for h in raw_heads if str(h) in HEAD_CHOICES]
+    else:
+        candidate_heads = [head for head in ALL_BUNDLE_HEADS if head in value and value[head] is not None]
+    for head in ALL_BUNDLE_HEADS:
+        if head not in candidate_heads:
+            continue
+        choice = _extract_choice(value.get(head))
+        if choice is not None and choice in HEAD_CHOICES[head]:
+            parsed[head] = choice
+            evaluated.append(head)
+    if not evaluated:
+        return TurnIntentBundle.fallback(scope_kind=scope)
+    return TurnIntentBundle(
+        turn_posture=parsed.get("turn_posture", "casual"),
+        media_request=parsed.get("media_request", "none"),
+        turn_tone=parsed.get("turn_tone", "neutral"),
+        memory_recall_need=parsed.get("memory_recall_need", "light"),
+        sticker_pref_signal=parsed.get("sticker_pref_signal"),
+        voice_lang=parsed.get("voice_lang"),
+        wake_urgency=parsed.get("wake_urgency"),
+        private_closing_intent=parsed.get("private_closing_intent"),
+        group_mood=parsed.get("group_mood"),
+        host_tool_hint=parsed.get("host_tool_hint"),
+        reply_intent=parsed.get("reply_intent"),
+        reply_style=parsed.get("reply_style"),
+        source="laya_bundle",
+        scope_kind=scope,
+        evaluated_heads=tuple(evaluated),
+    )
+
+
+__all__ = [
+    "ALL_BUNDLE_HEADS",
+    "BUNDLE_SCHEMA_VERSION",
+    "BUNDLE_SOURCES",
+    "CONDITIONAL_HEADS",
+    "CORE_HEADS",
+    "GROUP_MOOD_CHOICES",
+    "HEAD_CHOICES",
+    "HOST_TOOL_HINT_CHOICES",
+    "MEDIA_REQUEST_CHOICES",
+    "MEMORY_RECALL_NEED_CHOICES",
+    "PRIVATE_CLOSING_INTENT_CHOICES",
+    "STICKER_PREF_SIGNAL_CHOICES",
+    "TURN_POSTURE_CHOICES",
+    "TURN_TONE_CHOICES",
+    "TurnIntentBundle",
+    "VOICE_LANG_CHOICES",
+    "WAKE_URGENCY_CHOICES",
+    "coerce_turn_intent_bundle",
+    "compose_turn_intent_questions",
+    "has_hard_crisis_signal",
+    "parse_turn_intent_bundle",
+    "render_turn_intent_state",
+]

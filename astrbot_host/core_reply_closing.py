@@ -170,9 +170,11 @@ def prepare_private_closing_decision(event, prepared, *, application, now=None):
         _log(prepared, result)
         return result
     text = str(prepared.get("text") or getattr(native, "text", "") or "")
-    decision = private_closing.closing_decision(
-        settings, recent, current_text=text, at=at,
-        has_media=_has_heavy_content(event))
+    bundle = prepared.get("laya_turn_bundle")
+    decision_kwargs = {"current_text": text, "at": at, "has_media": _has_heavy_content(event)}
+    if bundle is not None:
+        decision_kwargs["turn_intent_bundle"] = bundle
+    decision = private_closing.closing_decision(settings, recent, **decision_kwargs)
     instruction = private_closing.closing_instruction(settings, decision)
     result = {**decision, "status": "ok", "instruction": instruction,
               "elapsed_ms": _elapsed(started)}

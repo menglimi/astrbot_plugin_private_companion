@@ -586,6 +586,66 @@ class LayaDecisionService:
                      decision={"task": "dsh_completion", **result})
         return {"status": "ok", **result}
 
+    async def classify_questions(self, model_state: str, questions: dict, *,
+                                 timeout_seconds: float | None = None,
+                                 source: str = "turn_intent_bundle") -> dict:
+        """Run one single-pass multi-head Laya batch through the configured transport."""
+        values = self.store.raw()
+        if not values["enabled"]:
+            return {"status": "skipped", "reason": "laya_disabled"}
+        if values.get("mode") == "rules_only":
+            return {"status": "skipped", "reason": "rules_only"}
+        if not isinstance(questions, dict) or not questions:
+            return {"status": "skipped", "reason": "laya_no_decision_fields"}
+        started = perf_counter()
+        client = None
+        previous_source = self.source
+        if source:
+            self.source = source
+        try:
+            try:
+                client = self._client(values)
+                classify = getattr(client, "classify_questions", None)
+                if not callable(classify):
+                    return {"status": "skipped", "reason": "laya_classify_questions_unavailable"}
+                if timeout_seconds is not None:
+                    raw = await classify(model_state, questions, timeout_seconds=timeout_seconds)
+                else:
+                    raw = await classify(model_state, questions)
+            except LayaClientError as error:
+                if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
+                    self._record(values, "skipped", round((perf_counter() - started) * 1000),
+                                 reason_code=error.code, reason=error.reason,
+                                 trace=_intervention_trace(client))
+                    return {"status": "skipped", "reason": error.code}
+                self._record(values, "failed", round((perf_counter() - started) * 1000),
+                             reason_code=error.code,
+                             reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
+                             trace=_intervention_trace(client))
+                raise
+            except Exception as error:
+                self._record(values, "failed", round((perf_counter() - started) * 1000),
+                             reason_code=type(error).__name__,
+                             reason=_safe_log_reason(type(error).__name__, str(error)),
+                             trace=_intervention_trace(client))
+                raise
+            answers = raw.get("answers") if isinstance(raw, dict) and isinstance(raw.get("answers"), dict) else {}
+            elapsed_ms = round((perf_counter() - started) * 1000)
+            compact_choices = {
+                name: answer.get("choice")
+                for name, answer in answers.items()
+                if isinstance(answer, dict) and isinstance(answer.get("choice"), str)
+            }
+            self._record(values, "ok", elapsed_ms, decision=compact_choices, trace=_intervention_trace(client))
+            return {
+                "status": "ok",
+                "answers": answers,
+                "mode": values["mode"],
+                "elapsed_ms": elapsed_ms,
+            }
+        finally:
+            self.source = previous_source
+
     def _observations_available(self) -> bool:
         try:
             from companion_v2.storage.runtime import table_exists

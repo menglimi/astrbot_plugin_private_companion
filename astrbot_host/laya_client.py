@@ -853,6 +853,69 @@ class LayaDecisionClient:
         return {"completion": result["completion"], "notify": result["notification"] != "skip",
                 "notification": result["notification"]}
 
+    async def classify_questions(self, model_state: str, questions: dict, *,
+                                 timeout_seconds: float | None = None) -> dict:
+        """Batch arbitrary typed choice questions in one single Laya inference call."""
+        if not isinstance(model_state, str) or not model_state.strip():
+            raise LayaClientError("laya_facts_invalid", "turn intent classification requires non-empty state")
+        if len(model_state) > 24000:
+            raise LayaClientError("laya_facts_invalid", "turn intent state exceeds decision budget")
+        if not isinstance(questions, dict) or not questions:
+            raise LayaClientError("laya_no_decision_fields", "turn intent classification requires at least one question")
+        effective_timeout = float(self.timeout_seconds)
+        if timeout_seconds is not None and type(timeout_seconds) in (int, float) and timeout_seconds > 0:
+            effective_timeout = min(effective_timeout, float(timeout_seconds))
+        rendered_state = render_model_state(model_state)
+        self.last_trace = {
+            "request": {"model": self.model, "state": rendered_state, "questions": questions, "sent": False},
+            "response": None,
+            "processing": {"stages": [{"name": "request_preparation", "status": "ok"}]},
+        }
+        raw_result, local_runtime = None, None
+        if self.mode == "local":
+            _require_cuda()
+            if local_runtime_status(local_model_path=self.local_model_path)["local_runtime_state"] == "warming":
+                raise LayaClientError("laya_initializing", "Laya 本地模型正在预热，本轮继续普通回复流程")
+            try:
+                self.last_trace["request"]["sent"] = True
+                options = {"local_model_path": self.local_model_path} if self.local_model_path.strip() else {}
+                raw_result, local_runtime = await asyncio.wait_for(
+                    _run_local_predict(model_state, questions, **options), timeout=effective_timeout)
+            except asyncio.TimeoutError as error:
+                raise LayaClientError("laya_inference_timeout", "Laya 多头意图分类超时，本轮回退本地规则") from error
+            self.last_trace["response"] = {
+                "format": "python_object",
+                "body": _diagnostic_response_text(raw_result),
+                "value": raw_result if type(raw_result) is dict else None,
+            }
+        else:
+            self.last_trace["request"]["sent"] = True
+            if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
+                raw_body = await self._post(rendered_state, questions, timeout_seconds=effective_timeout)
+            else:
+                try:
+                    raw_body = await asyncio.wait_for(
+                        self._post(rendered_state, questions), timeout=effective_timeout)
+                except asyncio.TimeoutError as error:
+                    raise LayaClientError("laya_inference_timeout", "Laya 多头意图分类超时，本轮回退本地规则") from error
+            self.last_trace["response"] = {"format": "json", "body": raw_body}
+            raw_result = self._parse_body(raw_body)
+            self.last_trace["response"]["value"] = raw_result
+        if type(raw_result) is not dict or type(raw_result.get("answers")) is not dict:
+            raise LayaClientError("laya_response_invalid", "Laya 响应缺少 answers 对象")
+        if self.mode == "local":
+            _LOCAL_READY.add(_source_key(self.local_model_path))
+        self.last_trace["processing"] = {
+            "stages": [
+                {"name": "inference", "status": "ok"},
+                {"name": "contract_conversion", "status": "ok"},
+            ],
+            "question_heads": sorted(str(key) for key in questions),
+        }
+        if local_runtime is not None:
+            self.last_trace["processing"]["local_runtime"] = local_runtime
+        return raw_result
+
     async def probe(self, *, enabled_fields=None) -> LayaDecision:
         return await self.decide({
             "message_kind": "text",

@@ -6,6 +6,7 @@ import re
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
 
@@ -78,13 +79,18 @@ _IMAGE_RULE_FOLLOWUP = re.compile(
 )
 
 
-def is_rule_image_request(value, *, has_images=False):
+def is_rule_image_request(value, *, has_images=False, turn_intent_bundle=None):
     """Return whether a rule-mode turn should get the direct-call hint.
 
-    This is a coarse, bounded prefilter, not a model substitute. False
-    positives leave the final decision with the model; false negatives omit
-    the hint but do not remove the enabled image tools.
+    When a Laya ``TurnIntentBundle`` evaluated ``media_request``, trust it
+    authoritatively so bare confirmations ("继续", "好啊", "可以", "给我发一下")
+    never false-positive as image requests. When the bundle is absent (Laya
+    disabled / ``rules_only`` / failed), fall back seamlessly to the offline
+    bounded regex prefilter.
     """
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+        return bundle.media_request in {"image_gen", "image_edit"}
 
     text = " ".join(str(value or "").split())
     if not text:
