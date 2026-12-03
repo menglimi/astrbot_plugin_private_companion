@@ -18,6 +18,13 @@ class ContinueClarification:
     expires_at: float
 
 
+@dataclass
+class _ContinueOffer:
+    clarification: ContinueClarification
+    append_prompt: bool
+    delivered_tail: str = ""
+
+
 def _message_id(event):
     value = getattr(getattr(event, "message_obj", None), "message_id", None)
     return str(value) if value is not None else ""
@@ -79,29 +86,37 @@ def prepare_clarification(service, event, context, *, append=False):
         return None
     signature = _signature(sessions)
     offered = service._continue_offers.get(event)
-    if offered and offered[0].scope == scope and offered[0].bindings == signature:
-        clarification, append_prompt = offered
-        service._continue_offers[event] = (clarification, append or append_prompt)
-        return clarification
+    if offered and offered.clarification.scope == scope and offered.clarification.bindings == signature:
+        offered.append_prompt = offered.append_prompt or append
+        return offered.clarification
     choices = "、".join(f"「{_title(session)}」" for session in sessions)
     prompt = f"要继续哪个 DSH 任务？请回复完整任务名：{choices}。"
     clarification = ContinueClarification(scope, signature, message_id, prompt, monotonic() + TTL_SECONDS)
-    service._continue_offers[event] = (clarification, append)
+    service._continue_offers[event] = _ContinueOffer(clarification, append_prompt=append)
     return clarification
 
 
 def confirm_clarification(service, event, text):
     offered = service._continue_offers.get(event)
-    if offered and offered[0].prompt in text:
+    if offered is None:
+        return
+    clarification = offered.clarification
+    now = monotonic()
+    if clarification.expires_at <= now:
         service._continue_offers.pop(event)
-        clarification = offered[0]
-        now = monotonic()
-        for scope, previous in list(service._continue_clarifications.items()):
-            if previous.expires_at <= now:
-                service._continue_clarifications.pop(scope)
-        if (clarification.expires_at > now
-                and clarification.bindings == _signature(_bindings(service, clarification.scope))):
-            service._continue_clarifications[clarification.scope] = clarification
+        return
+    # Delivery acknowledgements can arrive one reply bubble at a time.
+    prompt = "".join(clarification.prompt.split())
+    delivered = offered.delivered_tail + "".join(text.split())
+    if prompt not in delivered:
+        offered.delivered_tail = delivered[-len(prompt):]
+        return
+    service._continue_offers.pop(event)
+    for scope, previous in list(service._continue_clarifications.items()):
+        if previous.expires_at <= now:
+            service._continue_clarifications.pop(scope)
+    if clarification.bindings == _signature(_bindings(service, clarification.scope)):
+        service._continue_clarifications[clarification.scope] = clarification
 
 
 def resolve_continue(service, event, context, task_id):

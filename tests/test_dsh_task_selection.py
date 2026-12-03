@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from astrbot_host.dsh.task_selection import prepare_clarification
+from companion_v2.conversation.segmentation import SegmentationPolicy
 from tests import test_dsh_service as fixtures
 
 
@@ -47,6 +48,20 @@ class DshTaskSelectionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_title_and_continue_in_one_message(self):
         result = await self.choose(title="检查配置，继续")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.client.effects[0][1]["externalSessionId"], "task-beta")
+
+    async def test_segmented_choice_prompt_is_confirmed_after_the_last_part(self):
+        event, prompt = await self.offer()
+        parts = SegmentationPolicy(rule_mode="sentences", min_segment_chars=1).parts(prompt)
+        self.assertGreaterEqual(len(parts), 3)
+        for part in parts[:-1]:
+            self.service.confirm_sent(event, part)
+        self.assertFalse((await self.choose())["ok"])
+        self.assertEqual(self.client.effects, [])
+
+        self.service.confirm_sent(event, parts[-1])
+        result = await self.choose()
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.client.effects[0][1]["externalSessionId"], "task-beta")
 
