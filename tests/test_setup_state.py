@@ -1,9 +1,11 @@
 """First-run progress migrates without retaining a runtime-mode choice."""
 
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import DEFAULT, patch
 
 from astrbot_host.setup_state import SCHEMA_VERSION, SetupStateStore, SetupStepsIncomplete
 
@@ -27,6 +29,20 @@ class SetupStateTests(unittest.TestCase):
         state = self.store.read()
         self.assertFalse(state["ready"])
         self.assertEqual(state["completed"], ["model"])
+
+    def test_progress_update_retries_windows_sharing_conflicts(self):
+        self.store.complete("model")
+        payload = self.store.path.read_bytes()
+        sharing_error = PermissionError("sharing violation")
+        sharing_error.winerror = 32
+        with (
+            patch.object(Path, "read_bytes", side_effect=[sharing_error, payload]),
+            patch("astrbot_host.setup_state.os.replace", wraps=os.replace,
+                  side_effect=[sharing_error, DEFAULT]),
+        ):
+            self.store.complete("knowledge")
+
+        self.assertEqual(self.store.read()["completed"], ["model", "knowledge"])
 
     def test_schema_two_drops_single_target_selection_and_keeps_progress(self):
         self.write_legacy({"schema_version": 2, "mode": {"accounts": "single", "personas": "single"},
