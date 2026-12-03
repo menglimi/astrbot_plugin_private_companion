@@ -568,7 +568,7 @@ class GifContainerAndStoreRecencyTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             store = SemanticStore(Path(temporary))
             with store.db() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
             for ident in ("ffff", "aaaa", "cccc"):
                 store.put("legacy", "reaction", ident, {"name": ident, "text": ident})
 

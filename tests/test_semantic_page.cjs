@@ -1179,3 +1179,154 @@ test('batch analysis scans full unfiltered catalog from page 1 when a non-all fi
   assert.match(node.innerHTML, /已识别 2 张/);
   page.unmount();
 });
+
+test('expression view exposes dedup policy setting, tombstone reset with edit_token, and similar_items badge', async () => {
+  const {page, requests, root} = harness();
+  const node = root();
+  page.mount(node, {view: 'expression'});
+
+  const token = 'a'.repeat(64);
+  requests[0].resolve({
+    ...settingsCatalog(5, {reactions_dedup_mode: 'perceptual'}),
+    catalog: {
+      reaction: {
+        total: 2, enabled: 1, disabled: 1, manually_disabled: 0, awaiting_confirmation: 1,
+        tombstone_count: 4,
+        tombstone_reasons: {manual_reject: 2, manual_delete: 1, vlm_rejected: 1},
+        dedup_edit_token: token,
+      },
+    },
+    reaction_collection: {
+      totals: {group_capture: {duplicate: 3, cancelled: 1}},
+      recent: [
+        {scope: 'group_capture', status: 'duplicate', code: 'perceptual_duplicate', detail: '命中视觉去重', updated_at: 1700000000},
+        {scope: 'group_capture', status: 'cancelled', code: 'message_withdrawn', detail: '原消息已撤回', updated_at: 1700000001},
+      ],
+    },
+    items: [
+      {
+        id: 'await-sim', kind: 'reaction', revision: 1, enabled: false,
+        payload: {
+          name: '换字新图', description: '带新配字', analysis: 'auto_reviewed',
+          collection_state: 'awaiting_confirmation',
+          similar_items: [{id: 'lib-1', title: '经典原图', similarity: 0.94, kind: 'caption_variant', label: '疑似同底图换字变体'}],
+        },
+      },
+    ],
+  });
+  await flush();
+
+  assert.match(node.innerHTML, /去重策略/);
+  assert.match(node.innerHTML, /智能视觉去重（默认）/);
+  assert.match(node.innerHTML, /仅精确字节去重/);
+  assert.match(node.innerHTML, /重置拒绝记忆 \(4\)/);
+  assert.match(node.innerHTML, /扫描去重/);
+  assert.match(node.innerHTML, /与库内《经典原图》相似（换字变体 94%）/);
+  assert.match(node.innerHTML, /视觉去重/);
+  assert.match(node.innerHTML, /消息已撤回/);
+
+  // Save dedup mode change
+  node.submit('semanticSettings', {...FORM, reactions_dedup_mode: 'exact_only'});
+  assert.equal(requests[1].values.action, 'configure');
+  assert.equal(requests[1].values.changes.reactions_dedup_mode, 'exact_only');
+  requests[1].resolve({settings: {...settingsCatalog(6, {reactions_dedup_mode: 'exact_only'}).settings}});
+  await flush();
+  requests[2].resolve({
+    ...settingsCatalog(6, {reactions_dedup_mode: 'exact_only'}),
+    catalog: {reaction: {total: 2, enabled: 1, disabled: 1, awaiting_confirmation: 1, tombstone_count: 4, dedup_edit_token: token}},
+    items: [],
+  });
+  await flush();
+
+  // Trigger tombstone reset with edit_token
+  await node.click('[data-semantic]', {semantic: 'clear-tombstones'});
+  assert.equal(requests[3].values.action, 'clear_reaction_tombstones');
+  assert.equal(requests[3].values.edit_token, token);
+  requests[3].resolve({cleared: 4, tombstone_stats: {total: 0}, edit_token: 'b'.repeat(64)});
+  await flush();
+  requests[4].resolve({
+    ...settingsCatalog(6, {reactions_dedup_mode: 'exact_only'}),
+    catalog: {reaction: {total: 2, enabled: 1, disabled: 1, awaiting_confirmation: 1, tombstone_count: 0, dedup_edit_token: 'b'.repeat(64)}},
+    items: [],
+  });
+  await flush();
+  assert.match(node.innerHTML, /已清空 4 条拒绝记忆/);
+  page.unmount();
+});
+
+test('scan duplicates panel previews pairs, allows keeper swap, and cleans up with edit_token', async () => {
+  const {page, requests, root} = harness();
+  const node = root();
+  page.mount(node, {view: 'expression'});
+
+  const token1 = 'c'.repeat(64);
+  const token2 = 'd'.repeat(64);
+  requests[0].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 4, enabled: 2, disabled: 2, awaiting_confirmation: 2, dedup_edit_token: token1}},
+    items: [],
+  });
+  await flush();
+
+  // Click "扫描去重"
+  node.click('[data-semantic]', {semantic: 'scan-duplicates'});
+  assert.equal(requests[1].values.action, 'scan_reaction_duplicates');
+  requests[1].resolve({
+    edit_token: token1,
+    total_scanned: 4,
+    backfilled: 4,
+    awaiting_duplicates: [
+      {
+        awaiting: {id: 'a-dup', revision: 1, title: '待确认重复', resolution: '240×160', thumbnail_url: ''},
+        matched: {id: 'lib-keep', revision: 2, enabled: true, title: '库内原图', resolution: '240×160', thumbnail_url: ''},
+        match_tier: 'perceptual_hard',
+        similarity: 0.998,
+      },
+    ],
+    library_duplicate_groups: [
+      {
+        group_id: 'lib-high',
+        keep: {id: 'lib-high', revision: 3, enabled: true, title: '高清主图', resolution: '1080×1368', usage_count: 5, affinity_score: 2},
+        remove: [{id: 'lib-low', revision: 1, enabled: true, title: '低清旧图', resolution: '500×633', usage_count: 1, affinity_score: 0, similarity: 0.999}],
+      },
+    ],
+    similar_pairs: [
+      {
+        left: {id: 'a-var', title: '换字版'},
+        right: {id: 'lib-high', title: '高清主图'},
+        kind: 'caption_variant',
+        label: '疑似同底图换字变体',
+        similarity: 0.93,
+      },
+    ],
+    tombstone_stats: {total: 1},
+  });
+  await flush();
+
+  assert.match(node.innerHTML, /表情库去重审查/);
+  assert.match(node.innerHTML, /一键清理待确认重复 \(1\)/);
+  assert.match(node.innerHTML, /库内原图/);
+  assert.match(node.innerHTML, /高清主图/);
+  assert.match(node.innerHTML, /低清旧图/);
+  assert.match(node.innerHTML, /疑似同底图换字变体/);
+
+  // Swap keeper inside library group to lib-low, then merge the group
+  node.click('[data-semantic-dedup-keep]', {semanticDedupKeep: 'lib-low', semanticDedupGroup: 'lib-high'});
+  await node.click('[data-semantic-merge-group]', {semanticMergeGroup: 'lib-high'});
+  assert.equal(requests[2].values.action, 'cleanup_reaction_duplicates');
+  assert.equal(requests[2].values.edit_token, token1);
+  assert.equal(requests[2].values.mode, 'merge_library');
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[2].values.merge_pairs)), [
+    {keep_id: 'lib-low', remove_id: 'lib-high', keep_revision: 1, remove_revision: 3},
+  ]);
+  requests[2].resolve({
+    removed_awaiting_ids: [], removed_awaiting_count: 0,
+    merged_pairs: [{keep_id: 'lib-low', remove_id: 'lib-high', keep_revision: 2}],
+    merged_count: 1, skipped: [], edit_token: token2,
+  });
+  await flush();
+  requests[3].resolve({...settingsCatalog(), catalog: {reaction: {total: 3, enabled: 1, disabled: 2, awaiting_confirmation: 2}}, items: []});
+  await flush();
+  assert.match(node.innerHTML, /已合并 1 项库内重复表情/);
+  page.unmount();
+});
