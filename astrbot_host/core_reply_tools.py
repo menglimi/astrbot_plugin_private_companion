@@ -815,6 +815,14 @@ class CoreReplyToolSession:
             schema = json.loads(offered.spec.parameters_json)
             from jsonschema import validate
             validate(arguments, schema)
+            image_call_id = native_call_id(wrapper, action, arguments) if action in IMAGE_ACTIONS else None
+            if action in {"image.generate", "image.edit"}:
+                from .core_reply_image_prompt import resolve_identity_reference_call
+                action, arguments = resolve_identity_reference_call(self, action, arguments)
+                offered = next((item for item in self.catalog() if item.spec.action == action), None)
+                if offered is None:
+                    raise TaskError("core_tool_unavailable", "the identity-reference image route is unavailable")
+                validate(arguments, json.loads(offered.spec.parameters_json))
             if offered.owner == "participation":
                 result = self.choose_participation(wrapper, arguments)
             elif action not in ANNOTATIONS:
@@ -892,7 +900,7 @@ class CoreReplyToolSession:
                         await prepare_native_input_images(self, wrapper)
                 if action in ("reality.camera.observe", "content.work.create", "content.work.save_candidate"):
                     await self.wait_source()
-                call_id = native_call_id(wrapper, action, arguments)
+                call_id = image_call_id or native_call_id(wrapper, action, arguments)
                 if action in IMAGE_ACTIONS:
                     from .core_reply_image_prompt import (append_image_scene_context,
                                                            prepare_image_scene_context)
@@ -902,7 +910,12 @@ class CoreReplyToolSession:
                 if action == "qzone.post.publish":
                     from .core_reply_image_delivery import observe_generated_image_publication
                     observe_generated_image_publication(self, arguments)
-                result = await executor_for(self.application).execute(self, call_id, action, arguments)
+                if action in IMAGE_ACTIONS:
+                    from .native_extensions.image_enrichment import image_enrichment_context
+                    with image_enrichment_context(self.prepared, self.context):
+                        result = await executor_for(self.application).execute(self, call_id, action, arguments)
+                else:
+                    result = await executor_for(self.application).execute(self, call_id, action, arguments)
             elif offered.owner == "authoring":
                 from .core_reply_authoring import execute_core_authoring
                 result = await execute_core_authoring(self, wrapper, native_call_id(wrapper, action, arguments),

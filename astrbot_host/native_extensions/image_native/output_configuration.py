@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .types import MAX_REFERENCE_IMAGES, NativeImageError, fingerprint
+from .local_upscale import configuration as postprocess_configuration
 
 LOGGER = logging.getLogger(__name__)
 
@@ -51,6 +52,18 @@ LOCAL_ROUTES = {"comfyui", "sd_webui", "nai"}
 # budget and 1800s is the documented maximum an endpoint may configure.
 DEFAULT_TASK_TIMEOUT_SECONDS = 300
 MAX_TASK_TIMEOUT_SECONDS = 1800
+MINIMAX_H3_MODELS = ("MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed")
+MINIMAX_H3_TIMEOUT_SECONDS = 600
+
+
+def uses_minimax_h3(endpoint) -> bool:
+    return (endpoint.get("platform", "auto") in ("auto", "minimax")
+            and endpoint.get("model") in MINIMAX_H3_MODELS)
+
+
+def endpoint_timeout_seconds(endpoint, default=180) -> int:
+    seconds = _configured_timeout(endpoint.get("timeout_seconds")) or default
+    return max(seconds, MINIMAX_H3_TIMEOUT_SECONDS) if uses_minimax_h3(endpoint) else seconds
 
 
 def task_timeout_seconds(config) -> int:
@@ -67,7 +80,7 @@ def task_timeout_seconds(config) -> int:
     budget = DEFAULT_TASK_TIMEOUT_SECONDS
     for endpoint in config.get("endpoints") or ():
         if isinstance(endpoint, dict) and endpoint.get("enabled") is True:
-            budget = max(budget, _configured_timeout(endpoint.get("timeout_seconds")))
+            budget = max(budget, endpoint_timeout_seconds(endpoint, default=0))
     for name in ("sd_webui", "comfyui"):
         connection = config.get(name)
         if isinstance(connection, dict) and connection.get("base_url"):
@@ -264,6 +277,7 @@ def settings(plugin):
         result.setdefault("legacy_backend", "")
         result.setdefault("legacy_options", {})
         result.setdefault("network", {})
+        result["postprocess"] = postprocess_configuration(result.get("postprocess"))
         for endpoint in result.get("endpoints", []):
             if isinstance(endpoint, dict):
                 # 7.1.x saved xAI as an ordinary OpenAI-compatible endpoint.
@@ -287,7 +301,7 @@ def settings(plugin):
     result = {"enabled": native.get("enabled") is True,
               "backend": native.get("backend", "sd_webui"), "endpoints": [],
               "legacy_backend": "",
-              "legacy_options": {}, "network": {},
+              "legacy_options": {}, "network": {}, "postprocess": postprocess_configuration(),
               "sd_webui": connection if native.get("backend") != "comfyui" else {},
               "comfyui": connection if native.get("backend") == "comfyui" else {}}
     result["operation_routes"] = _default_operation_routes(result)
@@ -413,7 +427,7 @@ def save_configuration(plugin, revision, changes):
         raise NativeImageError("configuration_conflict")
     if not isinstance(changes, dict) or changes.keys() - {
             "enabled", "backend", "legacy_backend", "legacy_options", "network", "endpoints", "sd_webui",
-            "comfyui", "operation_routes"}:
+            "comfyui", "operation_routes", "postprocess"}:
         raise NativeImageError("invalid_configuration")
     candidate = {**before, **copy.deepcopy(changes)}
     if (type(candidate.get("enabled")) is not bool or candidate.get("backend") not in BACKENDS
@@ -421,6 +435,7 @@ def save_configuration(plugin, revision, changes):
             or len(candidate.get("legacy_backend", "")) > 64):
         raise NativeImageError("invalid_configuration")
     candidate["legacy_options"] = _legacy_options(candidate.get("legacy_options"), before.get("legacy_options", {}))
+    candidate["postprocess"] = postprocess_configuration(candidate.get("postprocess"))
     candidate["network"] = _network(candidate.get("network", {}), before.get("network", {}))
     for name in ("sd_webui", "comfyui"):
         candidate[name] = _connection(candidate.get(name, {}), before.get(name, {}))

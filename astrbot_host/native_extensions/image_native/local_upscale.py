@@ -1,0 +1,179 @@
+"""Optional, bounded local enlargement before immutable artifact publication.
+
+Lanczos is ordinary resampling. ncnn requires an administrator-installed
+Real-ESRGAN-ncnn-vulkan executable and models; nothing is downloaded here.
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+from pathlib import Path
+import subprocess
+import tempfile
+
+from PIL import Image
+
+from companion_v2.conversation.media.models import (
+    MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_TURN_BYTES, MAX_TURN_IMAGES,
+)
+from .types import NativeImageError, inspect_image
+
+MODELS = ("realesrgan-x4plus", "realesrgan-x4plus-anime")
+DEFAULTS = {"mode": "off", "target_long_edge": 2048, "timeout_seconds": 60,
+            "executable": "", "models_dir": "", "model": MODELS[0]}
+
+
+def configuration(value=None) -> dict:
+    """Strict global contract, shared by execution and configuration saves."""
+    if value is None:
+        value = {}
+    if not isinstance(value, dict) or value.keys() - DEFAULTS.keys():
+        raise NativeImageError("invalid_configuration")
+    result = {**DEFAULTS, **value}
+    if (type(result["mode"]) is not str or result["mode"] not in {"off", "lanczos", "ncnn"}
+            or type(result["target_long_edge"]) is not int or not 1 <= result["target_long_edge"] <= 4096
+            or type(result["timeout_seconds"]) is not int or not 1 <= result["timeout_seconds"] <= 300
+            or type(result["model"]) is not str or result["model"] not in MODELS):
+        raise NativeImageError("invalid_configuration")
+    for key in ("executable", "models_dir"):
+        text = result[key]
+        if (type(text) is not str or len(text) > 2048 or any(ord(char) < 32 for char in text)
+                or (text and not Path(text).is_absolute())):
+            raise NativeImageError("invalid_configuration")
+    if result["mode"] == "ncnn" and (not result["executable"] or not result["models_dir"]):
+        raise NativeImageError("invalid_configuration")
+    return result
+
+
+def _resize(raw: bytes, size: tuple[int, int]) -> bytes:
+    with Image.open(io.BytesIO(raw)) as image:
+        image.load()
+        has_alpha = "A" in image.getbands() or "transparency" in image.info
+        image = image.convert("RGBA" if has_alpha else "RGB")
+        image = image.resize(size, Image.Resampling.LANCZOS)
+        output = io.BytesIO()
+        image.save(output, format="PNG")
+        return output.getvalue()
+
+
+def _ncnn_resources(config):
+    executable, models = Path(config["executable"]), Path(config["models_dir"])
+    return (executable.is_file() and models.is_dir()
+            and all((models / (config["model"] + suffix)).is_file() for suffix in (".param", ".bin")))
+
+
+async def _run_ncnn(raw, size, config):
+    if not await asyncio.to_thread(_ncnn_resources, config):
+        return None, "resources_missing"
+    with tempfile.TemporaryDirectory(prefix="image-upscale-") as temporary:
+        source, target = Path(temporary) / "input.png", Path(temporary) / "output.png"
+        await asyncio.to_thread(source.write_bytes, raw)
+        # Fixed argv only; no shell, user arguments, GPU override or model download.
+        spawning = asyncio.ensure_future(asyncio.create_subprocess_exec(
+            config["executable"], "-i", str(source), "-o", str(target),
+            "-m", config["models_dir"], "-n", config["model"], "-s", "4",
+            "-t", "128", "-j", "1:1:1", "-f", "png",
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        try:
+            process = await asyncio.shield(spawning)
+        except asyncio.CancelledError:
+            # Shield process creation so its eventual handle cannot be orphaned.
+            try:
+                process = await spawning
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                await process.wait()
+            except Exception:
+                pass
+            raise
+        try:
+            await asyncio.wait_for(process.wait(), config["timeout_seconds"])
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return None, "timeout"
+        if process.returncode != 0:
+            return None, "process_failed"
+        # Bound reads before decoding even a malformed CLI output.
+        if not target.is_file() or target.stat().st_size > MAX_IMAGE_BYTES:
+            return None, "output_budget"
+        candidate = await asyncio.to_thread(target.read_bytes)
+        info = await asyncio.to_thread(inspect_image, candidate)
+        if info["frame_count"] != 1 or info["width"] * info["height"] > MAX_IMAGE_PIXELS:
+            return None, "output_budget"
+        if info["width"] < size[0] or info["height"] < size[1]:
+            return None, "output_invalid"
+        # x4 models have a fixed native scale; fit the requested long edge.
+        if (info["width"], info["height"]) != size:
+            candidate = await asyncio.to_thread(_resize, candidate, size)
+        return candidate, "applied"
+
+
+def _summary(info):
+    return {key: info[key] for key in ("sha256", "width", "height", "size_bytes")}
+
+
+async def postprocess(images: tuple[bytes, ...], operation: str, value=None):
+    """Return originals on any optional processing failure; cancellation propagates."""
+    config = configuration(value)
+    infos = await asyncio.to_thread(lambda: [inspect_image(raw) for raw in images])
+    outputs, records = list(images), []
+    total = sum(map(len, images))
+    for index, (raw, info) in enumerate(zip(images, infos)):
+        record = {"mode": config["mode"], "status": "off", "input": _summary(info),
+                  "output": _summary(info)}
+        records.append(record)
+        if operation != "generate":
+            record["status"] = "operation_skipped"
+            continue
+        if config["mode"] == "off":
+            continue
+        if info["frame_count"] != 1:
+            record["status"] = "animation_skipped"
+            continue
+        width, height = info["width"], info["height"]
+        edge = config["target_long_edge"]
+        if max(width, height) >= edge:
+            record["status"] = "already_large"
+            continue
+        size = (max(1, round(width * edge / max(width, height))),
+                max(1, round(height * edge / max(width, height))))
+        if (len(images) > MAX_TURN_IMAGES or total > MAX_TURN_BYTES
+                or size[0] * size[1] > MAX_IMAGE_PIXELS
+                or (config["mode"] == "ncnn" and width * height * 16 > MAX_IMAGE_PIXELS)):
+            record["status"] = "output_budget"
+            continue
+        try:
+            if config["mode"] == "lanczos":
+                candidate = await asyncio.to_thread(_resize, raw, size)
+                status = "applied"
+            else:
+                candidate, status = await _run_ncnn(raw, size, config)
+            record["status"] = status
+            if candidate is None:
+                continue
+            candidate_info = await asyncio.to_thread(inspect_image, candidate)
+            if (len(candidate) > MAX_IMAGE_BYTES or total - len(raw) + len(candidate) > MAX_TURN_BYTES
+                    or candidate_info["width"] * candidate_info["height"] > MAX_IMAGE_PIXELS
+                    or candidate_info["frame_count"] != 1
+                    or (candidate_info["width"], candidate_info["height"]) != size):
+                record["status"] = "output_budget"
+                continue
+            outputs[index] = candidate
+            total += len(candidate) - len(raw)
+            record["output"] = _summary(candidate_info)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Do not expose paths, subprocess output, image contents or exception text.
+            record["status"] = "processing_failed"
+    return tuple(outputs), {"version": 1, "images": records}

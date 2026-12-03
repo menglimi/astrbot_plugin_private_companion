@@ -20,10 +20,25 @@ DEFAULTS = {
     # Fused diary material instead of V1's separate "yesterday screen diary" block.
     "journal_material_enabled": False,
     "journal_material_max_chars": 700,
+    # 0-token background desktop active/AFK presence polling (RAM-only, private owner only).
+    "background_presence_enabled": False,
+    "background_poll_interval_seconds": 60,
+    # Opt-in inbound-message ephemeral live desktop screenshot attachment (0 secondary VLM, RAM-only).
+    "reply_auto_capture_enabled": False,
+    "reply_auto_capture_cooldown_seconds": 60,
 }
-LIMITS = {"journal_material_max_chars": (200, 1600)}
+LIMITS = {
+    "journal_material_max_chars": (200, 1600),
+    "background_poll_interval_seconds": (30, 600),
+    "reply_auto_capture_cooldown_seconds": (0, 600),
+}
 INTERPRETATION_FIELDS = ("interpretation_enabled", "journal_material_enabled")
-INTEGER_FIELDS = ("journal_material_max_chars",)
+BOOLEAN_FIELDS = (*INTERPRETATION_FIELDS, "background_presence_enabled", "reply_auto_capture_enabled")
+INTEGER_FIELDS = (
+    "journal_material_max_chars",
+    "background_poll_interval_seconds",
+    "reply_auto_capture_cooldown_seconds",
+)
 
 
 def target_for(context):
@@ -34,7 +49,7 @@ def target_for(context):
 def validate(values):
     if type(values) is not dict or set(values) != set(DEFAULTS):
         raise ConfigurationError("screen_configuration_invalid", "provide the declared Screen settings")
-    if any(type(values[name]) is not bool for name in INTERPRETATION_FIELDS):
+    if any(type(values[name]) is not bool for name in BOOLEAN_FIELDS):
         raise ConfigurationError("screen_configuration_invalid", "Screen switches must be boolean")
     for name in INTEGER_FIELDS:
         low, high = LIMITS[name]
@@ -42,6 +57,13 @@ def validate(values):
         if type(value) is not int or not low <= value <= high:
             raise ConfigurationError("screen_configuration_invalid", f"{name} must be an integer from {low} to {high}")
     return values
+
+
+def validate_snapshot(values):
+    """Validate a saved or partial Screen settings mapping by backfilling missing keys from DEFAULTS."""
+    if type(values) is not dict or set(values) - set(DEFAULTS):
+        raise ConfigurationError("screen_configuration_invalid", "provide the declared Screen settings")
+    return validate({**DEFAULTS, **values})
 
 
 def configuration_fields():
@@ -78,8 +100,11 @@ class ScreenSettings:
     def read(self, context, at):
         snapshot = require(self.configuration.read(context.actor, target=target_for(context),
                                                    group_id=GROUP, observed_at=at))
-        return validate({key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()})
+        return validate_snapshot({key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()})
 
 
-__all__ = ["DEFAULTS", "GROUP", "LIMITS", "OWNER", "ScreenConfigurationOwner", "ScreenSettings",
-           "configuration_fields", "target_for", "validate"]
+__all__ = [
+    "BOOLEAN_FIELDS", "DEFAULTS", "GROUP", "INTEGER_FIELDS", "INTERPRETATION_FIELDS",
+    "LIMITS", "OWNER", "ScreenConfigurationOwner", "ScreenSettings",
+    "configuration_fields", "target_for", "validate", "validate_snapshot",
+]

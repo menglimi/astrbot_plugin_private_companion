@@ -301,6 +301,58 @@ def _reference_date(session):
     return at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
 
 
+def resolve_identity_reference_call(session, action, arguments):
+    """Turn a new role portrait into a reference-backed call before admission.
+
+    Source edits retain their source; only new pictures and role-reference edits
+    receive the registered base identity. The normal edit lease still authorizes
+    and reads the bytes at dispatch time.
+    """
+    if action not in {"image.generate", "image.edit"} or not isinstance(arguments, dict):
+        return action, arguments
+    if arguments.get("use_identity_reference") is False:
+        if "identity" in (arguments.get("reference_roles") or ()):
+            raise TaskError("image_identity_reference_conflict", "identity opt-out cannot select an identity reference")
+        return action, arguments
+    if arguments.get("artifact_id"):
+        return action, arguments
+    from companion_v2.conversation.media.output_settings import resolve_image_subject_intent
+    roles = arguments.get("reference_roles") or ()
+    intent = resolve_image_subject_intent(arguments, action, reference_roles=roles)
+    if intent["subject_mode"] != "character":
+        return action, arguments
+    if action == "image.edit" and (
+            not arguments.get("reference_ids") or not roles
+            or any(role in {"edit_source", "edit_mask", "continuity"} for role in roles)):
+        return action, arguments
+    material = getattr(session, "state", {}).get("_image_reference_material") or {}
+    references = material.get("references", ()) if isinstance(material, Mapping) else ()
+    base = next((item.get("id") for item in references if isinstance(item, Mapping)
+                 and item.get("usage", {}).get("base_identity") is True
+                 and "identity" in item.get("roles", ()) and item.get("id")), None)
+    if not base:
+        return action, arguments
+    if action == "image.generate":
+        if not any(item.spec.action == "image.edit" for item in session.catalog()):
+            return action, arguments
+        return "image.edit", {**arguments, "reference_ids": [base],
+                              "reference_indices": [], "reference_roles": ["identity"]}
+    identifiers = arguments.get("reference_ids") or []
+    if base in identifiers and "identity" in roles:
+        return action, arguments
+    # Without an explicit inbound selection the number/order is ambiguous. Do
+    # not invent roles or displace a user-provided reference to fit the budget.
+    indices = arguments.get("reference_indices")
+    if not isinstance(indices, list) or len(roles) != len(indices) + len(identifiers):
+        return action, arguments
+    from .model_route_material import image_edit_reference_limit
+    limit = image_edit_reference_limit(getattr(session.application, "native_tool_port", None))
+    if len(roles) >= (limit or 8):
+        raise TaskError("image_identity_reference_limit", "no reference slot remains for the base identity; explicitly opt out or free one slot")
+    return action, {**arguments, "reference_ids": [*identifiers, base],
+                    "reference_roles": [*roles, "identity"]}
+
+
 def _identity_reference_guidance_static(reference_limit=None):
     """Static conditional identity guidance that stays invariant across turns."""
     if reference_limit == 1:
@@ -321,6 +373,9 @@ def _identity_reference_guidance_static(reference_limit=None):
     return (
         "当 companion_v2_context.image_reference_material 提供可用的 identity 身份参考时，"
         "其中标注 base_identity 的素材应作为主身份锚点。"
+        "角色新图默认实际上传这张基础人设图；宿主会将遗漏身份图的 image.generate 转成已授权的 image.edit。"
+        "若本次明确不应上传人设图（例如全新人物或用户要求不用人设图），设置 use_identity_reference=false，"
+        "并不要再手动选择 identity 素材；纯场景设置 subject_mode=scene_only。"
         "角色本人自拍、穿搭照或需要保持人物一致时，"
         "优先调用 image.edit，使用 companion_v2_context 中对应的 reference_ids，"
         "并按所选顺序填写 reference_roles，省略 artifact_id。"

@@ -191,7 +191,12 @@ class CurrentReplySendTool(SendMessageToUserTool):
     """Preserve AstrBot component building, media resolution and deduplication."""
 
     def __init__(self, original, event, state, submit):
-        description = (original.description + "\n发送成功后，最终回复不要复述已送达的正文或语音；只补充尚未发送的新内容。")
+        description = original.description
+        if state["prepared"].get("channel") == "group":
+            description += ("\n日常聊天与纯文字解释直接写在最终回复。"
+                            "需要投递媒体或单独发送进度时，可使用此工具。")
+        description += ("\n最终回复不要复述已送达的正文或语音，只补充对方还没收到的新内容。"
+                        "已经答完整时可以直接结束，避免换几个字再说一遍。")
         super().__init__(name=original.name, description=description,
                          parameters=deepcopy(original.parameters), active=original.active,
                          handler_module_path=original.handler_module_path)

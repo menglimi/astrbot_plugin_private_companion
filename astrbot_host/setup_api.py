@@ -568,31 +568,18 @@ class SetupWebAPI:
                 "settings_error": getattr(getattr(self.controller, "settings_error", None), "code", None),
                 "host": status}
 
-    @staticmethod
-    def _call_progress_sync(fn, *args, **kwargs):
-        # Retry transient Windows file-sharing errors when concurrent readers
-        # inspect setup_state.json during atomic replacement.
-        for attempt in range(6):
-            try:
-                return fn(*args, **kwargs)
-            except PermissionError:
-                if attempt == 5:
-                    raise
-                _time.sleep(0.01 * (attempt + 1))
-
     async def _test_progress(self, username: str) -> dict:
-        saved = await asyncio.to_thread(self._call_progress_sync, self.progress.read)
+        saved = await asyncio.to_thread(self.progress.read)
         receipt = saved["proactive_test"]
         if (receipt and receipt["state"] == "started"
                 and (self._test_task is None or self._test_task.done())):
             async with self._test_lock:
-                saved = await asyncio.to_thread(self._call_progress_sync, self.progress.read)
+                saved = await asyncio.to_thread(self.progress.read)
                 receipt = saved["proactive_test"]
                 if (receipt and receipt["state"] == "started"
                         and (self._test_task is None or self._test_task.done())):
                     await self._restore_test_contact_permission(username, receipt["attempt_id"])
                     saved = await asyncio.to_thread(
-                        self._call_progress_sync,
                         self.progress.finish_proactive_test,
                         outcome="unknown",
                         finished_at=datetime.now(timezone.utc).isoformat(),
@@ -2449,8 +2436,7 @@ class SetupWebAPI:
                 manager = ContactManagement(app, context)
                 current = require(manager.status(operator))
                 enabled_before = current["settings"]["enabled"]
-                self._call_progress_sync(
-                    self.progress.record_test_contact_permission,
+                self.progress.record_test_contact_permission(
                     attempt_id=attempt_id, enabled_before=enabled_before,
                 )
                 if not enabled_before:
@@ -2459,8 +2445,7 @@ class SetupWebAPI:
                         "edit_token": current["edit_token"],
                         "changes": {"enabled": True},
                     }))
-                self._call_progress_sync(
-                    self.progress.record_proactive_test_progress,
+                self.progress.record_proactive_test_progress(
                     attempt_id=attempt_id, stages=stages,
                 )
 
@@ -2501,7 +2486,6 @@ class SetupWebAPI:
             except TaskError:
                 stages.append({"stage": "trusted_candidate", "state": "failed"})
                 await asyncio.to_thread(
-                    self._call_progress_sync,
                     self.progress.record_proactive_test_progress,
                     attempt_id=attempt_id, stages=stages,
                 )
@@ -2516,7 +2500,6 @@ class SetupWebAPI:
                            {"stage": "receipt", "state": "pending"}))
             task_id = app.proactive.task_id(context, opportunity, administrator_test=True)
             await asyncio.to_thread(
-                self._call_progress_sync,
                 self.progress.record_proactive_test_progress,
                 attempt_id=attempt_id, route=route, stages=stages, task_id=task_id,
             )
@@ -2532,8 +2515,7 @@ class SetupWebAPI:
 
                 def finish_admission_failed():
                     self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome="failed",
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code=result.failure.code,
@@ -2548,8 +2530,7 @@ class SetupWebAPI:
 
                 def finish_not_started():
                     self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome="failed",
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code="setup_contact_not_started",
@@ -2562,7 +2543,7 @@ class SetupWebAPI:
             last_progress = None
             while asyncio.get_running_loop().time() < deadline:
                 def poll_step_sync():
-                    receipt = self._call_progress_sync(self.progress.read)["proactive_test"]
+                    receipt = self.progress.read()["proactive_test"]
                     if not receipt or receipt["attempt_id"] != attempt_id or receipt["state"] != "started":
                         return None, None
                     return receipt, require(app.proactive.observe(context, task.task_id))
@@ -2590,8 +2571,7 @@ class SetupWebAPI:
                         stage_state("delivery", "skipped")
                         stage_state("receipt", "skipped")
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="unknown" if generation == "uncertain" else "failed",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             error_code="setup_contact_generation_failed", report=report(),
@@ -2603,7 +2583,6 @@ class SetupWebAPI:
                                   for item in stages), delivery, observed.get("receipt_ref"))
                 if progress != last_progress:
                     await asyncio.to_thread(
-                        self._call_progress_sync,
                         self.progress.record_proactive_test_progress,
                         attempt_id=attempt_id, stages=stages, route=route,
                         task_id=task.task_id, delivery_state=delivery or "",
@@ -2616,8 +2595,7 @@ class SetupWebAPI:
 
                     def finish_delivered():
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="delivered",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             report=report(delivery, observed.get("receipt_ref") or ""),
@@ -2633,8 +2611,7 @@ class SetupWebAPI:
 
                     def finish_not_delivered():
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="failed",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             error_code="setup_contact_not_delivered", report=report(delivery or "skipped"),
@@ -2648,8 +2625,7 @@ class SetupWebAPI:
 
                     def finish_unknown():
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="unknown",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             error_code="delivery_result_unknown",
@@ -2664,8 +2640,7 @@ class SetupWebAPI:
 
             def finish_timeout():
                 self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                self._call_progress_sync(
-                    self.progress.finish_proactive_test,
+                self.progress.finish_proactive_test(
                     outcome="unknown",
                     finished_at=datetime.now(timezone.utc).isoformat(),
                     error_code="setup_contact_timeout",
@@ -2678,8 +2653,7 @@ class SetupWebAPI:
                 def finish_cancelled():
                     if app is not None and context is not None:
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome="unknown",
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code="setup_test_interrupted",
@@ -2704,8 +2678,7 @@ class SetupWebAPI:
                     for item in stages:
                         if item["state"] == "running":
                             item["state"] = "failed"
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome=outcome,
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code=code, report=report(),
@@ -2716,14 +2689,13 @@ class SetupWebAPI:
             await asyncio.to_thread(finish_exception)
 
     async def _restore_test_contact_permission(self, username: str, attempt_id: str) -> None:
-        receipt = (await asyncio.to_thread(self._call_progress_sync, self.progress.read))["proactive_test"]
+        receipt = (await asyncio.to_thread(self.progress.read))["proactive_test"]
         if (not receipt or receipt["attempt_id"] != attempt_id
                 or "contact_enabled_before" not in receipt
                 or receipt.get("contact_permission_restored")):
             return
         if receipt["contact_enabled_before"]:
             await asyncio.to_thread(
-                self._call_progress_sync,
                 self.progress.mark_test_contact_permission_restored, attempt_id=attempt_id,
             )
             return
@@ -2739,7 +2711,7 @@ class SetupWebAPI:
 
     def _restore_test_contact_permission_with_context(self, username: str, attempt_id: str,
                                                       app, context) -> None:
-        receipt = self._call_progress_sync(self.progress.read)["proactive_test"]
+        receipt = self.progress.read()["proactive_test"]
         if (not receipt or receipt["attempt_id"] != attempt_id
                 or "contact_enabled_before" not in receipt
                 or receipt.get("contact_permission_restored")):
@@ -2760,4 +2732,4 @@ class SetupWebAPI:
                 require(manager.configure(operator, data))
             else:
                 require(manager.restore_temporary_disable(operator, data))
-        self._call_progress_sync(self.progress.mark_test_contact_permission_restored, attempt_id=attempt_id)
+        self.progress.mark_test_contact_permission_restored(attempt_id=attempt_id)

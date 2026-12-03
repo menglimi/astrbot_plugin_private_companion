@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+from errno import EACCES
 from pathlib import Path
+from time import sleep
 from uuid import uuid4
 
 
@@ -38,6 +40,21 @@ def empty_state() -> dict:
             "finished_at": None, "finished_by": None}
 
 
+def _retry_progress_io(operation, *args):
+    # Windows can deny a read or replacement while another handle is closing.
+    for attempt in range(1, 6):
+        try:
+            return operation(*args)
+        except PermissionError as error:
+            winerror = getattr(error, "winerror", None)
+            if winerror not in {5, 32, 33} and not (
+                os.name == "nt" and winerror is None and error.errno == EACCES
+            ):
+                raise
+            sleep(0.01 * attempt)
+    return operation(*args)
+
+
 class SetupStateStore:
     def __init__(self, data_root):
         self.root = Path(data_root).resolve() / "setup"
@@ -45,7 +62,7 @@ class SetupStateStore:
 
     def read(self) -> dict:
         try:
-            payload = self.path.read_bytes()
+            payload = _retry_progress_io(self.path.read_bytes)
         except FileNotFoundError:
             return empty_state()
         return self._decode(payload)
@@ -157,7 +174,7 @@ class SetupStateStore:
     def reset_invalid(self) -> str | None:
         """Back up the invalid progress before replacing it with fresh progress."""
         try:
-            original = self.path.read_bytes()
+            original = _retry_progress_io(self.path.read_bytes)
         except FileNotFoundError:
             return None
         try:
@@ -171,7 +188,7 @@ class SetupStateStore:
             stream.write(original)
             stream.flush()
             os.fsync(stream.fileno())
-        if self.path.read_bytes() != original:
+        if _retry_progress_io(self.path.read_bytes) != original:
             raise OSError("setup progress changed during recovery")
         self.write(empty_state())
         return backup.name
@@ -186,7 +203,7 @@ class SetupStateStore:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
+            _retry_progress_io(os.replace, temporary, self.path)
         finally:
             try:
                 temporary.unlink(missing_ok=True)

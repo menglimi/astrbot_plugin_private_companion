@@ -114,6 +114,26 @@ class ReplyDeliveryNetTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(should_drop_native_tool_duplicate(
             event, chain(BODY, At(qq="200"))))
 
+    def test_group_final_response_skips_minor_variations_of_confirmed_tool_text(self):
+        event = DeliveryEvent()
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {"channel": "group"}})
+        for sent, repeated in (("左边那两个我看到了", "左边那两个我都看到了。"),
+                               ("这链接打不开", "这个链接打不开")):
+            remember_native_tool_message(event, chain(sent))
+            self.assertTrue(should_drop_native_tool_response(event, chain(repeated)))
+            self.assertFalse(should_drop_native_tool_response(event, chain(repeated)))
+
+    def test_group_final_response_keeps_meaningful_changes_and_private_reply(self):
+        event = DeliveryEvent()
+        for channel in ("group", "private"):
+            event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {"channel": channel}})
+            remember_native_tool_message(event, chain("左边那两个我看到了"))
+            for new_text in ("左边那三个我看到了", "左边那两个我没看到", "左边那两个我看到了吗？"):
+                self.assertFalse(should_drop_native_tool_response(event, chain(new_text)))
+            self.assertFalse(should_drop_native_tool_response(
+                event, chain("左边那两个我都看到了", At(qq="200"))))
+        self.assertFalse(should_drop_native_tool_response(event, chain("左边那两个我都看到了")))
+
     def test_voice_attachment_records_the_complete_tool_body(self):
         event = DeliveryEvent()
         event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"send_unknown": 0, "send_failed": 0})

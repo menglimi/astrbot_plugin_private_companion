@@ -316,6 +316,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._session_settings_warm_task = None
             self._qzone_life_publisher = None
             self._qzone_credential_watch = None
+            self._dsh_tasks = None
             self.config = config if config is not None else {}
             default_data_root = resolve_data_root(Path(StarTools.get_data_dir(PLUGIN_NAME)).resolve())
             data_root = prepare_storage_root(default_data_root, self.config)
@@ -551,13 +552,15 @@ class PrivateCompanionV2StagingPlugin(Star):
                     done_event, prepared, event_ref=event_ref, channel=channel,
                     reason="follow_up_captured")
                 return
-            if done_task.cancelled():
+            state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+            stalled = isinstance(state, dict) and state.get("_core_handoff_timeout") is True
+            if done_task.cancelled() and not stalled:
                 self._cleanup_captured_core_followup(
                     done_event, prepared, event_ref=event_ref, channel=channel,
                     reason="task_cancelled")
                 return
             try:
-                failed = done_task.exception() is not None
+                failed = not done_task.cancelled() and done_task.exception() is not None
             except Exception:
                 failed = False
             if failed:
@@ -565,7 +568,6 @@ class PrivateCompanionV2StagingPlugin(Star):
                     done_event, prepared, event_ref=event_ref, channel=channel,
                     reason="task_failed")
                 return
-            state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
             is_stopped = getattr(done_event, "is_stopped", None)
             if (channel == "private" and isinstance(prepared, dict) and event_ref
                     and isinstance(state, dict) and state.get("prepared") is prepared
@@ -574,10 +576,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                     and not getattr(done_event, "_has_send_oper", False)
                     and not getattr(done_event, "call_llm", False)
                     and event_will_enter_astrbot_llm(done_event)):
+                reason = "core_pipeline_stalled" if stalled else "core_pipeline_silent"
                 self._cleanup_captured_core_followup(
-                    done_event, prepared, event_ref=event_ref, channel=channel,
-                    reason="core_pipeline_silent")
-                self._record_no_reply(done_event, "core_pipeline_silent",
+                    done_event, prepared, event_ref=event_ref, channel=channel, reason=reason)
+                self._record_no_reply(done_event, reason,
                     origin_key=prepared.get("origin_key"), channel=channel,
                     event_ref=event_ref, stage="core_handoff", turn=event_ref)
                 if callable(getattr(self.staging, "authorize_core_reply", None)):
@@ -618,19 +620,26 @@ class PrivateCompanionV2StagingPlugin(Star):
                            prepared.get("event_ref"), type(error).__name__)
 
     @staticmethod
-    def _watch_core_handoff_delay(event, event_ref):
+    def _watch_core_handoff_delay(event, event_ref, *, timeout_seconds=60):
         owner = asyncio.current_task()
         if owner is None:
             return
+        admitted = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
 
-        def report():
+        def expire():
             state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-            if (not owner.done() and not event.is_stopped() and not getattr(event, "_has_send_oper", False)
-                    and isinstance(state, dict) and state.get("_core_request_seen") is not True):
-                logger.warning("[CompanionV2] 私聊已交接 60 秒，尚未进入模型请求 event_ref=%s code=core_pipeline_stalled",
-                               event_ref)
+            get_result = getattr(event, "get_result", None)
+            if (owner.done() or getattr(owner, "cancelling", lambda: 0)() or event.is_stopped()
+                    or getattr(event, "_has_send_oper", False) or getattr(event, "call_llm", False)
+                    or not isinstance(state, dict) or state is not admitted or state.get("_core_request_seen")
+                    or state.get("send_attempts") or (callable(get_result) and get_result() is not None)):
+                return
+            state["_core_handoff_timeout"] = True
+            logger.warning("[CompanionV2] 私聊交接等待超时 event_ref=%s seconds=%s code=core_pipeline_stalled",
+                           event_ref, timeout_seconds)
+            owner.cancel()
 
-        handle = asyncio.get_running_loop().call_later(60, report)
+        handle = asyncio.get_running_loop().call_later(timeout_seconds, expire)
         owner.add_done_callback(lambda _: handle.cancel())
 
     async def _guard_passthrough_core_reply(self, event, *, event_ref="", channel=""):
@@ -812,6 +821,10 @@ class PrivateCompanionV2StagingPlugin(Star):
 
         ensure_dashboard_registration(self)
         self._private_debounce_manager()
+        dsh_options = self.config.get("dsh_tasks", {})
+        if isinstance(dsh_options, dict) and dsh_options.get("enabled") is True and self._dsh_tasks is None:
+            from .astrbot_host.dsh.service import DshTasks
+            self._dsh_tasks = DshTasks(self).start()
         if self._session_settings_warm_task is None or self._session_settings_warm_task.done():
             self._session_settings_warm_task = asyncio.create_task(
                 warm_session_settings(), name="companion-v2-session-settings-warmup")
@@ -1101,6 +1114,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         else:
             logger.warning("[CompanionV2] 绑定命令未被受理")
 
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=234000)
+    async def receive_companion_dsh_command(self, event: AstrMessageEvent):
+        from .astrbot_host.dsh.commands import handle_command
+        await handle_command(self, event)
+
     def _core_reply_owner_token(self):
         token = getattr(self, "_core_reply_owner", None)
         if token is None:
@@ -1138,6 +1156,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                                "event_ref=%s code=%s 说明=%s", event_ref, reason, hint)
 
         def observe_core_send(current, text):
+            dsh = getattr(self, "_dsh_tasks", None)
+            if dsh is not None:
+                dsh.confirm_sent(event, text)
             observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
             if observer is not None:
                 observer.output(current, text, state="send_returned")
@@ -2049,8 +2070,11 @@ class PrivateCompanionV2StagingPlugin(Star):
             prepare_native_host_request(self.staging, event, req)
             return
         state["_core_request_seen"] = True
-        self._adopt_core_reply_delivery(event)
-        self._apply_private_follow_ups_to_request(event, req)
+        from .astrbot_host.dsh.provenance import is_internal
+        internal_report = is_internal(event)
+        if not internal_report:
+            self._adopt_core_reply_delivery(event)
+            self._apply_private_follow_ups_to_request(event, req)
         # Repair an unpaired tool-call batch before the provider sees it: a
         # missing tool result makes the whole request fail with a 400 and the
         # provider fallback then answers without tools at all.
@@ -2091,6 +2115,14 @@ class PrivateCompanionV2StagingPlugin(Star):
         except Exception as error:
             logger.warning("[CompanionV2] 关系权威桥接暂不可用，继续回复 error_type=%s",
                            type(error).__name__)
+        if internal_report:
+            try:
+                await inject_core_reply_perception_context(
+                    event, req, native_context=getattr(self.staging, "context", None),
+                    application=application)
+            except Exception as error:
+                logger.warning("[CompanionV2] DSH 汇报背景暂不可用 error_type=%s", type(error).__name__)
+            return
         observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
         self._observe_core_phase(prepared, "running")
         classify_functional_command(event, channel=str(prepared.get("channel") or ""), own_module=__name__)
@@ -2124,6 +2156,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                         submit=getattr(observer, "submit", None), now=self.staging.now)
             except Exception as error:
                 logger.warning("[CompanionV2] 核心回复统计暂不可用，继续回复 error_type=%s", type(error).__name__)
+        from .astrbot_host.dsh.tools import inject_tools as inject_dsh_tools
+        inject_dsh_tools(getattr(self, "_dsh_tasks", None), event, req)
         from .astrbot_host.core_reply_presentation import capture_core_reply_tool_names
         capture_core_reply_tool_names(event, req)
 
@@ -2439,8 +2473,30 @@ class PrivateCompanionV2StagingPlugin(Star):
                            type(error).__name__)
             return {}
 
+    @filter.on_agent_begin(priority=250000)
+    async def attach_companion_desktop_live_capture(self, event: AstrMessageEvent, run_context):
+        from .astrbot_host.core_reply_perception import attach_desktop_live_capture_on_agent_begin
+        from .astrbot_host.dsh.provenance import is_internal
+
+        application = getattr(getattr(self.staging, "session", None), "application", None)
+        if application is None or is_internal(event):
+            return
+        try:
+            await attach_desktop_live_capture_on_agent_begin(
+                event,
+                run_context,
+                native_context=getattr(self.staging, "context", None),
+                application=application,
+                at=self.staging.now(),
+            )
+        except Exception as error:
+            logger.warning("[CompanionV2] 入站实时桌面附屏跳过 error_type=%s", type(error).__name__)
+
     @filter.on_agent_begin(priority=-1000000)
     async def observe_companion_core_agent_begin(self, event: AstrMessageEvent, run_context):
+        from .astrbot_host.dsh.provenance import is_internal
+        if is_internal(event):
+            return
         agent_presence_begin(event)
         from .astrbot_host.core_reply_media_prompt import finalize_core_reply_media_prompt
         finalize_core_reply_media_prompt(event, run_context)
@@ -2464,6 +2520,9 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_agent_done()
     async def observe_companion_core_agent_done(self, event: AstrMessageEvent, run_context, response):
+        from .astrbot_host.dsh.provenance import is_internal
+        if is_internal(event):
+            return
         from .astrbot_host.core_reply_image_delivery import complete_generated_image_delivery
         from .astrbot_host.core_reply_tool_dispatch import active_core_runner
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
@@ -2715,6 +2774,9 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_llm_response()
     async def observe_companion_model_session(self, event: AstrMessageEvent, response):
+        from .astrbot_host.dsh.provenance import is_internal
+        if is_internal(event):
+            return
         raw_text = ""
         closing_tagged = False
         boundary_flag = None
@@ -2786,6 +2848,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         post_removed = clean_core_voice_response_text(event, response)
         if post_removed:
             logger.info("[CompanionV2] 语音解析后回复自重复清理 removed=%s", post_removed)
+        dsh = getattr(self, "_dsh_tasks", None)
+        if dsh is not None:
+            dsh.decorate_response(event, response)
         observe_native_host_response(self.staging, event, response)
         observe_core_llm_response(event, response)
         if response is not None and getattr(response, "role", None) == "assistant":
@@ -2811,6 +2876,9 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def terminate(self) -> None:
         from .astrbot_host.qq_pre_reply_reaction import cancel_all_pre_reply_reactions
 
+        if getattr(self, "_dsh_tasks", None) is not None:
+            await self._dsh_tasks.close()
+            self._dsh_tasks = None
         await cancel_all_pre_reply_reactions()
         notices = tuple(getattr(self, "_silent_core_notices", ()))
         for notice in notices:

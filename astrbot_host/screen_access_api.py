@@ -65,10 +65,16 @@ class ScreenAccessWebAPI:
                     validate_role_selection_command(command, error_code="screen_access_request_invalid")
                     selection = set_role_selection(
                         controller, operator, "companion.screen.native", session.profile.target, command, at)
+                    observer = getattr(registry, "screen_observer", None)
+                    if observer is not None:
+                        observer.invalidate(scrub=True)
                     result = {"replayed": selection.replayed,
                               "status": service.status(operator, at)}
                 else:
                     result = service.configure(operator, command, at)
+                    observer = getattr(registry, "screen_observer", None)
+                    if observer is not None:
+                        observer.invalidate(scrub=True)
                 if is_core(controller.runtime, operator.subject):
                     port = registry.api("companion.screen.native")
                     state = result if command is None else result["status"]
@@ -105,6 +111,9 @@ class ScreenAccessWebAPI:
                 if port is None or not hasattr(port, "source"):
                     raise TaskError("screen_provider_unavailable", "the native Screen provider is unavailable")
                 result = port.source.update(command["updates"], command["revision"])
+                observer = getattr(controller.native_extensions, "screen_observer", None)
+                if observer is not None:
+                    observer.invalidate(scrub=True)
                 return outcome_response(Outcome.success({"saved": True, "capture_source": result}))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

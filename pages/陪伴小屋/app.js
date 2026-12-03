@@ -2605,7 +2605,7 @@ function renderPerceptionOriginal(){
               <details class="perception-subpanel" id="perception-detail-screen" open>
                 <summary><span><strong>屏幕解读与观察契机</strong></span>${I('chevron-down')}</summary>
                 <div class="perception-subpanel-body">
-                  ${configEditors('screenConfigWorkspace',['screen'],'屏幕解读与日记素材')}
+                  ${configEditors('screenConfigWorkspace',['screen'],'屏幕解读、桌面在场、入站看屏与日记素材')}
                   <div id="perceptionContactScreenWorkspace" class="perception-scope">${consoleLoading('正在读取设备观察契机…')}</div>
                 </div>
               </details>

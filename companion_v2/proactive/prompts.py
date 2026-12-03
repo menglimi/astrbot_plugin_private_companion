@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from companion_v2.system_prompts.background_rules import (
     CONTACT_GUIDANCE, CONTACT_FORMAT, CONTACT_CONTINUITY, CONTACT_GREETING, CONTACT_NIGHT_GREETING,
-    CONTACT_EVIDENCE,
+    CONTACT_EVIDENCE, CONTACT_IMAGE_GUIDANCE as GENERATED_IMAGE_INSTRUCTION,
 )
 from companion_v2.conversation.date_context import WEEKDAYS, period_label, project_local_date
 from companion_v2.conversation.foreground import (BackgroundPromptTrigger, ContributionState, PromptMaterial,
@@ -289,15 +289,6 @@ REACTION_INSTRUCTION = (
     "这只是检索意图，不代表已选中或发送图片。"
 )
 
-GENERATED_IMAGE_INSTRUCTION = (
-    "本轮可以随消息生成一张新图。先从想说的事里找一个值得给对方看一眼的具体画面，"
-    "比如刚摆好的早餐、路边的光影或当天的搭配。有主体、动作或场景能补充正文时，优先给出 image_prompt，"
-    "无需等对方请求，也无需把分享写成邀请对方一起画。用简短画面描述写出主体、场景和风格。"
-    "生成图按角色创作来表达。纯问候或情绪用表情更贴切时可以留给表情图库，文字已足够时可以省略配图。"
-    "避免把聊天原文、账号、地址等个人信息写入绘图描述。"
-    "正文独立成立，图片生成与发送由程序处理。"
-    "一条消息只选一种附图方式。现成表情包用 reaction_intent，新图用 image_prompt。"
-)
 VOICE_INSTRUCTION = (
     "本轮出现此提示表示主动语音已启用且冷却允许。写完正文后主动判断声音能否增强陪伴语气，不需要等用户明确要求语音。"
     "轻松问候、简短关心或安慰、玩笑、撒娇、邀请和带情绪的日常分享，如果用声音更自然且不会打扰，倾向在 send JSON 中增加 voice_intent:true；"
@@ -564,7 +555,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         rhythm_instruction,
         OFFICIAL_ALERT_INSTRUCTION if official_alert else "",
         REACTION_INSTRUCTION if reactions_available else "",
-        GENERATED_IMAGE_INSTRUCTION if generated_images_available else "",
+        overrides.get("contact_image", GENERATED_IMAGE_INSTRUCTION) if generated_images_available else "",
         voice_instruction(getattr(job, "voice_policy", None),
             preferences.values["voice_action_max_chars"]) if voice_available else "",
         POKE_INSTRUCTION if poke_available else "",

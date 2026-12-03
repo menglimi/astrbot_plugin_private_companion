@@ -53,6 +53,7 @@ def build_preview():
     contact_options = _material("联系目的与来源说明", "[当前目的和来源的规则] [当轮可用能力]",
                                 "随联系目的、来源和发送能力变化")
     contact_style = _material("主动表达与篇幅", "[主动表达模板] [篇幅与风格补充]", "由主动联系设置控制")
+    contact_image = _setting("contact_image", "本轮生图可用")
     greetings = (
         _setting("contact_greeting", "日常问候机会", condition_key="daily_greeting"),
         _setting("contact_night_greeting", "夜间问候机会", condition_key="night_greeting"),
@@ -75,7 +76,7 @@ def build_preview():
         _scene("contact", "主动联系 · 单阶段", identity,
             _setting("contact_compose"), _fixed("材料归属", rules.CONTACT_EVIDENCE),
             _fixed("输出协议", rules.CONTACT_FORMAT), _setting("contact_continuity"),
-            contact_style, contact_material, contact_options, *greetings),
+            contact_style, contact_material, contact_options, contact_image, *greetings),
         _scene("contact-plan", "主动联系 · 规划", identity,
             _setting("contact_plan"), _fixed("材料归属", rules.CONTACT_EVIDENCE),
             _fixed("输出协议", rules.CONTACT_PLAN_FORMAT), _setting("contact_continuity"),
@@ -84,7 +85,7 @@ def build_preview():
             _setting("contact_write"), _fixed("材料归属", rules.CONTACT_EVIDENCE),
             _fixed("输出协议", rules.CONTACT_WRITE_FORMAT), contact_style, contact_material,
             _material("规划结果", "[本次切口、依据和需要避开的旧话题]", "规划决定发送时"),
-            contact_options, *greetings),
+            contact_options, contact_image, *greetings),
         _scene("proactive-judge", "主动联系 · 发送前自检", identity,
             _setting("proactive_judge", "开启主动发送前人格自检时", condition_key="proactive_judge"),
             _fixed("输出协议", rules.PROACTIVE_JUDGE_FORMAT, "开启主动发送前人格自检时",

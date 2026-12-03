@@ -4,14 +4,29 @@ from __future__ import annotations
 
 import logging
 
+from companion_v2.capabilities.models import CapabilityDesiredState
+from companion_v2.capabilities.repositories import CapabilityRepository
+from companion_v2.conversation.desktop_presence import (
+    presence_staleness_thresholds,
+    project_desktop_presence,
+)
 from companion_v2.conversation.device_context import project_device_context
 from companion_v2.conversation.location_context import project_location_context
 from companion_v2.conversation.phone_context import project_phone_context
 from companion_v2.conversation.screen_context import project_screen_context
 from companion_v2.execution.models import require
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.screen.configuration import (
+    GROUP as SCREEN_GROUP,
+    ScreenConfigurationOwner,
+    configuration_fields as screen_configuration_fields,
+    target_for as screen_target_for,
+    validate_snapshot as validate_screen_snapshot,
+)
+from companion_v2.screen.models import SCREEN_EXTENSION
 
 from .core_reply_health import authorized_mobile_snapshot
+from .native_extensions.screen_observer import screen_window_consented
 
 
 logger = logging.getLogger(__name__)
@@ -121,9 +136,154 @@ def screen_scene_snapshot(application, context, at):
         return None
 
 
+def _native_screen_registry(application):
+    """Find the native registry holding screen_observer even behind composite tool ports."""
+    pending = [getattr(application, "native_tool_port", None)]
+    seen = set()
+    while pending:
+        port = pending.pop()
+        if port is None or id(port) in seen:
+            continue
+        seen.add(id(port))
+        if hasattr(port, "screen_observer"):
+            return port
+        pending.extend(getattr(port, "ports", ()) or ())
+    return None
+
+
+def _screen_observer(application):
+    registry = _native_screen_registry(application)
+    observer = getattr(registry, "screen_observer", None) if registry is not None else None
+    if observer is not None:
+        return observer
+    return getattr(application, "screen_observer", None)
+
+
+def screen_observer_for(application):
+    return _screen_observer(application)
+
+
+def _authorized_screen_window_settings(application, context):
+    """Verify private-owner scope and active Screen role/consent; return Screen settings or None."""
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
+        return None
+    actor = getattr(context, "actor", None)
+    principal = getattr(actor, "principal", None)
+    subject = getattr(actor, "subject", None)
+    account_text = str(getattr(principal, "native_account_id", "") or "").strip() if principal is not None else ""
+    scope_text = str(getattr(scope, "native_scope_id", "") or "").strip()
+    if not account_text or not scope_text or scope_text == "*" or account_text != scope_text:
+        return None
+    role = getattr(getattr(context, "role_binding", None), "role", None)
+    runtime = getattr(application, "runtime", None)
+    if role is None or subject is None or runtime is None:
+        return None
+    registry = _native_screen_registry(application)
+    if registry is not None and SCREEN_EXTENSION in getattr(registry, "_blocked_extension_ids", ()):
+        return None
+    capabilities = CapabilityRepository(runtime)
+    installed = capabilities.installation(extension_id=SCREEN_EXTENSION)
+    if not installed.is_success or installed.unwrap().desired_state is not CapabilityDesiredState.ACTIVE:
+        return None
+    if not capabilities.require_role_enabled(
+        extension_id=SCREEN_EXTENSION,
+        role=role,
+        bot_id=getattr(scope, "bot_id", None),
+    ).is_success:
+        return None
+    if not screen_window_consented(runtime, subject=subject, scope=scope):
+        return None
+    snapshot = ScreenConfigurationOwner(runtime).read(
+        screen_target_for(context), screen_configuration_fields(),
+    )
+    return validate_screen_snapshot({
+        key.removeprefix(SCREEN_GROUP + "."): item.value
+        for key, item in snapshot.fields.items()
+    })
+
+
+def _desktop_presence_window_settings(application, context):
+    """Verify private-owner scope, active Screen role/consent, and background_presence_enabled."""
+    values = _authorized_screen_window_settings(application, context)
+    if values is None or values.get("background_presence_enabled") is not True:
+        return None
+    return values
+
+
+def desktop_live_capture_window_settings(application, context):
+    """Verify private-owner scope, active Screen role/consent, and reply_auto_capture_enabled."""
+    values = _authorized_screen_window_settings(application, context)
+    if values is None or values.get("reply_auto_capture_enabled") is not True:
+        return None
+    return values
+
+
+def desktop_live_capture_window_capable(application, context, at=None) -> bool:
+    """Return True when this private owner window opts into inbound live desktop screenshots.
+
+    Strictly turn-invariant: depends ONLY on private-owner scope, active
+    ``companion.screen.native`` role/consent, and window ``screen.reply_auto_capture_enabled``,
+    never inspecting live RAM presence, cooldowns, or collector availability.
+    """
+    del at
+    try:
+        return desktop_live_capture_window_settings(application, context) is not None
+    except Exception:
+        return False
+
+
+def desktop_presence_window_capable(application, context, at) -> bool:
+    """Return True when this private owner window has desktop presence enabled and consented.
+
+    Strictly turn-invariant: depends ONLY on private-owner scope, active
+    ``companion.screen.native`` role/consent, and window ``screen.background_presence_enabled``,
+    never inspecting live RAM presence samples so ``system_hash`` stays cacheable.
+    """
+    del at
+    try:
+        return _desktop_presence_window_settings(application, context) is not None
+    except Exception:
+        return False
+
+
+def desktop_presence_snapshot(application, context, at):
+    """Return projected RAM-only desktop presence for one authorized private owner window."""
+    try:
+        values = _desktop_presence_window_settings(application, context)
+        if values is None:
+            return None
+        observer = _screen_observer(application)
+        if observer is None or not callable(getattr(observer, "latest_presence", None)):
+            return None
+        sample = observer.latest_presence()
+        if sample is None:
+            return None
+        recent_getter = getattr(observer, "recent_activity", None)
+        recent_activity = recent_getter() if callable(recent_getter) else ()
+        stale_seconds, max_age_seconds = presence_staleness_thresholds(
+            values.get("background_poll_interval_seconds")
+        )
+        return project_desktop_presence(
+            sample,
+            observed_at=at,
+            recent_activity=recent_activity,
+            stale_seconds=stale_seconds,
+            max_age_seconds=max_age_seconds,
+        )
+    except Exception as error:
+        logger.warning("[CompanionV2] 核心回复电脑在场状态降级 error_type=%s", type(error).__name__)
+        return None
+
+
 __all__ = [
+    "desktop_live_capture_window_capable",
+    "desktop_live_capture_window_settings",
+    "desktop_presence_snapshot",
+    "desktop_presence_window_capable",
     "device_scene_snapshot",
     "location_scene_snapshot",
     "phone_scene_snapshot",
+    "screen_observer_for",
     "screen_scene_snapshot",
 ]
