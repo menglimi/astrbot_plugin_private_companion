@@ -65,8 +65,16 @@ def prepare_reaction_turn(semantic, context, original, turn_id):
     """Freeze eligibility before AstrBot selects its streaming mode."""
     if semantic is None or original is None:
         return False
-    semantic.reaction_preferences.prepare_native(context, turn_id, event_id=original.event_id,
-                                                 text=original.text, at=original.at)
+    try:
+        semantic.reaction_preferences.prepare_native(
+            context, turn_id, event_id=original.event_id,
+            text=original.text, at=original.at, defer_feedback=True,
+        )
+    except TypeError:
+        semantic.reaction_preferences.prepare_native(
+            context, turn_id, event_id=original.event_id,
+            text=original.text, at=original.at,
+        )
     return semantic.reaction_available(context, turn_id)
 
 

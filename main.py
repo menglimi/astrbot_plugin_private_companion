@@ -2772,6 +2772,29 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception:
                 pass
 
+    def _finalize_trailing_user_feedback(self, prepared_meta, trailing_meta):
+        """Finalize deferred style/sticker feedback post-LLM.
+
+        When ``trailing_meta.present`` is True, Main LLM's ``user_feedback``
+        (including explicit absence/null) is strictly authoritative and regex
+        fallbacks do NOT fire. When ``trailing_meta.present`` is False, the
+        deferred regex fallback runs cleanly post-LLM.
+        """
+        if not isinstance(prepared_meta, dict):
+            return
+        session = getattr(self.staging, "session", None)
+        observer = getattr(session, "core_reply_observations", None)
+        finalize = getattr(observer, "finalize_feedback", None)
+        if callable(finalize):
+            try:
+                finalize(prepared_meta, trailing_meta=trailing_meta)
+                return
+            except Exception:
+                pass
+        user_feedback = getattr(trailing_meta, "user_feedback", None)
+        if isinstance(user_feedback, dict):
+            self._apply_trailing_user_feedback(prepared_meta, user_feedback)
+
     def _apply_trailing_user_feedback(self, prepared_meta, user_feedback):
         """Route authoritative trailing ``<pc_meta>`` ``user_feedback`` to style/sticker owners."""
         if not isinstance(prepared_meta, dict) or not isinstance(user_feedback, dict):
@@ -2914,8 +2937,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                             )
                         except Exception:
                             pass
-                if trailing_meta.user_feedback is not None:
-                    self._apply_trailing_user_feedback(prepared_meta, trailing_meta.user_feedback)
+                self._finalize_trailing_user_feedback(prepared_meta, trailing_meta)
                 if trailing_meta.room_hint is not None:
                     try:
                         from .astrbot_host.external_ownership import dispatch_room_hint

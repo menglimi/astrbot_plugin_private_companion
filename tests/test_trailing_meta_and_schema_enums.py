@@ -868,6 +868,306 @@ class OnLlmResponseTrailingMetaIntegrationTests(MultiFixture, unittest.IsolatedA
         self.assertEqual(count, 2)
         self.assertEqual(plugin_hints[0]["room_hint"]["room"], "balcony")
 
+    async def _drain_observer(self):
+        while self.observer._pending:
+            await asyncio.gather(*tuple(self.observer._pending), return_exceptions=False)
+        maint = getattr(getattr(self.controller, "session", None), "core_reply_maintenance", None)
+        while maint is not None and getattr(maint, "_pending", None):
+            await asyncio.gather(*tuple(maint._pending), return_exceptions=False)
+
+    async def test_intake_never_prematurely_strikes_or_deletes_pending_style_feedback_before_pc_meta(self):
+        from companion_v2.conversation.messages import InboundConversationEvent
+        from companion_v2.foundation.refs import SourceRef, VersionRef
+        from companion_v2.sources.models import SourceRecord
+
+        event0 = self.event(identifier="pc58-intake-seed", text="你好呀")
+        prepared0 = (await self.controller.prepare_core_reply(event0)).unwrap()
+        await self._drain_observer()
+        context = prepared0["context"]
+        owner_key = digest(self.app.expression_samples.role_owner(context))
+        scope_key = digest(context.scope)
+        signal_id = "expression-run:pc58-intake:signal:0"
+        with self.app.runtime.transaction() as connection:
+            connection.execute(
+                """INSERT INTO expression_style_runs
+                   (run_id, owner_key, scope_key, sample_json, material_hash, summary, state, created_at, decided_at)
+                   VALUES ('expression-run:pc58-intake', ?, ?, '{}', 'h', '测试', 'pending', ?, NULL)""",
+                (owner_key, scope_key, stamp(self.clock.now())),
+            )
+            connection.execute(
+                """INSERT INTO expression_style_signals
+                   (signal_id, run_id, owner_key, scope_key, dimension, observation, proposal, confidence,
+                    evidence_json, state, created_at, decided_at, decided_by, decision_key, ordinal)
+                   VALUES (?, 'expression-run:pc58-intake', ?, ?, 'diction', '俏皮接话', '轻松调侃', 0.85,
+                           '[]', 'adopted', ?, ?, 'operator', 'adopted', 0)""",
+                (signal_id, owner_key, scope_key, stamp(self.clock.now()), stamp(self.clock.now())),
+            )
+
+        def _seed_pending(batch_id: str):
+            at = self.clock.now()
+            feedback.stage_injection(
+                self.app.runtime, batch_id=batch_id, owner_key=owner_key,
+                scope_key=scope_key, signal_ids=(signal_id,), at=at - timedelta(seconds=1),
+            )
+            with self.app.runtime.transaction() as connection:
+                self.app.messages.expression_style_context.confirm_delivery(
+                    connection, batch_id=batch_id, context=context, delivered_at=at,
+                )
+
+        # 1. Core-reply intake on "你闭嘴啦哈哈" and even direct "你闭嘴" MUST NOT strike or delete pending before Main LLM!
+        _seed_pending("pc58-delivered-1")
+        pend_key = feedback.pending_key(owner_key, scope_key)
+        self.clock.advance(timedelta(seconds=5))
+        banter_ev = self.event(identifier="pc58-banter-turn", text="你闭嘴啦哈哈")
+        banter_prep = (await self.controller.prepare_core_reply(banter_ev)).unwrap()
+        await self._drain_observer()
+        self.assertIsNotNone(
+            self.app.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (pend_key,)),
+            "pending feedback window must survive intake until Main LLM emits <pc_meta>",
+        )
+        self.assertEqual(feedback.usage(self.app.runtime, owner_key, scope_key), {})
+
+        # Main LLM emits <pc_meta> with no user_feedback -> STILL zero strikes!
+        banter_ev.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": banter_prep})
+        banter_raw = '好嘛好嘛～<pc_meta>{"state_delta":{"needs_maintain":false}}</pc_meta>'
+        banter_resp = NS(
+            role="assistant", is_chunk=False, tools_call_name=(),
+            completion_text=banter_raw, result_chain=MessageChain([Plain(banter_raw)]),
+        )
+        await self.plugin.observe_companion_model_session(banter_ev, banter_resp)
+        await self._drain_observer()
+        self.assertEqual(feedback.usage(self.app.runtime, owner_key, scope_key), {})
+
+        # 2. Because pending survived intake, Main LLM authoritative positive user_feedback succeeds on non-regex text!
+        self.clock.advance(timedelta(seconds=5))
+        _seed_pending("pc58-delivered-2")
+        self.clock.advance(timedelta(seconds=5))
+        pos_ev = self.event(identifier="pc58-pos-turn", text="这个氛围我很喜欢")
+        pos_prep = (await self.controller.prepare_core_reply(pos_ev)).unwrap()
+        await self._drain_observer()
+        self.assertIsNotNone(
+            self.app.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (pend_key,)),
+        )
+        pos_ev.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": pos_prep})
+        pos_raw = '谢谢夸奖呀。<pc_meta>{"user_feedback":{"target":"style","polarity":"pos"}}</pc_meta>'
+        pos_resp = NS(
+            role="assistant", is_chunk=False, tools_call_name=(),
+            completion_text=pos_raw, result_chain=MessageChain([Plain(pos_raw)]),
+        )
+        await self.plugin.observe_companion_model_session(pos_ev, pos_resp)
+        await self._drain_observer()
+        self.assertEqual(feedback.usage(self.app.runtime, owner_key, scope_key)[signal_id]["positive_count"], 1)
+
+        # 3. ConversationMessages.accept() also defers intake regex when trailing_meta_active is True.
+        self.clock.advance(timedelta(seconds=5))
+        _seed_pending("pc58-delivered-3")
+        self.clock.advance(timedelta(seconds=5))
+        src_ref = SourceRef("msg-accept-banter", "conversation.input", context.scope, VersionRef("msg-accept-banter", 1), self.clock.now())
+        src_rec = SourceRecord(src_ref, context.audience, digest("你闭嘴"), "你闭嘴")
+        self.app.messages.sources.publish(src_rec, observed_at=self.clock.now()).unwrap()
+        inbound = InboundConversationEvent(
+            event_id="ev-accept-banter", scope=context.scope, principal=context.actor.principal,
+            source=src_ref, capability="text", input_hash=src_rec.content_hash, received_at=self.clock.now(),
+        )
+        self.app.messages.accept(context, inbound, role_instruction="温和人设").unwrap()
+        self.assertIsNotNone(
+            self.app.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (pend_key,)),
+        )
+        self.assertEqual(feedback.usage(self.app.runtime, owner_key, scope_key)[signal_id]["negative_count"], 0)
+
+        # 4. When Main LLM emits NO <pc_meta>, deferred regex fallback runs cleanly post-LLM.
+        self.clock.advance(timedelta(seconds=5))
+        _seed_pending("pc58-delivered-4")
+        self.clock.advance(timedelta(seconds=5))
+        fb_ev = self.event(identifier="pc58-fallback-turn", text="这个语气怪怪的，别这样说")
+        fb_prep = (await self.controller.prepare_core_reply(fb_ev)).unwrap()
+        await self._drain_observer()
+        # Still 0 at intake!
+        self.assertEqual(feedback.usage(self.app.runtime, owner_key, scope_key)[signal_id]["negative_count"], 0)
+        fb_ev.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": fb_prep})
+        fb_resp = NS(
+            role="assistant", is_chunk=False, tools_call_name=(),
+            completion_text="好的，我换回正常语气。",
+            result_chain=MessageChain([Plain("好的，我换回正常语气。")]),
+        )
+        await self.plugin.observe_companion_model_session(fb_ev, fb_resp)
+        await self._drain_observer()
+        self.assertEqual(feedback.usage(self.app.runtime, owner_key, scope_key)[signal_id]["negative_count"], 1)
+
+    async def test_intake_never_prematurely_strikes_or_disables_reaction_preferences_before_pc_meta(self):
+        from astrbot_host.core_reply_reaction_delivery import prepare_reaction_turn
+        from companion_v2.expression.reaction_preferences import ReactionPreferences
+        from companion_v2.storage.semantic import SemanticStore
+
+        temp_dir = tempfile.TemporaryDirectory(prefix="pc58-react-defer-", ignore_cleanup_errors=True)
+        self.addCleanup(temp_dir.cleanup)
+        store_dir = Path(temp_dir.name) / "semantic"
+        store_dir.mkdir(parents=True, exist_ok=True)
+        store = SemanticStore(store_dir)
+        self.addCleanup(lambda: getattr(store, "close", lambda: None)())
+        ev0 = self.event(identifier="pc58-react-seed", text="你好")
+        prep0 = (await self.controller.prepare_core_reply(ev0)).unwrap()
+        await self._drain_observer()
+        ctx = prep0["context"]
+        owner = "owner-pc58-react"
+        service = NS(
+            store=store,
+            app=self.app,
+            check=lambda _c: None,
+            owner=lambda _c: owner,
+            reaction_available=lambda _c, _t: True,
+        )
+        prefs = ReactionPreferences(service)
+        service.reaction_preferences = prefs
+        prev_semantics = getattr(self.app, "semantics", None)
+        self.app.semantics = service
+        def _cleanup_semantics():
+            self.app.semantics = prev_semantics
+            service.app = None
+        self.addCleanup(_cleanup_semantics)
+        actor = prefs.actor(ctx)
+        with store.db() as db:
+            db.execute(
+                "INSERT INTO reaction_deliveries (owner,batch,id,actor,delivered_at) VALUES (?,?,?,?,?)",
+                (owner, "b-1", "sticker-1", actor, self.clock.now().timestamp()),
+            )
+
+        # Explicit request check still works at intake without triggering regex feedback!
+        self.clock.advance(timedelta(seconds=5))
+        req_input = NS(event_id="ev-req", text="给我发表情包", at=self.clock.now())
+        prepare_reaction_turn(service, ctx, req_input, "turn-req")
+        self.assertEqual(prefs.state(ctx, "turn-req"), (False, True))
+
+        # Intake on "别发表情包啦哈哈" (matches OPT_OUT regex!) must NOT strike or flip auto_disabled pre-LLM!
+        self.clock.advance(timedelta(seconds=5))
+        ev_banter = self.event(identifier="pc58-react-banter", text="别发表情包啦哈哈")
+        prep_banter = (await self.controller.prepare_core_reply(ev_banter)).unwrap()
+        await self._drain_observer()
+        prepare_reaction_turn(service, ctx, prep_banter["native_input"], prep_banter["turn_id"])
+        self.assertEqual(prefs.scores(ctx), {})
+        self.assertEqual(prefs.state(ctx)[0], False)
+
+        # Post-LLM with <pc_meta> (no user_feedback) keeps scores clean and auto_disabled False!
+        ev_banter.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prep_banter})
+        resp_banter = NS(
+            role="assistant", is_chunk=False, tools_call_name=(),
+            completion_text='哈哈逗你呢！<pc_meta>{"state_delta":{"needs_maintain":false}}</pc_meta>',
+            result_chain=MessageChain([Plain('哈哈逗你呢！<pc_meta>{"state_delta":{"needs_maintain":false}}</pc_meta>')]),
+        )
+        await self.plugin.observe_companion_model_session(ev_banter, resp_banter)
+        await self._drain_observer()
+        self.assertEqual(prefs.scores(ctx), {})
+        self.assertEqual(prefs.state(ctx)[0], False)
+
+        # Post-LLM WITHOUT <pc_meta> falls back to regex and records negative affinity cleanly!
+        self.clock.advance(timedelta(seconds=5))
+        ev_neg = self.event(identifier="pc58-react-neg", text="刚才那张表情包不合适")
+        prep_neg = (await self.controller.prepare_core_reply(ev_neg)).unwrap()
+        await self._drain_observer()
+        prepare_reaction_turn(service, ctx, prep_neg["native_input"], prep_neg["turn_id"])
+        # Still untouched pre-LLM!
+        self.assertEqual(prefs.scores(ctx), {})
+        ev_neg.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prep_neg})
+        resp_neg = NS(
+            role="assistant", is_chunk=False, tools_call_name=(),
+            completion_text="抱歉，下次我会选更贴切的。",
+            result_chain=MessageChain([Plain("抱歉，下次我会选更贴切的。")]),
+        )
+        await self.plugin.observe_companion_model_session(ev_neg, resp_neg)
+        await self._drain_observer()
+        self.assertEqual(prefs.scores(ctx), {"sticker-1": -1})
+
+    async def test_intake_never_marks_dialogue_stale_before_pc_meta_state_delta_false(self):
+        from companion_v2.role_work.state.configuration import GROUP as STATE_GROUP
+        from companion_v2.role_work.state.ownership import role_schedule_key
+
+        ev_init = self.event(identifier="pc58-stale-init", text="你好")
+        prep_init = (await self.controller.prepare_core_reply(ev_init)).unwrap()
+        await self._drain_observer()
+        ctx = prep_init["context"]
+        # Enable role_state, seed an initial role_state record, and let prepare_core_reply
+        # bind the exact enabled settings_json before pushing next_at far into the future.
+        from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+        from companion_v2.role_work.state.configuration import configuration_fields as state_config_fields
+        from companion_v2.role_work.state.configuration import StateConfigurationOwner
+        StateConfigurationOwner(self.app.runtime).write(
+            ConfigTarget(ctx.scope.installation_id, ConfigLayer.ROLE, ctx.role_binding.role, bot_id=ctx.scope.bot_id),
+            state_config_fields(),
+            changes={STATE_GROUP + ".enabled": True},
+            reset=(),
+            expected_revision=0,
+            observed_at=self.clock.now(),
+        )
+        from companion_v2.identity_policy.models import AuthorizationTier
+        self.app.tasks.identity.issue_grant(
+            grant_id="grant-pc58-state-maintain",
+            subject=ctx.actor.subject,
+            scope=ctx.scope,
+            capability="role.state.maintain",
+            tier=AuthorizationTier.STANDARD,
+            valid_from=self.clock.now() - timedelta(minutes=5),
+            expires_at=None,
+            expected_revision=self.app.tasks.identity.revision,
+        )
+        self.app.role_state.write(
+            ctx,
+            data=state_data(location="书房", energy=80),
+            expected_revision=0,
+            operation_key="seed-pc58-stale",
+        )
+        self.clock.advance(timedelta(seconds=5))
+        ev_bind = self.event(identifier="pc58-stale-bind", text="嗯嗯")
+        (await self.controller.prepare_core_reply(ev_bind)).unwrap()
+        await self._drain_observer()
+        far_future = stamp(self.clock.now() + timedelta(hours=4))
+        schedule_key = role_schedule_key(ctx)
+        with self.app.runtime.transaction() as connection:
+            connection.execute(
+                "UPDATE role_state_schedules SET next_at = ? WHERE context_key = ?",
+                (far_future, schedule_key),
+            )
+            connection.execute("DELETE FROM runtime_metadata WHERE key LIKE 'role.state.dialogue-stale.v1:%'")
+
+        # 1. User message hits BOTH "热搜" (STATE_CLUE_RE) and "刚起床出门" (STATE_TRANSITION_RE).
+        self.clock.advance(timedelta(seconds=10))
+        ev_hot = self.event(identifier="pc58-stale-hot", text="今天这个热搜太离谱了，小说主角刚起床出门就穿越")
+        prep_hot = (await self.controller.prepare_core_reply(ev_hot)).unwrap()
+        await self._drain_observer()
+        # Intake MUST NOT have marked dialogue stale or pulled next_at earlier!
+        self.assertIsNone(self.app.state_maintenance._read_dialogue_stale(ctx))
+        row_after_intake = self.app.runtime.read_one(
+            "SELECT next_at FROM role_state_schedules WHERE context_key = ?", (schedule_key,),
+        )
+        self.assertEqual(row_after_intake["next_at"], far_future)
+
+        # Main LLM emits authoritative state_delta.needs_maintain=False -> STILL not stale after send_returned!
+        ev_hot.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prep_hot})
+        raw_hot = '哈哈这个热搜我也刷到了！<pc_meta>{"state_delta":{"needs_maintain":false}}</pc_meta>'
+        resp_hot = NS(
+            role="assistant", is_chunk=False, tools_call_name=(),
+            completion_text=raw_hot, result_chain=MessageChain([Plain(raw_hot)]),
+        )
+        await self.plugin.observe_companion_model_session(ev_hot, resp_hot)
+        await self.observer.output(prep_hot, "哈哈这个热搜我也刷到了！", state="send_returned")
+        await self.observer.phase(prep_hot, "completed")
+        await self._drain_observer()
+        self.assertIsNone(self.app.state_maintenance._read_dialogue_stale(ctx))
+        row_after_send = self.app.runtime.read_one(
+            "SELECT next_at FROM role_state_schedules WHERE context_key = ?", (schedule_key,),
+        )
+        self.assertEqual(row_after_send["next_at"], far_future)
+
+        # 2. Without state_delta (legacy reply without <pc_meta>), post-LLM send_returned regex fallback marks stale!
+        self.clock.advance(timedelta(seconds=10))
+        ev_real = self.event(identifier="pc58-stale-fallback", text="我刚吃完早饭回来")
+        prep_real = (await self.controller.prepare_core_reply(ev_real)).unwrap()
+        await self._drain_observer()
+        self.assertIsNone(self.app.state_maintenance._read_dialogue_stale(ctx))
+        await self.observer.output(prep_real, "慢点吃呀", state="send_returned")
+        await self.observer.phase(prep_real, "completed")
+        await self._drain_observer()
+        self.assertIsNotNone(self.app.state_maintenance._read_dialogue_stale(ctx))
+
 
 if __name__ == "__main__":
     unittest.main()

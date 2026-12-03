@@ -7,6 +7,7 @@ from datetime import datetime
 
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.execution.models import TaskError, digest
+from companion_v2.expression.feedback import _PLAYFUL_BANTER
 
 
 ASSET = r"(?:表情包|表情|反应图|贴纸|梗图|斗图)"
@@ -78,15 +79,34 @@ class ReactionPreferences:
             db.execute("INSERT OR REPLACE INTO reaction_turns VALUES (?,?,?,?)",
                        (batch_id, owner, actor, int(requested)))
 
-    def prepare_native(self, context, turn_id, *, event_id, text, at, authoritative_feedback=None):
+    def prepare_native(self, context, turn_id, *, event_id, text, at,
+                       authoritative_feedback=None, defer_feedback=False):
         self.service.check(context)
         owner, actor = self.service.owner(context), self.actor(context)
-        self._observe(owner, actor, "native:" + digest([context.key, event_id]), text, at.timestamp(),
-                      authoritative_feedback=authoritative_feedback)
+        if not defer_feedback or authoritative_feedback is not None:
+            self._observe(owner, actor, "native:" + digest([context.key, event_id]), text, at.timestamp(),
+                          authoritative_feedback=authoritative_feedback)
+        opt_out_now = matches(OPT_OUT, text) and not _PLAYFUL_BANTER.search(text or "")
         requested = matches(REQUEST, text) and not matches(OPT_OUT, text)
+        turn_flag = 1 if requested else (-1 if (defer_feedback and authoritative_feedback is None and opt_out_now) else 0)
         with self.store.db() as db:
             db.execute("INSERT OR REPLACE INTO reaction_turns VALUES (?,?,?,?)",
-                       (turn_id, owner, actor, int(requested)))
+                       (turn_id, owner, actor, turn_flag))
+
+    def observe_native_feedback(self, context, *, event_id, text, at, authoritative_feedback=None):
+        """Finalize deferred per-speaker sticker feedback after the Main LLM runs.
+
+        When ``authoritative_feedback`` is supplied (e.g. from Main LLM trailing
+        ``<pc_meta>``), regex ``NEGATIVE``/``POSITIVE``/``OPT_OUT`` heuristics
+        never fire false strikes or flip ``auto_disabled``. When absent
+        (``None``), falls back to the deterministic regex observer.
+        """
+        self.service.check(context)
+        owner, actor = self.service.owner(context), self.actor(context)
+        received_at = at.timestamp() if hasattr(at, "timestamp") else float(at)
+        event_key = "native:" + digest([context.key, str(event_id or "")])
+        self._observe(owner, actor, event_key, text, received_at,
+                      authoritative_feedback=authoritative_feedback)
 
     @staticmethod
     def _authoritative_sticker_signal(authoritative_feedback):
@@ -133,11 +153,17 @@ class ReactionPreferences:
         return True
 
     def _observe(self, owner, actor, event_key, text, received_at, *, authoritative_feedback=None):
-        out, enabled = matches(OPT_OUT, text), matches(OPT_IN, text)
         is_authoritative, auth_signal = self._authoritative_sticker_signal(authoritative_feedback)
         if is_authoritative:
             signal = auth_signal
+            # When Main LLM authoritatively evaluated this turn via <pc_meta>,
+            # never flip auto_disabled via bare OPT_OUT regex unless the model
+            # itself confirmed negative sticker feedback; explicit OPT_IN
+            # remains non-destructive unless contradicted by negative feedback.
+            out = bool(auth_signal == "negative" and matches(OPT_OUT, text))
+            enabled = bool(auth_signal != "negative" and matches(OPT_IN, text))
         else:
+            out, enabled = matches(OPT_OUT, text), matches(OPT_IN, text)
             signal = "negative" if out or matches(NEGATIVE, text) else "positive" if matches(POSITIVE, text) else ""
         with self.store.db() as db:
             if not db.execute("""INSERT OR IGNORE INTO reaction_inputs
@@ -193,7 +219,8 @@ class ReactionPreferences:
                              (owner, actor)).fetchone()
             turn = db.execute("SELECT explicit_request FROM reaction_turns WHERE batch=? AND owner=? AND actor=?",
                               (batch_id, owner, actor)).fetchone() if batch_id else None
-        return bool(row and row["auto_disabled"]), bool(turn and turn["explicit_request"])
+        turn_flag = int(turn["explicit_request"]) if turn is not None else 0
+        return bool(row and row["auto_disabled"]) or (turn_flag < 0), turn_flag > 0
 
     def allowed(self, context, batch_id=None):
         disabled, requested = self.state(context, batch_id)

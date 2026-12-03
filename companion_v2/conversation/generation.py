@@ -260,6 +260,59 @@ class LocalReplyGenerator:
                            getattr(error, "reason", str(error))[:1000])
             return None
 
+    def _finalize_expression_feedback_sync(self, run, *, raw_draft_text="", trailing_meta=None):
+        """Consume deferred expression style feedback post-LLM or on suppressed turns."""
+        expression = getattr(self.messages, "expression_style_context", None)
+        if expression is None or not getattr(self.messages, "trailing_meta_active", False):
+            return
+        if trailing_meta is None and isinstance(raw_draft_text, str) and raw_draft_text:
+            from .trailing_meta import extract_trailing_meta
+            _, trailing_meta = extract_trailing_meta(raw_draft_text)
+        context = run.task.spec.context
+        batch_id = run.task.spec.request_ref
+        rows = self.messages.runtime.read_all(
+            "SELECT event_json FROM conversation_inputs WHERE batch_id = ? AND withdrawn = 0 ORDER BY position",
+            (batch_id,),
+        )
+        if not rows:
+            return
+        from datetime import datetime
+        from .messages import source_from_document
+        latest_text, latest_at = "", None
+        for row in rows:
+            try:
+                event_doc = json.loads(row["event_json"])
+                source = source_from_document(event_doc["source"])
+                record = self.messages._read_source(source, context, "text", self.messages.tasks.now())
+                received_at = datetime.fromisoformat(event_doc["received_at"])
+            except Exception:
+                continue
+            if isinstance(record.payload, str):
+                latest_text = record.payload
+                latest_at = received_at
+        if latest_at is None:
+            return
+        authoritative = (
+            {"evaluated": True, "user_feedback": trailing_meta.user_feedback}
+            if (trailing_meta is not None and trailing_meta.present)
+            else None
+        )
+        try:
+            with self.messages.runtime.transaction() as connection:
+                connection.execute("SAVEPOINT expression_feedback_post_llm")
+                try:
+                    expression.consume_feedback(
+                        connection, context=context, text=latest_text,
+                        received_at=latest_at, authoritative_feedback=authoritative,
+                    )
+                    connection.execute("RELEASE SAVEPOINT expression_feedback_post_llm")
+                except Exception as error:
+                    connection.execute("ROLLBACK TO SAVEPOINT expression_feedback_post_llm")
+                    connection.execute("RELEASE SAVEPOINT expression_feedback_post_llm")
+                    logger.warning("V2 post-LLM expression feedback failed: %s", type(error).__name__)
+        except Exception as error:
+            logger.warning("V2 post-LLM expression feedback failed: %s", type(error).__name__)
+
     def _commit_laya_silence(self, run, *, action):
         if action not in ("wait", "silent"):
             raise ValueError("only a Laya wait or silent decision can suppress a reply")
@@ -276,6 +329,7 @@ class LocalReplyGenerator:
             connection.execute("""UPDATE conversation_batches SET state = 'ready', revision = revision + 1,
                 call_id = NULL, manifest_hash = ?, part_count = 0, presentation_action = 'silent'
                 WHERE batch_id = ?""", (manifest, batch_id))
+        self._finalize_expression_feedback_sync(run, raw_draft_text="", trailing_meta=None)
         participation = getattr(self.messages.tools, "group_participation", None)
         if participation is not None:
             participation.record_no_reply(run.task.spec.context, batch_id)
@@ -751,6 +805,10 @@ class LocalReplyGenerator:
                 if completion.draft is not None:
                     if participation is not None and participation.finish_if_skipped(
                             run.task.spec.context, run.task.spec.request_ref):
+                        await asyncio.to_thread(
+                            self._finalize_expression_feedback_sync, run,
+                            raw_draft_text=getattr(completion.draft, "text", "") or "",
+                        )
                         return TaskResult("succeeded", result_ref=run.task.spec.request_ref)
                     if participation is not None:
                         participation.allow_reply(run.task.spec.context, run.task.spec.request_ref)
@@ -762,7 +820,15 @@ class LocalReplyGenerator:
                     history += (await tools.execute_async(run, completion.call_id, call),)
                     if participation is not None and participation.finish_if_skipped(
                             run.task.spec.context, run.task.spec.request_ref):
+                        await asyncio.to_thread(
+                            self._finalize_expression_feedback_sync, run,
+                            raw_draft_text="",
+                        )
                         return TaskResult("succeeded", result_ref=run.task.spec.request_ref)
+            await asyncio.to_thread(
+                self._finalize_expression_feedback_sync, run,
+                raw_draft_text=getattr(completion.draft, "text", "") or "",
+            )
             if stream_reply is not None and await stream_reply.finish(completion.call_id, completion.draft):
                 logger.info("[CompanionV2] 流式回复生成完成 batch=%s parts=%d elapsed_ms=%d",
                             run.task.spec.request_ref, len(stream_reply.parts), round((perf_counter() - started) * 1000))
