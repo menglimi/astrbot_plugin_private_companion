@@ -44,7 +44,7 @@ DSH 绑定 TASK_ID
 DSH 解绑 TASK_ID
 ```
 
-When a task ends or DSH requests approval/input, the current companion persona reports through the normal private reply chain. To act, issue an explicit short instruction such as `继续`, `同意一次`, `拒绝`, or the form answer shown in the notice. If multiple tasks or requests are bound/pending, include the exact target IDs in the original message, for example:
+When a task ends or DSH requests approval/input, the current companion persona reports through the normal private reply chain. To act, issue an explicit short instruction such as `继续`, `同意一次`, `拒绝`, or the form answer shown in the notice. To continue one of several tasks, send its unique full title followed by `继续`, or send `继续` and reply with the full title after you receive the task choices. The choice applies for five minutes from the request in the same private chat, bot account, and role with the same bindings. Each confirmed choice consumes the original request and the reply together. For same-name tasks, use `DSH TASK_ID: 继续`. Approval and question controls use the original message and the current native notice. Include the exact IDs when several approval or question requests are pending.
 
 ```text
 DSH TASK_ID NOTICE_ID: 同意一次

@@ -58,14 +58,20 @@ class BridgeStore:
         row = self.db.execute("SELECT state,result FROM receipts WHERE key=?", (key,)).fetchone()
         return {"state": row[0], "result": json.loads(row[1])} if row else None
 
-    def reserve(self, key):
-        with self.db:
-            return self.db.execute("INSERT OR IGNORE INTO receipts VALUES(?,'unknown','{}')", (key,)).rowcount == 1
+    def reserve(self, key, *, intent_key=None):
+        keys = (key, intent_key) if intent_key and intent_key != key else (key,)
+        try:
+            with self.db:
+                self.db.executemany("INSERT INTO receipts VALUES(?,'unknown','{}')",
+                                    [(receipt_key,) for receipt_key in keys])
+        except sqlite3.IntegrityError:
+            return False
+        return True
 
-    def finish(self, key, result):
+    def finish(self, key, result, *, intent_key=None):
         with self.db:
-            self.db.execute("UPDATE receipts SET state='returned', result=? WHERE key=?",
-                            (json.dumps(result, ensure_ascii=False), key))
+            self.db.execute("UPDATE receipts SET state='returned', result=? WHERE key IN (?,?)",
+                            (json.dumps(result, ensure_ascii=False), key, intent_key or key))
 
     def enqueue(self, event_id, owner, external_id, payload):
         with self.db:
