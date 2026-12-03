@@ -179,7 +179,11 @@ class DshTasks:
                            "peer_id": str(event.get_sender_id())}
                 self.store.bind(owner, session)
                 return {"ok": True, "bound": task_id}
-            session = self.select(owner, task_id)
+            resolved_continue = None
+            if operation == "continue":
+                from .task_selection import resolve_continue
+                resolved_continue = resolve_continue(self, owner, context, event.message_str, task_id)
+            session = resolved_continue[0] if resolved_continue else self.select(owner, task_id)
             self.check_binding(session, context)
             if operation == "progress":
                 from .summaries import detailed_requested, summarize_progress
@@ -219,7 +223,7 @@ class DshTasks:
                     shown = self.store.observation(owner, session["externalSessionId"], "presented:" + str(notice["noticeId"]))
                     if shown != self.notice_version(notice):
                         raise BridgeError("这个请求尚未向你完整展示或内容已变化，请先查询任务进度。")
-                text = self.control_text(str(event.message_str or ""), session, notice,
+                text = resolved_continue[1] if resolved_continue else self.control_text(str(event.message_str or ""), session, notice,
                                          require_task=len(self.store.bindings(owner)) > 1,
                                          require_notice=len(pending) > 1 and notice is not None)
                 data = json.loads(input_json) if input_json else None
@@ -235,6 +239,9 @@ class DshTasks:
                 if not self.store.reserve(key):
                     return {"ok": False, "receipt": self.store.receipt(key),
                             "message": "本条用户消息已提交过操作；结果未知时请先查询，不得再次执行。"}
+                if resolved_continue:
+                    from .task_selection import consume_clarification
+                    consume_clarification(self, resolved_continue[2])
                 if operation == "continue":
                     result = await self.client.request("session.startTurn", {
                         **identity(session), "content": "请继续先前尚未完成的任务，先检查当前状态，避免重复已经完成的操作。",
