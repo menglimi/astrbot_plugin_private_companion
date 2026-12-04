@@ -320,6 +320,53 @@ class MemoryPageSnapshotDataTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["content_base64"], base64.b64encode(content).decode("ascii"))
 
+    async def test_snapshot_respects_configured_role_timezone_across_date_boundary(self):
+        from types import SimpleNamespace
+
+        # 2026-10-28 02:30+08:00 == 2026-10-27 11:30-07:00 (America/Los_Angeles)
+        shanghai_now = datetime.fromisoformat("2026-10-28T02:30:00+08:00")
+        record = {
+            "id": "plan-west-coast",
+            "kind": "role_plan",
+            "state": "accepted",
+            "title": "上午散步",
+            "detail": "顺着公园慢慢走。",
+            "duration_minutes": 60,
+            "planning": {"slot": "daily:America/Los_Angeles:2026-10-27:settings:xyz"},
+            "schedule": {
+                "anchor": "2026-10-27T18:00:00+00:00",
+                "timezone_name": "America/Los_Angeles",
+            },
+        }
+        configuration = [{
+            "value_json": json.dumps("America/Los_Angeles"),
+            "target_json": json.dumps({
+                "installation_id": "test-installation",
+                "layer": "role",
+                "role_id": "role-west",
+            }),
+        }]
+        runtime = _FakeRuntime(
+            [{"record_json": json.dumps(record, ensure_ascii=False)}],
+            [],
+            configuration=configuration,
+        )
+        adapter = MemoryPageAPI(SimpleNamespace(runtime=runtime))
+
+        with patch("astrbot_host.memory_page_api._local_now", return_value=shanghai_now):
+            snapshot = await adapter.export_snapshot(
+                target_plugin_id="astrbot_plugin_memory_companion",
+                selected_date="2026-10-27",
+            )
+            empty_adapter = MemoryPageAPI(SimpleNamespace(runtime=None, timezone_name="America/Los_Angeles"))
+            empty_snapshot = await empty_adapter.export_snapshot(
+                target_plugin_id="astrbot_plugin_memory_companion",
+            )
+
+        self.assertEqual(snapshot["day"]["plan"]["source"], "live")
+        self.assertEqual(snapshot["day"]["current_item"]["activity"], "上午散步")
+        self.assertEqual(empty_snapshot["selected_date"], "2026-10-27")
+
 
 if __name__ == "__main__":
     unittest.main()

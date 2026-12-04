@@ -2704,16 +2704,28 @@ class ModelWebAPI:
         return Path(directory)
 
     @staticmethod
-    def _image_capture_scope(session):
+    def _image_capture_scopes(session):
         from companion_v2.execution.models import encode
-        from .native_extensions.image_native.adapter import scope_key
-        return scope_key(json.loads(encode(session.profile.target)))
+        from .native_extensions.image_native.adapter import role_scope_key, scope_key
+        encoded = json.loads(encode(session.profile.target))
+        primary = scope_key(encoded)
+        role_scope = role_scope_key(encoded)
+        if role_scope and role_scope != primary:
+            return role_scope, (primary,)
+        return primary, ()
+
+    @classmethod
+    def _image_capture_scope(cls, session):
+        scope, _ = cls._image_capture_scopes(session)
+        return scope
 
     async def image_prompt_captures(self):
         try:
             from .native_extensions.image_prompt_capture import listing
-            payload = await self._run_authorized_read(
-                lambda session, *_: listing(self._image_capture_root(), self._image_capture_scope(session)))
+            def _read(session, *_):
+                scope, legacy_scopes = self._image_capture_scopes(session)
+                return listing(self._image_capture_root(), scope, legacy_scopes=legacy_scopes)
+            payload = await self._run_authorized_read(_read)
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2728,7 +2740,8 @@ class ModelWebAPI:
             from .native_extensions.image_prompt_capture import settings
             async with self.controller._control_lock:
                 session, *_ = self._authorized()
-                result = settings(self._image_capture_root(), self._image_capture_scope(session), data["enabled"])
+                scope, legacy_scopes = self._image_capture_scopes(session)
+                result = settings(self._image_capture_root(), scope, data["enabled"], legacy_scopes=legacy_scopes)
             return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2741,7 +2754,8 @@ class ModelWebAPI:
             from .native_extensions.image_prompt_capture import clear
             async with self.controller._control_lock:
                 session, *_ = self._authorized()
-                result = clear(self._image_capture_root(), self._image_capture_scope(session))
+                scope, legacy_scopes = self._image_capture_scopes(session)
+                result = clear(self._image_capture_root(), scope, legacy_scopes=legacy_scopes)
             return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2752,8 +2766,10 @@ class ModelWebAPI:
         try:
             data = _document(await request.body(), {"id"}, limit=4096)
             from .native_extensions.image_prompt_capture import detail
-            payload = await self._run_authorized_read(
-                lambda session, *_: detail(self._image_capture_root(), self._image_capture_scope(session), data["id"]))
+            def _read(session, *_):
+                scope, legacy_scopes = self._image_capture_scopes(session)
+                return detail(self._image_capture_root(), scope, data["id"], legacy_scopes=legacy_scopes)
+            payload = await self._run_authorized_read(_read)
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))

@@ -1192,3 +1192,96 @@ test("Output page redesign: top-anchored 5-tab bar, 88px hero strip, embedded wo
   assert.match(source, /http:\/\/127\.0\.0\.1:8188/);
   assert.match(source, /http:\/\/127\.0\.0\.1:7860/);
 });
+
+test("prompt capture clear uses CompanionConfirm instead of window.confirm and guards stale roles", async () => {
+  assert.doesNotMatch(source, /\bwindow\.confirm\s*\(/, "output-page.js must not call window.confirm in sandboxed iframe");
+  let confirmCount = 0;
+  let clearCount = 0;
+  let answer = null;
+  const s = fixture(null, {
+    confirm(options) {
+      confirmCount += 1;
+      assert.equal(options.danger, true);
+      return new Promise(resolve => { answer = resolve; });
+    },
+  });
+  const baseRequest = s.root;
+  const origReq = s.page;
+  // Intercept prompt-capture endpoints via a dedicated fixture with custom request wrapper
+  const requests = [];
+  const promptWorkspace = {innerHTML: ""};
+  const listeners = new Map();
+  let scope = "role-a";
+  let clearCalled = 0;
+  let modalAnswer = null;
+  let modalOptions = null;
+  const win = {
+    CompanionConfirm(options) {
+      modalOptions = options;
+      return new Promise(resolve => { modalAnswer = resolve; });
+    },
+    CompanionProduct: {
+      scopeKey: () => scope,
+      role: () => ({role_id: scope, model_api: "model", image_material_api: "image-materials"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint, body) {
+        requests.push({method, endpoint, body});
+        if (endpoint === "model/image/prompts") {
+          return {enabled: true, retention: 40, items: clearCalled ? [] : [{id: "0123456789abcdef01234567", captured_at: "2026-11-28T01:00:00Z", backend: "online:openai", submissions: 1}]};
+        }
+        if (endpoint === "model/image/prompts/clear") {
+          clearCalled += 1;
+          return {removed: 1};
+        }
+        if (endpoint === "model/image/output") return {settings: {backend: "auto", enabled: false, endpoints: [], comfyui: {}, sd_webui: {}, operation_routes: {generate: [], edit: []}}, nai: null, revision: "r1", host_registered: false};
+        if (endpoint === "model/image/observability") return {images: {total: 0, items: []}, content: {available: false}};
+        if (endpoint === "image-materials/album") return {items: [], next_cursor: null};
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    document: {createElement: () => ({click() {}, remove() {}}), body: {appendChild() {}}},
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => sel === "#outputPromptCaptureWorkspace" ? promptWorkspace : null,
+    querySelectorAll: () => [],
+  };
+  vm.runInNewContext(source, {window: win, document: win.document, crypto: {randomUUID: () => "op"}, console, AbortController, Event, setTimeout, clearTimeout, Promise, Math, Date, JSON, Object, String, Array, Map, Set, Error}, {filename: "output-page.js"});
+  win.CompanionOutputPage.mount(root);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.match(promptWorkspace.innerHTML, /清空当前角色记录/);
+
+  // 1) Cancelling modal must not clear.
+  listeners.get("click")({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "capture-clear"}})}});
+  assert.equal(modalOptions.danger, true);
+  modalAnswer(false);
+  await new Promise(r => setImmediate(r));
+  assert.equal(clearCalled, 0);
+
+  // 2) Switching role while modal is open must not clear.
+  listeners.get("click")({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "capture-clear"}})}});
+  scope = "role-b";
+  modalAnswer(true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(clearCalled, 0);
+
+  // 3) Confirming on the active role clears via POST model/image/prompts/clear.
+  scope = "role-a";
+  win.CompanionOutputPage.mount(root);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  listeners.get("click")({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "capture-clear"}})}});
+  modalAnswer(true);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(clearCalled, 1);
+  assert.ok(requests.some(r => r.method === "POST" && r.endpoint === "model/image/prompts/clear"));
+  win.CompanionOutputPage.unmount();
+  s.page.unmount();
+});
