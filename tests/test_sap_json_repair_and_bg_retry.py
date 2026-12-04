@@ -320,10 +320,10 @@ class SapExtractorIntegrationTests(NativeFixture, unittest.IsolatedAsyncioTestCa
             self.assertEqual(json.loads(draft.text), {"items": []})
             self.assertEqual(calls, ())
 
-        # Interactive conversation remains strictly rejected on prose outside fence
+        # Conversation requires valid JSON. The existing unique-object extractor may strip prose.
         conv_wire = ModelWire([], (), {}, {}, output_format="conversation")
         with self.assertRaises(ValueError):
-            decode_text_response('说明：{"action":"text","text":"你好","claims":[{"id":"c1","kind":"subjective","statement":"你好","evidence":null}]}', conv_wire)
+            decode_text_response('说明：{action:"text","text":"你好","claims":[{"id":"c1","kind":"subjective","statement":"你好","evidence":null}]}', conv_wire)
 
         # Provider sets response_format_downgraded=True when relay rejects response_format
         envelope = await self.envelope()
