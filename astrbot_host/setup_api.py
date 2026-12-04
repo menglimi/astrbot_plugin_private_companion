@@ -50,6 +50,11 @@ PREFIX = "/astrbot_plugin_private_companion/setup"
 # per-field limits are larger than the small command-route body cap.
 PROFILE_BODY_LIMIT = 262144
 MODEL_PROBE_TIMEOUT_SECONDS = 15.0
+# A large native directory is read in the background. The Dashboard gets a
+# cached or local snapshot immediately instead of waiting on every window.
+TARGETS_CACHE_SECONDS = 60.0
+TARGETS_REQUEST_BUDGET_SECONDS = 4.0
+TARGETS_PARTIAL_CACHE_SECONDS = 5.0
 VISION_SETUP_TASKS = (
     "conversation.image_narration",
     "conversation.context_image_caption",
@@ -377,23 +382,31 @@ class SetupWebAPI:
         self.diagnostic_recipient = DiagnosticRecipientStore(controller.data_root)
         self._test_lock = asyncio.Lock()
         self._test_task = None
+        self._targets_cache = None
+        self._targets_cache_at = 0.0
+        self._targets_partial = None
+        self._targets_partial_at = 0.0
+        self._targets_refresh = None
+        self._targets_budget_paid = False
 
     def cancel_background_tasks(self) -> None:
-        task = self._test_task
-        if task is not None and not task.done():
-            task.cancel()
+        for task in (self._test_task, self._targets_refresh):
+            if task is not None and not task.done():
+                task.cancel()
 
     async def aclose(self) -> None:
-        task = self._test_task
-        self._test_task = None
-        if task is not None and not task.done():
+        tasks = (self._test_task, self._targets_refresh)
+        self._test_task = self._targets_refresh = None
+        for task in tasks:
+            if task is None or task.done():
+                continue
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
                 pass
             except Exception as error:
-                logger.debug("[CompanionV2] 设置测试任务停机清理异常 error_type=%s",
+                logger.debug("[CompanionV2] 设置任务停机清理异常 error_type=%s",
                              type(error).__name__)
 
     def routes(self):
@@ -702,91 +715,11 @@ class SetupWebAPI:
     async def api_targets(self):
         try:
             self._admin()
-            context = self.controller.context
-            accounts = await asyncio.to_thread(self.controller.session_topology.accounts)
-            persona_names = await available_personas(context)
-            from .multi_settings import MultiHostSettings
-
-            def read_mapping_rows():
-                try:
-                    # The runtime may already share one persona role across Bot
-                    # accounts; use the same normalized mapping in the setup picker.
-                    parsed = getattr(self.controller, "settings", None)
-                    if parsed is None or not hasattr(parsed, "personas"):
-                        parsed = MultiHostSettings.parse(self.controller.config)
-                    return [{"bot_id": item.bot_id, "persona_id": item.persona_id,
-                             "role_id": item.role_id} for item in parsed.personas]
-                except (HostControlError, ValueError):
-                    return self.controller.config.get("multi_host", {}).get("personas", [])
-
-            mapping_rows = await asyncio.to_thread(read_mapping_rows)
-            choices = []
-            for account in accounts:
-                names = [*persona_names, "[%None]"]
-                for persona_id in names:
-                    mapping = next((item for item in mapping_rows
-                                    if item.get("bot_id") == account["bot_id"] and item.get("persona_id") == persona_id), None)
-                    choices.append({"platform_id": account["platform_id"], "account_id": account["account_id"],
-                                    "bot_id": account["bot_id"], "persona_id": persona_id,
-                                    "role_id": mapping["role_id"] if mapping else derive_role_id(account["account_id"], persona_id),
-                                    "label": persona_id, "mapped": mapping is not None})
-            # When the shared host is assembled, use its normalized settings so
-            # a persona that is shared by several Bot accounts reports the same
-            # canonical role id that the role editor and runtime use.
-            inventory_settings = getattr(self.controller, "settings", None)
-            if inventory_settings is not None and not hasattr(inventory_settings, "targets"):
-                # Single-target HostSettings has no shared account inventory.
-                inventory_settings = None
-            directory = await self.controller.session_topology.inventory_report(
-                settings=inventory_settings, include_unmanaged=True)
-            targets = directory["targets"]
-            # The setup page runs before the first runtime profile exists, so
-            # page/targets cannot supply migration routes yet. The setup catalog
-            # must still describe which native roles can receive an old install.
-            from .legacy_api import PREFIX as LEGACY_PREFIX
-            from .role_paths import role_legacy_paths
-            inventory_roles = {}
-            inventory = getattr(getattr(self.controller, "web_api", None), "target_inventory", None)
-            if callable(inventory):
-                def read_inventory_roles():
-                    try:
-                        return {
-                            (target.get("target_id"), role.get("role_id")): role
-                            for target in inventory() for role in target.get("roles", [])
-                            if target.get("target_id") and role.get("role_id")
-                        }
-                    except Exception:
-                        return {}
-                inventory_roles = await asyncio.to_thread(read_inventory_roles)
-            for target in targets:
-                scope_kind = target.get("scope_kind")
-                for role in target.get("roles", []):
-                    target_id, role_id = target.get("target_id"), role.get("role_id")
-                    matched = inventory_roles.get((target_id, role_id))
-                    if matched:
-                        for key in ("role_name", "legacy_api", "legacy_group_data_api"):
-                            if not role.get(key) and matched.get(key):
-                                role[key] = matched[key]
-                        role["persona_ids"] = list(dict.fromkeys(
-                            [*(role.get("persona_ids") or []), *(matched.get("persona_ids") or [])]))
-                    if target_id and role_id:
-                        if getattr(self.controller, "_multi_host", False):
-                            paths = role_legacy_paths(target_id, role_id, scope_kind)
-                            if not role.get("legacy_api"):
-                                role["legacy_api"] = paths["legacy_api"]
-                            if not role.get("legacy_group_data_api"):
-                                role["legacy_group_data_api"] = paths["legacy_group_data_api"]
-                        elif scope_kind != "group" and not role.get("legacy_api"):
-                            # The single-target host mounts migration at the root.
-                            role["legacy_api"] = LEGACY_PREFIX
-            names = display_names(self.controller)
-            accounts = await names.targets(accounts)
-            targets = await names.targets(targets)
+            document = await self._targets_document()
+            # The scan may outlive the request; revalidate before handing the
+            # document out so a revoked operator never receives it.
             self._admin()
-            return self._response(Outcome.success({"accounts": accounts, "personas": choices,
-                                                    "targets": targets,
-                                                    "directory": {"complete": directory["complete"],
-                                                                  "issues": directory["issues"]}}))
+            return self._response(Outcome.success(document))
         except TaskError as error:
             return self._error(error.code, str(error))
         except Exception as error:
@@ -798,6 +731,159 @@ class SetupWebAPI:
             else:
                 reason += f" ({type(error).__name__})"
             return self._error("setup_targets_unavailable", reason)
+
+    async def _targets_document(self):
+        now = _time.monotonic()
+        cached = self._targets_cache
+        if cached is not None:
+            if now - self._targets_cache_at < TARGETS_CACHE_SECONDS:
+                return deepcopy(cached)
+            # Stale-while-revalidate: paint the last complete directory now and
+            # let the slow native scan finish in the background.
+            self._ensure_targets_refresh()
+            return deepcopy(cached)
+        task = self._ensure_targets_refresh()
+        if not self._targets_budget_paid:
+            # Only the first request of one refresh cycle waits; later polls
+            # read the fast local snapshot instead of paying the budget again.
+            self._targets_budget_paid = True
+            await asyncio.wait({task}, timeout=TARGETS_REQUEST_BUDGET_SECONDS)
+            if self._targets_cache is not None:
+                return deepcopy(self._targets_cache)
+        partial = self._targets_partial
+        if (partial is not None
+                and _time.monotonic() - self._targets_partial_at < TARGETS_PARTIAL_CACHE_SECONDS):
+            return deepcopy(partial)
+        document = await self._partial_targets_document()
+        self._targets_partial = deepcopy(document)
+        self._targets_partial_at = _time.monotonic()
+        return document
+
+    def _ensure_targets_refresh(self):
+        task = self._targets_refresh
+        if task is not None and not task.done():
+            return task
+        self._targets_budget_paid = False
+        task = asyncio.create_task(self._refresh_targets(), name="companion-v2-targets-refresh")
+        self._targets_refresh = task
+        return task
+
+    async def _refresh_targets(self):
+        try:
+            document = await self._collect_targets()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("[CompanionV2] 会话目录后台刷新失败 error_type=%s reason=%s",
+                           type(error).__name__, " ".join(str(error).split())[:200])
+            return
+        self._targets_cache = deepcopy(document)
+        self._targets_cache_at = _time.monotonic()
+
+    async def _collect_targets(self):
+        accounts = await asyncio.to_thread(self.controller.session_topology.accounts)
+        persona_names = await available_personas(self.controller.context)
+        mapping_rows = await asyncio.to_thread(self._mapping_rows)
+        directory = await self.controller.session_topology.inventory_report(
+            settings=self._inventory_settings(), include_unmanaged=True)
+        return await self._targets_payload(accounts, persona_names, mapping_rows, directory,
+                                           cached_only=False)
+
+    async def _partial_targets_document(self):
+        directory = await asyncio.to_thread(
+            self.controller.session_topology.local_report, settings=self._inventory_settings())
+        accounts = directory.pop("accounts")
+        persona_names = await available_personas(self.controller.context)
+        mapping_rows = await asyncio.to_thread(self._mapping_rows)
+        # Names may already be cached from an earlier directory read; never
+        # wait for OneBot while painting a local snapshot.
+        return await self._targets_payload(accounts, persona_names, mapping_rows, directory,
+                                           cached_only=True)
+
+    def _mapping_rows(self):
+        try:
+            # The runtime may already share one persona role across Bot
+            # accounts; use the same normalized mapping in the setup picker.
+            parsed = getattr(self.controller, "settings", None)
+            if parsed is None or not hasattr(parsed, "personas"):
+                from .multi_settings import MultiHostSettings
+                parsed = MultiHostSettings.parse(self.controller.config)
+            return [{"bot_id": item.bot_id, "persona_id": item.persona_id,
+                     "role_id": item.role_id} for item in parsed.personas]
+        except (HostControlError, ValueError):
+            return self.controller.config.get("multi_host", {}).get("personas", [])
+
+    def _inventory_settings(self):
+        # When the shared host is assembled, use its normalized settings so a
+        # persona that is shared by several Bot accounts reports the same
+        # canonical role id that the role editor and runtime use.
+        settings = getattr(self.controller, "settings", None)
+        if settings is not None and not hasattr(settings, "targets"):
+            # Single-target HostSettings has no shared account inventory.
+            return None
+        return settings
+
+    async def _inventory_roles(self):
+        inventory = getattr(getattr(self.controller, "web_api", None), "target_inventory", None)
+        if not callable(inventory):
+            return {}
+
+        def read():
+            try:
+                return {
+                    (target.get("target_id"), role.get("role_id")): role
+                    for target in inventory() for role in target.get("roles", [])
+                    if target.get("target_id") and role.get("role_id")
+                }
+            except Exception:
+                return {}
+
+        return await asyncio.to_thread(read)
+
+    async def _targets_payload(self, accounts, persona_names, mapping_rows, directory, *, cached_only):
+        choices = []
+        for account in accounts:
+            names = [*persona_names, "[%None]"]
+            for persona_id in names:
+                mapping = next((item for item in mapping_rows
+                                if item.get("bot_id") == account["bot_id"] and item.get("persona_id") == persona_id), None)
+                choices.append({"platform_id": account["platform_id"], "account_id": account["account_id"],
+                                "bot_id": account["bot_id"], "persona_id": persona_id,
+                                "role_id": mapping["role_id"] if mapping else derive_role_id(account["account_id"], persona_id),
+                                "label": persona_id, "mapped": mapping is not None})
+        targets = directory["targets"]
+        # The setup page runs before the first runtime profile exists, so
+        # page/targets cannot supply migration routes yet. The setup catalog
+        # must still describe which native roles can receive an old install.
+        from .legacy_api import PREFIX as LEGACY_PREFIX
+        from .role_paths import role_legacy_paths
+        inventory_roles = await self._inventory_roles()
+        for target in targets:
+            scope_kind = target.get("scope_kind")
+            for role in target.get("roles", []):
+                target_id, role_id = target.get("target_id"), role.get("role_id")
+                matched = inventory_roles.get((target_id, role_id))
+                if matched:
+                    for key in ("role_name", "legacy_api", "legacy_group_data_api"):
+                        if not role.get(key) and matched.get(key):
+                            role[key] = matched[key]
+                    role["persona_ids"] = list(dict.fromkeys(
+                        [*(role.get("persona_ids") or []), *(matched.get("persona_ids") or [])]))
+                if target_id and role_id:
+                    if getattr(self.controller, "_multi_host", False):
+                        paths = role_legacy_paths(target_id, role_id, scope_kind)
+                        if not role.get("legacy_api"):
+                            role["legacy_api"] = paths["legacy_api"]
+                        if not role.get("legacy_group_data_api"):
+                            role["legacy_group_data_api"] = paths["legacy_group_data_api"]
+                    elif scope_kind != "group" and not role.get("legacy_api"):
+                        # The single-target host mounts migration at the root.
+                        role["legacy_api"] = LEGACY_PREFIX
+        names = display_names(self.controller)
+        accounts = await names.targets(accounts, cached_only=cached_only)
+        targets = await names.targets(targets, cached_only=cached_only)
+        return {"accounts": accounts, "personas": choices, "targets": targets,
+                "directory": {"complete": directory["complete"], "issues": directory["issues"]}}
 
     async def confirm_binding(self):
         try:

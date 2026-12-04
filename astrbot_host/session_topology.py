@@ -24,7 +24,7 @@ from companion_v2.adapters.astrbot.native import (
 )
 from companion_v2.execution.models import TaskError, digest
 from .identity_derivation import derive_bot_id, derive_role_id, role_display_name
-from .native import SESSION_SETTINGS_LOOKUP_BUDGET_SECONDS, load_session_settings
+from .native import SESSION_SETTINGS_LOOKUP_BUDGET_SECONDS, load_session_settings, warm_session_settings
 from .multi_settings import find_persona_mapping
 from .display_names import configured_platform_families, event_person_names, platform_label, telegram_placeholder
 
@@ -614,8 +614,13 @@ class SessionTopology:
             accounts = [row for row in accounts if (row["platform_id"], row["account_id"]) in routes]
         platforms = {row["platform_id"] for row in accounts}
         native, issues = await self._native_sessions(platforms, scope_kind=scope_kind)
+        if len(native) > 32:
+            # One bulk settings read replaces up to one database query per
+            # window when a large directory is scanned.
+            await warm_session_settings()
         telegram_instances = {row["platform_id"] for row in accounts if row.get("platform_name") == "telegram"}
         observed = {}
+        observed_only = set()
         for row in self._observed().values():
             umo = row.get("unified_msg_origin")
             route = self.route(umo)
@@ -623,8 +628,12 @@ class SessionTopology:
                 if route[0] in telegram_instances and route[1] == "private" and telegram_placeholder(row.get("display_name")):
                     row.pop("display_name")
                 observed.setdefault(umo, []).append(row)
-                native.setdefault(umo, {"unified_msg_origin": umo,
-                                       "conversation_id": row.get("conversation_id")})
+                if umo not in native:
+                    # No batch row backs this window, so its saved conversation
+                    # id still needs one freshness check below.
+                    observed_only.add(umo)
+                    native[umo] = {"unified_msg_origin": umo,
+                                   "conversation_id": row.get("conversation_id")}
         mappings = ([vars(row) for row in settings.personas] if settings is not None else
                     self.controller.config.get("multi_host", {}).get("personas", []) if self.controller._multi_host else [])
         slots = asyncio.Semaphore(4)
@@ -633,7 +642,8 @@ class SessionTopology:
             async with slots:
                 try:
                     rows = await self._session_windows(umo, item, accounts, configured, mappings, observed,
-                                                       managed_only=managed_only)
+                                                       managed_only=managed_only,
+                                                       verify_conversation=umo in observed_only)
                     return rows, None
                 except TaskError as error:
                     return self._partial_windows(umo, accounts, configured, observed, route_resolver=self.route), error
@@ -670,6 +680,55 @@ class SessionTopology:
             self.controller.settings if self.controller._multi_host else None)
         await self._seed_configured_persona_snapshot(snapshot_settings, scope_kind=scope_kind)
         return {"targets": targets, "complete": complete, "issues": self._unique_issues(issues)}
+
+    def local_report(self, *, settings=None, scope_kind=None):
+        """Describe windows from the saved directory without native lookups.
+
+        The Dashboard paints this document while a large native session
+        directory is still being read in the background. Rows keep
+        ``details_available=False`` so an unread persona or switch stays
+        explicitly unknown instead of being guessed.
+        """
+        accounts, configured = self.accounts(settings), self.configured(settings)
+        if scope_kind is not None:
+            configured = [row for row in configured if row["scope_kind"] == scope_kind]
+        issues = []
+        try:
+            observed = self._observed()
+        except (OSError, ValueError, TaskError) as error:
+            observed = {}
+            issues.append(self._directory_issue(error, default_stage="session_directory"))
+        result = []
+        seen = set()
+        for row in observed.values():
+            umo = row.get("unified_msg_origin") if isinstance(row, dict) else None
+            if umo in seen:
+                continue
+            seen.add(umo)
+            route = self.route(umo)
+            if route is None or (scope_kind is not None and route[1] != scope_kind):
+                continue
+            result.extend(self._partial_windows(umo, accounts, configured, observed,
+                                                route_resolver=self.route))
+        mappings = ([vars(row) for row in settings.personas] if settings is not None else
+                    self.controller.config.get("multi_host", {}).get("personas", [])
+                    if self.controller._multi_host else [])
+        represented = {row["target_id"] for row in result}
+        for binding in configured:
+            if binding["target_id"] in represented:
+                continue
+            result.append({**binding, "session_key": "configured-" + binding["target_id"],
+                           "managed": True, "native": False,
+                           "roles": binding.get("roles") or [{"role_id": row["role_id"],
+                               "role_name": role_display_name(row["role_id"], [row["persona_id"]]),
+                               "persona_ids": [row["persona_id"]]}
+                               for row in mappings if row.get("bot_id") == binding["bot_id"]]})
+        issues.append({"code": "session_directory_timeout", "stage": "session_directory", "platform_id": "",
+                       "reason": "会话目录仍在后台读取，当前显示本地记录的窗口。"})
+        targets = sorted(result, key=lambda row: (not row["managed"], row["platform_id"],
+                                                  row["account_id"], row["session_key"]))
+        return {"accounts": accounts, "targets": targets, "complete": False,
+                "issues": self._unique_issues(issues)}
 
     @staticmethod
     def _directory_issue(error, *, platform_id="", default_stage="details"):
@@ -728,7 +787,8 @@ class SessionTopology:
                 "llm_enabled": True, "session_enabled": True, "persona_pinned": False, "roles": []})
         return result
 
-    async def _session_windows(self, umo, item, accounts, configured, mappings, observed, *, managed_only):
+    async def _session_windows(self, umo, item, accounts, configured, mappings, observed, *,
+                               managed_only, verify_conversation=False):
         manager = getattr(self.controller.context, "conversation_manager", None)
         result = []
         platform, kind, peer = self.route(umo)
@@ -751,8 +811,18 @@ class SessionTopology:
                 return result
         if not candidates:
             candidates = [{"platform_id": platform, "account_id": "", "bot_id": ""}]
-        cid = await bounded_native_lookup(manager.get_curr_conversation_id(umo), operation="conversation_id")
-        if cid != item.get("conversation_id") or cid is None and umo not in observed:
+        # The batch directory read already carries the current conversation id;
+        # asking the conversation manager again once per window would issue one
+        # extra database query for every window in the directory. Only windows
+        # restored from the local observation file still need a freshness check.
+        cid = item.get("conversation_id")
+        if verify_conversation or not cid:
+            current = await bounded_native_lookup(manager.get_curr_conversation_id(umo),
+                                                  operation="conversation_id")
+            if cid and current != cid:
+                return result
+            cid = current
+        if cid is None and umo not in observed:
             return result
         services = await bounded_native_lookup(self.services(umo), operation="session_settings")
         override = services.get("persona_id")
