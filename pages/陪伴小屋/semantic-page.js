@@ -142,10 +142,14 @@ window.CompanionSemanticPage = (() => {
      才能拿到新版本号。重读会把 state 换成服务端的值，所以本地草稿要单独留一份，
      否则用户刚填的值会被服务端旧值覆盖。 */
   const SOFT_MERGE_UNDO_MS = 6000;
+  const DEDUP_COLLAPSE_MS = 180;
+  const DEFAULT_REACTION_FILTER = "enabled";
+  const defaultCollectionFilter = (targetView = view, targetKind = kind) =>
+    (targetView === "learning" || targetKind !== "reaction") ? "all" : DEFAULT_REACTION_FILTER;
   const scheduleTimer = (fn, ms) => typeof setTimeout === "function" ? setTimeout(fn, ms) : (typeof window?.setTimeout === "function" ? window.setTimeout(fn, ms) : 0);
   const cancelTimer = id => { if (!id) return; if (typeof clearTimeout === "function") clearTimeout(id); else if (typeof window?.clearTimeout === "function") window.clearTimeout(id); };
-  let root,scope,abort,state,kind="reaction",view="all",collectionFilter="all",selectedReactionIds=new Set(),after={},loaded={},deletedIds=new Set(),sessionId="",busy=false,refreshing=false,refreshedAt="",editing=null,result=null,message="",generation=0,draft=null,conflict=false,selectedTarget=null,selectedSelection=null,selectedScopeKey="",globalSettingsOnly=false;
-  let dedupScan=null,dedupKeepOverrides={},dedupSoftKeepOverrides={},dedupIgnoredSoftPairs=new Set(),dedupSimilarOpen=false,pendingSoftMerge=null;
+  let root,scope,abort,state,kind="reaction",view="all",collectionFilter=DEFAULT_REACTION_FILTER,selectedReactionIds=new Set(),after={},loaded={},deletedIds=new Set(),sessionId="",busy=false,refreshing=false,refreshedAt="",editing=null,result=null,message="",generation=0,draft=null,conflict=false,selectedTarget=null,selectedSelection=null,selectedScopeKey="",globalSettingsOnly=false;
+  let dedupScan=null,dedupKeepOverrides={},dedupSoftKeepOverrides={},dedupIgnoredSoftPairs=new Set(),dedupSimilarOpen=false,pendingSoftMerge=null,dedupSessionCleaned=0,dedupNotice="",dedupCollapsingGroupIds=new Set(),dedupCollapseTimers=new Map();
   let drawerEl=null,drawerCloseTimer=0,drawerOpenFrame=0;
   let autoLoader=null,appendError=false,appendErrorText="";
   function destroyAutoLoader(){
@@ -284,11 +288,30 @@ window.CompanionSemanticPage = (() => {
   function editor(item) {
     return '<div class="semantic-editor-drawer is-open" aria-hidden="false">'+editorInner(item)+'</div>';
   }
-  function commitView(mainHtml) {
+  function captureDedupAnchor(){
+    const panel=root?.querySelector?.(".semantic-dedup-panel");
+    if(!panel||typeof panel.getBoundingClientRect!=="function")return null;
+    const top=panel.getBoundingClientRect()?.top;
+    return typeof top==="number"&&Number.isFinite(top)?top:null;
+  }
+  function restoreDedupAnchor(prevTop){
+    if(prevTop===null||typeof window?.scrollBy!=="function")return;
+    const panel=root?.querySelector?.(".semantic-dedup-panel");
+    if(!panel||typeof panel.getBoundingClientRect!=="function")return;
+    const nextTop=panel.getBoundingClientRect()?.top;
+    if(typeof nextTop!=="number"||!Number.isFinite(nextTop))return;
+    const delta=nextTop-prevTop;
+    if(Math.abs(delta)>1)window.scrollBy(0,delta);
+  }
+  function commitView(mainHtml, renderOpts = {}) {
+    const anchorTop=renderOpts.dedupAnchorTop!==undefined
+      ?renderOpts.dedupAnchorTop
+      :(dedupScan&&kind==="reaction"?captureDedupAnchor():null);
     if(typeof document==="undefined"||typeof root?.insertAdjacentHTML!=="function"){
       root.innerHTML=mainHtml+(editing?editor(editing):"");
       syncAutoLoader();
       window.lucide?.createIcons({nodes:root.querySelectorAll("[data-lucide]")});
+      if(anchorTop!==null)restoreDedupAnchor(anchorTop);
       return;
     }
     if(!drawerEl||drawerEl.parentNode!==root){
@@ -329,6 +352,7 @@ window.CompanionSemanticPage = (() => {
     }
     syncAutoLoader();
     window.lucide?.createIcons({nodes:root.querySelectorAll("[data-lucide]")});
+    if(anchorTop!==null)restoreDedupAnchor(anchorTop);
   }
   function pendingAnalysis(item) {
     const payload=item?.payload||{},itemKind=item?.kind||kind;
@@ -385,30 +409,73 @@ window.CompanionSemanticPage = (() => {
     const remove=String(keep.id)===String(pair.left.id)?pair.right:pair.left;
     return {pairKey,pair,keep,remove};
   }
+  function pendingRemovedIdSet(){
+    if(!pendingSoftMerge)return new Set();
+    if(Array.isArray(pendingSoftMerge.removedIds)&&pendingSoftMerge.removedIds.length){
+      return new Set(pendingSoftMerge.removedIds.map(String));
+    }
+    return pendingSoftMerge.remove?.id?new Set([String(pendingSoftMerge.remove.id)]):new Set();
+  }
+  function visibleDedupGroups(){
+    const rawGroups=Array.isArray(dedupScan?.library_duplicate_groups)?dedupScan.library_duplicate_groups:[];
+    const hiddenIds=pendingRemovedIdSet();
+    const pendingGroupId=pendingSoftMerge?.kind==="group"?String(pendingSoftMerge.groupId||""):"";
+    return rawGroups.map(group=>{
+      if(pendingGroupId&&String(group.group_id)===pendingGroupId)return null;
+      const members=[group.keep,...(group.remove||[])].filter(m=>m&&!hiddenIds.has(String(m.id)));
+      if(members.length<2)return null;
+      return resolveDedupGroup({...group,keep:members[0],remove:members.slice(1)});
+    }).filter(Boolean);
+  }
+  function visibleAwaitingDuplicates(){
+    const raw=Array.isArray(dedupScan?.awaiting_duplicates)?dedupScan.awaiting_duplicates:[];
+    const hiddenIds=pendingRemovedIdSet();
+    if(!hiddenIds.size)return raw;
+    return raw.filter(pair=>!hiddenIds.has(String(pair?.awaiting?.id))&&!hiddenIds.has(String(pair?.matched?.id)));
+  }
   function visibleSoftPairs(){
     const raw=Array.isArray(dedupScan?.similar_pairs)?dedupScan.similar_pairs:[];
-    const pendingRemoveId=pendingSoftMerge?String(pendingSoftMerge.remove.id):"";
+    const hiddenIds=pendingRemovedIdSet();
     return raw.filter(pair=>{
       if(!pair?.left?.id||!pair?.right?.id)return false;
       const key=softPairKey(pair.left.id,pair.right.id);
       if(dedupIgnoredSoftPairs.has(key))return false;
-      if(pendingRemoveId&&(String(pair.left.id)===pendingRemoveId||String(pair.right.id)===pendingRemoveId))return false;
+      if(hiddenIds.has(String(pair.left.id))||hiddenIds.has(String(pair.right.id)))return false;
       return true;
     });
   }
   function renderSoftMergeToast(){
-    if(!pendingSoftMerge||kind!=="reaction")return "";
-    const keepTitle=pendingSoftMerge.keep?.title||"主图";
-    const removeTitle=pendingSoftMerge.remove?.title||"副本";
-    const committing=Boolean(pendingSoftMerge.committing);
-    return '<div class="semantic-undo-toast" role="status" aria-live="polite">'
-      +'<div class="semantic-undo-toast-copy">'
-      +'<span class="semantic-undo-toast-tag">已合并</span>'
-      +'<span>保留《'+escape(keepTitle)+'》，移除《'+escape(removeTitle)+'》'+(committing?'（正在提交…）':'')+'</span>'
-      +'</div>'
-      +'<div class="semantic-undo-toast-actions">'
-      +'<button type="button" class="button small" data-semantic="undo-soft-merge" '+(committing?'disabled':'')+'>撤销</button>'
-      +'</div></div>';
+    if(kind!=="reaction")return "";
+    if(pendingSoftMerge){
+      const keepTitle=pendingSoftMerge.keep?.title||"主图";
+      const committing=Boolean(pendingSoftMerge.committing);
+      const isGroup=pendingSoftMerge.kind==="group";
+      const removedCount=Array.isArray(pendingSoftMerge.removedEntries)?pendingSoftMerge.removedEntries.length:1;
+      const removeTitle=pendingSoftMerge.remove?.title||pendingSoftMerge.removedEntries?.[0]?.title||"副本";
+      const tag=isGroup?"已合并 1 组":"已合并";
+      const copy=isGroup
+        ?'保留《'+escape(keepTitle)+'》，移除 '+removedCount+' 项重复素材'+(committing?'（正在提交…）':'')
+        :'保留《'+escape(keepTitle)+'》，移除《'+escape(removeTitle)+'》'+(committing?'（正在提交…）':'');
+      return '<div class="semantic-undo-toast" role="status" aria-live="polite">'
+        +'<div class="semantic-undo-toast-copy">'
+        +'<span class="semantic-undo-toast-tag">'+tag+'</span>'
+        +'<span>'+copy+'</span>'
+        +'</div>'
+        +'<div class="semantic-undo-toast-actions">'
+        +'<button type="button" class="button small" data-semantic="undo-soft-merge" '+(committing?'disabled':'')+'>撤销</button>'
+        +'</div></div>';
+    }
+    if(dedupNotice&&dedupScan){
+      return '<div class="semantic-dedup-toast" role="status" aria-live="polite">'
+        +'<div class="semantic-dedup-toast-copy">'
+        +'<span class="semantic-dedup-toast-tag">去重进度</span>'
+        +'<span>'+escape(dedupNotice)+'</span>'
+        +'</div>'
+        +'<div class="semantic-dedup-toast-actions">'
+        +'<button type="button" class="button small" data-semantic="dismiss-dedup-notice">知道了</button>'
+        +'</div></div>';
+    }
+    return "";
   }
   function dedupMetaLine(entry){
     const bits=[];
@@ -420,17 +487,33 @@ window.CompanionSemanticPage = (() => {
   }
   function renderDedupPanel(){
     if(!dedupScan||kind!=="reaction")return "";
-    const awaitingDups=Array.isArray(dedupScan.awaiting_duplicates)?dedupScan.awaiting_duplicates:[];
-    const rawGroups=Array.isArray(dedupScan.library_duplicate_groups)?dedupScan.library_duplicate_groups:[];
-    const groups=rawGroups.map(resolveDedupGroup);
+    const awaitingDups=visibleAwaitingDuplicates();
+    const groups=visibleDedupGroups();
     const totalMergeRemovals=groups.reduce((sum,g)=>sum+g.remove.length,0);
     const similarPairs=visibleSoftPairs();
+    const pendingRemovedCount=pendingRemovedIdSet().size;
+    const totalScanned=Math.max(0,Number(dedupScan.total_scanned||0)-pendingRemovedCount);
+    const effectiveCleaned=dedupSessionCleaned+pendingRemovedCount;
     const tombTotal=Number(dedupScan.tombstone_stats?.total??state?.catalog?.reaction?.tombstone_count??0);
     let html='<section class="semantic-dedup-panel" role="region" aria-label="表情库去重审查">'
-      +'<header class="semantic-dedup-head"><div><h4>表情库去重审查</h4><p>已扫描 '+Number(dedupScan.total_scanned||0)+' 项 · 待确认重复 '+awaitingDups.length+' 项 · 库内重复 '+groups.length+' 组'+(tombTotal?' · 已记住拒绝 '+tombTotal+' 条':'')+'</p></div>'
+      +'<header class="semantic-dedup-head"><div><h4>表情库去重审查</h4><p>已扫描 '+totalScanned+' 项 · 待确认重复 '+awaitingDups.length+' 项 · 库内重复 '+groups.length+' 组'+(tombTotal?' · 已记住拒绝 '+tombTotal+' 条':'')+'</p></div>'
       +'<div class="semantic-dedup-head-actions"><button type="button" class="button small" data-semantic="scan-duplicates" '+(busy?'disabled':'')+'>重新扫描</button><button type="button" class="icon-button" data-semantic="close-dedup" aria-label="关闭去重审查" title="关闭"><i data-lucide="x"></i></button></div></header>';
+    html+=renderSoftMergeToast();
     if(!awaitingDups.length&&!groups.length){
-      html+='<p class="semantic-dedup-empty">当前待确认队列和已启用表情库未发现视觉重复项。</p>';
+      if(effectiveCleaned>0){
+        html+='<div class="semantic-dedup-done" role="status">'
+          +'<div class="semantic-dedup-done-main">'
+          +'<span class="semantic-dedup-done-icon" aria-hidden="true"><i data-lucide="check-circle-2"></i></span>'
+          +'<div><strong>已全部清理完毕 · 本次共整理 '+effectiveCleaned+' 项重复素材</strong>'
+          +'<span>'+(similarPairs.length?`另有 ${similarPairs.length} 对疑似相似表情保留在下方，可按需继续处理。`:'待确认重复与库内重复均已清空。')+'</span></div>'
+          +'</div>'
+          +'<div class="semantic-dedup-done-actions">'
+          +'<button type="button" class="button small primary" data-semantic="close-dedup">完成并关闭</button>'
+          +'<button type="button" class="button small" data-semantic="scan-duplicates" '+(busy?'disabled':'')+'>重新扫描</button>'
+          +'</div></div>';
+      }else{
+        html+='<p class="semantic-dedup-empty">当前待确认队列和已启用表情库未发现视觉重复项。</p>';
+      }
     }
     if(awaitingDups.length){
       html+='<div class="semantic-dedup-block"><div class="semantic-dedup-subhead"><div><strong>待确认中与已有库重复 ('+awaitingDups.length+')</strong><span>先核对下方配对，确认后一键清理重复待确认项，不影响已有库内表情。</span></div>'
@@ -450,15 +533,16 @@ window.CompanionSemanticPage = (() => {
         +'<button type="button" class="button small primary" data-semantic="merge-all-dups" '+(busy?'disabled':'')+'>一键合并全部重复 ('+totalMergeRemovals+')</button></div>'
         +'<div class="semantic-dedup-groups">'+groups.map(group=>{
           const keep=group.keep;
-          return '<article class="semantic-dedup-group">'
+          const collapsing=dedupCollapsingGroupIds.has(String(group.group_id));
+          return '<article class="semantic-dedup-group'+(collapsing?' is-merging-out':'')+'" data-semantic-dedup-group-card="'+escape(group.group_id)+'">'
             +'<div class="semantic-dedup-group-row">'
             +'<div class="semantic-dedup-item is-keep">'+dedupThumbMarkup(keep)+'<div><span class="semantic-dedup-tag is-keep">默认保留</span><strong>'+escape(keep.title)+'</strong><small>'+escape(dedupMetaLine(keep))+'</small></div></div>'
             +'<div class="semantic-dedup-group-dups">'+group.remove.map(dup=>{
               const pct=Math.round(Number(dup.similarity||1)*100);
               return '<div class="semantic-dedup-item is-remove">'+dedupThumbMarkup(dup)+'<div><span class="semantic-dedup-tag is-remove">将合并移除 · '+pct+'%</span><strong>'+escape(dup.title)+'</strong><small>'+escape(dedupMetaLine(dup))+'</small></div>'
-                +'<button type="button" class="button small" data-semantic-dedup-keep="'+escape(dup.id)+'" data-semantic-dedup-group="'+escape(group.group_id)+'" '+(busy?'disabled':'')+'>改为保留</button></div>';
+                +'<button type="button" class="button small" data-semantic-dedup-keep="'+escape(dup.id)+'" data-semantic-dedup-group="'+escape(group.group_id)+'" '+(busy||collapsing?'disabled':'')+'>改为保留</button></div>';
             }).join("")+'</div></div>'
-            +'<div class="semantic-dedup-group-foot"><button type="button" class="button small" data-semantic-merge-group="'+escape(group.group_id)+'" '+(busy?'disabled':'')+'>合并此组 ('+group.remove.length+')</button></div>'
+            +'<div class="semantic-dedup-group-foot"><button type="button" class="button small" data-semantic-merge-group="'+escape(group.group_id)+'" '+(busy||collapsing?'disabled':'')+'>合并此组 ('+group.remove.length+')</button></div>'
             +'</article>';
         }).join("")+'</div></div>';
     }
@@ -552,7 +636,7 @@ window.CompanionSemanticPage = (() => {
       (globalSettingsOnly?'':'<button class="button" type="button" data-semantic="reindex" '+(busy||!state.selection_ready?'disabled':'')+'>重建当前索引</button>')+'</div></form>';
     return html;
   }
-  function render() {
+  function render(renderOpts = {}) {
     if(!current())return;
     root?.classList?.toggle?.("semantic-expression-view", view === "expression");
     root?.classList?.toggle?.("semantic-learning-view", view !== "expression");
@@ -570,7 +654,7 @@ window.CompanionSemanticPage = (() => {
     const currentViewFlags=visibleFlags(),currentViewProviders=visibleProviders(),currentViewNumbers=visibleNumbers();
     const kinds=visibleKinds(group);
     if(view==="learning"){
-      commitView(renderLearning(cfg,group));
+      commitView(renderLearning(cfg,group), renderOpts);
       return;
     }
     const heading=view==="expression"?"表情配图":group?"群词义与语义设置":"语义理解与学习素材";
@@ -627,16 +711,16 @@ window.CompanionSemanticPage = (() => {
       else {
       if(kind==="reaction"){
         const filterSpecs=[
-          ["all",`全部 (${reactionTotal})`,false],
-          ["awaiting_confirmation",`待人工确认 (${reactionAwaiting})`,reactionAwaiting>0],
           ["enabled",`已启用 (${reactionEnabled})`,false],
+          ["awaiting_confirmation",`待人工确认 (${reactionAwaiting})`,reactionAwaiting>0],
           ["disabled",`已停用 (${reactionManuallyDisabled})`,false],
+          ["all",`全部 (${reactionTotal})`,false],
         ];
         html+='<div class="semantic-filter-tabs" role="tablist" aria-label="表情库筛选">'+filterSpecs.map(([value,label,highlight])=>
-          '<button type="button" role="tab" class="semantic-filter-tab'+(collectionFilter===value?' is-active':'')+(highlight?' is-highlight':'')+'" aria-selected="'+(collectionFilter===value?'true':'false')+'" data-semantic-filter="'+value+'">'+escape(label)+'</button>'
+          '<button type="button" role="tab" class="semantic-filter-tab'+(collectionFilter===value?' is-active':'')+(highlight?' is-highlight':'')+'" aria-selected="'+(collectionFilter===value?'true':'false')+'" data-semantic-filter="'+value+'">'+(highlight?'<span class="semantic-filter-dot" aria-hidden="true"></span>':'')+escape(label)+'</button>'
         ).join("")+'</div>';
         html+='<div class="semantic-catalog-tools"><label class="semantic-import button"><span>导入素材</span><input id="semanticFile" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif" '+(busy?"disabled":"")+'></label>'+batchAnalyzeButton()+'<button class="button" type="button" data-semantic="scan-duplicates" '+(busy?'disabled':'')+'>扫描去重</button></div>';
-        html+=renderSoftMergeToast();
+        if(!dedupScan)html+=renderSoftMergeToast();
         html+=renderDedupPanel();
         if(collectionFilter==="awaiting_confirmation"&&(state.items||[]).length){
           const pageIds=(state.items||[]).map(item=>String(item.id));
@@ -676,7 +760,15 @@ window.CompanionSemanticPage = (() => {
           :'<button class="button small" type="button" data-semantic-open="'+escape(item.id)+'">编辑</button>';
         const similarBadge=kind==="reaction"?similarBadgeMarkup(payload, true):"";
         return '<article class="semantic-row'+(awaiting?' is-awaiting-card':'')+'" data-semantic-open="'+escape(item.id)+'"><div class="semantic-row-media">'+checkBox+media+'<span class="semantic-row-state '+stateClass+'">'+stateText+'</span></div><div class="semantic-row-body"><strong>'+escape(title)+'</strong>'+similarBadge+'<p>'+escape(detail)+'</p><small>'+escape(collectionState||source)+' · '+escape(analysis)+(item.source_valid===false?" · 来源已失效":"")+'</small></div>'+actions+'</article>';}).join("")+'</div>';
-      if(!state.items?.length)html+='<p class="memory-notice">'+(kind==="reaction"&&collectionFilter==="awaiting_confirmation"?"当前没有待人工确认的表情素材。":"当前没有素材。")+'</p>';
+      if(!state.items?.length){
+        if(kind==="reaction"&&collectionFilter==="awaiting_confirmation"){
+          html+='<p class="memory-notice">当前没有待人工确认的表情素材。</p>';
+        }else if(kind==="reaction"&&collectionFilter==="enabled"&&reactionAwaiting>0){
+          html+='<div class="semantic-empty-callout" role="status"><span>当前没有已启用的表情素材（另有 '+reactionAwaiting+' 项待人工确认）</span><button type="button" class="button small primary" data-semantic-filter="awaiting_confirmation">去查看待人工确认</button></div>';
+        }else{
+          html+='<p class="memory-notice">当前没有素材。</p>';
+        }
+      }
       if(window.CompanionAutoScroll){
         if(state.next_after||state.items?.length)html+='<div class="semantic-autoscroll" data-semantic-autoscroll></div>';
       }else if(state.next_after){
@@ -686,7 +778,7 @@ window.CompanionSemanticPage = (() => {
       html+='</div>';
     }
     if(kinds.length)html+='</section>';
-    commitView(html);
+    commitView(html, renderOpts);
   }
   function collectionSummary(summary,catalog={},circuit=null) {
     const totals=summary?.totals||{},recent=summary?.recent||[];
@@ -815,17 +907,24 @@ window.CompanionSemanticPage = (() => {
     const mode = opts.mode || "reset";
     const append = mode === "append", refresh = mode === "refresh";
     const manual = opts.manual === true, afterImport = opts.afterImport === true;
+    const silent = refresh && opts.silent === true;
+    const preserveDedupAnchor = refresh && (opts.preserveDedupAnchor === true || Boolean(dedupScan));
     if (!current() || !product.hosted() || ((append || refresh) && busy)) return;
     const ticket = ++generation;
     const previous = state;
     const oldItems = previous?.items || [];
-    const scrollTop = (append || refresh) ? rememberScroll() : null;
+    const dedupAnchorTop = preserveDedupAnchor ? captureDedupAnchor() : null;
+    const scrollTop = (append || refresh) && dedupAnchorTop === null ? rememberScroll() : null;
     if (!append && !refresh) { message = ""; refreshedAt = ""; appendError = false; appendErrorText = ""; autoLoader?.reset?.(); }
     else if (manual) { message = ""; conflict = false; appendError = false; appendErrorText = ""; }
     else if (append) { appendError = false; appendErrorText = ""; }
-    busy = true; refreshing = refresh;
-    if (!append && !refresh) state = null;
-    render();
+    if (!silent) {
+      busy = true; refreshing = refresh;
+      if (!append && !refresh) state = null;
+      render();
+    } else {
+      refreshing = true;
+    }
     try {
       const group = target()?.scope_kind === "group";
       const kinds = view === "learning" ? visibleKinds(group) : [kind];
@@ -852,10 +951,14 @@ window.CompanionSemanticPage = (() => {
         if (append) { appendError = true; appendErrorText = message; }
         return;
       }
+      const pendingHiddenIds = pendingRemovedIdSet();
       const rowsByKind = type => oldItems.filter(item => (item.kind || kind) === type);
       const nextRows = [];
       chains.forEach(chain => {
-        const cleanIncoming = chain.rows.filter(item => !deletedIds.has(String(item?.id || "")));
+        const cleanIncoming = chain.rows.filter(item => {
+          const itemId = String(item?.id || "");
+          return !deletedIds.has(itemId) && !pendingHiddenIds.has(itemId);
+        });
         const prevKind = rowsByKind(chain.type);
         if (chain.skipped) {
           nextRows.push(...prevKind);
@@ -882,6 +985,16 @@ window.CompanionSemanticPage = (() => {
       });
       const rows = dedupeRows(nextRows);
       state = {...fresh, items:rows, next_after:after[kind] || null};
+      if (dedupScan && fresh?.catalog?.reaction) {
+        const freshToken = fresh.catalog.reaction.dedup_edit_token;
+        const freshTomb = fresh.catalog.reaction.tombstone_count;
+        dedupScan = {
+          ...dedupScan,
+          ...(typeof freshToken === "string" && freshToken ? {edit_token: freshToken} : {}),
+          ...(typeof freshTomb === "number" && Number.isFinite(freshTomb)
+            ? {tombstone_stats: {...(dedupScan.tombstone_stats || {}), total: freshTomb}} : {}),
+        };
+      }
       if (anyFailed || failure) {
         const detail = failure ? localized(failure, "") : "";
         message = detail ? `部分素材读取失败：${detail}` : "部分素材读取失败，已显示其余内容。";
@@ -897,27 +1010,166 @@ window.CompanionSemanticPage = (() => {
         if (append) { appendError = true; appendErrorText = message; }
       }
     }
-    finally { if (active(ticket)) { busy = false; refreshing = false; render(); if (scrollTop !== null) restoreScroll(scrollTop); } }
+    finally {
+      if (active(ticket)) {
+        if (!silent) busy = false;
+        refreshing = false;
+        render(dedupAnchorTop !== null ? {dedupAnchorTop} : undefined);
+        if (dedupAnchorTop === null && scrollTop !== null) restoreScroll(scrollTop);
+      }
+    }
   }
   function clearPendingSoftMergeTimer(job){
     if(job?.timerId)cancelTimer(job.timerId);
     if(job)job.timerId=0;
   }
+  function clearDedupCollapseTimers(){
+    for(const timerId of dedupCollapseTimers.values())cancelTimer(timerId);
+    dedupCollapseTimers.clear();
+    dedupCollapsingGroupIds.clear();
+  }
   function restorePendingSoftMergeItem(job){
-    if(!job?.removedCatalogItem||!state)return;
-    const items=Array.isArray(state.items)?state.items.slice():[];
-    if(!items.some(item=>String(item.id)===String(job.removedCatalogItem.id))){
-      const idx=Math.max(0,Math.min(items.length,Number(job.removedCatalogIndex||0)));
-      items.splice(idx,0,job.removedCatalogItem);
-      state={...state,items};
+    if(!job||!state)return;
+    const saved=Array.isArray(job.removedCatalogItems)&&job.removedCatalogItems.length
+      ?job.removedCatalogItems
+      :(job.removedCatalogItem?[{item:job.removedCatalogItem,index:Number(job.removedCatalogIndex||0)}]:[]);
+    let nextItems=Array.isArray(state.items)?state.items.slice():[];
+    const ordered=saved.slice().sort((a,b)=>a.index-b.index);
+    for(const entry of ordered){
+      if(!entry?.item)continue;
+      if(!nextItems.some(item=>String(item.id)===String(entry.item.id))){
+        const idx=Math.max(0,Math.min(nextItems.length,Number(entry.index||0)));
+        nextItems.splice(idx,0,entry.item);
+      }
     }
+    const nextCatalog=job.prevCatalogReaction&&state.catalog
+      ?{...state.catalog,reaction:{...job.prevCatalogReaction}}
+      :state.catalog;
+    state={...state,items:nextItems,catalog:nextCatalog};
   }
   function resetDedupState(){
+    clearDedupCollapseTimers();
     dedupScan=null;
     dedupKeepOverrides={};
     dedupSoftKeepOverrides={};
     dedupIgnoredSoftPairs=new Set();
     dedupSimilarOpen=false;
+    dedupSessionCleaned=0;
+    dedupNotice="";
+  }
+  function classifyReactionStatus(id){
+    const key=String(id||"");
+    if(!key)return "unknown";
+    for(const pair of (dedupScan?.awaiting_duplicates||[])){
+      if(String(pair?.awaiting?.id)===key)return "awaiting";
+      if(String(pair?.matched?.id)===key)return pair.matched.enabled?"enabled":"awaiting";
+    }
+    for(const group of (dedupScan?.library_duplicate_groups||[])){
+      for(const member of [group.keep,...(group.remove||[])]){
+        if(String(member?.id)===key)return member.enabled===false?"disabled":"enabled";
+      }
+    }
+    for(const pair of (dedupScan?.similar_pairs||[])){
+      if(String(pair?.left?.id)===key)return pair.left.enabled===false?"disabled":"enabled";
+      if(String(pair?.right?.id)===key)return pair.right.enabled===false?"disabled":"enabled";
+    }
+    const row=(state?.items||[]).find(item=>String(item?.id)===key);
+    if(row){
+      if(isAwaitingConfirmation(row))return "awaiting";
+      return row.enabled?"enabled":"disabled";
+    }
+    return "unknown";
+  }
+  function applyOptimisticCatalogDeltas(removedIds){
+    if(!state?.catalog?.reaction||!removedIds.length)return;
+    const reaction={...state.catalog.reaction};
+    let deltaTotal=0,deltaEnabled=0,deltaAwaiting=0,deltaDisabled=0,deltaManualDisabled=0;
+    for(const id of removedIds){
+      const status=classifyReactionStatus(id);
+      deltaTotal+=1;
+      if(status==="awaiting"){deltaAwaiting+=1;deltaDisabled+=1;}
+      else if(status==="enabled"){deltaEnabled+=1;}
+      else if(status==="disabled"){deltaDisabled+=1;deltaManualDisabled+=1;}
+    }
+    if(typeof reaction.total==="number")reaction.total=Math.max(0,reaction.total-deltaTotal);
+    if(typeof reaction.enabled==="number")reaction.enabled=Math.max(0,reaction.enabled-deltaEnabled);
+    if(typeof reaction.awaiting_confirmation==="number")reaction.awaiting_confirmation=Math.max(0,reaction.awaiting_confirmation-deltaAwaiting);
+    if(typeof reaction.disabled==="number")reaction.disabled=Math.max(0,reaction.disabled-deltaDisabled);
+    if(typeof reaction.manually_disabled==="number")reaction.manually_disabled=Math.max(0,reaction.manually_disabled-deltaManualDisabled);
+    state={...state,catalog:{...state.catalog,reaction}};
+  }
+  function patchDedupScan({removedIds=[],mergedPairs=[],editToken="",tombstoneStats=null,updatedItem=null,cleanedCount=0,skipOptimisticCatalog=false}={}){
+    const normalizedRemoved=[...new Set((removedIds||[]).map(String).filter(Boolean))];
+    if(!skipOptimisticCatalog&&normalizedRemoved.length){
+      applyOptimisticCatalogDeltas(normalizedRemoved);
+    }
+    if(!dedupScan)return;
+    const removedSet=new Set(normalizedRemoved);
+    const keepRevMap=new Map();
+    for(const pair of (Array.isArray(mergedPairs)?mergedPairs:[])){
+      if(pair?.keep_id&&Number.isInteger(pair?.keep_revision)){
+        keepRevMap.set(String(pair.keep_id),pair.keep_revision);
+      }
+    }
+    const updatedId=updatedItem?.id?String(updatedItem.id):"";
+    const patchEntry=entry=>{
+      if(!entry)return entry;
+      const id=String(entry.id||"");
+      let next=entry;
+      if(keepRevMap.has(id)){
+        next={...next,revision:keepRevMap.get(id)};
+      }
+      if(updatedItem&&id===updatedId){
+        const nextTitle=updatedItem.payload?.name??updatedItem.title;
+        next={
+          ...next,
+          ...(Number.isInteger(updatedItem.revision)?{revision:updatedItem.revision}:{}),
+          ...(typeof updatedItem.enabled==="boolean"?{enabled:updatedItem.enabled}:{}),
+          ...(typeof nextTitle==="string"&&nextTitle.trim()?{title:nextTitle.trim()}:{}),
+        };
+      }
+      return next;
+    };
+    const nextAwaiting=(dedupScan.awaiting_duplicates||[])
+      .filter(pair=>{
+        const awId=String(pair?.awaiting?.id||"");
+        const mId=String(pair?.matched?.id||"");
+        if(removedSet.has(awId)||removedSet.has(mId))return false;
+        if(updatedItem&&updatedItem.enabled===true&&awId===updatedId)return false;
+        return true;
+      })
+      .map(pair=>({...pair,awaiting:patchEntry(pair.awaiting),matched:patchEntry(pair.matched)}));
+    const nextGroups=(dedupScan.library_duplicate_groups||[])
+      .map(group=>{
+        const members=[group.keep,...(group.remove||[])]
+          .filter(member=>member&&!removedSet.has(String(member.id)))
+          .map(patchEntry);
+        if(members.length<2){
+          delete dedupKeepOverrides[group.group_id];
+          return null;
+        }
+        if(dedupKeepOverrides[group.group_id]&&removedSet.has(String(dedupKeepOverrides[group.group_id]))){
+          delete dedupKeepOverrides[group.group_id];
+        }
+        return {...group,keep:members[0],remove:members.slice(1)};
+      })
+      .filter(Boolean);
+    const nextSimilar=(dedupScan.similar_pairs||[])
+      .filter(pair=>!removedSet.has(String(pair?.left?.id))&&!removedSet.has(String(pair?.right?.id)))
+      .map(pair=>({...pair,left:patchEntry(pair.left),right:patchEntry(pair.right)}));
+    const nextTotalScanned=Math.max(0,Number(dedupScan.total_scanned||0)-removedSet.size);
+    dedupScan={
+      ...dedupScan,
+      total_scanned:nextTotalScanned,
+      edit_token:editToken||dedupScan.edit_token,
+      tombstone_stats:tombstoneStats||dedupScan.tombstone_stats,
+      awaiting_duplicates:nextAwaiting,
+      library_duplicate_groups:nextGroups,
+      similar_pairs:nextSimilar,
+    };
+    if(Number(cleanedCount)>0){
+      dedupSessionCleaned+=Number(cleanedCount);
+    }
   }
   async function commitPendingSoftMerge(options={}){
     const job=pendingSoftMerge;
@@ -931,55 +1183,50 @@ window.CompanionSemanticPage = (() => {
     if(!onUnmount&&current())render();
     const promise=(async ()=>{
       try{
-        const pairPayload={
-          keep_id:job.keep.id,
-          remove_id:job.remove.id,
-          ...(Number.isInteger(job.keep.revision)?{keep_revision:job.keep.revision}:{}),
-          ...(Number.isInteger(job.remove.revision)?{remove_revision:job.remove.revision}:{}),
-        };
+        const mergePairs=Array.isArray(job.pairs)&&job.pairs.length
+          ?job.pairs
+          :[{
+            keep_id:job.keep.id,
+            remove_id:job.remove.id,
+            ...(Number.isInteger(job.keep.revision)?{keep_revision:job.keep.revision}:{}),
+            ...(Number.isInteger(job.remove.revision)?{remove_revision:job.remove.revision}:{}),
+          }];
         const data=await api("POST",{
           ...job.selection,
           action:"cleanup_reaction_duplicates",
           edit_token:job.editToken,
           mode:"merge_library",
-          merge_pairs:[pairPayload],
+          merge_pairs:mergePairs,
         });
         if(pendingSoftMerge===job)pendingSoftMerge=null;
         if(onUnmount||!active(ticket))return true;
-        const removedId=String(job.remove.id);
-        deletedIds.add(removedId);
-        selectedReactionIds.delete(removedId);
+        const removedIds=Array.isArray(data?.merged_pairs)&&data.merged_pairs.length
+          ?data.merged_pairs.map(p=>String(p.remove_id))
+          :(Array.isArray(job.removedIds)?job.removedIds:[String(job.remove.id)]);
+        const removedSet=new Set(removedIds);
+        for(const removedId of removedSet){
+          deletedIds.add(removedId);
+          selectedReactionIds.delete(removedId);
+        }
         if(state){
-          state={...state,items:(state.items||[]).filter(item=>String(item.id)!==removedId)};
+          state={...state,items:(state.items||[]).filter(item=>!removedSet.has(String(item.id)))};
         }
-        if(dedupScan){
-          const nextToken=data?.edit_token||dedupScan.edit_token;
-          const mergedMeta=Array.isArray(data?.merged_pairs)?data.merged_pairs[0]:null;
-          const nextKeepRev=Number.isInteger(mergedMeta?.keep_revision)?mergedMeta.keep_revision:job.keep.revision;
-          const patchEntry=entry=>entry&&String(entry.id)===String(job.keep.id)&&Number.isInteger(nextKeepRev)
-            ?{...entry,revision:nextKeepRev}:entry;
-          dedupScan={
-            ...dedupScan,
-            edit_token:nextToken,
-            awaiting_duplicates:(dedupScan.awaiting_duplicates||[])
-              .filter(p=>String(p?.awaiting?.id)!==removedId&&String(p?.matched?.id)!==removedId)
-              .map(p=>({...p,awaiting:patchEntry(p.awaiting),matched:patchEntry(p.matched)})),
-            library_duplicate_groups:(dedupScan.library_duplicate_groups||[])
-              .map(g=>{
-                const members=[g.keep,...(g.remove||[])].filter(m=>String(m?.id)!==removedId).map(patchEntry);
-                if(members.length<2)return null;
-                return {...g,keep:members[0],remove:members.slice(1)};
-              }).filter(Boolean),
-            similar_pairs:(dedupScan.similar_pairs||[])
-              .filter(p=>String(p?.left?.id)!==removedId&&String(p?.right?.id)!==removedId)
-              .map(p=>({...p,left:patchEntry(p.left),right:patchEntry(p.right)})),
-          };
-        }
-        message=`已合并相似表情：保留《${job.keep.title}》`;
+        const mergedCount=Number(data?.merged_count??removedSet.size);
+        patchDedupScan({
+          removedIds:[...removedSet],
+          mergedPairs:data?.merged_pairs,
+          editToken:data?.edit_token,
+          tombstoneStats:data?.tombstone_stats,
+          cleanedCount:mergedCount,
+          skipOptimisticCatalog:true,
+        });
+        message=job.kind==="group"
+          ?`已合并 ${mergedCount} 项库内重复表情：保留《${job.keep.title}》`
+          :`已合并相似表情：保留《${job.keep.title}》`;
+        dedupNotice=message;
+        render();
         if(!skipReload&&!busy){
-          await load("refresh");
-        }else{
-          render();
+          await load({mode:"refresh",silent:true,preserveDedupAnchor:true});
         }
         return true;
       }catch(error){
@@ -995,6 +1242,87 @@ window.CompanionSemanticPage = (() => {
     job.commitPromise=promise;
     return promise;
   }
+  async function stageGroupMerge(groupId){
+    if(busy||!current()||!dedupScan?.edit_token)return;
+    if(dedupCollapsingGroupIds.has(String(groupId)))return;
+    if(pendingSoftMerge){
+      const ok=await commitPendingSoftMerge({skipReload:true});
+      if(!ok||!current()||!dedupScan?.edit_token)return;
+    }
+    const rawGroup=(dedupScan.library_duplicate_groups||[]).find(g=>String(g.group_id)===String(groupId));
+    if(!rawGroup)return;
+    const resolved=resolveDedupGroup(rawGroup);
+    const pairs=resolved.remove.map(dup=>({
+      keep_id:resolved.keep.id,
+      remove_id:dup.id,
+      ...(Number.isInteger(resolved.keep.revision)?{keep_revision:resolved.keep.revision}:{}),
+      ...(Number.isInteger(dup.revision)?{remove_revision:dup.revision}:{}),
+    }));
+    if(!pairs.length)return;
+    const finalize=()=>{
+      if(!current()||!dedupScan?.edit_token)return;
+      const latestRaw=(dedupScan.library_duplicate_groups||[]).find(g=>String(g.group_id)===String(groupId));
+      if(!latestRaw)return;
+      const latestResolved=resolveDedupGroup(latestRaw);
+      const latestPairs=latestResolved.remove.map(dup=>({
+        keep_id:latestResolved.keep.id,
+        remove_id:dup.id,
+        ...(Number.isInteger(latestResolved.keep.revision)?{keep_revision:latestResolved.keep.revision}:{}),
+        ...(Number.isInteger(dup.revision)?{remove_revision:dup.revision}:{}),
+      }));
+      if(!latestPairs.length)return;
+      const removedIds=latestResolved.remove.map(dup=>String(dup.id));
+      const removedSet=new Set(removedIds);
+      const removedCatalogItems=[];
+      const prevCatalogReaction=state?.catalog?.reaction?{...state.catalog.reaction}:null;
+      if(state&&Array.isArray(state.items)){
+        state.items.forEach((item,index)=>{
+          if(removedSet.has(String(item.id)))removedCatalogItems.push({item,index});
+        });
+        if(removedCatalogItems.length){
+          state={...state,items:state.items.filter(item=>!removedSet.has(String(item.id)))};
+        }
+      }
+      applyOptimisticCatalogDeltas(removedIds);
+      const job={
+        kind:"group",
+        groupId:String(groupId),
+        keep:{...latestResolved.keep},
+        remove:{...latestResolved.remove[0]},
+        removedEntries:latestResolved.remove.map(d=>({...d})),
+        removedIds,
+        pairs:latestPairs,
+        editToken:dedupScan.edit_token,
+        selection:selection(),
+        removedCatalogItems,
+        prevCatalogReaction,
+        committing:false,
+        commitPromise:null,
+        timerId:0,
+      };
+      pendingSoftMerge=job;
+      dedupNotice="";
+      message="";
+      job.timerId=scheduleTimer(()=>{
+        if(pendingSoftMerge===job&&!job.committing)commitPendingSoftMerge();
+      },SOFT_MERGE_UNDO_MS);
+      render();
+    };
+    const cardEl=!reducedMotion()?root?.querySelector?.(`[data-semantic-dedup-group-card="${String(groupId).replace(/"/g,"")}"]`):null;
+    if(cardEl){
+      dedupCollapsingGroupIds.add(String(groupId));
+      cardEl.classList?.add?.("is-merging-out");
+      const collapseTicket=generation;
+      const timerId=scheduleTimer(()=>{
+        dedupCollapseTimers.delete(String(groupId));
+        dedupCollapsingGroupIds.delete(String(groupId));
+        if(active(collapseTicket))finalize();
+      },DEDUP_COLLAPSE_MS);
+      dedupCollapseTimers.set(String(groupId),timerId);
+      return;
+    }
+    finalize();
+  }
   async function stageSoftMerge(pairKey){
     if(busy||!current()||!dedupScan?.edit_token)return;
     if(pendingSoftMerge){
@@ -1005,29 +1333,43 @@ window.CompanionSemanticPage = (() => {
     if(!targetPair)return;
     const resolved=resolveSoftPair(targetPair);
     const removeId=String(resolved.remove.id);
-    let removedCatalogItem=null,removedCatalogIndex=-1;
+    const prevCatalogReaction=state?.catalog?.reaction?{...state.catalog.reaction}:null;
+    const removedCatalogItems=[];
     if(state&&Array.isArray(state.items)){
-      removedCatalogIndex=state.items.findIndex(item=>String(item.id)===removeId);
+      const removedCatalogIndex=state.items.findIndex(item=>String(item.id)===removeId);
       if(removedCatalogIndex>=0){
-        removedCatalogItem=state.items[removedCatalogIndex];
+        removedCatalogItems.push({item:state.items[removedCatalogIndex],index:removedCatalogIndex});
         state={...state,items:state.items.filter(item=>String(item.id)!==removeId)};
       }
     }
+    applyOptimisticCatalogDeltas([removeId]);
     dedupSimilarOpen=true;
     const job={
+      kind:"soft",
       pairKey:resolved.pairKey,
       pair:targetPair,
       keep:{...resolved.keep},
       remove:{...resolved.remove},
+      removedEntries:[{...resolved.remove}],
+      removedIds:[removeId],
+      pairs:[{
+        keep_id:resolved.keep.id,
+        remove_id:resolved.remove.id,
+        ...(Number.isInteger(resolved.keep.revision)?{keep_revision:resolved.keep.revision}:{}),
+        ...(Number.isInteger(resolved.remove.revision)?{remove_revision:resolved.remove.revision}:{}),
+      }],
       editToken:dedupScan.edit_token,
       selection:selection(),
-      removedCatalogItem,
-      removedCatalogIndex,
+      removedCatalogItems,
+      removedCatalogItem:removedCatalogItems[0]?.item||null,
+      removedCatalogIndex:removedCatalogItems[0]?.index??-1,
+      prevCatalogReaction,
       committing:false,
       commitPromise:null,
       timerId:0,
     };
     pendingSoftMerge=job;
+    dedupNotice="";
     message="";
     job.timerId=scheduleTimer(()=>{
       if(pendingSoftMerge===job&&!job.committing)commitPendingSoftMerge();
@@ -1040,8 +1382,14 @@ window.CompanionSemanticPage = (() => {
     clearPendingSoftMergeTimer(job);
     pendingSoftMerge=null;
     restorePendingSoftMergeItem(job);
-    dedupSimilarOpen=true;
-    message=`已撤销合并，已保留《${job.remove.title}》`;
+    if(job.kind==="soft"){
+      dedupSimilarOpen=true;
+      message=`已撤销合并，已保留《${job.remove.title}》`;
+    }else{
+      const count=Array.isArray(job.removedEntries)?job.removedEntries.length:1;
+      message=`已撤销本组合并，已恢复 ${count} 项重复素材`;
+    }
+    dedupNotice=message;
     render();
   }
   async function ignoreSoftPair(pairKey){
@@ -1074,6 +1422,7 @@ window.CompanionSemanticPage = (() => {
         };
       }
       message="已标记为不同，后续扫描将忽略此对";
+      dedupNotice=message;
       busy=false;render();
     }catch(error){
       if(!active(ticket))return;
@@ -1100,10 +1449,13 @@ window.CompanionSemanticPage = (() => {
       if(!active(ticket))return;
       if(action==="search"){result=data;message="";busy=false;render();return;}
       if(action==="scan_reaction_duplicates"){
+        clearDedupCollapseTimers();
         dedupScan=data;
         dedupKeepOverrides={};
         dedupSoftKeepOverrides={};
         dedupIgnoredSoftPairs=new Set();
+        dedupSessionCleaned=0;
+        dedupNotice="";
         const awaitingCount=Array.isArray(data?.awaiting_duplicates)?data.awaiting_duplicates.length:0;
         const groupCount=Array.isArray(data?.library_duplicate_groups)?data.library_duplicate_groups.length:0;
         const similarCount=Array.isArray(data?.similar_pairs)?data.similar_pairs.length:0;
@@ -1143,9 +1495,21 @@ window.CompanionSemanticPage = (() => {
         deletedIds.add(String(payload.id));
         selectedReactionIds.delete(String(payload.id));
         if(state)state={...state,items:(state.items||[]).filter(item=>String(item.id)!==String(payload.id))};
+        if(dedupScan){
+          patchDedupScan({removedIds:[String(payload.id)],cleanedCount:1});
+          dedupNotice=message;
+        }
       }
       if(action==="confirm_reaction"&&payload.id){
         selectedReactionIds.delete(String(payload.id));
+        if(dedupScan){
+          patchDedupScan({updatedItem:data?.item||{id:payload.id,enabled:true}});
+          dedupNotice=message;
+        }
+      }
+      if(action==="edit"&&payload.id&&dedupScan){
+        patchDedupScan({updatedItem:data?.item||{id:payload.id,enabled:Boolean(payload.enabled),payload:payload.values}});
+        dedupNotice=message;
       }
       if(action==="batch_reject_reactions"&&Array.isArray(data?.rejected_ids)){
         for(const removedId of data.rejected_ids){
@@ -1154,9 +1518,19 @@ window.CompanionSemanticPage = (() => {
         }
         const removedSet=new Set(data.rejected_ids.map(String));
         if(state)state={...state,items:(state.items||[]).filter(item=>!removedSet.has(String(item.id)))};
+        if(dedupScan){
+          patchDedupScan({removedIds:[...removedSet],cleanedCount:removedSet.size});
+          dedupNotice=message;
+        }
       }
       if(action==="batch_confirm_reactions"){
         selectedReactionIds.clear();
+        if(dedupScan&&Array.isArray(data?.confirmed_ids)){
+          for(const confirmedId of data.confirmed_ids){
+            patchDedupScan({updatedItem:{id:confirmedId,enabled:true}});
+          }
+          dedupNotice=message;
+        }
       }
       if(action==="cleanup_reaction_duplicates"){
         const removedIds=[
@@ -1171,15 +1545,26 @@ window.CompanionSemanticPage = (() => {
           const removedSet=new Set(removedIds.map(String));
           state={...state,items:(state.items||[]).filter(item=>!removedSet.has(String(item.id)))};
         }
-        resetDedupState();
+        patchDedupScan({
+          removedIds,
+          mergedPairs:data?.merged_pairs,
+          editToken:data?.edit_token,
+          tombstoneStats:data?.tombstone_stats,
+          cleanedCount:Number(data?.removed_awaiting_count||0)+Number(data?.merged_count||0),
+        });
+        dedupNotice=message;
       }
       if(action==="clear_reaction_tombstones"&&dedupScan){
         dedupScan={...dedupScan,edit_token:data?.edit_token||dedupScan.edit_token,tombstone_stats:data?.tombstone_stats||dedupScan.tombstone_stats};
+        dedupNotice=message;
       }
-      if(["delete","reject_reaction","batch_reject_reactions","confirm_reaction","batch_confirm_reactions","import","edit"].includes(action)){
-        resetDedupState();
-      }
-      await load(action === "import" ? {mode:"refresh", afterImport:true} : "refresh");
+      const keepDedupInPlace=Boolean(dedupScan);
+      if(keepDedupInPlace)render();
+      await load({
+        mode:"refresh",
+        ...(action==="import"?{afterImport:true}:{}),
+        ...(keepDedupInPlace?{silent:true,preserveDedupAnchor:true}:{}),
+      });
     }catch(error){
       if(!active(ticket))return;
       busy=false;
@@ -1205,9 +1590,11 @@ window.CompanionSemanticPage = (() => {
   function mount(node,options={}){
     unmount();root=node;selectedTarget=options.target||null;selectedSelection=options.selection||null;selectedScopeKey=typeof options.scopeKey==="string"?options.scopeKey:"";
     globalSettingsOnly=options.globalSettingsOnly===true;
-    scope=selectedScopeKey||product.scopeKey();state=null;result=null;resetDedupState();collectionFilter="all";selectedReactionIds=new Set();after={};loaded={};deletedIds=new Set();sessionId="";editing=null;message="";busy=false;
+    scope=selectedScopeKey||product.scopeKey();state=null;result=null;resetDedupState();selectedReactionIds=new Set();after={};loaded={};deletedIds=new Set();sessionId="";editing=null;message="";busy=false;
     view=["learning","expression"].includes(options?.view)?options.view:"all";
-    kind=view==="learning"&&target()?.scope_kind==="group"?"slang":"reaction";abort=new AbortController();
+    kind=view==="learning"&&target()?.scope_kind==="group"?"slang":"reaction";
+    collectionFilter=defaultCollectionFilter(view,kind);
+    abort=new AbortController();
     for(const type of ["focusin","focusout","pointerover","pointerout"])
       node.addEventListener(type,window.CompanionWorkbench.scopeHintReset,{signal:abort.signal});
     node.addEventListener("keydown",window.CompanionWorkbench.scopeHintKeydown,{signal:abort.signal});
@@ -1271,16 +1658,7 @@ window.CompanionSemanticPage = (() => {
       const mergeGroupBtn=event.target.closest("[data-semantic-merge-group]");
       if(mergeGroupBtn&&dedupScan?.edit_token){
         const groupId=mergeGroupBtn.dataset.semanticMergeGroup;
-        const rawGroup=(dedupScan.library_duplicate_groups||[]).find(g=>g.group_id===groupId);
-        if(!rawGroup)return;
-        const resolved=resolveDedupGroup(rawGroup);
-        const pairs=resolved.remove.map(dup=>({keep_id:resolved.keep.id,remove_id:dup.id,keep_revision:resolved.keep.revision,remove_revision:dup.revision}));
-        if(!pairs.length)return;
-        const ticket=generation;
-        const accepted=typeof window.CompanionConfirm==="function"
-          ? await window.CompanionConfirm({title:"合并库内重复表情",message:`保留《${resolved.keep.title}》，并合并移除其余 ${pairs.length} 个重复副本（使用记录与好感统计会一并保留）？`,confirmText:"确认合并",danger:false})
-          : true;
-        if(accepted&&ticket===generation)run("cleanup_reaction_duplicates",{edit_token:dedupScan.edit_token,mode:"merge_library",merge_pairs:pairs});
+        if(groupId)await stageGroupMerge(groupId);
         return;
       }
       const softMergeBtn=event.target.closest("[data-semantic-soft-merge]");
@@ -1313,13 +1691,23 @@ window.CompanionSemanticPage = (() => {
         return;
       }
       const item=event.target.closest("[data-semantic-open]");if(item){kind=item.dataset.semanticKind||kind;open(item.dataset.semanticOpen);return;}
-      const tab=event.target.closest("[data-semantic-kind]");if(tab){if(pendingSoftMerge&&!pendingSoftMerge.committing)await commitPendingSoftMerge({skipReload:true});kind=tab.dataset.semanticKind;collectionFilter="all";selectedReactionIds.clear();result=null;resetDedupState();editing=null;after={};loaded={};message="";load();return;}
+      const tab=event.target.closest("[data-semantic-kind]");if(tab){if(pendingSoftMerge&&!pendingSoftMerge.committing)await commitPendingSoftMerge({skipReload:true});kind=tab.dataset.semanticKind;collectionFilter=defaultCollectionFilter(view,kind);selectedReactionIds.clear();result=null;resetDedupState();editing=null;after={};loaded={};message="";load();return;}
       const command=event.target.closest("[data-semantic]")?.dataset.semantic;
       if(command==="undo-soft-merge"){undoSoftMerge();return;}
+      if(command==="dismiss-dedup-notice"){dedupNotice="";render();return;}
       if(command==="close"){editing=null;render();}
-      if(command==="close-dedup"){resetDedupState();render();return;}
+      if(command==="close-dedup"){
+        if(pendingSoftMerge&&!pendingSoftMerge.committing)await commitPendingSoftMerge({skipReload:false});
+        resetDedupState();
+        render();
+        return;
+      }
       if(command==="scan-duplicates"){run("scan_reaction_duplicates",{include_similar:true});return;}
       if(command==="cleanup-awaiting-dups"&&dedupScan?.edit_token){
+        if(pendingSoftMerge&&!pendingSoftMerge.committing){
+          const ok=await commitPendingSoftMerge({skipReload:true});
+          if(!ok||!current()||!dedupScan?.edit_token)return;
+        }
         const ids=(dedupScan.awaiting_duplicates||[]).map(pair=>pair.awaiting.id).filter(Boolean);
         if(!ids.length)return;
         const ticket=generation;
@@ -1330,6 +1718,10 @@ window.CompanionSemanticPage = (() => {
         return;
       }
       if(command==="merge-all-dups"&&dedupScan?.edit_token){
+        if(pendingSoftMerge&&!pendingSoftMerge.committing){
+          const ok=await commitPendingSoftMerge({skipReload:true});
+          if(!ok||!current()||!dedupScan?.edit_token)return;
+        }
         const pairs=[];
         for(const rawGroup of (dedupScan.library_duplicate_groups||[])){
           const resolved=resolveDedupGroup(rawGroup);
@@ -1472,8 +1864,8 @@ window.CompanionSemanticPage = (() => {
         render();
         return;
       }
-      if(event.target.id==="semanticSession"){if(pendingSoftMerge&&!pendingSoftMerge.committing)commitPendingSoftMerge({onUnmount:true});sessionId=event.target.value;collectionFilter="all";selectedReactionIds.clear();result=null;resetDedupState();editing=null;after={};loaded={};message="";load();return;}
-      if(event.target.name==="kind"){if(pendingSoftMerge&&!pendingSoftMerge.committing)commitPendingSoftMerge({onUnmount:true});kind=event.target.value;collectionFilter="all";selectedReactionIds.clear();result=null;resetDedupState();editing=null;return;}
+      if(event.target.id==="semanticSession"){if(pendingSoftMerge&&!pendingSoftMerge.committing)commitPendingSoftMerge({onUnmount:true});sessionId=event.target.value;collectionFilter=defaultCollectionFilter(view,kind);selectedReactionIds.clear();result=null;resetDedupState();editing=null;after={};loaded={};message="";load();return;}
+      if(event.target.name==="kind"){if(pendingSoftMerge&&!pendingSoftMerge.committing)commitPendingSoftMerge({onUnmount:true});kind=event.target.value;collectionFilter=defaultCollectionFilter(view,kind);selectedReactionIds.clear();result=null;resetDedupState();editing=null;return;}
       if(event.target.id!=="semanticFile"||!event.target.files?.length)return;
       const files=Array.from(event.target.files);
       try{event.target.value="";}catch(_){}
@@ -1578,7 +1970,7 @@ window.CompanionSemanticPage = (() => {
     });
   }
   function shownValue(id){return (draft?{...state.settings,...draft}:state.settings)[id];}
-  function unmount(){if(pendingSoftMerge&&!pendingSoftMerge.committing){commitPendingSoftMerge({onUnmount:true});}else if(pendingSoftMerge){clearPendingSoftMergeTimer(pendingSoftMerge);pendingSoftMerge=null;}destroyAutoLoader();appendError=false;appendErrorText="";clearDrawerTimers();drawerEl=null;if(root)window.CompanionWorkbench.dismissScopeHints(root);generation++;abort?.abort();abort=null;root=null;scope=null;state=null;resetDedupState();collectionFilter="all";selectedReactionIds=new Set();editing=null;busy=false;refreshing=false;refreshedAt="";selectedTarget=null;selectedSelection=null;selectedScopeKey="";globalSettingsOnly=false;}
+  function unmount(){if(pendingSoftMerge&&!pendingSoftMerge.committing){commitPendingSoftMerge({onUnmount:true});}else if(pendingSoftMerge){clearPendingSoftMergeTimer(pendingSoftMerge);pendingSoftMerge=null;}destroyAutoLoader();appendError=false;appendErrorText="";clearDrawerTimers();drawerEl=null;if(root)window.CompanionWorkbench.dismissScopeHints(root);generation++;abort?.abort();abort=null;root=null;scope=null;state=null;resetDedupState();collectionFilter=DEFAULT_REACTION_FILTER;selectedReactionIds=new Set();editing=null;busy=false;refreshing=false;refreshedAt="";selectedTarget=null;selectedSelection=null;selectedScopeKey="";globalSettingsOnly=false;}
   /* 页面级未保存守卫（page-guards.js）：草稿存在就说明有未提交的改法。
      unmount 已经把 draft 之外的引用清掉，这里跟着 root 一起判断。 */
   function isDirty(){return !!draft&&!!root;}
