@@ -766,7 +766,10 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
 
     if preset != "classic_diary":
         cadence = cadence_profile(recent_publish_texts, now=at)
-        fragments.append("空间节奏建议（反小作文）：" + cadence.opener_hint)
+        fragments.append(
+            "空间节奏建议（反小作文）：素材适合时，可尝试" + cadence.length_hint
+            + "。篇幅以本条档位和角色设定为准。" + cadence.opener_hint
+        )
         fragments.append(
             "自然社交动态写作护栏：\n"
             "1. 禁止四段式作文结构：不要写「时间天气铺垫 → 经过 → 心理感悟 → 金句总结」。\n"
