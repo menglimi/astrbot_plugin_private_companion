@@ -42,6 +42,10 @@ CONSOLIDATED_AGENDA_ACTIONS = frozenset({AGENDA_MEMO_ACTION, AGENDA_REMINDER_ACT
 MEMO_SUBACTIONS = ("create", "read", "list", "edit", "complete", "reopen", "pin", "unpin", "delete", "lookup")
 REMINDER_SUBACTIONS = ("create", "read", "list", "cancel", "reschedule", "lookup")
 AGENDA_READ_ACTIONS = frozenset({"memo.read", "memo.list", "reminder.read", "reminder.list", "operation.lookup"})
+REMINDER_NEGOTIATION_SCHEMA_HINT = (
+    "对方只给模糊时间（如「一会」「晚点」）时先自然商定具体时间再 create；"
+    "若之后改期或调整时长，用 reschedule 更新原提醒。"
+)
 
 
 def resolve_agenda_action(tool_action: str, arguments: Mapping[str, object]) -> tuple[str, dict[str, object]]:

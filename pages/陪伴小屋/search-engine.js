@@ -325,6 +325,10 @@
     ["系统提示词", "提示词预览", "核心回复策略", "上下文预算", "reply_policy", "proactive_judge"],
     ["日常对话防单调节奏引擎", "防单调", "防单调节奏", "节奏守卫", "防追问", "反问句连击", "防刚开头", "客服腔", "长文漂移", "laya jev", "passive_cadence", "passive_cadence_engine", "passive_cadence_enabled"],
     ["智能触发门控", "多模态门控", "语音门控", "表情包门控", "配图门控", "主动生图门控", "multimodal_gate_engine", "laya jev"],
+    ["自然人格开口提醒", "自然提醒", "主动提醒", "人格提醒", "提醒自然开口", "reminder_persona_voice_enabled"],
+    ["未回复温和追催", "提醒追催", "未回复追催", "温和追催", "reminder_followup_enabled"],
+    ["追催间隔", "提醒追催间隔", "reminder_followup_interval_minutes"],
+    ["最多追催次数", "追催次数", "提醒追催次数", "reminder_followup_max_count"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */

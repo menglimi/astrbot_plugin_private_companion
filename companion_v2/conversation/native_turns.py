@@ -524,6 +524,13 @@ class NativeConversationTurns:
                 (turn_id, context.key, stored_ctx, stored_role,
                  input_reference.source_id if input_reference is not None else None, at, at,
                  scope_kind, role_binding_key, ctx_hash))
+            if scope_kind == "private" and table_exists(self.runtime, "agenda_reminder_followups"):
+                connection.execute(
+                    """UPDATE agenda_reminder_followups
+                       SET state = 'cancelled_by_reply', next_followup_at = NULL, updated_at = ?
+                       WHERE scope_key = ? AND state = 'active' AND last_reminded_at < ?""",
+                    (at, context.scope.key, at),
+                )
 
     def mark(self, prepared, state, *, at):
         if state not in VALID_TURN_STATES:

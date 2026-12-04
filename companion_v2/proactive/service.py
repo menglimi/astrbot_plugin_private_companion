@@ -69,6 +69,7 @@ from .prompts import (_recent_timing, contact_output, dedup_guidance, history_ro
                       news_presentation_instruction, prompt_sections, request_for)
 from .staged_prompts import plan_output, plan_request_for, write_output, write_request_for
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER, attribution_suffix
+from .reminder_events import reminder_voice_marker
 
 
 CONTACT_KIND = "proactive.compose"
@@ -723,13 +724,15 @@ class ProactiveContacts:
             return False
         return result.failure.code in REVOCABLE_ABSENCE_CODES
 
-    def _policy(self, context, purpose, at, *, token=None, contact_id="", administrator_test=False):
+    def _policy(self, context, purpose, at, *, token=None, contact_id="", administrator_test=False,
+                explicit_reminder=False):
         preferences = require(self.preferences.read(context, observed_at=at))
-        preferences.require_contact(purpose, ignore_time_restrictions=administrator_test,
-                                    ignore_master_switch=administrator_test)
+        if not explicit_reminder:
+            preferences.require_contact(purpose, ignore_time_restrictions=administrator_test,
+                                        ignore_master_switch=administrator_test)
         if token is not None and preferences.snapshot.resolution_token != token:
             raise TaskError("contact_preferences_changed", "prepared contact belongs to earlier preferences")
-        if not administrator_test:
+        if not administrator_test and not explicit_reminder:
             self.budget.contacts(context, preferences, at, exclude_contact_id=contact_id)
         return preferences
 
@@ -765,12 +768,17 @@ class ProactiveContacts:
         return origin
 
     def _require_current_input(self, job):
+        marker = reminder_voice_marker(job.automatic_origin)
+        if marker is not None and marker["kind"] == "reminder_due":
+            return
         if not job.administrator_test and private_window_input_after(
                 self.runtime, job.context.scope, job.intent.thought.evidence.captured_at):
             raise TaskError("contact_conversation_changed", "new private input superseded the contact draft")
 
     def _continuity(self, context, history, interaction, origin, at, *, last_reply=None,
                     dialogue_history=None, diagnostic_origin=None, diagnostic_role_instruction=None):
+        marker = reminder_voice_marker(origin)
+        initial_reminder = marker is not None and marker["kind"] == "reminder_due"
         if history is not None:
             if self.history is None:
                 raise TaskError("delivery_history_unavailable", "contact requires its original history owner")
@@ -783,7 +791,8 @@ class ProactiveContacts:
             if self.history is None:
                 raise TaskError("delivery_history_unavailable", "contact requires its original conversation history")
             self.history.conversation.read(dialogue_history, context, at)
-        if interaction is not None and self.history.interaction(context, at, action=GROUP)["latest_input"] != interaction["latest_input"]:
+        if (interaction is not None and not initial_reminder
+                and self.history.interaction(context, at, action=GROUP)["latest_input"] != interaction["latest_input"]):
             raise TaskError("contact_conversation_changed", "a new or withdrawn input superseded the contact decision")
         if diagnostic_origin is not None:
             if self.schedule is None:
@@ -862,6 +871,9 @@ class ProactiveContacts:
 
     def _duplicate_reason(self, context, body, preferences, at, *, purpose, contact_id="", origin=None,
                           administrator_test=False):
+        reminder_marker = reminder_voice_marker(origin)
+        if reminder_marker is not None and reminder_marker["kind"] == "reminder_due":
+            return None
         if not body or (not administrator_test and not preferences.dedup_applies(purpose, origin)) or self.history is None:
             return None
         weather = origin is not None and any(key in origin for key in
@@ -976,7 +988,8 @@ class ProactiveContacts:
             require(self.tasks.authorize_context(context, action=GROUP, observed_at=self.tasks.now()))
             initial_preferences = require(self.preferences.read(context, observed_at=self.tasks.now()))
             self._adopt(context, initial_preferences)
-            if not administrator_test and automatic_origin is not None:
+            explicit_reminder = reminder_voice_marker(automatic_origin) is not None
+            if not administrator_test and not explicit_reminder and automatic_origin is not None:
                 kill_reason = initial_preferences.kill_switch_reason()
                 if kill_reason:
                     raise TaskError(kill_reason, "proactive contact is disabled")
@@ -1014,7 +1027,7 @@ class ProactiveContacts:
                             preferences = require(self.preferences.read(context, observed_at=at))
                             if preferences.snapshot.resolution_token != initial_preferences.snapshot.resolution_token:
                                 raise TaskError("contact_preferences_changed", "contact policy changed before task admission")
-                            if not administrator_test:
+                            if not administrator_test and not explicit_reminder:
                                 if automatic_origin is not None:
                                     kill_reason = preferences.kill_switch_reason()
                                     if kill_reason:
@@ -1035,8 +1048,9 @@ class ProactiveContacts:
                                 self._continuity(context, history, interaction, automatic_origin, at)
                             feasible, originals, records_by_id = [], {}, {}
                             for intent in intents:
-                                if preferences.reason(intent.purpose, ignore_time_restrictions=administrator_test,
-                                                      ignore_master_switch=administrator_test):
+                                if not explicit_reminder and preferences.reason(
+                                        intent.purpose, ignore_time_restrictions=administrator_test,
+                                        ignore_master_switch=administrator_test):
                                     continue
                                 try:
                                     records = self._records(context, intent.thought.evidence.sources, at)
@@ -1128,7 +1142,8 @@ class ProactiveContacts:
                             with validation_batch(self.runtime, now_at):
                                 self._policy(context, planned_job.intent.purpose, now_at,
                                              token=planned_job.preference_token,
-                                             administrator_test=administrator_test)
+                                             administrator_test=administrator_test,
+                                             explicit_reminder=explicit_reminder)
                                 self._records(context, planned_job.intent.thought.evidence.sources, now_at,
                                               hashes=planned_job.source_hashes)
                                 self._pending[task_id] = planned_job
@@ -1215,7 +1230,11 @@ class ProactiveContacts:
         return result
 
     def record_delivery_receipt(self, request, receipt):
-        if request.owner != GROUP or request.context.scope.account_id is None:
+        if request.owner != GROUP:
+            return
+        if receipt.status in ("not_sent", "failed", "cancelled", "expired", "dead_letter"):
+            self._record_reminder_delivery_failure(request)
+        if request.context.scope.account_id is None:
             return
         rejected = receipt.status == "not_sent" and receipt.failure_code == "qq_eventchecker_1200"
         router = getattr(self.delivery, "private_account_router", None)
@@ -1226,6 +1245,27 @@ class ProactiveContacts:
                             or receipt.status == "not_sent" and not rejected))
         if receipt.status == "delivered" and receipt.delivered_at is not None:
             self._record_open_loop_receipt(request, receipt.delivered_at)
+
+    def _record_reminder_delivery_failure(self, request):
+        reminder_events = getattr(self.schedule, "reminder_events", None) if self.schedule is not None else None
+        if reminder_events is None:
+            return
+        row = self.runtime.read_one(
+            "SELECT record_json FROM proactive_contacts WHERE contact_id = ?",
+            (request.source_ref,),
+        )
+        delivery = self.runtime.read_one(
+            "SELECT state FROM background_deliveries WHERE delivery_id = ?",
+            (request.delivery_id,),
+        )
+        if row is None or delivery is None or delivery["state"] not in ("failed", "cancelled", "expired", "dead_letter"):
+            return
+        try:
+            marker = reminder_voice_marker(json.loads(row["record_json"]).get("automatic_origin"))
+            if marker is not None:
+                reminder_events.on_delivery_failed(marker=marker, at=self.tasks.now())
+        except (TypeError, ValueError, KeyError):
+            return
 
     def _record_open_loop_receipt(self, request, delivered_at):
         """Record the real send time only for a delivered open-loop follow-up."""
@@ -1255,9 +1295,11 @@ class ProactiveContacts:
                 or spec.deadline_at != (job.deadline_at or job.intent.thought.opportunity.expires_at)):
             raise TaskError("contact_request_unavailable", "original contact inputs are no longer held")
         self._require_current_input(job)
+        explicit_reminder = reminder_voice_marker(job.automatic_origin) is not None
         preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
                                    contact_id="contact-" + digest(spec.task_id),
-                                   administrator_test=job.administrator_test)
+                                   administrator_test=job.administrator_test,
+                                   explicit_reminder=explicit_reminder)
         self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
         self._continuity(job.context, job.history, job.interaction, job.automatic_origin, at,
                          last_reply=job.last_reply, dialogue_history=job.dialogue_history,
@@ -1275,8 +1317,9 @@ class ProactiveContacts:
                 or spec.deadline_at != (job.deadline_at or job.intent.thought.opportunity.expires_at)):
             raise TaskError("contact_plan_unavailable", "original planning inputs are no longer held")
         self._require_current_input(job)
+        explicit_reminder = reminder_voice_marker(job.automatic_origin) is not None
         self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
-                     administrator_test=job.administrator_test)
+                     administrator_test=job.administrator_test, explicit_reminder=explicit_reminder)
         self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
         self._continuity(job.context, job.history, job.interaction, job.automatic_origin, at,
                          diagnostic_origin=job.diagnostic_origin,
@@ -1466,12 +1509,15 @@ class ProactiveContacts:
         """
         if job.administrator_test:
             return None
+        reminder_marker = reminder_voice_marker(job.automatic_origin)
         from companion_v2.conversation.native_turns import foreground_busy
-        if foreground_busy(self.runtime, job.context):
+        if (reminder_marker is None or reminder_marker["kind"] != "reminder_due") and foreground_busy(self.runtime, job.context):
             return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
         deadline = job.deadline_at or job.intent.thought.opportunity.expires_at
         if deadline <= at:
             return {"gate": "opportunity_expired", "skip_reason": "opportunity_expired"}
+        if reminder_marker is not None:
+            return None
         values = preferences.values
         if (values.get("enable_llm_proactive_persona_judge")
                 and job.intent.purpose not in exempt_purposes(preferences)):
@@ -1524,8 +1570,10 @@ class ProactiveContacts:
     async def _plan_generate(self, run):
         job = self._pending[run.task.task_id]
         at = self.tasks.now()
+        explicit_reminder = reminder_voice_marker(job.automatic_origin) is not None
         preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
-                                   administrator_test=job.administrator_test)
+                                   administrator_test=job.administrator_test,
+                                   explicit_reminder=explicit_reminder)
         pre_skip = self._pre_compose_skip_reason(job, preferences, at)
         if pre_skip is not None:
             run.validate()
@@ -1607,8 +1655,11 @@ class ProactiveContacts:
     async def _generate(self, run):
         job = self._pending[run.task.task_id]
         at = self.tasks.now()
+        reminder_marker = reminder_voice_marker(job.automatic_origin)
+        explicit_reminder = reminder_marker is not None
         preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
-                                   administrator_test=job.administrator_test)
+                                   administrator_test=job.administrator_test,
+                                   explicit_reminder=explicit_reminder)
         prompt_overrides = self.system_prompts.overrides(job.context)
         records = self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
         source_origin = job.automatic_origin or job.diagnostic_origin
@@ -2131,7 +2182,7 @@ class ProactiveContacts:
                     now_at = self.tasks.now()
                     with validation_batch(self.runtime, now_at):
                         run.validate()
-                        if body is not None and not job.administrator_test:
+                        if body is not None and not job.administrator_test and not explicit_reminder:
                             live_prefs = require(self.preferences.read(job.context, observed_at=now_at))
                             if live_prefs.master_disabled() or (
                                 job.automatic_origin is not None and live_prefs.automatic_reason()
@@ -2218,8 +2269,21 @@ class ProactiveContacts:
                             require(self.tasks.submit(TaskSpec(judge_task["task_id"], job.context, JUDGE_KIND,
                                 judge_task["request_hash"], contact_id, self.tasks.now(), judge_task["deadline"])))
                         elif body is not None:
-                            require(self.delivery.queue(self._part_request(contact_id, job.context, document, 0,
-                                job.intent.thought.opportunity.opened_at)))
+                            part_request = self._part_request(contact_id, job.context, document, 0,
+                                job.intent.thought.opportunity.opened_at)
+                            require(self.delivery.queue(part_request))
+                            reminder_events = (
+                                getattr(self.schedule, "reminder_events", None)
+                                if self.schedule is not None else None
+                            )
+                            if reminder_marker is not None and reminder_events is not None:
+                                reminder_events.on_contact_queued(
+                                    connection,
+                                    marker=reminder_marker,
+                                    contact_id=contact_id,
+                                    delivery_id=part_request.delivery_id,
+                                    at=self.tasks.now(),
+                                )
                         run.record_operation(operation.operation_id)
 
             await asyncio.to_thread(_commit_generated_contact_sync)
@@ -2371,6 +2435,22 @@ class ProactiveContacts:
                             context=original.context, delivered_at=datetime.fromisoformat(delivered["delivered_at"]))
                 except Exception as error:
                     logger.warning("V2 proactive expression receipt unavailable: %s", type(error).__name__)
+            if original.sequence == len(parts) - 1:
+                reminder_marker = reminder_voice_marker(data.get("automatic_origin"))
+                reminder_events = (
+                    getattr(self.schedule, "reminder_events", None)
+                    if self.schedule is not None else None
+                )
+                if reminder_marker is not None and reminder_events is not None:
+                    try:
+                        reminder_events.on_delivery_confirmed(
+                            marker=reminder_marker,
+                            contact_id=original.source_ref,
+                            delivery_id=delivery_id,
+                            delivered_at=datetime.fromisoformat(delivered["delivered_at"]),
+                        )
+                    except Exception as error:
+                        logger.warning("V2 reminder voice receipt update unavailable: %s", type(error).__name__)
             if (original.sequence == len(parts) - 1 or self.tasks.now() >= deadline
                     or data.get("interrupted_at")):
                 return False
@@ -2441,6 +2521,8 @@ class ProactiveContacts:
         submit. A judge that cannot run for a known reason withholds immediately;
         one that is merely outstanding leaves the draft sealed and undelivered.
         """
+        if reminder_voice_marker(job.automatic_origin) is not None:
+            return None, None
         values = preferences.values
         if not values["enable_llm_proactive_persona_judge"]:
             return None, None
@@ -2763,7 +2845,7 @@ class ProactiveContacts:
                     document.pop("pending_image_prompt", None)
                     document.pop("image_selection_seed", None)
                     document.pop("judge_rewrite_guard", None)
-                    if allowed and document.get("administrator_test") is not True:
+                    if allowed and document.get("administrator_test") is not True and reminder_voice_marker(origin) is None:
                         live_prefs = require(self.preferences.read(context, observed_at=now_at))
                         if live_prefs.master_disabled() or (
                             origin is not None and live_prefs.automatic_reason()
@@ -2959,7 +3041,11 @@ class ProactiveContacts:
     @outcome
     def delivery_text(self, request, at):
         row, data, voice, poke, parts = self._draft(request, at)
-        if data.get("interrupted_at") or contact_window_input_changed(self.runtime, request.context, data):
+        reminder_marker = reminder_voice_marker(data.get("automatic_origin"))
+        explicit_reminder = reminder_marker is not None
+        initial_reminder = explicit_reminder and reminder_marker["kind"] == "reminder_due"
+        if data.get("interrupted_at") or (
+                not initial_reminder and contact_window_input_changed(self.runtime, request.context, data)):
             raise TaskError("contact_conversation_changed", "new private input superseded the contact delivery")
         opened_at = datetime.fromisoformat(data["opened_at"])
         if (request.deadline_at != datetime.fromisoformat(data["expires_at"])
@@ -2982,13 +3068,14 @@ class ProactiveContacts:
             if request.not_before < earliest:
                 raise TaskError("contact_part_spacing_changed", "contact part spacing is earlier than its sealed policy")
         administrator_test = data.get("administrator_test") is True
-        if not administrator_test:
+        if not administrator_test and not initial_reminder:
             from companion_v2.conversation.native_turns import foreground_busy
             if foreground_busy(self.runtime, request.context):
                 raise TaskError("contact_conversation_changed", "a foreground reply is currently in flight")
         preferences = self._policy(request.context, data["purpose"], at,
                                    token=data["preference_token"], contact_id=row["contact_id"],
-                                   administrator_test=administrator_test)
+                                   administrator_test=administrator_test,
+                                   explicit_reminder=explicit_reminder)
         self._continuity(request.context, data.get("history"), data.get("interaction"), data.get("automatic_origin"), at,
                          last_reply=data.get("last_reply"), dialogue_history=data.get("dialogue_history"),
                          diagnostic_origin=data.get("diagnostic_origin"),

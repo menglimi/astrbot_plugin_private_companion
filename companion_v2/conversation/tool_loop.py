@@ -31,6 +31,7 @@ from .agenda_tools import (
     CONSOLIDATED_AGENDA_ACTIONS,
     CONTINUATION_INSTRUCTION,
     MEMO_SUBACTIONS,
+    REMINDER_NEGOTIATION_SCHEMA_HINT,
     REMINDER_SUBACTIONS,
     TOOL_FIELDS,
     resolve_agenda_action,
@@ -165,7 +166,11 @@ def specification(action, required, optional=(), description="Use the original r
     return ToolSpec(action, description, encode(schema))
 
 
-def consolidated_agenda_specs(authorized_actions) -> tuple[ToolSpec, ...]:
+def consolidated_agenda_specs(
+    authorized_actions,
+    *,
+    reminder_persona_voice_enabled: bool = False,
+) -> tuple[ToolSpec, ...]:
     """Consolidate authorized memo/reminder/lookup actions into up to 2 tools.
 
     Emits ``agenda.memo`` and/or ``agenda.reminder`` with ``action`` enums and
@@ -240,6 +245,8 @@ def consolidated_agenda_specs(authorized_actions) -> tuple[ToolSpec, ...]:
             "cancel 传 reminder_id+expected_revision；reschedule 传 reminder_id+expected_revision+schedule；"
             "lookup 仅查便签/提醒回执传 operation_id）。"
         )
+        if reminder_persona_voice_enabled:
+            description += REMINDER_NEGOTIATION_SCHEMA_HINT
         schema = {
             "type": "object",
             "properties": properties,
@@ -253,7 +260,8 @@ def consolidated_agenda_specs(authorized_actions) -> tuple[ToolSpec, ...]:
 
 class LocalRoleTools:
     def __init__(self, messages, *, diagnostics=None, agenda=True, external=None, memory=None, growth=None, timeline=None, calendar=None,
-                 relationships=None, weather_port=None, role_state=None, authoring=None, web_search_factory=None):
+                 relationships=None, weather_port=None, role_state=None, authoring=None, web_search_factory=None,
+                 configuration=None):
         if messages.tools is not None:
             raise ValueError("a message owner may have only one local tool owner registry")
         if type(agenda) is not bool or (diagnostics is not None and diagnostics.runtime is not messages.runtime):
@@ -264,6 +272,7 @@ class LocalRoleTools:
         self.tasks = messages.tasks
         self.diagnostics = diagnostics
         self.agenda = agenda
+        self.configuration = configuration
         from companion_v2.memory.tools import MemoryTools
         # 组装期**不**做归属判定：归属是每轮都要重新问一次的事实（句柄可能这一轮
         # 坏、下一轮好），冻在构造里会让让位状态一直卡到进程重启。这里只装配工具
@@ -463,7 +472,14 @@ class LocalRoleTools:
                 if policy.feature_access(context.actor, scope=context.scope,
                                          action=action, observed_at=at).is_success
             )
-            agenda_specs = consolidated_agenda_specs(authorized_agenda)
+            from companion_v2.proactive.configuration import read_reminder_voice_settings
+            voice_enabled = read_reminder_voice_settings(
+                self.configuration, context, at,
+            )["reminder_persona_voice_enabled"]
+            agenda_specs = consolidated_agenda_specs(
+                authorized_agenda,
+                reminder_persona_voice_enabled=voice_enabled,
+            )
         base = agenda_specs + tuple(
             tool for tool in self.catalog
             if tool.action not in filtered and tool.action not in CONSOLIDATED_AGENDA_ACTIONS

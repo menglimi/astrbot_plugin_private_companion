@@ -29,6 +29,7 @@ DEDUP_EVENT_POLICY = (
     ("date_event", "daily_slot"), ("meal_event", "daily_slot"),
     ("news_event", "content_fingerprint"), ("balance_event", "event_anchor"),
     ("reality_location_event", "event_revision"),
+    ("reminder_voice_event", "event_anchor"),
 )
 
 

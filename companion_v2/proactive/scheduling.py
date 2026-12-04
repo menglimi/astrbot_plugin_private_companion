@@ -102,14 +102,20 @@ SYNTHETIC_ENVIRONMENT_EVENTS = {
 
 
 class ContactSchedule:
+    reminder_events = None
+    _urgent_reminder_pending = False
+
     def __init__(self, contacts, messages, *, notify, role_life=None, role_growth=None, role_journal=None,
                  calendar=None, relationships=None, role_state=None, weather_port=None,
                  weather_alert_port=None, balance_port=None, news_port=None, screen_peek=None,
-                 wake_port=None, health_source=None, health_settings=None, role_bindings=None, daily_outfit=None):
+                 wake_port=None, health_source=None, health_settings=None, role_bindings=None, daily_outfit=None,
+                 reminder_events=None):
         self.contacts, self.messages, self.notify = contacts, messages, notify
         self.tasks, self.runtime = contacts.tasks, contacts.runtime
         self.screen_peek = screen_peek
         self.role_state = role_state
+        self.reminder_events = reminder_events
+        self._urgent_reminder_pending = False
         self.wake_events = (WakeContactEvents(contacts, role_state, wake_port)
                             if wake_port is not None else None)
         self._maintenance_contexts = {}
@@ -150,6 +156,16 @@ class ContactSchedule:
     def bind_connection_gate(self, available):
         """Pause outbound planning for unavailable accounts without retiring a window."""
         self._connection_available = available
+
+    def mark_urgent_reminder(self):
+        """Wake the existing contact schedule pass without adding another loop."""
+        self._urgent_reminder_pending = True
+
+    def consume_urgent_reminder(self):
+        if not self._urgent_reminder_pending:
+            return False
+        self._urgent_reminder_pending = False
+        return True
 
     def _account_available(self, context):
         return self._connection_available is None or self._connection_available(context)
@@ -534,6 +550,17 @@ class ContactSchedule:
         return {**origin, "reality_location_event": marker}, batch, event
 
     def validate_origin(self, context, origin, at):
+        if isinstance(origin, dict) and "reminder_voice_event" in origin:
+            if self.reminder_events is None:
+                raise TaskError("contact_reminder_unavailable", "reminder voice producer is unavailable")
+            if "bound_role" in origin:
+                self.bound_role(context, at, origin=origin)
+            else:
+                current, _, _ = self._origin(context, origin["batch_id"], at)
+                if current.get("role_hash") != origin.get("role_hash"):
+                    raise TaskError("contact_persona_changed", "automatic reminder lost its original persona")
+            self.reminder_events.validate(context, origin["reminder_voice_event"], at)
+            return origin
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
         if preferences.master_disabled():
             raise TaskError("proactive_disabled", "proactive contact is disabled")
@@ -1659,11 +1686,13 @@ class ContactSchedule:
         context, opportunity, intents, instruction, origin = plan
         purpose = intents[0].purpose if intents else None
         try:
-            disabled_reason = self._kill_switch_reason(context, self.tasks.now())
-            if disabled_reason is not None:
-                self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
-                                  "settings", "skipped", disabled_reason, purpose=purpose)
-                return None
+            reminder_marker = origin.get("reminder_voice_event") if isinstance(origin, dict) else None
+            if reminder_marker is None:
+                disabled_reason = self._kill_switch_reason(context, self.tasks.now())
+                if disabled_reason is not None:
+                    self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
+                                      "settings", "skipped", disabled_reason, purpose=purpose)
+                    return None
             if "bound_role" in origin:
                 _, guard = self.bound_role(context, self.tasks.now(), origin=origin)
                 if guard is not None and await guard(context.scope, context.role_binding) != instruction:
@@ -1747,19 +1776,44 @@ class ContactSchedule:
                 origin = {key: value for key, value in origin.items() if key != "news_pending"}
                 origin["news_event"] = marker
             purpose = intents[0].purpose if intents else purpose
-            disabled_reason = self._kill_switch_reason(context, self.tasks.now())
-            if disabled_reason is not None:
-                self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
-                                  "settings", "skipped", disabled_reason, purpose=purpose)
-                return None
+            reminder_marker = origin.get("reminder_voice_event") if isinstance(origin, dict) else None
+            if reminder_marker is None:
+                disabled_reason = self._kill_switch_reason(context, self.tasks.now())
+                if disabled_reason is not None:
+                    self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
+                                      "settings", "skipped", disabled_reason, purpose=purpose)
+                    return None
             result = await self.contacts.contact(context, opportunity, intents, role_instruction=instruction,
                 selection_seed=opportunity.opportunity_id, automatic_origin=origin)
+            if reminder_marker is not None and self.reminder_events is not None:
+                await asyncio.to_thread(
+                    self.reminder_events.handle_attempt_finished,
+                    reminder_marker,
+                    result,
+                    at=self.tasks.now(),
+                )
             return self._record_worker_result(context, origin, result, purpose=purpose)
         except TaskError as error:
+            reminder_marker = origin.get("reminder_voice_event") if isinstance(origin, dict) else None
+            if reminder_marker is not None and self.reminder_events is not None:
+                await asyncio.to_thread(
+                    self.reminder_events.handle_attempt_finished,
+                    reminder_marker,
+                    Outcome.failed(error.code, str(error)),
+                    at=self.tasks.now(),
+                )
             self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
                               "contact_worker", "failed", error.code, purpose=purpose)
             return Outcome.failed("contact_schedule_failed", "automatic opportunity stopped without replaying its model task")
         except Exception:
+            reminder_marker = origin.get("reminder_voice_event") if isinstance(origin, dict) else None
+            if reminder_marker is not None and self.reminder_events is not None:
+                await asyncio.to_thread(
+                    self.reminder_events.handle_attempt_finished,
+                    reminder_marker,
+                    Outcome.failed("contact_schedule_failed", "reminder voice execution failed"),
+                    at=self.tasks.now(),
+                )
             self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
                               "contact_worker", "failed", "contact_schedule_failed", purpose=purpose)
             return Outcome.failed("contact_schedule_failed", "automatic opportunity stopped without replaying its model task")
@@ -1789,7 +1843,12 @@ class ContactSchedule:
                     except (TypeError, ValueError):
                         contact_doc = None
                 is_admin_test = isinstance(contact_doc, dict) and contact_doc.get("administrator_test") is True
-                if not is_admin_test:
+                is_explicit_reminder = (
+                    isinstance(contact_doc, dict)
+                    and isinstance(contact_doc.get("automatic_origin"), dict)
+                    and "reminder_voice_event" in contact_doc["automatic_origin"]
+                )
+                if not is_admin_test and not is_explicit_reminder:
                     pref_result = self.contacts.preferences.read(context, observed_at=at)
                     if pref_result.is_success:
                         prefs = pref_result.unwrap()
@@ -1982,6 +2041,17 @@ class ContactSchedule:
                 self._note_coordinator(self.tasks.now(), "blocked", "task_storage_full")
                 return None
         from companion_v2.conversation.native_turns import project
+        reminder_rows = (
+            tuple(
+                {
+                    "reminder_voice_row": item,
+                    "origin_key": item["origin_key"],
+                    "context_json": item["context_json"],
+                }
+                for item in self.reminder_events.due_rows(now, limit=8)
+            )
+            if self.reminder_events is not None else ()
+        )
         legacy_rows = self._candidate_page(LEGACY_CANDIDATE_TABLES, cursor, self._legacy_rows)
         native_rows = self._candidate_page(NATIVE_CANDIDATE_TABLES, native_cursor, self._native_rows)
         bindings = tuple(binding[0] for binding in self.role_bindings().copy().values()
@@ -1989,7 +2059,7 @@ class ContactSchedule:
         start = self._role_cursor % len(bindings) if bindings else 0
         role_rows = tuple({"role_event_only": True, "origin_key": context.key, "context_json": encode(context)}
                           for context in (bindings[start:] + bindings[:start])[:16])
-        rows = (*role_rows, *legacy_rows, *(project(row, runtime=self.runtime) for row in native_rows))
+        rows = (*reminder_rows, *role_rows, *legacy_rows, *(project(row, runtime=self.runtime) for row in native_rows))
         return now, rows, available, len(legacy_rows), len(native_rows)
 
     def _begin_tick_offload(self, maintenance_contexts, active_workers, active_judges,
@@ -2041,6 +2111,10 @@ class ContactSchedule:
         """Evaluate one candidate off the write transaction."""
         if self._closed or row["origin_key"] in self._workers:
             return None
+        if isinstance(row, dict) and "reminder_voice_row" in row:
+            if self.reminder_events is None:
+                return None
+            return self.reminder_events.plan_row(row["reminder_voice_row"], now, schedule=self)
         context = self._row_context(row)
         if isinstance(row, dict) and row.get("role_event_only"):
             return self._plan_role_event(context, now, preference_cache=preference_cache)
@@ -2060,11 +2134,13 @@ class ContactSchedule:
     def _activate_plan(self, row, plan, available, now):
         context, opportunity, intents, instruction, origin = plan
         purpose = intents[0].purpose if intents else None
-        disabled_reason = self._kill_switch_reason(context, now)
-        if disabled_reason is not None:
-            self._note_window(context, row, now, "settings", "skipped", disabled_reason, purpose=purpose)
-            return available
-        if intents:
+        is_reminder_voice = isinstance(origin, dict) and "reminder_voice_event" in origin
+        if not is_reminder_voice:
+            disabled_reason = self._kill_switch_reason(context, now)
+            if disabled_reason is not None:
+                self._note_window(context, row, now, "settings", "skipped", disabled_reason, purpose=purpose)
+                return available
+        if intents and not is_reminder_voice:
             remaining_intents = []
             first_cooldown = None
             for intent in intents:
@@ -2098,16 +2174,17 @@ class ContactSchedule:
             self._note_window(context, row, now, "delivery_admission", "skipped", "platform_circuit_open",
                               purpose=purpose, next_at=circuit_until)
             return available
-        busy_until = self._busy_hold(context, origin, now)
-        if busy_until is not None:
-            self._note_window(context, row, now, "busy_gate", "skipped", "conversation_busy",
-                              purpose=purpose, next_at=busy_until)
-            return available
-        sleep_until = self._sleep_hold(context, origin, now)
-        if sleep_until is not None:
-            self._note_window(context, row, now, "rest_gate", "skipped", "role_sleeping",
-                              purpose=purpose, next_at=sleep_until)
-            return available
+        if not is_reminder_voice:
+            busy_until = self._busy_hold(context, origin, now)
+            if busy_until is not None:
+                self._note_window(context, row, now, "busy_gate", "skipped", "conversation_busy",
+                                  purpose=purpose, next_at=busy_until)
+                return available
+            sleep_until = self._sleep_hold(context, origin, now)
+            if sleep_until is not None:
+                self._note_window(context, row, now, "rest_gate", "skipped", "role_sleeping",
+                                  purpose=purpose, next_at=sleep_until)
+                return available
         if row["origin_key"] in self._workers:
             return available
         open_loop = origin.get("open_loop_event") if isinstance(origin, dict) else None
@@ -2124,6 +2201,8 @@ class ContactSchedule:
         return available - 1
 
     def _row_cursor(self, row):
+        if isinstance(row, dict) and "reminder_voice_row" in row:
+            return
         if isinstance(row, dict) and row.get("role_event_only"):
             self._role_cursor += 1
         elif isinstance(row, dict) and row.get("execution_path") == "astrbot_core":
@@ -2254,6 +2333,8 @@ class ContactSchedule:
             self.journal_events.close()
         if self.calendar_events is not None:
             self.calendar_events.close()
+        if self.reminder_events is not None:
+            self.reminder_events.close()
         if self.reminiscence_events is not None:
             self.reminiscence_events.close()
         if self.weather_events is not None:
