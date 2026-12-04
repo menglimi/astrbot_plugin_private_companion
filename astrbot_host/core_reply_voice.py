@@ -1,5 +1,6 @@
 """Apply configured TTS to authorized AstrBot core replies."""
 
+from dataclasses import replace
 import re
 import asyncio
 from collections.abc import Mapping
@@ -8,6 +9,11 @@ from astrbot.api import logger
 from astrbot.core.message.components import At, AtAll, Plain, Record, Reply
 from astrbot.core.message.message_event_result import MessageChain
 
+from companion_v2.conversation.multimodal_gate import (
+    evaluate_voice_delivery_gate,
+    evaluate_voice_turn_gate,
+    normalize_gate_engine,
+)
 from companion_v2.conversation.text_processing import markdown_code_runs, unwrap_text_emit_calls
 from companion_v2.conversation.voice_reply import (
     VoiceReplyPolicy,
@@ -20,6 +26,7 @@ from companion_v2.conversation.voice_reply import (
     speech_covers_visible,
     strip_voice_markup,
     tts_wait_budget,
+    voice_policy_for_turn,
     voice_wrapper_pairing,
 )
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
@@ -89,8 +96,77 @@ def static_voice_singsing_enabled(prepared):
     return bool(prepared.get("voice_singsing_enabled"))
 
 
+def _prepared_user_text(prepared):
+    if not isinstance(prepared, Mapping):
+        return ""
+    native_input = prepared.get("native_input")
+    text = getattr(native_input, "text", None)
+    if isinstance(text, str) and text.strip():
+        return text
+    raw = prepared.get("text")
+    return raw if isinstance(raw, str) else ""
+
+
+def apply_multimodal_voice_gate(prepared):
+    """Apply Laya ``reply_form`` and Tier 1 suppressors to per-turn ``voice_reply_policy``.
+
+    Keeps ``configured_voice_reply_policy`` untouched so the cached system prompt
+    remains byte-identical across turns. Explicit user voice requests are never blocked.
+    """
+    if not isinstance(prepared, dict):
+        return None
+    laya_decision = prepared.get("laya_decision")
+    marker = (
+        id(laya_decision) if isinstance(laya_decision, Mapping) else None,
+        prepared.get("multimodal_gate_engine"),
+    )
+    if prepared.get("_voice_multimodal_gate_marker") == marker:
+        return prepared.get("voice_multimodal_gate")
+    static_policy = static_voice_reply_policy(prepared)
+    active_policy = prepared.get("voice_reply_policy")
+    if not isinstance(static_policy, VoiceReplyPolicy) and not isinstance(active_policy, VoiceReplyPolicy):
+        return None
+    user_text = _prepared_user_text(prepared)
+    engine = normalize_gate_engine(prepared.get("multimodal_gate_engine"))
+    explicit_flag = bool(prepared.get("voice_explicit_request"))
+    primary_mention = bool(prepared.get("voice_primary_mention"))
+    random_flip = bool(prepared.get("voice_random_flip"))
+    policy_for_check = active_policy if isinstance(active_policy, VoiceReplyPolicy) else static_policy
+    gate = evaluate_voice_turn_gate(
+        user_text=user_text,
+        policy=policy_for_check,
+        primary_mention=primary_mention or explicit_flag,
+        laya_decision=laya_decision if isinstance(laya_decision, Mapping) else None,
+        engine=engine,
+        random_flip=random_flip,
+    )
+    prepared["_voice_multimodal_gate_marker"] = marker
+    prepared["voice_multimodal_gate"] = gate.to_dict()
+    if not gate.allow and isinstance(active_policy, VoiceReplyPolicy):
+        if "configured_voice_reply_policy" not in prepared:
+            prepared["configured_voice_reply_policy"] = active_policy
+        prepared["voice_reply_policy"] = None
+        logger.info(
+            "[CompanionV2][media] stage=gate event_ref=%s media=voice state=suppressed reason=%s tier=%s reply_form=%s",
+            prepared.get("event_ref", "unknown"), gate.reason, gate.tier, gate.reply_form or "-",
+        )
+    elif (gate.allow and gate.tier == "laya_reply_form"
+          and gate.reply_form in {"voice", "text_voice"}
+          and isinstance(static_policy, VoiceReplyPolicy)):
+        activated = active_policy if isinstance(active_policy, VoiceReplyPolicy) else voice_policy_for_turn(static_policy, user_text)
+        if gate.reply_form == "text_voice" and activated.delivery_mode == "voice_only":
+            activated = replace(activated, delivery_mode="voice_and_text")
+        prepared["voice_reply_policy"] = activated
+        logger.info(
+            "[CompanionV2][media] stage=gate event_ref=%s media=voice state=activated reason=%s reply_form=%s",
+            prepared.get("event_ref", "unknown"), gate.reason, gate.reply_form,
+        )
+    return prepared["voice_multimodal_gate"]
+
+
 def voice_turn_note(prepared):
     """Per-turn voice eligibility and overrides carried in the uncached user tail."""
+    apply_multimodal_voice_gate(prepared)
     static_policy = static_voice_reply_policy(prepared)
     if not isinstance(static_policy, VoiceReplyPolicy):
         return ""
@@ -512,7 +588,7 @@ def _voice_only_plain_fallback_speech(core, prepared, visible, policy, *, checke
     if isinstance(prepared, Mapping):
         original = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
         from .core_reply_voice_authoring import is_text_only_request
-        if is_text_only_request(original):
+        if is_text_only_request(original, turn_intent_bundle=prepared.get("laya_turn_bundle")):
             return ""
     detected = detected_speech_language(visible)
     if policy.language != "zh" and detected and detected != policy.language:
@@ -819,6 +895,26 @@ def _schedule_remaining_segment_prefetch(
             continue
         if singsing:
             speech = strip_singing_provider_cue(speech)
+        prefetch_gate = evaluate_voice_delivery_gate(
+            user_text=_prepared_user_text(prepared),
+            reply_text=extracted["visible"],
+            policy=policy,
+            primary_mention=bool(isinstance(prepared, Mapping) and (
+                prepared.get("voice_primary_mention") or prepared.get("voice_explicit_request")
+            )),
+            singing=extracted["singing"],
+            laya_decision=prepared.get("laya_decision") if isinstance(prepared, Mapping) else None,
+            engine=normalize_gate_engine(
+                prepared.get("multimodal_gate_engine") if isinstance(prepared, Mapping) else None
+            ),
+            authored_spans=bool(isinstance(core, dict) and core.get("_voice_authored")),
+        )
+        if not prefetch_gate.allow:
+            prefetch["plans"][idx] = {
+                "skip_state": "multimodal_gate_suppressed",
+                "message": extracted["cleaned_message"],
+            }
+            continue
         chunks = speech_chunks(speech, policy.max_speech_chars, max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS)
         if not chunks:
             prefetch["plans"][idx] = {
@@ -995,6 +1091,33 @@ async def prepare_core_reply_voice_message(
             return cleaned_message
     if singsing:
         speech = strip_singing_provider_cue(speech)
+    user_text = _prepared_user_text(prepared)
+    engine = normalize_gate_engine(
+        prepared.get("multimodal_gate_engine") if isinstance(prepared, Mapping) else None
+    )
+    delivery_gate = evaluate_voice_delivery_gate(
+        user_text=user_text,
+        reply_text=visible,
+        policy=policy,
+        primary_mention=bool(isinstance(prepared, Mapping) and (
+            prepared.get("voice_primary_mention") or prepared.get("voice_explicit_request")
+        )),
+        singing=singing,
+        laya_decision=prepared.get("laya_decision") if isinstance(prepared, Mapping) else None,
+        engine=engine,
+        authored_spans=bool(isinstance(core, dict) and core.get("_voice_authored")),
+    )
+    if not delivery_gate.allow:
+        note["state"] = "multimodal_gate_suppressed"
+        note["gate_reason"] = delivery_gate.reason
+        note["gate_tier"] = delivery_gate.tier
+        logger.info(
+            "[CompanionV2][media] stage=delivery event_ref=%s media=voice state=multimodal_gate_suppressed "
+            "reason=%s tier=%s segment=%s/%s",
+            prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+            delivery_gate.reason, delivery_gate.tier, segment_index + 1, segment_count,
+        )
+        return cleaned_message
     chunks = speech_chunks(speech, policy.max_speech_chars, max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS)
     if not chunks:
         note["state"] = "no_authored_speech"
@@ -1076,6 +1199,8 @@ def prepare_core_reply_voice(event):
     """
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     prepared = core.get("prepared") if isinstance(core, dict) else None
+    if isinstance(prepared, dict):
+        apply_multimodal_voice_gate(prepared)
     if not isinstance(prepared, dict) or not isinstance(prepared.get("voice_reply_policy"), VoiceReplyPolicy):
         return
 

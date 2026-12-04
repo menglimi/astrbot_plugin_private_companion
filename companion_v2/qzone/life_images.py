@@ -22,6 +22,7 @@ from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.qzone.images import PublishImage
 from companion_v2.references.models import ReferenceRole
+from companion_v2.references.prompt_authoring import author_scene_image_prompt, detect_image_prompt_mode
 
 
 KIND = "qzone.life_image"
@@ -144,7 +145,7 @@ class QzoneLifeImageGenerator:
         invocation_id = INVOCATION_PREFIX + suffix
         if self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id=?", (task_id,)) is not None:
             return self._results.get(task_id)
-        self._pending[task_id] = (cleaned, identity)
+        self._pending[task_id] = (cleaned, identity, bool(include_character))
         try:
             with self.runtime.transaction():
                 require(
@@ -171,13 +172,64 @@ class QzoneLifeImageGenerator:
             self._pending.pop(task_id, None)
             self._results.pop(task_id, None)
 
+    async def _character_visuals(self, context, at):
+        role_profile = {}
+        persona = ""
+        if self.app is None:
+            return role_profile, persona
+        try:
+            messages = getattr(self.app, "messages", None)
+            profile_ctx = getattr(messages, "role_profile_context", None)
+            capture = getattr(profile_ctx, "capture", None)
+            if callable(capture):
+                snapshot = capture(context, at) or {}
+                fields = snapshot.get("fields")
+                if isinstance(fields, dict):
+                    role_profile = {k: v[:600] for k, v in fields.items() if isinstance(v, str) and v.strip()}
+        except Exception:
+            role_profile = {}
+        try:
+            maintenance = getattr(self.app, "state_maintenance", None)
+            bindings = getattr(maintenance, "bindings", None)
+            if isinstance(bindings, dict):
+                binding = bindings.get(context.key)
+                if binding is not None and binding[0] == context and isinstance(binding[1], str):
+                    persona = binding[1][:3200]
+            if not persona and callable(getattr(self.port, "outfit_persona", None)):
+                fetched = await self.port.outfit_persona(context)
+                if isinstance(fetched, str):
+                    persona = fetched[:3200]
+        except Exception:
+            persona = ""
+        return role_profile, persona
+
     async def _generate(self, run):
         spec = run.task.spec
         context = spec.context
         at = self.app.now() if callable(getattr(self.app, "now", None)) else self.app.tasks.now()
-        prompt, identity = self._pending[spec.task_id]
+        raw_prompt, identity, include_character = self._pending[spec.task_id]
         if self.quota is not None:
             self.quota.admit_proactive(context, at)
+        operation = "edit" if identity else "generate"
+        if detect_image_prompt_mode(app=self.app, port=self.port, context=context, operation=operation).is_tag_based:
+            role_profile, persona = (
+                await self._character_visuals(context, at) if include_character else ({}, "")
+            )
+            authored = await author_scene_image_prompt(
+                app=self.app,
+                port=self.port,
+                context=context,
+                scene_prompt=raw_prompt,
+                include_character=include_character,
+                role_profile=role_profile,
+                persona=persona,
+                identity=identity,
+                at=at,
+                source="qzone_life_image",
+            )
+            prompt = authored.prompt
+        else:
+            prompt = raw_prompt
         result = await self.port.generate_role_image(
             run,
             prompt,

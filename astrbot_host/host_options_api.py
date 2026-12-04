@@ -19,6 +19,7 @@ from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.outcome import Outcome
 
 from .management_identity import current_request_username, require_management_operator
+from .qq_pre_reply_reaction import read_settings as read_qq_pre_reply_reaction_settings
 from .service_balance import (NEWAPI_DEFAULT_DIVISOR, configured_balance_port,
                               configured_balance_source, display_amount,
                               balance_observation_data, balance_failure_data,
@@ -32,8 +33,12 @@ VOICE_SWITCHES = ("enabled", "singsing_enabled")
 VOICE_FIELDS = frozenset((*VOICE_SWITCHES, "probability", "private_probability", "group_probability"))
 POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_probability", "back_times",
                          "model_reply_enabled", "model_reply_probability",
-                         "context_reply_enabled", "context_delay_seconds"))
+                         "context_reply_enabled", "context_delay_seconds",
+                         "poke_response_mode", "poke_decision_engine"))
 FORWARD_FIELDS = frozenset(("max_forwards", "max_nodes", "max_depth", "parse_nested"))
+QQ_REACTION_FIELDS = frozenset(("enabled", "emoji_id", "scope", "clear_after_reply", "picker_mode"))
+QQ_REACTION_SCOPES = frozenset(("all", "companion"))
+QQ_REACTION_PICKER_MODES = frozenset(("auto_jev", "static", "fixed"))
 
 
 def _document(raw):
@@ -66,6 +71,8 @@ class HostOptionsWebAPI:
                 (PREFIX + "/voice", self.voice, ["POST"], "Save host voice defaults"),
                 (PREFIX + "/poke", self.poke, ["POST"], "Save received-poke replies"),
                 (PREFIX + "/forward_intake", self.forward_intake, ["POST"], "Save forward intake limits"),
+                (PREFIX + "/qq_pre_reply_reaction", self.qq_pre_reply_reaction, ["POST"],
+                 "Save QQ pre-reply reaction settings"),
                 (PREFIX + "/balance", self.balance_status, ["GET"], "Read service balance source status"),
                 (PREFIX + "/balance", self.balance, ["POST"], "Save service balance source"),
                 (PREFIX + "/balance/test", self.balance_test, ["POST"], "Test a service balance source"),
@@ -124,8 +131,19 @@ class HostOptionsWebAPI:
                 "back_times": poke_policy.back_times, "model_reply_enabled": poke_policy.model_reply_enabled,
                 "model_reply_probability": poke_policy.model_reply_probability,
                 "context_reply_enabled": poke_policy.context_reply_enabled,
-                "context_delay_seconds": poke_policy.context_delay_seconds}
+                "context_delay_seconds": poke_policy.context_delay_seconds,
+                "poke_response_mode": poke_policy.poke_response_mode,
+                "poke_decision_engine": poke_policy.poke_decision_engine}
         forward_intake = asdict(forward_policy)
+        raw_qq_reaction = self._config_group(config, "qq_pre_reply_reaction")
+        parsed_qq_reaction = read_qq_pre_reply_reaction_settings({"qq_pre_reply_reaction": raw_qq_reaction})
+        qq_pre_reply_reaction = {
+            "enabled": parsed_qq_reaction["enabled"],
+            "emoji_id": parsed_qq_reaction["emoji_id"],
+            "scope": parsed_qq_reaction["scope"],
+            "clear_after_reply": parsed_qq_reaction["clear_after_reply"],
+            "picker_mode": parsed_qq_reaction["picker_mode"],
+        }
         installation_id = self.controller.runtime.installation_id
         balance_config = self._config_group(config, "service_balance")
         balance_key = balance_config.get("api_key", "")
@@ -165,14 +183,18 @@ class HostOptionsWebAPI:
                    "has_advanced_proxy_url": bool(balance_config.get("advanced_proxy_url")),
                    "edit_token": digest([installation_id, "service_balance", balance_config])}
         return {"voice_reply": voice, "poke": poke, "forward_intake": forward_intake,
+                "qq_pre_reply_reaction": qq_pre_reply_reaction,
                 "service_balance": balance,
                 "forward_bounds": {"max_forwards": MAX_FORWARDS, "max_nodes": MAX_NODES, "max_depth": MAX_DEPTH},
                 "edit_tokens": {"voice": digest([installation_id, "voice_reply", voice]),
                                 "poke": digest([installation_id, "poke", poke]),
                                 "forward_intake": digest([installation_id, "forward_intake", forward_intake]),
+                                "qq_pre_reply_reaction": digest([installation_id, "qq_pre_reply_reaction", qq_pre_reply_reaction]),
                                 "balance": balance["edit_token"]},
                 "apply_modes": {"voice": "restart_host", "poke": "immediate",
-                                "forward_intake": "immediate_next_input", "balance": "immediate"}}
+                                "forward_intake": "immediate_next_input",
+                                "qq_pre_reply_reaction": "immediate",
+                                "balance": "immediate"}}
 
     async def _run(self, group):
         from .web_api import outcome_response
@@ -200,7 +222,7 @@ class HostOptionsWebAPI:
             return outcome_response(Outcome.failed("host_options_save_failed", "the host settings could not be saved"))
 
     def _configure(self, operator, group, data):
-        if group not in {"voice", "poke", "forward_intake", "balance"}:
+        if group not in {"voice", "poke", "forward_intake", "qq_pre_reply_reaction", "balance"}:
             raise TaskError("host_options_request_invalid", "unknown host settings group")
         current = self._view()
         token = current["edit_tokens"][group]
@@ -210,11 +232,42 @@ class HostOptionsWebAPI:
         if group == "balance":
             return self._configure_balance(changes)
         allowed = {"voice": VOICE_FIELDS, "poke": POKE_FIELDS,
-                   "forward_intake": FORWARD_FIELDS}[group]
+                   "forward_intake": FORWARD_FIELDS,
+                   "qq_pre_reply_reaction": QQ_REACTION_FIELDS}[group]
         if set(changes) - allowed:
             raise TaskError("host_options_request_invalid", "only the listed host settings can be changed here")
 
         candidate = deepcopy(dict(self.controller.config))
+        if group == "qq_pre_reply_reaction":
+            section = candidate.setdefault("qq_pre_reply_reaction", {})
+            if type(section) is not dict:
+                raise TaskError("host_options_invalid", "the QQ pre-reply reaction section has an invalid shape")
+            normalized_changes = {}
+            for key, value in changes.items():
+                if key in ("enabled", "clear_after_reply"):
+                    if type(value) is not bool:
+                        raise TaskError("host_options_invalid", "QQ reaction switches must be boolean")
+                    normalized_changes[key] = value
+                elif key == "emoji_id":
+                    if type(value) is not int or value < 0 or value > 999999:
+                        raise TaskError("host_options_invalid", "QQ reaction emoji_id must be a non-negative integer")
+                    normalized_changes[key] = value
+                elif key == "scope":
+                    if type(value) is not str or value not in QQ_REACTION_SCOPES:
+                        raise TaskError("host_options_invalid", "QQ reaction scope must be all or companion")
+                    normalized_changes[key] = value
+                elif key == "picker_mode":
+                    if type(value) is not str or value.strip().lower() not in QQ_REACTION_PICKER_MODES:
+                        raise TaskError("host_options_invalid", "QQ reaction picker_mode must be auto_jev or static")
+                    cleaned = value.strip().lower()
+                    normalized_changes[key] = "static" if cleaned in ("static", "fixed") else "auto_jev"
+            section.update(normalized_changes)
+            apply_mode = "immediate"
+            save = getattr(self.controller, "save_plugin_config", None)
+            if not callable(save):
+                raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
+            save(candidate)
+            return {"saved": True, "apply_mode": apply_mode, **self._view()}
         if group == "voice":
             section = candidate.setdefault("voice_reply", {})
             if type(section) is not dict:
@@ -468,6 +521,9 @@ class HostOptionsWebAPI:
 
     async def forward_intake(self):
         return await self._run("forward_intake")
+
+    async def qq_pre_reply_reaction(self):
+        return await self._run("qq_pre_reply_reaction")
 
     async def balance(self):
         return await self._run("balance")

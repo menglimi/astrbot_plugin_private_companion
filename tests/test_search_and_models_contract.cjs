@@ -173,7 +173,7 @@ test("Contract: ALL config search entries resolve to valid routes, subtabs, DOM 
   ];
   const validOutputTabs = new Set(["visual", "capabilities", "gallery", "materials", "creation"]);
   const validExpressionModules = new Set(["expression-text", "expression-voice", "expression-reaction", "expression-platform", "expression-group"]);
-  const validDecisionViews = new Set(["overview", "response", "tempo", "safety", "guard", "group"]);
+  const validDecisionViews = new Set(["laya", "overview", "response", "tempo", "safety", "guard", "group"]);
   const validUnderstandingTabs = new Set(["overview", "image", "video", "file", "web", "forwards"]);
   const validContactViews = new Set(["dial", "morning", "tests", "purposes", "gates", "budgets", "sources", "materials"]);
   const validModelsTabs = new Set(["fn", "voice", "image", "search", "laya", "pricing", "quota"]);

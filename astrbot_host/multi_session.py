@@ -24,8 +24,8 @@ from companion_v2.adapters.astrbot.platform_sender import AstrBotPlatformSender
 from companion_v2.adapters.astrbot.presence import native_presence_port
 from companion_v2.adapters.astrbot.provider import AstrBotTextProvider, REPLY_TASK_CAPABILITIES
 from companion_v2.configuration.store import open_configuration_store
-from companion_v2.adapters.astrbot.provider_catalog import (TextProviderSettings, assemble_providers,
-    attach_native_video, loaded_routing)
+from companion_v2.adapters.astrbot.provider_catalog import (TextProviderSettings, apply_global_fallback_profiles,
+    assemble_providers, attach_native_video, loaded_routing)
 from companion_v2.model_gateway.pricing import tariff_resolver_for
 from companion_v2.adapters.astrbot.tools import CompositeAstrBotToolPort
 from companion_v2.configuration.registry import FieldRegistry
@@ -61,6 +61,7 @@ from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, Auth
 from companion_v2.identity_policy.personas import ConversationRoute
 from companion_v2.identity_policy.personas import RuntimeIdentity
 from companion_v2.model_gateway.fallbacks import fallback_ids
+from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile
 from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS, ModelTaskProfile, provider_supports_task
 from companion_v2.model_gateway.output_defaults import with_thinking_margins
 from companion_v2.model_gateway.routing import configuration_fields
@@ -82,7 +83,7 @@ from .live_provider_catalog import (
     get_live_provider,
     live_provider_ids_if_available,
 )
-from .model_settings import PROVIDER_OUTPUT_FLOOR, conversation_provider_resolver
+from .model_settings import PROVIDER_OUTPUT_FLOOR, conversation_provider_resolver, live_global_auto_provider
 from .group_settings import GroupTarget
 from .group_admission import group_trigger_facts, mentioned_account_ids
 from .voice import NativeVoiceReply, singsing_config_origin, singsing_route_available
@@ -521,7 +522,7 @@ class MultiHostSession:
                  provider_fingerprint, runtime_instance_id, now, native_tool_port=None, news_port=None,
                  solar_term_port=None, qzone_transport=None, balance_port=None, weather_ports=None,
                  persona_window_snapshot_lookup=None, persona_window_snapshot_update=None, private_session_lookup=None,
-                 search_port_factory=None, connection_manager=None):
+                 search_port_factory=None, connection_manager=None, config_reader=None):
         self.runtime, self.settings, self.authority, self.types, self.now = runtime, settings, authority, native_types, now
         self.native_tool_port = native_tool_port
         self.search_port_factory = search_port_factory
@@ -614,19 +615,33 @@ class MultiHostSession:
                     screen_interpretation_profile(common.provider_id),
                     phone_profile(common.provider_id, max_output_tokens=min(1024, common.max_output_tokens)),
                     reality_text_profile(common.provider_id),
+                    image_prompt_authoring_profile(common.provider_id, max_output_tokens=min(4096, common.max_output_tokens)),
                     *authoring_profiles(common.provider_id, draft_tokens=common.max_output_tokens),
                     *writing_profiles(common.provider_id, max_output_tokens=common.max_output_tokens),
                     *((image_narration_profile(image_provider),) if image_provider is not None else ()),
                     *((video_narration_profile(video_provider),) if video_provider is not None else ()))
-        backups = fallback_ids(fallback_provider_id)
-        if backups:
-            local_by_id = dict(local_providers)
-            profiles = tuple(replace(profile, default_fallback="\n".join(
-                provider_id for provider_id in backups if provider_id != profile.default_provider
-                and provider_supports_task(profile.kind, profile.capabilities, local_by_id[provider_id])))
-                for profile in profiles)
+        profiles = apply_global_fallback_profiles(profiles, fallback_provider_id, local_providers)
         # The host budget is a reply budget; structural tasks register a larger default.
         profiles = with_thinking_margins(profiles)
+        local_providers_by_id = dict(local_providers)
+
+        def _resolve_local_provider(provider_id):
+            host = getattr(self, "host", None)
+            router = getattr(getattr(host, "application", None), "router", None)
+            if router is not None:
+                return router.provider_for(provider_id)
+            return local_providers_by_id.get(provider_id)
+
+        auto_provider = (
+            live_global_auto_provider(
+                native_context,
+                config_reader=config_reader,
+                native_types=native_types,
+                provider_resolver=_resolve_local_provider,
+            )
+            if config_reader is not None
+            else None
+        )
         modes = ["onebot_private", "onebot_group"]
         self.sender_binding = ProviderBinding("message.delivery", "astrbot-multi." + ".".join(modes),
             native_types.version, digest([runtime.installation_id, *modes]))
@@ -644,7 +659,8 @@ class MultiHostSession:
             registry=FieldRegistry(version="astrbot-multi.v1", fields=registry_fields),
             profiles=profiles, providers=tuple(model.local_provider() for model in self.models), budget=common.budget,
             budget_soft=common.budget_soft,
-            default_provider_resolver=conversation_provider_resolver(native_context),
+            default_provider_resolver=conversation_provider_resolver(
+                native_context, global_auto_provider=auto_provider),
             provider_lookup=self._load_model_provider,
             live_provider_ids=self._live_provider_ids,
             catalog_signature=self._catalog_signature,
@@ -667,6 +683,10 @@ class MultiHostSession:
             wake_port=self._wake_snapshot,
             presence_port=MultiPresence(self))
         self.application = self.host.application
+        from .external_memory import background_external_memory_reader
+        self.application.proactive.attach_external_memory(
+            background_external_memory_reader(native_context, self.application)
+        )
         from .account_recovery import AccountExecutionGuard
         connection_guard = AccountExecutionGuard(self.bridge.connections, self.runtime)
         self.application.tasks.bind_execution_guard(connection_guard)
@@ -1467,6 +1487,15 @@ class MultiHostSession:
                             segmentation_settings["t2i_segmentation_mode"] = t2i_mode
                         else:
                             segmentation_settings["t2i_segmentation_mode"] = "per_segment"
+                        raw_interrupt_mode = snapshot.values.get(GROUP + ".private_interrupt_mode", "text_only")
+                        if raw_interrupt_mode in ("text_only", "off", "all"):
+                            segmentation_settings["private_interrupt_mode"] = raw_interrupt_mode
+                        else:
+                            segmentation_settings["private_interrupt_mode"] = "text_only"
+                        from companion_v2.conversation.multimodal_gate import normalize_gate_engine
+                        multimodal_gate_engine = normalize_gate_engine(
+                            snapshot.values.get(GROUP + ".multimodal_gate_engine", "auto_jev")
+                        )
                         if context.scope.kind is ScopeKind.PRIVATE:
                             try:
                                 from companion_v2.role_work.state import humanized
@@ -1516,6 +1545,46 @@ class MultiHostSession:
                                 base_text, parsed_forwards, adaptation_enabled=False,
                             ),
                         )
+                channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
+                laya_turn_bundle = None
+                laya_bundle_decision = None
+                if not group_admission or group_admission.get("reason") != "repeat":
+                    try:
+                        from .turn_intent_router import prepare_turn_intent_bundle
+                        voice_hint = (
+                            captured_voice_policy
+                            if voice_settings_available
+                            else (self.settings.common.voice_reply_policy
+                                  if self.settings.common.voice_reply_enabled else None)
+                        )
+                        bundle_carrier = {
+                            "channel": channel,
+                            "turn_id": turn_id,
+                            "event_id": captured.event_id,
+                            "context": context,
+                            "native_input": captured,
+                            "text": captured.text,
+                            **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
+                            **({"group_trigger": dict(group_trigger)} if group_trigger is not None else {}),
+                        }
+                        laya_turn_bundle = await prepare_turn_intent_bundle(
+                            event=event,
+                            application=self.application,
+                            context=context,
+                            captured=captured,
+                            prepared=bundle_carrier,
+                            scope_kind=channel,
+                            at=self.now(),
+                            voice_policy=voice_hint,
+                            group_admission=group_admission,
+                            group_trigger=group_trigger,
+                            include_group_decision=(channel == "group"),
+                        )
+                        laya_bundle_decision = bundle_carrier.get("_laya_bundle_decision")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        logger.warning("[CompanionV2] Laya 单次意图路由准备降级 error_type=%s", type(error).__name__)
                 prompt_instruction, stable_prompt_instruction = "", ""
                 prompt_context_instruction, prompt_context_blocks = "", ()
                 context_sections, expression_signal_ids = (), ()
@@ -1526,32 +1595,46 @@ class MultiHostSession:
                 static_contract_features = None
                 native_contact_parts = ()
                 context_materials, preparation_steps = (), ()
-                channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
                 presealed_laya_decision = None
                 presealed_laya_cache = None
                 presealed_style_decision = None
                 try:
-                    from .core_reply_context import build_core_reply_prompt
+                    from .core_reply_context import build_core_reply_prompt_async
                     if not group_admission or group_admission.get("reason") != "repeat":
                         build_started_at = self.now()
-                        keyword_entries = ()
-                        registry = getattr(self.application, "keyword_materials", None)
-                        if registry is not None:
+                        from .external_memory import prepare_external_memory
+                        from .knowledge_sources import prepare_official_knowledge_hits
+
+                        async def _load_keywords():
+                            registry = getattr(self.application, "keyword_materials", None)
+                            if registry is None:
+                                return ()
                             try:
-                                keyword_entries = await registry.prepare(
+                                return await registry.prepare(
                                     context, getattr(captured, "text", "") or "", at=self.now())
                             except Exception as error:
                                 logger.warning("[CompanionV2] 关键词材料未注入 error_type=%s",
                                                type(error).__name__)
-                        health_material = await self._huawei_health_material(context, self.now())
-                        from .external_memory import prepare_external_memory
-                        external_memory = await prepare_external_memory(
-                            self.bridge.context, self.application, context, captured)
-                        from .knowledge_sources import prepare_official_knowledge_hits
-                        official_knowledge_hits = await prepare_official_knowledge_hits(
-                            self.application, context, getattr(captured, "text", "") or "")
+                                return ()
+
+                        (
+                            keyword_entries,
+                            health_material,
+                            external_memory,
+                            official_knowledge_hits,
+                            private_group_context,
+                        ) = await asyncio.gather(
+                            _load_keywords(),
+                            self._huawei_health_material(context, self.now()),
+                            prepare_external_memory(
+                                self.bridge.context, self.application, context, captured,
+                                **({"turn_intent_bundle": laya_turn_bundle} if laya_turn_bundle is not None else {}),
+                            ),
+                            prepare_official_knowledge_hits(
+                                self.application, context, getattr(captured, "text", "") or ""),
+                            self._private_group_context(context, captured),
+                        )
                         prompt_at = self.now()
-                        private_group_context = await self._private_group_context(context, captured)
                         try:
                             from .core_reply_decision import preseal_laya_for_expression_style
                             draft_prepared = {
@@ -1565,11 +1648,18 @@ class MultiHostSession:
                                 "group_trigger": group_trigger,
                                 **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
                             }
-                            presealed_laya_decision = await preseal_laya_for_expression_style(
-                                event, draft_prepared, application=self.application, at=prompt_at,
-                            )
-                            presealed_laya_cache = draft_prepared.get("_presealed_laya")
-                            presealed_style_decision = draft_prepared.get("laya_style_decision")
+                            if laya_turn_bundle is None:
+                                presealed_laya_decision = await preseal_laya_for_expression_style(
+                                    event, draft_prepared, application=self.application, at=prompt_at,
+                                )
+                                presealed_laya_cache = draft_prepared.get("_presealed_laya")
+                                presealed_style_decision = draft_prepared.get("laya_style_decision")
+                            else:
+                                presealed_style_decision = {
+                                    name: choice for name in ("reply_intent", "reply_style")
+                                    if (choice := getattr(laya_turn_bundle, name, None)) is not None
+                                } or None
+                                presealed_laya_decision = presealed_style_decision
                         except asyncio.CancelledError:
                             raise
                         except Exception as error:
@@ -1578,8 +1668,8 @@ class MultiHostSession:
                         # 组装提示词要遍历来源依赖并逐节点读库；放在事件循环上会
                         # 让整条消息（以及同进程的群聊）一起卡住十几秒。
                         # 这一步是纯读：放到工作线程，锁仍是同一把，顺序不变。
-                        prompt = await asyncio.to_thread(
-                            build_core_reply_prompt, self.application, context, captured, at=prompt_at,
+                        prompt = await build_core_reply_prompt_async(
+                            self.application, context, captured, at=prompt_at,
                             keyword_materials=keyword_entries,
                             health_material=health_material,
                             external_memory=external_memory,
@@ -1613,15 +1703,27 @@ class MultiHostSession:
                     try:
                         from .core_reply_reaction_delivery import prepare_reaction_turn
                         reaction_reply_enabled = prepare_reaction_turn(
-                            getattr(self.application.tools, "semantic", None), context, captured, turn_id)
+                            getattr(self.application.tools, "semantic", None), context, captured, turn_id,
+                            **({"turn_intent_bundle": laya_turn_bundle} if laya_turn_bundle is not None else {}))
                     except Exception as error:
                         logger.warning("[CompanionV2] 表情回复准备降级 error_type=%s", type(error).__name__)
                 voice_policy, configured_voice_policy = None, None
                 singsing_enabled = False
                 configured_singsing_enabled = False
                 voice_primary_mention = False
+                voice_explicit_request = False
+                voice_random_flip = False
+                voice_multimodal_gate = None
+                try:
+                    multimodal_gate_engine
+                except NameError:
+                    multimodal_gate_engine = "auto_jev"
                 is_group_repeat = group_admission and group_admission.get("reason") == "repeat"
                 if not is_group_repeat:
+                    from companion_v2.conversation.multimodal_gate import (
+                        evaluate_voice_turn_gate,
+                        is_explicit_voice_request,
+                    )
                     from companion_v2.conversation.voice_reply import eligible, voice_policy_for_turn
                     if voice_settings_available:
                         configured_voice_policy = captured_voice_policy
@@ -1646,17 +1748,24 @@ class MultiHostSession:
                     if admin_override is not None:
                         configured_voice_policy = configured_voice_policy or admin_override
                         voice_policy = admin_override
+                        voice_explicit_request = True
                     elif configured_voice_policy is not None:
-                        candidate = voice_policy_for_turn(configured_voice_policy, captured.text)
+                        bundle_kw = {"turn_intent_bundle": laya_turn_bundle} if laya_turn_bundle is not None else {}
+                        candidate = voice_policy_for_turn(configured_voice_policy, captured.text, **bundle_kw)
                         primary_mention = self._core_user_mention_matches(
                             event, context, candidate, captured.text, captured.at)
+                        voice_explicit_request = is_explicit_voice_request(
+                            captured.text, policy=candidate, primary_mention=primary_mention)
+                        voice_random_flip = (
+                            candidate.chance(channel) < 1.0 and not voice_explicit_request
+                        )
                         allow_singing = (getattr(self.settings.common, "voice_singsing_enabled", False)
                                          and candidate.uses_model_tags and candidate.direction_mode != "off")
                         voice_eligible = eligible(candidate, input_text=captured.text, kind=channel,
-                                                  batch_id=turn_id, primary_mention=primary_mention)
+                                                  batch_id=turn_id, primary_mention=primary_mention, **bundle_kw)
                         if allow_singing and (voice_eligible or eligible(
                                 candidate, input_text=captured.text, kind=channel, batch_id=turn_id,
-                                primary_mention=primary_mention, allow_singing=True)):
+                                primary_mention=primary_mention, allow_singing=True, **bundle_kw)):
                             if (candidate.provider_for_language(channel)
                                     == configured_voice_policy.provider_for_language(channel)):
                                 singsing_enabled = configured_singsing_enabled
@@ -1665,16 +1774,30 @@ class MultiHostSession:
                                     self.bridge.context, event.unified_msg_origin,
                                     candidate.provider_for_language(channel), config_umo=singsing_config_origin(event))
                         if voice_eligible or singsing_enabled:
-                            if primary_mention:
-                                voice_primary_mention = True
-                                mention_prompt = "主要用户的已认证账号在本轮原生消息中被提及，且正文命中定向语音词。"
-                                extra_prompt = "\n".join(part for part in (
-                                    candidate.extra_prompt.strip(), mention_prompt,
-                                    candidate.primary_mention_prompt.strip()) if part)
-                                candidate = replace(candidate, trigger_mode="adaptive", cooldown_seconds=0,
-                                    private_cooldown_seconds=-1, group_cooldown_seconds=-1,
-                                                    extra_prompt=extra_prompt)
-                            voice_policy = candidate
+                            gate = evaluate_voice_turn_gate(
+                                user_text=captured.text,
+                                policy=candidate,
+                                primary_mention=primary_mention,
+                                engine=multimodal_gate_engine,
+                                random_flip=voice_random_flip,
+                            )
+                            voice_multimodal_gate = gate.to_dict()
+                            if gate.allow or singsing_enabled:
+                                if primary_mention:
+                                    voice_primary_mention = True
+                                    mention_prompt = "主要用户的已认证账号在本轮原生消息中被提及，且正文命中定向语音词。"
+                                    extra_prompt = "\n".join(part for part in (
+                                        candidate.extra_prompt.strip(), mention_prompt,
+                                        candidate.primary_mention_prompt.strip()) if part)
+                                    candidate = replace(candidate, trigger_mode="adaptive", cooldown_seconds=0,
+                                        private_cooldown_seconds=-1, group_cooldown_seconds=-1,
+                                                        extra_prompt=extra_prompt)
+                                voice_policy = candidate
+                            else:
+                                logger.info(
+                                    "[CompanionV2][media] stage=gate media=voice state=suppressed reason=%s tier=%s",
+                                    gate.reason, gate.tier,
+                                )
                 from .fish_audio import provider_direction
                 voice_direction = await provider_direction(self.bridge.context, voice_policy, event.unified_msg_origin, channel)
                 if configured_voice_policy is None:
@@ -1753,8 +1876,14 @@ class MultiHostSession:
                     "configured_voice_singsing_enabled": configured_singsing_enabled,
                     "configured_voice_provider_instruction": configured_voice_direction,
                     "voice_primary_mention": voice_primary_mention,
+                    "voice_explicit_request": voice_explicit_request,
+                    "voice_random_flip": voice_random_flip,
+                    "voice_multimodal_gate": voice_multimodal_gate,
+                    "multimodal_gate_engine": multimodal_gate_engine,
                     "voice_provider_instruction": voice_direction,
                     "reaction_reply_enabled": reaction_reply_enabled,
+                    "laya_turn_bundle": laya_turn_bundle,
+                    **({"_laya_bundle_decision": laya_bundle_decision} if laya_bundle_decision is not None else {}),
                 })
             except TaskError as error:
                 return CoreReplyOutcome.from_failure(error)

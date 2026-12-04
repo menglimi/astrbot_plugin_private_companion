@@ -39,7 +39,7 @@ class SearchCatalogUnitTests(unittest.TestCase):
         catalog = build_search_catalog(fake_controller)
         self.assertEqual(catalog["version"], 1)
         self.assertGreaterEqual(len(catalog["model_tasks"]), 25)
-        self.assertEqual(len(catalog["plugin_config"]), 113)
+        self.assertEqual(len(catalog["plugin_config"]), 120)
 
         by_path = {item["path"]: item for item in catalog["plugin_config"]}
         self.assertIs(by_path["performance.enabled"]["current_value"], True)
@@ -78,8 +78,8 @@ class SearchCatalogUnitTests(unittest.TestCase):
         result = run_audit()
         self.assertTrue(result["ok"], f"Search coverage audit failed: {result['errors']}")
         self.assertEqual(result["errors"], [])
-        self.assertEqual(result["conf_schema_visible_count"], 113)
-        self.assertEqual(result["models_page_task_count"], 25)
+        self.assertEqual(result["conf_schema_visible_count"], 120)
+        self.assertGreaterEqual(result["models_page_task_count"], 25)
         self.assertEqual(result["frontend"]["native_extension_fields"], 277)
         self.assertEqual(result["frontend"]["learning_subtabs_count"], 8)
         self.assertGreaterEqual(result["frontend"]["performance_tuning_count"], 13)
@@ -126,7 +126,7 @@ class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ok["status"], "ok")
         data = ok["data"]
         self.assertEqual(data["version"], 1)
-        self.assertEqual(len(data["plugin_config"]), 113)
+        self.assertEqual(len(data["plugin_config"]), 120)
         self.assertEqual(len(data["native_extensions"]), 4)
         self.assertGreaterEqual(len(data["model_tasks"]), 25)
 

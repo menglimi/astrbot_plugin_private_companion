@@ -165,17 +165,15 @@ test("完整小屋按当前 Bot 与角色切换工作区", {skip:chromium ? fals
     await openModelConfig();
     await page.waitForFunction(()=>document.querySelector("select[data-model-field='provider'] option:checked")?.textContent.includes("model-a"));
     await closeModelConfig();
-    assert.equal(await page.locator("[data-model-layer='window']").isDisabled(),true);
+    assert.equal(await page.locator("[data-model-active-layer='role']").count(),1);
     await page.locator("[data-role-window]").selectOption("group-a");
     await page.waitForFunction(()=>CompanionProduct.selection().target_id === "group-a");
-    await page.locator("[data-model-layer='window']").click();
-    await page.waitForFunction(()=>document.querySelector("[data-model-layer='window']")?.getAttribute("aria-pressed")==="true");
+    await page.waitForFunction(()=>document.querySelector("[data-model-active-layer='window']") !== null);
     assert.ok(data.calls.some(call=>call.endpoint.endsWith("/group-a/roles/shared-role/model") && call.params.layer === "window"));
   });
 
   await t.test("有真实模型草稿时取消切换保留角色与输入", async () => {
     await closeModelConfig();
-    await page.locator("[data-model-layer='role']").click();
     await openModelConfig("memory.reflect");
     const adv = page.locator("[data-fncard='memory.reflect'] .model-adv");
     if ((await adv.getAttribute("open")) === null) {

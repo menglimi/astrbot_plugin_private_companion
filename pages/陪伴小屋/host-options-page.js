@@ -114,26 +114,54 @@ window.CompanionHostOptionsPage = (() => {
     </details>`;
   }
 
+  const POKE_RESPONSE_MODE_OPTIONS = [
+    ["independent", "独立判定回复与回戳"],
+    ["weighted_pool", "权重随机池"],
+    ["after_reply_legacy", "仅回复后再回戳"],
+  ];
+  const POKE_DECISION_ENGINE_OPTIONS = [
+    ["auto_jev", "自动优先 Laya JEV"],
+    ["llm", "轻量 LLM 辅助"],
+    ["rules_only", "仅概率规则"],
+  ];
+
+  function renderSelectOptions(options, current) {
+    return options.map(([val, label]) =>
+      `<option value="${esc(val)}" ${current === val ? "selected" : ""}>${esc(label)}</option>`
+    ).join("");
+  }
+
   function renderPoke() {
     const value = state.poke;
     if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取戳一戳回应设置…</p>';
     if (!value) return `<div class="host-options-empty" role="status"><p>${esc(state.error || "戳一戳回应设置暂时不可用。")}</p>
       <button type="button" class="button small" data-host-reload>重新读取</button></div>`;
     const replies = value.replies.map(esc).join("\n");
+    const responseMode = POKE_RESPONSE_MODE_OPTIONS.some(([val]) => val === value.poke_response_mode)
+      ? value.poke_response_mode : "independent";
+    const decisionEngine = POKE_DECISION_ENGINE_OPTIONS.some(([val]) => val === value.poke_decision_engine)
+      ? value.poke_decision_engine : "auto_jev";
     return `<section class="host-options-panel" aria-label="收到戳一戳回应">
       <header class="host-options-heading"><div><h3>收到戳一戳</h3>
         <p>仅响应已配置目标发给当前 Bot 的 OneBot 戳一戳。保存后立即生效。</p></div></header>
+      <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含戳一戳决策与 QQ 回复前表情）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>
       <form data-host-form="poke" novalidate>
         <div class="host-options-row"><div class="host-options-copy"><strong>回应收到的戳一戳</strong>
           <small>关闭后仍可单独保留下方短句和概率设置。</small></div>
           <label class="host-options-switch"><input type="checkbox" role="switch" name="enabled" data-wb-field="enabled" ${value.enabled ? "checked" : ""}>
             <span>${value.enabled ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>戳一戳响应模式</strong>
+          <small>独立判定支持纯回戳不发文字、仅回文字、双响应或忽略；权重随机池按回复/回戳概率分配四类结果；旧模式仅在决定文字回复后再判定是否回戳。</small></div>
+          <select class="host-options-select" name="poke_response_mode" data-wb-field="poke_response_mode">${renderSelectOptions(POKE_RESPONSE_MODE_OPTIONS, responseMode)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>戳一戳智能决策引擎</strong>
+          <small>自动优先 Laya JEV 时结合当前状态与场景做四选一及流 B 前置门控（不可用时静默回退本地概率规则）；轻量 LLM 复用任务模型路由；仅概率规则全程零模型开销。</small></div>
+          <select class="host-options-select" name="poke_decision_engine" data-wb-field="poke_decision_engine">${renderSelectOptions(POKE_DECISION_ENGINE_OPTIONS, decisionEngine)}</select></div>
         <div class="host-options-row"><div class="host-options-copy"><strong>回复概率</strong>
-          <small>决定收到戳一戳后是否回复。</small></div>
+          <small>决定收到戳一戳后是否发送文字回复（独立判定与权重随机池下与回戳概率相互解耦）。</small></div>
           <label class="host-options-percent"><input type="number" name="trigger_probability" min="0" max="100" step="1"
             inputmode="numeric" data-wb-field="trigger_probability" value="${percent(value.trigger_probability)}"><span>%</span></label></div>
         <div class="host-options-row"><div class="host-options-copy"><strong>回戳概率</strong>
-          <small>平台支持时，决定回复后是否再戳回去。</small></div>
+          <small>平台支持时，按响应模式决定是否戳回去；独立判定与权重随机池下支持「仅回戳不发文字」。</small></div>
           <label class="host-options-percent"><input type="number" name="back_probability" min="0" max="100" step="1"
             inputmode="numeric" data-wb-field="back_probability" value="${percent(value.back_probability)}"><span>%</span></label></div>
         <div class="host-options-row"><div class="host-options-copy"><strong>连续回戳次数</strong>
@@ -277,6 +305,8 @@ window.CompanionHostOptionsPage = (() => {
         const delaySeconds = Number(delayRaw);
         if (!Number.isInteger(delaySeconds) || delaySeconds < 0 || delaySeconds > 30)
           throw new Error("上下文接话延迟请输入 0 到 30 之间的整数。");
+        const modeControl = formElement(form, "poke_response_mode");
+        const engineControl = formElement(form, "poke_decision_engine");
         changes = {enabled: !!formElement(form, "enabled")?.checked,
           trigger_probability: fraction(form, "trigger_probability"),
           back_probability: fraction(form, "back_probability"), back_times: backTimes,
@@ -284,6 +314,18 @@ window.CompanionHostOptionsPage = (() => {
           model_reply_probability: fraction(form, "model_reply_probability"), replies,
           context_reply_enabled: !!formElement(form, "context_reply_enabled")?.checked,
           context_delay_seconds: delaySeconds};
+        if (modeControl) {
+          const responseMode = String(modeControl.value || "").trim();
+          if (!POKE_RESPONSE_MODE_OPTIONS.some(([val]) => val === responseMode))
+            throw new Error("请选择有效的戳一戳响应模式。");
+          changes.poke_response_mode = responseMode;
+        }
+        if (engineControl) {
+          const decisionEngine = String(engineControl.value || "").trim();
+          if (!POKE_DECISION_ENGINE_OPTIONS.some(([val]) => val === decisionEngine))
+            throw new Error("请选择有效的戳一戳智能决策引擎。");
+          changes.poke_decision_engine = decisionEngine;
+        }
       } else {
         changes = {};
         const labels = {max_forwards: "每条消息中的转发数", max_nodes: "节点数", max_depth: "嵌套深度"};
@@ -386,8 +428,10 @@ window.CompanionHostOptionsPage = (() => {
       field, label, help: "", section: "defaults", sectionTitle, sectionCount: 1, aliases}));
     const poke = [
       ["enabled", "回应收到的戳一戳", "收到戳一戳", ["戳一戳", "戳戳"]],
+      ["poke_response_mode", "戳一戳响应模式", "收到戳一戳", ["独立判定回复与回戳", "权重随机池", "仅回复后再回戳", "纯回戳", "只回戳", "解耦", "拍一拍"]],
+      ["poke_decision_engine", "戳一戳智能决策引擎", "收到戳一戳", ["自动优先 Laya JEV", "轻量 LLM 辅助", "仅概率规则", "Laya", "JEV", "智能门控", "流B门控", "拍一拍"]],
       ["trigger_probability", "回复概率", "收到戳一戳", ["回应概率", "戳一戳"]],
-      ["back_probability", "回戳概率", "收到戳一戳", ["戳一戳"]],
+      ["back_probability", "回戳概率", "收到戳一戳", ["戳一戳", "纯回戳", "反戳"]],
       ["back_times", "连续回戳次数", "收到戳一戳", ["连戳", "回戳次数"]],
       ["model_reply_enabled", "模型即兴回复", "收到戳一戳", ["模型", "即兴回复"]],
       ["model_reply_probability", "模型回复概率", "收到戳一戳", ["模型", "即兴回复"]],

@@ -25,8 +25,12 @@ REGEX_SECONDS = 0.05
 _PROTOCOL_LT = VOICE_PROTOCOL_LT
 _PROTOCOL_GT = VOICE_PROTOCOL_GT
 REACTION_EXPRESSION_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*reaction[\s._-]*expression"
+TRAILING_META_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*meta"
 CLOSING_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*closing"
 BOUNDARY_FLAG_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*(?:boundary|harassment)[\s._-]*flag"
+_TRAILING_META_SELF_CLOSING = re.compile(
+    rf"(?is){_PROTOCOL_LT}\s*{TRAILING_META_TAG_NAME}\b[^<>]*?/\s*{_PROTOCOL_GT}"
+)
 _CLOSING_PROTOCOL_TAG = re.compile(
     rf"(?is){_PROTOCOL_LT}\s*/?\s*{CLOSING_TAG_NAME}\b[^>]*?/?\s*{_PROTOCOL_GT}"
     rf"(?:\s*{_PROTOCOL_LT}\s*/\s*{CLOSING_TAG_NAME}\s*{_PROTOCOL_GT})?"
@@ -57,14 +61,6 @@ _REACTION_EXPRESSION_TAG = re.compile(
 )
 _REACTION_EXPRESSION_BARE_TAG = re.compile(
     rf"(?is){_PROTOCOL_LT}\s*/?\s*{REACTION_EXPRESSION_TAG_NAME}\b(?![^>]*>)"
-)
-_REACTION_EXPRESSION_OPEN_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*{REACTION_EXPRESSION_TAG_NAME}\b[^>]*?{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
-)
-_REACTION_EXPRESSION_CLOSE_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*/\s*{REACTION_EXPRESSION_TAG_NAME}\s*{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
 )
 # A provider that cannot parse a tool call returns it as completion text.
 # DeepSeek's DSML envelope is the shape observed in a group turn:
@@ -272,6 +268,8 @@ _CONTROL_TAG_NAMES = tuple(
 
 def _control_family_pattern(name, aliases):
     """The tolerant name spelling accepted for one registered family."""
+    if name == "pc_meta":
+        return TRAILING_META_TAG_NAME
     if name == "pc_reaction_expression":
         return REACTION_EXPRESSION_TAG_NAME
     if name == "tts":
@@ -540,20 +538,24 @@ def _clean_control_segment(segment, rules, *, truncate):
     for _pass in range(2):
         before = segment
         for _name, patterns in rules:
-            if patterns["probe"].search(segment) is None:
+            has_probe = patterns["probe"].search(segment) is not None
+            has_bare = patterns["bare_open"] is not None and patterns["bare_open"].search(segment) is not None
+            if not has_probe and not has_bare:
                 continue
-            if _may_have_control_pair(segment, patterns):
-                for pair, close_probe in zip(patterns["pairs"], patterns["pair_probes"]):
-                    if close_probe.search(segment) is not None:
-                        segment = pair.sub("", segment)
-            # With any closing tag present, never truncate: an oversized or
-            # malformed pair must not silently consume the user's prose.
-            if truncate and patterns["truncated"] and patterns["any_close"].search(segment) is None:
-                for pattern in patterns["truncated"]:
-                    segment = pattern.sub("", segment)
+            if has_probe:
+                if _may_have_control_pair(segment, patterns):
+                    for pair, close_probe in zip(patterns["pairs"], patterns["pair_probes"]):
+                        if close_probe.search(segment) is not None:
+                            segment = pair.sub("", segment)
+                # With any closing tag present, never truncate: an oversized or
+                # malformed pair must not silently consume the user's prose.
+                if truncate and patterns["truncated"] and patterns["any_close"].search(segment) is None:
+                    for pattern in patterns["truncated"]:
+                        segment = pattern.sub("", segment)
             if patterns["bare_open"] is not None:
                 segment = patterns["bare_open"].sub("", segment)
-            segment = _drop_excess_control_closes(segment, patterns)
+            if has_probe:
+                segment = _drop_excess_control_closes(segment, patterns)
         if segment == before:
             break
     return segment
@@ -656,11 +658,49 @@ def unwrap_text_emit_calls(text):
 
 
 def has_closing_tag(text):
-    """Return True when prose outside markdown code carries a model-authored <pc_closing/> tag."""
+    """Return True when prose outside markdown code carries <pc_closing/> or <pc_meta> closing=true."""
     if type(text) is not str or not text:
         return False
     masked, _restore = _mask_control_code_spans(text)
-    return _CLOSING_PROTOCOL_TAG.search(masked) is not None
+    if _CLOSING_PROTOCOL_TAG.search(masked) is not None:
+        return True
+    if "meta" in masked.casefold():
+        from .trailing_meta import extract_trailing_meta
+        _, meta = extract_trailing_meta(text)
+        return meta.closing is True
+    return False
+
+
+def strip_trailing_meta_protocol(text):
+    """Strip invisible <pc_meta>...</pc_meta> (and self-closing <pc_meta/>) outside code spans."""
+    if type(text) is not str or not text:
+        return text
+    if "meta" not in text.casefold():
+        return text
+    cleaned = strip_paired_control_blocks(text, exclude=("tts", "pc_reaction_expression", "pc_member_safety",
+                                                         "personality_sync", "thinking", "system_reminder",
+                                                         "think", "timer", "private_companion_context",
+                                                         "core_memory", "reference_data"))
+    masked, restore = _mask_control_code_spans(cleaned)
+    if _TRAILING_META_SELF_CLOSING.search(masked) is not None:
+        cleaned = _restore_control_code_spans(_TRAILING_META_SELF_CLOSING.sub("", masked), restore)
+    return cleaned
+
+
+def has_internal_trailing_protocol(text):
+    """Fast check for invisible trailing protocol markers in plain reply text."""
+    if type(text) is not str or not text:
+        return False
+    folded = text.casefold()
+    if "pc" not in folded:
+        return False
+    return (
+        "meta" in folded
+        or ("reaction" in folded and "expression" in folded)
+        or "closing" in folded
+        or "boundary" in folded
+        or "harassment" in folded
+    )
 
 
 def strip_closing_protocol(text):
@@ -723,6 +763,7 @@ def strip_internal_expression_protocol(text):
             lambda match: match[0] if any(start < match.end() and match.start() < end
                                         for start, end in literals) else "", text)
     cleaned = strip_tool_call_protocol(strip_paired_control_blocks(unwrap_text_emit_calls(text)))
+    cleaned = strip_trailing_meta_protocol(cleaned)
     return strip_boundary_flag_protocol(strip_closing_protocol(cleaned))
 
 
@@ -963,7 +1004,7 @@ class InternalExpressionProtocolFilter:
         return "".join(visible)
 
     def finish(self):
-        """End the stream, preserving only sentinels trapped in a broken tail."""
+        """End the stream, preserving sentinels trapped in an unclosed protocol tail."""
         pending = self._pending
         inside_block = self._inside_block
         self._pending = ""

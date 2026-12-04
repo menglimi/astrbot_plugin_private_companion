@@ -77,6 +77,14 @@ MEMORY_OWNER_PLUGIN_ID = "astrbot_plugin_memory_companion"
 MEMORY_OWNER_DISPLAY_NAME = "我会牢牢记住你"
 MEMORY_OWNER_REPO_URL = "https://github.com/menglimi/astrbot_plugin_memory_companion"
 MEMORY_OWNER_ACCESSORS = ("get_memory_companion_bridge", "get_active_bridge")
+REASON_THIRD_PARTY_UNMANAGED = "third_party_unmanaged"
+REASON_OWNERSHIP_SELF = "ownership_mode_self"
+
+_THIRD_PARTY_MEMORY_PLUGINS = (
+    ("astrbot_plugin_livingmemory", "LivingMemory", ("astrbot_plugin_livingmemory", "astrbot-plugin-livingmemory", "livingmemory")),
+    ("astrbot_plugin_hindsight", "Hindsight", ("astrbot_plugin_hindsight", "astrbot-plugin-hindsight")),
+    ("astrbot_plugin_memos", "MemOS", ("astrbot_plugin_memos", "astrbot-plugin-memos")),
+)
 
 # 插件注册表里可能用这几个字段之一表明身份，逐个比对（去掉连字符/下斜杠后比较）。
 _MEMORY_OWNER_IDENTITIES = frozenset({
@@ -221,18 +229,67 @@ def _from_modules(seen: str) -> MemoryOwnerHandle:
     return MemoryOwnerHandle(MemoryOwnership(owner=RENDER_SELF, reason=REASON_MODULE_ABSENT))
 
 
-def read_memory_owner(context) -> MemoryOwnerHandle:
+def detect_third_party_memory_plugins(context) -> list[dict]:
+    """Read-only scan of active third-party memory plugins (e.g. LivingMemory)."""
+    if context is None:
+        return []
+    try:
+        entries = context.get_all_stars() if callable(getattr(context, "get_all_stars", None)) else None
+    except Exception:
+        entries = None
+    detected: list[dict] = []
+    seen: set[str] = set()
+    for metadata in tuple(entries or ()):
+        if not bool(getattr(metadata, "activated", True)):
+            continue
+        fields = (
+            _identity(getattr(metadata, "name", None)),
+            _identity(getattr(metadata, "module_path", None)),
+            _identity(getattr(metadata, "root_dir_name", None)),
+        )
+        tokens = {part for text in fields if text for part in text.split(".") if part}
+        for plugin_id, display_name, aliases in _THIRD_PARTY_MEMORY_PLUGINS:
+            if plugin_id in seen:
+                continue
+            alias_set = {_identity(a) for a in aliases}
+            if tokens & alias_set or any(a in text for a in alias_set for text in fields if text):
+                seen.add(plugin_id)
+                detected.append({
+                    "plugin_id": plugin_id,
+                    "display_name": display_name,
+                    "module": str(getattr(metadata, "module_path", None) or ""),
+                })
+    return detected
+
+
+def read_memory_owner(context, *, ownership_mode: str = "auto") -> MemoryOwnerHandle:
     """本进程内当前谁在向模型提供记忆，以及它在服务时的那个句柄。
 
     显式注册的模型侧 provider 优先；以下为旧桥的兼容发现规则。
-    注册表是权威：它给出的模块对象就是宿主当前装载的那一个，所以只用它来读声明。
-    ``sys.modules`` 只是兜底，而且只在注册表**说不出话**时才看——独立运行、或宿主
-    没有注册表接口。这一步的顺序很重要：被停用的插件常常还留在 ``sys.modules``
-    里，先扫模块就会把一条「已停用」的声明当成活的，V2 于是白白让位。
-
-    任何一路失败都倒向 ``RENDER_SELF``：宁可两边都注入（看得见、可修），也不要
-    两边都不说话。
+    当 ``ownership_mode == "self"`` 时强制使用 V2 内置记忆；
+    当 ``ownership_mode == "external_passthrough"`` 时主动让位给未接入 v1 桥接协议的
+    第三方记忆插件（如 LivingMemory），避免双重召回与工具冲突。
     """
+    mode = str(ownership_mode or "auto").strip().casefold()
+    if mode == "self":
+        return MemoryOwnerHandle(MemoryOwnership(owner=RENDER_SELF, reason=REASON_OWNERSHIP_SELF))
+    if mode == "external_passthrough":
+        detected = detect_third_party_memory_plugins(context)
+        if detected:
+            first = detected[0]
+            return MemoryOwnerHandle(MemoryOwnership(
+                owner=RENDER_EXTERNAL,
+                reason=REASON_THIRD_PARTY_UNMANAGED,
+                module=first["module"],
+                provider=first["plugin_id"],
+                display_name=first["display_name"],
+            ))
+        return MemoryOwnerHandle(MemoryOwnership(
+            owner=RENDER_EXTERNAL,
+            reason=REASON_THIRD_PARTY_UNMANAGED,
+            provider="external_passthrough",
+            display_name="外部记忆插件",
+        ))
 
     providers = memory_provider_registry(context)
     entry = providers.select(handles_model_memory=True) if providers is not None else None
@@ -256,14 +313,14 @@ def read_memory_owner(context) -> MemoryOwnerHandle:
     return modules
 
 
-def read_memory_ownership(context) -> MemoryOwnership:
+def read_memory_ownership(context, *, ownership_mode: str = "auto") -> MemoryOwnership:
     """本进程内当前谁在向模型提供记忆。只读，可反复调用，无副作用。
 
     判定就是 :func:`read_memory_owner` 的那一半；需要句柄的调用方（推送）用后者，
     免得为了拿句柄再探一次。
     """
 
-    return read_memory_owner(context).ownership
+    return read_memory_owner(context, ownership_mode=ownership_mode).ownership
 
 
 def _registered_memory_companion_star(context):
@@ -283,19 +340,11 @@ def _registered_memory_companion_star(context):
     return None
 
 
-def read_memory_companion_status(context, *, ownership=None) -> dict:
-    """返回「我会牢牢记住你」配合插件的安装与联动状态（五态只读）。
-
-    五种明确状态（供总览提示、新手引导、记忆页复用）：
-      - ``connected``：已安装并启用，且正在作为外部长期记忆提供方协同工作；
-      - ``disabled``：已安装在 AstrBot 插件列表中，但当前处于停用状态；
-      - ``bridge_disabled``：已安装并启用，但协作桥接开关关闭或句柄不可读；
-      - ``external_other``：已接入其他第三方模型侧记忆插件；
-      - ``missing``：未检测到「我会牢牢记住你」，当前仅启用本插件轻量内置记忆。
-    """
+def read_memory_companion_status(context, *, ownership=None, ownership_mode: str = "auto") -> dict:
+    """返回「我会牢牢记住你」及第三方外部记忆插件的安装与联动状态（只读）。"""
 
     if ownership is None:
-        doc = read_memory_ownership(context).document()
+        doc = read_memory_ownership(context, ownership_mode=ownership_mode).document()
     elif isinstance(ownership, MemoryOwnership):
         doc = ownership.document()
     elif isinstance(ownership, dict):
@@ -322,6 +371,7 @@ def read_memory_companion_status(context, *, ownership=None) -> dict:
         or "astrbot_plugin_remember_you" in _identity(module)
     )
 
+    third_party = detect_third_party_memory_plugins(context)
     if owner == RENDER_EXTERNAL:
         state = "connected" if is_companion else "external_other"
     else:
@@ -334,9 +384,14 @@ def read_memory_companion_status(context, *, ownership=None) -> dict:
             REASON_DECLARATION_ABSENT,
         ):
             state = "bridge_disabled"
+        elif third_party:
+            state = REASON_THIRD_PARTY_UNMANAGED
         else:
             state = "missing"
 
+    external_name = display_name if owner == RENDER_EXTERNAL else (
+        third_party[0]["display_name"] if state == REASON_THIRD_PARTY_UNMANAGED else ""
+    )
     return {
         "state": state,
         "plugin_id": MEMORY_OWNER_PLUGIN_ID,
@@ -344,7 +399,8 @@ def read_memory_companion_status(context, *, ownership=None) -> dict:
         "repo_url": MEMORY_OWNER_REPO_URL,
         "owner": owner,
         "reason": reason,
-        "external_name": display_name if owner == RENDER_EXTERNAL else "",
+        "external_name": external_name,
+        "third_party_plugins": third_party,
     }
 
 

@@ -11,13 +11,151 @@ produce reasons and evidence; the action comes from ``harassment.action_for``.
 
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
+import math
 from time import time
 
+from companion_v2.decision.prompt import (
+    HARASSMENT_TRIAGE_CHOICES,
+    harassment_triage_question,
+    render_harassment_triage_state,
+)
 from companion_v2.relationships import harassment
+
+logger = logging.getLogger(__name__)
 
 MAX_TRACKED = 4096
 MAX_TEXTS = 20
 MAX_STRIKES = 10
+HARASSMENT_JUDGE_TIMEOUT_SECONDS = 1.5
+HARASSMENT_JUDGE_CATEGORIES = ("safe", "playful", "boundary_push", "harassment")
+_CATEGORY_LABELS = {
+    "safe": "正常交流",
+    "playful": "友好玩笑",
+    "boundary_push": "越界试探",
+    "harassment": "明确骚扰",
+}
+
+
+def build_harassment_judge_prompt(text: str, *, recent_messages=()) -> str:
+    """Compact JSON prompt for optional light-LLM fallback when Laya is unavailable."""
+    recent = [str(item).strip()[:200] for item in (recent_messages or ()) if str(item).strip()][-4:]
+    payload = {"current_message": str(text or "")[:1200]}
+    if recent:
+        payload["recent_messages"] = recent
+    return (
+        "你是私聊防骚扰边界分诊器。仅输出 JSON："
+        "{\"category\":\"safe|playful|boundary_push|harassment\",\"confidence\":0到1的小数,\"reason\":\"简短原因\"}。"
+        "正常聊天选 safe，熟人调侃玩笑选 playful，持续越界试探选 boundary_push，明确辱骂/性骚扰/威胁/广告轰炸选 harassment。\n"
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+def parse_harassment_judge_json(raw: object) -> tuple[str, float | None, str] | None:
+    """Parse a bounded JSON classification from an optional light-LLM fallback."""
+    if isinstance(raw, dict):
+        data = raw
+    else:
+        text = str(raw or "").strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            text = "\n".join(line for line in lines if not line.strip().startswith("```")).strip()
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(data, dict):
+        return None
+    category = str(data.get("category") or "").strip().lower()
+    if category not in HARASSMENT_TRIAGE_CHOICES:
+        return None
+    raw_conf = data.get("confidence")
+    confidence: float | None = None
+    if type(raw_conf) in (int, float) and not isinstance(raw_conf, bool) and math.isfinite(raw_conf):
+        val = float(raw_conf)
+        if 0.0 <= val <= 1.0:
+            confidence = val
+    reason = " ".join(str(data.get("reason") or "").split())[:100]
+    return category, confidence, reason
+
+
+async def classify_harassment_boundary(
+    text: str,
+    *,
+    laya_service=None,
+    llm_fallback=None,
+    recent_messages=(),
+    timeout_seconds: float = HARASSMENT_JUDGE_TIMEOUT_SECONDS,
+) -> dict:
+    """4-way semantic boundary triage (safe / playful / boundary_push / harassment).
+
+    Prefers Laya / JEV / Gemini Decision (``auto_jev``), silently falling back to
+    an optional routed light LLM, and always failing open on unavailability or error.
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return {"status": "skipped", "reason": "empty_text", "category": None, "confidence": None, "engine": "none"}
+
+    classify_fn = getattr(laya_service, "classify_questions", None)
+    if callable(classify_fn):
+        try:
+            state = render_harassment_triage_state(cleaned, recent_messages=recent_messages)
+            questions = harassment_triage_question()
+            result = await asyncio.wait_for(
+                classify_fn(
+                    state,
+                    questions,
+                    logical_source="harassment_guard",
+                    timeout_seconds=timeout_seconds,
+                ),
+                timeout=max(0.2, float(timeout_seconds) + 0.2),
+            )
+            if isinstance(result, dict) and result.get("status") == "ok":
+                answer = (result.get("answers") or {}).get("harassment_triage")
+                choice = answer.get("choice") if isinstance(answer, dict) else None
+                if isinstance(choice, str) and choice in HARASSMENT_TRIAGE_CHOICES:
+                    conf = answer.get("answer_confidence")
+                    confidence = (
+                        float(conf)
+                        if type(conf) in (int, float) and not isinstance(conf, bool) and math.isfinite(conf)
+                        else None
+                    )
+                    return {
+                        "status": "ok",
+                        "category": choice,
+                        "confidence": confidence,
+                        "engine": f"laya:{result.get('mode') or 'laya'}",
+                        "reason": _CATEGORY_LABELS.get(choice, choice),
+                    }
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2] 防骚扰 Laya 语义分诊降级 error_type=%s", type(error).__name__)
+
+    if callable(llm_fallback):
+        try:
+            prompt = build_harassment_judge_prompt(cleaned, recent_messages=recent_messages)
+            raw = llm_fallback(prompt=prompt, text=cleaned, recent_messages=recent_messages)
+            if asyncio.iscoroutine(raw):
+                raw = await asyncio.wait_for(raw, timeout=max(0.5, float(timeout_seconds)))
+            parsed = parse_harassment_judge_json(raw)
+            if parsed is not None:
+                category, confidence, reason = parsed
+                return {
+                    "status": "ok",
+                    "category": category,
+                    "confidence": confidence,
+                    "engine": "llm_fallback",
+                    "reason": reason or _CATEGORY_LABELS.get(category, category),
+                }
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2] 防骚扰轻量 LLM 回退降级 error_type=%s", type(error).__name__)
+
+    return {"status": "skipped", "reason": "judge_unavailable", "category": None, "confidence": None, "engine": "none"}
 
 
 class _State:
@@ -100,6 +238,114 @@ class HarassmentGuard:
         return {"blocked": True, "entry": entry, "action": action, "reasons": tuple(reasons),
                 "notice": settings.get("notice_text") if settings.get("notice_mode") == "text" else ""}
 
+    async def check_async(
+        self,
+        runtime,
+        *,
+        scope,
+        user_id,
+        text,
+        mentions=0,
+        media=False,
+        now=None,
+        laya_service=None,
+        llm_fallback=None,
+        recent_messages=(),
+        timeout_seconds: float = HARASSMENT_JUDGE_TIMEOUT_SECONDS,
+    ):
+        """Run deterministic check first, then optional Laya/LLM semantic boundary triage."""
+        now_ts = time() if now is None else float(now)
+        base = self.check(
+            runtime,
+            scope=scope,
+            user_id=user_id,
+            text=text,
+            mentions=mentions,
+            media=media,
+            now=now_ts,
+        )
+        if base.get("blocked") or base.get("dry_run"):
+            return base
+        scope_s, user_s = str(scope or ""), str(user_id or "")
+        if not scope_s or not user_s or runtime is None or not str(text or "").strip():
+            return base
+        settings = harassment.read_settings(runtime)
+        if not settings.get("enabled") or not settings.get("judge_enabled"):
+            return base
+        if settings.get("exempt_admins") and user_s in harassment._items(settings.get("exempt_ids")):
+            return base
+
+        triage = await classify_harassment_boundary(
+            str(text or ""),
+            laya_service=laya_service,
+            llm_fallback=llm_fallback,
+            recent_messages=recent_messages,
+            timeout_seconds=timeout_seconds,
+        )
+        if triage.get("status") != "ok":
+            return {**base, "judge": triage}
+        category = triage.get("category")
+        confidence = triage.get("confidence")
+        threshold = float(settings.get("judge_threshold", 0.7))
+        if category not in ("boundary_push", "harassment"):
+            return {**base, "judge": triage}
+        if confidence is not None and confidence < threshold:
+            return {**base, "judge": triage}
+
+        state = self._state((scope_s, user_s))
+        strike, decayed = harassment.strike_for(
+            settings, {"strikes": state.strikes, "last_strike": state.last_strike}, now_ts,
+        )
+        if decayed:
+            state.strikes = 0
+        state.strikes = min(strike + 1, MAX_STRIKES)
+        state.last_strike = now_ts
+        reasons = ["judge"]
+        strong = category == "harassment"
+        action, hours = harassment.action_for(settings, state.strikes, strong=strong)
+        conf_suffix = f"（{round(confidence * 100)}%）" if confidence is not None else ""
+        detail = f"语义分诊：{_CATEGORY_LABELS.get(category, category)}{conf_suffix}"
+        evidence = harassment.evidence_text(reasons, detail)
+        dry = bool(settings.get("dry_run"))
+        harassment.record_audit(
+            runtime,
+            scope=scope_s,
+            user_id=user_s,
+            action=("would_" + action) if dry else action,
+            reasons=reasons,
+            evidence=evidence,
+            at=now_ts,
+        )
+        if dry:
+            return {
+                "blocked": False,
+                "dry_run": True,
+                "action": action,
+                "reasons": tuple(reasons),
+                "judge": triage,
+            }
+        entry = harassment.add_entry(
+            runtime,
+            scope=scope_s,
+            user_id=user_s,
+            kind=action,
+            reasons=reasons,
+            evidence=evidence,
+            strike=state.strikes,
+            hours=hours,
+            seconds=settings["cooldown_seconds"] if action == "cooldown" else 0,
+            at=now_ts,
+        )
+        state.notice_at = now_ts
+        return {
+            "blocked": True,
+            "entry": entry,
+            "action": action,
+            "reasons": tuple(reasons),
+            "notice": settings.get("notice_text") if settings.get("notice_mode") == "text" else "",
+            "judge": triage,
+        }
+
     def _detect(self, settings, state, text, mentions, media, now):
         reasons, details = [], []
         lowered = (text or "").casefold()
@@ -177,7 +423,7 @@ class HarassmentGuard:
                 unique.append(reason)
         return unique, "；".join(details)
 
-    def record_model_tag(self, runtime, *, scope, user_id, reason="", now=None):
+    def record_model_tag(self, runtime, *, scope, user_id, reason="", level="harassment", now=None):
         """Record an optional post-reply model boundary tag when model_tag_enabled is on.
 
         Feeds the same strike/decay/dry-run/audit/action ladder as deterministic
@@ -206,7 +452,9 @@ class HarassmentGuard:
         state.last_strike = now
         reasons = ["model_tag"]
         clean_reason = " ".join(str(reason or "").split())[:120]
-        detail = f"模型边界标记：{clean_reason}" if clean_reason else "模型边界标记"
+        clean_level = str(level or "harassment").strip().lower()
+        prefix = "模型边界标记(push)" if clean_level == "push" else "模型边界标记"
+        detail = f"{prefix}：{clean_reason}" if clean_reason else prefix
         action, hours = harassment.action_for(settings, state.strikes, strong=False)
         evidence = harassment.evidence_text(reasons, detail)
         dry = bool(settings.get("dry_run"))

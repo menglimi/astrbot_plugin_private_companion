@@ -1148,7 +1148,7 @@ class AstrBotMultiController:
         connections.refresh()
         self.session = MultiHostSession(self.runtime, self.context, settings=self.settings, personas=personas,
             authority=self.authority, native_types=self.native_types, provider_fingerprint=manifest["provider_fingerprint"],
-            connection_manager=connections,
+            connection_manager=connections, config_reader=lambda: self.config,
             runtime_instance_id="astrbot-multi-" + uuid4().hex, native_tool_port=self.native_extensions, now=self.now,
             persona_window_snapshot_lookup=self.session_topology.persona_selection_snapshot,
             persona_window_snapshot_update=self.session_topology.update_persona_selection_snapshot,
@@ -1210,9 +1210,29 @@ class AstrBotMultiController:
             scope = getattr(getattr(context, "audience", None), "scope", None) or getattr(context, "scope", None)
             return LayaDecisionService(LayaSettingsStore(self.data_root),
                 runtime=self.session.application.runtime, origin_key=context.key,
-                scope=scope, client_factory=LayaDecisionClient)
+                scope=scope, client_factory=LayaDecisionClient, astrbot_context=self.context)
 
         self.session.application.attach_laya_decision(laya_for_context)
+
+        def host_decision_provider():
+            getter = getattr(self.context, "get_using_decision_provider", None)
+            if callable(getter):
+                try:
+                    provider = getter()
+                    if provider is not None:
+                        return provider
+                except Exception:
+                    pass
+            manager = getattr(self.context, "provider_manager", None)
+            if manager is None:
+                return None
+            current = getattr(manager, "curr_decision_provider_inst", None)
+            if current is not None:
+                return current
+            insts = getattr(manager, "decision_provider_insts", None)
+            return insts[0] if isinstance(insts, (list, tuple)) and insts else None
+
+        self.session.application.attach_decision_provider(host_decision_provider)
 
     def _idle(self):
         if self.session is not None and self.session.application.state not in ("new", "stopped"):

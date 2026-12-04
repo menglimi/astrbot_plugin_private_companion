@@ -35,8 +35,15 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import logging
+import math
 import time
 from typing import Any
+
+from companion_v2.decision.prompt import (
+    FOLLOWUP_RELATION_CHOICES,
+    followup_relation_question,
+    render_followup_relation_state,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -189,6 +196,60 @@ def event_media_kinds(event: Any) -> tuple[str, ...]:
 def event_requires_media_serialization(event: Any) -> bool:
     """Whether this event carries media that text-only follow-up would lose."""
     return bool(event_media_kinds(event))
+
+
+FOLLOWUP_LAYA_TIMEOUT_SECONDS = 0.8
+
+
+async def classify_followup_relation(
+    followup_text: str,
+    *,
+    active_turn_text: str = "",
+    laya_service: Any = None,
+    timeout_seconds: float = FOLLOWUP_LAYA_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Optional lightweight Laya check classifying a mid-turn plain-text follow-up.
+
+    Returns ``supplement`` (default / silent fallback), ``new_topic``, or ``closing_ack``.
+    """
+    text = str(followup_text or "").strip()
+    if not text:
+        return {"status": "skipped", "relation": "supplement", "confidence": None}
+    classify_fn = getattr(laya_service, "classify_questions", None)
+    if not callable(classify_fn):
+        return {"status": "skipped", "relation": "supplement", "confidence": None}
+    try:
+        state = render_followup_relation_state(text, active_turn_text=active_turn_text)
+        questions = followup_relation_question()
+        result = await asyncio.wait_for(
+            classify_fn(
+                state,
+                questions,
+                logical_source="followup_guard",
+                timeout_seconds=timeout_seconds,
+            ),
+            timeout=max(0.2, float(timeout_seconds) + 0.15),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug("[CompanionV2] 追发语义判断 Laya 降级 error_type=%s", type(error).__name__)
+        return {"status": "skipped", "relation": "supplement", "confidence": None}
+    if not isinstance(result, Mapping) or result.get("status") != "ok":
+        return {"status": "skipped", "relation": "supplement", "confidence": None}
+    answer = (result.get("answers") or {}).get("followup_relation")
+    if not isinstance(answer, Mapping):
+        return {"status": "skipped", "relation": "supplement", "confidence": None}
+    relation = str(answer.get("choice") or "").strip()
+    if relation not in FOLLOWUP_RELATION_CHOICES:
+        return {"status": "skipped", "relation": "supplement", "confidence": None}
+    raw_conf = answer.get("answer_confidence")
+    confidence = (
+        float(raw_conf)
+        if type(raw_conf) in (int, float) and not isinstance(raw_conf, bool) and math.isfinite(raw_conf)
+        else None
+    )
+    return {"status": "ok", "relation": relation, "confidence": confidence}
 
 
 def _event_stopped_or_suppressed(event: Any) -> bool:
@@ -835,6 +896,33 @@ class CoreReplyFollowUpGuard:
             "reason": reason,
             "media_kinds": media_kinds,
             "had_active_turn": had_active_after,
+        }
+
+    async def classify_text_followup(
+        self,
+        event: Any,
+        *,
+        active_turn_text: str = "",
+        laya_service: Any = None,
+        timeout_seconds: float = FOLLOWUP_LAYA_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        """Classify an in-flight plain-text follow-up without blocking media serialization."""
+        if self._closed or event is None or event_requires_media_serialization(event):
+            return {"status": "skipped", "relation": "supplement", "should_defer": False, "should_ignore_ack": False}
+        if not self.has_active_turn(event):
+            return {"status": "skipped", "relation": "supplement", "should_defer": False, "should_ignore_ack": False}
+        text = str(getattr(event, "message_str", "") or "").strip()
+        outcome = await classify_followup_relation(
+            text,
+            active_turn_text=active_turn_text,
+            laya_service=laya_service,
+            timeout_seconds=timeout_seconds,
+        )
+        relation = outcome.get("relation") or "supplement"
+        return {
+            **outcome,
+            "should_defer": outcome.get("status") == "ok" and relation == "new_topic",
+            "should_ignore_ack": outcome.get("status") == "ok" and relation == "closing_ack",
         }
 
     def close(self) -> None:

@@ -2,17 +2,25 @@
 
 import asyncio
 import base64
+import inspect
 import logging
 import math
 
 from astrbot.core.message.components import Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
 
+from companion_v2.conversation.multimodal_gate import (
+    evaluate_sticker_gate,
+    evaluate_sticker_turn_gate,
+    resolve_gate_engine,
+)
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy, separate_spoken
 from companion_v2.expression.reactions import MAX_REVIEW_ATTEMPTS
 from companion_v2.expression.reply_intent import (
-    INSTRUCTION, TURN_INSTRUCTION, authored_reply_decision, extract_reply_intent, reply_context_intent,
+    INSTRUCTION, TURN_INSTRUCTION, authored_reply_decision, extract_reply_intent,
+    extract_reply_reaction_meta, reply_context_intent,
 )
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 
@@ -60,12 +68,31 @@ def _reaction_retrieval_timeout_seconds(settings, *, reaction_settings=None) -> 
     )
 
 
-def prepare_reaction_turn(semantic, context, original, turn_id):
+def prepare_reaction_turn(semantic, context, original, turn_id, *, turn_intent_bundle=None):
     """Freeze eligibility before AstrBot selects its streaming mode."""
     if semantic is None or original is None:
         return False
-    semantic.reaction_preferences.prepare_native(context, turn_id, event_id=original.event_id,
-                                                 text=original.text, at=original.at)
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    try:
+        semantic.reaction_preferences.prepare_native(
+            context, turn_id, event_id=original.event_id, text=original.text, at=original.at,
+            defer_feedback=True, turn_intent_bundle=bundle,
+        )
+    except TypeError:
+        semantic.reaction_preferences.prepare_native(
+            context, turn_id, event_id=original.event_id,
+            text=original.text, at=original.at,
+        )
+    if bundle is not None and bundle.is_laya_bundle:
+        if bundle.has_head("media_request") and bundle.media_request == "text_only":
+            return False
+        explicit_sticker = (
+            (bundle.has_head("sticker_pref_signal") and bundle.sticker_pref_signal == "explicit_request")
+            or (bundle.has_head("media_request") and bundle.media_request == "sticker")
+        )
+        if (not explicit_sticker and bundle.has_head("turn_posture")
+                and bundle.turn_posture in {"distressed", "hostile"}):
+            return False
     return semantic.reaction_available(context, turn_id)
 
 
@@ -94,14 +121,43 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id):
     context = prepared["context"]
     capable = semantic.reaction_capable(context)
     enabled = capable and semantic.reaction_available(context, turn_id)
+    user_text = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
+    app = getattr(semantic, "app", None)
+    engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared)
+    turn_gate = evaluate_sticker_turn_gate(
+        user_text=user_text,
+        laya_decision=prepared.get("laya_decision"),
+        engine=engine,
+    )
     previous = core.get("_reaction_reply")
     previous = previous if isinstance(previous, dict) else {}
+    reason = previous.get("reason", "")
+    if enabled and not turn_gate.allow:
+        enabled = False
+        reason = "multimodal_gate:" + turn_gate.reason
+        logger.info(
+            "[CompanionV2][media] stage=gate event_ref=%s media=reaction state=turn_suppressed reason=%s tier=%s",
+            prepared.get("event_ref", "unknown"), turn_gate.reason, turn_gate.tier,
+        )
+    elif (not enabled and capable and turn_gate.allow
+          and turn_gate.tier == "laya_reply_form" and turn_gate.reply_form == "image"):
+        prefs = getattr(semantic, "reaction_preferences", None)
+        allowed_fn = getattr(prefs, "allowed", None)
+        if callable(allowed_fn) and allowed_fn(context, turn_id):
+            enabled = True
+            reason = "laya_reply_form_image"
+            logger.info(
+                "[CompanionV2][media] stage=gate event_ref=%s media=reaction state=turn_activated reply_form=image",
+                prepared.get("event_ref", "unknown"),
+            )
     core["_reaction_reply"] = previous | {
         "semantic": semantic, "context": context, "turn_id": turn_id,
         "capable": capable, "enabled": enabled,
+        "user_text": user_text,
+        "multimodal_gate": turn_gate.to_dict(),
         # Kept here so an attempted/deferred turn still has a readable reason;
         # the response observer logs it before any capture can run.
-        "reason": previous.get("reason", "")}
+        "reason": reason}
     if capable and INSTRUCTION not in (request.system_prompt or ""):
         request.system_prompt = ((request.system_prompt or "").rstrip() + "\n\n" + INSTRUCTION).lstrip()
     # The per-turn roll belongs to the current user message, not the system
@@ -130,17 +186,42 @@ def capture_core_reaction_intent(event, message):
         _capture_reply_intent(core, text)
 
 
+def _trailing_meta_reaction(core):
+    meta = core.get("_trailing_meta") if isinstance(core, dict) else None
+    if meta is None:
+        prepared = core.get("prepared") if isinstance(core, dict) else None
+        meta = prepared.get("trailing_meta") if isinstance(prepared, dict) else None
+    if meta is None:
+        return None
+    reaction = getattr(meta, "reaction", None) if not isinstance(meta, dict) else meta.get("reaction")
+    return reaction if isinstance(reaction, dict) else None
+
+
 def _capture_reply_intent(core, text):
     reaction = core.get("_reaction_reply")
     if not isinstance(reaction, dict) or not reaction.get("enabled") or reaction.get("attempted"):
         return
-    clean, intent = extract_reply_intent(text)
-    decided = authored_reply_decision(text)
+    clean, intent, appropriate, decided = extract_reply_reaction_meta(text)
+    if not decided:
+        meta_reaction = _trailing_meta_reaction(core)
+        if meta_reaction is not None:
+            appropriate = meta_reaction.get("appropriate") if type(meta_reaction.get("appropriate")) is bool else None
+            intent = "" if appropriate is False else str(meta_reaction.get("intent") or "")
+            decided = True
     reaction["review_reply"] = not decided
+    prepared = core["prepared"]
+    visible, _ = separate_spoken(clean, prepared.get("voice_reply_policy"))
+    original = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
+    reaction["reply_text"] = visible
+    reaction["user_text"] = original
+    if type(appropriate) is bool:
+        reaction["appropriate"] = appropriate
+        reaction["skip_appropriateness_check"] = True
+        if not appropriate:
+            reaction["intent"] = ""
+            reaction["reason"] = "model_declined"
+            return
     if not intent and not decided:
-        prepared = core["prepared"]
-        visible, _ = separate_spoken(clean, prepared.get("voice_reply_policy"))
-        original = getattr(prepared.get("native_input"), "text", "")
         intent = reply_context_intent(original, visible)
     reaction["intent"] = intent
     reaction["reason"] = ("intent_authored" if decided and intent else "model_declined" if decided
@@ -154,7 +235,7 @@ def observe_core_reaction_response(event, response):
             or getattr(response, "role", None) != "assistant"):
         return
     source = getattr(response, "completion_text", "") or ""
-    cleaned, intent = extract_reply_intent(source)
+    cleaned, intent, appropriate, decided = extract_reply_reaction_meta(source)
     # Strip before any side effect: capture/logging used to abort on a missing
     # reason and leave the protocol in text AstrBot was about to send.
     if cleaned != source:
@@ -164,13 +245,14 @@ def observe_core_reaction_response(event, response):
                 part.text = extract_reply_intent(part.text)[0]
     reaction = core.get("_reaction_reply")
     try:
-        if (intent and isinstance(reaction, dict) and reaction.get("enabled")
+        if (intent and appropriate is not False and isinstance(reaction, dict) and reaction.get("enabled")
                 and not getattr(response, "tools_call_name", ())):
             reaction["intent"] = intent
         if isinstance(reaction, dict) and reaction.get("enabled") and not getattr(response, "tools_call_name", ()):
             _capture_reply_intent(core, source)
+            authored = bool(intent) or (decided and appropriate is False) or bool(_trailing_meta_reaction(core))
             logger.info("[CompanionV2][media] stage=response event_ref=%s media=reaction authored_intent=%s lookup=%s reason=%s",
-                        core["prepared"].get("event_ref", "unknown"), bool(intent),
+                        core["prepared"].get("event_ref", "unknown"), authored,
                         bool(reaction.get("intent")), reaction.get("reason", "unset"))
     except Exception:
         logger.debug("[CompanionV2][media] reaction observer degraded", exc_info=True)
@@ -191,9 +273,38 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
                 reaction_cfg = None
         reaction["attempted"] = True
         await authorize()
+        prepared = core["prepared"]
+        app = getattr(semantic, "app", None)
+        engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared)
+        gate = await evaluate_sticker_gate(
+            user_text=reaction.get("user_text") or getattr(prepared.get("native_input"), "text", "") or prepared.get("text", ""),
+            reply_text=reaction.get("reply_text", ""),
+            intent_text=reaction["intent"],
+            laya_decision=prepared.get("laya_decision"),
+            engine=engine,
+            application=app,
+            context=context,
+        )
+        reaction["multimodal_gate"] = gate.to_dict()
+        if not gate.allow:
+            reaction["reason"] = "multimodal_gate:" + gate.reason
+            logger.info(
+                "[CompanionV2][media] stage=gate event_ref=%s media=reaction state=suppressed reason=%s tier=%s engine=%s",
+                prepared.get("event_ref", "unknown"), gate.reason, gate.tier, gate.engine,
+            )
+            return None
         kwargs = {"review_reply": True} if reaction.get("review_reply") else {}
+        search_fn = semantic.reactions.search_native
+        try:
+            params = inspect.signature(search_fn).parameters
+            if "gate_checked" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kwargs["gate_checked"] = True
+        except (TypeError, ValueError):
+            pass
         outer_timeout = _reaction_retrieval_timeout_seconds(settings, reaction_settings=reaction_cfg)
-        payload = await asyncio.wait_for(semantic.reactions.search_native(
+        payload = await asyncio.wait_for(search_fn(
             context, turn_id, "reply-attachment", reaction["intent"], **kwargs),
             timeout=outer_timeout)
         await authorize()

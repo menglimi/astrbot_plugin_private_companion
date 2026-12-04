@@ -10,6 +10,7 @@ from companion_v2.system_prompts.background_rules import (
 from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 
+from .cadence import CADENCE_INSTRUCTION
 from .configuration import GROUP
 from . import rhythm
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
@@ -129,12 +130,26 @@ def plan_output(text):
     return data
 
 
+def _material_has_cadence(materials):
+    for item in materials:
+        if item.purpose != "contact_intent":
+            continue
+        try:
+            parsed = json.loads(item.payload)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("cadence") is not None:
+            return True
+    return False
+
+
 def write_request_for(base, job, records, preferences, *, reactions_available, voice_available,
                       poke_available, extra_instruction, variable_extra_instruction="",
                       generated_images_available=False, prompt_overrides=None):
     overrides = prompt_overrides or {}
     brief = PromptMaterial(GROUP, "contact_brief", json.dumps(job.plan, ensure_ascii=False))
-    materials = (*_compact_materials(base, history_count=preferences.values.get("writing_history_material_limit", 2)), brief)
+    materials = (*_compact_materials(base, history_count=preferences.values.get("writing_history_material_limit", 5)), brief)
+    has_cadence = _material_has_cadence(materials)
     news = job.intent.purpose == "news" or "news_event" in (job.automatic_origin or {})
     greeting_event = (job.automatic_origin or {}).get("greeting_event")
     greeting = job.intent.purpose == "greeting" or greeting_event
@@ -169,12 +184,13 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         ALERT_SCOPE_INSTRUCTION if official_alert else "",
         WRITE_REACTION_INSTRUCTION if reactions_available else "",
         overrides.get("contact_image", GENERATED_IMAGE_INSTRUCTION) if generated_images_available else "",
-        ("声音更适合这句话时可增加 voice_intent:true；中文直接朗读 text，只有外语配音才增加 voice_text，"
+        ("声音更适合这句话时可增加 voice_intent:true（可附 voice_worthy:true/false）；中文直接朗读 text，只有外语配音才增加 voice_text，"
          "不补充新问题或事实；正文始终完整保留。语音使用" +
          {"zh": "中文", "ja": "日语", "en": "英语"}.get(getattr(job.voice_policy, "language", "zh"), "中文") +
          "，参考长度约 " + str(preferences.values["voice_action_max_chars"]) + " 字。") if voice_available else "",
         WRITE_POKE_INSTRUCTION if poke_available else "",
         EXPRESSION_STYLE_INSTRUCTION if any(item.purpose == "learned_style" for item in materials) else "",
+        CADENCE_INSTRUCTION if has_cadence else "",
         variable_extra_instruction,
         _diagnostic_guidance(job, writing=True),
         "官方预警正文还须输出 coverage=covered 与从预警原文摘录的 coverage_quote。" if official_alert else "",
@@ -187,6 +203,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
 def write_output(text, confidence):
     data = json.loads(text)
     allowed = {"text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
+               "visual_scene_worthy", "image_subject_mode", "voice_worthy",
                "coverage", "coverage_quote"}
     if (type(data) is not dict or set(data) - allowed or type(data.get("text")) is not str
             or not data["text"].strip()):

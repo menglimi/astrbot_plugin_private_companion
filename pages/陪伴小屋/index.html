@@ -97,7 +97,7 @@
        其中相对地址；只有确认官方配置未开启性能模式后才由 performance-gate.js
        激活，低配置设备不会下载 3D 体素包和整套工作区脚本。 -->
   <template id="companion-full-assets">
-    <link rel="stylesheet" href="bundle.css?v=8a4c9fef485249dd">
+    <link rel="stylesheet" href="bundle.css?v=669e900ee4702748">
 
 
 
@@ -161,7 +161,7 @@
     <script defer src="brand-icon.js?v=brand-icon-20261130"></script>
     <script defer src="migration-config-review.js?v=consolidated-20261024-r1"></script>
     <script defer src="migration-config-table.js?v=migration-guided-20261025"></script>
-    <script defer src="setup-guide.js?v=6324ce46460e"></script>
+    <script defer src="setup-guide.js?v=824022cf6e59"></script>
     <script defer src="semantic-page.js?v=6ec469c9b8cb"></script>
     <script defer src="perception-page.js?v=consolidated-20261024-r1"></script>
     <script defer src="perception-native-page.js?v=43819beaa915"></script>
@@ -181,7 +181,8 @@
          app.js 的注释）。tests/test_voxel_mount_callbacks.cjs 守住这个顺序。 -->
     <script defer src="phone-setup.js?v=a521f3a97fe7"></script>
     <script defer src="search-engine.js?v=7.3.4-20261125"></script>
-    <script defer src="app.js?v=3101463772db"></script>
+    <script defer src="layers-page.js?v=11cf048c2438"></script>
+    <script defer src="app.js?v=aa2f40b6145a"></script>
     <script defer src="role-card.js?v=fdc22e8709cf"></script>
     <script defer src="room-editor.js?v=21ba980a7a53"></script>
     <script defer src="memory-page.js?v=457d3902fb86"></script>
@@ -193,17 +194,17 @@
     <script defer src="expression-signals-page.js?v=049a962c345e"></script>
     <script defer src="expression-samples-page.js?v=e9cf728024a3"></script>
     <script defer src="self-review-page.js?v=3ce1f629b8b6"></script>
-    <script defer src="state-maintenance.js?v=8433bee56bd5"></script>
+    <script defer src="state-maintenance.js?v=b51ec4f29884"></script>
     <script defer src="state-contact.js?v=contact-rhythm-20261123"></script>
     <script defer src="calendar-editor.js?v=schedule-workspace-20261003-r2"></script>
     <script defer src="state-editor.js?v=79608ba3f4f7"></script>
     <script defer src="state-page.js?v=355241b3be0a"></script>
-    <script defer src="reply-page.js?v=d60a4eb3205a"></script>
+    <script defer src="reply-page.js?v=a0363fe2fb6c"></script>
     <script defer src="host-options-page.js?v=voice-generation-20261125"></script>
-    <script defer src="workbench-page.js?v=21cde193ec2d"></script>
+    <script defer src="workbench-page.js?v=ec6a46336186"></script>
     <script defer src="memory-settings-section.js?v=memory-companion-hint-20261125"></script>
-    <script defer src="config-editor.js?v=aef26b216d75"></script>
-    <script defer src="output-page.js?v=209e3350fd18"></script>
+    <script defer src="config-editor.js?v=b2738585ff5c"></script>
+    <script defer src="output-page.js?v=5f1565dea8ad"></script>
     <script defer src="role-profile-draft.js?v=7.1.0"></script>
     <script defer src="role-profile-migration.js?v=migration-ui-20261015"></script>
     <script defer src="role-profile-transfer.js?v=role-profile-transfer-20261123"></script>
@@ -212,9 +213,9 @@
     <script defer src="pricing-workbench.js?v=pricing-new-api-20261125"></script>
     <script defer src="quota-currency.js?v=f2d5a4d2dc92"></script>
     <script defer src="quota-workbench.js?v=62311698f04c"></script>
-    <script defer src="models-page.js?v=1df99d532947"></script>
-    <script defer src="image-materials-page.js?v=8688656312a3"></script>
-    <script defer src="maintenance-page.js?v=e8363b490f2f"></script>
+    <script defer src="models-page.js?v=37bcd87e8043"></script>
+    <script defer src="image-materials-page.js?v=04dfa58f3cc2"></script>
+    <script defer src="maintenance-page.js?v=b62f502108f9"></script>
     <script defer src="reply-diagnostics.js?v=reply-diagnostics-20261123"></script>
     <script defer src="appearance-page.js?v=wardrobe-withdrawn-20261125"></script>
     <script defer src="backup-page.js?v=data-subpages-20261008-r2"></script>
@@ -330,7 +331,7 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=f6cee533f22f"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=dd32ebc27613"></script></template>
   <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=df0d897a1751"></script></template>
   <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=ff5cc29f02d8"></script></template>
   <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=554d3e3d8359"></script></template>

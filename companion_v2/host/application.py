@@ -275,7 +275,8 @@ class CompanionApplication:
                  solar_term_port=None, budget_soft=None, capability_owners=(),
                  qzone_transport=None, default_provider_resolver=None, provider_lookup=None,
                  live_provider_ids=None, catalog_signature=None,
-                 knowledge=None, memory_owner=DEFAULT_MEMORY_OWNER, memory_push=DEFAULT_MEMORY_PUSH, wake_port=None,
+                 knowledge=None, memory_owner=DEFAULT_MEMORY_OWNER, memory_push=DEFAULT_MEMORY_PUSH,
+                 external_memory_reader=None, wake_port=None,
                  search_port_factory=None, configuration_store=None, reference_owner_resolver=None):
         if type(owns_runtime) is not bool or not any(p.kind == REPLY_KIND and p.lane is Lane.FOREGROUND for p in profiles):
             raise ValueError("assembly requires a foreground reply profile and explicit runtime ownership")
@@ -300,6 +301,7 @@ class CompanionApplication:
         # resolved per conversation context so one shared application can serve
         # multiple targets and roles without sharing credentials.
         self.laya_decision_resolver = None
+        self.decision_provider_resolver = None
         self.image_review = None
         # Reserve a child slot for each concurrently running parent when tools are installed.
         self.worker_limit = limits.foreground_slots // 2 if external is not None else limits.foreground_slots
@@ -562,12 +564,15 @@ class CompanionApplication:
         self.memory_reflection.attach(self.memory, self.gateway, require_running=self.require_running)
         self.proactive.attach(self.gateway, self.outbound, require_running=self.require_running, notify=self.notify)
         self.proactive.images.quota = self.messages.image_quota
+        self.proactive.images.app = self
         self.proactive.history = self.background_history
         self.messages.proactive_inspirations = self.proactive.inspirations
         # The contact worker reads the same memory the reply path reads, so a
         # proactive body cannot contradict a stored fact. Memory stays optional:
         # an unwired host keeps generating contacts without it.
         self.proactive.attach_memory(self.memory)
+        if external_memory_reader is not None:
+            self.proactive.attach_external_memory(external_memory_reader)
         self.proactive.role_state = self.role_state
         self.proactive.life_context = self.life_context
         self.proactive.calendar = self.calendar
@@ -586,6 +591,16 @@ class CompanionApplication:
                                                     context, at)["settings"],
                                                 notify=self.notify)
         self.proactive.schedule = self.contact_schedule
+        from companion_v2.proactive.reminder_events import ReminderVoiceEvents
+        def _on_reminder_voice_pending():
+            self.contact_schedule.mark_urgent_reminder()
+            self.notify()
+        self.reminder_events = ReminderVoiceEvents(
+            self.proactive, self.agenda, self.agenda_background,
+            on_pending=_on_reminder_voice_pending,
+        )
+        self.agenda_background.reminder_voice = self.reminder_events
+        self.contact_schedule.reminder_events = self.reminder_events
         self.role_reader.attach(self.gateway, self.role_reading, require_running=self.require_running,
                                 waiting=self.background_waiting, calendar=self.calendar)
         self.journal_triggers = JournalTriggers(self.journal_writer, self.journal_material_collector,
@@ -607,7 +622,8 @@ class CompanionApplication:
                                    growth=self.role_growth_context.reader, timeline=self.role_timeline, calendar=self.calendar,
                                    relationships=self.relationship_memories, weather_port=weather_port,
                                    role_state=self.role_state, authoring=self.authoring,
-                                   web_search_factory=search_port_factory)
+                                   web_search_factory=search_port_factory,
+                                   configuration=self.configuration)
         self.messages.reply_settings = self.reply_settings
         self.messages.perception_settings = self.perception_settings
         self.acquaintance_settings = AcquaintanceSettings(self.configuration)
@@ -706,6 +722,14 @@ class CompanionApplication:
             raise ValueError("Laya decision resolver must be callable or None")
         self.laya_decision_resolver = resolver
         self.messages.laya_decision_resolver = resolver
+        self.proactive.laya_decision_resolver = resolver
+
+    def attach_decision_provider(self, resolver):
+        """Attach an optional host SystemOne/JEV decision provider resolver (zero hard dependency)."""
+        if resolver is not None and not callable(resolver):
+            raise ValueError("decision provider resolver must be callable or None")
+        self.decision_provider_resolver = resolver
+        self.proactive.decision_provider_resolver = resolver
 
     async def start(self, *, expected_task_generation, expected_model_generation):
         async with self._closing:
@@ -827,6 +851,7 @@ class CompanionApplication:
         if context.scope.kind is ScopeKind.GROUP:
             self.notify()
             return batch_id
+        self.reminder_events.cancel_on_user_reply(context.scope, at=event.received_at)
         # Schedule persistence is optional for reply admission and can wait until
         # the intake transaction has committed.
         self.memory_schedule.schedule_configuration(context, role_instruction)
@@ -839,7 +864,7 @@ class CompanionApplication:
         self.notify()
         return batch_id
 
-    def busy_deferral(self, context, event):
+    def busy_deferral(self, context, event, *, turn_intent_bundle=None):
         """How long this private window delays its own passive reply.
 
         The delay is judged from the role's accepted schedule and is written into
@@ -852,11 +877,12 @@ class CompanionApplication:
         try:
             record = self.messages._read_source(event.source, context, event.capability, self.now())
             text = record.payload if record.content_hash == event.input_hash else ""
-            return busy_gate.deferral(self.runtime, context, text=text, now=self.now())
+            return busy_gate.deferral(self.runtime, context, text=text, now=self.now(),
+                                      turn_intent_bundle=turn_intent_bundle)
         except (TaskError, ValueError, KeyError, TypeError):
             return 0.0
 
-    def rest_deferral(self, context, event):
+    def rest_deferral(self, context, event, *, turn_intent_bundle=None):
         """How long this private window holds a reply while the role is resting.
 
         The rest gate decides inside its own sleep window whether to answer now;
@@ -872,7 +898,8 @@ class CompanionApplication:
             return rest_gate.deferral(self.runtime, context, text=text, now=self.now(),
                                       event_key=event.scoped_key, source=event.source,
                                       capability=event.capability,
-                                      body_clock=self.role_state.body_clock)
+                                      body_clock=self.role_state.body_clock,
+                                      turn_intent_bundle=turn_intent_bundle)
         except (TaskError, ValueError, KeyError, TypeError):
             return 0.0
 
@@ -1467,7 +1494,7 @@ class CompanionApplication:
                         self._next_drive_wake, excluded, check_flow=len(self._workers) < self.worker_limit,
                     )
                     await asyncio.sleep(0)
-                    if loop.time() >= next_contact_schedule_check:
+                    if loop.time() >= next_contact_schedule_check or self.contact_schedule.consume_urgent_reminder():
                         await self.contact_schedule.advance_async()
                         next_contact_schedule_check = loop.time() + self.CONTACT_SCHEDULE_INTERVAL_SECONDS
                     await asyncio.sleep(0)

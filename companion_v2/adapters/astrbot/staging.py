@@ -35,6 +35,7 @@ from companion_v2.identity_policy.personas import RuntimeIdentity
 from companion_v2.conversation.content.authoring_tasks import authoring_profiles
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
 from companion_v2.model_gateway.budget import BudgetSoftPolicy
+from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile
 from companion_v2.model_gateway.models import BudgetPolicy, MAX_MODEL_OUTPUT_TOKENS, ModelTaskProfile
 from companion_v2.model_gateway.output_defaults import with_thinking_margins
 from companion_v2.role_work.journal.writing import writing_profiles
@@ -64,7 +65,8 @@ from .tools import CompositeAstrBotToolPort
 from .native import HostAccount, HostPersona, NativePrivateBridge, check_version, persona_instruction, route_id
 from companion_v2.model_gateway.pricing import tariff_resolver_for
 from .provider import AstrBotTextProvider, REPLY_TASK_CAPABILITIES, UsageTariff, provider_fingerprint
-from .provider_catalog import TextProviderSettings, assemble_providers, attach_native_video, loaded_routing
+from .provider_catalog import (TextProviderSettings, apply_global_fallback_profiles,
+                               assemble_providers, attach_native_video, loaded_routing)
 from .staging_config import DELIVERY_CAPABILITY, DELIVERY_GRANT_ID
 from .staging_delivery import delivery_grants, require_delivery_access
 
@@ -247,7 +249,8 @@ class AstrBotStagingSession:
                  weather_alert_port=None, balance_port=None, news_port=None, solar_term_port=None, qzone_transport=None, additional_providers=(), fallback_provider_id="", replacement_rules="[]",
                  fallback_on_refusal=False, review_only=False, profile_field_shapes=None,
                  bootstrap_receipt_validated=False, default_provider_resolver=None,
-                 relay_tool_port_factory=None, search_port_factory=None):
+                 relay_tool_port_factory=None, search_port_factory=None,
+                 external_memory_reader=None):
         if runtime.installation_id != profile.target.scope.installation_id:
             raise ValueError("staging storage and target must have the same installation")
         self.runtime, self.profile, self.native_types = runtime, profile, native_types
@@ -339,8 +342,11 @@ class AstrBotStagingSession:
                     expression_review_profile(profile.provider_id, max_output_tokens=profile.max_output_tokens, contact=True),
                     screen_interpretation_profile(profile.provider_id), *narration_profiles,
                     phone_profile(profile.provider_id, max_output_tokens=min(1024, profile.max_output_tokens)),
+                    image_prompt_authoring_profile(profile.provider_id, max_output_tokens=min(4096, profile.max_output_tokens)),
                     *native_video_profiles) + self.writing_profiles + (self.reading_profile,) + authoring_profiles(
                         profile.provider_id, draft_tokens=profile.max_output_tokens)
+        local_providers = tuple((model.binding.provider, model.local_provider()) for model in self.models)
+        profiles = apply_global_fallback_profiles(profiles, fallback_provider_id, local_providers)
         # The host budget is a reply budget; structural tasks register a larger default.
         profiles = with_thinking_margins(profiles)
         registry_fields = configuration_fields(profiles)
@@ -383,6 +389,7 @@ class AstrBotStagingSession:
             # 完成后推给它，推送失败不影响已经完成的事（见 capabilities/memory_push.py）。
             memory_owner=memory_owner_provider(context),
             memory_push=memory_push_provider(context),
+            external_memory_reader=external_memory_reader,
             weather_port=weather_port, weather_alert_port=weather_alert_port, balance_port=balance_port,
             solar_term_port=solar_term_port,
             news_port=news_port,

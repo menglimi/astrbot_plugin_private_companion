@@ -36,6 +36,12 @@ HABIT_DEFAULTS = (("habit_learning_enabled", True),
                   ("habit_min_count", 3),
                   ("habit_max_items", 24),
                   ("habit_refresh_minutes", 360))
+OWNERSHIP_MODES = frozenset(("auto", "self", "external_passthrough"))
+OWNERSHIP_DEFAULTS = (
+    ("ownership_mode", "auto"),
+    ("delegate_group_memory", False),
+    ("pause_background_reflection_when_delegated", False),
+)
 
 
 def configuration_fields(defaults=MemoryPolicy()):
@@ -75,6 +81,12 @@ def configuration_fields(defaults=MemoryPolicy()):
             result.append(FieldDefinition("memory." + name, GROUP, "memory",
                 ValueKind.BOOLEAN if type(value) is bool else ValueKind.INTEGER, value,
                 minimum=low, maximum=high, apply_mode=ApplyMode.IMMEDIATE, core_only=True))
+    for name, value in OWNERSHIP_DEFAULTS:
+        result.append(FieldDefinition(
+            "memory." + name, GROUP, "memory",
+            ValueKind.BOOLEAN if type(value) is bool else ValueKind.TEXT,
+            value, apply_mode=ApplyMode.IMMEDIATE, core_only=True,
+        ))
     return tuple(result)
 
 
@@ -100,6 +112,9 @@ def role_target_for(context):
 def validate_schedule(values):
     if values["memory.reflection_response_format"] not in ("text", "json_object", "json_schema"):
         raise ValueError("memory response format must match the selected provider's supported mode")
+    ownership_mode = values.get("memory.ownership_mode", "auto")
+    if ownership_mode not in OWNERSHIP_MODES:
+        raise ValueError("memory ownership_mode must be one of auto, self, or external_passthrough")
     ZoneInfo(values["memory.reflection_timezone"])
     clock = time.fromisoformat(values["memory.reflection_time"])
     if clock.tzinfo is not None:

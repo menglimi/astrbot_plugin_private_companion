@@ -19,6 +19,61 @@ from .topics import QzoneTopic, TOPIC_SPECS, allowed_scenes
 
 GROUP = "qzone"
 OWNER = "qzone.settings"
+LIFE_PUBLISH_STYLE_PRESETS = ("natural_feed", "minimal_photo", "classic_diary")
+LIFE_PUBLISH_LENGTH_RHYTHMS = ("varied", "short", "medium", "long")
+LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS = 1200
+
+FIELD_METADATA = {
+    "life_publish_style_preset": {
+        "label": "生活说说文风模式",
+        "description": (
+            "决定自动生活说说的整体写法：natural_feed（真人动态）偏口语碎念、少套路、不写日记总结；"
+            "minimal_photo（极简晒图）主打纯图或一句超短图注；"
+            "classic_diary（经典日记体）保留 60～150 字详细叙事。"
+        ),
+        "choices": (
+            {"value": "natural_feed", "label": "真人动态（推荐）"},
+            {"value": "minimal_photo", "label": "极简晒图"},
+            {"value": "classic_diary", "label": "经典日记体"},
+        ),
+    },
+    "life_publish_length_rhythm": {
+        "label": "说说篇幅节奏",
+        "description": (
+            "控制字数怎么变化：varied（自然起伏，推荐）每次在极短一句、日常短句与偶发略长之间自然切换；"
+            "short 固定 1～2 句简短表达；medium 约 25～65 字；long 约 60～140 字。"
+        ),
+        "choices": (
+            {"value": "varied", "label": "自然起伏（推荐）"},
+            {"value": "short", "label": "简短 1～2 句"},
+            {"value": "medium", "label": "中等篇幅"},
+            {"value": "long", "label": "较长叙事"},
+        ),
+    },
+    "life_publish_allow_photo_only": {
+        "label": "允许配图时发纯图（不配文字）",
+        "description": (
+            "开启后，当角色觉得这张图本身就够表达时，可以只发图片不写字；"
+            "如果配图读取或生图失败，会自动改用备用短句，不会发空动态。"
+        ),
+    },
+    "life_publish_respect_sleep": {
+        "label": "角色睡眠时暂停发生活说说",
+        "description": (
+            "开启后，角色正在睡眠或处于休息时段时自动跳过生活说说检查，"
+            "不积累补发欠账，避免睡眠期间发空间出戏。"
+        ),
+    },
+    "life_publish_style_prompt": {
+        "label": "生活说说风格补充",
+        "description": (
+            "补充角色的 QQ 空间专属口吻、3～5 条范例或表达禁忌（例如不打句尾句号、别晒私聊细节）；"
+            "在提示词中拥有最高风格优先级，不改主题、授权与事实边界。"
+        ),
+    },
+}
+GATE_ENGINES = ("auto_jev", "llm", "rules_only")
+GATE_ENGINE_SET = frozenset(GATE_ENGINES)
 
 DEFAULTS = {
     # Master switch: off means no Zone call at all, and no model spend on one.
@@ -35,6 +90,10 @@ DEFAULTS = {
     "max_actions_per_tick": 1,
     # How many of the role's own posts a comment reply may scan.
     "comment_recent_posts": 5,
+    # Hybrid gate engine for life-publish screening & ambiguous comment triage:
+    # auto_jev (prefer Laya JEV ~30ms, silent fallback to Tier-1 rules),
+    # llm (reuse routed lightweight LLM), or rules_only (0ms local rules only).
+    "qzone_gate_engine": "auto_jev",
     # One switch governs the total, per-topic and life-publish daily ceilings.
     "daily_limits_enabled": True,
     # Daily ceiling for self-published posts when daily limits are enabled.
@@ -53,6 +112,10 @@ DEFAULTS = {
     "life_publish_max_daily": 1,
     "life_publish_retry_minutes": 30,
     "life_publish_style_prompt": "",
+    "life_publish_style_preset": "natural_feed",
+    "life_publish_length_rhythm": "varied",
+    "life_publish_allow_photo_only": False,
+    "life_publish_respect_sleep": True,
     # 主人的 QQ 号；scope="owner" 时读取他的空间。
     "owner_uin": "",
 }
@@ -83,12 +146,14 @@ for _topic in TOPIC_SPECS:
     })
 BOOLEAN_FIELDS = ("enabled", "like_enabled", "comment_enabled", "publish_enabled",
                   "daily_limits_enabled", "topic_auto_enabled", "topic_require_confirmation",
-                  "life_publish_enabled") + tuple(
+                  "life_publish_enabled", "life_publish_allow_photo_only",
+                  "life_publish_respect_sleep") + tuple(
                       f"{item.topic.value}_enabled" for item in TOPIC_SPECS)
 INTEGER_FIELDS = tuple(LIMITS)
 PROBABILITY_FIELDS = ("life_publish_probability",) + tuple(
     f"{item.topic.value}_min_confidence" for item in TOPIC_SPECS)
-TEXT_FIELDS = ("topic_prompt_guidance", "life_publish_active_hours", "life_publish_style_prompt", "owner_uin") + tuple(
+TEXT_FIELDS = ("qzone_gate_engine", "topic_prompt_guidance", "life_publish_active_hours", "life_publish_style_prompt",
+               "life_publish_style_preset", "life_publish_length_rhythm", "owner_uin") + tuple(
     f"{item.topic.value}_scenes" for item in TOPIC_SPECS)
 _ACTIVE_HOURS_PATTERN = re.compile(r"([0-9]{1,2})(?::([0-5][0-9]))?\s*-\s*([0-9]{1,2})(?::([0-5][0-9]))?")
 
@@ -120,11 +185,30 @@ def validate(values):
         value = values[name]
         if (isinstance(value, bool) or type(value) not in (int, float) or not 0 <= value <= 1):
             raise ConfigurationError("qzone_configuration_invalid", f"{name} must be a confidence from 0 to 1")
+    gate_engine = values["qzone_gate_engine"]
+    if type(gate_engine) is not str or gate_engine not in GATE_ENGINE_SET:
+        raise ConfigurationError(
+            "qzone_configuration_invalid",
+            "qzone_gate_engine must be one of auto_jev, llm, rules_only",
+        )
     if type(values["topic_prompt_guidance"]) is not str or len(values["topic_prompt_guidance"]) > 4000:
         raise ConfigurationError("qzone_configuration_invalid", "topic_prompt_guidance is too long")
     parse_life_publish_active_hours(values["life_publish_active_hours"])
-    if type(values["life_publish_style_prompt"]) is not str or len(values["life_publish_style_prompt"]) > 512:
+    if (type(values["life_publish_style_prompt"]) is not str
+            or len(values["life_publish_style_prompt"]) > LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS):
         raise ConfigurationError("qzone_configuration_invalid", "life_publish_style_prompt is too long")
+    if (type(values["life_publish_style_preset"]) is not str
+            or values["life_publish_style_preset"] not in LIFE_PUBLISH_STYLE_PRESETS):
+        raise ConfigurationError(
+            "qzone_configuration_invalid",
+            "life_publish_style_preset must be natural_feed, minimal_photo or classic_diary",
+        )
+    if (type(values["life_publish_length_rhythm"]) is not str
+            or values["life_publish_length_rhythm"] not in LIFE_PUBLISH_LENGTH_RHYTHMS):
+        raise ConfigurationError(
+            "qzone_configuration_invalid",
+            "life_publish_length_rhythm must be varied, short, medium or long",
+        )
     owner_uin = values["owner_uin"]
     if type(owner_uin) is not str or len(owner_uin) > 20 or (owner_uin and not owner_uin.isdigit()):
         raise ConfigurationError("qzone_configuration_invalid", "owner_uin must be a QQ number or empty")
@@ -156,6 +240,10 @@ def configuration_fields():
             options["decimal_places"] = 3
         if name == "topic_prompt_guidance":
             options["maximum_chars"] = 4000
+        elif name == "life_publish_style_prompt":
+            options["maximum_chars"] = LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS
+        elif name in ("life_publish_style_preset", "life_publish_length_rhythm", "qzone_gate_engine"):
+            options["maximum_chars"] = 32
         elif name == "life_publish_active_hours":
             options["maximum_chars"] = 16
         elif name in TEXT_FIELDS:
@@ -210,5 +298,7 @@ class QzoneSettings:
         return validate({key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()})
 
 
-__all__ = ["BOOLEAN_FIELDS", "DEFAULTS", "GROUP", "INTEGER_FIELDS", "LIMITS", "OWNER",
+__all__ = ["BOOLEAN_FIELDS", "DEFAULTS", "FIELD_METADATA", "GATE_ENGINES", "GATE_ENGINE_SET", "GROUP", "INTEGER_FIELDS",
+           "LIFE_PUBLISH_LENGTH_RHYTHMS", "LIFE_PUBLISH_STYLE_PRESETS",
+           "LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS", "LIMITS", "OWNER",
            "QzoneConfigurationOwner", "QzoneSettings", "configuration_fields", "target_for", "validate"]

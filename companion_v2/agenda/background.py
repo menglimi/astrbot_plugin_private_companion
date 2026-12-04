@@ -12,6 +12,7 @@ from companion_v2.execution.models import TaskContext, TaskError, digest, encode
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import AudienceRef, ScopeKind
 from companion_v2.identity_policy.models import RoleBinding
+from companion_v2.storage.runtime import table_exists
 
 from .models import AgendaError
 
@@ -34,12 +35,13 @@ class AgendaDispatchPolicy:
 
 
 class AgendaBackground:
-    def __init__(self, agenda, tasks, delivery, *, policy=AgendaDispatchPolicy(), calendar=None):
+    def __init__(self, agenda, tasks, delivery, *, policy=AgendaDispatchPolicy(), calendar=None, reminder_voice=None):
         if agenda.runtime is not tasks.runtime or delivery.tasks is not tasks:
             raise ValueError("reminder planning must share the original runtime and task supervisor")
         self.agenda, self.tasks, self.delivery = agenda, tasks, delivery
         self.runtime, self.policy = agenda.runtime, policy
         self.calendar = calendar
+        self.reminder_voice = reminder_voice
         self._connection_available = None
 
     def bind_connection_gate(self, available):
@@ -113,11 +115,70 @@ class AgendaBackground:
         claim = require(self.agenda.accept_due(identifier, observed_at=now))
         prepared = require(self.agenda.prepare_local(claim, observed_at=now))
         row = self.agenda.repository.occurrence(identifier)
+        if (self.reminder_voice is not None
+                and self.reminder_voice.is_enabled(context, now)):
+            if self.calendar is not None:
+                self.calendar.validate_reminder(context, reminder.reminder_id, now)
+            if self.reminder_voice.can_voice(context, now):
+                self.reminder_voice.register_due(
+                    context, row=row, reminder=reminder, prepared=prepared, at=now,
+                )
+                return
         request = DeliveryRequest(OWNER, identifier, context,
             encode([identifier, row["revision"], digest(prepared)]), digest(prepared.message), now,
             prepared.due_at + timedelta(seconds=self.policy.lateness_seconds))
         require(self.delivery.queue(request))
         self._record(row, "queued", "task_registered", delivery_id=request.delivery_id)
+
+    def queue_static_fallback(self, identifier, *, at=None) -> bool:
+        """Queue legacy static delivery if persona voicing failed within the lateness window."""
+        now = at or self.tasks.now()
+        with self.runtime.transaction() as connection:
+            if connection.execute(
+                "SELECT 1 FROM agenda_dispatches WHERE occurrence_id = ?", (identifier,)
+            ).fetchone() is not None:
+                return False
+            row = self.agenda.repository.occurrence(identifier)
+            if row is None:
+                return False
+            prepared_outcome = self.agenda.validate_preparation(identifier, observed_at=now)
+            if prepared_outcome.failure is not None:
+                return False
+            prepared = prepared_outcome.unwrap()
+            reminder = self.agenda.repository.reminder(prepared.reminder_id)
+            if reminder is None:
+                return False
+            context = self._context(reminder)
+            if self.calendar is not None:
+                try:
+                    self.calendar.validate_reminder(context, reminder.reminder_id, now)
+                except TaskError:
+                    return False
+            if not self.tasks.authorize_context(context, action="reminder.deliver", observed_at=now).is_success:
+                return False
+            deadline = prepared.due_at + timedelta(seconds=self.policy.lateness_seconds)
+            if now >= deadline:
+                self._record(row, "skipped", "missed_deadline")
+                return False
+            request = DeliveryRequest(
+                OWNER, identifier, context,
+                encode([identifier, row["revision"], digest(prepared)]),
+                digest(prepared.message), now, deadline,
+            )
+            require(self.delivery.queue(request))
+            self._record(row, "queued", "persona_voice_fallback", delivery_id=request.delivery_id)
+            return True
+
+    def record_missed_deadline_if_undispatched(self, identifier, *, at=None) -> None:
+        """Record a skipped dispatch when a pending persona-voiced occurrence misses its deadline."""
+        with self.runtime.transaction() as connection:
+            if connection.execute(
+                "SELECT 1 FROM agenda_dispatches WHERE occurrence_id = ?", (identifier,)
+            ).fetchone() is not None:
+                return
+            row = self.agenda.repository.occurrence(identifier)
+            if row is not None:
+                self._record(row, "skipped", "missed_deadline")
 
     @outcome
     def advance(self):
@@ -126,10 +187,16 @@ class AgendaBackground:
             require(self.tasks.check_generation())
             saved = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (CURSOR_KEY,)).fetchone()
             cursor = tuple(json.loads(saved["value"])) if saved else ("", "")
-            rows = connection.execute("""SELECT o.* FROM agenda_occurrences o
+            followup_clause = (
+                " AND NOT EXISTS (SELECT 1 FROM agenda_reminder_followups f WHERE f.occurrence_id = o.occurrence_id)"
+                if self.reminder_voice is not None and table_exists(self.runtime, "agenda_reminder_followups")
+                else ""
+            )
+            rows = connection.execute(f"""SELECT o.* FROM agenda_occurrences o
                 WHERE o.state IN ('scheduled', 'accepted', 'prepared') AND o.due_at <= ?
                 AND (o.due_at, o.occurrence_id) > (?, ?)
                 AND NOT EXISTS (SELECT 1 FROM agenda_dispatches d WHERE d.occurrence_id = o.occurrence_id)
+                {followup_clause}
                 ORDER BY o.due_at, o.occurrence_id LIMIT ?""",
                 (stamp(self.tasks.now()), *cursor, self.policy.scan_size + 1)).fetchall()
             page, more = rows[:self.policy.scan_size], len(rows) > self.policy.scan_size

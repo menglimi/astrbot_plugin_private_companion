@@ -17,6 +17,12 @@ from . import mood
 from .cycle_state import CycleState
 from .ownership import RoleStateRecords
 from .evidence import StateEvidence
+from .model_wire import (
+    LOCATION_ENUMS,
+    OUTING_KINDS,
+    ROOM_CATEGORIES,
+    validate_location_enums,
+)
 from companion_v2.role_work.life.body_clock import RoleBodyClock
 from .access import RoleStateAccess
 
@@ -34,7 +40,7 @@ STATUS_LEVEL_FOR_FIELD = {
     "busy": "busy_level",
 }
 REQUIRED_FIELDS = frozenset(FIELDS) - {"online_mode"}
-OPTIONAL_FIELDS = frozenset({"online_mode", *STATUS_LEVELS})
+OPTIONAL_FIELDS = frozenset({"online_mode", *STATUS_LEVELS, *LOCATION_ENUMS})
 PERSONA_STATE_FIELDS = frozenset(FIELDS) | OPTIONAL_FIELDS
 ONLINE_MODES = frozenset({"online", "away", "busy", "invisible"})
 STATE_CHAIN_OWNERS = frozenset({"role.state", "role.state.cycle"})
@@ -164,6 +170,7 @@ def validate_state(data, at):
         raw_value = data.get(field_name)
         if not isinstance(raw_value, str) or not raw_value.strip():
             data.pop(level_key, None)
+    validate_location_enums(data)
     if type(data["conditions"]) is not list or len(data["conditions"]) > 16:
         raise TaskError("role_state_contract", "state conditions must be bounded")
     for condition in data["conditions"]:
@@ -473,6 +480,9 @@ class RoleStateService:
                 level_key = STATUS_LEVEL_FOR_FIELD.get(name)
                 if level_key:
                     result["values"].pop(level_key, None)
+                if name == "location":
+                    for loc_key in LOCATION_ENUMS:
+                        result["values"].pop(loc_key, None)
                 live_conditions = [c for c in live_conditions if c["kind"] != name]
         if clock and (clock["applicability"] != "applicable" or not values["cycle_discomfort_enabled"]
                       or not clock.get("discomfort_enabled", False)):

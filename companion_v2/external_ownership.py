@@ -29,6 +29,7 @@ class ExternalOwnershipRegistry:
         self.installation_id = installation_id
         self._lock = threading.RLock()
         self._entries: dict[str, dict] = {}
+        self._world_hint_listeners: dict[str, dict] = {}
 
     def _active_entries(self, kind: str) -> list[dict]:
         entries = []
@@ -96,6 +97,59 @@ class ExternalOwnershipRegistry:
             if active_entry is None or active_entry["token"] != token:
                 raise ExternalOwnershipError("provider is no longer the active owner")
             return {key: value for key, value in entry.items() if key != "plugin"}
+
+    def register_world_hint_listener(self, provider_id: str, callback, *, is_active=None) -> str:
+        """Register an optional listener for trailing ``<pc_meta>`` ``room_hint`` updates."""
+        if type(provider_id) is not str or not provider_id.strip() or len(provider_id) > 128:
+            raise ExternalOwnershipError("provider id must be a bounded non-empty string")
+        if not callable(callback):
+            raise ExternalOwnershipError("world hint listener must be callable")
+        if is_active is not None and not callable(is_active):
+            raise ExternalOwnershipError("is_active must be callable")
+        with self._lock:
+            token = "world_hint:" + uuid4().hex
+            self._world_hint_listeners[token] = {
+                "provider_id": provider_id.strip(),
+                "callback": callback,
+                "is_active": is_active or (lambda: True),
+                "registered_at": time.time(),
+            }
+            return token
+
+    def unregister_world_hint_listener(self, token: str) -> bool:
+        with self._lock:
+            return self._world_hint_listeners.pop(token, None) is not None
+
+    def world_hint_targets(self) -> tuple[tuple[str, object], ...]:
+        """Return active ``(provider_id, target_callable)`` pairs for room_hint dispatch."""
+        targets: list[tuple[str, object]] = []
+        seen_ids: set[int] = set()
+        with self._lock:
+            for entry in tuple(self._world_hint_listeners.values()):
+                try:
+                    if entry["is_active"]() is not True:
+                        continue
+                except Exception:
+                    continue
+                cb = entry["callback"]
+                if id(cb) not in seen_ids:
+                    seen_ids.add(id(cb))
+                    targets.append((entry["provider_id"], cb))
+            for kind in KINDS:
+                active = self.active(kind)
+                if active is None:
+                    continue
+                plugin = active.get("plugin")
+                if plugin is None:
+                    continue
+                for attr in ("on_companion_room_hint", "receive_room_hint", "handle_room_hint"):
+                    handler = getattr(plugin, attr, None)
+                    if callable(handler):
+                        if id(handler) not in seen_ids:
+                            seen_ids.add(id(handler))
+                            targets.append((active["provider_id"], handler))
+                        break
+        return tuple(targets)
 
     def snapshot(self) -> dict:
         with self._lock:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -173,7 +174,17 @@ class AstrBotStagingController:
         the delivery path both go through here so they cannot disagree about which
         conversation is bound -- a disagreement would look like a profile conflict.
         """
-        return self._with_bound_identity(self._parsed_settings())
+        settings = self._with_bound_identity(self._parsed_settings())
+        if not settings.provider_id and self.context is not None:
+            from .bootstrap_provider import resolve_bootstrap_provider, text_provider_predicate
+            bootstrap = resolve_bootstrap_provider(
+                self.context, text_provider_predicate(self.native_types), "")
+            if bootstrap.source == "auto" and bootstrap.provider_id:
+                fallback_id = ("" if settings.fallback_provider_id == bootstrap.provider_id
+                               else settings.fallback_provider_id)
+                settings = replace(settings, provider_id=bootstrap.provider_id,
+                                   fallback_provider_id=fallback_id)
+        return settings
 
     def _with_bound_identity(self, settings: HostSettings) -> HostSettings:
         """Resolve the same binding for lifecycle operations and read-only status."""
@@ -468,7 +479,7 @@ class AstrBotStagingController:
             bundled_extensions=bundled_extensions, bundled_issues=bundled_issues,
             managed_extensions=MANAGED_EXTENSIONS)
         weather_port, weather_alert_port = configured_weather_ports(self.config)
-        from .model_settings import conversation_provider_resolver
+        from .model_settings import conversation_provider_resolver, live_global_auto_provider
         from .relay_tools import RelayToolPort
         search_settings = SearchSettingsStore(self.data_root)
         search_provider_resolver = search_settings.selected_provider_id
@@ -477,10 +488,21 @@ class AstrBotStagingController:
                 task_context=context, topic="general",
                 deepseek_provider_resolver=search_provider_resolver,
                 source_priority=search_settings.source_priority())
+        auto_provider = live_global_auto_provider(
+            self.context,
+            config_reader=lambda: self.config,
+            native_types=self.native_types,
+            provider_resolver=lambda pid: (
+                self.session.application.router.provider_for(pid)
+                if getattr(self, "session", None) is not None
+                else None
+            ),
+        )
         loaded = self.bootstrap.load(runtime_instance_id="astrbot-staging-" + uuid4().hex,
                                      review_only=review_only,
                                      native_tool_port=self.native_extensions,
-                                     default_provider_resolver=conversation_provider_resolver(self.context),
+                                     default_provider_resolver=conversation_provider_resolver(
+                                         self.context, global_auto_provider=auto_provider),
                                      weather_port=weather_port,
                                      weather_alert_port=weather_alert_port,
                                      balance_port=configured_balance_port(
@@ -562,9 +584,30 @@ class AstrBotStagingController:
         from .laya_client import LayaDecisionClient
         def laya_for_context(context):
             return LayaDecisionService(LayaSettingsStore(self.data_root),
-                runtime=self.session.application.runtime, origin_key=context.key, client_factory=LayaDecisionClient)
+                runtime=self.session.application.runtime, origin_key=context.key,
+                client_factory=LayaDecisionClient, astrbot_context=self.context)
 
         self.session.application.attach_laya_decision(laya_for_context)
+
+        def host_decision_provider():
+            getter = getattr(self.context, "get_using_decision_provider", None)
+            if callable(getter):
+                try:
+                    provider = getter()
+                    if provider is not None:
+                        return provider
+                except Exception:
+                    pass
+            manager = getattr(self.context, "provider_manager", None)
+            if manager is None:
+                return None
+            current = getattr(manager, "curr_decision_provider_inst", None)
+            if current is not None:
+                return current
+            insts = getattr(manager, "decision_provider_insts", None)
+            return insts[0] if isinstance(insts, (list, tuple)) and insts else None
+
+        self.session.application.attach_decision_provider(host_decision_provider)
         return self.session
 
     async def load_existing(self) -> Outcome[dict[str, Any]]:

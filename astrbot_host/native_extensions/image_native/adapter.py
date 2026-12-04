@@ -32,6 +32,24 @@ def scope_key(context: dict) -> str:
     return fingerprint(identity)
 
 
+def role_scope_key(context: dict | None) -> str:
+    """Return a stable capture scope shared by all windows bound to the same role."""
+    if not isinstance(context, dict):
+        return ""
+    role_binding = context.get("role_binding")
+    if not isinstance(role_binding, dict):
+        return ""
+    role = role_binding.get("role")
+    if not isinstance(role, dict) or not role.get("subject_id"):
+        return ""
+    identity = {
+        "installation_id": str(role.get("installation_id") or ""),
+        "kind": str(role.get("kind") or ""),
+        "subject_id": str(role.get("subject_id") or ""),
+    }
+    return "role:" + fingerprint(identity)
+
+
 class NativeImageProvider:
     def __init__(self, owner: NativeImageOwner, *, package_version: str = "0.5.1", artifact_hash: str | None = None,
                  wait_budget_seconds: float = 300, poll_interval_seconds: float = 0.25,
@@ -426,8 +444,11 @@ class NativeImageProvider:
             envelope["image_prompt"] = image_prompt
         nai_prompt = value.get("nai_prompt")
         if nai_prompt is not None:
-            if (not isinstance(nai_prompt, dict) or set(nai_prompt) != {"positive", "negative"}
-                    or any(not isinstance(nai_prompt[key], str) for key in ("positive", "negative"))):
+            valid_keys = set(nai_prompt) in ({"positive", "negative"}, {"positive", "negative", "negative_mode"})
+            neg_mode = nai_prompt.get("negative_mode") if isinstance(nai_prompt, dict) else None
+            if (not isinstance(nai_prompt, dict) or not valid_keys
+                    or any(not isinstance(nai_prompt[key], str) for key in ("positive", "negative"))
+                    or (neg_mode is not None and neg_mode not in ("merge", "replace"))):
                 raise NativeImageError("invalid_image_prompt_preferences", unconfirmed=False)
             envelope["nai_prompt"] = nai_prompt
         parameters = {}

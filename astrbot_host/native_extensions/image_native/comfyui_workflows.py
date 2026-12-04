@@ -5,8 +5,67 @@ import copy
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Mapping
+
+_NAI_WEIGHT_RE = re.compile(r"(?<!\w)-?\d+(?:\.\d+)?::(?:(?!::)[^\r\n])+::")
+
+
+def append_prompt_warnings(workflow: Mapping[str, Any], mapping: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Inspect non-empty ComfyUI workflow prompt nodes configured with ``mode='append'``.
+
+    Surfaces embedded snapshot text so users immediately notice stale artist tags
+    or static prefixes retained in saved ComfyUI JSON even after editing disk files.
+    """
+    fields = mapping.get("fields", {}) if isinstance(mapping, Mapping) else {}
+    if not isinstance(fields, Mapping) or not isinstance(workflow, Mapping):
+        return []
+    warnings: list[dict[str, Any]] = []
+    for name, spec in fields.items():
+        if not isinstance(spec, Mapping):
+            continue
+        if spec.get("kind") != "prompt" or spec.get("mode") != "append":
+            continue
+        node_id = str(spec.get("node_id") or "")
+        input_name = str(spec.get("input_name") or "")
+        node = workflow.get(node_id)
+        inputs = node.get("inputs") if isinstance(node, Mapping) else None
+        raw = inputs.get(input_name) if isinstance(inputs, Mapping) else None
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        text = raw.strip()
+        preview = (text[:120] + "…") if len(text) > 120 else text
+        is_negative = str(name).startswith("negative_prompt")
+        nai_samples: list[str] = []
+        if "::" in text:
+            for match in _NAI_WEIGHT_RE.finditer(text):
+                sample = match.group(0).strip()
+                if sample and sample not in nai_samples:
+                    nai_samples.append(sample[:90])
+                    if len(nai_samples) >= 5:
+                        break
+        nai_hint = (
+            f"；且检测到 NovelAI 权重语法（{', '.join(nai_samples[:3])}），ComfyUI 不会按 NAI 方式解析"
+            if nai_samples else ""
+        )
+        message = (
+            f"工作流内嵌快照中的 {name}（节点 {node_id}.{input_name}）使用 append 模式且保留了 "
+            f"{len(text)} 字固定文本（仅修改磁盘 JSON 文件不会更新此快照），每次生图都会前置拼接：「{preview}」{nai_hint}"
+        )
+        warnings.append({
+            "code": "comfyui_append_non_empty_embedded_text",
+            "slot": str(name),
+            "node_id": node_id,
+            "input_name": input_name,
+            "is_negative": is_negative,
+            "embedded_chars": len(text),
+            "embedded_preview": preview,
+            "has_nai_weight_syntax": bool(nai_samples),
+            "nai_weight_samples": nai_samples,
+            "message": message,
+        })
+    return warnings
 
 
 class WorkflowError(ValueError):
@@ -111,7 +170,16 @@ def infer_mapping(workflow: Mapping[str, Any]) -> dict[str, Any]:
     for name in ("positive_prompt", "width", "height"):
         if f"{name}_2" in fields:
             warnings.append(f"存在多个 {name} 输入，请检查对应阶段")
-    return {"fields": fields, "output_node": outputs[0] if len(outputs) == 1 else "", "warnings": warnings}
+    append_items = append_prompt_warnings(workflow, {"fields": fields})
+    for item in append_items:
+        if not item["is_negative"]:
+            warnings.append(item["message"])
+    return {
+        "fields": fields,
+        "output_node": outputs[0] if len(outputs) == 1 else "",
+        "warnings": warnings,
+        "append_warnings": append_items,
+    }
 
 
 def validate_mapping(workflow: Mapping[str, Any], mapping: Mapping[str, Any], definitions: Mapping[str, Any] | None = None) -> dict[str, Any]:

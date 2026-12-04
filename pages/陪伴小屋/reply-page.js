@@ -26,11 +26,21 @@ window.CompanionReplyPage = (() => {
       part_gap_mode: {fixed: "固定", random: "随机", log: "按文本长度"},
       t2i_segmentation_mode: {per_segment: "逐段判断", whole_reply: "整条合并转图", off: "关闭转图"},
     prompt_style_mode: {constraint: "约束", free: "自由", guided: "引导"},
+    passive_cadence_engine: {
+      auto_jev: "自动优先 Laya JEV",
+      llm: "轻量 LLM 辅助",
+      rules_only: "仅本地规则",
+    },
     content_cleanup_mode: {words: "按清理词", regex: "按正则"},
     content_cleanup_scope: {leading: "句首", middle: "句中", trailing: "句尾"},
     recall_forbidden_scope: {bot_only: "角色自己的回复", group_only: "群聊回复", bot_and_group: "角色回复与群聊"},
     image_position: {after_text: "文字后", before_text: "文字前"},
     voice_trigger_mode: {always: "每轮", request: "按请求", adaptive: "模型择句"},
+    multimodal_gate_engine: {
+      auto_jev: "自动优先 Laya JEV",
+      llm: "轻量 LLM 辅助",
+      rules_only: "仅本地规则",
+    },
     voice_generation_mode: {plain: "朗读正文", model_tag: "模型语音标签"},
     voice_conversion_scope: {full: "完整口述", partial: "选择适合口述的短句"},
     voice_segment_mode: {whole: "整段语音", each: "每一段", first: "仅首段", last: "仅末段"},
@@ -63,6 +73,8 @@ window.CompanionReplyPage = (() => {
       enable_humanized_expression: "追加拟人表达提示",
       humanized_expression_prompt: "额外表达提示正文",
       style_prompt: "表达风格提示词",
+      passive_cadence_enabled: "启用日常对话防单调节奏守卫",
+      passive_cadence_engine: "日常对话防单调节奏引擎",
       content_cleanup_enabled: "启用文字清理",
       content_cleanup_mode: "清理方式", content_cleanup_scope: "清理范围",
       content_cleanup_rule: "清理正则", content_cleanup_words: "清理词列表",
@@ -162,6 +174,7 @@ window.CompanionReplyPage = (() => {
       reply_quote_first_part_only: "只在第一段引用", reply_quote_skip_chars: "短回复字数门槛",
       reply_mention_speaker_enabled: "群聊回复时 @ 发言者",
       voice_enabled: "启用语音", voice_trigger_mode: "触发方式", voice_generation_mode: "朗读内容",
+      multimodal_gate_engine: "语音/表情包/配图智能触发门控",
       voice_conversion_scope: "语音转换范围",
       voice_segment_mode: "朗读段落", voice_delivery_mode: "发送形式", voice_position: "语音位置",
       voice_language: "语音语言", voice_foreign_text_mode: "外语文字",
@@ -201,6 +214,8 @@ window.CompanionReplyPage = (() => {
       prompt_style_mode: "自由不追加通用风格提示；引导给出简短方向；约束使用详细风格提示。当前人格、你填写的表达偏好、任务格式和事实权限边界不受此项削弱。默认自由。",
       enable_humanized_expression: "勾选后，下面的额外表达提示会与所选风格叠加；自由模式下关闭即可移除这段提示。",
       humanized_expression_prompt: "最多 4000 字。约束模式使用此正文；留空使用内置默认文本。勾选“追加拟人表达提示”后，在自由或引导模式也会额外注入。本对象与群聊各自保存。",
+      passive_cadence_enabled: "默认开启。仅在检测到连续问句收尾、反复用「刚/刚才」起句、客服套话收尾或简短闲聊长篇漂移时，于本轮用户侧注入一行简短节奏微调；健康轮次零额外提示词，不改动系统提示词前缀缓存。",
+      passive_cadence_engine: "命中单调连击时选择姿态辅助引擎：「自动优先 Laya JEV」优先复用「模型与连接 → Laya」快速识别当前聊天姿态，未配置时静默回退本地 0ms 规则且绝不静默消耗付费模型；「轻量 LLM 辅助」复用「模型与连接 → 任务路由」中的轻量任务路由辅助判断；「仅本地规则」全程零延迟本地规则检测。",
       content_cleanup_enabled: "用于主动消息和普通私聊、群聊的文字回复，默认开启。发送前按所选方式整理文字；关闭时不执行清理。需要调整说法时优先补充上方提示词。",
       content_cleanup_scope: "可多选：句首处理每段开头，句中处理不贴首尾的匹配，句尾处理每段末尾；勾选需要的位置即可，支持任意组合。",
       content_cleanup_words: "按所选位置逐字清理词条。例如填入“。”和“，”并选择“句尾”，即可保留句中标点、清理每段末尾；也可添加空格、换行或制表符。",
@@ -220,6 +235,7 @@ window.CompanionReplyPage = (() => {
       reply_quote_skip_chars: "回复去空白后不超过此字数时不附引用；0 表示不跳过。",
       reply_mention_speaker_enabled: "只在群聊中 @ 本轮发言者。",
       voice_trigger_mode: "决定这一轮要不要朗读，以及由谁挑句子。",
+      multimodal_gate_engine: "在触发随机语音、表情包检索/视觉复核与主动生图前做统一语境门控：先经 0ms 本地规则抑制代码、报错、严肃冲突与无画面感场景，再按所选引擎判定是否放行；用户明确要求语音、表情或生图时始终放行。「自动优先 Laya JEV」在 Laya/JEV 已配置时约 30ms 完成轻量分类，未配置时静默回退本地规则；「轻量 LLM 辅助」复用任务模型路由；「仅本地规则」零额外模型调用。",
       voice_segment_mode: "整段会等文字收齐后合成一次，语气更完整；逐段出音更早。",
       voice_delivery_mode: "仅语音只在完整覆盖文字时替代文字。",
       voice_language: "本窗口默认朗读语种；当轮换语种不保存。",
@@ -342,7 +358,8 @@ window.CompanionReplyPage = (() => {
                 "part_gap_mode", "part_gap_ms", "part_gap_min_ms", "part_gap_max_ms", "part_gap_log_base",
                 "t2i_segmentation_mode"]},
       {id: "style", title: "说话方式与表达形式", help: "",
-       fields: ["prompt_style_mode", "style_prompt", "enable_humanized_expression", "humanized_expression_prompt"]},
+       fields: ["prompt_style_mode", "style_prompt", "enable_humanized_expression", "humanized_expression_prompt",
+                "passive_cadence_enabled", "passive_cadence_engine"]},
       {id: "cleanup", title: "文字整理", help: "",
        fields: ["content_cleanup_enabled", "content_cleanup_mode", "content_cleanup_scope",
                 "content_cleanup_rule", "content_cleanup_words", "content_replacement_enabled",
@@ -409,7 +426,8 @@ window.CompanionReplyPage = (() => {
       {id: "forwards", title: "合并转发理解", help: "决定当前窗口是否展开并改写合并转发消息中的节点与媒体。",
        fields: ["forward_message_adaptation_enabled"]},
       {id: "voice", title: "开关与触发", help: "语音总开关和当前对象的朗读开关都需开启；关闭时文字照常发送。",
-       fields: ["voice_enabled", "voice_trigger_mode", "voice_probability", "voice_cooldown_seconds"]},
+       fields: ["voice_enabled", "voice_trigger_mode", "voice_probability", "voice_cooldown_seconds",
+                "multimodal_gate_engine"]},
       {id: "voice_render", title: "朗读方式", help: "整段朗读语气更完整；逐段朗读出音更早但会切碎语义。",
        fields: ["voice_generation_mode", "voice_conversion_scope", "voice_segment_mode",
                 "voice_delivery_mode", "voice_position", "voice_language", "voice_foreign_text_mode",
@@ -458,6 +476,7 @@ window.CompanionReplyPage = (() => {
         hideInput: true},
     },
     visibility: {
+      passive_cadence_engine: {passive_cadence_enabled: true},
       private_tool_groups: {private_tool_profile: "custom"},
       streaming_mode: {streaming: true},
       prompt: {llm_controlled: true},
@@ -497,6 +516,21 @@ window.CompanionReplyPage = (() => {
       voice_trigger_keywords: 2, voice_extra_prompt: 3, voice_primary_mention_keywords: 2,
       voice_primary_mention_prompt: 3,
       private_image_self_recognition_hint: 3, video_self_recognition_hint: 3},
+    searchAliases: {
+      passive_cadence_enabled: [
+        "防单调", "防单调节奏", "节奏守卫", "防追问", "反问句连击", "防刚开头", "客服腔", "长文漂移",
+        "日常对话防单调", "passive_cadence", "cadence",
+      ],
+      passive_cadence_engine: [
+        "日常对话防单调节奏引擎", "防单调引擎", "自动优先 Laya JEV", "轻量 LLM 辅助", "仅本地规则",
+        "JEV 姿态辅助", "聊天姿态", "任务路由辅助", "passive_cadence_engine",
+      ],
+      multimodal_gate_engine: [
+        "多模态门控", "智能触发门控", "语音门控", "表情包门控", "配图门控",
+        "主动生图门控", "自动优先 Laya JEV", "轻量 LLM 辅助", "仅本地规则",
+        "multimodal_gate_engine",
+      ],
+    },
   };
   const decisionSectionIds = new Set(["wakeup_direct", "wakeup_interest", "wakeup_members",
     "wakeup_cold_group", "wakeup_fatigue", "group_continuation", "private_debounce",
@@ -996,6 +1030,48 @@ window.CompanionReplyPage = (() => {
   function debounceSemanticBadgeMarkup(mode, statusPayload) {
     const meta = debounceSemanticStatusMeta(mode, statusPayload);
     return `<span class="reply-debounce-badge is-${e(meta.tone)}" data-reply-debounce-badge data-tone="${e(meta.tone)}" role="status" aria-live="polite">`
+      + `${icon(meta.iconName)}<span>${e(meta.text)}</span></span>`;
+  }
+
+  /* 日常对话防单调节奏引擎的只读就绪徽标：按当前选项反馈 Laya JEV、任务路由或纯规则状态。 */
+  function passiveCadenceStatusMeta(engine, statusPayload) {
+    const resolved = ["auto_jev", "llm", "rules_only"].includes(engine) ? engine : "auto_jev";
+    const info = statusPayload?.passive_cadence_status || {};
+    const laya = info.laya || statusPayload?.private_debounce_semantic_status?.laya || {};
+    if (resolved === "auto_jev") {
+      if (laya.ready === true) {
+        const detail = [laya.mode, laya.model].filter(Boolean).join(" · ");
+        return {
+          tone: "ok", iconName: "check-circle-2",
+          text: detail
+            ? `Laya JEV 已就绪（${detail}），命中连击时启用姿态辅助`
+            : "Laya JEV 已就绪，命中连击时启用姿态辅助",
+        };
+      }
+      return {
+        tone: "muted", iconName: "shield-check",
+        text: "Laya 尚未启用或未就绪，已静默回退 0ms 本地规则（绝不静默消耗付费模型）",
+      };
+    }
+    if (resolved === "llm") {
+      const llm = info.llm || {};
+      if (llm.ready === true && llm.task_label) {
+        return {
+          tone: "ok", iconName: "sparkles",
+          text: `复用「模型与连接 → 任务路由 · ${llm.task_label}」辅助判断聊天姿态`,
+        };
+      }
+      return {
+        tone: "muted", iconName: "sparkles",
+        text: "复用「模型与连接 → 任务路由」中的轻量任务模型；不可用时自动回退本地规则",
+      };
+    }
+    return {tone: "muted", iconName: "zap", text: "全程仅使用 0ms 本地连击规则检测，不调用任何外部模型"};
+  }
+
+  function passiveCadenceBadgeMarkup(engine, statusPayload) {
+    const meta = passiveCadenceStatusMeta(engine, statusPayload);
+    return `<span class="reply-debounce-badge is-${e(meta.tone)}" data-reply-cadence-badge data-tone="${e(meta.tone)}" role="status" aria-live="polite">`
       + `${icon(meta.iconName)}<span>${e(meta.text)}</span></span>`;
   }
 
@@ -1792,7 +1868,10 @@ window.CompanionReplyPage = (() => {
       ? `<aside class="reply-scope-note" role="note" data-reply-part="scope">${perceptionScopeNote(options.perceptionModule || "overview")}</aside>`
       : '<aside class="reply-scope-note" role="note" data-reply-part="scope">' +
         expressionScopeNote(options.expressionModule) + '</aside>';
-    root.innerHTML = scopeNote + '<div data-reply-part="settings"></div>'
+    const layaJumpBanner = (options.view === "expression" || options.view === "decision")
+      ? '<aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'
+      : "";
+    root.innerHTML = scopeNote + layaJumpBanner + '<div data-reply-part="settings"></div>'
       + (options.view === "expression" || !options.view
         ? '<div data-reply-part="preview"></div>' : "") + diagnostics;
     root.addEventListener("input", onInput);
@@ -1826,6 +1905,8 @@ window.CompanionReplyPage = (() => {
       fieldNotes: {
         private_debounce_semantic_mode: (value, wbState) =>
           debounceSemanticBadgeMarkup(value, wbState?.status || state.status),
+        passive_cadence_engine: (value, wbState) =>
+          passiveCadenceBadgeMarkup(value, wbState?.status || state.status),
       },
       /* TTS 扩展目录要等读取之后才知道，所以选项由函数现取。 */
       catalogs: {
@@ -1875,6 +1956,7 @@ window.CompanionReplyPage = (() => {
 
   return {mount, unmount, choices, selectSection, setExpressionModule, setPerceptionModule, setDecisionView,
     searchEntries, debounceSemanticStatusMeta, debounceSemanticBadgeMarkup,
+    passiveCadenceStatusMeta, passiveCadenceBadgeMarkup,
     get state() { return {instance, example: state.example, imageCount: state.imageCount,
       status: state.status, preview: state.preview, notice: state.notice, bad: state.bad}; }};
 })();

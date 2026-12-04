@@ -5,9 +5,11 @@ current persona; interrupted model work is never silently replayed.
 """
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import asdict, replace
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from difflib import SequenceMatcher
+import inspect
 import json
 import logging
 import re
@@ -18,7 +20,8 @@ from companion_v2.capabilities.memory_push import (DEFAULT_MEMORY_PUSH, PUSH_PRO
     push_memory, push_memory_id, resolve_push_user_name, sanitize_memory_push_id)
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.conversation.foreground import (
-    BackgroundPromptTrigger, ModelDraft, PromptMaterial, PromptRequest, SealedForegroundContext,
+    BackgroundPromptTrigger, ContextContribution, ContributionState, ModelDraft, PromptMaterial, PromptRequest,
+    SealedForegroundContext,
 )
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.conversation.reply_preparation import observed_statements, trim_blank_edges
@@ -40,7 +43,7 @@ from companion_v2.expression.configuration import read_settings as expression_se
 from companion_v2.expression.review import reviewed_text
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef, normalize_utc
-from companion_v2.model_gateway.models import ModelCompletion, ModelTaskProfile, is_released
+from companion_v2.model_gateway.models import ModelCompletion, ModelEnvelope, ModelTaskProfile, is_released
 from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.state import humanized
 from companion_v2.sources.repositories import SourceRepository
@@ -51,21 +54,29 @@ from companion_v2.storage.repositories import OperationRepository
 
 from companion_v2.conversation.native_turns import private_window_input_after
 
-from .configuration import GROUP
+from .configuration import GROUP, PURPOSES
 from .budget import DIAGNOSTIC_TASK_PREFIX, ContactBudget, local_day_start
+from .cadence import (
+    DEFAULT_CADENCE_ENGINE,
+    DEFAULT_EXPRESSION_STYLE,
+    LLM_ASSIST_TIMEOUT_SECONDS,
+    ProactiveCadenceAssistant,
+    analyze_recent_cadence,
+)
 from .contact_models import ContactIntent, ContactJob, contact_window_input_changed
 from .generated_images import DIAGNOSTIC_PROMPT, ProactiveImages
 from .inspirations import ProactiveInspirations
 from .persona_judge import (KIND as JUDGE_KIND, PersonaJudge, JudgeVerdict, exempt_purposes, judge_output,
-                            judge_request, signature_for)
+                            judge_request, prescreen_proactive_draft, signature_for)
 from .platform_circuit import ProactivePlatformCircuit
 from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER, news_provenance
 from .planner import ProactivePlanner
 from .preferences import ProactivePreferences
-from .prompts import (contact_output, dedup_guidance, history_round_groups, local_time_fields, news_presentation_instruction,
-                      prompt_sections, request_for)
+from .prompts import (_recent_timing, contact_output, dedup_guidance, history_round_groups, local_time_fields,
+                      news_presentation_instruction, prompt_sections, request_for)
 from .staged_prompts import plan_output, plan_request_for, write_output, write_request_for
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER, attribution_suffix
+from .reminder_events import reminder_voice_marker
 
 
 CONTACT_KIND = "proactive.compose"
@@ -224,6 +235,130 @@ def _segmentation_policy(settings):
                                  for key, default in _SEGMENTATION_DEFAULTS.items()})
 
 
+EXTERNAL_MEMORY_TIMEOUT_SECONDS = 8.0
+EXTERNAL_MEMORY_LIMIT = 8
+EXTERNAL_MEMORY_MAX_CHARS = 2400
+EXTERNAL_MEMORY_QUERY_MAX_CHARS = 360
+_EXTERNAL_MEMORY_ITEM_FIELDS = (
+    "id", "content", "occurred_at", "source",
+    "source_session_id", "source_user_id", "source_bot_id", "source_original_bot_id",
+)
+
+
+def _compact_query_text(text, *, max_chars):
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return ""
+    return cleaned[:max_chars].strip()
+
+
+def _evidence_query_summary(records, *, max_chars=80):
+    parts, seen = [], set()
+    used = 0
+    for record in records[:3]:
+        payload = getattr(record, "payload", "")
+        if not isinstance(payload, str) or not payload.strip():
+            continue
+        candidates = []
+        try:
+            data = json.loads(payload)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, Mapping):
+            for key in ("place", "previous_place", "title", "headline", "summary",
+                        "activity_note", "meaning", "text", "body"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    candidates.append(value)
+        else:
+            candidates.append(payload)
+        for candidate in candidates:
+            snippet = _compact_query_text(candidate, max_chars=48)
+            if not snippet or snippet in seen:
+                continue
+            extra = len(snippet) + (1 if parts else 0)
+            if used + extra > max_chars:
+                remaining = max_chars - used - (1 if parts else 0)
+                if remaining >= 8:
+                    snippet = snippet[:remaining].strip()
+                    if snippet and snippet not in seen:
+                        parts.append(snippet)
+                        seen.add(snippet)
+                return " ".join(parts)
+            parts.append(snippet)
+            seen.add(snippet)
+            used += extra
+    return " ".join(parts)
+
+
+def _recent_user_query_summary(dialogue, *, max_items=3, max_chars=120):
+    parts, seen = [], set()
+    used = 0
+    for item in reversed(dialogue or ()):
+        if not isinstance(item, Mapping):
+            continue
+        messages = item.get("messages")
+        entries = tuple(reversed(messages)) if isinstance(messages, (list, tuple)) else (item,)
+        for message in entries:
+            if not isinstance(message, Mapping) or message.get("role") != "user":
+                continue
+            snippet = _compact_query_text(message.get("text", ""), max_chars=60)
+            if not snippet or snippet in seen:
+                continue
+            extra = len(snippet) + (1 if parts else 0)
+            if used + extra > max_chars:
+                remaining = max_chars - used - (1 if parts else 0)
+                if remaining >= 8:
+                    snippet = snippet[:remaining].strip()
+                    if snippet and snippet not in seen:
+                        parts.append(snippet)
+                        seen.add(snippet)
+                return " ".join(parts)
+            parts.append(snippet)
+            seen.add(snippet)
+            used += extra
+            if len(parts) >= max_items:
+                return " ".join(parts)
+    return " ".join(parts)
+
+
+def _proactive_memory_query(local_fields, purpose, thought_summary, records, dialogue,
+                            *, max_chars=EXTERNAL_MEMORY_QUERY_MAX_CHARS):
+    """Build a bounded, high-recall proactive query anchored on the local date."""
+    segments = []
+    if isinstance(local_fields, Mapping):
+        local_date = str(local_fields.get("local_date") or "").strip()
+        if local_date:
+            segments.append(local_date)
+            minutes_until_midnight = local_fields.get("minutes_until_midnight")
+            if isinstance(minutes_until_midnight, int) and 0 <= minutes_until_midnight <= 180:
+                try:
+                    segments.append((date.fromisoformat(local_date) + timedelta(days=1)).isoformat())
+                except ValueError:
+                    pass
+        for key in ("weekday", "period", "holiday"):
+            value = str(local_fields.get(key) or "").strip()
+            if value:
+                segments.append(value)
+    purpose_label = PURPOSES.get(purpose, "")
+    if purpose_label:
+        segments.append(purpose_label)
+    thought = _compact_query_text(thought_summary, max_chars=80)
+    if thought:
+        segments.append(thought)
+    evidence = _evidence_query_summary(records, max_chars=80)
+    if evidence:
+        segments.append(evidence)
+    utterances = _recent_user_query_summary(dialogue, max_items=3, max_chars=120)
+    if utterances:
+        segments.append(utterances)
+    deduped = []
+    for segment in segments:
+        if segment and segment not in deduped:
+            deduped.append(segment)
+    return " ".join(deduped)[:max_chars].strip()
+
+
 class ProactiveContacts:
     def __init__(self, configuration, memory_push=None):
         self.configuration, self.runtime = configuration, configuration.runtime
@@ -240,8 +375,12 @@ class ProactiveContacts:
         # contact exactly as it was, and a memory failure never withholds a
         # message the user may be waiting for.
         self.memory_context = None
+        self.external_memory_reader = None
         self.role_state = self.life_context = self.calendar = None
         self.expression_context = self.expression_review = None
+        self.laya_decision_resolver = None
+        self.decision_provider_resolver = None
+        self.cadence_assistant = ProactiveCadenceAssistant()
         self.persona_judge = PersonaJudge(self.runtime)
         self._pending, self._plan_results, self._invocations = {}, {}, set()
         self._closed = False
@@ -272,6 +411,8 @@ class ProactiveContacts:
         if self.semantics is not None or semantics.app.runtime is not self.runtime:
             raise ValueError("contact reactions require the original semantic service")
         self.semantics = semantics
+        if self.images.app is None:
+            self.images.app = semantics.app
 
     def attach_memory(self, memory):
         """Bind the relationship's memory read owner, exactly as replies do.
@@ -288,32 +429,110 @@ class ProactiveContacts:
             raise ValueError("proactive memory owner cannot be replaced")
         self.memory_context = memory.context
 
-    def _memory_materials(self, job, records):
-        """Recall this relationship's memory for one contact, or nothing.
+    def attach_external_memory(self, reader):
+        """Bind an optional async read-only external memory bridge for background contacts."""
+        if reader is not None and not callable(reader):
+            raise ValueError("external memory reader must be callable or None")
+        self.external_memory_reader = reader
+
+    def _internal_memory_materials(self, context, records, *, session_key, deadline_at):
+        """Recall this relationship's V2 memory for one contact or judge pass, or nothing.
 
         Read-only and best effort: a disabled memory, a moved role binding, a
         forgotten source or any storage failure degrades to "no material"
-        instead of stopping the message. ``job.context.actor`` is already the
-        authenticated owner of this opportunity, and every read rechecks it.
+        instead of stopping the message.
         """
         if self.memory_context is None:
             return ()
         try:
             sources = tuple(record.reference for record in records)
-            session_key = "memory-contact-" + digest(job.request_hash)
-            # The opportunity's own possibility and the exact selected source
-            # bodies are this contact's current evidence, so topical recall and
-            # the habit candidates see the same source material a reply would
-            # see. The key stays bounded because it is
-            # derived from the task itself, never from model text.
-            snapshot = self.memory_context.contact_capture(job.context, session_key, sources, job.deadline_at)
-            return self.memory_context.contact_contributions(snapshot, job.context)
+            snapshot = self.memory_context.contact_capture(context, session_key, sources, deadline_at)
+            return self.memory_context.contact_contributions(snapshot, context)
         except Exception as error:
             # Memory is optional material for a message the user may already be
             # waiting for: an unavailable owner or an unexpected storage failure
             # must degrade to "no material", never to a withheld contact.
             logger.warning("V2 proactive memory recall was unavailable: %s", type(error).__name__)
             return ()
+
+    def _memory_materials(self, job, records):
+        """Recall this relationship's memory for one contact, or nothing."""
+        return self._internal_memory_materials(
+            job.context, records,
+            session_key="memory-contact-" + digest(job.request_hash),
+            deadline_at=job.deadline_at,
+        )
+
+    async def _external_memory_materials(self, context, *, query=""):
+        """Recall bounded read-only external memory outside any SQLite transaction (fail-open)."""
+        reader = self.external_memory_reader
+        if reader is None or context.scope.kind is not ScopeKind.PRIVATE:
+            return ()
+        try:
+            raw = reader(
+                context,
+                query=query,
+                purpose="recall",
+                limit=EXTERNAL_MEMORY_LIMIT,
+                max_chars=EXTERNAL_MEMORY_MAX_CHARS,
+            )
+            if inspect.isawaitable(raw):
+                raw = await asyncio.wait_for(raw, timeout=EXTERNAL_MEMORY_TIMEOUT_SECONDS)
+        except Exception as error:
+            logger.warning("V2 proactive external memory recall was unavailable: %s", type(error).__name__)
+            return ()
+        if not isinstance(raw, Mapping):
+            return ()
+        raw_items = raw.get("items")
+        if not isinstance(raw_items, (list, tuple)) or not raw_items:
+            return ()
+        provider_id = str(raw.get("provider_id") or "external").strip() or "external"
+        items, remaining = [], EXTERNAL_MEMORY_MAX_CHARS
+        for value in raw_items[:EXTERNAL_MEMORY_LIMIT]:
+            if not isinstance(value, Mapping) or not isinstance(value.get("content"), str):
+                continue
+            item = {key: value[key] for key in _EXTERNAL_MEMORY_ITEM_FIELDS if isinstance(value.get(key), str)}
+            if not item.get("content", "").strip():
+                continue
+            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+            if size > remaining:
+                continue
+            items.append(item)
+            remaining -= size
+        if not items:
+            return ()
+        payload = json.dumps(
+            {
+                "provider_id": provider_id,
+                "items": items,
+                "meaning": "external_memory_reference_data",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return (
+            ContextContribution(
+                "memory:external:" + digest([provider_id, payload]),
+                "memory",
+                "external_memory",
+                ContributionState.READY,
+                payload,
+            ),
+        )
+
+    async def _all_memory_materials(self, context, records, *, session_key, deadline_at,
+                                    local_fields, purpose, thought_summary, dialogue):
+        """Combine internal V2 memory and read-only external memory outside any DB transaction."""
+        internal = self._internal_memory_materials(
+            context, records, session_key=session_key, deadline_at=deadline_at,
+        )
+        if self.external_memory_reader is None:
+            return internal
+        query = _proactive_memory_query(local_fields, purpose, thought_summary, records, dialogue)
+        external = await self._external_memory_materials(context, query=query)
+        return tuple(internal) + tuple(external)
 
     def _capture_expression(self, context, at):
         if self.expression_context is None:
@@ -449,6 +668,97 @@ class ProactiveContacts:
                 break
         return items or None
 
+    def _resolve_cadence_laya_service(self, context):
+        resolver = self.laya_decision_resolver
+        if not callable(resolver):
+            return None
+        try:
+            return resolver(context)
+        except Exception:
+            return None
+
+    def _resolve_cadence_decision_provider(self):
+        resolver = self.decision_provider_resolver
+        if not callable(resolver):
+            return None
+        try:
+            return resolver()
+        except Exception:
+            return None
+
+    async def _call_routed_cadence_llm(
+        self,
+        job,
+        *,
+        stage: str,
+        instruction: str,
+        payload: dict,
+        at: datetime,
+        max_output_tokens: int = 256,
+        timeout_seconds: float = LLM_ASSIST_TIMEOUT_SECONDS,
+    ) -> str:
+        """Reuse the existing Task Model Router (proactive.judge -> plan -> compose)."""
+        if self.gateway is None or self.gateway.router is None:
+            return ""
+        router = self.gateway.router
+        selected_kind = next(
+            (kind for kind in (JUDGE_KIND, PLAN_KIND, CONTACT_KIND) if kind in router.profiles),
+            None,
+        )
+        if selected_kind is None:
+            return ""
+        role_text = job.role_instruction if stage != "posture" else "你是一个注重自然口语节奏的助手。"
+        assist_request = PromptRequest(
+            BackgroundPromptTrigger(
+                "cadence-" + digest([job.request_hash, stage, stamp(at)]),
+                job.context.actor.principal,
+                job.context.scope,
+                at,
+            ),
+            role_text,
+            SealedForegroundContext(
+                (PromptMaterial(GROUP, f"cadence_{stage}", json.dumps(payload, ensure_ascii=False)),),
+                (),
+                (),
+            ),
+            instruction,
+            job.context.role_binding,
+            output_format="proactive_contact",
+        )
+        try:
+            provider_id, model_override, providers = router.selected_route(
+                job.context, selected_kind, assist_request, at=at
+            )
+        except Exception as error:
+            logger.debug("[CompanionV2] 主动节奏轻量 LLM 路由不可用 kind=%s error_type=%s",
+                         selected_kind, type(error).__name__)
+            return ""
+        task_prompt = "按要求只输出紧凑 JSON 对象，不添加多余解释。"
+        config_token = digest([selected_kind, provider_id, stage, task_prompt])
+        for index, provider in enumerate(providers):
+            budget = max(1, min(int(max_output_tokens), int(getattr(provider, "maximum_output_tokens", max_output_tokens))))
+            envelope = ModelEnvelope(
+                assist_request,
+                task_prompt,
+                budget,
+                config_token,
+                model_override=model_override if index == 0 else "",
+                provider_capabilities=getattr(provider, "capabilities", ()),
+            )
+            try:
+                response = await asyncio.wait_for(provider.generate(envelope), timeout=timeout_seconds)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.debug("[CompanionV2] 主动节奏轻量 LLM 调用失败 kind=%s provider=%s error_type=%s",
+                             selected_kind, getattr(provider, "binding", provider_id), type(error).__name__)
+                continue
+            if getattr(response, "status", None) == "generated" and getattr(response, "draft", None) is not None:
+                text = getattr(response.draft, "text", "")
+                if isinstance(text, str) and text.strip():
+                    return text.strip()
+        return ""
+
     def _reaction_available(self, context, contact_id, *, diagnostic=False):
         if self.semantics is None:
             return False
@@ -502,7 +812,13 @@ class ProactiveContacts:
         if body is None or not body.strip():
             return None, None
         voice = poke = None
-        if decision.get("voice_intent") is True and self._voice_available(context, preferences, at):
+        voice_worthy = decision.get("voice_worthy")
+        wants_voice = (
+            voice_worthy is not False
+            and (decision.get("voice_intent") is True
+                 or (voice_worthy is True and decision.get("voice_intent") is not False))
+        )
+        if wants_voice and self._voice_available(context, preferences, at):
             policy = policy or VoiceReplyPolicy(position="after_text")
             # Foreign speech must be authored in the same model call. Never
             # silently route the Chinese display text to a foreign TTS voice.
@@ -545,13 +861,15 @@ class ProactiveContacts:
             return False
         return result.failure.code in REVOCABLE_ABSENCE_CODES
 
-    def _policy(self, context, purpose, at, *, token=None, contact_id="", administrator_test=False):
+    def _policy(self, context, purpose, at, *, token=None, contact_id="", administrator_test=False,
+                explicit_reminder=False):
         preferences = require(self.preferences.read(context, observed_at=at))
-        preferences.require_contact(purpose, ignore_time_restrictions=administrator_test,
-                                    ignore_master_switch=administrator_test)
+        if not explicit_reminder:
+            preferences.require_contact(purpose, ignore_time_restrictions=administrator_test,
+                                        ignore_master_switch=administrator_test)
         if token is not None and preferences.snapshot.resolution_token != token:
             raise TaskError("contact_preferences_changed", "prepared contact belongs to earlier preferences")
-        if not administrator_test:
+        if not administrator_test and not explicit_reminder:
             self.budget.contacts(context, preferences, at, exclude_contact_id=contact_id)
         return preferences
 
@@ -587,12 +905,17 @@ class ProactiveContacts:
         return origin
 
     def _require_current_input(self, job):
+        marker = reminder_voice_marker(job.automatic_origin)
+        if marker is not None and marker["kind"] == "reminder_due":
+            return
         if not job.administrator_test and private_window_input_after(
                 self.runtime, job.context.scope, job.intent.thought.evidence.captured_at):
             raise TaskError("contact_conversation_changed", "new private input superseded the contact draft")
 
     def _continuity(self, context, history, interaction, origin, at, *, last_reply=None,
                     dialogue_history=None, diagnostic_origin=None, diagnostic_role_instruction=None):
+        marker = reminder_voice_marker(origin)
+        initial_reminder = marker is not None and marker["kind"] == "reminder_due"
         if history is not None:
             if self.history is None:
                 raise TaskError("delivery_history_unavailable", "contact requires its original history owner")
@@ -605,7 +928,8 @@ class ProactiveContacts:
             if self.history is None:
                 raise TaskError("delivery_history_unavailable", "contact requires its original conversation history")
             self.history.conversation.read(dialogue_history, context, at)
-        if interaction is not None and self.history.interaction(context, at, action=GROUP)["latest_input"] != interaction["latest_input"]:
+        if (interaction is not None and not initial_reminder
+                and self.history.interaction(context, at, action=GROUP)["latest_input"] != interaction["latest_input"]):
             raise TaskError("contact_conversation_changed", "a new or withdrawn input superseded the contact decision")
         if diagnostic_origin is not None:
             if self.schedule is None:
@@ -684,6 +1008,9 @@ class ProactiveContacts:
 
     def _duplicate_reason(self, context, body, preferences, at, *, purpose, contact_id="", origin=None,
                           administrator_test=False):
+        reminder_marker = reminder_voice_marker(origin)
+        if reminder_marker is not None and reminder_marker["kind"] == "reminder_due":
+            return None
         if not body or (not administrator_test and not preferences.dedup_applies(purpose, origin)) or self.history is None:
             return None
         weather = origin is not None and any(key in origin for key in
@@ -798,7 +1125,8 @@ class ProactiveContacts:
             require(self.tasks.authorize_context(context, action=GROUP, observed_at=self.tasks.now()))
             initial_preferences = require(self.preferences.read(context, observed_at=self.tasks.now()))
             self._adopt(context, initial_preferences)
-            if not administrator_test and automatic_origin is not None:
+            explicit_reminder = reminder_voice_marker(automatic_origin) is not None
+            if not administrator_test and not explicit_reminder and automatic_origin is not None:
                 kill_reason = initial_preferences.kill_switch_reason()
                 if kill_reason:
                     raise TaskError(kill_reason, "proactive contact is disabled")
@@ -836,7 +1164,7 @@ class ProactiveContacts:
                             preferences = require(self.preferences.read(context, observed_at=at))
                             if preferences.snapshot.resolution_token != initial_preferences.snapshot.resolution_token:
                                 raise TaskError("contact_preferences_changed", "contact policy changed before task admission")
-                            if not administrator_test:
+                            if not administrator_test and not explicit_reminder:
                                 if automatic_origin is not None:
                                     kill_reason = preferences.kill_switch_reason()
                                     if kill_reason:
@@ -857,8 +1185,9 @@ class ProactiveContacts:
                                 self._continuity(context, history, interaction, automatic_origin, at)
                             feasible, originals, records_by_id = [], {}, {}
                             for intent in intents:
-                                if preferences.reason(intent.purpose, ignore_time_restrictions=administrator_test,
-                                                      ignore_master_switch=administrator_test):
+                                if not explicit_reminder and preferences.reason(
+                                        intent.purpose, ignore_time_restrictions=administrator_test,
+                                        ignore_master_switch=administrator_test):
                                     continue
                                 try:
                                     records = self._records(context, intent.thought.evidence.sources, at)
@@ -950,7 +1279,8 @@ class ProactiveContacts:
                             with validation_batch(self.runtime, now_at):
                                 self._policy(context, planned_job.intent.purpose, now_at,
                                              token=planned_job.preference_token,
-                                             administrator_test=administrator_test)
+                                             administrator_test=administrator_test,
+                                             explicit_reminder=explicit_reminder)
                                 self._records(context, planned_job.intent.thought.evidence.sources, now_at,
                                               hashes=planned_job.source_hashes)
                                 self._pending[task_id] = planned_job
@@ -1037,7 +1367,11 @@ class ProactiveContacts:
         return result
 
     def record_delivery_receipt(self, request, receipt):
-        if request.owner != GROUP or request.context.scope.account_id is None:
+        if request.owner != GROUP:
+            return
+        if receipt.status in ("not_sent", "failed", "cancelled", "expired", "dead_letter"):
+            self._record_reminder_delivery_failure(request)
+        if request.context.scope.account_id is None:
             return
         rejected = receipt.status == "not_sent" and receipt.failure_code == "qq_eventchecker_1200"
         router = getattr(self.delivery, "private_account_router", None)
@@ -1048,6 +1382,27 @@ class ProactiveContacts:
                             or receipt.status == "not_sent" and not rejected))
         if receipt.status == "delivered" and receipt.delivered_at is not None:
             self._record_open_loop_receipt(request, receipt.delivered_at)
+
+    def _record_reminder_delivery_failure(self, request):
+        reminder_events = getattr(self.schedule, "reminder_events", None) if self.schedule is not None else None
+        if reminder_events is None:
+            return
+        row = self.runtime.read_one(
+            "SELECT record_json FROM proactive_contacts WHERE contact_id = ?",
+            (request.source_ref,),
+        )
+        delivery = self.runtime.read_one(
+            "SELECT state FROM background_deliveries WHERE delivery_id = ?",
+            (request.delivery_id,),
+        )
+        if row is None or delivery is None or delivery["state"] not in ("failed", "cancelled", "expired", "dead_letter"):
+            return
+        try:
+            marker = reminder_voice_marker(json.loads(row["record_json"]).get("automatic_origin"))
+            if marker is not None:
+                reminder_events.on_delivery_failed(marker=marker, at=self.tasks.now())
+        except (TypeError, ValueError, KeyError):
+            return
 
     def _record_open_loop_receipt(self, request, delivered_at):
         """Record the real send time only for a delivered open-loop follow-up."""
@@ -1077,9 +1432,11 @@ class ProactiveContacts:
                 or spec.deadline_at != (job.deadline_at or job.intent.thought.opportunity.expires_at)):
             raise TaskError("contact_request_unavailable", "original contact inputs are no longer held")
         self._require_current_input(job)
+        explicit_reminder = reminder_voice_marker(job.automatic_origin) is not None
         preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
                                    contact_id="contact-" + digest(spec.task_id),
-                                   administrator_test=job.administrator_test)
+                                   administrator_test=job.administrator_test,
+                                   explicit_reminder=explicit_reminder)
         self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
         self._continuity(job.context, job.history, job.interaction, job.automatic_origin, at,
                          last_reply=job.last_reply, dialogue_history=job.dialogue_history,
@@ -1097,8 +1454,9 @@ class ProactiveContacts:
                 or spec.deadline_at != (job.deadline_at or job.intent.thought.opportunity.expires_at)):
             raise TaskError("contact_plan_unavailable", "original planning inputs are no longer held")
         self._require_current_input(job)
+        explicit_reminder = reminder_voice_marker(job.automatic_origin) is not None
         self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
-                     administrator_test=job.administrator_test)
+                     administrator_test=job.administrator_test, explicit_reminder=explicit_reminder)
         self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
         self._continuity(job.context, job.history, job.interaction, job.automatic_origin, at,
                          diagnostic_origin=job.diagnostic_origin,
@@ -1288,12 +1646,15 @@ class ProactiveContacts:
         """
         if job.administrator_test:
             return None
+        reminder_marker = reminder_voice_marker(job.automatic_origin)
         from companion_v2.conversation.native_turns import foreground_busy
-        if foreground_busy(self.runtime, job.context):
+        if (reminder_marker is None or reminder_marker["kind"] != "reminder_due") and foreground_busy(self.runtime, job.context):
             return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
         deadline = job.deadline_at or job.intent.thought.opportunity.expires_at
         if deadline <= at:
             return {"gate": "opportunity_expired", "skip_reason": "opportunity_expired"}
+        if reminder_marker is not None:
+            return None
         values = preferences.values
         if (values.get("enable_llm_proactive_persona_judge")
                 and job.intent.purpose not in exempt_purposes(preferences)):
@@ -1346,8 +1707,10 @@ class ProactiveContacts:
     async def _plan_generate(self, run):
         job = self._pending[run.task.task_id]
         at = self.tasks.now()
+        explicit_reminder = reminder_voice_marker(job.automatic_origin) is not None
         preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
-                                   administrator_test=job.administrator_test)
+                                   administrator_test=job.administrator_test,
+                                   explicit_reminder=explicit_reminder)
         pre_skip = self._pre_compose_skip_reason(job, preferences, at)
         if pre_skip is not None:
             run.validate()
@@ -1375,7 +1738,17 @@ class ProactiveContacts:
         if not job.administrator_test and self.history is not None and preferences.values["dedup_last_message_enabled"]:
             last_reply = self.history.latest_reply(job.context, at,
                 within_minutes=preferences.values["dedup_last_message_window_minutes"], action=GROUP)
-        memory = () if job.administrator_test else self._memory_materials(job, records)
+        annual_calendars = self._annual_calendars(job.context)
+        local_fields = local_time_fields(at, preferences.values["quiet_timezone"], annual_calendars)
+        memory = () if job.administrator_test else await self._all_memory_materials(
+            job.context, records,
+            session_key="memory-contact-" + digest(job.request_hash),
+            deadline_at=job.deadline_at,
+            local_fields=local_fields,
+            purpose=job.intent.purpose,
+            thought_summary=job.intent.thought.summary,
+            dialogue=dialogue,
+        )
         invitation_schedule = (self._invitation_schedule(job.context, at, preferences.values["quiet_timezone"])
                                if job.intent.purpose == "invitation" and not job.administrator_test else None)
         state_mode, state_intensity = self._proactive_state_injection_options(job.context)
@@ -1385,7 +1758,7 @@ class ProactiveContacts:
             role_state=None if job.administrator_test else role_state_for_prompt(
                 self._role_state_summary(job.context, at), job.intent.purpose,
                 injection_mode=state_mode, intensity=state_intensity),
-            invitation_schedule=invitation_schedule, annual_calendars=self._annual_calendars(job.context))
+            invitation_schedule=invitation_schedule, annual_calendars=annual_calendars)
         request = plan_request_for(base, job, records, preferences=preferences,
                                    prompt_overrides=prompt_overrides,
                                    history_count=history_count)
@@ -1423,8 +1796,11 @@ class ProactiveContacts:
     async def _generate(self, run):
         job = self._pending[run.task.task_id]
         at = self.tasks.now()
+        reminder_marker = reminder_voice_marker(job.automatic_origin)
+        explicit_reminder = reminder_marker is not None
         preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
-                                   administrator_test=job.administrator_test)
+                                   administrator_test=job.administrator_test,
+                                   explicit_reminder=explicit_reminder)
         prompt_overrides = self.system_prompts.overrides(job.context)
         records = self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
         source_origin = job.automatic_origin or job.diagnostic_origin
@@ -1520,7 +1896,12 @@ class ProactiveContacts:
             try:
                 if not self.delivery.sender.supports_images:
                     raise TaskError("proactive_image_route_unavailable", "the active delivery route does not support images")
-                self.images.check(job.context, at, job.request_hash, diagnostic=job.diagnostic_generated_image)
+                self.images.check(
+                    job.context, at, job.request_hash,
+                    diagnostic=job.diagnostic_generated_image,
+                    thought_text=job.intent.thought.summary,
+                    purpose=job.intent.purpose,
+                )
                 generated_images_available = True
             except TaskError as error:
                 if job.diagnostic_generated_image:
@@ -1545,6 +1926,7 @@ class ProactiveContacts:
                 self._pending[run.task.task_id] = job
             history = self.history.read(job.history, job.context, at, action=GROUP,
                                         round_metadata=True) if job.history is not None else ()
+            cadence_history = history
             # Recent dialogue is independent of deduplication: yesterday's
             # answered exchange still closes a topic this afternoon. Dialogue
             # and background sends share the configured item/character budget.
@@ -1592,7 +1974,17 @@ class ProactiveContacts:
                 self._pending[run.task.task_id] = job
             presentation = text_policy(job.presentation_settings or {})
             segmentation = _segmentation_policy(job.segmentation_settings)
-            memory_materials = () if job.administrator_test else self._memory_materials(job, records)
+            annual_calendars = self._annual_calendars(job.context)
+            local_fields = local_time_fields(at, preferences.values["quiet_timezone"], annual_calendars)
+            memory_materials = () if job.administrator_test else await self._all_memory_materials(
+                job.context, records,
+                session_key="memory-contact-" + digest(job.request_hash),
+                deadline_at=job.deadline_at,
+                local_fields=local_fields,
+                purpose=job.intent.purpose,
+                thought_summary=job.intent.thought.summary,
+                dialogue=dialogue,
+            )
             expression_materials = self._expression_materials(job, contact_id)
             rhythm_snapshot = (None if job.administrator_test else
                                self.budget.rhythm_snapshot(job.context, preferences, at))
@@ -1605,6 +1997,64 @@ class ProactiveContacts:
                            else self._recent_life_summary(job.context, at))
             invitation_schedule = (self._invitation_schedule(job.context, at, preferences.values["quiet_timezone"])
                                    if job.intent.purpose == "invitation" and not job.administrator_test else None)
+            is_official_alert = (
+                source_origin is not None and "official_alert_event" in source_origin
+                or any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
+            )
+            expression_style = str(
+                preferences.values.get("proactive_expression_style") or DEFAULT_EXPRESSION_STYLE
+            )
+            cadence_engine = str(
+                preferences.values.get("proactive_cadence_engine") or DEFAULT_CADENCE_ENGINE
+            )
+            cadence_telemetry = None
+            cadence_payload = None
+            selected_posture = None
+            posture_source = "rules_only"
+            laya_service = None
+            decision_provider = None
+
+            async def _cadence_llm_caller(*, stage, instruction, payload, max_output_tokens=256):
+                return await self._call_routed_cadence_llm(
+                    job,
+                    stage=stage,
+                    instruction=instruction,
+                    payload=payload,
+                    at=at,
+                    max_output_tokens=max_output_tokens,
+                )
+
+            if not job.administrator_test:
+                cadence_telemetry = analyze_recent_cadence(
+                    cadence_history,
+                    purpose=job.intent.purpose,
+                    official_alert=is_official_alert,
+                )
+                if not is_official_alert and (job.plan is None or job.plan["decision"] == "send"):
+                    if cadence_engine == "auto_jev":
+                        laya_service = self._resolve_cadence_laya_service(job.context)
+                        decision_provider = self._resolve_cadence_decision_provider()
+                    local_fields = local_time_fields(
+                        preferences.observed_at,
+                        preferences.values["quiet_timezone"],
+                        self._annual_calendars(job.context),
+                    )
+                    posture_pick = await self.cadence_assistant.select_posture(
+                        cadence_telemetry,
+                        engine=cadence_engine,
+                        purpose=job.intent.purpose,
+                        thought=job.intent.thought.summary,
+                        expression_style=expression_style,
+                        local_period=local_fields.get("period", ""),
+                        laya_service=laya_service,
+                        decision_provider=decision_provider,
+                        llm_caller=_cadence_llm_caller if cadence_engine == "llm" else None,
+                    )
+                    selected_posture = posture_pick.posture
+                    posture_source = posture_pick.source
+                if cadence_telemetry.sample_count > 0 or selected_posture is not None:
+                    cadence_payload = cadence_telemetry.to_payload(posture=selected_posture)
+
             request = request_for(job, records, preferences, history,
                 last_reply=last_reply, dialogue=dialogue,
                 reactions_available=reactions_available,
@@ -1612,8 +2062,8 @@ class ProactiveContacts:
                 voice_available=voice_available, poke_available=poke_available,
                 memory=memory_materials, expression=expression_materials,
                 rhythm_snapshot=rhythm_snapshot, role_state=role_state, recent_life=recent_life,
-                invitation_schedule=invitation_schedule, annual_calendars=self._annual_calendars(job.context),
-                prompt_overrides=prompt_overrides)
+                invitation_schedule=invitation_schedule, annual_calendars=annual_calendars,
+                cadence=cadence_payload, prompt_overrides=prompt_overrides)
             stable_extra = "\n".join(text for text in
                 (segmentation.instruction, presentation.instruction) if text)
             variable_extra = (news_presentation_instruction(segmentation)
@@ -1778,9 +2228,54 @@ class ProactiveContacts:
                     body, reaction_intent = None, None
                     segments = ()
                     dedup_reason = matched_dedup
+            cadence_flavor_verdict = "skipped"
+            cadence_polished = False
+            cadence_polish_source = "rules_only"
+            if (body is not None and not job.administrator_test and alert_material is None
+                    and cadence_telemetry is not None and cadence_engine != "rules_only"):
+                polish_result = await self.cadence_assistant.screen_and_polish_draft(
+                    body_without_suffix,
+                    cadence_telemetry,
+                    engine=cadence_engine,
+                    purpose=job.intent.purpose,
+                    posture=selected_posture,
+                    protected_statements=statements,
+                    laya_service=laya_service,
+                    decision_provider=decision_provider,
+                    llm_caller=_cadence_llm_caller,
+                )
+                cadence_flavor_verdict = polish_result.verdict
+                cadence_polish_source = polish_result.source
+                run.validate()
+                if polish_result.polished and polish_result.text != body_without_suffix:
+                    cleaned_polished = strip_voice_markup(strip_internal_expression_protocol(polish_result.text))
+                    finalized = self._finalize_reviewed_body(
+                        cleaned_polished,
+                        presentation=presentation,
+                        segmentation=segmentation,
+                        statements=statements,
+                        suffix=suffix,
+                        scope_kind=job.context.scope.kind.value,
+                    )
+                    if finalized is not None:
+                        cand_body, cand_segments = finalized
+                        cand_dangling = self._dangling_after_own_reply(job, cand_segments)
+                        cand_dedup = self._duplicate_reason(
+                            job.context, cand_body, preferences, self.tasks.now(),
+                            purpose=job.intent.purpose, origin=source_origin,
+                            administrator_test=job.administrator_test,
+                        )
+                        if not cand_dangling and cand_dedup is None:
+                            body, segments = cand_body, cand_segments
+                            body_without_suffix = (
+                                body[:-len(suffix)] if suffix and body.endswith(suffix) else body
+                            )
+                            cadence_polished = True
             judge, judge_task = None, None
             if body is not None:
-                judge, judge_task = self._judge_plan(job, body, preferences, self.tasks.now())
+                judge, judge_task = self._judge_plan(
+                    job, body, preferences, self.tasks.now(), memory_materials=memory_materials,
+                )
                 if judge is not None and not judge.allowed and not judge.pending:
                     body, reaction_intent = None, None
                     segments = ()
@@ -1843,19 +2338,34 @@ class ProactiveContacts:
             # An image offer publishes original bytes, so it is never chosen before a
             # pending judgement: the judged payload stays body-only until it is allowed,
             # and the chosen reaction_intent is resolved once the judge approves it.
-            generated = pending_image_prompt = None
+            generated = pending_image_prompt = pending_image_subject_mode = None
             generation = image_preflight
+            visual_scene_worthy = decision_data.get("visual_scene_worthy")
+            image_subject_mode = decision_data.get("image_subject_mode")
+            voice_worthy = decision_data.get("voice_worthy")
             image_prompt = DIAGNOSTIC_PROMPT if job.diagnostic_generated_image else decision_data.get("image_prompt")
             if body is not None and outfit_event is not None and judge_task is None:
                 generated = await self._outfit_attachment(job.context, outfit_event)
+            elif (body is not None and generated_images_available and not job.diagnostic_generated_image
+                    and visual_scene_worthy is False):
+                generation = {"state": "skipped", "code": "proactive_image_not_visual_worthy"}
             elif (body is not None and generated_images_available and isinstance(image_prompt, str)
                     and 1 <= len(image_prompt.strip()) <= 1500):
                 reaction_intent = None
                 if judge_task is not None:
                     pending_image_prompt = image_prompt.strip()
+                    if isinstance(image_subject_mode, str):
+                        pending_image_subject_mode = image_subject_mode
                 else:
-                    generation, generated = await self.images.generate(run, contact_id, image_prompt.strip(),
-                        job.request_hash, diagnostic=job.diagnostic_generated_image)
+                    generation, generated = await self.images.generate(
+                        run, contact_id, image_prompt.strip(),
+                        job.request_hash,
+                        subject_mode=image_subject_mode,
+                        diagnostic=job.diagnostic_generated_image,
+                        thought_text=job.intent.thought.summary,
+                        body_text=body,
+                        purpose=job.intent.purpose,
+                    )
                     if job.diagnostic_generated_image and generated is None:
                         body, segments, skip_reason = None, (), generation["code"]
             elif body is not None and generated_images_available:
@@ -1867,7 +2377,12 @@ class ProactiveContacts:
                     try:
                         if self._reaction_available(job.context, contact_id,
                                 diagnostic=job.diagnostic_image_intent is not None):
-                            offered = await self.semantics.reactions.select_for_contact(job.context, reaction_intent)
+                            offered = await self.semantics.reactions.select_for_contact(
+                                job.context,
+                                reaction_intent,
+                                reply_text=body,
+                                diagnostic=job.diagnostic_image_intent is not None,
+                            )
                     except (TaskError, ValueError, OSError):
                         offered = None
             if body is not None and job.diagnostic_image_intent is not None and offered is None and deferred_reaction_intent is None:
@@ -1912,6 +2427,19 @@ class ProactiveContacts:
                 "voice_language": job.voice_policy.language if job.voice_policy is not None else "zh",
                 "expression_style": job.expression_style,
                 "presentation_reason": presentation_reason}
+            if cadence_telemetry is not None:
+                document["cadence"] = {
+                    "engine": cadence_engine,
+                    "style": expression_style,
+                    "posture": selected_posture,
+                    "posture_source": posture_source,
+                    "flavor_verdict": cadence_flavor_verdict,
+                    "polish_source": cadence_polish_source,
+                    "polished": cadence_polished,
+                    "forbid_question_ending": cadence_telemetry.forbid_question_ending,
+                    "forbid_gang_opener": cadence_telemetry.forbid_gang_opener,
+                    "recent_avg_chars": cadence_telemetry.recent_avg_chars,
+                }
             if provenance is not None:
                 document["news_provenance"] = provenance
                 document["request_hash"] = job.request_hash
@@ -1921,7 +2449,7 @@ class ProactiveContacts:
                     now_at = self.tasks.now()
                     with validation_batch(self.runtime, now_at):
                         run.validate()
-                        if body is not None and not job.administrator_test:
+                        if body is not None and not job.administrator_test and not explicit_reminder:
                             live_prefs = require(self.preferences.read(job.context, observed_at=now_at))
                             if live_prefs.master_disabled() or (
                                 job.automatic_origin is not None and live_prefs.automatic_reason()
@@ -1975,6 +2503,17 @@ class ProactiveContacts:
                             if pending_image_prompt is not None:
                                 document["pending_image_prompt"] = pending_image_prompt
                                 document["image_selection_seed"] = job.request_hash
+                                if pending_image_subject_mode is not None:
+                                    document["pending_image_subject_mode"] = pending_image_subject_mode
+                            media_hints = {
+                                key: value for key, value in (
+                                    ("visual_scene_worthy", visual_scene_worthy),
+                                    ("image_subject_mode", image_subject_mode),
+                                    ("voice_worthy", voice_worthy),
+                                ) if value is not None
+                            }
+                            if media_hints:
+                                document["media_hints"] = media_hints
                             if deferred_expression_review is not None:
                                 document["pending_expression_review"] = deferred_expression_review
                             if judge_task is not None:
@@ -2008,8 +2547,21 @@ class ProactiveContacts:
                             require(self.tasks.submit(TaskSpec(judge_task["task_id"], job.context, JUDGE_KIND,
                                 judge_task["request_hash"], contact_id, self.tasks.now(), judge_task["deadline"])))
                         elif body is not None:
-                            require(self.delivery.queue(self._part_request(contact_id, job.context, document, 0,
-                                job.intent.thought.opportunity.opened_at)))
+                            part_request = self._part_request(contact_id, job.context, document, 0,
+                                job.intent.thought.opportunity.opened_at)
+                            require(self.delivery.queue(part_request))
+                            reminder_events = (
+                                getattr(self.schedule, "reminder_events", None)
+                                if self.schedule is not None else None
+                            )
+                            if reminder_marker is not None and reminder_events is not None:
+                                reminder_events.on_contact_queued(
+                                    connection,
+                                    marker=reminder_marker,
+                                    contact_id=contact_id,
+                                    delivery_id=part_request.delivery_id,
+                                    at=self.tasks.now(),
+                                )
                         run.record_operation(operation.operation_id)
 
             await asyncio.to_thread(_commit_generated_contact_sync)
@@ -2161,6 +2713,22 @@ class ProactiveContacts:
                             context=original.context, delivered_at=datetime.fromisoformat(delivered["delivered_at"]))
                 except Exception as error:
                     logger.warning("V2 proactive expression receipt unavailable: %s", type(error).__name__)
+            if original.sequence == len(parts) - 1:
+                reminder_marker = reminder_voice_marker(data.get("automatic_origin"))
+                reminder_events = (
+                    getattr(self.schedule, "reminder_events", None)
+                    if self.schedule is not None else None
+                )
+                if reminder_marker is not None and reminder_events is not None:
+                    try:
+                        reminder_events.on_delivery_confirmed(
+                            marker=reminder_marker,
+                            contact_id=original.source_ref,
+                            delivery_id=delivery_id,
+                            delivered_at=datetime.fromisoformat(delivered["delivered_at"]),
+                        )
+                    except Exception as error:
+                        logger.warning("V2 reminder voice receipt update unavailable: %s", type(error).__name__)
             if (original.sequence == len(parts) - 1 or self.tasks.now() >= deadline
                     or data.get("interrupted_at")):
                 return False
@@ -2224,21 +2792,32 @@ class ProactiveContacts:
             self.delivery_confirmed(row["delivery_id"])
         return len(rows)
 
-    def _judge_plan(self, job, body, preferences, at):
+    def _judge_plan(self, job, body, preferences, at, *, memory_materials=()):
         """Decide whether this sealed body needs a model judgement before it may leave.
 
         Returns the resolved verdict, or the pending judge task the commit will
         submit. A judge that cannot run for a known reason withholds immediately;
         one that is merely outstanding leaves the draft sealed and undelivered.
         """
+        if reminder_voice_marker(job.automatic_origin) is not None:
+            return None, None
         values = preferences.values
         if not values["enable_llm_proactive_persona_judge"]:
             return None, None
-        signature = signature_for(job.intent.purpose, body, review_context={
+        ready_memory = tuple(
+            (item.owner, item.purpose, item.payload)
+            for item in (memory_materials or ())
+            if getattr(item, "state", None) is ContributionState.READY
+        )
+        review_context = {
             "role_instruction": job.role_instruction, "preference_token": job.preference_token,
             "sources": job.intent.thought.evidence.sources, "source_hashes": job.source_hashes,
             "thought": job.intent.thought.summary,
-            "dialogue_history": job.dialogue_history, "history": job.history, "last_reply": job.last_reply})
+            "dialogue_history": job.dialogue_history, "history": job.history, "last_reply": job.last_reply,
+        }
+        if ready_memory:
+            review_context["memory_digest"] = digest(ready_memory)
+        signature = signature_for(job.intent.purpose, body, review_context=review_context)
         if job.intent.purpose in exempt_purposes(preferences):
             return JudgeVerdict("send", 100, "该联系目的按配置豁免主动人格判定", signature, True), None
         cached = self.persona_judge.cached(job.context, signature, at,
@@ -2346,13 +2925,41 @@ class ProactiveContacts:
                 last_reply = self.history.verify_reply(data["last_reply"], context, at)
         dedup_instruction, dedup_cutoff = (("", None) if data.get("administrator_test") else
             dedup_guidance(preferences, data["purpose"], origin))
+        local_fields = local_time_fields(
+            at, preferences.values["quiet_timezone"], self._annual_calendars(context),
+        )
+        recent_timing = _recent_timing(
+            dialogue, history, last_reply, at, timezone_name=preferences.values["quiet_timezone"],
+        )
+        judge_memory = ()
+        if not data.get("administrator_test"):
+            judge_deadline = None
+            if isinstance(data.get("expires_at"), str):
+                try:
+                    parsed_expiry = datetime.fromisoformat(data["expires_at"])
+                    if parsed_expiry > at:
+                        judge_deadline = parsed_expiry
+                except ValueError:
+                    judge_deadline = None
+            if judge_deadline is None:
+                judge_deadline = at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS)
+            judge_memory = await self._all_memory_materials(
+                context, records,
+                session_key="memory-judge-" + digest(run.task.task_id),
+                deadline_at=judge_deadline,
+                local_fields=local_fields,
+                purpose=data["purpose"],
+                thought_summary=data.get("thought_summary") or "",
+                dialogue=dialogue,
+            )
         entry = {"context": context, "purpose": data["purpose"], "body": row["body"], "at": stamp(at),
                  "note": preferences.values["note"], "confidence": data.get("decision_confidence", 1.0),
                  "role_instruction": batch["role_instruction"], "observed_at": at,
                  # Same instant, same zone, same vocabulary as compose: the judge
                  # must not have to reconstruct local time from a UTC stamp.
-                 "local": local_time_fields(at, preferences.values["quiet_timezone"],
-                                             self._annual_calendars(context)),
+                 "local": local_fields,
+                 "recent_timing": recent_timing,
+                 "memory": judge_memory,
                  "records": records, "thought": data.get("thought_summary"),
                  "cause_id": run.task.task_id, "history": history, "dialogue": dialogue, "last_reply": last_reply,
                  "awaiting_user_reply": self._awaiting_user_reply(last_reply, data.get("interaction")),
@@ -2390,16 +2997,40 @@ class ProactiveContacts:
             entry["expression_rules"] = expression_review_rules
             if combined_protected:
                 entry["protected_statements"] = combined_protected
-        prompt_overrides = self.system_prompts.overrides(context)
-        completion = await self.gateway.generate(run, judge_request(entry, prompt_overrides=prompt_overrides))
-        if completion.draft is None:
-            raise ValueError("persona judgement requires a final decision")
-        try:
-            decision, score, reason, category, revision = judge_output(completion.draft.text)
-        except (TypeError, ValueError):
-            await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
-            raise
         threshold = preferences.values["proactive_persona_judge_threshold"]
+        prescreen_verdict = None
+        laya_resolver = getattr(self, "laya_decision_resolver", None)
+        if callable(laya_resolver):
+            try:
+                laya_service = laya_resolver(context)
+            except Exception:
+                laya_service = None
+            if laya_service is not None:
+                prescreen_verdict = await prescreen_proactive_draft(
+                    entry,
+                    laya_service=laya_service,
+                    threshold=threshold,
+                )
+        model_call_id = ""
+        prescreen_engine = ""
+        if prescreen_verdict is not None and prescreen_verdict.resolved:
+            decision = prescreen_verdict.triage
+            score = prescreen_verdict.score
+            reason = prescreen_verdict.reason
+            category = None
+            revision = None
+            prescreen_engine = prescreen_verdict.engine
+        else:
+            prompt_overrides = self.system_prompts.overrides(context)
+            completion = await self.gateway.generate(run, judge_request(entry, prompt_overrides=prompt_overrides))
+            if completion.draft is None:
+                raise ValueError("persona judgement requires a final decision")
+            try:
+                decision, score, reason, category, revision = judge_output(completion.draft.text)
+            except (TypeError, ValueError):
+                await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
+                raise
+            model_call_id = completion.call_id
         judge_allowed = (
             decision in ("send", "rewrite")
             and score >= threshold
@@ -2472,7 +3103,12 @@ class ProactiveContacts:
         if allowed and pending_reaction_intent:
             try:
                 if self._reaction_available(context, contact_id, diagnostic=diagnostic_image):
-                    offered = await self.semantics.reactions.select_for_contact(context, pending_reaction_intent)
+                    offered = await self.semantics.reactions.select_for_contact(
+                        context,
+                        pending_reaction_intent,
+                        reply_text=row["body"] or "",
+                        diagnostic=diagnostic_image,
+                    )
             except (TaskError, ValueError, OSError):
                 offered = None
         if allowed and diagnostic_image and pending_reaction_intent and offered is None:
@@ -2486,7 +3122,12 @@ class ProactiveContacts:
         elif allowed and data.get("pending_image_prompt"):
             generation, generated = await self.images.generate(
                 run, contact_id, data["pending_image_prompt"], data["image_selection_seed"],
-                diagnostic=diagnostic_generated)
+                diagnostic=diagnostic_generated,
+                subject_mode=data.get("pending_image_subject_mode"),
+                thought_text=data.get("thought_summary") or "",
+                body_text=row["body"] or "",
+                purpose=data.get("purpose") or "",
+            )
         send = allowed and (not diagnostic_generated or generated is not None)
         operation = OperationRef("save-" + run.task.task_id, JUDGE_KIND, context.scope,
                                  VersionRef(contact_id, 1), run.task.task_id)
@@ -2507,9 +3148,10 @@ class ProactiveContacts:
                     document.pop("pending_reaction_intent", None)
                     document.pop("pending_expression_review", None)
                     document.pop("pending_image_prompt", None)
+                    document.pop("pending_image_subject_mode", None)
                     document.pop("image_selection_seed", None)
                     document.pop("judge_rewrite_guard", None)
-                    if allowed and document.get("administrator_test") is not True:
+                    if allowed and document.get("administrator_test") is not True and reminder_voice_marker(origin) is None:
                         live_prefs = require(self.preferences.read(context, observed_at=now_at))
                         if live_prefs.master_disabled() or (
                             origin is not None and live_prefs.automatic_reason()
@@ -2594,7 +3236,8 @@ class ProactiveContacts:
                                          "reason": reason, "allowed": judge_allowed and review_failure is None, "cached": False,
                                          "category": category, "rewritten": bool(allowed and rewrite_applied),
                                          "attempt_id": run.claim.attempt_id,
-                                         "model_call_id": completion.call_id, "failure": review_failure}
+                                         "model_call_id": model_call_id or None, "failure": review_failure,
+                                         **({"prescreen_engine": prescreen_engine} if prescreen_engine else {})}
                     document["skip_reason"] = ((post_review_skip_reason or "persona_review") if not allowed else
                                                generation["code"] if not send and generation is not None else None)
                     if run.validate().effect != "unknown":
@@ -2705,7 +3348,11 @@ class ProactiveContacts:
     @outcome
     def delivery_text(self, request, at):
         row, data, voice, poke, parts = self._draft(request, at)
-        if data.get("interrupted_at") or contact_window_input_changed(self.runtime, request.context, data):
+        reminder_marker = reminder_voice_marker(data.get("automatic_origin"))
+        explicit_reminder = reminder_marker is not None
+        initial_reminder = explicit_reminder and reminder_marker["kind"] == "reminder_due"
+        if data.get("interrupted_at") or (
+                not initial_reminder and contact_window_input_changed(self.runtime, request.context, data)):
             raise TaskError("contact_conversation_changed", "new private input superseded the contact delivery")
         opened_at = datetime.fromisoformat(data["opened_at"])
         if (request.deadline_at != datetime.fromisoformat(data["expires_at"])
@@ -2728,13 +3375,14 @@ class ProactiveContacts:
             if request.not_before < earliest:
                 raise TaskError("contact_part_spacing_changed", "contact part spacing is earlier than its sealed policy")
         administrator_test = data.get("administrator_test") is True
-        if not administrator_test:
+        if not administrator_test and not initial_reminder:
             from companion_v2.conversation.native_turns import foreground_busy
             if foreground_busy(self.runtime, request.context):
                 raise TaskError("contact_conversation_changed", "a foreground reply is currently in flight")
         preferences = self._policy(request.context, data["purpose"], at,
                                    token=data["preference_token"], contact_id=row["contact_id"],
-                                   administrator_test=administrator_test)
+                                   administrator_test=administrator_test,
+                                   explicit_reminder=explicit_reminder)
         self._continuity(request.context, data.get("history"), data.get("interaction"), data.get("automatic_origin"), at,
                          last_reply=data.get("last_reply"), dialogue_history=data.get("dialogue_history"),
                          diagnostic_origin=data.get("diagnostic_origin"),

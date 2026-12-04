@@ -26,7 +26,12 @@ MODE_MODELS = {"local": "multilingual", "remote": "multilingual", "jev": "jev-la
                # Cloudflare's own decision model draws on the daily Workers AI
                # neuron allowance; third-party models such as typesafe/jev are
                # billed separately and need an override here.
-               "workers_ai": "@cf/cloudflare/clef"}
+               "workers_ai": "@cf/cloudflare/clef",
+               # AstrBot 4.29.4+ native Decision Provider (model managed by AstrBot).
+               "astrbot": "",
+               # Google Gemini Decision API (/v1beta/decisions), supporting text
+               # and optional inline multimodal image inputs with zero output tokens.
+               "gemini_decision": "gemini-decision-1"}
 
 # The settings layer and the HTTP client give the same correction for an
 # address that belongs to another protocol, so operators see one instruction
@@ -37,6 +42,8 @@ CHAT_COMPLETIONS_ENDPOINT_REQUIRED = ("OpenAI 兼容网关使用 /v1/chat/comple
                                       "TypeSafe 官方 Jev 请把接入方式改为「远程 HTTP 服务」")
 WORKERS_AI_ENDPOINT_REQUIRED = ("Workers AI 地址不需要 /v1 后缀；请填 "
                                 "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run")
+GEMINI_DECISION_ENDPOINT_REQUIRED = ("Google Gemini Decision 使用 /v1beta/decisions 协议；"
+                                     "请填 https://generativelanguage.googleapis.com/v1beta/decisions 或兼容中转根地址")
 PROXY_INVALID = "代理地址必须是 http:// 或 https:// 地址，例如 http://127.0.0.1:7890"
 
 
@@ -52,6 +59,9 @@ DEFAULTS = {
     # Named apart from the historical `model` key, which older settings files
     # carried without any effect; adopting it would silently retarget a server.
     "remote_model": "",
+    # Optional AstrBot 4.29.4+ native Decision Provider ID when mode == "astrbot"
+    # (empty string = follow AstrBot's default enabled Decision Provider).
+    "astrbot_provider_id": "",
     # Optional per-request proxy for Laya's remote transports. It stays separate
     # from AstrBot's process-wide proxy settings, which other plugins also use.
     "proxy": "",
@@ -59,6 +69,10 @@ DEFAULTS = {
     # 0 disables the host-side gate. Values are percentages because the model
     # page exposes a familiar 0-100 control; Laya reports a 0-1 probability.
     "followup_confidence_threshold": 0,
+    # Opt-in single-pass multi-head turn intent router when Laya is enabled
+    # (exposed in Laya settings UI/API; kept False by default for backward
+    # compatibility with legacy group-only Laya decision setups).
+    "turn_intent_bundle_enabled": False,
     "decision_fields": DEFAULT_DECISION_FIELDS,
 }
 ALLOWED_CHANGES = frozenset(DEFAULTS)
@@ -242,10 +256,11 @@ class LayaSettingsStore:
                                     "mode 必须是 " + "、".join(MODE_MODELS))
         if values.get("request_format", "native") not in {"native", "cloudflare"}:
             raise LayaSettingsError("laya_config_invalid", "request_format 必须是 native 或 cloudflare")
-        for key in ("endpoint", "api_key", "local_model_path", "remote_model"):
-            limit = 256 if key == "remote_model" else 4096
+        for key in ("endpoint", "api_key", "local_model_path", "remote_model", "astrbot_provider_id"):
+            limit = 256 if key in {"remote_model", "astrbot_provider_id"} else 4096
             if type(values[key]) is not str or len(values[key]) > limit:
                 raise LayaSettingsError("laya_config_invalid", f"{key} 配置无效")
+        values["astrbot_provider_id"] = values["astrbot_provider_id"].strip()
         # An empty address is valid and means "no proxy": the Laya client then
         # falls back to a direct connection, exactly like leaving it unset.
         proxy = values["proxy"]
@@ -275,11 +290,16 @@ class LayaSettingsStore:
                     raise LayaSettingsError("laya_config_invalid", CHAT_COMPLETIONS_ENDPOINT_REQUIRED)
                 if values["mode"] == "workers_ai" and ("/v1/" in path or path.endswith("/v1")):
                     raise LayaSettingsError("laya_config_invalid", WORKERS_AI_ENDPOINT_REQUIRED)
+                if values["mode"] == "gemini_decision" and (
+                        path.endswith("/v1/systemone") or path.endswith("/v1/chat/completions")):
+                    raise LayaSettingsError("laya_config_invalid", GEMINI_DECISION_ENDPOINT_REQUIRED)
         if type(values["timeout_seconds"]) is not int or isinstance(values["timeout_seconds"], bool) or not 1 <= values["timeout_seconds"] <= 120:
             raise LayaSettingsError("laya_config_invalid", "timeout_seconds 超出范围")
         threshold = values["followup_confidence_threshold"]
         if type(threshold) is not int or not 0 <= threshold <= 100:
             raise LayaSettingsError("laya_config_invalid", "followup_confidence_threshold 超出范围")
+        if type(values.get("turn_intent_bundle_enabled", False)) is not bool:
+            raise LayaSettingsError("laya_config_invalid", "turn_intent_bundle_enabled 必须是布尔值")
         fields = values["decision_fields"]
         if type(fields) is not dict or set(fields) != set(DEFAULT_DECISION_FIELDS) or any(
                 type(value) is not bool for value in fields.values()):
@@ -299,6 +319,7 @@ class LayaSettingsStore:
             "local_model_path": values["local_model_path"],
             "endpoint": values["endpoint"],
             "remote_model": values["remote_model"],
+            "astrbot_provider_id": values.get("astrbot_provider_id", ""),
             "default_model": values["remote_model"] or MODE_MODELS[values["mode"]],
             "api_key_set": bool(values["api_key"]),
             # The page prefills the saved address so the operator can see whether
@@ -309,6 +330,7 @@ class LayaSettingsStore:
             "proxy_set": bool(values["proxy"]),
             "timeout_seconds": values["timeout_seconds"],
             "followup_confidence_threshold": values["followup_confidence_threshold"],
+            "turn_intent_bundle_enabled": values["turn_intent_bundle_enabled"],
             "decision_fields": dict(values["decision_fields"]),
             "package_installed": installed,
             "package_version": version,

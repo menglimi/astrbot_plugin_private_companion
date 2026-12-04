@@ -22,7 +22,8 @@ const DEFAULTS = {
   rule_regex: '.*?[。？！~…\\n]+|.+$',
   threshold: 500, min_segment_chars: 5, max_segments: 5, prompt: '', streaming: false, streaming_mode: 'buffered',
   part_gap_mode: 'fixed', part_gap_ms: 0, part_gap_min_ms: 1500, part_gap_max_ms: 3500,
-  part_gap_log_base: 1.8, t2i_segmentation_mode: 'per_segment', image_position: 'after_text', voice_enabled: false,
+  part_gap_log_base: 1.8, t2i_segmentation_mode: 'per_segment', multimodal_gate_engine: 'auto_jev',
+  image_position: 'after_text', voice_enabled: false,
   group_wakeup_enabled: true, group_wakeup_direct_words: '[]',
   group_wakeup_context_words: '[]', group_wakeup_interest_keywords: '[]',
   group_wakeup_question_enabled: false, group_wakeup_bot_name: '',
@@ -89,6 +90,7 @@ const DEFAULTS = {
   voice_private_en_provider_id: '', voice_group_zh_provider_id: '',
   voice_group_ja_provider_id: '', voice_group_en_provider_id: '',
   enable_humanized_expression: false, humanized_expression_prompt: '',
+  passive_cadence_enabled: true, passive_cadence_engine: 'auto_jev',
 };
 const LIMITS = {
   threshold: [1, 65536], min_segment_chars: [1, 65536], max_segments: [1, 64],
@@ -127,11 +129,12 @@ const FIELDS = Object.fromEntries(Object.entries(DEFAULTS).map(([name, value]) =
     'video_understanding_private_enabled', 'video_understanding_group_enabled',
     'file_understanding_private_enabled', 'file_understanding_group_enabled',
     'prompt_style_mode',
+    'passive_cadence_enabled', 'passive_cadence_engine',
     'private_closing_guard_enabled', 'private_closing_guard_window_seconds',
     'private_closing_guard_prompt_enabled', 'recall_silence_enabled',
     'private_debounce_enabled', 'private_debounce_semantic_enabled',
     'private_debounce_semantic_mode', 'private_debounce_min_ms', 'private_debounce_max_ms',
-    'private_debounce_total_ms',
+    'private_debounce_total_ms', 'multimodal_gate_engine',
     ...Object.keys(DEFAULTS).filter(name => name.startsWith('group_wakeup_') && !GROUP_SCOPE_FIELDS.has(name)),
   ]);
   const entry = {kind, default: value, apply_mode: 'immediate',
@@ -159,6 +162,10 @@ function status(changes = {}, token = TOKEN) {
     private_debounce_semantic_status: {
       onnx: {ready: false, reason: 'model_dir_missing'},
       laya: {ready: true, mode: 'remote', model: 'laya-test-model', reason: 'ready'},
+    },
+    passive_cadence_status: {
+      laya: {ready: true, mode: 'jev', model: 'jev-latest', reason: 'ready'},
+      llm: {ready: true, task_kind: 'role.expression.review', task_label: '回复表达复核'},
     },
   };
 }
@@ -1591,4 +1598,116 @@ test('private debounce semantic mode renders 3 choices, clear copy, live readine
   await drains();
   assert.equal(live(legacy).state.draft.private_debounce_semantic_mode, 'onnx');
   legacy.page.unmount();
+});
+
+test('passive cadence engine renders in expression style section with 3 modes, readiness badges, toggle, save, and search entries', async () => {
+  const h = harness();
+  h.page.mount(h.root, {view: 'expression', expressionModule: 'expression-text'});
+  await drains();
+  h.requests[0].resolve(status());
+  await drains();
+  assert.equal(h.page.selectSection('style'), true);
+
+  const html = h.slots.settings.innerHTML;
+  assert.match(html, /启用日常对话防单调节奏守卫/);
+  assert.match(html, /日常对话防单调节奏引擎/);
+  assert.match(html, /自动优先 Laya JEV/);
+  assert.match(html, /轻量 LLM 辅助/);
+  assert.match(html, /仅本地规则/);
+  assert.match(html, /data-wb-field-note="passive_cadence_engine"/);
+  assert.match(html, /Laya JEV 已就绪（jev · jev-latest）/);
+
+  /* Readiness badge reflects all three modes and silent fallback when Laya is disabled. */
+  const readyPayload = status();
+  assert.equal(h.page.passiveCadenceStatusMeta('auto_jev', readyPayload).tone, 'ok');
+  assert.equal(h.page.passiveCadenceStatusMeta('llm', readyPayload).tone, 'ok');
+  assert.match(h.page.passiveCadenceStatusMeta('llm', readyPayload).text, /回复表达复核/);
+  assert.equal(h.page.passiveCadenceStatusMeta('rules_only', readyPayload).tone, 'muted');
+  assert.match(h.page.passiveCadenceStatusMeta('rules_only', readyPayload).text, /0ms 本地连击规则/);
+
+  const unreadyLaya = {
+    ...readyPayload,
+    passive_cadence_status: {
+      laya: {ready: false, mode: 'jev', model: 'jev-latest', reason: 'disabled'},
+      llm: {ready: true, task_kind: 'role.expression.review', task_label: '回复表达复核'},
+    },
+  };
+  assert.equal(h.page.passiveCadenceStatusMeta('auto_jev', unreadyLaya).tone, 'muted');
+  assert.match(h.page.passiveCadenceStatusMeta('auto_jev', unreadyLaya).text, /静默回退 0ms 本地规则/);
+
+  /* Switching the dropdown updates draft and live readiness badge. */
+  const noteSlot = {innerHTML: '', querySelectorAll: () => []};
+  const fakeRow = {
+    classList: {toggle() {}, contains: () => false},
+    querySelector: selector => selector === '[data-wb-field-note]' ? noteSlot : null,
+  };
+  const fakeSelect = {
+    tagName: 'SELECT',
+    value: 'llm',
+    dataset: {wbField: 'passive_cadence_engine'},
+    closest: selector => selector === '.wb-field' ? fakeRow : null,
+  };
+  h.listeners['settings:change']({target: fakeSelect});
+  assert.equal(live(h).state.draft.passive_cadence_engine, 'llm');
+  assert.match(noteSlot.innerHTML, /回复表达复核/);
+  assert.match(noteSlot.innerHTML, /data-tone="ok"/);
+
+  fakeSelect.value = 'rules_only';
+  h.listeners['settings:change']({target: fakeSelect});
+  assert.equal(live(h).state.draft.passive_cadence_engine, 'rules_only');
+  assert.match(noteSlot.innerHTML, /0ms 本地连击规则/);
+
+  /* Saving persists passive_cadence_engine cleanly. */
+  const saving = live(h).save(false);
+  await drains();
+  assert.deepEqual(plain(h.requests[1].body.changes), {passive_cadence_engine: 'rules_only'});
+  h.requests[1].resolve({
+    result: {operation_id: 'cadence-save', replayed: false},
+    status: status({passive_cadence_engine: 'rules_only'}, 'e'.repeat(64)),
+  });
+  await saving;
+  await drains();
+  assert.equal(live(h).state.draft.passive_cadence_engine, 'rules_only');
+
+  /* Search entries expose both fields under style section with Chinese aliases. */
+  const entries = h.page.searchEntries();
+  const enabledEntry = entries.find(item => item.field === 'passive_cadence_enabled');
+  const engineEntry = entries.find(item => item.field === 'passive_cadence_engine');
+  assert.ok(enabledEntry && enabledEntry.section === 'style');
+  assert.ok(engineEntry && engineEntry.section === 'style');
+  assert.equal(engineEntry.label, '日常对话防单调节奏引擎');
+  assert.ok(engineEntry.aliases.includes('自动优先 Laya JEV'));
+  assert.ok(enabledEntry.aliases.includes('防单调'));
+});
+
+test('multimodal_gate_engine exposes 3 choices in voice section, saves cleanly, and is indexed by search', async () => {
+  const h = harness();
+  h.page.mount(h.root, {view: 'expression', expressionModule: 'expression-voice'});
+  await drains();
+  h.requests[0].resolve(status({multimodal_gate_engine: 'auto_jev'}));
+  await drains();
+  const field = live(h).state.container.fields.multimodal_gate_engine;
+  assert.ok(field, 'multimodal_gate_engine field must be mounted in expression-voice');
+  assert.equal(field.label, '语音/表情包/配图智能触发门控');
+  assert.deepEqual(plain(field.choices), {
+    auto_jev: '自动优先 Laya JEV',
+    llm: '轻量 LLM 辅助',
+    rules_only: '仅本地规则',
+  });
+  live(h).state.draft.multimodal_gate_engine = 'llm';
+  const saving = live(h).save(false);
+  await drains();
+  assert.deepEqual(plain(h.requests[1].body.changes), {multimodal_gate_engine: 'llm'});
+  h.requests[1].resolve({
+    result: {operation_id: 'multimodal-gate-save', replayed: false},
+    status: status({multimodal_gate_engine: 'llm'}, 'e'.repeat(64)),
+  });
+  await saving;
+  await drains();
+  const searchEntry = h.page.searchEntries().find(item => item.field === 'multimodal_gate_engine');
+  assert.ok(searchEntry, 'multimodal_gate_engine must appear in CompanionReplyPage.searchEntries()');
+  assert.equal(searchEntry.label, '语音/表情包/配图智能触发门控');
+  assert.equal(searchEntry.section, 'voice');
+  assert.ok(searchEntry.aliases.includes('多模态门控'));
+  h.page.unmount();
 });

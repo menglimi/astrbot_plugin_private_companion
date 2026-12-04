@@ -312,8 +312,8 @@ class CalendarContactEvents:
                     "sequence": sequence, "starts_at": stamp(due), "record_hash": digest(record),
                     "purpose": candidate_purpose, "phase": phase}
                 if phase == "post_commitment":
-                    summary = ("双方此前约定的时间段刚刚走完，可以顺着刚才的约定自然回味一句或轻轻关心对方现在怎么样；"
-                               "时间过去不等于确认完成了约定内容，不合适就跳过。")
+                    summary = ("双方此前约定的时间段已经结束，可以顺着原约定自然回味一句或留一句轻关心，"
+                               "不必套用「刚才」起头或强行追问；时间过去不等于确认完成了约定内容，不合适就跳过。")
                 else:
                     summary = ("角色日程表上的一段安排已过预定时间，这本身不证明活动执行或产生新进展。"
                                "结合近期对话与真实记录，有自然的新内容才考虑分享；同一话题已经收尾或只是状态未变，可以留白。")

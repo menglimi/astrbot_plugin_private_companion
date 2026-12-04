@@ -9,8 +9,9 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
-from companion_v2.conversation.media.output_settings import (effective_settings, image_request_denial,
-                                                             is_rule_image_request, prompt_instruction)
+from companion_v2.conversation.media.output_settings import (
+    SUBJECT_MODES, effective_settings, image_request_denial, is_rule_image_request, prompt_instruction,
+)
 from companion_v2.execution.models import TaskError
 from companion_v2.references.prompts import (
     DAILY_OUTFIT_REFERENCE_INSTRUCTION,
@@ -45,9 +46,8 @@ _PURPOSES = {
 }
 _DELIVERY = (
     "生成工具返回的图片由 AstrBot 缓存供查看，生成成功与已经发给对方是两个步骤。"
-    "图片符合请求时，把工具结果实际提供的缓存原路径交给 send_message_to_user，"
-    "使用 messages=[{\"type\":\"image\",\"path\":\"工具返回的原路径\"}] 投递当前会话，session 留空；图片投递只包含图片。"
-    "不要把 plain.text 或语音放进图片投递；需要说的话由本轮正常回复发送一次。图片投递成功后自然收住，避免重复发送同一张图。"
+    "图片符合请求时，使用 send_message_to_user 投递工具返回的缓存原路径（session 留空，messages 仅含图片项），"
+    "需要说的话在最终文本回复中自然说明即可；图片投递成功后自然收住，不要重复发送同一张图。"
     "收到 ok=true 或 state=succeeded 的生图/改图回执即表示该张图已生成完成，禁止重复调用生图工具再画一遍；"
     "若返回 image_turn_limit_reached 表示本轮生图次数已达上限，请直接结束生图并基于已有结果回复。"
     "根据工具结果说明实际进展：没有成功结果时不声称已生成或送达；unknown 时（如接口超时）不会自动补推延迟结果，"
@@ -57,12 +57,20 @@ _DELIVERY = (
     "没有明确的服务商额度回执时，不要声称今天的生图额度已用完。"
     "短文字可以表达角色语气，但发起图片请求后的核心动作仍是完成图片生成与投递。"
 )
+_DELIVERY_AUTO_SEND = (
+    "生图或改图工具成功后，程序会自动把成图安全投递给当前会话（群聊自动过安全审核），"
+    "回执中 delivered=true 表示图片已发出，请直接用自然语言配文回应，不要再重复调用生图工具或 send_message_to_user；"
+    "若回执显示 blocked_by_image_review=true 表示该图未通过群聊安全审核已被拦截，请如实说明且不要尝试通过其他工具重发。"
+    "若返回 image_turn_limit_reached 表示本轮生图次数已达上限，请直接基于已有结果回复。"
+    "unknown 表示结果未确认且不会自动补推，请如实告知用户并询问是否重试。"
+    "host_image_limit 与 reference_image_limit 属于本地/参考图输入上限，不是服务商日额度用完。"
+)
 
 
 _COMPACT_TOOL_PURPOSES = {
-    "image.generate": "从零生成全新图片（无底图/参考图时用；修改已有图或附图不要使用此工具）。",
-    "image.edit": "修改已有图片（附图/引用图/最近生成的图/产物）或按参考图一致生图；改本轮或刚生成的图只需传 prompt。",
-    "image.mask_edit": "按底图与蒙版做局部编辑。",
+    "image.generate": "无底图时从零生图；改图不要使用此工具。",
+    "image.edit": "改图或按参考生图；改本轮或最近生成的图只需传 prompt。",
+    "image.mask_edit": "按底图与蒙版局部编辑。",
 }
 
 
@@ -82,36 +90,61 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
                 "画面或修改描述；多参考图按顺序写明图一、图二等用途；"
                 "模仿附图姿势时实际选择该图并赋予 pose，不能只转述姿势后省略图片。"
             )
+        elif action == "image.mask_edit":
+            prompt["description"] = "局部修改描述。"
         else:
-            prompt["description"] = "画面或局部修改描述（规则见系统提示）。"
+            prompt["description"] = "画面描述。"
     if action == "image.edit" and isinstance(properties.get("reference_indices"), dict):
         properties["reference_indices"]["description"] = (
-            "0 起始本轮附图/引用图索引；省略自动选本轮图，无附图时自动回退当前会话最近生成的图；仅用 reference_ids 时传 []。"
+            "0起附图索引；省则自动回退当前会话最近生成的图；仅用reference_ids传[]。"
         )
     if action == "image.edit" and isinstance(properties.get("reference_ids"), dict):
         if has_limit:
             properties["reference_ids"]["description"] = (
-                f"角色参考素材 ID 列表（最多 {reference_limit} 张，优先用户指向的附图与 identity）。"
+                f"角色素材ID(最多{reference_limit}张，优先用户指向的附图与identity)。"
             )
         else:
-            properties["reference_ids"]["description"] = "角色参考素材 ID 列表。"
+            properties["reference_ids"]["description"] = "角色素材ID列表。"
     elif action == "image.mask_edit" and isinstance(properties.get("reference_ids"), dict):
-        properties["reference_ids"]["description"] = "角色素材 ID（须声明 edit_source/edit_mask）。"
+        properties["reference_ids"]["description"] = "角色素材ID(须声明edit_source/edit_mask)。"
     if action == "image.edit" and isinstance(properties.get("reference_roles"), dict):
-        properties["reference_roles"]["description"] = "按 reference_indices 后接 reference_ids 顺序声明用途。"
+        properties["reference_roles"]["description"] = "按参考图顺序写用途。"
     if action == "image.edit" and isinstance(properties.get("artifact_id"), dict):
-        properties["artifact_id"]["description"] = "已保存产物非空 ID；非产物编辑时省略，不要传空字符串。"
+        properties["artifact_id"]["description"] = "产物ID；不要传空字符串。"
     if isinstance(properties.get("aspect_ratio"), dict):
-        properties["aspect_ratio"]["description"] = "宽高比（留空默认；横 3:2/16:9，竖 2:3/9:16，方 1:1）。"
-    if isinstance(properties.get("subject_mode"), dict):
+        properties["aspect_ratio"]["description"] = "比例(默认留空;横3:2/16:9,竖2:3/9:16,方1:1)。"
+    if isinstance(properties.get("use_identity_reference"), dict):
+        properties["use_identity_reference"]["description"] = "传人设图(默认true;新人物false)。"
+    if action in ("image.generate", "image.edit"):
+        if isinstance(properties.get("subject_mode"), dict):
+            properties["subject_mode"]["type"] = "string"
+            properties["subject_mode"]["enum"] = list(SUBJECT_MODES)
+            properties["subject_mode"]["description"] = (
+                "主体:character=角色,scene_only=纯景,edit_preserve=保原主体。"
+            )
+        else:
+            properties["subject_mode"] = {
+                "type": "string",
+                "enum": list(SUBJECT_MODES),
+                "description": "主体:character=角色,scene_only=纯景,edit_preserve=保原主体。",
+            }
+        required = parameters.get("required")
+        if isinstance(required, list):
+            if "subject_mode" not in required:
+                required.append("subject_mode")
+        else:
+            parameters["required"] = ["prompt", "subject_mode"]
+    elif isinstance(properties.get("subject_mode"), dict):
+        properties["subject_mode"]["type"] = "string"
+        properties["subject_mode"]["enum"] = list(SUBJECT_MODES)
         properties["subject_mode"]["description"] = (
-            "主体模式：character=角色入镜，scene_only=无角色纯景物，edit_preserve=保留原图主体。"
+            "主体:character=角色,scene_only=纯景,edit_preserve=保原主体。"
         )
     if action == "image.mask_edit":
         if isinstance(properties.get("source_index"), dict):
-            properties["source_index"]["description"] = "底图序号（先本轮图后 reference_ids）。"
+            properties["source_index"]["description"] = "底图序号(先附图后素材)。"
         if isinstance(properties.get("mask_index"), dict):
-            properties["mask_index"]["description"] = "蒙版序号（先本轮图后 reference_ids）。"
+            properties["mask_index"]["description"] = "蒙版序号(先附图后素材)。"
     return description, parameters
 
 
@@ -174,6 +207,46 @@ def core_image_tools(session, offered):
     return offered, values
 
 
+_EXPLICIT_TIME_CUE_RE = None
+
+
+def _parse_iso_timestamp(value):
+    """Parse an aware ISO-8601 timestamp safely on Python 3.10+ (including 'Z')."""
+    if not isinstance(value, str):
+        raise ValueError("invalid_timestamp")
+    raw = value.strip()
+    if not raw:
+        raise ValueError("invalid_timestamp")
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("naive_timestamp")
+    return parsed
+
+
+def _has_explicit_time_cue(prompt):
+    import re
+    global _EXPLICIT_TIME_CUE_RE
+    if _EXPLICIT_TIME_CUE_RE is None:
+        _EXPLICIT_TIME_CUE_RE = re.compile(
+            r"\b(?:night|nighttime|midnight|evening|sunset|dusk|dawn|sunrise|morning|noon|midday|afternoon|daytime|daylight|sunlight|sunny|golden\s+hour)\b"
+            r"|夜|晚上|深夜|凌晨|黄昏|傍晚|日落|夕阳|清晨|早上|早晨|上午|中午|正午|下午|午后|白天|日间|日光|阳光|大太阳",
+            re.IGNORECASE,
+        )
+    return bool(_EXPLICIT_TIME_CUE_RE.search(prompt or ""))
+
+
+def _has_explicit_weather_cue(prompt):
+    import re
+    return bool(re.search(
+        r"\b(?:rain|rainy|raining|drizzle|downpour|snow|snowy|snowing|blizzard|fog|foggy|mist|misty|overcast|cloudy|storm|stormy|thunderstorm|sunny|clear\s+sky)\b"
+        r"|雨|雪|阴天|多云|雾|霾|晴天|晴朗|阳光|雷暴|暴风",
+        prompt or "",
+        re.IGNORECASE,
+    ))
+
+
 def scene_time_constraint(clock):
     text = ("当前拍摄时段（除非用户明确指定其他时间）：" + clock["local_datetime"] + " [" +
             clock["timezone"] + "]，" + clock["period"] + "。用户指定拍摄时间优先；回忆、虚构、异地场景按其场景设定。"
@@ -188,8 +261,8 @@ def scene_weather_constraint(weather, at):
         return ""
     try:
         if (weather.get("basis") != "external_current_observation"
-                or datetime.fromisoformat(weather["valid_until"]) <= at
-                or datetime.fromisoformat(weather["observed_at"]) > at):
+                or _parse_iso_timestamp(weather["valid_until"]) <= at
+                or _parse_iso_timestamp(weather["observed_at"]) > at):
             return ""
     except (KeyError, ValueError, TypeError):
         return ""
@@ -203,6 +276,93 @@ def scene_weather_constraint(weather, at):
             "不要因室外低温强制穿厚外套。不要为展示天气强加窗户、天空、雨具或文字标签。")
 
 
+def _positive_weather_visual_cue(weather, *, night=False):
+    if not isinstance(weather, Mapping):
+        return ""
+    condition = str(weather.get("condition") or "").strip().lower()
+    if not condition:
+        return ""
+    if any(token in condition for token in ("雷", "暴", "storm", "thunder")):
+        return "dramatic stormy atmosphere"
+    if any(token in condition for token in ("雨", "rain", "drizzle", "shower")):
+        return "soft rainy atmosphere"
+    if any(token in condition for token in ("雪", "snow", "sleet")):
+        return "soft snowy atmosphere"
+    if any(token in condition for token in ("雾", "霾", "fog", "mist", "haze")):
+        return "soft misty atmosphere"
+    if any(token in condition for token in ("阴", "云", "overcast", "cloud")):
+        return "soft overcast ambient light"
+    if any(token in condition for token in ("晴", "clear", "sun")):
+        return "" if night else "clear natural daylight"
+    return ""
+
+
+def scene_visual_hint(clock, weather=None, *, include_time=True, include_weather=True):
+    """Build concise, positive-only visual cues safe for diffusion/image models."""
+    cues = []
+    night = bool(isinstance(clock, Mapping) and clock.get("night"))
+    if include_time and isinstance(clock, Mapping):
+        period = str(clock.get("period") or "")
+        time_cues = {
+            "夜间": "nighttime, ambient evening lighting",
+            "清晨": "early morning, soft dawn light",
+            "上午": "morning natural light",
+            "中午": "midday natural light",
+            "下午": "afternoon natural light",
+            "傍晚": "late afternoon, golden hour lighting",
+        }
+        cue = time_cues.get(period) or ("nighttime, ambient evening lighting" if night else "")
+        if cue:
+            cues.append(cue)
+    if include_weather:
+        weather_cue = _positive_weather_visual_cue(weather, night=night)
+        if weather_cue:
+            cues.append(weather_cue)
+    return ", ".join(cues)
+
+
+def should_attach_image_scene_context(action, arguments):
+    """Skip scene lookup & hints for mask edits and existing-artifact edits."""
+    if action not in {"image.generate", "image.edit"} or not isinstance(arguments, dict):
+        return False
+    if action == "image.edit" and arguments.get("artifact_id"):
+        return False
+    return True
+
+
+def is_effective_image_request(text, *, command=None, has_images=False, turn_intent_bundle=None):
+    """Decide whether a turn is an active image request with bundle precedence.
+
+    Priority:
+    1. Explicit ``/`` slash image commands (e.g. ``/陪伴画图 ...``) always win.
+    2. Authoritative Laya ``bundle.media_request == "text_only"`` suppresses
+       non-slash ``functional_command`` image intents and rule regexes.
+    3. Non-slash ``functional_command`` image intents (``image_generate`` /
+       ``image_edit``) when not overridden by ``text_only``.
+    4. ``is_rule_image_request(...)`` (which itself prioritizes active bundle
+       ``media_request`` before regex fallback).
+    """
+    from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+
+    command_is_image = getattr(command, "intent", None) in {"image_generate", "image_edit"}
+    explicit_slash = command_is_image and (
+        bool(getattr(command, "is_slash", False))
+        or (isinstance(text, str) and text.lstrip().startswith("/"))
+    )
+    if explicit_slash:
+        return True
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if (bundle is not None and bundle.is_laya_bundle
+            and bundle.has_head("media_request") and bundle.media_request == "text_only"):
+        return False
+    if command_is_image:
+        return True
+    image_kwargs = {"has_images": bool(has_images)}
+    if bundle is not None:
+        image_kwargs["turn_intent_bundle"] = bundle
+    return is_rule_image_request(text, **image_kwargs)
+
+
 def image_scene_context_requested(session):
     """Prefetch weather only for a clear, currently permitted image request."""
     state = getattr(session, "state", None)
@@ -211,9 +371,13 @@ def image_scene_context_requested(session):
     if not isinstance(state, dict) or original is None:
         return False
     command = state.get("functional_command")
-    if (getattr(command, "intent", None) in {"image_generate", "image_edit"}
-            or is_rule_image_request(getattr(original, "text", ""),
-                                     has_images=bool(getattr(original, "images", ())))):
+    bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, Mapping) else None
+    if is_effective_image_request(
+        getattr(original, "text", ""),
+        command=command,
+        has_images=bool(getattr(original, "images", ())),
+        turn_intent_bundle=bundle,
+    ):
         try:
             values = effective_settings(session.application.runtime, session.context)
             return image_request_denial(session.application.runtime, session.context, values) is None
@@ -245,8 +409,14 @@ async def prepare_image_scene_context(session):
     night = hour >= 20 or hour < 5
     period = ("夜间" if night else "清晨" if hour < 8 else "上午" if hour < 12
               else "中午" if hour < 14 else "下午" if hour < 18 else "傍晚")
-    clock = {"timezone": timezone_name, "local_datetime": local.isoformat(), "period": period, "night": night}
+    clock = {
+        "timezone": timezone_name,
+        "local_datetime": local.isoformat(timespec="seconds"),
+        "period": period,
+        "night": night,
+    }
     parts = [scene_time_constraint(clock)]
+    valid_weather = None
     weather_tool = getattr(getattr(app, "tools", None), "weather", None)
     if weather_tool is not None:
         try:
@@ -259,6 +429,7 @@ async def prepare_image_scene_context(session):
             payload = result.get("payload") if isinstance(result, dict) and result.get("state") == "succeeded" else None
             constraint = scene_weather_constraint(payload, at)
             if constraint:
+                valid_weather = payload
                 state["_image_scene_weather"] = payload
                 parts.append(constraint)
         except asyncio.CancelledError:
@@ -266,21 +437,43 @@ async def prepare_image_scene_context(session):
         except Exception as error:
             logger.info("[CompanionV2][image] current weather unavailable error_type=%s", type(error).__name__)
     guidance = " ".join(parts)
+    state["_image_scene_clock"] = clock
     state["_image_scene_context"] = guidance
+    state["_image_scene_visual_hint"] = scene_visual_hint(clock, valid_weather)
+    state["_image_scene_turn_note_delivered"] = False
     return guidance
 
 
 def append_image_scene_context(session, action, arguments):
-    if action not in {"image.generate", "image.edit"} or not isinstance(arguments, dict):
+    """Attach only concise, positive-only visual cues when the chat LLM had no turn note."""
+    if not should_attach_image_scene_context(action, arguments):
         return
-    if action == "image.edit" and arguments.get("artifact_id"):
+    state = getattr(session, "state", None)
+    if not isinstance(state, Mapping):
         return
-    guidance = getattr(session, "state", {}).get("_image_scene_context", "")
-    if not guidance:
+    # When the chat LLM already received the full Chinese scene guidance in its
+    # per-turn note, it already applied time/weather and any user overrides.
+    if state.get("_image_scene_turn_note_delivered"):
         return
     prompt = arguments.get("prompt")
-    if isinstance(prompt, str) and "当前拍摄时段（除非用户明确指定其他时间）：" not in prompt:
-        arguments["prompt"] = prompt.rstrip() + "\n\n" + guidance
+    if not isinstance(prompt, str) or not prompt.strip():
+        return
+    clock = state.get("_image_scene_clock")
+    weather = state.get("_image_scene_weather")
+    if isinstance(clock, Mapping) or isinstance(weather, Mapping):
+        hint = scene_visual_hint(
+            clock,
+            weather,
+            include_time=not _has_explicit_time_cue(prompt),
+            include_weather=not _has_explicit_weather_cue(prompt),
+        )
+    else:
+        hint = ""
+    if not hint:
+        return
+    cleaned = prompt.rstrip(" ,，。\n")
+    if hint.lower() not in cleaned.lower():
+        arguments["prompt"] = f"{cleaned}, {hint}"
 
 
 def _reference_date(session):
@@ -453,12 +646,16 @@ def inject_core_image_prompt(session, request, offered, values):
     if values["trigger_mode"] == "rules":
         state = getattr(session, "state", None)
         command = state.get("functional_command") if isinstance(state, Mapping) else None
-        command_intent = getattr(command, "intent", None)
         prepared = getattr(session, "prepared", None)
         original = prepared.get("native_input") if isinstance(prepared, Mapping) else None
         text = getattr(original, "text", "")
-        matched = command_intent in {"image_generate", "image_edit"} or is_rule_image_request(
-            text, has_images=bool(getattr(original, "images", ())))
+        bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, Mapping) else None
+        matched = is_effective_image_request(
+            text,
+            command=command,
+            has_images=bool(getattr(original, "images", ())),
+            turn_intent_bundle=bundle,
+        )
         if matched:
             rule_hint = (
                 "本轮用户文本已命中图片请求规则。若这句话确实是在要新图、自拍或改图，"
@@ -468,11 +665,19 @@ def inject_core_image_prompt(session, request, offered, values):
     # whole cached prefix on every image request, so it rides the turn suffix
     # applied after the host clears turn context.
     attachment_hint = _attachment_guidance(session) if "image.edit" in actions else ""
-    scene_hint = getattr(session, "state", {}).get("_image_scene_context", "")
+    state = getattr(session, "state", None)
+    scene_hint = state.get("_image_scene_context", "") if isinstance(state, Mapping) else ""
+    if isinstance(state, dict):
+        state["_image_scene_turn_note_delivered"] = bool(scene_hint)
     _record_turn_note(session, "\n".join(part for part in (rule_hint, attachment_hint, scene_hint) if part))
+    delivery_instruction = (
+        _DELIVERY_AUTO_SEND
+        if values.get("image_delivery_mode", "auto_send") == "auto_send"
+        else _DELIVERY
+    )
     instruction = "\n".join(part for part in (
         prompt_instruction(values),
-        "本轮图片工具：\n" + descriptions, _DELIVERY) if part)
+        "本轮图片工具：\n" + descriptions, delivery_instruction) if part)
     if any(item.spec.action == "qzone.post.publish" for item in offered):
         instruction += (
             "\n如果是为 QQ 空间说说配图，请把生图/改图工具返回的 artifact_id（imgart_*）"
