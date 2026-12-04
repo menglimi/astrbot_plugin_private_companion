@@ -24,7 +24,8 @@ class AstrBotRolePort(Protocol):
 
 class AstrBotCompanionHost:
     def __init__(self, runtime, *, event_port, identity_port, role_port, runtime_identity,
-                 tool_port=None, memory_owner=None, memory_push=None, configuration_store=None,
+                 tool_port=None, memory_owner=None, memory_push=None, external_memory_reader=None,
+                 configuration_store=None,
                  **application_options):
         # Native providers and the included QQ Zone provider share one supervised
         # executor.  The latter is optional and is absent when the host supplied no
@@ -51,6 +52,7 @@ class AstrBotCompanionHost:
                                                 capability_owners=owners,
                                                 memory_owner=memory_owner,
                                                 memory_push=memory_push,
+                                                external_memory_reader=external_memory_reader,
                                                 configuration_store=configuration_store,
                                                 **application_options)
         self.application.native_tool_port = tool_port

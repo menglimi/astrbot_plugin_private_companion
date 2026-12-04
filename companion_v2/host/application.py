@@ -274,7 +274,8 @@ class CompanionApplication:
                  weather_port=None, weather_alert_port=None, balance_port=None, news_port=None,
                  solar_term_port=None, budget_soft=None, capability_owners=(),
                  qzone_transport=None, default_provider_resolver=None, provider_lookup=None,
-                 knowledge=None, memory_owner=DEFAULT_MEMORY_OWNER, memory_push=DEFAULT_MEMORY_PUSH, wake_port=None,
+                 knowledge=None, memory_owner=DEFAULT_MEMORY_OWNER, memory_push=DEFAULT_MEMORY_PUSH,
+                 external_memory_reader=None, wake_port=None,
                  search_port_factory=None, configuration_store=None, reference_owner_resolver=None):
         if type(owns_runtime) is not bool or not any(p.kind == REPLY_KIND and p.lane is Lane.FOREGROUND for p in profiles):
             raise ValueError("assembly requires a foreground reply profile and explicit runtime ownership")
@@ -565,6 +566,8 @@ class CompanionApplication:
         # proactive body cannot contradict a stored fact. Memory stays optional:
         # an unwired host keeps generating contacts without it.
         self.proactive.attach_memory(self.memory)
+        if external_memory_reader is not None:
+            self.proactive.attach_external_memory(external_memory_reader)
         self.proactive.role_state = self.role_state
         self.proactive.life_context = self.life_context
         self.proactive.calendar = self.calendar

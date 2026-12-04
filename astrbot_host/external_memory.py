@@ -72,8 +72,15 @@ async def _read_external_memory(native_context, application, context, *, query="
         effective_chars = policy.context_chars if max_chars is None else int(max_chars)
         if effective_limit <= 0 or effective_chars <= 0:
             return None
+        raw_query = str(query or "")
+        if policy.query_chars <= 0:
+            bounded_query = ""
+        elif respect_model_memory_owner:
+            bounded_query = raw_query[-policy.query_chars:]
+        else:
+            bounded_query = raw_query[:policy.query_chars]
         request = memory_read_request(context, purpose=purpose,
-            query=str(query or "")[-policy.query_chars:],
+            query=bounded_query,
             limit=effective_limit, max_chars=effective_chars)
         request = authorize_memory_request(application, context, registry, entry, request)
         result = await registry.invoke(entry, "read", request)
@@ -128,6 +135,31 @@ async def prepare_background_external_memory(native_context, application, contex
         limit=limit,
         max_chars=max_chars,
     )
+
+
+def background_external_memory_reader(native_context, application):
+    """Narrow async read port for background tasks (e.g. proactive compose/judge).
+
+    Keeps ``companion_v2`` decoupled from ``astrbot_host`` while delegating
+    authorization, lease checks, active-provider checks, and fail-open bounds
+    to :func:`prepare_background_external_memory`.
+    """
+
+    async def _read(context, *, query="", purpose="recall", limit=8, max_chars=2400):
+        material = await prepare_background_external_memory(
+            native_context,
+            application,
+            context,
+            query=query,
+            purpose=purpose,
+            limit=limit,
+            max_chars=max_chars,
+        )
+        if not material or not material.get("items"):
+            return None
+        return {"provider_id": material["provider_id"], "items": material["items"]}
+
+    return _read
 
 
 def external_memory_section(material, application, context):

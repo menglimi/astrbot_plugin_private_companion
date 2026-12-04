@@ -660,6 +660,10 @@ class MultiHostSession:
             wake_port=self._wake_snapshot,
             presence_port=MultiPresence(self))
         self.application = self.host.application
+        from .external_memory import background_external_memory_reader
+        self.application.proactive.attach_external_memory(
+            background_external_memory_reader(native_context, self.application)
+        )
         from .account_recovery import AccountExecutionGuard
         connection_guard = AccountExecutionGuard(self.bridge.connections, self.runtime)
         self.application.tasks.bind_execution_guard(connection_guard)
