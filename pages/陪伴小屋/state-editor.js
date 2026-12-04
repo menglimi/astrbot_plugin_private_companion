@@ -396,7 +396,7 @@ window.CompanionStateEditor = (() => {
       const title=maintenance?.titles[kind]||"QQ 展示设置";
       const tokenReady=typeof (kind==="settings"&&windowSelected()?status.edit_token:status.role_edit_token)==="string";
       const kindFields=kind==="settings"||kind==="align"?[]:(maintenance?.fields(kind)||[]);
-      const invalidFields=kind==="settings"||kind==="align"?[]:kindFields.filter(key=>!maintenance.validField(key,status.settings?.[key]));
+      const invalidFields=kind==="settings"||kind==="align"?[]:kindFields.filter(key=>!maintenance.validField(key,key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings?.[key]));
       const unavailable=!tokenReady||(kind==="settings"?!editableFields(kind).every(key=>key==="typing_refresh_seconds"?Number.isInteger(status.settings?.[key])&&status.settings[key]>=1&&status.settings[key]<=10:key==="presence_priority"?(status.settings?.[key]===undefined||validPresencePriority(status.settings[key])):typeof status.settings?.[key]==="boolean")
         :kind==="align"?!maintenance.canAlign(status):!kindFields.length||invalidFields.length>0);
       const unavailableReason=!unavailable?"":!tokenReady?"角色编辑令牌尚未就绪，请先读取或刷新当前角色状态"
@@ -495,7 +495,7 @@ window.CompanionStateEditor = (() => {
         </section>`:"";
       const calendarMarkup=showPlanning?calendarEditor?.markup({items:plans,locked,escape:e})||"":"";
       const planningMarkup=showPlanning&&maintenance?.planningSummary?`<section id="state-planning" class="panel state-edit-panel state-planning-panel">${maintenance.planningSummary(status,e)}${category==="planning"&&draft?.kind!=="wording"?feedback:""}
-        ${draft&&category==="planning"&&draft.kind==="planning"?form():`<button type="button" class="memory-button" data-state-edit="planning" ${locked||typeof status.role_edit_token!=="string"||!maintenance.fields("planning").every(key=>maintenance.validField(key,status.settings?.[key]))?"disabled":""}>编辑日程与规划设置</button>`}</section>`:"";
+        ${draft&&category==="planning"&&draft.kind==="planning"?form():`<button type="button" class="memory-button" data-state-edit="planning" ${locked||typeof status.role_edit_token!=="string"||!maintenance.fields("planning").every(key=>maintenance.validField(key,key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings?.[key]))?"disabled":""}>编辑日程与规划设置</button>`}</section>`:"";
       const wordingMarkup=showPlanning&&draft?.kind==="wording"&&category==="planning"?`<section class="panel state-edit-panel state-wording-panel">${category==="planning"?feedback:""}${form()}</section>`:"";
       return body+presentationMarkup+planningMarkup+calendarMarkup+wordingMarkup+(pending&&category==="contact"?`<section class="panel state-edit-panel"><h3>联系安排请求待核对</h3>${feedback}</section>`:"");
     }
