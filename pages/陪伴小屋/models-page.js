@@ -31,7 +31,8 @@ window.CompanionModelsPage = (() => {
       ["role.expression.review", "回复表达复核", "发送前检查规则应用是否自然"],
       ["role.expression.contact_review", "主动表达复核", "主动消息发送前检查表达"],
       ["role.self_review", "每日复盘", "从近期执行记录提炼调整"]]],
-    ["内容工作", [["content.authoring.draft", "内容起草", "根据用户要求与已有素材创作或续写作品"]]],
+    ["内容工作", [["content.authoring.draft", "内容起草", "根据用户要求与已有素材创作或续写作品"],
+      ["image.prompt_authoring", "文生图文案与提示词润色", "将场景意图润色为文生图提示词与画面文案，与地图伴侣共用可回退模型槽位"]]],
   ];
   const names = new Map(groups.flatMap(([group, items]) => items.map(([kind, label, description]) => [kind, { group, label, description }])));
   const errors = {
@@ -2253,16 +2254,20 @@ window.CompanionModelsPage = (() => {
   const LAYA_PRESETS = {
     laya: {label: "Laya 官方", endpoint: "http://127.0.0.1:8000/v1/systemone", remote_model: "multilingual"},
     typesafe: {label: "TypeSafe Jev 官方", endpoint: "https://api.typesafe.ai/v1/systemone", remote_model: "jev-latest"},
+    gemini_decision: {label: "Google Gemini Decision 官方", endpoint: "https://generativelanguage.googleapis.com/v1beta/decisions", remote_model: "gemini-decision-1"},
   };
   function layaApplyPreset(s, name) { const l = s.laya, preset = LAYA_PRESETS[name];
     if (!preset || !l.draft || l.loading || l.busy) return;
     l.draft.endpoint = preset.endpoint; l.draft.remote_model = preset.remote_model; l.draft.request_format = "native";
-    l.bad = false; l.notice = `已填入「${preset.label}」的 SystemOne 地址与模型名，请填写 API Key 后保存。`; render(); }
+    const protoName = name === "gemini_decision" ? "Gemini Decision" : "SystemOne";
+    l.bad = false; l.notice = `已填入「${preset.label}」的 ${protoName} 地址与模型名，请填写 API Key 后保存。`; render(); }
   function layaProtocolAlert(l, mode) { const path = layaEndpointPath(l.draft?.endpoint);
     if (mode === "jev" && path.endsWith("/v1/systemone"))
       return '<div class="model-alert">当前接入方式是「OpenAI 兼容网关」，但地址以 <code>/v1/systemone</code> 结尾。TypeSafe 官方 Jev 请切换到「远程 HTTP 服务」；只有提供 <code>/v1/chat/completions</code> 的第三方中转才使用此方式。</div>';
     if (mode === "remote" && path.endsWith("/v1/chat/completions"))
       return '<div class="model-alert">当前接入方式是「远程 HTTP 服务」，但地址以 <code>/v1/chat/completions</code> 结尾。请改为 <code>/v1/systemone</code>，或切换到「OpenAI 兼容网关」；后端会拒绝这种跨协议配置。</div>';
+    if (mode === "gemini_decision" && (path.endsWith("/v1/systemone") || path.endsWith("/v1/chat/completions")))
+      return '<div class="model-alert">当前接入方式是「Google Gemini Decision (gemini-decision-1)」，协议路径为 <code>/v1beta/decisions</code>，不能填写 <code>/v1/systemone</code> 或 <code>/v1/chat/completions</code>。</div>';
     return ""; }
   const isGroupLaya = s => s?.status?.scope_kind === "group" || s?.laya?.logsScopeKind === "group" || s?.laya?.logsUnavailable === true;
   const layaLogsParams = s => (isGroupLaya(s) ? undefined : {scope: s?.laya?.logsScope || "all"});
@@ -2347,7 +2352,7 @@ window.CompanionModelsPage = (() => {
       l.notice = "本地 Laya 无法测试：当前 AstrBot Python 的 PyTorch 不支持 CUDA。请安装 CUDA 版 PyTorch 并重启，或切换到远程 HTTP 服务。";
       render(); return;
     }
-    const ticket = version; l.busy = true; l.test = {status: "testing"}; l.notice = l.data.mode === "astrbot" ? "正在通过 AstrBot 判断提供商执行测试…" : l.data.mode === "local" ? "正在调用官方 Router；首次测试会自动下载检查点…" : l.data.mode === "jev" ? "正在调用 OpenAI 兼容网关…" : l.data.mode === "workers_ai" ? "正在调用 Cloudflare Workers AI…" : "正在调用官方 SystemOne HTTP 接口…"; render();
+    const ticket = version; l.busy = true; l.test = {status: "testing"}; l.notice = l.data.mode === "astrbot" ? "正在通过 AstrBot 判断提供商执行测试…" : l.data.mode === "local" ? "正在调用官方 Router；首次测试会自动下载检查点…" : l.data.mode === "jev" ? "正在调用 OpenAI 兼容网关…" : l.data.mode === "workers_ai" ? "正在调用 Cloudflare Workers AI…" : l.data.mode === "gemini_decision" ? "正在调用 Google Gemini Decision 接口…" : "正在调用官方 SystemOne HTTP 接口…"; render();
     try { const result = await api("POST", path + "/laya/test", {}, 600000); if (!current(ticket, s)) return;
       if (result?.status === "failed") {
         l.test = result; l.bad = true; l.notice = layaErrorText(result, "Laya 连接测试未完成。");
@@ -2514,6 +2519,16 @@ window.CompanionModelsPage = (() => {
           <div class="model-state">默认提供商：<code>${esc(l.data.astrbot_decision?.default_provider_id || "跟随 AstrBot 当前默认")}</code> · 已识别候选提供商：<code>${(l.data.astrbot_decision?.providers || []).length}</code> 个</div>
           <div class="model-state">如需新增或修改提供商凭据，请前往 AstrBot 管理面板 → 模型提供商，完成后返回此页点击刷新。</div>
         </div>`;
+    } else if (mode === "gemini_decision") {
+      eyebrow = "Google 原生判断服务";
+      title = "Google Gemini Decision (gemini-decision-1)";
+      summary = "/v1beta/decisions 协议、鉴权头自动切换与原生图片多模态判断说明";
+      countText = "接口说明";
+      body = `<p class="model-note">Google Gemini Decision 使用原生 <code>/v1beta/decisions</code> 接口，支持 <code>choice</code>、<code>noul</code>（布尔概率）与 <code>score</code>（分档评分），零输出 Token 消耗，且支持直接传入内联 base64 图片执行高速群聊图片预审。官方域名 <code>generativelanguage.googleapis.com</code> 自动携带 <code>x-goog-api-key</code>，自定义中转或 OpenRouter 地址自动切换为 <code>Authorization: Bearer</code>。</p>
+        <div class="model-laya-envbar">
+          <div class="model-state">判断模型：<code>${esc(l.data.default_model || "gemini-decision-1")}</code> · 请求路径：<code>/v1beta/decisions</code> · 请求体：<code>{"model": ..., "input": ..., "questions": {...}}</code></div>
+          <div class="model-state">留空服务地址时默认直连 Google 官方端点；需要代理出口时可在上方填写仅对 Laya 生效的代理地址。</div>
+        </div>`;
     } else if (mode === "workers_ai") {
       eyebrow = "外部判断服务";
       title = "Cloudflare Workers AI";
@@ -2613,7 +2628,10 @@ window.CompanionModelsPage = (() => {
     if (!events.length) return '<p class="model-laya-history-empty">暂无 Laya 调用记录。</p>';
     const labels = {ok: "成功", skipped: "跳过", failed: "失败"},
       sources = {conversation: "实际对话", dashboard_preview: "页面预览", probe: "连接测试",
-        role_intervention: "角色维护路由", private_debounce: "私聊补话判断"};
+        role_intervention: "角色维护路由", private_debounce: "私聊补话判断",
+        harassment_guard: "防骚扰语义分诊", image_review_gate: "图片多模态预审",
+        proactive_judge_prescreen: "主动消息快筛", qq_pre_reply_reaction: "QQ 预回应选表情",
+        private_closing: "私聊自然收尾", followup_guard: "追发语义判断", group_repeat: "群复读玩梗判断"};
     const diagnostic = (label, value, empty) => `<div><small>${label}</small><code>${value == null ? empty : esc(JSON.stringify(value, null, 2))}</code></div>`;
     return `<ol class="model-laya-history">${events.map(event => {
       const detail = event.decision ? JSON.stringify(event.decision, null, 2) : event.reason || event.reason_code || "无附加信息";
@@ -2682,7 +2700,9 @@ window.CompanionModelsPage = (() => {
       : mode === "astrbot" ? "AstrBot 判断提供商"
       : mode === "local" ? (installed ? `本地 Python${l.data.package_version ? " " + l.data.package_version : ""}` : "本地 Python · 待安装")
       : mode === "remote" ? (fmt === "cloudflare" ? "远程 HTTP · Workers AI" : "远程 HTTP · SystemOne")
-      : mode === "jev" ? "OpenAI 兼容网关" : "Cloudflare Workers AI";
+      : mode === "jev" ? "OpenAI 兼容网关"
+      : mode === "gemini_decision" ? "Google Gemini Decision"
+      : "Cloudflare Workers AI";
     /* 三段式：用途 / 留空=直连 / 示例，旁边再给一个一眼可见的状态徽章。 */
     const proxyHint = "可选，仅 Laya 判断请求使用；留空表示直连；示例 http://127.0.0.1:7890";
     const proxyBadge = layaProxyValue(l)
@@ -2692,7 +2712,7 @@ window.CompanionModelsPage = (() => {
       ? (activeAstrbotObj ? (activeAstrbotObj.model || activeAstrbotObj.id) : (selectedAstrbotId || astrbotDefaultId || "跟随 AstrBot 默认"))
       : mode === "local"
         ? (l.data.local_model_path ? "自定义检查点" : (l.data.default_model || "multilingual"))
-        : (String(l.draft?.remote_model || l.data.remote_model || l.data.default_model || (mode === "jev" ? "jev-latest" : mode === "workers_ai" ? "@cf/cloudflare/clef" : "multilingual")).trim());
+        : (String(l.draft?.remote_model || l.data.remote_model || l.data.default_model || (mode === "jev" ? "jev-latest" : mode === "workers_ai" ? "@cf/cloudflare/clef" : mode === "gemini_decision" ? "gemini-decision-1" : "multilingual")).trim());
     const activeModelLabel = mode === "astrbot"
       ? (selectedAstrbotId ? "已选 AstrBot 提供商" : "跟随 AstrBot 默认提供商")
       : mode === "local"
@@ -2723,12 +2743,14 @@ window.CompanionModelsPage = (() => {
         ? layaField(l, "endpoint", "网关地址", "仅用于只提供 /v1/chat/completions 的第三方中转；可填服务根地址、/v1 或完整路径")
         : mode === "workers_ai"
           ? layaField(l, "endpoint", "Workers AI 地址", "填 accounts/<ACCOUNT_ID>/ai/run，或只填 accounts/<ACCOUNT_ID>；模型写在请求体里")
-          : "";
+          : mode === "gemini_decision"
+            ? layaField(l, "endpoint", "Gemini Decision 服务地址", "留空默认使用 https://generativelanguage.googleapis.com/v1beta/decisions；中转/OpenRouter 可填根地址或完整 /v1beta/decisions")
+            : "";
     const modelField = mode === "astrbot"
       ? ""
       : mode === "local"
-        ? layaField(l, "local_model_path", "本地检查点目录", "可选择微调模型；留空使用官方多语言模型。所有会话共用此选择。")
-        : layaField(l, "remote_model", "判断模型名", mode === "jev" ? "留空使用 jev-latest；网关上的模型名可在此覆盖" : mode === "workers_ai" ? "留空使用 @cf/cloudflare/clef（吃每日免费神经元额度）；更快可用 @cf/cloudflare/clef-flash，第三方模型如 typesafe/jev-1.14.0 需单独付费" : "留空使用官方 multilingual；仅自建服务改名时才需要填写");
+      ? layaField(l, "local_model_path", "本地检查点目录", "可选择微调模型；留空使用官方多语言模型。所有会话共用此选择。")
+      : layaField(l, "remote_model", "判断模型名", mode === "jev" ? "留空使用 jev-latest；网关上的模型名可在此覆盖" : mode === "workers_ai" ? "留空使用 @cf/cloudflare/clef（吃每日免费神经元额度）；更快可用 @cf/cloudflare/clef-flash，第三方模型如 typesafe/jev-1.14.0 需单独付费" : mode === "gemini_decision" ? "留空使用 gemini-decision-1；支持原生文本与内联图片多模态判断" : "留空使用官方 multilingual；仅自建服务改名时才需要填写");
     const needsManualConn = mode !== "local" && mode !== "astrbot";
     return `<div class="model-subpane model-laya-pane">${context}
       <div class="model-card model-laya-main-card">
@@ -2737,7 +2759,7 @@ window.CompanionModelsPage = (() => {
             <span class="model-eb">可选能力 · 语义决策</span>
             <h3>Laya 决策模型</h3>
             <p class="model-laya-lead">在群聊回复前判断是否接话、等待或沉默；配置全局生效。</p>
-            <details class="model-laya-guide"><summary>了解工作原理与生效范围</summary><p>仅群聊候选进入 Laya 判断，私聊始终走 AstrBot 核心回复，另由回复页的私聊收尾判断在纯道别时安静。模型不输出时间、段数等数值；行动概率只用于下方可选的连续接话阈值，执行仍遵循宿主配置和权限。接入方式支持本地 Laya 包、远程 HTTP 服务、OpenAI 兼容网关与 Cloudflare Workers AI，四者共用同一份决策合同；Laya 与 TypeSafe 官方 Jev 都走 SystemOne。</p></details>
+            <details class="model-laya-guide"><summary>了解工作原理与生效范围</summary><p>仅群聊候选进入 Laya 判断，私聊始终走 AstrBot 核心回复，另由回复页的私聊收尾判断在纯道别时安静。模型不输出时间、段数等数值；行动概率只用于下方可选的连续接话阈值，执行仍遵循宿主配置和权限。接入方式支持本地 Laya 包、远程 HTTP 服务、OpenAI 兼容网关、Cloudflare Workers AI 与 Google Gemini Decision (gemini-decision-1)，共用同一份决策合同；Laya 与 TypeSafe 官方 Jev 都走 SystemOne。</p></details>
           </div>
           <div class="model-laya-head-actions">
             <label class="model-laya-master" data-enabled="${enabledNow ? "1" : "0"}" title="关闭时所有 Laya 判断调用将跳过">
@@ -2748,15 +2770,19 @@ window.CompanionModelsPage = (() => {
           </div>
         </div>
         <div class="model-kpis model-laya-kpis">${kpi(!l.data.enabled ? "未启用" : mode === "local" && l.data.local_runtime_state === "warming" ? "正在预热" : "已启用", "运行状态", l.data.enabled ? "g" : "a")}${kpi(esc(modeKpi), "接入模式", gpuUnavailable ? "r" : "")}${kpi(esc(activeModelKpi), activeModelLabel)}${kpi(esc(perfKpi.value), perfKpi.label, perfKpi.tone)}</div>
+        ${window.CompanionLayaControlCenter?.jumpBannerMarkup?.({
+          text: "此处管理 Laya 模型连接与测试；全站各模块 Laya / JEV 决策开关与一键预设已汇总至「决策 → Laya 控制中心」",
+          cta: "前往控制中心 ›",
+        }) || '<aside class="laya-hub-jump-banner" role="note"><span class="laya-hub-jump-copy"><span>此处管理 Laya 模型连接与测试；全站各模块 Laya / JEV 决策开关与一键预设已汇总至「决策 → Laya 控制中心」</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'}
         ${gpuUnavailable ? `<div class="model-alert"><b>本地 Laya 当前不可用：</b>当前 AstrBot Python 使用的是 CPU 版 PyTorch${torchText ? `（${esc(torchText)}）` : ""}。Laya 本地模式需要 CUDA；请安装与驱动匹配的 CUDA 版 PyTorch 后重启 AstrBot，或在上方把接入方式切到「远程 HTTP 服务」或「OpenAI 兼容网关」。
           <div class="model-editor-actions"><button type="button" class="button small" data-laya-copy="torch_install_command">复制 CUDA PyTorch 安装命令</button></div>
           ${l.data.torch_install_command ? `<code class="model-laya-cmd">${esc(layaSanitizeCommand(l.data.torch_install_command))}</code><small>命令默认使用 cu128；请按显卡驱动把 cu128 换成 cu126 等兼容版本。安装会替换当前 CPU 版 torch，但不会改动已安装的 laya。</small>` : ""}</div>` : ""}
         <section class="model-laya-section" aria-label="服务连接">
           <header class="model-laya-section-head">
             <div><h4>服务连接</h4><span>选择接入协议并填写端点、鉴权与判断模型</span></div>
-            ${mode === "remote" ? `<div class="model-laya-presets"><button type="button" class="button small" data-laya-preset="laya" ${disabled ? "disabled" : ""}>填入 Laya 官方</button><button type="button" class="button small" data-laya-preset="typesafe" ${disabled ? "disabled" : ""}>填入 TypeSafe Jev 官方</button></div>` : ""}
+            ${mode === "remote" ? `<div class="model-laya-presets"><button type="button" class="button small" data-laya-preset="laya" ${disabled ? "disabled" : ""}>填入 Laya 官方</button><button type="button" class="button small" data-laya-preset="typesafe" ${disabled ? "disabled" : ""}>填入 TypeSafe Jev 官方</button></div>` : mode === "gemini_decision" ? `<div class="model-laya-presets"><button type="button" class="button small" data-laya-preset="gemini_decision" ${disabled ? "disabled" : ""}>填入 Google Gemini 官方</button></div>` : ""}
           </header>
-          <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", astrbotSupported ? "推荐直接复用 AstrBot 判断提供商；也可选择本地 Python 包、远程 HTTP 服务（SystemOne）、OpenAI 兼容网关或 Workers AI" : "远程 HTTP 服务走 SystemOne；OpenAI 兼容网关仅用于只提供 /v1/chat/completions 的第三方中转，TypeSafe 官方 Jev 请选「远程 HTTP 服务」", modeOptions)}${astrbotField}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${needsManualConn ? layaField(l, "api_key", "API Key", l.data.api_key_set ? "已配置；留空保留现有密钥" : "按服务端要求填写；留空表示不鉴权", "password") : ""}${modelField}</div>
+          <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", astrbotSupported ? "推荐直接复用 AstrBot 判断提供商；也可选择本地 Python 包、远程 HTTP 服务（SystemOne）、OpenAI 兼容网关或 Workers AI" : "远程 HTTP 服务走 SystemOne；OpenAI 兼容网关仅用于只提供 /v1/chat/completions 的第三方中转，TypeSafe 官方 Jev 请选「远程 HTTP 服务」", modeOptions)}${astrbotField}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${needsManualConn ? layaField(l, "api_key", "API Key", l.data.api_key_set ? "已配置；留空保留现有密钥" : mode === "gemini_decision" ? "Google 官方自动走 x-goog-api-key，中转站自动走 Bearer" : "按服务端要求填写；留空表示不鉴权", "password") : ""}${modelField}</div>
           ${mode === "astrbot" && !astrbotProviders.length ? '<div class="model-alert">当前未检测到可用的 AstrBot 判断提供商。请先在 AstrBot 管理面板添加并启用模型提供商，然后点击上方「刷新」；或改用其他接入方式。</div>' : ""}
           ${layaProtocolAlert(l, mode)}
           ${mode === "remote" && fmt === "cloudflare" ? '<p class="model-note">Cloudflare Workers AI：服务地址填到 <code>/ai/run</code>；请求体会自动包成 <code>{"model": "...", "input": {"state": "...", "questions": {...}}}</code>，HTTP 200 的 <code>result</code> 会自动拆开。模型名按 Workers AI 的模型标识填写。</p>' : ""}

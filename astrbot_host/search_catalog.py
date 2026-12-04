@@ -17,6 +17,7 @@ from typing import Any
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 CONF_SCHEMA_PATH = PLUGIN_ROOT / "_conf_schema.json"
 NATIVE_EXTENSIONS_ROOT = PLUGIN_ROOT / "astrbot_host" / "native_extensions"
+SKILLS_ROOT = PLUGIN_ROOT / "skills"
 
 NATIVE_EXTENSION_META: dict[str, dict[str, str]] = {
     "game": {
@@ -70,7 +71,7 @@ CANONICAL_MODEL_TASKS: tuple[dict[str, Any], ...] = (
     {"kind": "role.reading.consume", "group": "生活与成长", "label": "阅读理解",
      "description": "阅读实际提供的原文", "aliases": ["读书模型", "书架阅读"]},
     {"kind": "role.growth.progress", "group": "生活与成长", "label": "成长进展",
-     "description": "根据已完成确认提出进展", "aliases": ["技能成长模型"]},
+     "description": "根据已完成确认提出进展", "aliases": ["技能成长模型", "技能", "skill", "skills"]},
     {"kind": "role.journal.diary", "group": "私人书写", "label": "日记",
      "description": "保存私人书写", "aliases": ["写日记模型"]},
     {"kind": "role.journal.dream", "group": "私人书写", "label": "梦境",
@@ -89,6 +90,9 @@ CANONICAL_MODEL_TASKS: tuple[dict[str, Any], ...] = (
      "description": "从近期执行记录提炼调整", "aliases": ["自我复盘模型", "每日反思"]},
     {"kind": "content.authoring.draft", "group": "内容工作", "label": "内容起草",
      "description": "根据用户要求与已有素材创作或续写作品", "aliases": ["创作起草", "写小说模型"]},
+    {"kind": "image.prompt_authoring", "group": "内容工作", "label": "文生图文案与提示词润色",
+     "description": "将场景意图润色为文生图提示词与画面文案，与地图伴侣共用可回退模型槽位",
+     "aliases": ["生图提示词模型", "文生图润色", "提示词润色", "地图生图提示词", "image.prompt_authoring"]},
 )
 
 _CANONICAL_TASK_BY_KIND = {item["kind"]: item for item in CANONICAL_MODEL_TASKS}
@@ -349,6 +353,56 @@ def performance_tuning_catalog() -> list[dict[str, Any]]:
     return entries
 
 
+def _parse_skill_frontmatter(path: Path) -> tuple[str, str]:
+    """Read safe YAML name/description from a built-in SKILL.md without external deps."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return "", ""
+    lines = raw.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return "", ""
+    name, desc = "", ""
+    for line in lines[1:40]:
+        if line.strip() == "---":
+            break
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        k = key.strip().lower()
+        v = val.strip().strip('"').strip("'")
+        if k == "name" and not name:
+            name = v
+        elif k == "description" and not desc:
+            desc = v
+    return name, desc
+
+
+def builtin_skills_catalog() -> list[dict[str, Any]]:
+    """Discover built-in Agent Skills under ``skills/*/SKILL.md`` using relative paths only."""
+    if not SKILLS_ROOT.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for skill_file in sorted(SKILLS_ROOT.glob("*/SKILL.md")):
+        if not skill_file.is_file():
+            continue
+        folder = skill_file.parent.name
+        name, description = _parse_skill_frontmatter(skill_file)
+        skill_id = name or folder
+        rel_path = f"skills/{folder}/SKILL.md"
+        items.append({
+            "id": skill_id,
+            "label": f"内置部署技能（{skill_id} / Agent Skill）",
+            "description": description or "插件内置 Agent Skill 部署与配置指南。",
+            "relative_path": rel_path,
+            "aliases": [
+                "skill", "skills", "技能", "内置技能", "agent skill",
+                "部署技能", "部署指南", "SKILL.md", skill_id, folder,
+            ],
+        })
+    return items
+
+
 def build_search_catalog(controller: Any = None) -> dict[str, Any]:
     """Build full searchable metadata payload without exposing secrets."""
     config = getattr(controller, "config", None) if controller is not None else None
@@ -365,4 +419,5 @@ def build_search_catalog(controller: Any = None) -> dict[str, Any]:
         "plugin_config": plugin_items,
         "native_extensions": extensions,
         "performance_tuning": performance_tuning_catalog(),
+        "builtin_skills": builtin_skills_catalog(),
     }

@@ -300,6 +300,7 @@ function navigationDestination(next,tab='',subtab=''){
     tab=manageTabs.some(item=>item[0]===tab)?tab:'host';
     subtab=tab==='learning'?(['overview','strategy','review','chain','expression','behavior','semantic','reflection'].includes(subtab)?subtab:'overview')
       :tab==='models'?(MODEL_TABS.includes(subtab)?subtab:'fn')
+      :tab==='decision'?(['overview','laya','response','tempo','safety','guard','group'].includes(subtab)?subtab:'')
       :tab==='expression'?(['text','segment','style','cleanup','voice','components','checks','timing','platform','reaction','group'].includes(subtab)?subtab:'')
       :tab==='maintenance'?(['diagnostics','delivery','reply-diagnostics','cache','efficiency','recent','prompts','system-prompts','logs','patrol'].includes(subtab)?subtab:'')
         :tab==='data'?(['storage','tuning','backup','migration','port','layers'].includes(subtab)?subtab:'storage')
@@ -386,6 +387,9 @@ function navigate(next,tab,subtab='',{replace=false,scroll=true}={}){
   const inPlaceModelsTab=navigationInitialized&&!shell?.furniture&&route==='manage'&&manageTab==='models'&&shell?.section==='models'
     &&destination.next==='manage'&&destination.tab==='models'
     &&typeof window.CompanionModelsPage?.selectTab==='function'&&Boolean(document.querySelector?.('#modelWorkspace'));
+  const inPlaceDecisionView=navigationInitialized&&!shell?.furniture&&route==='manage'&&manageTab==='decision'&&shell?.section==='decision'
+    &&destination.next==='manage'&&destination.tab==='decision'&&Boolean(destination.subtab)
+    &&typeof window.CompanionDecisionPage?.setView==='function'&&Boolean(document.querySelector?.('#decisionWorkspace'));
   const commit=()=>{
     closeDetail();route=destination.next;
     if(route==='life'){
@@ -415,22 +419,25 @@ function navigate(next,tab,subtab='',{replace=false,scroll=true}={}){
     if(inPlaceModelsTab){
       window.CompanionModelsPage.selectTab(modelsPane,{notify:false});
       navigationInitialized=true;
+    }else if(inPlaceDecisionView){
+      window.CompanionDecisionPage.setView(destination.subtab);
+      navigationInitialized=true;
     }else if(!same){render();navigationInitialized=true;}
     /* 二级状态（感知分段、状态页图块）不在渲染函数里，渲染完再切一次，
        这样从地址栏进来也能落到同一屏。 */
-    if(!same&&destination.next==='manage'&&destination.tab==='perception'&&destination.subtab)
+    if(!same&&!inPlaceDecisionView&&destination.next==='manage'&&destination.tab==='perception'&&destination.subtab)
       requestAnimationFrame(()=>activatePerceptionTab('config-'+destination.subtab,{scroll:false}));
-    if(!same&&destination.next==='manage'&&destination.tab==='understanding'&&destination.subtab)
+    if(!same&&!inPlaceDecisionView&&destination.next==='manage'&&destination.tab==='understanding'&&destination.subtab)
       requestAnimationFrame(()=>window.CompanionUnderstandingPage?.select?.(destination.subtab));
-    if(!same&&destination.next==='manage'&&destination.tab==='decision'&&destination.subtab)
+    if(!same&&!inPlaceDecisionView&&destination.next==='manage'&&destination.tab==='decision'&&destination.subtab)
       requestAnimationFrame(()=>window.CompanionDecisionPage?.setView?.(destination.subtab));
-    if(!same&&destination.next==='manage'&&destination.tab==='contact'&&destination.subtab)
+    if(!same&&!inPlaceDecisionView&&destination.next==='manage'&&destination.tab==='contact'&&destination.subtab)
       requestAnimationFrame(()=>document.querySelector(`#contactWorkspace [data-view="${destination.subtab}"]`)?.click());
-    if(!same&&destination.next==='life'&&destination.tab==='state'&&destination.subtab)
+    if(!same&&!inPlaceDecisionView&&destination.next==='life'&&destination.tab==='state'&&destination.subtab)
       requestAnimationFrame(()=>window.CompanionStatePage?.openFeature?.(destination.subtab));
-    if(scroll&&!same&&!inPlaceModelsTab)window.scrollTo({top:0,behavior:'instant'});
+    if(scroll&&!same&&!inPlaceModelsTab&&!inPlaceDecisionView)window.scrollTo({top:0,behavior:'instant'});
   };
-  if(same||inPlaceModelsTab){commit();return true;}
+  if(same||inPlaceModelsTab||inPlaceDecisionView){commit();return true;}
   return afterPageLeave(ticket,commit);
 }
 /* Cross-page modules and workspace iframes use this public entry point. */
@@ -6692,9 +6699,9 @@ const searchIndex=[
   ['事实治理','已保存事实的更正、钉选、撤回与遗忘治理','shield-check','manage','memory',{subtab:'records',memoryArea:'facts',aliases:['事实更正','钉选事实','遗忘事实','撤回事实']}],
   ['整理策略','事实反思、对话情节与习惯学习设置','sliders-horizontal','manage','memory',{subtab:'settings',aliases:['记忆设置','反思设置','习惯学习']}],
   ['学习与反思','成长进展、表达学习、行为学习与每日复盘','graduation-cap','manage','learning',{subtab:'overview',aliases:['复盘','成长','表达学习','行为学习','学习总览']}],
-  ['角色学习策略','技能成长与表达学习的角色级策略','sliders-horizontal','manage','learning',{subtab:'strategy',aliases:['角色策略','技能策略','自定义技能域','表达学习策略']}],
+  ['角色学习策略','技能成长与表达学习的角色级策略','sliders-horizontal','manage','learning',{subtab:'strategy',aliases:['角色策略','技能策略','自定义技能域','表达学习策略','skill','skills','技能']}],
   ['审阅中心','集中审阅待确认的成长、表达与记忆提案','clipboard-check','manage','learning',{subtab:'review',aliases:['学习审阅','待审阅','审阅','审核中心']}],
-  ['成长链路','查看与推进角色的成长记录与技能阶段','git-branch','manage','learning',{subtab:'chain',aliases:['成长记录','技能成长','成长进展']}],
+  ['成长链路','查看与推进角色的成长记录与技能阶段','git-branch','manage','learning',{subtab:'chain',aliases:['成长记录','技能成长','成长进展','skill','skills','技能']}],
   ['表达学习','管理表达规则库与观察素材样本','sparkles','manage','learning',{subtab:'expression',aliases:['表达规则库','观察素材','表达样本','说话习惯']}],
   ['行为模仿','群聊行为模仿策略与习得互动习惯','users','manage','learning',{subtab:'behavior',aliases:['行为学习','群聊习惯','模仿策略']}],
   ['语义目录','全局语义模型策略与观察素材分类','library','manage','learning',{subtab:'semantic',aliases:['全局语义策略','语义素材']}],
@@ -6705,6 +6712,7 @@ const searchIndex=[
   ['现实触及','屏幕读取、手机摄像头授权与米家家居','radio','manage','perception',{perceptionTab:'config-screen',aliases:['屏幕','摄像头','米家','设备授权']}],
   ['理解','图片、视频、文件、网页与合并转发理解','brain-circuit','manage','understanding',{understandingTab:'overview',aliases:['图片理解','视频理解','文件理解','网页理解','合并转发']}],
   ['决策','本轮唤醒、回复节奏、安全防护与群聊参与判断','brain','manage','decision',{decisionView:'overview',aliases:['群聊参与','唤醒','插话','安全防护']}],
+  ['Laya 决策控制中心','统一管理全部 Laya / JEV 模块开关、一键预设与内置联动门控','cpu','manage','decision',{subtab:'laya',decisionView:'laya',aliases:['Laya 控制中心','决策控制中心','控制中心','决策中心','统一配置','Laya 统一配置','Laya','JEV','laya','jev']}],
   ['行动','QQ 空间能力开关、频控与主题策略、发说说与拓展行动能力','play','manage','action',{aliases:['QQ 空间','说说','好友动态','空间','空间能力开关','频控与主题策略']}],
   ['主动联系','主动契机、强度档位、联系节律盘、晨间唤醒与开口闸门','heart-handshake','manage','contact',{contactView:'dial',aliases:['节律盘','免打扰','晨间唤醒','契机','开口闸门','强度档位','主动联系强度','联系节奏']}],
   ['主动检视','查看主动联系素材池、外部素材、历史主动记录与触发诊断','sparkles','manage','contact',{contactView:'materials',aliases:['素材与主动检视','外部素材','主动记录','主动素材池','内部记录']}],
@@ -6719,7 +6727,7 @@ const searchIndex=[
   ['联网搜索模型','DeepSeek 与外置联网搜索服务配置','globe','manage','models',{subtab:'search',aliases:['联网搜索','搜索服务','DeepSeek 搜索','网页搜索']}],
   ['计价与汇率','模型单价配置、币种显示与实时汇率','coins','manage','models',{subtab:'pricing',aliases:['模型单价','单价','汇率','费用','价格','成本']}],
   ['额度看板','多站点余额监控、订阅余量与滚动窗口、指定主站、双单位切换与陪伴余额感知联动','wallet-cards','manage','models',{subtab:'quota',aliases:['多站点余额','中转站余额','NewAPI 额度','神人站','余额看板','指定主站','主站','主站点','切换主站','账户余额','订阅余量','订阅窗口','滚动窗口','5小时窗口','quota']}],
-  ['Laya 决策模型','Laya 决策接口、连接测试与运行日志','cpu','manage','models',{subtab:'laya',aliases:['Laya','外置决策']}],
+  ['Laya 决策模型','Laya / Gemini Decision 决策接口、连接测试与运行日志','cpu','manage','models',{subtab:'laya',aliases:['Laya','外置决策','Gemini Decision','gemini-decision-1','gemini_decision']}],
   ['治理与维护','Token 费用统计、运行诊断、投递排障与缓存状态','settings-2','manage','maintenance',{aliases:['运行诊断','运行状态','排障','Token 统计','费用统计']}],
   ['任务提示词','查看与自定义各后台模型任务的运行提示词模板','file-code-2','manage','maintenance',{subtab:'prompts',aliases:['提示词模板','任务提示','模型提示词']}],
   ['系统提示词','编辑角色级系统提示词并按场景预览上下文与预算','scroll-text','manage','maintenance',{subtab:'system-prompts',aliases:['提示词预览','场景预览','核心回复策略','reply_policy','proactive_judge','上下文预算','系统提示']}],
@@ -6731,7 +6739,8 @@ const searchIndex=[
   ['旧版资料迁入','从旧版数据目录迁入角色与历史资料','folder-input','manage','data',{subtab:'migration',aliases:['迁移','旧版数据']}],
   ['配置导入导出','导出脱敏配置快照或从文件导入','arrow-up-down','manage','data',{subtab:'port',aliases:['导出配置','导入配置']}],
   ['账号与会话','陪伴通用模型（全局默认）、Bot 账号、角色映射与跨平台共享窗口绑定','power','manage','host',{aliases:['Bot 账号','角色映射','会话','私聊目标','陪伴通用模型','共享启动模型','插件启动模型','全局默认模型','跨平台','跨平台共用','共享角色','微信']}],
-  ['开始使用','首次连接、陪伴通用模型、选择对象与快速配置','rocket','manage','setup',{aliases:['首次连接','引导','新手配置','陪伴通用模型','快速配置']}],
+  ['开始使用','首次连接、陪伴通用模型、选择对象、内置部署技能与快速配置','rocket','manage','setup',{aliases:['首次连接','引导','新手配置','陪伴通用模型','快速配置','部署指南']}],
+  ['内置部署技能','插件内置中文 Agent Skill（companion-deployment），覆盖安装升级、绑定与排障','book-open-text','manage','setup',{aliases:['skill','skills','技能','内置技能','agent skill','companion-deployment','部署技能','SKILL.md']}],
   ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone',{aliases:['ADB','手机操作','安卓']}],
   ['手机端连接','陪伴终端配对、网关与上报','link-2','manage','mobile',{aliases:['陪伴终端','配对','网关','手机上报']}],
   ['外观与设置','主题、密度、圆角、字号与动效','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式']}],
@@ -7221,6 +7230,7 @@ const tokenTaskSettings={
   'role.expression.review':{next:'manage',tab:'learning',subtab:'expression'},
   'role.expression.contact_review':{next:'manage',tab:'learning',subtab:'expression'},
   'content.authoring.draft':{next:'manage',tab:'output',outputTab:'creation',workbench:{root:'#contentAuthoringWorkspace',section:'availability',field:'enabled'}},
+  'image.prompt_authoring':{next:'manage',tab:'output',outputTab:'visual',anchor:'#imageControlWorkspace'},
   'conversation.context_image_caption':{next:'manage',tab:'understanding',understandingTab:'image',anchor:'#contextImageWorkspace'},
   'conversation.image_narration':{next:'manage',tab:'understanding',understandingTab:'image',anchor:'#contextImageWorkspace'},
   'conversation.video_narration':{next:'manage',tab:'understanding',understandingTab:'video',anchor:'#contextImageWorkspace'},
@@ -7983,6 +7993,7 @@ document.addEventListener('click',event=>{
       el.dataset.manageSubtab,el.dataset.setupReplySection);
     else navigate(el.dataset.go,el.dataset.lifeTarget||el.dataset.manage,el.dataset.manageSubtab);
     if(el.dataset.outputTarget)activateOutputTab(el.dataset.outputTarget,{focus:true,scroll:true});
+    if(el.dataset.decisionView)requestAnimationFrame(()=>window.CompanionDecisionPage?.setView?.(el.dataset.decisionView));
     if(el.dataset.contactView)requestAnimationFrame(()=>document.querySelector(`#contactWorkspace [data-view="${el.dataset.contactView}"]`)?.click());
     if(modelTabs.includes(el.dataset.modelTabTarget))requestAnimationFrame(()=>document.querySelector(`#modelWorkspace [data-model-tab="${el.dataset.modelTabTarget}"]`)?.click());
     if(el.dataset.understandingTabTarget)requestAnimationFrame(()=>window.CompanionUnderstandingPage?.select?.(el.dataset.understandingTabTarget,{focus:true}));

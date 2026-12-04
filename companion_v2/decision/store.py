@@ -28,7 +28,10 @@ MODE_MODELS = {"local": "multilingual", "remote": "multilingual", "jev": "jev-la
                # billed separately and need an override here.
                "workers_ai": "@cf/cloudflare/clef",
                # AstrBot 4.29.4+ native Decision Provider (model managed by AstrBot).
-               "astrbot": ""}
+               "astrbot": "",
+               # Google Gemini Decision API (/v1beta/decisions), supporting text
+               # and optional inline multimodal image inputs with zero output tokens.
+               "gemini_decision": "gemini-decision-1"}
 
 # The settings layer and the HTTP client give the same correction for an
 # address that belongs to another protocol, so operators see one instruction
@@ -39,6 +42,8 @@ CHAT_COMPLETIONS_ENDPOINT_REQUIRED = ("OpenAI 兼容网关使用 /v1/chat/comple
                                       "TypeSafe 官方 Jev 请把接入方式改为「远程 HTTP 服务」")
 WORKERS_AI_ENDPOINT_REQUIRED = ("Workers AI 地址不需要 /v1 后缀；请填 "
                                 "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run")
+GEMINI_DECISION_ENDPOINT_REQUIRED = ("Google Gemini Decision 使用 /v1beta/decisions 协议；"
+                                     "请填 https://generativelanguage.googleapis.com/v1beta/decisions 或兼容中转根地址")
 PROXY_INVALID = "代理地址必须是 http:// 或 https:// 地址，例如 http://127.0.0.1:7890"
 
 
@@ -281,6 +286,9 @@ class LayaSettingsStore:
                     raise LayaSettingsError("laya_config_invalid", CHAT_COMPLETIONS_ENDPOINT_REQUIRED)
                 if values["mode"] == "workers_ai" and ("/v1/" in path or path.endswith("/v1")):
                     raise LayaSettingsError("laya_config_invalid", WORKERS_AI_ENDPOINT_REQUIRED)
+                if values["mode"] == "gemini_decision" and (
+                        path.endswith("/v1/systemone") or path.endswith("/v1/chat/completions")):
+                    raise LayaSettingsError("laya_config_invalid", GEMINI_DECISION_ENDPOINT_REQUIRED)
         if type(values["timeout_seconds"]) is not int or isinstance(values["timeout_seconds"], bool) or not 1 <= values["timeout_seconds"] <= 120:
             raise LayaSettingsError("laya_config_invalid", "timeout_seconds 超出范围")
         threshold = values["followup_confidence_threshold"]

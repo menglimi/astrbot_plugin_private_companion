@@ -46,7 +46,7 @@
 .output-provider-line>.output-status-chip{margin-left:auto}
 .output-provider-dot{width:8px;height:8px;flex:none;border-radius:50%;background:var(--t-text-faint)}
 .output-provider-dot.is-ready{background:var(--t-ok)}
-.output-status-chip{display:inline-flex;align-items:center;padding:2px calc(var(--sp-1) * 1.75);border-radius:var(--r-pill);background:var(--t-surface-sunken);color:var(--t-text-soft);font-size:var(--fs-micro);font-weight:500;line-height:1.5}
+.output-status-chip{display:inline-flex;align-items:center;padding:2px calc(var(--sp-1) * 1.75);border-radius:var(--r-md);background:var(--t-surface-sunken);color:var(--t-text-soft);font-size:var(--fs-micro);font-weight:500;line-height:1.5}
 .output-status-chip.is-ready{background:var(--t-ok-quiet);color:var(--t-ok-ink)}
 /* Flat single-layer workbench cards inside output page: eliminate box-in-box nesting & orphan headers. */
 .output-page .config-editors,.output-page .config-editors>.wb,.output-page .config-editors>[data-config-host]{min-width:0}

@@ -703,6 +703,7 @@ class CompanionApplication:
             raise ValueError("Laya decision resolver must be callable or None")
         self.laya_decision_resolver = resolver
         self.messages.laya_decision_resolver = resolver
+        self.proactive.laya_decision_resolver = resolver
 
     async def start(self, *, expected_task_generation, expected_model_generation):
         async with self._closing:

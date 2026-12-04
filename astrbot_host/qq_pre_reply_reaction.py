@@ -38,6 +38,17 @@ CORE_REPLY_CONTEXT_EXTRA_DEFAULT = "_companion_v2_core_reply_context"
 CONFIG_KEY = "qq_pre_reply_reaction"
 
 # 212=🤔 思考/处理中，324=👌 收到/等待，32=✅，351=👍，319=🎉，0=😲，14=🙂
+MOOD_EMOJI_MAP: dict[str, int | None] = {
+    "thinking": 212,
+    "ok": 324,
+    "thumbs_up": 351,
+    "celebrate": 319,
+    "surprised": 0,
+    "smile": 14,
+    "skip": None,
+}
+_PICKER_TIMEOUT_SECONDS = 0.8
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": False,
     "emoji_id": 212,
@@ -48,6 +59,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "scope": "all",
     "clear_after_reply": True,
     "timeout_seconds": 180,
+    # auto_jev: 当 Laya 启用且可用时按语气动态挑选表情或跳过，不可用时无缝回落 emoji_id；
+    # static: 始终使用固定配置的 emoji_id。
+    "picker_mode": "auto_jev",
 }
 
 # 等待 action 完成的最长时间。适配器自身的 api_timeout_sec=180，若不设上限，
@@ -79,6 +93,8 @@ def read_settings(config: Any) -> dict[str, Any]:
     settings["clear_after_reply"] = bool(settings["clear_after_reply"])
     settings["emoji_type"] = str(settings["emoji_type"] or "").strip()
     settings["scope"] = "all" if str(settings["scope"]).strip() == "all" else "companion"
+    raw_picker = str(settings.get("picker_mode") or "auto_jev").strip().lower()
+    settings["picker_mode"] = "static" if raw_picker in {"static", "fixed"} else "auto_jev"
     try:
         timeout = float(settings["timeout_seconds"])
     except (TypeError, ValueError):
@@ -147,16 +163,94 @@ def _inbound_message_id(event: Any) -> int | None:
     return None
 
 
-def _params(message_id: int, settings: Mapping[str, Any], *, value: bool) -> dict[str, Any]:
+def _params(
+    message_id: int,
+    settings: Mapping[str, Any],
+    *,
+    value: bool,
+    emoji_id: int | None = None,
+) -> dict[str, Any]:
     params: dict[str, Any] = {
         "message_id": message_id,
-        "emoji_id": settings["emoji_id"],
+        "emoji_id": settings["emoji_id"] if emoji_id is None else int(emoji_id),
         "set": value,
     }
     # 官方最小参数只有上面三个；emoji_type 与本机 parser 插件的既有调用保持一致。
     if settings.get("emoji_type"):
         params["emoji_type"] = settings["emoji_type"]
     return params
+
+
+def _event_user_text(event: Any) -> str:
+    text = getattr(event, "message_str", None)
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    msg_obj = getattr(event, "message_obj", None)
+    text = getattr(msg_obj, "message_str", None)
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    return ""
+
+
+async def pick_pre_reply_emoji(
+    event: Any,
+    settings: Mapping[str, Any],
+    *,
+    laya_service: Any = None,
+    timeout_seconds: float = _PICKER_TIMEOUT_SECONDS,
+) -> tuple[int | None, str]:
+    """Choose a mood-appropriate QQ reaction emoji (or skip) via optional Laya service.
+
+    Silently falls back to the configured ``settings["emoji_id"]`` whenever Laya
+    is disabled, unavailable, times out, or returns an invalid answer.
+    """
+    default_emoji = int(settings["emoji_id"])
+    if settings.get("picker_mode") != "auto_jev" or laya_service is None:
+        return default_emoji, "static"
+    classify_fn = getattr(laya_service, "classify_questions", None)
+    if not callable(classify_fn):
+        return default_emoji, "static"
+    user_text = _event_user_text(event)
+    if not user_text:
+        return default_emoji, "static_empty"
+    try:
+        from companion_v2.decision.prompt import (
+            QQ_REACTION_CHOICES,
+            qq_pre_reply_reaction_question,
+            render_qq_pre_reply_reaction_state,
+        )
+    except Exception:
+        return default_emoji, "fallback"
+    scope_kind = "group" if getattr(getattr(event, "message_obj", None), "group_id", None) else "private"
+    try:
+        state = render_qq_pre_reply_reaction_state(user_text, scope_kind=scope_kind)
+        questions = qq_pre_reply_reaction_question()
+        result = await asyncio.wait_for(
+            classify_fn(
+                state,
+                questions,
+                logical_source="qq_pre_reply_reaction",
+                timeout_seconds=timeout_seconds,
+            ),
+            timeout=max(0.2, float(timeout_seconds) + 0.15),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug("[CompanionV2] QQ 预回应表情 Laya 选择降级 error_type=%s", type(error).__name__)
+        return default_emoji, "fallback"
+    if not isinstance(result, Mapping) or result.get("status") != "ok":
+        return default_emoji, "fallback"
+    answer = (result.get("answers") or {}).get("qq_reaction_emoji")
+    choice = answer.get("choice") if isinstance(answer, Mapping) else None
+    if not isinstance(choice, str) or choice not in QQ_REACTION_CHOICES:
+        return default_emoji, "fallback"
+    if choice == "skip":
+        return None, "laya:skip"
+    mapped = MOOD_EMOJI_MAP.get(choice)
+    if mapped is None:
+        return default_emoji, "fallback"
+    return mapped, f"laya:{choice}"
 
 
 async def _send_action(bot: Any, params: Mapping[str, Any]) -> bool:
@@ -171,16 +265,41 @@ async def _send_action(bot: Any, params: Mapping[str, Any]) -> bool:
         return False
 
 
+async def _pick_and_send_reaction(
+    bot: Any,
+    event: Any,
+    entry: dict[str, Any],
+    *,
+    laya_service: Any,
+) -> bool:
+    settings = entry["settings"]
+    emoji_id, source = await pick_pre_reply_emoji(event, settings, laya_service=laya_service)
+    entry["picker_source"] = source
+    if emoji_id is None:
+        entry["applied_emoji_id"] = None
+        logger.info("[CompanionV2] QQ 表情预回应按语义跳过 event_message_id=%s source=%s",
+                    entry["message_id"], source)
+        return False
+    entry["applied_emoji_id"] = emoji_id
+    params = _params(entry["message_id"], settings, value=True, emoji_id=emoji_id)
+    ok = await _send_action(bot, params)
+    if ok:
+        logger.info("[CompanionV2] QQ 表情预回应已贴 event_message_id=%s emoji_id=%s source=%s",
+                    entry["message_id"], emoji_id, source)
+    return ok
+
+
 async def apply_pre_reply_reaction(
     event: Any,
     *,
     config: Any,
     core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
+    laya_service: Any = None,
 ) -> bool:
-    """命中回复时贴「处理中」表情。返回是否安排了贴表情动作。
+    """命中回复时贴「处理中」或语气匹配表情。返回是否安排了贴表情动作。
 
-    真正的 OneBot 调用放在后台 task 里，避免在 LLM 请求前多一次网络往返。
-    收尾时 ``clear_pre_reply_reaction`` 会等这个 task，保证不会「先撤后贴」。
+    真正的 OneBot 调用（以及可选的 Laya 选表情）放在后台 task 里，避免在 LLM 请求前
+    增加额外往返。收尾时 ``clear_pre_reply_reaction`` 会等这个 task，保证不会「先撤后贴」。
     """
     try:
         settings = read_settings(config)
@@ -196,22 +315,29 @@ async def apply_pre_reply_reaction(
         message_id = _inbound_message_id(event)
         if message_id is None:
             return False
-        params = _params(message_id, settings, value=True)
         entry: dict[str, Any] = {
             "bot": bot,
             "message_id": message_id,
             "settings": settings,
+            "applied_emoji_id": settings["emoji_id"],
+            "picker_source": "static",
             "apply_task": None,
             "timeout_task": None,
         }
         event.set_extra(STATE_EXTRA, entry)
         loop = asyncio.get_running_loop()
-        entry["apply_task"] = loop.create_task(_send_action(bot, params))
+        use_picker = settings["picker_mode"] == "auto_jev" and laya_service is not None
+        if use_picker:
+            entry["apply_task"] = loop.create_task(
+                _pick_and_send_reaction(bot, event, entry, laya_service=laya_service))
+        else:
+            params = _params(message_id, settings, value=True)
+            entry["apply_task"] = loop.create_task(_send_action(bot, params))
+            logger.info("[CompanionV2] QQ 表情预回应已贴 event_message_id=%s emoji_id=%s",
+                        message_id, settings["emoji_id"])
         entry["timeout_task"] = loop.create_task(
             _timeout_clear(event, settings["timeout_seconds"]))
         _PENDING[id(event)] = event
-        logger.info("[CompanionV2] QQ 表情预回应已贴 event_message_id=%s emoji_id=%s",
-                    message_id, settings["emoji_id"])
         return True
     except Exception as error:
         logger.warning("[CompanionV2] QQ 表情预回应跳过，不影响回复 error_type=%s",
@@ -257,9 +383,10 @@ async def clear_pre_reply_reaction(event: Any, *, reason: str = "reply_sent") ->
             timeout_task.cancel()
 
         settings = entry["settings"]
-        if not applied or not settings["clear_after_reply"]:
+        applied_emoji = entry.get("applied_emoji_id", settings["emoji_id"])
+        if not applied or not settings["clear_after_reply"] or applied_emoji is None:
             return False
-        params = _params(entry["message_id"], settings, value=False)
+        params = _params(entry["message_id"], settings, value=False, emoji_id=applied_emoji)
         ok = await _send_action(entry["bot"], params)
         if ok:
             logger.info("[CompanionV2] QQ 表情预回应已撤销 event_message_id=%s reason=%s",

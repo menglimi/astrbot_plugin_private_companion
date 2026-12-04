@@ -68,6 +68,11 @@ from companion_v2.conversation.media.review import (
     review_settings,
 )
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+from companion_v2.decision.prompt import (
+    IMAGE_REVIEW_RUBRIC_CHOICES,
+    image_review_rubric_question,
+    render_image_review_rubric_state,
+)
 from companion_v2.execution.models import TaskContext, digest
 from companion_v2.foundation.refs import ScopeKind
 
@@ -851,6 +856,106 @@ def _resolve_selected_providers(
     return selected, None
 
 
+_IMAGE_REVIEW_RUBRIC_TO_LABEL = {
+    "pass": "safe",
+    "reject_nsfw": "adult_nsfw",
+    "reject_artifact": "disallowed",
+    "reject_mismatch": "disallowed",
+}
+
+
+def _resolve_multimodal_decision_service(application: Any, core: dict, context: TaskContext) -> Any | None:
+    """Resolve an enabled multimodal decision service (e.g. gemini_decision) when available."""
+    injected = core.get("_group_image_review_decision_service")
+    service = injected
+    if service is None and application is not None:
+        resolver = getattr(application, "laya_decision_resolver", None)
+        if callable(resolver):
+            try:
+                service = resolver(context)
+            except Exception:
+                service = None
+    if service is None:
+        return None
+    checker = getattr(service, "supports_multimodal_images", None)
+    try:
+        supported = checker() if callable(checker) else bool(checker)
+    except Exception:
+        supported = False
+    return service if supported else None
+
+
+async def evaluate_multimodal_image_decision(
+    decision_service: Any,
+    *,
+    image_bytes: bytes,
+    mime: str,
+    settings: Mapping[str, Any],
+    prompt_hint: str = "",
+    timeout_seconds: float = 4.0,
+) -> dict[str, Any] | None:
+    """Run a zero-output-token native-image rubric decision via gemini-decision-1.
+
+    Returns ``{"provider_id", "verdict", "label", "confidence"}`` when confident,
+    or ``None`` to fall back silently to the configured VLM review pipeline.
+    """
+    classify_fn = getattr(decision_service, "classify_questions", None)
+    if not callable(classify_fn):
+        return None
+    sensitivity = str(settings.get("group_nsfw_image_review_sensitivity") or "balanced")
+    custom_prompt = str(settings.get("group_nsfw_image_review_custom_prompt") or "")
+    threshold = float(settings.get("group_nsfw_image_review_min_confidence", 0.7))
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    state = render_image_review_rubric_state(
+        sensitivity=sensitivity,
+        prompt_hint=prompt_hint,
+        custom_prompt=custom_prompt,
+    )
+    questions = image_review_rubric_question(sensitivity=sensitivity, custom_prompt=custom_prompt)
+    try:
+        result = await asyncio.wait_for(
+            classify_fn(
+                state,
+                questions,
+                logical_source="image_review_gate",
+                timeout_seconds=timeout_seconds,
+                images=[{"mime_type": mime, "data": b64}],
+            ),
+            timeout=max(0.5, float(timeout_seconds) + 0.3),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug(
+            "[CompanionV2][image_review_gate] 多模态判断预审降级至 VLM error_type=%s",
+            type(error).__name__,
+        )
+        return None
+    if not isinstance(result, Mapping) or result.get("status") != "ok":
+        return None
+    answer = (result.get("answers") or {}).get("image_review_verdict")
+    if not isinstance(answer, Mapping):
+        return None
+    verdict = str(answer.get("choice") or "").strip()
+    if verdict not in IMAGE_REVIEW_RUBRIC_CHOICES:
+        return None
+    raw_conf = answer.get("answer_confidence")
+    if type(raw_conf) not in (int, float) or isinstance(raw_conf, bool) or not math.isfinite(raw_conf):
+        return None
+    conf = float(raw_conf)
+    if conf < threshold:
+        return None
+    model_name = str(result.get("model") or "gemini-decision-1").strip()
+    mode_name = str(result.get("mode") or "gemini_decision").strip()
+    return {
+        "provider_id": f"{mode_name}:{model_name}",
+        "verdict": verdict,
+        "label": _IMAGE_REVIEW_RUBRIC_TO_LABEL[verdict],
+        "confidence": conf,
+        "used_decision_api": True,
+    }
+
+
 async def _invoke_vision_classifier(
     provider_id: str,
     provider: Any,
@@ -986,34 +1091,60 @@ async def review_image_bytes_for_group_gate(
         except Exception as error:
             reason = f"审核调用异常（{type(error).__name__}），已按安全策略拦截"
     else:
-        selected, resolve_error = _resolve_selected_providers(
-            application, core, sender_context, context, primary_id, secondary_id, mode
+        multimodal_service = _resolve_multimodal_decision_service(application, core, context)
+        decision_hit = None
+        if multimodal_service is not None:
+            prompt_hint = str(core.get("_group_image_review_prompt_hint") or "")
+            decision_hit = await evaluate_multimodal_image_decision(
+                multimodal_service,
+                image_bytes=scaled_bytes,
+                mime=mime,
+                settings=settings,
+                prompt_hint=prompt_hint,
+                timeout_seconds=min(timeout_seconds, 5.0),
+            )
+            if decision_hit is not None:
+                answers.append({
+                    "provider_id": decision_hit["provider_id"],
+                    "label": decision_hit["label"],
+                    "confidence": decision_hit["confidence"],
+                })
+                providers_used.append(decision_hit["provider_id"])
+
+        need_vlm = (
+            decision_hit is None
+            or (mode == "dual" and decision_hit["label"] == "safe")
         )
-        if resolve_error or not selected:
-            reason = resolve_error or "未找到可用的图片审核视觉模型"
-        else:
-            try:
-                for pid, inst in selected:
-                    answer = await _invoke_vision_classifier(
-                        pid, inst, prompt_text, data_url, timeout_seconds=timeout_seconds
-                    )
-                    conf = float(answer["confidence"])
-                    if answer["label"] == "uncertain":
-                        reason = "审核模型未能确认画面"
-                        break
-                    if not math.isfinite(conf) or conf < threshold:
-                        reason = f"审核置信度 {conf:.2f} 低于阈值 {threshold:.2f}"
-                        break
-                    answers.append(answer)
-                    providers_used.append(pid)
-                    if mode == "single" or answer["label"] in ("adult_nsfw", "disallowed"):
-                        break
-            except asyncio.CancelledError:
-                raise
-            except TimeoutError:
-                reason = f"审核模型响应超过 {timeout_seconds:g} 秒，已按安全策略拦截"
-            except Exception as error:
-                reason = f"审核调用异常（{type(error).__name__}），已按安全策略拦截"
+        if need_vlm:
+            selected, resolve_error = _resolve_selected_providers(
+                application, core, sender_context, context, primary_id, secondary_id,
+                "single" if (decision_hit is not None and mode == "dual") else mode,
+            )
+            if resolve_error or not selected:
+                reason = resolve_error or "未找到可用的图片审核视觉模型"
+            else:
+                try:
+                    for pid, inst in selected:
+                        answer = await _invoke_vision_classifier(
+                            pid, inst, prompt_text, data_url, timeout_seconds=timeout_seconds
+                        )
+                        conf = float(answer["confidence"])
+                        if answer["label"] == "uncertain":
+                            reason = "审核模型未能确认画面"
+                            break
+                        if not math.isfinite(conf) or conf < threshold:
+                            reason = f"审核置信度 {conf:.2f} 低于阈值 {threshold:.2f}"
+                            break
+                        answers.append(answer)
+                        providers_used.append(pid)
+                        if mode == "single" or answer["label"] in ("adult_nsfw", "disallowed"):
+                            break
+                except asyncio.CancelledError:
+                    raise
+                except TimeoutError:
+                    reason = f"审核模型响应超过 {timeout_seconds:g} 秒，已按安全策略拦截"
+                except Exception as error:
+                    reason = f"审核调用异常（{type(error).__name__}），已按安全策略拦截"
 
     ran = False
     final_label = "unavailable"

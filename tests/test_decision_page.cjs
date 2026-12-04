@@ -453,3 +453,100 @@ test("private access editors separate known users from unbound accounts", () => 
   assert.equal(window.CompanionConfigEditors.endpointFor(null, "", ["private_access_installation"]),
     "/astrbot_plugin_private_companion/config");
 });
+
+test("decision sub-tabs place Laya Control Center immediately to the right of overview and match app.js route whitelist", () => {
+  const privateView = harness();
+  privateView.page.mount(privateView.root, {scopeKind: "private", groupSettingsMarkup: ""});
+  const privateTabs = [...privateView.root.innerHTML.matchAll(/data-decision-tab="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(privateTabs, ["overview", "laya", "response", "tempo", "safety", "guard", "group"]);
+  assert.equal(privateView.root.dataset.activeView, "overview");
+  privateView.page.unmount();
+
+  const groupView = harness();
+  groupView.page.mount(groupView.root, {scopeKind: "group", groupSettingsMarkup: ""});
+  const groupTabs = [...groupView.root.innerHTML.matchAll(/data-decision-tab="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(groupTabs, ["overview", "laya", "response", "tempo", "safety", "group"]);
+  groupView.page.unmount();
+
+  const app = fs.readFileSync(path.join(pageRoot, "app.js"), "utf8");
+  assert.match(app, /tab==='decision'\?\(\['overview','laya','response','tempo','safety','guard','group'\]\.includes\(subtab\)/);
+});
+
+test("renderPanels rehydrates lucide icons after panel updates and targeted guard refreshes never clobber overview DOM", async () => {
+  const panels = new Map(["overview", "response", "tempo", "safety", "guard", "group"]
+    .map(view => [view, {dataset: {decisionPanel: view}, _html: "", writes: 0, hidden: false,
+      get innerHTML() { return this._html; },
+      set innerHTML(val) { this._html = String(val); this.writes += 1; }}]));
+  const current = {textContent: ""};
+  const iconHydrationLog = [];
+  const listeners = new Map();
+  let resolveGuardRequest = null;
+  const root = {
+    innerHTML: "", dataset: {},
+    querySelector(selector) {
+      if (selector === "[data-decision-current]") return current;
+      const panel = selector.match(/^\[data-decision-panel="([^"]+)"\]$/);
+      return panel ? panels.get(panel[1]) || null : null;
+    },
+    querySelectorAll(selector) {
+      if (selector === "[data-decision-panel]") return [...panels.values()];
+      if (selector === "[data-lucide]") return [{name: "cpu"}];
+      return [];
+    },
+    addEventListener(type, handler) {
+      const list = listeners.get(type) || [];
+      if (!list.includes(handler)) list.push(handler);
+      listeners.set(type, list);
+    },
+    removeEventListener(type, handler) {
+      listeners.set(type, (listeners.get(type) || []).filter(item => item !== handler));
+    },
+  };
+  const window = {
+    CompanionProduct: {
+      bridgeFor: async () => ({
+        apiGet: () => new Promise(resolve => { resolveGuardRequest = resolve; }),
+        apiPost: () => new Promise(resolve => { resolveGuardRequest = resolve; }),
+      }),
+      unwrap: value => value,
+    },
+    lucide: {
+      createIcons(arg) {
+        iconHydrationLog.push({
+          overviewWrites: panels.get("overview").writes,
+          guardWrites: panels.get("guard").writes,
+          hasCpuIconMarkup: panels.get("overview").innerHTML.includes('data-lucide="cpu"'),
+          nodesCount: arg?.nodes?.length || 0,
+        });
+      },
+    },
+  };
+  vm.runInNewContext(source, {window});
+  const page = window.CompanionDecisionPage;
+
+  // Mount in private scope with harassment endpoint (triggers frame-0 loadHarassment -> targeted renderPanels(["guard"])).
+  page.mount(root, {scopeKind: "private", harassmentApi: "/harassment", groupSettingsMarkup: ""});
+  assert.equal(panels.get("overview").writes, 1, "overview panel rendered exactly once on mount (no redundant renderPanels + guard clobber)");
+  assert.equal(panels.get("guard").writes, 2, "guard panel rendered on mount and targeted loading refresh");
+  const afterMount = iconHydrationLog[iconHydrationLog.length - 1];
+  assert.equal(afterMount.hasCpuIconMarkup, true);
+  assert.equal(afterMount.nodesCount, 1);
+  assert.equal(afterMount.overviewWrites, panels.get("overview").writes, "lucide.createIcons ran AFTER the latest overview DOM write");
+
+  // Resolve harassment fetch -> must only update guard panel, leaving overview DOM untouched!
+  await new Promise(resolve => setImmediate(resolve));
+  resolveGuardRequest({settings: {enabled: true, cooldown_seconds: 120, strike_block_at: 3}, entries: [], audit: [], reasons: {}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(panels.get("overview").writes, 1, "harassment response must not tear down overview panel DOM");
+  assert.equal(panels.get("guard").writes, 3, "harassment response updates guard panel in place");
+
+  // Tab switch and reply status update must re-run lucide.createIcons AFTER rewriting overview panel!
+  const beforeSwitch = iconHydrationLog.length;
+  page.setView("response");
+  page.setView("overview");
+  page.updateReplyStatus({settings: {group_wakeup_enabled: true}});
+  assert.ok(iconHydrationLog.length >= beforeSwitch + 3, "each renderPanels rehydrates lucide icons");
+  const latest = iconHydrationLog[iconHydrationLog.length - 1];
+  assert.equal(latest.overviewWrites, panels.get("overview").writes, "final icon hydration is synchronized with latest overview write");
+  page.unmount();
+});

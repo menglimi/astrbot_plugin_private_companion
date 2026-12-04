@@ -178,6 +178,9 @@ class QQPreReplyReactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(settings["enabled"])
         self.assertEqual(settings["emoji_id"], 212)
         self.assertEqual(settings["scope"], "all")
+        self.assertEqual(settings["picker_mode"], "auto_jev")
+        self.assertEqual(reaction.read_settings(_config(picker_mode="static"))["picker_mode"], "static")
+        self.assertEqual(reaction.read_settings(_config(picker_mode="fixed"))["picker_mode"], "static")
         self.assertEqual(reaction.read_settings(_config(timeout_seconds=0))["timeout_seconds"], 5.0)
 
 
