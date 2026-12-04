@@ -88,8 +88,9 @@ def conversation_provider_resolver(native_context):
             raise TaskError("model_provider_unavailable", "AstrBot has no model selected for this conversation")
         meta = provider.meta() if callable(getattr(provider, "meta", None)) else None
         provider_id = getattr(meta, "id", None) or getattr(provider, "provider_config", {}).get("id")
+        from .live_provider_catalog import get_live_provider
         if (not isinstance(provider_id, str) or not provider_id.strip()
-                or native_context.get_provider_by_id(provider_id) is not provider):
+                or get_live_provider(native_context, provider_id, kind="text") is not provider):
             raise TaskError("model_provider_unavailable", "the selected AstrBot conversation provider was replaced")
         return provider_id
     return resolve

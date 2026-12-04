@@ -479,12 +479,15 @@ class LayaDecisionService:
                 "default_model": values["remote_model"] or MODE_MODELS[values["mode"]],
                 "decision": decision}
 
-    async def decide(self, facts: dict, *, action_only=False) -> dict:
+    async def decide(self, facts: dict, *, action_only=False, only_fields=None) -> dict:
         values = self.store.raw()
         if not values["enabled"]:
             self._record(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
-        fields = {name: enabled and (not action_only or name == "action")
+        allowed_fields = frozenset({"action"}) if action_only else (
+            frozenset(only_fields) if only_fields is not None else None
+        )
+        fields = {name: enabled and (allowed_fields is None or name in allowed_fields)
                   for name, enabled in values["decision_fields"].items()}
         if not any(fields.values()):
             self._record(values, "skipped", 0, reason_code="laya_no_decision_fields")
@@ -515,8 +518,10 @@ class LayaDecisionService:
                          reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                          trace=getattr(client, "last_trace", None))
             raise
-        decision, confidence_gate = _apply_followup_confidence_gate(
-            result, facts, values["followup_confidence_threshold"])
+        decision, confidence_gate = (
+            _apply_followup_confidence_gate(result, facts, values["followup_confidence_threshold"])
+            if fields.get("action") else (result, None)
+        )
         decision_document = decision.document()
         elapsed_ms = round((perf_counter() - started) * 1000)
         trace = getattr(client, "last_trace", None)

@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from io import BytesIO
+import ipaddress
 import json
 import math
 import re
 import time
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from urllib.request import getproxies, proxy_bypass
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 
@@ -991,15 +992,7 @@ class OnlineImageBackend:
                 except ValueError as exc:
                     raise NativeImageError("backend_result_unconfirmed") from exc
             elif entry.get("url"):
-                remote = urlsplit(entry["url"])
-                if remote.scheme not in {"http", "https"} or not remote.hostname or remote.username or remote.password:
-                    raise NativeImageError("backend_image_url_invalid")
-                await checked(getattr(before_dispatch, "read", before_dispatch))
-                async with session.get(entry["url"], allow_redirects=False,
-                                       **self._request_options(entry["url"])) as response:
-                    if response.status != 200:
-                        raise NativeImageError("backend_result_unconfirmed")
-                    image = await self._read(response)
+                image = await self._download_remote_image(session, entry["url"], before_dispatch)
             else:
                 raise NativeImageError("backend_result_unconfirmed")
             if platform == "bailian":
@@ -1086,6 +1079,85 @@ class OnlineImageBackend:
                     diagnostics=(_diagnostic(config, 0, "task_timeout", f"task_id={task_id}"),),
                 )
             await asyncio.sleep(poll_interval)
+
+    _DOWNLOAD_RETRY_DELAYS = (0.3, 0.9)
+    _DOWNLOAD_RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 524})
+    _DOWNLOAD_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+    _DOWNLOAD_MAX_REDIRECTS = 2
+
+    @staticmethod
+    def _is_blocked_redirect_host(hostname: str) -> bool:
+        host = (hostname or "").strip().lower().rstrip(".")
+        if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+            return True
+        try:
+            addr = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            return False
+        return (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        )
+
+    async def _download_remote_image(self, session, url: str, before_dispatch) -> bytes:
+        """Idempotently download a paid remote image URL with bounded retries and safe HTTPS redirects."""
+        remote = urlsplit(url)
+        if remote.scheme not in {"http", "https"} or not remote.hostname or remote.username or remote.password:
+            raise NativeImageError("backend_image_url_invalid")
+        delays = tuple(self._DOWNLOAD_RETRY_DELAYS)
+        read_guard = getattr(before_dispatch, "read", before_dispatch)
+        last_diag = None
+        for attempt in range(len(delays) + 1):
+            current_url = url
+            try:
+                for hop in range(self._DOWNLOAD_MAX_REDIRECTS + 1):
+                    await checked(read_guard)
+                    async with session.get(
+                        current_url,
+                        allow_redirects=False,
+                        **self._request_options(current_url),
+                    ) as response:
+                        status = int(response.status)
+                        if status == 200:
+                            return await self._read(response)
+                        if status in self._DOWNLOAD_REDIRECT_STATUSES:
+                            location = response.headers.get("Location") or response.headers.get("location")
+                            if not location or hop >= self._DOWNLOAD_MAX_REDIRECTS:
+                                last_diag = _diagnostic(self.config, status, "download_redirect_failed", f"hop={hop}")
+                                raise NativeImageError("backend_result_unconfirmed", diagnostics=(last_diag,))
+                            src_parts = urlsplit(current_url)
+                            next_url = urljoin(current_url, location.strip())
+                            dst_parts = urlsplit(next_url)
+                            if (
+                                src_parts.scheme != "https"
+                                or dst_parts.scheme != "https"
+                                or not dst_parts.hostname
+                                or dst_parts.username
+                                or dst_parts.password
+                                or self._is_blocked_redirect_host(dst_parts.hostname)
+                            ):
+                                raise NativeImageError("backend_image_url_invalid")
+                            current_url = next_url
+                            continue
+                        last_diag = _diagnostic(self.config, status, "download_http_error", f"status={status}")
+                        if status in self._DOWNLOAD_RETRY_STATUSES and attempt < len(delays):
+                            break
+                        raise NativeImageError("backend_result_unconfirmed", diagnostics=(last_diag,))
+            except NativeImageError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last_diag = _diagnostic(self.config, 0, "download_transport_error", type(exc).__name__)
+                if attempt >= len(delays):
+                    raise NativeImageError("backend_result_unconfirmed", diagnostics=(last_diag,)) from exc
+            if attempt < len(delays):
+                delay = delays[attempt]
+                if delay > 0:
+                    await asyncio.sleep(delay)
+        raise NativeImageError("backend_result_unconfirmed", diagnostics=(last_diag,) if last_diag else ())
 
     async def _failure(self, response, secrets):
         """Classify one response into a definitive refusal or an unconfirmed one."""

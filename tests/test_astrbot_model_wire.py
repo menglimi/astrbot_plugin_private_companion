@@ -283,13 +283,32 @@ class NativeModelTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(calls, ())
                 self.assertEqual(draft.claims[0].statement, draft.text)
 
-    async def test_prose_outside_the_fence_is_still_rejected(self):
+    async def test_prose_outside_the_fence_is_salvaged_only_when_unique_and_bounded(self):
         wire = build_wire(await self.envelope())
         for text in ("好的：\n```json\n" + REPLY_CONTRACT_EXAMPLE + "\n```",
                      "```json\n" + REPLY_CONTRACT_EXAMPLE + "\n```\n以上是结果。"):
-            with self.subTest(text=text[:24]), self.assertRaises(ValueError):
-                decode_response(NS(raw_completion=NS(choices=[NS(finish_reason="stop", message=NS(tool_calls=None))]),
-                    completion_text=text, tools_call_ids=[], tools_call_name=[], tools_call_args=[]), wire)
+            with self.subTest(salvaged=text[:24]):
+                with self.assertLogs("companion_v2.adapters.astrbot.model_wire", level="WARNING") as captured:
+                    draft, calls = decode_response(
+                        NS(raw_completion=NS(choices=[NS(finish_reason="stop", message=NS(tool_calls=None))]),
+                           completion_text=text, tools_call_ids=[], tools_call_name=[], tools_call_args=[]),
+                        wire,
+                    )
+                self.assertEqual(calls, ())
+                self.assertEqual(draft.claims[0].statement, draft.text)
+                self.assertIn("parse_state=salvaged", "\n".join(captured.output))
+
+        # Multiple top-level JSON objects or oversized surrounding prose stay rejected.
+        for bad in (
+            "```json\n" + REPLY_CONTRACT_EXAMPLE + "\n```\n" + '{"extra": 1}',
+            "说明" * 1200 + "\n```json\n" + REPLY_CONTRACT_EXAMPLE + "\n```",
+        ):
+            with self.subTest(rejected=bad[:24]), self.assertRaises(ValueError):
+                decode_response(
+                    NS(raw_completion=NS(choices=[NS(finish_reason="stop", message=NS(tool_calls=None))]),
+                       completion_text=bad, tools_call_ids=[], tools_call_name=[], tools_call_args=[]),
+                    wire,
+                )
 
     async def test_proactive_compose_recovers_one_complete_object_surrounded_by_prose(self):
         wire = ModelWire([], (), {}, {}, output_format="proactive_contact")

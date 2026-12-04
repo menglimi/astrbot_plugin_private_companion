@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from pathlib import Path
 from typing import Callable
 
@@ -10,6 +11,8 @@ from .package import package_hash
 from .store import ImageStore
 from .types import (ArtifactContent, BackendResult, ImageInvocation, NativeImageError, ReferenceImage,
                     ReferenceOffer, fingerprint, require_text)
+
+logger = logging.getLogger(__name__)
 
 
 async def checked(guard: Callable):
@@ -63,6 +66,7 @@ class NativeImageOwner:
 
         dispatch.read = read_guard
 
+        accepting = False
         try:
             if reference_offers:
                 if not callable(resolve_references):
@@ -99,6 +103,7 @@ class NativeImageOwner:
             current = self.store.get(invocation.scope_key, operation["id"])
             if current["state"] != "dispatching":
                 raise NativeImageError("backend_missing_dispatch_fence")
+            accepting = True
             return await self._accept(current, result)
         except asyncio.CancelledError:
             self._interrupted(invocation.scope_key, operation["id"], "execution_interrupted")
@@ -111,7 +116,25 @@ class NativeImageOwner:
             if isinstance(exc, NativeImageError):
                 return self._interrupted(invocation.scope_key, operation["id"], exc.code,
                                          unconfirmed=exc.unconfirmed, diagnostics=exc.diagnostics)
-            return self._interrupted(invocation.scope_key, operation["id"], "backend_result_unconfirmed")
+            stage = "persist" if accepting else "execute"
+            errno_val = getattr(exc, "errno", None)
+            winerr_val = getattr(exc, "winerror", None)
+            logger.warning(
+                "[CompanionV2][image] operation interrupted op=%s stage=%s error_type=%s errno=%s winerror=%s",
+                operation["id"],
+                stage,
+                type(exc).__name__,
+                errno_val,
+                winerr_val,
+            )
+            diag = {
+                "stage": stage,
+                "error_type": type(exc).__name__,
+                "errno": errno_val,
+                "winerror": winerr_val,
+            }
+            code = "local_artifact_persist_failed" if accepting else "backend_result_unconfirmed"
+            return self._interrupted(invocation.scope_key, operation["id"], code, diagnostics=(diag,))
         finally:
             self._tasks.discard(task)
 

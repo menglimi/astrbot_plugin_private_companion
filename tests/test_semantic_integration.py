@@ -110,7 +110,7 @@ class EmbeddingTests(unittest.IsolatedAsyncioTestCase):
                 row = db.execute("SELECT * FROM reaction_inputs WHERE event_key='event'").fetchone()
                 self.assertEqual((row["actor"], row["received_at"], row["signal"]),
                                  ("speaker", None, None))
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
 
 class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
     async def test_foreground_query_embeds_once_without_waiting_for_index_lock(self):
@@ -194,6 +194,8 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reads, [], "quoted images must never be fetched for collection")
 
         self.port.capture_suitable = True
+        # Clear vlm_rejected tombstone recorded by capture-unsuitable above before re-testing the same bytes.
+        self.semantic.store.clear_reaction_tombstones(owner)
         self.semantic.schedule_reaction_collection("capture-approved", context, request("input_image:current"))
         pending = [task for key, task in self.semantic.background.items() if key.startswith("reaction-capture:")]
         await asyncio.gather(*pending)
@@ -808,8 +810,10 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(preferences.scores(context), {first["id"]: -1})
 
         async def same_candidates(*_args, **_kwargs):
-            return {"items": [{"id": first["id"], "score": 0.9},
-                              {"id": second["id"], "score": 0.85}], "mode": "test"}
+            return {"items": [
+                {"id": first["id"], "revision": first["revision"], "score": 0.9},
+                {"id": second["id"], "revision": second["revision"], "score": 0.85},
+            ], "mode": "test"}
 
         self.semantic.search.search = same_candidates
         self.assertEqual((await self.semantic.reactions.search(context, batch, "ranked", "安慰"))
