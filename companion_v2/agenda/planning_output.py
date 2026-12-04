@@ -28,7 +28,7 @@ refine 只输出 {"detail":"指定期次接下来准备怎么做"}，不改时�
 MODE_INSTRUCTIONS = {
     "daily": (
         "当前为短期（当日）规划：在今天剩余时段内，围绕既有中长期节点、进行中的目标/技能和角色日常节奏，"
-        "挑选一两件具体、可落地的小步（如半小时练习、整理一节笔记、安静读几页书或采购休息），"
+        "挑选当前值得做的少量具体事项，"
         "与既有日程错开并留足呼吸与空闲，不把全天排成紧绷流水线。"
     ),
     "horizon": (
@@ -57,10 +57,17 @@ DAILY_DENSITY_INSTRUCTIONS = {
 }
 
 
+DAILY_HISTORY_INSTRUCTION = (
+    "recent_daily_plans 记录过去几天拟安排的事项，执行情况以回执为准。安排可自由取舍的事项时，"
+    "对照近期活动本身及其目的，单纯更换标题或时刻仍算重复。保留明确的作息、习惯、固定安排和有具体下一步的事项；"
+    "近期反复出现的可选事项，如果今天缺少具体理由，就根据当下状态和优先事项换个活动或留空。"
+)
+
+
 def mode_instruction(mode: str, *, density: str = PLANNING_DENSITY_SPARSE) -> str:
     """Return the mode-specific planning prompt note, honoring daily planning density."""
     if mode == "daily":
-        return DAILY_DENSITY_INSTRUCTIONS.get(density, MODE_INSTRUCTIONS["daily"])
+        return DAILY_DENSITY_INSTRUCTIONS.get(density, MODE_INSTRUCTIONS["daily"]) + "\n" + DAILY_HISTORY_INSTRUCTION
     return MODE_INSTRUCTIONS.get(mode, "")
 
 INTERVENTION_INSTRUCTION = (

@@ -3,7 +3,7 @@
 from datetime import datetime
 import json
 
-from companion_v2.execution.models import TaskError, digest
+from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import RoleOwnerRef, normalize_utc
 from companion_v2.identity_policy.personas import PersonaDirectory
 from companion_v2.storage.codec import scope_from_row
@@ -13,6 +13,15 @@ from companion_v2.storage.versioned_records import VersionedRecords, owner_key a
 def calendar_role_owner(context):
     return RoleOwnerRef(context.scope.installation_id, context.scope.bot_id,
                         context.role_binding.role.subject_id)
+
+
+def _active_since(record, lower_bound):
+    schedule = record["schedule"]
+    return record["state"] != "cancelled" and (
+        schedule["frequency"] != "once"
+        or any(datetime.fromisoformat(value) >= lower_bound
+               for value in (schedule["anchor"], *record["exceptions"].values()) if value)
+    )
 
 
 class CalendarRecords(VersionedRecords):
@@ -118,29 +127,62 @@ class CalendarRecords(VersionedRecords):
         records = {item["id"]: item for item in shared}
         for item in self._legacy_role_plans(context):
             record = item["record"]
-            if active_since is not None:
-                schedule = record["schedule"]
-                if record["state"] == "cancelled" or (schedule["frequency"] == "once" and
-                        all(datetime.fromisoformat(value) < active_since for value in
-                            (schedule["anchor"], *record["exceptions"].values()) if value)):
-                    continue
+            if active_since is not None and not _active_since(record, active_since):
+                continue
             if record["id"] > after_id and (kind_set is None or record.get("kind") in kind_set):
                 records.setdefault(record["id"], record)
         for record in local:
             records.setdefault(record["id"], record)
         return tuple(records[key] for key in sorted(records)[:limit])
 
-    def shared_role_plans(self, context, *, limit=100):
+    def shared_role_plans(self, context, *, limit=100, active_since=None):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise TaskError("record_page_invalid", "invalid shared role-plan page")
-        role_key = self.role_key(context)
-        records = {item["id"]: item for item in super().list(context, limit=limit,
-            storage_key=role_key, kinds=("role_plan",))}
+        shared = super().list(context, limit=limit, storage_key=self.role_key(context),
+                              kinds=("role_plan",), active_since=active_since)
+        records = {item["id"]: item for item in shared}
         for item in self._legacy_role_plans(context):
             record = item["record"]
-            if record["id"]:
+            if record["id"] and (active_since is None or _active_since(record, active_since)):
                 records.setdefault(record["id"], record)
         ordered = tuple(records[key] for key in sorted(records))
+        return ordered[:limit], len(shared) == limit or len(ordered) > limit
+
+    def recent_daily_plans(self, context, *, start, end, limit=24):
+        """Read shareable one-off daily plans by their scheduled time, newest first."""
+        beginning, ending = stamp(start), stamp(end)
+        rows = self.runtime.read_all(
+            """WITH daily_plans AS (
+                   SELECT record_id, record_json,
+                       CASE WHEN json_type(record_json, '$.exceptions."0"') IS NULL
+                           THEN json_extract(record_json, '$.schedule.anchor')
+                           ELSE json_extract(record_json, '$.exceptions."0"') END AS scheduled_start
+                   FROM calendar_records WHERE owner_key = ?
+                       AND json_extract(record_json, '$.kind') = 'role_plan'
+                       AND json_extract(record_json, '$.planning.mode') = 'daily'
+                       AND json_extract(record_json, '$.state') = 'accepted'
+                       AND json_extract(record_json, '$.schedule.frequency') = 'once'
+                       AND json_extract(record_json, '$.sources') = '[]'
+               )
+               SELECT record_json, scheduled_start FROM daily_plans
+               WHERE scheduled_start >= ? AND scheduled_start < ?
+               ORDER BY scheduled_start DESC, record_id DESC LIMIT ?""",
+            (self.role_key(context), beginning, ending, limit + 1),
+        )
+        plans = {}
+        for row in rows:
+            record = json.loads(row["record_json"])
+            plans[record["id"]] = (row["scheduled_start"], record)
+        for item in self._legacy_role_plans(context):
+            record = item["record"]
+            if (record["state"] != "accepted" or record.get("sources") != []
+                    or (record.get("planning") or {}).get("mode") != "daily"
+                    or record["schedule"]["frequency"] != "once"):
+                continue
+            due = record["exceptions"].get("0", record["schedule"]["anchor"])
+            if due is not None and beginning <= due < ending:
+                plans.setdefault(record["id"], (due, record))
+        ordered = sorted(plans.values(), key=lambda item: (item[0], item[1]["id"]), reverse=True)
         return ordered[:limit], len(ordered) > limit
 
     def pending_daily_plans(self, context, *, start, end):
