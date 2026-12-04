@@ -17,14 +17,19 @@ from urllib.error import URLError
 
 from astrbot.core.message.components import Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
-from astrbot.core.provider.entities import (
-    DecisionBooleanAnswer,
-    DecisionBooleanQuestion,
-    DecisionChoiceAnswer,
-    DecisionChoiceQuestion,
-    DecisionScoreAnswer,
-    DecisionScoreQuestion,
-)
+try:
+    from astrbot.core.provider.entities import (
+        DecisionBooleanAnswer,
+        DecisionBooleanQuestion,
+        DecisionChoiceAnswer,
+        DecisionChoiceQuestion,
+        DecisionScoreAnswer,
+        DecisionScoreQuestion,
+    )
+except ImportError:
+    HAS_ASTRBOT_DECISION_SDK = False
+else:
+    HAS_ASTRBOT_DECISION_SDK = True
 
 from astrbot_host import core_reply_closing
 from astrbot_host import core_reply_followup_guard as followup_guard_mod
@@ -316,6 +321,7 @@ class GeminiDecisionAndAstrBotParityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.code, "laya_response_invalid")
         self.assertIn("SAFETY", ctx.exception.reason)
 
+    @unittest.skipUnless(HAS_ASTRBOT_DECISION_SDK, "AstrBot DecisionProvider SDK is unavailable")
     async def test_astrbot_ask_handles_choice_noul_and_score_questions(self):
         seen = {}
 
