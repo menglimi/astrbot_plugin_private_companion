@@ -11,6 +11,10 @@ from .cycle import DEFAULTS as CYCLE_DEFAULTS, validate_settings
 from .humanized import DEFAULTS as HUMANIZED_DEFAULTS, LIMITS as HUMANIZED_LIMITS
 from .humanized import validate_settings as validate_humanized
 from .settings_scope import PRESENCE_FIELDS, PhysicalSettingsOwner, role_preference
+from ..background_gate import (
+    DEFAULT_BACKGROUND_GATE_ENGINE,
+    validate_gate_engine as validate_background_gate_engine,
+)
 
 DEFAULT_DIALOGUE_LOOKBACK_DAYS = 3
 MAX_DIALOGUE_LOOKBACK_DAYS = 14
@@ -37,6 +41,7 @@ STATE_INJECTION_MODES = frozenset({"full", "feeling_only"})
 DEFAULT_REPLY_CYCLE_HINT_MODE = "default"
 REPLY_CYCLE_HINT_MODES = frozenset({"default", "phase_preference", "off"})
 DEFAULTS = {"enabled": False, "maintenance_grant_scope": DEFAULT_GRANT_SCOPE,
+    "background_gate_engine": DEFAULT_BACKGROUND_GATE_ENGINE,
     "maintenance_minutes": 30, "hunger_enabled": True,
     "health_enabled": True, "cycle_enabled": False, "calendar_enabled": True,
     "energy_enabled": True, "sleep_enabled": True, "busy_enabled": True, "location_enabled": True,
@@ -283,6 +288,7 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
         validate_mood_settings(values)
         validate_humanized(values)
         validate_grant_scope(values)
+        validate_background_gate_engine(values)
         validate_presence_priority(values)
         validate_injection_modes(values)
         validate_reply_cycle_hint_mode(values)
@@ -311,6 +317,7 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
             validate_mood_settings(proposed)
             validate_humanized(proposed)
             validate_grant_scope(proposed)
+            validate_background_gate_engine(proposed)
             validate_presence_priority(proposed)
             validate_injection_modes(proposed)
             validate_reply_cycle_hint_mode(proposed)

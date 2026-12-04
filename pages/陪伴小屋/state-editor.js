@@ -26,6 +26,7 @@ window.CompanionStateEditor = (() => {
     role_cycle_alignment:"请按当前周期长度填写校准方式和周期日。",cycle_configuration_invalid:"请核对周期模式、时区和表达偏好。",
     state_configuration_invalid:"请核对各项设置的类型与范围。",planning_timezone_invalid:"请填写有效的 IANA 规划时区，例如 Asia/Shanghai。",
     state_presence_priority_invalid:"展示优先策略需为自定义短状态优先或在线状态优先。",
+    state_background_gate_engine_invalid:"请选择有效的后台状态与日记智能预筛引擎（自动优先 Laya JEV / 轻量 LLM 辅助 / 仅本地规则）。",
     state_mood_settings:"请核对心情动力学：概率需在 0 到 1 之间，单轮幅度 1–4，半衰期 5–1440 分钟。",
     role_state_humanized:"请核对每日巡视：保留天数需在 3–180 之间，巡视时刻形如 04:00（24 小时制，不带秒与时区）。",
     planning_weather_max_age_invalid:"天气信息最长沿用时间需在 5–120 分钟之间。",
@@ -161,6 +162,7 @@ window.CompanionStateEditor = (() => {
           :key==="planning_density"?"sparse"
           :(key==="reply_state_injection_mode"||key==="proactive_state_injection_mode")?"full"
           :key==="reply_cycle_hint_mode"?"default"
+          :key==="background_gate_engine"?"auto_jev"
           :undefined;
         const readSetting=key=>{
           const val=status.settings?.[key];
