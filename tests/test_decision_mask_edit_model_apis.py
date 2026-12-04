@@ -17,8 +17,12 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from astrbot.core.provider.entities import DecisionChoiceAnswer, DecisionChoiceQuestion, DecisionError
-from astrbot.core.provider.sources.system_one_decision_source import SystemOneDecisionProvider
+try:
+    from astrbot.core.provider.entities import DecisionChoiceAnswer, DecisionChoiceQuestion, DecisionError
+    from astrbot.core.provider.sources.system_one_decision_source import SystemOneDecisionProvider
+except ImportError:
+    SystemOneDecisionProvider = None
+
 from astrbot_host.astrbot_decision_compat import (
     clear_system_one_compat_cache,
     is_float32_softmax_validation_error,
@@ -111,6 +115,7 @@ def _fake_decision_context(
     )
 
 
+@unittest.skipIf(SystemOneDecisionProvider is None, "AstrBot DecisionProvider SDK is unavailable")
 class AstrBotDecisionProviderTests(unittest.TestCase):
     def test_store_accepts_astrbot_mode_and_provider_id_with_empty_endpoint(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -332,6 +337,7 @@ class AstrBotDecisionProviderTests(unittest.TestCase):
             self.assertTrue(missing_info["reason"])
 
 
+@unittest.skipIf(SystemOneDecisionProvider is None, "AstrBot DecisionProvider SDK is unavailable")
 class SystemOneFloat32SoftmaxCompatTests(unittest.TestCase):
     def setUp(self):
         clear_system_one_compat_cache()

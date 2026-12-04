@@ -2728,6 +2728,7 @@ window.CompanionModelsPage = (() => {
       ["remote", "远程 HTTP 服务"],
       ["jev", "OpenAI 兼容网关"],
       ["workers_ai", "Cloudflare Workers AI"],
+      ["gemini_decision", "Google Gemini Decision (gemini-decision-1)"],
     ];
     const astrbotProviderOptions = [
       ["", astrbotDefaultId ? `跟随 AstrBot 默认提供商（当前：${astrbotDefaultId}）` : "跟随 AstrBot 默认提供商"],
