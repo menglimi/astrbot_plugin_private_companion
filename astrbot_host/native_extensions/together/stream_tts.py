@@ -49,9 +49,11 @@ _SUPPRESSED_BLOCK_TAGS = frozenset({
 
 _DIRECT_TTS_TAG_RE = re.compile(r"^(?:p[\s._-]*c{1,2}[\s._-]*(?:tts|voice)|t{2,}s)$", re.IGNORECASE)
 _TAG_PARSE_RE = re.compile(
-    r"^(?:<|＜|&lt;)\s*(?P<close>/?)\s*(?P<name>[A-Za-z][A-Za-z0-9_.\-]*|[|｜]{1,4}DSML[|｜]{1,4})"
+    r"^(?:<|＜|&lt;)\s*(?P<close>/?)\s*"
+    r"(?:(?P<dsml>(?:[|｜]\s*){1,4}DSML(?:[|｜]\s*){1,4}[A-Za-z_][A-Za-z0-9_.-]*)"
+    r"|(?P<name>[A-Za-z][A-Za-z0-9_.-]*))"
     r"(?P<rest>[^>＞]*?)(?P<self_close>/?)\s*(?:>|＞|&gt;)$",
-    re.DOTALL,
+    re.IGNORECASE | re.DOTALL,
 )
 _PC_ANY_TAG_RE = re.compile(r"^p[\s._-]*c{1,2}[\s._-]+[A-Za-z0-9_.\-]+$", re.IGNORECASE)
 _IMAGE_TOOL_LINE_RE = re.compile(r"\[Image from tool[^\n]*", re.IGNORECASE)
@@ -71,10 +73,7 @@ _SOFT_CLAUSE_PUNCT = frozenset("，,;；:：、—–")
 
 
 def _normalize_tag_name(raw: str) -> str:
-    cleaned = re.sub(r"[\s.]+", "_", str(raw or "").strip()).lower()
-    if "dsml" in cleaned:
-        return "dsml"
-    return cleaned
+    return re.sub(r"[\s.]+", "_", raw.strip()).lower()
 
 
 def _is_direct_tts_tag(raw_name: str) -> bool:
@@ -85,7 +84,7 @@ def _is_suppressed_tag(raw_name: str) -> bool:
     if _is_direct_tts_tag(raw_name):
         return False
     norm = _normalize_tag_name(raw_name)
-    if norm == "dsml" or norm in _SUPPRESSED_BLOCK_TAGS:
+    if norm in _SUPPRESSED_BLOCK_TAGS:
         return True
     if norm.startswith("pc_") or norm.startswith("pc-"):
         return True
@@ -193,7 +192,7 @@ class StreamProtocolFilter:
 
     @staticmethod
     def _could_be_tag_prefix(fragment: str, delim: str) -> bool:
-        after = fragment[len(delim):]
+        after = fragment[len(delim):].lstrip()
         if not after:
             return True
         if len(after) > 512:
@@ -254,7 +253,7 @@ class StreamProtocolFilter:
                 token = buf[tag_idx:tag_end]
                 parsed = _TAG_PARSE_RE.match(token)
                 if parsed and parsed.group("close"):
-                    close_norm = _normalize_tag_name(parsed.group("name"))
+                    close_norm = _normalize_tag_name(parsed.group("dsml") or parsed.group("name"))
                     if close_norm == self._suppressed_tag or (
                         self._suppressed_tag in {"think", "thinking"} and close_norm in {"think", "thinking"}
                     ):
@@ -318,7 +317,8 @@ class StreamProtocolFilter:
                 pos = tag_idx + len(delim)
                 continue
 
-            raw_name = parsed.group("name")
+            dsml_tag = parsed.group("dsml")
+            raw_name = dsml_tag or parsed.group("name")
             is_close = bool(parsed.group("close"))
             is_self_close = bool(parsed.group("self_close"))
             norm_name = _normalize_tag_name(raw_name)
@@ -332,8 +332,8 @@ class StreamProtocolFilter:
                 pos = tag_end
                 continue
 
-            if _is_suppressed_tag(raw_name):
-                if not is_close and not is_self_close and norm_name not in {"dsml", "together-call", "pc_closing", "pc_boundary_flag", "pc_harassment_flag"}:
+            if dsml_tag or _is_suppressed_tag(raw_name):
+                if not is_close and not is_self_close and norm_name not in {"together-call", "pc_closing", "pc_boundary_flag", "pc_harassment_flag"}:
                     self._suppressed_tag = norm_name
                 pos = tag_end
                 continue
@@ -383,7 +383,9 @@ class StreamProtocolFilter:
         body = fragment[len(delim):].lstrip()
         if body.startswith("/"):
             body = body[1:].lstrip()
-        m = re.match(r"^([A-Za-z][A-Za-z0-9_.\-]*|[|｜]{1,4}DSML)", body)
+        if re.match(r"^(?:[|｜]\s*){1,4}DSML", body, flags=re.IGNORECASE):
+            return True
+        m = re.match(r"^([A-Za-z][A-Za-z0-9_.-]*)", body)
         if not m:
             return False
         name = m.group(1)
@@ -536,6 +538,7 @@ class SynthesizedSentence:
     audio_path: Path | None = None
     error: BaseException | None = None
     skipped: bool = False
+    spoken_text: str = ""
 
 
 @dataclass(slots=True)
@@ -567,7 +570,9 @@ class StreamingTtsPipeline:
         self._on_first_sentence = on_first_sentence
         self._on_deferred_action = on_deferred_action
         self._max_workers = max(1, min(int(max_workers or DEFAULT_TTS_WORKERS), 4))
-        self._queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue(maxsize=max(4, int(max_queue_size)))
+        self._queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue()
+        # Include completed sentences awaiting an earlier result in the same bound.
+        self._pending_slots = asyncio.Semaphore(max(4, int(max_queue_size)))
         self._filter = StreamProtocolFilter()
         self._chunker = SentenceChunker(min_units=min_spoken_units)
 
@@ -586,7 +591,6 @@ class StreamingTtsPipeline:
         self._after_playback_action = ""
         self._received_chunks = 0
         self._audio_emitted = 0
-        self._emitted_seq_count = 0
         self._playback_action_queued = False
         self._spoken_sentences: list[str] = []
 
@@ -623,10 +627,13 @@ class StreamingTtsPipeline:
             await self._on_first_sentence()
             if self._cancelled:
                 return
+        await self._pending_slots.acquire()
+        if self._cancelled:
+            self._pending_slots.release()
+            return
         seq = self._next_enqueue_seq
         self._next_enqueue_seq += 1
-        self._spoken_sentences.append(sentence)
-        await self._queue.put((seq, sentence))
+        self._queue.put_nowait((seq, sentence))
 
     async def feed_delta(self, delta: str) -> None:
         if self._cancelled or not delta:
@@ -661,7 +668,7 @@ class StreamingTtsPipeline:
 
         if self._started and not self._cancelled:
             for _ in self._worker_tasks:
-                await self._queue.put(None)
+                self._queue.put_nowait(None)
             tasks = [*self._worker_tasks]
             if self._emitter_task is not None:
                 tasks.append(self._emitter_task)
@@ -689,6 +696,8 @@ class StreamingTtsPipeline:
         """Immediately cancel all pending TTS worker and emitter tasks."""
         already = self._cancelled
         self._cancelled = True
+        if not already:
+            self._pending_slots.release()
         self._result_event.set()
         any_live = False
         for task in (*self._worker_tasks, self._emitter_task):
@@ -741,9 +750,10 @@ class StreamingTtsPipeline:
             is_final = bool(self._input_finished and next_seq == self._total_sentences - 1)
             action = self._after_playback_action if is_final else ""
             emitted_audio = await self._emit_fn(next_seq, result, is_final, action)
-            self._emitted_seq_count += 1
+            self._pending_slots.release()
             if emitted_audio:
                 self._audio_emitted += 1
+                self._spoken_sentences.append(result.spoken_text or result.sentence)
                 if action:
                     self._playback_action_queued = True
             next_seq += 1

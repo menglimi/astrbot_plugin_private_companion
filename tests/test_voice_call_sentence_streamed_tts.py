@@ -70,6 +70,9 @@ class StreamProtocolFilterTests(unittest.TestCase):
             "今天天气真不错！"
             "```python\nprint('secret')\n```"
             "晚上一起散步吧。"
+            "<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"example\">"
+            "<｜｜DSML｜｜ parameter name=\"topic\">内部工具参数</｜｜DSML｜｜ parameter>"
+            "</｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"
             "<pc_meta>{\"closing\":false,\"state_delta\":{\"needs_maintain\":false}}</pc_meta>"
             "<pc_reaction_expression>happy</pc_reaction_expression>"
             "<pc_closing/>"
@@ -85,6 +88,7 @@ class StreamProtocolFilterTests(unittest.TestCase):
         self.assertIn("晚上一起散步吧。", result)
         for forbidden in (
             "推理过程",
+            "内部工具参数",
             "secret",
             "pc_meta",
             "closing",
@@ -227,6 +231,30 @@ class StreamingTtsPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(elapsed_ms, 50.0)
         self.assertGreaterEqual(cancelled_count, 1)
         self.assertEqual(emitted, [])
+
+    async def test_pending_limit_includes_out_of_order_audio_and_releases_on_cancel(self):
+        later_synthesized = asyncio.Event()
+
+        async def synthesize(sentence, seq):
+            if seq == 0:
+                await asyncio.Event().wait()
+            if seq == 3:
+                later_synthesized.set()
+            return SynthesizedSentence(seq=seq, sentence=sentence, audio_bytes=b"audio")
+
+        pipeline = StreamingTtsPipeline(
+            synthesize_fn=synthesize, emit_fn=AsyncMock(return_value=True), max_queue_size=4,
+        )
+        feed = asyncio.create_task(pipeline.feed_delta("这是一个足够长的句子。" * 8))
+        try:
+            await asyncio.wait_for(later_synthesized.wait(), timeout=1)
+            self.assertEqual(pipeline.queued_count, 4)
+            self.assertFalse(feed.done())
+            pipeline.cancel()
+            await asyncio.wait_for(feed, timeout=1)
+        finally:
+            await pipeline.aclose()
+            await asyncio.gather(feed, return_exceptions=True)
 
     async def test_single_chunk_error_does_not_deadlock_subsequent_sentences(self):
         emitted: list[int] = []
@@ -471,7 +499,79 @@ class TogetherVoiceCallStreamingIntegrationTests(unittest.IsolatedAsyncioTestCas
         self.assertGreaterEqual(tts_cancelled, 1)
         self.assertEqual([p for p in self.socket.payloads if p.get("type") == "audio"], [])
 
+    async def test_last_member_hangup_stops_generation_and_audio(self):
+        provider_started = asyncio.Event()
+        provider_cancelled = asyncio.Event()
+        tts_provider, _ = self._make_tts_provider()
+        self.runtime._room_tts_provider = lambda _room, **kw: tts_provider
+
+        async def stream(**kwargs):
+            try:
+                provider_started.set()
+                await asyncio.Event().wait()
+                yield NS(completion_text="通话还在进行。", is_chunk=True)
+            finally:
+                provider_cancelled.set()
+
+        self.runtime._room_chat_provider = lambda _room: NS(text_chat_stream=stream)
+        self.runtime._start_room_task(self.room, self.runtime._reply_to_user(self.room, "喂"))
+        task = self.room.generation_task
+        try:
+            await asyncio.wait_for(provider_started.wait(), timeout=1)
+            await self.runtime.handle_room_payload(self.room, {"type": "call_state", "active": False})
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=1)
+            self.assertTrue(provider_cancelled.is_set())
+            self.assertTrue(any(p["type"] == "stop_audio" for p in self.socket.payloads))
+            self.assertFalse(any(p["type"] == "audio" for p in self.socket.payloads))
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_streaming_provider_keeps_existing_recall_tool_route(self):
+        tts_provider, tts_calls = self._make_tts_provider()
+        self.runtime._room_tts_provider = lambda _room, **kw: tts_provider
+        recall_reply = "我还记得我们之前聊过这个约定。"
+        self.runtime._room_memory_tool_eligible = AsyncMock(return_value=True)
+        self.runtime._generate_with_room_memory_tools = AsyncMock(return_value=recall_reply)
+
+        async def stream(**kwargs):
+            yield NS(completion_text="没有召回时的普通流式回答。", is_chunk=True)
+
+        provider = NS(text_chat_stream=stream, text_chat=AsyncMock())
+        self.runtime._room_chat_provider = lambda _room: provider
+        await self.runtime._reply_to_user(self.room, "你还记得我们的约定吗？")
+
+        self.runtime._generate_with_room_memory_tools.assert_awaited_once()
+        self.assertEqual(tts_calls, [recall_reply])
+
+    async def test_streaming_uses_selected_language_and_keeps_visible_text(self):
+        self.room.call_tts_language = "ja"
+        tts_provider, tts_calls = self._make_tts_provider()
+        routes = []
+        visible = "今天我们一起去附近散步吧。"
+        spoken = "今日は近所を散歩しよう。"
+
+        def tts_route(_room, **kwargs):
+            routes.append(kwargs)
+            return tts_provider
+
+        async def stream(**kwargs):
+            yield NS(completion_text=visible, is_chunk=True)
+
+        self.runtime._room_tts_provider = tts_route
+        self.runtime._translate_spoken_for_tts = AsyncMock(return_value=spoken)
+        self.runtime._room_chat_provider = lambda _room: NS(text_chat_stream=stream)
+        await self.runtime._reply_to_user(self.room, "下午有什么安排？")
+
+        self.assertEqual(tts_calls, [spoken])
+        self.assertEqual(routes[-1]["target_language"], "ja")
+        audio = next(p for p in self.socket.payloads if p["type"] == "audio")
+        self.assertEqual(audio["language"], "ja-JP")
+        self.assertEqual(audio["display_text"], visible)
+
     async def test_pc_tts_multilingual_stream_speaks_only_target_language_and_updates_bubble(self):
+        self.room.call_tts_language = "ja"
         tts_provider, tts_calls = self._make_tts_provider(delay=0.005)
         self.runtime._room_tts_provider = lambda room, **kw: tts_provider
 

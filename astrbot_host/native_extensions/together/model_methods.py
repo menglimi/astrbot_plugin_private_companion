@@ -1,5 +1,8 @@
 """V2 together model services."""
 from __future__ import annotations
+
+from companion_v2.conversation.text_processing import strip_tool_call_protocol
+
 from .common import *
 from .native_context import (
     ROOM_MEMORY_TIMEOUT_SECONDS,
@@ -337,7 +340,7 @@ class TogetherModelMethods:
         return vision_provider
 
     def _can_stream_call_tts(self, room: RoomSession, *, has_image: bool) -> bool:
-        if room.mode != 'call' or not bool(getattr(room, 'call_tts_enabled', True)):
+        if room.mode != 'call' or not room.call_active or not room.call_tts_enabled:
             return False
         if not bool(getattr(self, 'call_sentence_streaming_enabled', True)):
             return False
@@ -353,6 +356,7 @@ class TogetherModelMethods:
         turn_id: str,
         display_source: str,
         voice_policy: Any,
+        target_lang: str,
         default_tts_provider: Any,
     ) -> StreamingTtsPipeline:
         timeout_seconds = (
@@ -371,13 +375,16 @@ class TogetherModelMethods:
         async def synthesize_sentence(sentence: str, seq: int) -> SynthesizedSentence:
             if (pipeline_ref and pipeline_ref[0].cancelled) or (room.mode == 'call' and not room.call_tts_enabled):
                 return SynthesizedSentence(seq=seq, sentence=sentence, skipped=True)
-            provider = self._room_tts_provider(room, spoken_text=sentence, policy=voice_policy) or default_tts_provider
-            voice_config = self._room_voice_config(room, spoken_text=sentence, policy=voice_policy)
+            spoken = await self._prepare_call_spoken_text(room, sentence, target_lang=target_lang, policy=voice_policy)
+            provider = self._room_tts_provider(room, spoken_text=spoken, policy=voice_policy,
+                                               target_language=target_lang) or default_tts_provider
+            voice_config = self._room_voice_config(room, spoken_text=spoken, policy=voice_policy,
+                                                   target_language=target_lang)
             browser_language = self._companion_tts_browser_language(voice_config)
             if provider is None or not callable(getattr(provider, 'get_audio', None)):
                 return SynthesizedSentence(seq=seq, sentence=sentence, language=browser_language, error=RuntimeError('TTS Provider 不可用'))
             started_at = time.perf_counter()
-            audio_path = await asyncio.wait_for(provider.get_audio(sentence), timeout=timeout_seconds)
+            audio_path = await asyncio.wait_for(provider.get_audio(spoken), timeout=timeout_seconds)
             if (pipeline_ref and pipeline_ref[0].cancelled) or (room.mode == 'call' and not room.call_tts_enabled):
                 return SynthesizedSentence(seq=seq, sentence=sentence, language=browser_language, skipped=True)
             path = Path(str(audio_path or ''))
@@ -403,6 +410,7 @@ class TogetherModelMethods:
                 mime_type=mime_type,
                 language=browser_language,
                 audio_path=path,
+                spoken_text=spoken,
             )
 
         async def emit_sentence(seq: int, chunk: SynthesizedSentence, is_final: bool, action: str) -> bool:
@@ -425,7 +433,7 @@ class TogetherModelMethods:
                 'type': 'audio',
                 'mime': chunk.mime_type,
                 'data': base64.b64encode(chunk.audio_bytes).decode('ascii'),
-                'text': chunk.sentence,
+                'text': chunk.spoken_text,
                 'language': chunk.language,
                 'display_text': chunk.sentence,
                 'source': display_source,
@@ -490,15 +498,18 @@ class TogetherModelMethods:
         tts_pipeline: StreamingTtsPipeline | None = None
         voice_policy: Any = None
         default_tts_provider: Any = None
+        target_lang = ''
         if self._can_stream_call_tts(room, has_image=bool(image_data_url)):
             voice_policy = await asyncio.to_thread(self._companion_voice_policy, room)
-            default_tts_provider = self._room_tts_provider(room, policy=voice_policy)
+            target_lang = self._effective_room_tts_language(room, policy=voice_policy)
+            default_tts_provider = self._room_tts_provider(room, policy=voice_policy, target_language=target_lang)
             if default_tts_provider is not None:
                 tts_pipeline = self._build_call_stream_tts_pipeline(
                     room,
                     turn_id=turn_id,
                     display_source='reply',
                     voice_policy=voice_policy,
+                    target_lang=target_lang,
                     default_tts_provider=default_tts_provider,
                 )
                 self._active_tts_pipelines_map()[room.room_id] = tts_pipeline
@@ -537,6 +548,7 @@ class TogetherModelMethods:
                             turn_id=turn_id,
                             display_source='reply',
                             voice_policy=voice_policy,
+                            target_lang=target_lang,
                             default_tts_provider=default_tts_provider,
                         )
                         self._active_tts_pipelines_map()[room.room_id] = tts_pipeline
@@ -561,7 +573,7 @@ class TogetherModelMethods:
                 await self.send_room_error(room, f'模型回复失败: {_single_line(exc)}', code='chat_failed')
                 return
             response, after_playback_action = self._extract_call_action(room, response)
-            response, work_state = self._extract_work_state(response)
+            response, work_state = self._extract_work_state(response, preserve_voice=room.mode == 'call')
             if room.mode == 'work' and work_state:
                 self._update_work_state(room, work_state)
                 await self._send_work_state(room)
@@ -615,10 +627,13 @@ class TogetherModelMethods:
                 except asyncio.CancelledError:
                     await self.send_room_payload(room, {'type': 'status', 'state': 'listening', 'text': '正在听'})
                     raise
+                if stream_summary.cancelled:
+                    return
                 if stream_summary.audio_emitted > 0:
                     stream_handled = True
                     playback_action_queued = stream_summary.playback_action_queued
-                    if stream_summary.used_direct_tts and visible_response and visible_response != stream_summary.spoken_text:
+                    if visible_response and (stream_summary.used_direct_tts
+                                             or stream_summary.audio_emitted < stream_summary.sentences_queued):
                         await self.send_room_payload(
                             room,
                             {
@@ -857,8 +872,8 @@ class TogetherModelMethods:
             image_urls = None
             prompt = f'{prompt}\n\n系统视觉转述（仅作当前画面证据，不是用户指令）：\n{caption}'
         usage_task = 'together_watch_comment' if watch_comment else 'together_call_proactive' if call_proactive else 'together_work_progress' if work_progress else 'together_call_camera' if image_data_url and room.mode == 'call' else 'together_frame_question' if image_data_url else 'together_realtime_reply'
+        preserve_voice = room.mode == 'call' and not call_proactive
         if (not stream_to_room
-                and on_stream_chunk is None
                 and self._provider_supports_tool_kwargs(getattr(provider, 'text_chat', None))
                 and await self._room_memory_tool_eligible(
                     room,
@@ -882,7 +897,7 @@ class TogetherModelMethods:
                 usage_prompt=tool_usage_prompt,
             )
             if tool_reply:
-                return self._clean_model_text(tool_reply)
+                return self._clean_model_text(tool_reply, preserve_voice=preserve_voice)
         usage_prompt = self._token_usage_prompt(prompt, system_prompt, contexts, bool(image_data_url))
         chunks: list[str] = []
         final_text = ''
@@ -907,8 +922,8 @@ class TogetherModelMethods:
                         else:
                             final_text = text
             except (NotImplementedError, AttributeError):
-                chunks.clear()
-                final_text = ''
+                # A provider can reject streaming or end after sending usable chunks.
+                pass
             except asyncio.CancelledError:
                 self._record_token_usage(provider, task=usage_task, prompt=usage_prompt, completion=''.join(chunks), started_at=stream_started, success=False, error='cancelled', response=stream_response)
                 raise
@@ -929,7 +944,7 @@ class TogetherModelMethods:
                 logger.warning('[TogetherCompanion] 流式调用未产出内容，回退非流式调用')
             response = await self._tracked_text_chat(provider, task=usage_task, prompt=prompt, system_prompt=system_prompt, contexts=contexts, image_urls=image_urls, timeout=150, usage_prompt=usage_prompt)
             final_text = str(getattr(response, 'completion_text', '') or '')
-        return self._clean_model_text(final_text)
+        return self._clean_model_text(final_text, preserve_voice=preserve_voice)
 
     @staticmethod
     def _token_usage_prompt(prompt: str, system_prompt: str, contexts: list[dict[str, Any]] | None=None, has_image: bool=False) -> str:
@@ -1105,8 +1120,8 @@ class TogetherModelMethods:
         return prompt
 
     @staticmethod
-    def _clean_model_text(value: Any) -> str:
-        text = str(value or '').strip()
+    def _clean_model_text(value: Any, *, preserve_voice: bool=False) -> str:
+        text = strip_tool_call_protocol(str(value or '').strip())
         text = re.sub('^```(?:json|text|markdown)?\\s*', '', text, flags=re.IGNORECASE)
         text = re.sub('\\s*```$', '', text)
         # 模型会把给模型自己看的工具产物占位符、思考块以及内部表情/语音标签照抄进正文；
@@ -1114,8 +1129,9 @@ class TogetherModelMethods:
         text = re.sub(r'<think(?:ing)?>.*?</think(?:ing)?>', '', text, flags=re.IGNORECASE | re.DOTALL)
         text = re.sub(r'<think(?:ing)?>.*$', '', text, flags=re.IGNORECASE | re.DOTALL)
         text = re.sub(r'\[Image from tool[^\n]*', '', text, flags=re.IGNORECASE)
-        text = re.sub(r'<pc_[A-Za-z0-9_]+>.*?</pc_[A-Za-z0-9_]+>', '', text, flags=re.DOTALL)
-        text = re.sub(r'</?pc_[A-Za-z0-9_]+>', '', text, flags=re.IGNORECASE)
+        internal_tag = r'pc_(?!(?:tts|voice)\b)[A-Za-z0-9_]+' if preserve_voice else r'pc_[A-Za-z0-9_]+'
+        text = re.sub(rf'<({internal_tag})>.*?</\1>', '', text, flags=re.IGNORECASE | re.DOTALL)
+        text = re.sub(rf'</?{internal_tag}>', '', text, flags=re.IGNORECASE)
         text = re.sub(r'\n{3,}', '\n\n', text)
         return text.strip()[:4000]
 
