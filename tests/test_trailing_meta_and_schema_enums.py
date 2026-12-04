@@ -204,8 +204,8 @@ class TrailingMetaParsingAndStreamingTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.assertEqual(out_sentinel, "正文[[PCTTS:tok1]]")
 
-        # Voice markup <pc_tts> and ordinary '<' survive untouched.
-        flt_safe = InternalExpressionProtocolFilter()
+        # Voice markup is available to callers that request it. Ordinary '<' stays visible.
+        flt_safe = InternalExpressionProtocolFilter(preserve_voice_tags=True)
         out_safe = "".join((
             flt_safe.feed("<pc_"),
             flt_safe.feed("tts>你好</pc_tts> 且 1 < 2，尾号 <"),
