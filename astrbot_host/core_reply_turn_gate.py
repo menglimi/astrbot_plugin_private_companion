@@ -118,10 +118,13 @@ def install_core_reply_turn(event, run_context):
             try:
                 async for item in source_step(*args, **kwargs):
                     if getattr(item, "type", None) == "aborted":
-                        # The abort response is not delivered as text; release the
-                        # draft before it so the turn is not silent.
-                        for extra in _draft_agent_responses(gate, "aborted"):
-                            yield extra
+                        if _is_recall_aborted(event):
+                            gate["draft"] = None
+                        else:
+                            # The abort response is not delivered as text; release the
+                            # draft before it so the turn is not silent.
+                            for extra in _draft_agent_responses(gate, "aborted"):
+                                yield extra
                     yield item
             except (GeneratorExit, asyncio.CancelledError):
                 raise
@@ -191,6 +194,13 @@ def _is_skipped(event):
     getter = getattr(event, "get_extra", None)
     core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
     return isinstance(core, dict) and core.get("group_participation", {}).get("mode") == "skip"
+
+
+def _is_recall_aborted(event):
+    from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+    getter = getattr(event, "get_extra", None)
+    core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    return isinstance(core, dict) and bool(core.get("recall_aborted") or core.get("silent_suppressed"))
 
 
 def _clear_response_text(response):
@@ -278,7 +288,9 @@ async def close_core_reply_turn(event, response=None, *, release=False):
     if not isinstance(gate, dict) or gate.get("closed"):
         return
     if release:
-        if _should_release_on_close(gate, response):
+        if _is_recall_aborted(event):
+            gate["draft"] = None
+        elif _should_release_on_close(gate, response):
             await _send_draft(gate, "turn_end")
         elif gate.get("draft"):
             # The final answer is being delivered; the draft is superseded.
