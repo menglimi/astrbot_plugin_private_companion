@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 from collections import OrderedDict
+import hmac
 import io
 import json
 import logging
@@ -13,6 +14,12 @@ from PIL import Image
 from astrbot.api.web import request
 from companion_v2.conversation.media.models import MAX_IMAGE_BYTES
 from companion_v2.execution.models import TaskContext, TaskError, require
+from companion_v2.expression.reaction_dedup import (
+    TOMBSTONE_REASONS,
+    TOMBSTONE_TTL_MANUAL_DELETE,
+    TOMBSTONE_TTL_MANUAL_REJECT,
+    scan_catalog_duplicates,
+)
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
@@ -241,6 +248,13 @@ class SemanticWebAPI:
                         result["catalog"][kind]["recognized"] = stats[1]
                         result["catalog"][kind]["awaiting_confirmation"] = stats[2]
                         result["catalog"][kind]["manually_disabled"] = max(0, counts.get("0", 0) - stats[2])
+            if effective_reaction_owner is not None and "reaction" in result["catalog"]:
+                tomb_stats = service.store.count_reaction_tombstones(
+                    effective_reaction_owner, now=service.reactions._now_timestamp())
+                result["catalog"]["reaction"]["tombstone_count"] = tomb_stats["total"]
+                result["catalog"]["reaction"]["tombstone_reasons"] = tomb_stats["by_reason"]
+                result["catalog"]["reaction"]["dedup_edit_token"] = service.store.reaction_dedup_state_token(
+                    effective_reaction_owner)
             result["reaction_collection"] = (service.store.reaction_collection_summary(effective_reaction_owner)
                                              if effective_reaction_owner is not None else {"totals": {}, "recent": []})
         return result
@@ -330,14 +344,18 @@ class SemanticWebAPI:
             raise ValueError("JSON object required")
         action = data.get("action")
         action_box[0] = action
-        fields = {"configure": ("changes", "revision"), "import": ("content", "metadata"), "analyze": ("id",),
-                  "edit": ("id", "kind", "revision", "values", "enabled"), "delete": ("id", "kind", "revision"),
+        fields = {"configure": ("changes", "revision"), "import": ("content", "metadata", "allow_similar"), "analyze": ("id",),
+                  "edit": ("id", "kind", "revision", "values", "enabled"), "delete": ("id", "kind", "revision", "record_tombstone"),
                   "search": ("kind", "query"), "reindex": (),
                   "confirm_reaction": ("id", "revision"),
                   "reject_reaction": ("id", "revision"),
                   "batch_confirm_reactions": ("items", "ids", "all_awaiting"),
                   "batch_reject_reactions": ("items", "ids", "all_awaiting"),
-                  "reset_collection_failures": ()}
+                  "reset_collection_failures": (),
+                  "scan_reaction_duplicates": ("include_similar",),
+                  "cleanup_reaction_duplicates": ("edit_token", "mode", "remove_awaiting_ids", "merge_pairs"),
+                  "ignore_reaction_similar_pair": ("edit_token", "left_id", "right_id"),
+                  "clear_reaction_tombstones": ("edit_token", "reason")}
         if action not in fields or set(data) - {"target_id", "role_id", "session_id", "global", "action", *fields[action]}:
             raise ValueError("unsupported action or fields")
         selection = {k: data[k] for k in ("target_id", "role_id", "session_id", "global") if k in data}
@@ -368,9 +386,17 @@ class SemanticWebAPI:
             raise TaskError("host_image_invalid", "image base64 content is invalid") from None
         if not decoded:
             raise TaskError("host_image_invalid", "image content is empty")
+        allow_similar = data.get("allow_similar", False)
+        if type(allow_similar) is not bool:
+            raise ValueError("allow_similar must be boolean")
         image = inspect_image(decoded, 0)
-        item, created = service.reactions.import_image_with_status(owner, image, metadata)
-        return {"item": self.public(item), "created": created}
+        dedup_report = {}
+        item, created = service.reactions.import_image_with_status(
+            owner, image, metadata, allow_similar=allow_similar, dedup_report=dedup_report)
+        response = {"item": self.public(item), "created": created}
+        if dedup_report:
+            response["dedup"] = dedup_report
+        return response
 
     def _edit_sync(self, service, owner, context, data):
         kind, values = data["kind"], data["values"]
@@ -439,8 +465,17 @@ class SemanticWebAPI:
         item = service.store.get(owner, "reaction", item_id)
         if item["revision"] != revision or not self._is_awaiting_confirmation(item):
             raise TaskError("semantic_conflict", "reaction is not awaiting confirmation")
+        fp = service.reactions.compute_item_fingerprint(item)
         result = service.store.delete(owner, "reaction", item_id, expected=revision)
-        return {**result, "rejected": True, "id": item_id}
+        if fp is not None:
+            service.store.put_reaction_tombstone(
+                owner,
+                fp,
+                reason="manual_reject",
+                ttl_seconds=TOMBSTONE_TTL_MANUAL_REJECT,
+                now=service.reactions._now_timestamp(),
+            )
+        return {**result, "rejected": True, "id": item_id, "tombstone_recorded": fp is not None}
 
     @staticmethod
     def _parse_batch_targets(data):
@@ -554,7 +589,16 @@ class SemanticWebAPI:
                 if item["revision"] != revision or not self._is_awaiting_confirmation(item):
                     conflicts.append(item_id)
                     continue
+                fp = service.reactions.compute_item_fingerprint(item)
                 service.store.delete(owner, "reaction", item_id, expected=revision)
+                if fp is not None:
+                    service.store.put_reaction_tombstone(
+                        owner,
+                        fp,
+                        reason="manual_reject",
+                        ttl_seconds=TOMBSTONE_TTL_MANUAL_REJECT,
+                        now=service.reactions._now_timestamp(),
+                    )
                 rejected_ids.append(item_id)
             except TaskError as error:
                 if error.code == "semantic_conflict":
@@ -568,6 +612,228 @@ class SemanticWebAPI:
             "rejected_count": len(rejected_ids),
             "conflicts": conflicts,
             "missing": missing,
+        }
+
+    @staticmethod
+    def _verify_dedup_edit_token(service, owner, data):
+        token = data.get("edit_token")
+        if type(token) is not str or len(token) != 64:
+            raise ValueError("valid edit_token required")
+        expected = service.store.reaction_dedup_state_token(owner)
+        if not hmac.compare_digest(token, expected):
+            raise TaskError("semantic_conflict", "reaction catalog changed; rescan duplicates before applying")
+
+    def _attach_scan_thumbnails(self, service, owner, scan_result):
+        item_ids = set()
+        for pair in scan_result["awaiting_duplicates"]:
+            item_ids.add(pair["awaiting"]["id"])
+            item_ids.add(pair["matched"]["id"])
+        for group in scan_result["library_duplicate_groups"]:
+            item_ids.add(group["keep"]["id"])
+            for dup in group["remove"]:
+                item_ids.add(dup["id"])
+        for pair in scan_result["similar_pairs"]:
+            item_ids.add(pair["left"]["id"])
+            item_ids.add(pair["right"]["id"])
+        thumbs = {}
+        for item_id in item_ids:
+            try:
+                item = service.store.get(owner, "reaction", item_id)
+                thumbs[item_id] = self.reaction_thumbnail(service, item)
+            except Exception:
+                thumbs[item_id] = ""
+        for pair in scan_result["awaiting_duplicates"]:
+            pair["awaiting"]["thumbnail_url"] = thumbs.get(pair["awaiting"]["id"], "")
+            pair["matched"]["thumbnail_url"] = thumbs.get(pair["matched"]["id"], "")
+        for group in scan_result["library_duplicate_groups"]:
+            group["keep"]["thumbnail_url"] = thumbs.get(group["keep"]["id"], "")
+            for dup in group["remove"]:
+                dup["thumbnail_url"] = thumbs.get(dup["id"], "")
+        for pair in scan_result["similar_pairs"]:
+            pair["left"]["thumbnail_url"] = thumbs.get(pair["left"]["id"], "")
+            pair["right"]["thumbnail_url"] = thumbs.get(pair["right"]["id"], "")
+
+    def _scan_reaction_duplicates_sync(self, service, owner, data, validate):
+        include_similar = data.get("include_similar", True)
+        if type(include_similar) is not bool:
+            raise ValueError("include_similar must be boolean")
+        validate()
+        now = service.reactions._now_timestamp()
+        backfill = service.store.backfill_reaction_fingerprints(owner, now=now)
+        entries = service.store.list_reactions_with_fingerprints(owner)
+        usage_counts, affinity_scores = service.store.reaction_usage_and_affinity_stats(owner)
+        ignored_pairs = service.store.list_ignored_reaction_pairs(owner) if include_similar else ()
+        scan = scan_catalog_duplicates(
+            entries,
+            usage_counts=usage_counts,
+            affinity_scores=affinity_scores,
+            include_similar=include_similar,
+            ignored_pairs=ignored_pairs,
+        )
+        self._attach_scan_thumbnails(service, owner, scan)
+        return {
+            "edit_token": service.store.reaction_dedup_state_token(owner),
+            "backfilled": backfill["backfilled"],
+            "total_scanned": scan["total_scanned"],
+            "awaiting_duplicates": scan["awaiting_duplicates"],
+            "library_duplicate_groups": scan["library_duplicate_groups"],
+            "similar_pairs": scan["similar_pairs"],
+            "tombstone_stats": service.store.count_reaction_tombstones(owner, now=now),
+        }
+
+    def _cleanup_reaction_duplicates_sync(self, service, owner, data, validate):
+        mode = data.get("mode")
+        if mode not in ("awaiting_duplicates", "merge_library", "both"):
+            raise ValueError("invalid duplicate cleanup mode")
+        validate()
+        self._verify_dedup_edit_token(service, owner, data)
+        now = service.reactions._now_timestamp()
+        service.store.backfill_reaction_fingerprints(owner, now=now)
+
+        removed_awaiting_ids = []
+        merged_pairs = []
+        skipped = []
+
+        if mode in ("awaiting_duplicates", "both"):
+            raw_ids = data.get("remove_awaiting_ids")
+            requested_ids = None
+            if raw_ids is not None:
+                if type(raw_ids) is not list or len(raw_ids) > 200:
+                    raise ValueError("remove_awaiting_ids must be a bounded list")
+                seen_ids = set()
+                requested_ids = []
+                for item_id in raw_ids:
+                    if type(item_id) is not str or not 0 < len(item_id) <= 200 or item_id in seen_ids:
+                        raise ValueError("invalid awaiting duplicate id")
+                    seen_ids.add(item_id)
+                    requested_ids.append(item_id)
+            entries = service.store.list_reactions_with_fingerprints(owner)
+            usage_counts, affinity_scores = service.store.reaction_usage_and_affinity_stats(owner)
+            verified_scan = scan_catalog_duplicates(
+                entries,
+                usage_counts=usage_counts,
+                affinity_scores=affinity_scores,
+                include_similar=False,
+            )
+            verified_map = {
+                pair["awaiting"]["id"]: pair["awaiting"]["revision"]
+                for pair in verified_scan["awaiting_duplicates"]
+            }
+            target_ids = list(verified_map) if requested_ids is None else requested_ids
+            for item_id in target_ids:
+                expected_rev = verified_map.get(item_id)
+                if expected_rev is None:
+                    skipped.append({"id": item_id, "reason": "not_verified_awaiting_duplicate"})
+                    continue
+                try:
+                    service.store.delete(owner, "reaction", item_id, expected=expected_rev)
+                    removed_awaiting_ids.append(item_id)
+                except TaskError as error:
+                    if error.code in ("semantic_conflict", "semantic_item_missing"):
+                        skipped.append({"id": item_id, "reason": error.code})
+                    else:
+                        raise
+
+        if mode in ("merge_library", "both"):
+            raw_pairs = data.get("merge_pairs")
+            if raw_pairs is None:
+                if mode == "merge_library":
+                    raise ValueError("merge_pairs required for merge_library mode")
+                raw_pairs = []
+            if type(raw_pairs) is not list or len(raw_pairs) > 200:
+                raise ValueError("merge_pairs must be a bounded list")
+            parsed_pairs = []
+            keep_set = set()
+            remove_set = set()
+            for entry in raw_pairs:
+                if type(entry) is not dict or set(entry) - {"keep_id", "remove_id", "keep_revision", "remove_revision"}:
+                    raise ValueError("invalid merge pair entry")
+                keep_id = entry.get("keep_id")
+                remove_id = entry.get("remove_id")
+                if (type(keep_id) is not str or not 0 < len(keep_id) <= 200
+                        or type(remove_id) is not str or not 0 < len(remove_id) <= 200
+                        or keep_id == remove_id or remove_id in remove_set):
+                    raise ValueError("invalid merge pair ids")
+                keep_rev = entry.get("keep_revision")
+                remove_rev = entry.get("remove_revision")
+                if keep_rev is not None and type(keep_rev) is not int:
+                    raise ValueError("invalid keep_revision")
+                if remove_rev is not None and type(remove_rev) is not int:
+                    raise ValueError("invalid remove_revision")
+                keep_set.add(keep_id)
+                remove_set.add(remove_id)
+                parsed_pairs.append((keep_id, remove_id, keep_rev, remove_rev))
+            if keep_set & remove_set:
+                raise ValueError("merge_pairs cannot both keep and remove the same reaction")
+            # Track live revision per keep_id when multiple duplicates merge into the same keeper.
+            live_keep_revisions = {}
+            for keep_id, remove_id, keep_rev, remove_rev in parsed_pairs:
+                effective_keep_rev = live_keep_revisions.get(keep_id, keep_rev)
+                try:
+                    merged = service.store.merge_reaction_duplicate(
+                        owner,
+                        keep_id,
+                        remove_id,
+                        expected_keep_revision=effective_keep_rev,
+                        expected_remove_revision=remove_rev,
+                    )
+                    live_keep_revisions[keep_id] = merged["keep_revision"]
+                    merged_pairs.append(merged)
+                except TaskError as error:
+                    if error.code in ("semantic_conflict", "semantic_item_missing"):
+                        skipped.append({"keep_id": keep_id, "remove_id": remove_id, "reason": error.code})
+                    else:
+                        raise
+
+        if removed_awaiting_ids or merged_pairs:
+            service.reactions.clear_lookups()
+
+        return {
+            "removed_awaiting_ids": removed_awaiting_ids,
+            "removed_awaiting_count": len(removed_awaiting_ids),
+            "merged_pairs": merged_pairs,
+            "merged_count": len(merged_pairs),
+            "skipped": skipped,
+            "edit_token": service.store.reaction_dedup_state_token(owner),
+        }
+
+    def _ignore_reaction_similar_pair_sync(self, service, owner, data, validate):
+        left_id = data.get("left_id")
+        right_id = data.get("right_id")
+        if (type(left_id) is not str or not 0 < len(left_id) <= 200
+                or type(right_id) is not str or not 0 < len(right_id) <= 200
+                or left_id == right_id):
+            raise ValueError("distinct reaction IDs required")
+        validate()
+        self._verify_dedup_edit_token(service, owner, data)
+        # Ensure both reactions belong to this owner's catalog before recording the pair.
+        service.store.get(owner, "reaction", left_id)
+        service.store.get(owner, "reaction", right_id)
+        a, b = service.store.add_ignored_reaction_pair(
+            owner,
+            left_id,
+            right_id,
+            now=service.reactions._now_timestamp(),
+        )
+        return {
+            "ignored": True,
+            "left_id": a,
+            "right_id": b,
+            "edit_token": service.store.reaction_dedup_state_token(owner),
+        }
+
+    def _clear_reaction_tombstones_sync(self, service, owner, data, validate):
+        reason = data.get("reason")
+        if reason is not None and (type(reason) is not str or reason not in TOMBSTONE_REASONS):
+            raise ValueError("invalid tombstone reason")
+        validate()
+        self._verify_dedup_edit_token(service, owner, data)
+        cleared = service.store.clear_reaction_tombstones(owner, reason=reason)
+        return {
+            "cleared": cleared,
+            "tombstone_stats": service.store.count_reaction_tombstones(
+                owner, now=service.reactions._now_timestamp()),
+            "edit_token": service.store.reaction_dedup_state_token(owner),
         }
 
     async def post(self):
@@ -593,7 +859,9 @@ class SemanticWebAPI:
                 result = await asyncio.to_thread(_reset_sync)
                 return self.response(result)
             is_reaction_action = (action in ("import", "analyze", "confirm_reaction", "reject_reaction",
-                                             "batch_confirm_reactions", "batch_reject_reactions")
+                                             "batch_confirm_reactions", "batch_reject_reactions",
+                                             "scan_reaction_duplicates", "cleanup_reaction_duplicates",
+                                             "ignore_reaction_similar_pair", "clear_reaction_tombstones")
                                   or (action in ("edit", "delete", "search") and data.get("kind") == "reaction"))
             if context is None and not (is_reaction_action and reaction_owner is not None):
                 settings = self.controller.settings
@@ -621,6 +889,14 @@ class SemanticWebAPI:
                 result = await asyncio.to_thread(self._batch_confirm_reactions_sync, service, owner, data, validate)
             elif action == "batch_reject_reactions":
                 result = await asyncio.to_thread(self._batch_reject_reactions_sync, service, owner, data, validate)
+            elif action == "scan_reaction_duplicates":
+                result = await asyncio.to_thread(self._scan_reaction_duplicates_sync, service, owner, data, validate)
+            elif action == "cleanup_reaction_duplicates":
+                result = await asyncio.to_thread(self._cleanup_reaction_duplicates_sync, service, owner, data, validate)
+            elif action == "ignore_reaction_similar_pair":
+                result = await asyncio.to_thread(self._ignore_reaction_similar_pair_sync, service, owner, data, validate)
+            elif action == "clear_reaction_tombstones":
+                result = await asyncio.to_thread(self._clear_reaction_tombstones_sync, service, owner, data, validate)
             elif action == "search":
                 kind, text = data["kind"], data["query"]
                 if kind not in ("reaction", "slang") or type(text) is not str or not 0 < len(text.strip()) <= 2000:
@@ -633,9 +909,29 @@ class SemanticWebAPI:
                 if (data["kind"] != "reaction" or type(data["id"]) is not str or not data["id"]
                         or type(data["revision"]) is not int):
                     raise ValueError("reaction ID and revision required")
+                record_tombstone = data.get("record_tombstone", True)
+                if type(record_tombstone) is not bool:
+                    raise ValueError("record_tombstone must be boolean")
                 def _delete_sync():
                     validate()
-                    return service.store.delete(owner, "reaction", data["id"], expected=data["revision"])
+                    fp = None
+                    if record_tombstone:
+                        try:
+                            existing = service.store.get(owner, "reaction", data["id"])
+                            if existing["revision"] == data["revision"]:
+                                fp = service.reactions.compute_item_fingerprint(existing)
+                        except TaskError:
+                            fp = None
+                    deleted = service.store.delete(owner, "reaction", data["id"], expected=data["revision"])
+                    if record_tombstone and fp is not None:
+                        service.store.put_reaction_tombstone(
+                            owner,
+                            fp,
+                            reason="manual_delete",
+                            ttl_seconds=TOMBSTONE_TTL_MANUAL_DELETE,
+                            now=service.reactions._now_timestamp(),
+                        )
+                    return {**deleted, "tombstone_recorded": bool(record_tombstone and fp is not None)}
                 result = await asyncio.to_thread(_delete_sync)
             else:
                 await asyncio.to_thread(self._clear_reindex_sync, service, context)

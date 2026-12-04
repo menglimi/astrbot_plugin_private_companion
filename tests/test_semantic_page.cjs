@@ -20,6 +20,14 @@ function catalog(kind, name) {
 
 function harness(group = false) {
   const requests = [];
+  let nextTimerId = 1;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, {id, fn, ms});
+    return id;
+  };
+  const fakeClearTimeout = id => { timers.delete(id); };
   const window = {
     CompanionProduct: {
       hosted: () => true, scopeKey: () => 'same-role',
@@ -51,7 +59,10 @@ function harness(group = false) {
     readAsDataURL(file) { this.result = file.dataUrl; this.onload?.(); }
   }
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/workbench-page.js"), "utf8"), {window});
-  vm.runInNewContext(source, {window, AbortController, FormData: FormDataStub, FileReader: FileReaderStub});
+  vm.runInNewContext(source, {
+    window, AbortController, FormData: FormDataStub, FileReader: FileReaderStub,
+    setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
+  });
   function root() {
     const handlers = {};
     return {
@@ -71,7 +82,18 @@ function harness(group = false) {
       },
     };
   }
-  return {page: window.CompanionSemanticPage, requests, root};
+  return {
+    page: window.CompanionSemanticPage,
+    window,
+    requests,
+    root,
+    timers,
+    flushTimers() {
+      const pending = Array.from(timers.values());
+      timers.clear();
+      for (const entry of pending) entry.fn();
+    },
+  };
 }
 
 test('late response from a previous mount cannot overwrite the current catalog', async () => {
@@ -401,22 +423,29 @@ test('one button recognizes every pending reaction card and exposes progress', a
     id: 'reaction-' + (index + 1), kind: 'reaction', revision: 1, enabled: true,
     payload: {name, analysis: 'pending'},
   }));
+  assert.equal(requests[0].values.collection_filter, 'enabled');
   requests[0].resolve({...settingsCatalog(), catalog: {reaction: {pending: 2}}, items: pending});
   await flush();
   assert.match(node.innerHTML, /批量识别待补全 \(2\)/);
 
   node.click('[data-semantic]', {semantic: 'analyze-pending'});
-  assert.equal(requests[1].values.action, 'analyze');
-  assert.equal(requests[1].values.id, 'reaction-1');
-  requests[1].resolve({item: {...pending[0], payload: {name: 'one', analysis: 'manual'}}});
+  // Default enabled filter triggers an unfiltered page-1 scan so pending awaiting/disabled items are not missed.
+  assert.equal(requests[1].method, 'GET');
+  assert.equal(requests[1].values.collection_filter, undefined);
+  requests[1].resolve({...settingsCatalog(), catalog: {reaction: {pending: 2}}, items: pending, next_after: null});
   await flush();
   assert.equal(requests[2].values.action, 'analyze');
-  assert.equal(requests[2].values.id, 'reaction-2');
-  requests[2].resolve({item: {...pending[1], payload: {name: 'two', analysis: 'manual'}}});
+  assert.equal(requests[2].values.id, 'reaction-1');
+  requests[2].resolve({item: {...pending[0], payload: {name: 'one', analysis: 'manual'}}});
+  await flush();
+  assert.equal(requests[3].values.action, 'analyze');
+  assert.equal(requests[3].values.id, 'reaction-2');
+  requests[3].resolve({item: {...pending[1], payload: {name: 'two', analysis: 'manual'}}});
   await flush();
 
-  assert.equal(requests[3].method, 'GET');
-  requests[3].resolve({...settingsCatalog(), items: pending.map(item => ({
+  assert.equal(requests[4].method, 'GET');
+  assert.equal(requests[4].values.collection_filter, 'enabled');
+  requests[4].resolve({...settingsCatalog(), items: pending.map(item => ({
     ...item, payload: {...item.payload, analysis: 'manual'},
   }))});
   await flush();
@@ -437,22 +466,29 @@ test('batch analysis scans unloaded pages even when the visible page has no pend
   requests[0].resolve({...settingsCatalog(), catalog: {reaction: {total: 26, pending: 2}},
     items: first, next_after: 'reaction-024'});
   await flush();
+  // Switch to "all" tab to exercise cursor continuation from loaded page 1.
+  node.click('[data-semantic-filter]', {semanticFilter: 'all'});
+  assert.equal(requests[1].method, 'GET');
+  assert.equal(requests[1].values.collection_filter, undefined);
+  requests[1].resolve({...settingsCatalog(), catalog: {reaction: {total: 26, pending: 2}},
+    items: first, next_after: 'reaction-024'});
+  await flush();
   assert.match(node.innerHTML, /批量识别待补全 \(2\)/);
   node.click('[data-semantic]', {semantic: 'analyze-pending'});
-  assert.equal(requests[1].method, 'GET');
-  assert.equal(requests[1].values.kind, 'reaction');
-  assert.equal(requests[1].values.after, 'reaction-024');
-  requests[1].resolve({...settingsCatalog(), items: second, next_after: null});
+  assert.equal(requests[2].method, 'GET');
+  assert.equal(requests[2].values.kind, 'reaction');
+  assert.equal(requests[2].values.after, 'reaction-024');
+  requests[2].resolve({...settingsCatalog(), items: second, next_after: null});
   await flush();
-  assert.equal(requests[2].values.action, 'analyze');
-  assert.equal(requests[2].values.id, 'reaction-025');
-  requests[2].resolve({item: {...second[0], payload: {...second[0].payload, analysis: 'analyzed'}}});
+  assert.equal(requests[3].values.action, 'analyze');
+  assert.equal(requests[3].values.id, 'reaction-025');
+  requests[3].resolve({item: {...second[0], payload: {...second[0].payload, analysis: 'analyzed'}}});
   await flush();
-  assert.equal(requests[3].values.id, 'reaction-026');
-  requests[3].resolve({item: {...second[1], payload: {...second[1].payload, analysis: 'analyzed'}}});
+  assert.equal(requests[4].values.id, 'reaction-026');
+  requests[4].resolve({item: {...second[1], payload: {...second[1].payload, analysis: 'analyzed'}}});
   await flush();
-  assert.equal(requests[4].method, 'GET');
-  requests[4].resolve({...settingsCatalog(), catalog: {reaction: {total: 26, pending: 0}},
+  assert.equal(requests[5].method, 'GET');
+  requests[5].resolve({...settingsCatalog(), catalog: {reaction: {total: 26, pending: 0}},
     items: first, next_after: 'reaction-024'});
   await flush();
   assert.match(node.innerHTML, /已识别 2 张/);
@@ -1178,4 +1214,577 @@ test('batch analysis scans full unfiltered catalog from page 1 when a non-all fi
   await flush();
   assert.match(node.innerHTML, /已识别 2 张/);
   page.unmount();
+});
+
+test('expression view exposes dedup policy setting, tombstone reset with edit_token, and similar_items badge', async () => {
+  const {page, requests, root} = harness();
+  const node = root();
+  page.mount(node, {view: 'expression'});
+
+  const token = 'a'.repeat(64);
+  requests[0].resolve({
+    ...settingsCatalog(5, {reactions_dedup_mode: 'perceptual'}),
+    catalog: {
+      reaction: {
+        total: 2, enabled: 1, disabled: 1, manually_disabled: 0, awaiting_confirmation: 1,
+        tombstone_count: 4,
+        tombstone_reasons: {manual_reject: 2, manual_delete: 1, vlm_rejected: 1},
+        dedup_edit_token: token,
+      },
+    },
+    reaction_collection: {
+      totals: {group_capture: {duplicate: 3, cancelled: 1}},
+      recent: [
+        {scope: 'group_capture', status: 'duplicate', code: 'perceptual_duplicate', detail: '命中视觉去重', updated_at: 1700000000},
+        {scope: 'group_capture', status: 'cancelled', code: 'message_withdrawn', detail: '原消息已撤回', updated_at: 1700000001},
+      ],
+    },
+    items: [
+      {
+        id: 'await-sim', kind: 'reaction', revision: 1, enabled: false,
+        payload: {
+          name: '换字新图', description: '带新配字', analysis: 'auto_reviewed',
+          collection_state: 'awaiting_confirmation',
+          similar_items: [{id: 'lib-1', title: '经典原图', similarity: 0.94, kind: 'caption_variant', label: '疑似同底图换字变体'}],
+        },
+      },
+    ],
+  });
+  await flush();
+
+  assert.match(node.innerHTML, /去重策略/);
+  assert.match(node.innerHTML, /智能视觉去重（默认）/);
+  assert.match(node.innerHTML, /仅精确字节去重/);
+  assert.match(node.innerHTML, /重置拒绝记忆 \(4\)/);
+  assert.match(node.innerHTML, /扫描去重/);
+  assert.match(node.innerHTML, /与库内《经典原图》相似（换字变体 94%）/);
+  assert.match(node.innerHTML, /视觉去重/);
+  assert.match(node.innerHTML, /消息已撤回/);
+
+  // Save dedup mode change
+  node.submit('semanticSettings', {...FORM, reactions_dedup_mode: 'exact_only'});
+  assert.equal(requests[1].values.action, 'configure');
+  assert.equal(requests[1].values.changes.reactions_dedup_mode, 'exact_only');
+  requests[1].resolve({settings: {...settingsCatalog(6, {reactions_dedup_mode: 'exact_only'}).settings}});
+  await flush();
+  requests[2].resolve({
+    ...settingsCatalog(6, {reactions_dedup_mode: 'exact_only'}),
+    catalog: {reaction: {total: 2, enabled: 1, disabled: 1, awaiting_confirmation: 1, tombstone_count: 4, dedup_edit_token: token}},
+    items: [],
+  });
+  await flush();
+
+  // Trigger tombstone reset with edit_token
+  await node.click('[data-semantic]', {semantic: 'clear-tombstones'});
+  assert.equal(requests[3].values.action, 'clear_reaction_tombstones');
+  assert.equal(requests[3].values.edit_token, token);
+  requests[3].resolve({cleared: 4, tombstone_stats: {total: 0}, edit_token: 'b'.repeat(64)});
+  await flush();
+  requests[4].resolve({
+    ...settingsCatalog(6, {reactions_dedup_mode: 'exact_only'}),
+    catalog: {reaction: {total: 2, enabled: 1, disabled: 1, awaiting_confirmation: 1, tombstone_count: 0, dedup_edit_token: 'b'.repeat(64)}},
+    items: [],
+  });
+  await flush();
+  assert.match(node.innerHTML, /已清空 4 条拒绝记忆/);
+  page.unmount();
+});
+
+test('scan duplicates panel previews pairs, allows keeper swap, and cleans up with edit_token', async () => {
+  const {page, requests, root, timers, flushTimers} = harness();
+  const node = root();
+  page.mount(node, {view: 'expression'});
+
+  const token1 = 'c'.repeat(64);
+  const token2 = 'd'.repeat(64);
+  requests[0].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 4, enabled: 2, disabled: 2, awaiting_confirmation: 2, dedup_edit_token: token1}},
+    items: [],
+  });
+  await flush();
+
+  // Click "扫描去重"
+  node.click('[data-semantic]', {semantic: 'scan-duplicates'});
+  assert.equal(requests[1].values.action, 'scan_reaction_duplicates');
+  requests[1].resolve({
+    edit_token: token1,
+    total_scanned: 4,
+    backfilled: 4,
+    awaiting_duplicates: [
+      {
+        awaiting: {id: 'a-dup', revision: 1, title: '待确认重复', resolution: '240×160', thumbnail_url: ''},
+        matched: {id: 'lib-keep', revision: 2, enabled: true, title: '库内原图', resolution: '240×160', thumbnail_url: ''},
+        match_tier: 'perceptual_hard',
+        similarity: 0.998,
+      },
+    ],
+    library_duplicate_groups: [
+      {
+        group_id: 'lib-high',
+        keep: {id: 'lib-high', revision: 3, enabled: true, title: '高清主图', resolution: '1080×1368', usage_count: 5, affinity_score: 2},
+        remove: [{id: 'lib-low', revision: 1, enabled: true, title: '低清旧图', resolution: '500×633', usage_count: 1, affinity_score: 0, similarity: 0.999}],
+      },
+    ],
+    similar_pairs: [
+      {
+        left: {id: 'a-var', title: '换字版'},
+        right: {id: 'lib-high', title: '高清主图'},
+        kind: 'caption_variant',
+        label: '疑似同底图换字变体',
+        similarity: 0.93,
+      },
+    ],
+    tombstone_stats: {total: 1},
+  });
+  await flush();
+
+  assert.match(node.innerHTML, /表情库去重审查/);
+  assert.match(node.innerHTML, /一键清理待确认重复 \(1\)/);
+  assert.match(node.innerHTML, /库内原图/);
+  assert.match(node.innerHTML, /高清主图/);
+  assert.match(node.innerHTML, /低清旧图/);
+  assert.match(node.innerHTML, /疑似同底图换字变体/);
+
+  // Swap keeper inside library group to lib-low, then merge the group (stages non-blocking undo toast)
+  node.click('[data-semantic-dedup-keep]', {semanticDedupKeep: 'lib-low', semanticDedupGroup: 'lib-high'});
+  await node.click('[data-semantic-merge-group]', {semanticMergeGroup: 'lib-high'});
+  assert.equal(timers.size, 1, 'group merge stages non-blocking undo timer');
+  assert.match(node.innerHTML, /semantic-dedup-panel/, 'dedup panel stays open');
+  assert.match(node.innerHTML, /已合并 1 组/);
+  assert.match(node.innerHTML, /保留《低清旧图》，移除 1 项重复素材/);
+  assert.match(node.innerHTML, /库内重复 0 组/, 'header badge counts update live');
+
+  // Let undo timer expire -> submits cleanup_reaction_duplicates with swapped keeper and keeps panel open!
+  flushTimers();
+  assert.equal(requests[2].values.action, 'cleanup_reaction_duplicates');
+  assert.equal(requests[2].values.edit_token, token1);
+  assert.equal(requests[2].values.mode, 'merge_library');
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[2].values.merge_pairs)), [
+    {keep_id: 'lib-low', remove_id: 'lib-high', keep_revision: 1, remove_revision: 3},
+  ]);
+  requests[2].resolve({
+    removed_awaiting_ids: [], removed_awaiting_count: 0,
+    merged_pairs: [{keep_id: 'lib-low', remove_id: 'lib-high', keep_revision: 2}],
+    merged_count: 1, skipped: [], edit_token: token2,
+  });
+  await flush();
+  requests[3].resolve({...settingsCatalog(), catalog: {reaction: {total: 3, enabled: 1, disabled: 2, awaiting_confirmation: 2}}, items: []});
+  await flush();
+  assert.match(node.innerHTML, /semantic-dedup-panel/, 'dedup panel remains open after merge commit');
+  assert.match(node.innerHTML, /已合并 1 项库内重复表情/);
+  assert.match(node.innerHTML, /一键清理待确认重复 \(1\)/, 'remaining awaiting duplicate stays visible in place');
+  page.unmount();
+});
+
+test('soft-match quick merge supports non-blocking undo toast, primary swap, and delayed commit', async () => {
+  const {page, requests, root, timers, flushTimers} = harness();
+  const node = root();
+  page.mount(node, {view: 'expression'});
+
+  const token1 = 'e'.repeat(64);
+  const token2 = 'f'.repeat(64);
+  const itemPrimary = {id: 'lib-main', kind: 'reaction', revision: 4, enabled: true, payload: {name: '高清原版'}};
+  const itemVariant = {id: 'lib-cap', kind: 'reaction', revision: 2, enabled: true, payload: {name: '换字副本'}};
+  requests[0].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 2, enabled: 2, disabled: 0, dedup_edit_token: token1}},
+    items: [itemPrimary, itemVariant],
+  });
+  await flush();
+
+  node.click('[data-semantic]', {semantic: 'scan-duplicates'});
+  requests[1].resolve({
+    edit_token: token1,
+    total_scanned: 2,
+    backfilled: 0,
+    awaiting_duplicates: [],
+    library_duplicate_groups: [],
+    similar_pairs: [
+      {
+        left: {id: 'lib-cap', revision: 2, enabled: true, title: '换字副本', width: 256, height: 256, usage_count: 1, affinity_score: 0},
+        right: {id: 'lib-main', revision: 4, enabled: true, title: '高清原版', width: 512, height: 512, usage_count: 8, affinity_score: 3},
+        kind: 'caption_variant',
+        label: '疑似同底图换字变体',
+        similarity: 0.94,
+      },
+    ],
+    tombstone_stats: {total: 0},
+  });
+  await flush();
+
+  assert.match(node.innerHTML, /保留主图合并/);
+  assert.match(node.innerHTML, /标记为不同（忽略）/);
+  assert.match(node.innerHTML, /切换主图/);
+  const pairKey = 'lib-cap::lib-main';
+
+  // 1. Click 「保留主图合并」: opens non-blocking 「已合并 · 撤销」 toast, optimistically hides duplicate, ZERO POST yet!
+  await node.click('[data-semantic-soft-merge]', {semanticSoftMerge: pairKey});
+  assert.equal(requests.length, 2, 'soft merge must wait for undo window before committing destructive POST');
+  assert.equal(timers.size, 1, 'undo window timer must be armed');
+  assert.match(node.innerHTML, /semantic-undo-toast/);
+  assert.match(node.innerHTML, /已合并/);
+  assert.match(node.innerHTML, /保留《高清原版》，移除《换字副本》/);
+  assert.match(node.innerHTML, /data-semantic="undo-soft-merge"[^>]*>撤销</);
+  assert.doesNotMatch(node.innerHTML, /data-semantic-open="lib-cap"/, 'removed sticker optimistically hidden');
+
+  // 2. Click 「撤销」 within undo window: cancels timer, sends ZERO POST, restores both catalog row and soft pair!
+  node.click('[data-semantic]', {semantic: 'undo-soft-merge'});
+  assert.equal(timers.size, 0, 'undo must cancel commit timer');
+  assert.equal(requests.length, 2, 'undo must never send a merge POST');
+  assert.doesNotMatch(node.innerHTML, /semantic-undo-toast/);
+  assert.match(node.innerHTML, /已撤销合并/);
+  assert.match(node.innerHTML, /data-semantic-open="lib-cap"/, 'removed sticker restored to catalog');
+  assert.match(node.innerHTML, /data-semantic-soft-merge="lib-cap::lib-main"/, 'soft pair restored');
+
+  // 3. Swap primary to lib-cap, click 「保留主图合并」, and let undo window timer expire -> commits merge with swapped primary!
+  node.click('[data-semantic-soft-swap]', {semanticSoftSwap: pairKey});
+  await node.click('[data-semantic-soft-merge]', {semanticSoftMerge: pairKey});
+  assert.match(node.innerHTML, /保留《换字副本》，移除《高清原版》/);
+  assert.equal(requests.length, 2);
+
+  flushTimers();
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].values.action, 'cleanup_reaction_duplicates');
+  assert.equal(requests[2].values.edit_token, token1);
+  assert.equal(requests[2].values.mode, 'merge_library');
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[2].values.merge_pairs)), [
+    {keep_id: 'lib-cap', remove_id: 'lib-main', keep_revision: 2, remove_revision: 4},
+  ]);
+  requests[2].resolve({
+    removed_awaiting_ids: [], removed_awaiting_count: 0,
+    merged_pairs: [{keep_id: 'lib-cap', remove_id: 'lib-main', keep_revision: 3}],
+    merged_count: 1, skipped: [], edit_token: token2,
+  });
+  await flush();
+  assert.equal(requests[3].method, 'GET');
+  requests[3].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 1, enabled: 1, disabled: 0, dedup_edit_token: token2}},
+    items: [itemVariant],
+  });
+  await flush();
+  assert.doesNotMatch(node.innerHTML, /semantic-undo-toast/);
+  assert.match(node.innerHTML, /已合并相似表情：保留《换字副本》/);
+  page.unmount();
+});
+
+test('soft-match ignore persists via ignore_reaction_similar_pair and flushes any pending soft merge first', async () => {
+  const {page, requests, root} = harness();
+  const node = root();
+  page.mount(node, {view: 'expression'});
+
+  const token1 = '1'.repeat(64);
+  const token2 = '2'.repeat(64);
+  const token3 = '3'.repeat(64);
+  requests[0].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 3, enabled: 3, disabled: 0, dedup_edit_token: token1}},
+    items: [
+      {id: 'r-a', kind: 'reaction', revision: 1, enabled: true, payload: {name: '主图甲'}},
+      {id: 'r-b', kind: 'reaction', revision: 1, enabled: true, payload: {name: '相似乙'}},
+      {id: 'r-c', kind: 'reaction', revision: 1, enabled: true, payload: {name: '换字丙'}},
+    ],
+  });
+  await flush();
+
+  node.click('[data-semantic]', {semantic: 'scan-duplicates'});
+  requests[1].resolve({
+    edit_token: token1,
+    total_scanned: 3,
+    backfilled: 0,
+    awaiting_duplicates: [],
+    library_duplicate_groups: [],
+    similar_pairs: [
+      {
+        left: {id: 'r-a', revision: 1, enabled: true, title: '主图甲', usage_count: 5},
+        right: {id: 'r-b', revision: 1, enabled: true, title: '相似乙', usage_count: 1},
+        kind: 'similar_visual',
+        label: '疑似视觉相似',
+        similarity: 0.91,
+      },
+      {
+        left: {id: 'r-a', revision: 1, enabled: true, title: '主图甲', usage_count: 5},
+        right: {id: 'r-c', revision: 1, enabled: true, title: '换字丙', usage_count: 2},
+        kind: 'caption_variant',
+        label: '疑似同底图换字变体',
+        similarity: 0.90,
+      },
+    ],
+    tombstone_stats: {total: 0},
+  });
+  await flush();
+
+  // Stage merge on (r-a, r-b), then immediately click 「标记为不同（忽略）」 on (r-a, r-c)
+  await node.click('[data-semantic-soft-merge]', {semanticSoftMerge: 'r-a::r-b'});
+  assert.equal(requests.length, 2);
+
+  const ignorePromise = node.click('[data-semantic-soft-ignore]', {semanticSoftIgnore: 'r-a::r-c'});
+  // Must flush pending merge first using token1
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].values.action, 'cleanup_reaction_duplicates');
+  assert.equal(requests[2].values.edit_token, token1);
+  requests[2].resolve({
+    removed_awaiting_ids: [], removed_awaiting_count: 0,
+    merged_pairs: [{keep_id: 'r-a', remove_id: 'r-b', keep_revision: 2}],
+    merged_count: 1, skipped: [], edit_token: token2,
+  });
+  await flush();
+
+  // Then submits ignore_reaction_similar_pair with the fresh token2!
+  assert.equal(requests.length, 4);
+  assert.equal(requests[3].values.action, 'ignore_reaction_similar_pair');
+  assert.equal(requests[3].values.edit_token, token2);
+  assert.equal(requests[3].values.left_id, 'r-a');
+  assert.equal(requests[3].values.right_id, 'r-c');
+  requests[3].resolve({ignored: true, left_id: 'r-a', right_id: 'r-c', edit_token: token3});
+  await ignorePromise;
+  await flush();
+
+  assert.match(node.innerHTML, /已标记为不同，后续扫描将忽略此对/);
+  assert.doesNotMatch(node.innerHTML, /data-semantic-soft-ignore="r-a::r-c"/);
+  page.unmount();
+});
+
+test('dedup group merge supports instant undo, in-place bulk cleanup, celebratory completion banner, and scroll anchor lock', async () => {
+  const {page, window, requests, root, timers, flushTimers} = harness();
+  const node = root();
+  let panelTop = 240;
+  const scrollCalls = [];
+  window.scrollBy = (dx, dy) => { scrollCalls.push({dx, dy}); panelTop -= dy; };
+  node.querySelector = sel => sel === '.semantic-dedup-panel'
+    ? {getBoundingClientRect: () => ({top: panelTop})}
+    : null;
+
+  page.mount(node, {view: 'expression'});
+  const token1 = 'a'.repeat(64);
+  const token2 = 'b'.repeat(64);
+  const token3 = 'c'.repeat(64);
+  const items = [
+    {id: 'g1-keep', kind: 'reaction', revision: 2, enabled: true, payload: {name: '猫猫主图'}},
+    {id: 'g1-dup', kind: 'reaction', revision: 1, enabled: true, payload: {name: '猫猫副本'}},
+    {id: 'aw-dup', kind: 'reaction', revision: 1, enabled: false, payload: {name: '待确认重复', collection_state: 'awaiting_confirmation'}},
+    {id: 'sim-left', kind: 'reaction', revision: 1, enabled: true, payload: {name: '换字左图'}},
+  ];
+  requests[0].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 4, enabled: 3, disabled: 1, awaiting_confirmation: 1, dedup_edit_token: token1}},
+    items,
+  });
+  await flush();
+
+  node.click('[data-semantic]', {semantic: 'scan-duplicates'});
+  requests[1].resolve({
+    edit_token: token1,
+    total_scanned: 4,
+    awaiting_duplicates: [
+      {
+        awaiting: {id: 'aw-dup', revision: 1, title: '待确认重复', resolution: '200×200'},
+        matched: {id: 'g1-keep', revision: 2, enabled: true, title: '猫猫主图', resolution: '512×512'},
+        match_tier: 'perceptual_hard',
+        similarity: 0.99,
+      },
+    ],
+    library_duplicate_groups: [
+      {
+        group_id: 'g1-keep',
+        keep: {id: 'g1-keep', revision: 2, enabled: true, title: '猫猫主图', resolution: '512×512'},
+        remove: [{id: 'g1-dup', revision: 1, enabled: true, title: '猫猫副本', resolution: '256×256', similarity: 0.995}],
+      },
+    ],
+    similar_pairs: [
+      {
+        left: {id: 'sim-left', revision: 1, enabled: true, title: '换字左图'},
+        right: {id: 'g1-keep', revision: 2, enabled: true, title: '猫猫主图'},
+        kind: 'caption_variant',
+        label: '疑似同底图换字变体',
+        similarity: 0.91,
+      },
+    ],
+    tombstone_stats: {total: 0},
+  });
+  await flush();
+
+  // 1. Single-group merge stages undo toast without POST and supports instant undo restoring group + catalog item.
+  await node.click('[data-semantic-merge-group]', {semanticMergeGroup: 'g1-keep'});
+  assert.equal(requests.length, 2, 'group merge stages undo before POST');
+  assert.equal(timers.size, 1);
+  assert.match(node.innerHTML, /semantic-undo-toast/);
+  assert.doesNotMatch(node.innerHTML, /data-semantic-merge-group="g1-keep"/);
+  assert.doesNotMatch(node.innerHTML, /data-semantic-open="g1-dup"/);
+  node.click('[data-semantic]', {semantic: 'undo-soft-merge'});
+  assert.equal(timers.size, 0);
+  assert.equal(requests.length, 2);
+  assert.match(node.innerHTML, /data-semantic-merge-group="g1-keep"/, 'group restored on undo');
+  assert.match(node.innerHTML, /data-semantic-open="g1-dup"/, 'catalog item restored on undo');
+
+  // 2. Re-merge group and let timer commit -> panel stays open, edit_token updates, scroll anchor locks on layout shift!
+  await node.click('[data-semantic-merge-group]', {semanticMergeGroup: 'g1-keep'});
+  // Simulate layout height shrinking above/inside panel during re-render.
+  const origQuerySelector = node.querySelector;
+  let rectCalls = 0;
+  node.querySelector = sel => sel === '.semantic-dedup-panel'
+    ? {getBoundingClientRect: () => ({top: rectCalls++ % 2 === 0 ? 240 : 180})}
+    : origQuerySelector(sel);
+  flushTimers();
+  assert.equal(requests[2].values.action, 'cleanup_reaction_duplicates');
+  assert.equal(requests[2].values.edit_token, token1);
+  requests[2].resolve({
+    removed_awaiting_ids: [], removed_awaiting_count: 0,
+    merged_pairs: [{keep_id: 'g1-keep', remove_id: 'g1-dup', keep_revision: 3}],
+    merged_count: 1, skipped: [], edit_token: token2,
+  });
+  await flush();
+  assert.ok(scrollCalls.some(call => call.dy === -60), 'scrollBy locks .semantic-dedup-panel viewport anchor');
+  requests[3].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 3, enabled: 2, disabled: 1, awaiting_confirmation: 1, dedup_edit_token: token2}},
+    items: items.filter(i => i.id !== 'g1-dup'),
+  });
+  await flush();
+  assert.match(node.innerHTML, /semantic-dedup-panel/);
+  assert.match(node.innerHTML, /一键清理待确认重复 \(1\)/);
+
+  // 3. Clean remaining awaiting duplicates using updated token2 -> celebratory completion banner preserving similar_pairs!
+  await node.click('[data-semantic]', {semantic: 'cleanup-awaiting-dups'});
+  assert.equal(requests[4].values.action, 'cleanup_reaction_duplicates');
+  assert.equal(requests[4].values.edit_token, token2);
+  requests[4].resolve({
+    removed_awaiting_ids: ['aw-dup'], removed_awaiting_count: 1,
+    merged_pairs: [], merged_count: 0, skipped: [], edit_token: token3,
+  });
+  await flush();
+  requests[5].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 2, enabled: 2, disabled: 0, awaiting_confirmation: 0, dedup_edit_token: token3}},
+    items: items.filter(i => i.id !== 'g1-dup' && i.id !== 'aw-dup'),
+  });
+  await flush();
+  assert.match(node.innerHTML, /semantic-dedup-done/, 'celebratory completion banner shown at 0 remaining');
+  assert.match(node.innerHTML, /已全部清理完毕 · 本次共整理 2 项重复素材/);
+  assert.match(node.innerHTML, /完成并关闭/);
+  assert.match(node.innerHTML, /重新扫描/);
+  assert.match(node.innerHTML, /疑似同底图换字变体/, 'remaining similar_pairs preserved below completion banner');
+
+  // 4. Explicit close-dedup closes the panel cleanly.
+  await node.click('[data-semantic]', {semantic: 'close-dedup'});
+  assert.doesNotMatch(node.innerHTML, /semantic-dedup-panel/);
+  page.unmount();
+});
+
+test('editing or deleting an item while dedup panel is open patches dedupScan in place and keeps panel open', async () => {
+  const {page, requests, root} = harness();
+  const node = root();
+  page.mount(node, {view: 'expression'});
+
+  const token1 = '1'.repeat(64);
+  const token2 = '2'.repeat(64);
+  requests[0].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 2, enabled: 2, disabled: 0, dedup_edit_token: token1}},
+    items: [
+      {id: 'r-left', kind: 'reaction', revision: 1, enabled: true, payload: {name: '左图'}},
+      {id: 'r-right', kind: 'reaction', revision: 1, enabled: true, payload: {name: '右图'}},
+    ],
+  });
+  await flush();
+
+  node.click('[data-semantic]', {semantic: 'scan-duplicates'});
+  requests[1].resolve({
+    edit_token: token1,
+    total_scanned: 2,
+    awaiting_duplicates: [],
+    library_duplicate_groups: [],
+    similar_pairs: [
+      {
+        left: {id: 'r-left', revision: 1, enabled: true, title: '左图'},
+        right: {id: 'r-right', revision: 1, enabled: true, title: '右图'},
+        kind: 'caption_variant',
+        label: '疑似同底图换字变体',
+        similarity: 0.92,
+      },
+    ],
+    tombstone_stats: {total: 0},
+  });
+  await flush();
+
+  // Open left item from dedup panel and delete it -> dedup panel stays open and prunes r-left!
+  node.click('[data-semantic-open]', {semanticOpen: 'r-left', semanticKind: 'reaction'});
+  requests[2].resolve({item: {id: 'r-left', revision: 1, enabled: true, payload: {name: '左图'}}});
+  await flush();
+  await node.click('[data-semantic]', {semantic: 'delete'});
+  assert.equal(requests[3].values.action, 'delete');
+  requests[3].resolve({deleted: true});
+  await flush();
+  requests[4].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 1, enabled: 1, disabled: 0, dedup_edit_token: token2}},
+    items: [{id: 'r-right', kind: 'reaction', revision: 1, enabled: true, payload: {name: '右图'}}],
+  });
+  await flush();
+  assert.match(node.innerHTML, /semantic-dedup-panel/, 'dedup panel must stay open after deleting item');
+  assert.doesNotMatch(node.innerHTML, /data-semantic-soft-merge="r-left::r-right"/, 'deleted pair pruned in place');
+  assert.match(node.innerHTML, /已扫描 1 项/);
+  page.unmount();
+});
+
+test('reaction tab defaults to enabled in expression view, keeps all in learning view, orders tabs cleanly, and shows awaiting callout', async () => {
+  // 1. Expression view defaults to enabled + tab order + amber highlight dot + empty state CTA when enabled==0 && awaiting>0
+  const {page, requests, root} = harness();
+  const node = root();
+  page.mount(node, {view: 'expression'});
+  assert.equal(requests[0].method, 'GET');
+  assert.equal(requests[0].values.kind, 'reaction');
+  assert.equal(requests[0].values.collection_filter, 'enabled');
+  requests[0].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 3, enabled: 0, disabled: 3, awaiting_confirmation: 2, manually_disabled: 1}},
+    items: [],
+  });
+  await flush();
+
+  const tabMatches = [...node.innerHTML.matchAll(/data-semantic-filter="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(tabMatches.slice(0, 4), ['enabled', 'awaiting_confirmation', 'disabled', 'all']);
+  assert.match(node.innerHTML, /data-semantic-filter="enabled"[^>]*>已启用 \(0\)/);
+  assert.match(node.innerHTML, /semantic-filter-tab is-highlight"[^>]*data-semantic-filter="awaiting_confirmation"><span class="semantic-filter-dot"[^>]*><\/span>待人工确认 \(2\)/);
+  assert.match(node.innerHTML, /当前没有已启用的表情素材（另有 2 项待人工确认）/);
+  assert.match(node.innerHTML, /data-semantic-filter="awaiting_confirmation"[^>]*>去查看待人工确认/);
+
+  // 1-click jump from empty state switches filter to awaiting_confirmation
+  node.click('[data-semantic-filter]', {semanticFilter: 'awaiting_confirmation'});
+  assert.equal(requests[1].method, 'GET');
+  assert.equal(requests[1].values.collection_filter, 'awaiting_confirmation');
+  requests[1].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 3, enabled: 0, disabled: 3, awaiting_confirmation: 2, manually_disabled: 1}},
+    items: [{id: 'aw-1', kind: 'reaction', revision: 1, enabled: false, payload: {name: '待审图', collection_state: 'awaiting_confirmation'}}],
+  });
+  await flush();
+  assert.match(node.innerHTML, /待审图/);
+  page.unmount();
+
+  // 2. Learning view must keep collectionFilter="all" (no collection_filter param) so disabled reactions stay visible!
+  const learning = harness();
+  const lNode = learning.root();
+  learning.page.mount(lNode, {view: 'learning'});
+  assert.equal(learning.requests[0].method, 'GET');
+  assert.equal(learning.requests[0].values.kind, 'reaction');
+  assert.equal(learning.requests[0].values.collection_filter, undefined);
+  learning.requests[0].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 1, enabled: 0, disabled: 1}},
+    items: [{id: 'dis-1', kind: 'reaction', revision: 1, enabled: false, payload: {name: '停用学习素材'}}],
+  });
+  await flush();
+  assert.match(lNode.innerHTML, /停用学习素材/);
+  learning.page.unmount();
+});
+
+test('dedup in-place collapse CSS respects reduced motion and theme tokens', () => {
+  assert.match(styles, /\.semantic-dedup-group\.is-merging-out/);
+  assert.match(styles, /180ms/);
+  assert.match(styles, /@media\(prefers-reduced-motion:reduce\)\{[^}]*\.semantic-dedup-group/);
+  assert.match(styles, /:root\[data-motion="off"\]\s+\.semantic-dedup-group/);
+  assert.match(styles, /\.semantic-filter-dot\{[^}]*var\(--t-warn\)/);
+  assert.match(styles, /\.semantic-dedup-done\{/);
 });
