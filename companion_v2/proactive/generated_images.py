@@ -9,6 +9,12 @@ from companion_v2.conversation.messages import source_from_document
 from companion_v2.delivery.media import image_manifest
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.refs import SourceRef, VersionRef
+import inspect
+from companion_v2.references.prompt_authoring import (
+    author_scene_image_prompt,
+    detect_image_prompt_mode,
+    infer_scene_includes_character,
+)
 from companion_v2.storage.image_payloads import load_image, store_image
 
 
@@ -58,8 +64,45 @@ class ProactiveImages:
                         run.begin_effect()
                     reservation = slot
 
-            result = await self.port.generate_role_image(
-                run, prompt, None, invocation_id=contact_id, call_id="proactive-image", on_dispatch=guard)
+            app = getattr(self.port, "application", None)
+            effective_prompt = prompt
+            include_character = False if diagnostic else infer_scene_includes_character(prompt)
+            subject_mode = "scene_only" if not include_character else None
+            if detect_image_prompt_mode(app=app, port=self.port, context=context, operation="generate").is_tag_based:
+                role_profile, persona = (
+                    ({}, "") if not include_character else await self._character_visuals(app, context, at)
+                )
+                authored = await author_scene_image_prompt(
+                    app=app,
+                    port=self.port,
+                    context=context,
+                    scene_prompt=prompt,
+                    include_character=include_character,
+                    role_profile=role_profile,
+                    persona=persona,
+                    identity=None,
+                    at=at,
+                    source="proactive_image",
+                )
+                effective_prompt = authored.prompt
+            gen_kwargs = {
+                "invocation_id": contact_id,
+                "call_id": "proactive-image",
+                "on_dispatch": guard,
+            }
+            if subject_mode is not None:
+                try:
+                    target_fn = self.port.generate_role_image
+                    side_effect = getattr(target_fn, "side_effect", None)
+                    inspect_target = side_effect if callable(side_effect) else target_fn
+                    sig = inspect.signature(inspect_target)
+                    if "subject_mode" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        gen_kwargs["subject_mode"] = subject_mode
+                except (TypeError, ValueError):
+                    pass
+            result = await self.port.generate_role_image(run, effective_prompt, None, **gen_kwargs)
             if result.state != "succeeded" or not result.images:
                 if result.effect == "not_committed" and reservation is not None:
                     self.quota.release_proactive_message(reservation)
@@ -78,6 +121,35 @@ class ProactiveImages:
             return {"state": "failed", "code": error.code}, None
         except (ValueError, OSError):
             return {"state": "failed", "code": "proactive_image_generation_failed"}, None
+
+    async def _character_visuals(self, app, context, at):
+        role_profile = {}
+        persona = ""
+        if app is None:
+            return role_profile, persona
+        try:
+            profile_ctx = getattr(getattr(app, "messages", None), "role_profile_context", None)
+            capture = getattr(profile_ctx, "capture", None)
+            if callable(capture):
+                snapshot = capture(context, at) or {}
+                fields = snapshot.get("fields")
+                if isinstance(fields, dict):
+                    role_profile = {k: v[:600] for k, v in fields.items() if isinstance(v, str) and v.strip()}
+        except Exception:
+            role_profile = {}
+        try:
+            bindings = getattr(getattr(app, "state_maintenance", None), "bindings", None)
+            if isinstance(bindings, dict):
+                binding = bindings.get(context.key)
+                if binding is not None and binding[0] == context and isinstance(binding[1], str):
+                    persona = binding[1][:3200]
+            if not persona and callable(getattr(self.port, "outfit_persona", None)):
+                fetched = await self.port.outfit_persona(context)
+                if isinstance(fetched, str):
+                    persona = fetched[:3200]
+        except Exception:
+            persona = ""
+        return role_profile, persona
 
     def read(self, context, original):
         if self.port is None or not self.port.role_image_route(context):

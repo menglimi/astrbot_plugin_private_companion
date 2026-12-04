@@ -12,7 +12,15 @@ from typing import Any, Mapping
 from urllib.parse import quote, urlencode, urlsplit
 
 from .comfyui_prompts import ModelCall, choose_dimensions, original_prompt_slots, parse_object, rewrite_prompts
-from .comfyui_workflows import WorkflowError, WorkflowStore, fill_workflow, fingerprint, infer_mapping, validate_mapping
+from .comfyui_workflows import (
+    WorkflowError,
+    WorkflowStore,
+    append_prompt_warnings,
+    fill_workflow,
+    fingerprint,
+    infer_mapping,
+    validate_mapping,
+)
 from .reference_receipt import ReferenceReceipt
 
 
@@ -88,14 +96,31 @@ class ComfyUIService:
         workflow = self.store.load(workflow_id)
         mapping = self.store.mapping(workflow_id, workflow)
         slots = [{"name": name, **target} for name, target in mapping["fields"].items()]
-        return {"fingerprint": fingerprint(workflow), "slots": slots, "mapping": mapping, "node_count": len(workflow)}
+        append_items = append_prompt_warnings(workflow, mapping)
+        warnings = [item["message"] for item in append_items if not item["is_negative"]]
+        return {
+            "fingerprint": fingerprint(workflow),
+            "slots": slots,
+            "mapping": mapping,
+            "node_count": len(workflow),
+            "warnings": warnings,
+            "append_warnings": append_items,
+        }
 
     def validate_mapping(self, workflow_id: str, mapping: Mapping[str, Any], *, save: bool = False) -> dict[str, Any]:
         workflow = self.store.load(workflow_id)
         result = validate_mapping(workflow, mapping)
         if save:
             self.store.save_mapping(workflow_id, result, fingerprint(workflow))
-        return {"ok": True, "mapping": result, "fingerprint": fingerprint(workflow)}
+        append_items = append_prompt_warnings(workflow, result)
+        warnings = [item["message"] for item in append_items if not item["is_negative"]]
+        return {
+            "ok": True,
+            "mapping": result,
+            "fingerprint": fingerprint(workflow),
+            "warnings": warnings,
+            "append_warnings": append_items,
+        }
 
     async def analyze(self, workflow_id: str, call: ModelCall | None = None, *, save: bool = True) -> dict[str, Any]:
         async with self._analysis_lock:

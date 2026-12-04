@@ -644,6 +644,40 @@ class NativeExtensionRegistry(AstrBotToolPort):
     def outfit_image_route(self, context, identity=None):
         return self.role_image_route(context, identity)
 
+    def image_prompt_backend_info(self, context=None, *, operation="generate"):
+        """Read-only summary of whether the active image route is tag-based or natural-language."""
+        from companion_v2.references.prompt_authoring import (
+            _profile_from_backend_object,
+            _profile_from_output_configuration,
+        )
+
+        api = self.image_extension_api()
+        if api is not None and callable(getattr(api, "output_configuration", None)):
+            try:
+                profile = _profile_from_output_configuration(api.output_configuration(), operation=operation)
+                if profile is not None:
+                    return {
+                        "mode": profile.mode,
+                        "backend": profile.backend,
+                        "prompt_format": profile.prompt_format,
+                        "tag_based": profile.is_tag_based,
+                    }
+            except Exception:
+                pass
+        for declaration, lease in self._entries.values():
+            if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
+                continue
+            backend = getattr(getattr(lease.port, "owner", None), "backend", None)
+            profile = _profile_from_backend_object(backend, operation=operation)
+            if profile is not None:
+                return {
+                    "mode": profile.mode,
+                    "backend": profile.backend,
+                    "prompt_format": profile.prompt_format,
+                    "tag_based": profile.is_tag_based,
+                }
+        return {"mode": "natural", "backend": "unknown", "prompt_format": "", "tag_based": False}
+
     def read_qzone_life_image(self, spec, operation_id, receipt_ref, *, load_content=True):
         from companion_v2.qzone.life_images import CALL_ID
 
@@ -751,13 +785,16 @@ class NativeExtensionRegistry(AstrBotToolPort):
                     continue
         return None
 
-    async def generate_role_image(self, run, prompt, identity, *, invocation_id, call_id, on_dispatch=None):
+    async def generate_role_image(self, run, prompt, identity, *, invocation_id, call_id,
+                                  on_dispatch=None, subject_mode=None):
         context = run.task.spec.context
         declaration = self.role_image_route(context, identity)
         if declaration is None:
             code = "daily_outfit_image_unavailable" if call_id == DAILY_OUTFIT_CALL_ID else "proactive_image_route_unavailable"
             raise TaskError(code, "the role has no active Image route")
         arguments = {"prompt": prompt}
+        if isinstance(subject_mode, str) and subject_mode:
+            arguments["subject_mode"] = subject_mode
         if declaration.descriptor.tool.action == "image.edit":
             arguments.update(reference_ids=[identity], reference_indices=[], reference_roles=["identity"])
         if on_dispatch is None:
@@ -840,6 +877,15 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 "subject_mode": intent["subject_mode"],
                 "preserve_source_style": intent["preserve_source_style"],
                 "allow_fallback_references": intent["allow_fallback_references"],
+            }
+            request["image_prompt_sources"] = {
+                "style_prompt": str(preferences.get("style_prompt") or ""),
+                "text2img_fixed_prompt": str(preferences.get("text2img_fixed_prompt") or ""),
+                "selfie_fixed_prompt": str(preferences.get("selfie_fixed_prompt") or ""),
+                "edit_fixed_prompt": str(preferences.get("edit_fixed_prompt") or ""),
+                "prompt_format": str(preferences.get("prompt_format") or ""),
+                "subject_mode": intent["subject_mode"],
+                "inject_fixed_prompt": bool(intent["inject_fixed_prompt"]),
             }
             from .image_enrichment import enrich_image_prompts
             await enrich_image_prompts(self, invocation, request, reference_lease, guard=guard)

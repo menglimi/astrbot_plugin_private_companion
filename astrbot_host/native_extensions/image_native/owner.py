@@ -92,7 +92,8 @@ class NativeImageOwner:
             fallback_scopes = (invocation.scope_key,) if capture_role_scope and capture_role_scope != invocation.scope_key else ()
             with capture_turn(self.directory.parent, capture_scope, invocation.invocation_id,
                               invocation.prompt, invocation.negative_prompt, invocation.operation,
-                              dict(invocation.parameters), fallback_scopes=fallback_scopes):
+                              dict(invocation.parameters), fallback_scopes=fallback_scopes,
+                              prompt_sources=invocation.envelope.get("image_prompt_sources")):
                 result = await self.backend.execute(invocation, tuple(references), dispatch)
             self._live()
             current = self.store.get(invocation.scope_key, operation["id"])
