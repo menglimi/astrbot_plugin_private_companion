@@ -91,9 +91,10 @@ test("cycle 分组前十二位保持开关/模式/天数/表达偏好的既有�
     "cycle_variation_enabled","cycle_discomfort_enabled"]);
   sameList(names.slice(6,12),PHASES.map(phase=>`cycle_${phase}_days`));
   assert.equal(names[12],"cycle_expression_prompt");
-  /* 第十二位之后：六阶段 × (能量 + 提示词 + 氛围词)。 */
-  assert.equal(names.length,16+PHASES.length*3);
+  /* 第十二位之后：六阶段 × (能量 + 提示词 + 氛围词) + 普通聊天阶段表达建议。 */
+  assert.equal(names.length,17+PHASES.length*3);
   sameList(names.slice(13,16),["cycle_link_intensity","cycle_discomfort_chance","cycle_discomfort_types"]);
+  assert.equal(names[names.length-1],"reply_cycle_hint_mode");
 });
 
 test("心情动力学三项有界，概率按 0–1 判定",()=>{
@@ -265,4 +266,89 @@ test("日程密度支持简约留白、均衡日常与充实全天，并向后�
   assert.match(form,/value="balanced" selected/);
   const summary=m.planningSummary({settings:{...base,planning_density:"full_day"},planning:{enabled:true,running:false}},String);
   assert.match(summary,/充实全天（6–10 项）/);
+});
+
+test("普通私聊与主动联系状态注入模式支持完整状态与仅带当前感受，并兼容缺省快照",()=>{
+  const m=load();
+  for(const key of ["reply_state_injection_mode","proactive_state_injection_mode"]){
+    assert.ok(m.fields("home").includes(key),key);
+    assert.equal(m.validField(key,"full"),true,key);
+    assert.equal(m.validField(key,"feeling_only"),true,key);
+    assert.equal(m.validField(key,"compact"),false,key);
+  }
+  const homeBase={enabled:true,maintenance_grant_scope:"role",maintenance_minutes:30,
+    energy_enabled:true,home_show_energy:true,health_enabled:true,home_show_health:true,home_only_special_health:false,
+    hunger_enabled:true,home_show_hunger:true,home_only_special_hunger:false,sleep_enabled:true,home_show_sleep:true,home_only_special_sleep:false,
+    cycle_enabled:false,home_show_cycle:true,home_only_special_cycle:false,mood_enabled:true,home_show_mood:true,
+    busy_enabled:true,home_show_busy:true,home_only_special_busy:false,location_enabled:true,home_show_location:true};
+  const normalizedDefault=m.normalized("home",homeBase);
+  assert.equal(normalizedDefault.reply_state_injection_mode,"full");
+  assert.equal(normalizedDefault.proactive_state_injection_mode,"full");
+  const normalizedCustom=m.normalized("home",{...homeBase,reply_state_injection_mode:"feeling_only",proactive_state_injection_mode:"feeling_only"});
+  assert.equal(normalizedCustom.reply_state_injection_mode,"feeling_only");
+  assert.equal(normalizedCustom.proactive_state_injection_mode,"feeling_only");
+  const form=m.form({kind:"home",values:{...homeBase,reply_state_injection_mode:"feeling_only",proactive_state_injection_mode:"full"}},String);
+  assert.match(form,/前台状态注入模式/);
+  assert.match(form,/data-state-field="reply_state_injection_mode"/);
+  assert.match(form,/data-state-field="proactive_state_injection_mode"/);
+  assert.match(form,/仅带当前感受/);
+  const search=m.searchEntries();
+  assert.ok(search.some(item=>item.field==="reply_state_injection_mode"&&item.aliases.includes("仅带当前感受")));
+  assert.ok(search.some(item=>item.field==="proactive_state_injection_mode"&&item.aliases.includes("主动联系仅带当前感受")));
+});
+
+test("普通聊天阶段表达建议支持默认/仅角色阶段偏好/关闭，且兼容缺省快照",()=>{
+  const m=load();
+  assert.ok(m.fields("cycle").includes("reply_cycle_hint_mode"));
+  assert.equal(m.validField("reply_cycle_hint_mode","default"),true);
+  assert.equal(m.validField("reply_cycle_hint_mode","phase_preference"),true);
+  assert.equal(m.validField("reply_cycle_hint_mode","off"),true);
+  assert.equal(m.validField("reply_cycle_hint_mode","invalid"),false);
+
+  // Legacy cycle snapshot omitting reply_cycle_hint_mode defaults cleanly to "default".
+  const legacy=cycleValues();
+  assert.equal(m.normalized("cycle",legacy).reply_cycle_hint_mode,"default");
+  assert.equal(m.normalized("cycle",{...legacy,reply_cycle_hint_mode:"phase_preference"}).reply_cycle_hint_mode,"phase_preference");
+  assert.equal(m.normalized("cycle",{...legacy,reply_cycle_hint_mode:"off"}).reply_cycle_hint_mode,"off");
+
+  m.selectCycleView("expression");
+  const form=m.form({kind:"cycle",values:{...legacy,reply_cycle_hint_mode:"phase_preference"}},String);
+  assert.match(form,/普通聊天阶段表达建议（仅影响聊天）/);
+  assert.match(form,/data-state-field="reply_cycle_hint_mode"/);
+  assert.match(form,/仅用角色阶段偏好/);
+  assert.match(form,/关闭额外阶段建议/);
+  const search=m.searchEntries();
+  assert.ok(search.some(item=>item.field==="reply_cycle_hint_mode"&&item.section==="cycle"&&item.aliases.includes("仅用角色阶段偏好")));
+});
+
+test("后台状态与日记智能预筛引擎支持三模式、状态与治理维护双入口、缺省兼容与唯一全局搜索",()=>{
+  const m=load();
+  assert.equal(m.label("background_gate_engine"),"后台状态与日记智能预筛引擎");
+  assert.ok(m.fields("home").includes("background_gate_engine"));
+  assert.ok(m.fields("patrol").includes("background_gate_engine"));
+  for(const mode of ["auto_jev","llm","rules_only"])assert.equal(m.validField("background_gate_engine",mode),true,mode);
+  for(const bad of ["","jev","auto",null,123])assert.equal(m.validField("background_gate_engine",bad),false,String(bad));
+
+  const patrolBase={daily_state_patrol_enabled:true,daily_state_patrol_time:"04:00",daily_state_patrol_retention_days:30};
+  assert.equal(m.normalized("patrol",patrolBase).background_gate_engine,"auto_jev");
+  assert.equal(m.normalized("patrol",{...patrolBase,background_gate_engine:"llm"}).background_gate_engine,"llm");
+
+  const homeForm=m.form({kind:"home",values:{enabled:true,maintenance_grant_scope:"role",maintenance_minutes:30}},String);
+  assert.match(homeForm,/data-state-field="background_gate_engine"/);
+  assert.match(homeForm,/自动优先 Laya JEV/);
+  assert.match(homeForm,/轻量 LLM 辅助/);
+  assert.match(homeForm,/仅本地规则/);
+  assert.match(homeForm,/value="auto_jev" selected/);
+
+  const patrolForm=m.form({kind:"patrol",values:{...patrolBase,background_gate_engine:"rules_only"}},String);
+  assert.match(patrolForm,/后台智能预筛/);
+  assert.match(patrolForm,/data-state-field="background_gate_engine"/);
+  assert.match(patrolForm,/value="rules_only" selected/);
+
+  const matches=m.searchEntries().filter(item=>item.field==="background_gate_engine");
+  assert.equal(matches.length,1,"background_gate_engine 在全局搜索中应仅保留唯一入口");
+  assert.equal(matches[0].label,"后台状态与日记智能预筛引擎");
+  assert.equal(matches[0].section,"home");
+  assert.ok(matches[0].aliases.includes("Laya JEV"));
+  assert.ok(matches[0].aliases.includes("后台预筛"));
 });

@@ -497,8 +497,8 @@ test('the settings search catalogue exposes field metadata without reading confi
   const {window} = harness(['proactive.contact', 'knowledge']);
   const entries = plain(window.CompanionConfigEditors.searchEntries());
   const contact = entries.filter(item => item.group === 'proactive.contact');
-  assert.equal(contact.length, 173);
-  assert.equal(new Set(contact.map(item => item.field)).size, 173);
+  assert.equal(contact.length, 203);
+  assert.equal(new Set(contact.map(item => item.field)).size, 203);
   assert.ok(contact.some(item => item.field === 'morning_chain_enabled'
     && item.sectionTitle === '起床与晨间确认'));
   assert.ok(contact.some(item => item.field === 'balance_awareness_enabled'
@@ -2023,6 +2023,9 @@ const CONTACT_KINDS = {
     "reminder.pause_until", "repair.pause_until", "screen.pause_until", "style_prompt",
     "wake_morning_end", "wake_morning_start", "weather_checkin_time", "web_exploration_interests",
     "expression_prompt", "news_sharing_prompt", "length_prompt", "news_length_prompt",
+    ...["affection", "care", "play", "repair", "chat", "greeting", "followup", "invitation",
+      "reminder", "meal", "life", "creation", "news", "environment", "screen"]
+      .flatMap(name => [`${name}.guidance_mode`, `${name}.guidance_prompt`]),
   ],
   weight: [
     "affection.weight", "care.weight", "chat.weight", "creation.weight", "environment.weight",
@@ -2048,6 +2051,9 @@ const CONTACT_DEFAULTS = {
   proactive_intensity_preset: 'off', balance_currency_label: '元',
   proactive_hour_activity_curve: '0.22,0.16,0.12,0.10,0.10,0.14,0.28,0.50,0.66,0.72,0.78,0.92,'
     + '1.0,0.94,0.82,0.74,0.78,0.92,1.0,0.98,0.88,0.70,0.48,0.32',
+  ...Object.fromEntries(["affection", "care", "play", "repair", "chat", "greeting", "followup",
+    "invitation", "reminder", "meal", "life", "creation", "news", "environment", "screen"]
+    .map(name => [`${name}.guidance_mode`, 'default'])),
 };
 const CONTACT_BOUNDS = {
   contact_followup_after_minutes: [10, 1440],
@@ -2192,15 +2198,15 @@ test('a legacy pending revision conflict restores its draft without replaying th
   await drains();
 });
 
-test('the contact section renders all 173 editable fields exactly once', async () => {
+test('the contact section renders all 203 editable fields exactly once', async () => {
   const harnessed = await contactLoaded();
   const painted = harnessed.painted['proactive.contact'];
   assert.ok(painted, '主动联系偏好必须画进自己的挂载点');
   const container = harnessed.editors.state.instances[0].state.container;
   const rendered = plain(container.groups.flatMap(group => group.fields));
   const expected = plain(Object.keys(CONTACT_FIELDS));
-  assert.equal(rendered.length, 173, '173 个可编辑字段一个都不能少');
-  assert.equal(new Set(rendered).size, 173, '同一个字段不能出现在两段里');
+  assert.equal(rendered.length, 203, '203 个可编辑字段一个都不能少');
+  assert.equal(new Set(rendered).size, 203, '同一个字段不能出现在两段里');
   assert.deepEqual(rendered.slice().sort(), expected.slice().sort());
   assert.deepEqual(plain(container.order).slice().sort(), expected.slice().sort());
   /* 24 段全部画出来，段落 id 是测试能定位依赖说明的锚点。 */

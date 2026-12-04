@@ -20,6 +20,14 @@ DREAM = JOURNAL_DREAM_GUIDANCE + JOURNAL_DREAM_FORMAT
 
 DERIVE = JOURNAL_DERIVE_GUIDANCE + JOURNAL_DERIVE_FORMAT
 
+INLINE_DERIVATIVES_CONTRACT = (
+    '若本轮需要一并提取衍生索引，可在同一 JSON 对象中附带可选字段 "derivatives"：'
+    '{"summary":"简短摘要","dream_fragments":[{"text":"带必要创作/梦境语境的碎片",'
+    '"material_ids":["原素材id"]}],"continuity":"仍在延续的问题或感受，可空"}。'
+    "每条碎片的 material_ids 只能引用本轮 writing_materials 中真实存在的 id 且不可重复，"
+    "纯主观余韵可为空数组；无合适衍生内容时可省略 derivatives 字段。"
+)
+
 INLINE_DERIVATIVES_FORMAT = (
     '若本轮需要一并提取衍生索引，可在同一 JSON 对象中附带可选字段 "derivatives"：'
     '{"summary":"简短摘要","dream_fragments":[{"text":"带必要创作/梦境语境的碎片",'
@@ -28,6 +36,20 @@ INLINE_DERIVATIVES_FORMAT = (
     "每条碎片的 material_ids 只能引用本轮 writing_materials 中真实存在的 id 且不可重复，"
     "纯主观余韵可为空数组；无合适衍生内容时可省略 derivatives 字段。"
 )
+
+
+def inline_derivatives_instruction(prompt_overrides=None):
+    """Return the inline derivatives format contract without leaking default prose over overrides.
+
+    - Default (``journal_derivatives`` absent): exact ``INLINE_DERIVATIVES_FORMAT``.
+    - Overridden (custom text or explicit ``""``): ``INLINE_DERIVATIVES_CONTRACT`` only,
+      preventing the built-in summary-prefix prose from leaking over the override while
+      keeping the JSON schema and ``material_ids`` provenance contract intact.
+    """
+    overrides = prompt_overrides or {}
+    if "journal_derivatives" in overrides:
+        return INLINE_DERIVATIVES_CONTRACT
+    return INLINE_DERIVATIVES_FORMAT
 
 
 def entry_document(entry, derivatives=None):
@@ -92,7 +114,7 @@ def request_for(job, entries, *, parent=None, dream=None, style=None, prompt_ove
                  else overrides.get("journal_dream", JOURNAL_DREAM_GUIDANCE),
                  format_rule,
                  overrides.get("journal_derivatives", JOURNAL_DERIVE_GUIDANCE) if inline_derivatives else "",
-                 INLINE_DERIVATIVES_FORMAT if inline_derivatives else "",
+                 inline_derivatives_instruction(overrides) if inline_derivatives else "",
                  "" if diary else dream, style)
         output_format = "journal"
     instruction = "\n".join(rule.strip() for rule in rules if rule)

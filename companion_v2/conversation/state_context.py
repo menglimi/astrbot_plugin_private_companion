@@ -1,5 +1,6 @@
 """Seal references to state, rechecking permissions and simulation expiry at every consumer."""
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 import json
 
@@ -10,10 +11,88 @@ from companion_v2.execution.models import TaskError, digest, encode, require, st
 from companion_v2.foundation.refs import SourceRef, VersionRef
 from companion_v2.identity_policy.private_domain import source_ref
 from companion_v2.role_work.state import humanized, mood
+from companion_v2.role_work.state.configuration import (
+    DEFAULT_REPLY_CYCLE_HINT_MODE,
+    DEFAULT_STATE_INJECTION_MODE,
+    REPLY_CYCLE_HINT_MODES,
+    STATE_INJECTION_MODES,
+)
 from companion_v2.role_work.state.cycle_prompts import reply_instruction
+from companion_v2.role_work.state.service import INSTRUCTION as STATE_INSTRUCTION
 from companion_v2.sources.dependencies import link, validation_batch
 from companion_v2.sources.models import SourceRecord
 from companion_v2.sources.repositories import SourceRepository
+
+
+FEELING_ONLY_STATE_INSTRUCTION = (
+    "role_state 仅包含角色自身当前的主观感受与清醒/休息状态，不是用户身体信息或医疗结论；"
+    "话题合适时可自然用第一人称带出感受，不追问用户同类状况，也不把缺失项臆造为已发生。"
+)
+_FEELING_ONLY_SLEEP_STATES = frozenset({"awake", "sleeping", "interrupted"})
+
+
+def project_feeling_only_simulation(simulation):
+    """Project existing maintained state to subjective feeling text only, with zero LLM calls."""
+    if not isinstance(simulation, Mapping):
+        return {"state": "unknown", "mode": "feeling_only"}
+    raw_values = simulation.get("values")
+    raw_values = raw_values if isinstance(raw_values, Mapping) else {}
+    values = {}
+    mood_val = raw_values.get("mood")
+    if isinstance(mood_val, str) and mood_val.strip():
+        values["mood"] = " ".join(mood_val.split())[:120]
+    elif isinstance(mood_val, Mapping):
+        desc = mood_val.get("description")
+        if isinstance(desc, str) and desc.strip():
+            values["mood"] = " ".join(desc.split())[:120]
+    for key in ("sleep", "health", "hunger", "busy", "cycle"):
+        val = raw_values.get(key)
+        if isinstance(val, str) and val.strip():
+            values[key] = " ".join(val.split())[:120]
+    conditions = []
+    for item in (raw_values.get("conditions") or ()):
+        if not isinstance(item, Mapping):
+            continue
+        text = " ".join(str(item.get("text") or "").split())[:120]
+        if not text:
+            continue
+        entry = {"text": text}
+        kind = item.get("kind")
+        if isinstance(kind, str) and kind:
+            entry["kind"] = kind
+        conditions.append(entry)
+    if conditions:
+        values["conditions"] = conditions[:8]
+    projected = {
+        "state": simulation.get("state", "saved"),
+        "mode": "feeling_only",
+    }
+    if values:
+        projected["values"] = values
+    sleep_exec = simulation.get("sleep_execution")
+    if isinstance(sleep_exec, Mapping):
+        exec_state = sleep_exec.get("state")
+        if isinstance(exec_state, str) and exec_state in _FEELING_ONLY_SLEEP_STATES:
+            projected["sleep_execution"] = {"state": exec_state}
+    return projected
+
+
+def project_cycle_hint_off_simulation(simulation):
+    """Strip foreground extra phase expression prompts while keeping maintained feelings intact."""
+    if not isinstance(simulation, Mapping):
+        return simulation
+    timeline = simulation.get("cycle_timeline")
+    if not isinstance(timeline, Mapping):
+        return simulation
+    if "phase_expression" not in timeline and "expression_prompt" not in timeline:
+        return simulation
+    projected = dict(simulation)
+    projected["cycle_timeline"] = {
+        key: value
+        for key, value in timeline.items()
+        if key not in ("phase_expression", "expression_prompt")
+    }
+    return projected
 
 
 class ConversationStateContext:
@@ -75,7 +154,9 @@ class ConversationStateContext:
                 "activity_unavailable": activities.get("state") == "unavailable", "activity_partial": activities["partial"],
                 "schedule_simulation_mode": schedule_mode, "calendar": calendar,
                 **({"schedule_source": schedule_source} if schedule_source is not None else {}),
-                "humanized_intensity": self._intensity(context)}
+                "humanized_intensity": self._intensity(context),
+                "state_injection_mode": self._injection_mode(context),
+                "cycle_hint_mode": self._cycle_hint_mode(context)}
         except TaskError:
             return None
 
@@ -88,6 +169,24 @@ class ConversationStateContext:
         except (TaskError, ValueError, KeyError):
             return None
         return value if type(value) is int and 0 <= value <= 100 else None
+
+    def _injection_mode(self, context):
+        """Seal the reply state injection mode alongside the snapshot."""
+        try:
+            values, _token = self.service.settings(context)
+            mode = values.get("reply_state_injection_mode", DEFAULT_STATE_INJECTION_MODE)
+        except (TaskError, ValueError, KeyError):
+            return DEFAULT_STATE_INJECTION_MODE
+        return mode if type(mode) is str and mode in STATE_INJECTION_MODES else DEFAULT_STATE_INJECTION_MODE
+
+    def _cycle_hint_mode(self, context):
+        """Seal the foreground cycle phase hint mode alongside the snapshot."""
+        try:
+            values, _token = self.service.settings(context)
+            mode = values.get("reply_cycle_hint_mode", DEFAULT_REPLY_CYCLE_HINT_MODE)
+        except (TaskError, ValueError, KeyError):
+            return DEFAULT_REPLY_CYCLE_HINT_MODE
+        return mode if type(mode) is str and mode in REPLY_CYCLE_HINT_MODES else DEFAULT_REPLY_CYCLE_HINT_MODE
 
     def contributions(self, snapshot, context, at, *, historical=False, fallback_source=None):
         if snapshot is None:
@@ -110,11 +209,15 @@ class ConversationStateContext:
                 self._authorize_calendar_items(calendar_items, context, at)
             material = self._schedule_contribution(snapshot, context, at, fallback_source=fallback_source)
             return (material,)
-        # The expression dial is additive: a batch sealed before it existed simply
-        # omits the key, and the replay then injects no state expression at all.
+        # The expression dial, injection mode, and cycle hint mode are additive:
+        # older sealed batches simply omit them and preserve their original semantics.
         sealed_fields = set(snapshot)
         sealed_fields.discard("humanized_intensity")
+        sealed_fields.discard("state_injection_mode")
+        sealed_fields.discard("cycle_hint_mode")
         intensity = snapshot.get("humanized_intensity")
+        injection_mode = snapshot.get("state_injection_mode", DEFAULT_STATE_INJECTION_MODE)
+        cycle_hint_mode = snapshot.get("cycle_hint_mode", DEFAULT_REPLY_CYCLE_HINT_MODE)
         schedule_fields = {"schedule_simulation_mode", "calendar", "schedule_source"}
         has_schedule = sealed_fields & schedule_fields
         base_fields = sealed_fields - schedule_fields
@@ -122,6 +225,8 @@ class ConversationStateContext:
                 or base_fields not in (old_fields, fields, fields | {"projection_version"},
                     fields | {"projection_version", "storage", "sleep", "source"})
                 or intensity is not None and (type(intensity) is not int or not 0 <= intensity <= 100)
+                or (type(injection_mode) is not str or injection_mode not in STATE_INJECTION_MODES)
+                or (type(cycle_hint_mode) is not str or cycle_hint_mode not in REPLY_CYCLE_HINT_MODES)
                 or "projection_version" in snapshot and (type(snapshot["projection_version"]) is not int
                     or snapshot["projection_version"] not in (2, 3))
                 or snapshot.get("projection_version") == 3 and snapshot.get("storage") not in ("role", "window")
@@ -159,14 +264,36 @@ class ConversationStateContext:
         calendar_items = self._calendar_items(calendar)
         if calendar_items:
             self._authorize_calendar_items(calendar_items, context, at)
+        feeling_only = injection_mode == "feeling_only" or intensity == 0
+        if feeling_only:
+            projected_simulation = project_feeling_only_simulation(state)
+            role_state_payload = {
+                "simulation": projected_simulation,
+                **({"activities": activities} if activities.get("items") else {}),
+                **({"observed_at": snapshot["captured_at"]}
+                   if snapshot.get("projection_version") in (2, 3) else {}),
+            }
+        else:
+            projected_simulation = (
+                project_cycle_hint_off_simulation(state)
+                if cycle_hint_mode == "off"
+                else state
+            )
+            role_state_payload = {
+                "simulation": projected_simulation,
+                "activities": activities,
+                **({"observed_at": snapshot["captured_at"]}
+                   if snapshot.get("projection_version") in (2, 3) else {}),
+            }
+        dial_payload = {"intensity": intensity}
+        if cycle_hint_mode != DEFAULT_REPLY_CYCLE_HINT_MODE:
+            dial_payload["cycle_hint_mode"] = cycle_hint_mode
         result = (ContextContribution("role-state", "role.state", "role_state", ContributionState.READY,
-                                      encode({"simulation": state, "activities": activities,
-                                              **({"observed_at": snapshot["captured_at"]}
-                                                 if snapshot.get("projection_version") in (2, 3) else {})}), source),
+                                      encode(role_state_payload), source),
                 # The sealed dial travels next to the state it applies to; the
                 # prompt block it produces is bounded and expressive only.
                 ContextContribution("role-state-humanized", "role.state", "role_state_intensity",
-                                    ContributionState.READY, encode({"intensity": intensity}), source),
+                                    ContributionState.READY, encode(dial_payload), source),
                 ) + tuple(
             ContextContribution("state-activity-source-" + str(index), ref.owner, "activity_source_reference",
                 ContributionState.READY, "上述实际活动的原材料引用，不证明额外经历。", ref) for index, ref in enumerate(activity_sources))
@@ -259,8 +386,31 @@ class ConversationStateContext:
             self.calendar.access.evidence(context, references[offset:offset + 8], at=at)
 
     @staticmethod
+    def is_feeling_only(materials):
+        for item in materials:
+            if item.purpose == "role_state":
+                try:
+                    simulation = json.loads(item.payload).get("simulation")
+                    if isinstance(simulation, dict) and simulation.get("mode") == "feeling_only":
+                        return True
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    pass
+            elif item.purpose == "role_state_intensity":
+                try:
+                    if json.loads(item.payload).get("intensity") == 0:
+                        return True
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    pass
+        return False
+
+    @classmethod
+    def base_instruction(cls, materials):
+        return FEELING_ONLY_STATE_INSTRUCTION if cls.is_feeling_only(materials) else STATE_INSTRUCTION
+
+    @staticmethod
     def instruction(materials, *, cycle_guidance=None):
-        blocks, simulations, schedules, intensity = [], [], [], None
+        blocks, simulations, schedules = [], [], []
+        intensity, cycle_hint_mode = None, DEFAULT_REPLY_CYCLE_HINT_MODE
         for item in materials:
             if item.purpose == "role_state":
                 simulations.append(json.loads(item.payload))
@@ -268,13 +418,26 @@ class ConversationStateContext:
                 schedules.append(json.loads(item.payload))
             elif item.purpose == "role_state_intensity":
                 try:
-                    intensity = json.loads(item.payload)["intensity"]
+                    dial = json.loads(item.payload)
+                    intensity = dial["intensity"]
+                    raw_hint_mode = dial.get("cycle_hint_mode", DEFAULT_REPLY_CYCLE_HINT_MODE)
+                    if type(raw_hint_mode) is str and raw_hint_mode in REPLY_CYCLE_HINT_MODES:
+                        cycle_hint_mode = raw_hint_mode
                 except (ValueError, KeyError, TypeError):
                     intensity = None
         for projection in simulations:
             simulation = projection["simulation"]
+            if simulation.get("mode") == "feeling_only" or intensity == 0:
+                continue
             dynamics = simulation.get("mood_dynamics") or {}
-            blocks.append(reply_instruction(simulation, guidance=cycle_guidance))
+            hint_mode = cycle_hint_mode
+            raw_proj_mode = projection.get("cycle_hint_mode")
+            if type(raw_proj_mode) is str and raw_proj_mode in REPLY_CYCLE_HINT_MODES:
+                hint_mode = raw_proj_mode
+            if hint_mode == "default":
+                blocks.append(reply_instruction(simulation, guidance=cycle_guidance))
+            elif hint_mode == "phase_preference":
+                blocks.append(reply_instruction(simulation, guidance=""))
             blocks.append(mood.prompts.reply(simulation.get("values", {}).get("mood"), dynamics,
                                              neutral=dynamics.get("neutral", True)))
         blocks.extend(schedule_instruction(item) for item in schedules)

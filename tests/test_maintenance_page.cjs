@@ -139,7 +139,7 @@ function harness(responses) {
   vm.runInNewContext(currencySource, vmCtx);
   vm.runInNewContext(source, vmCtx);
   return {
-    page: window.CompanionMaintenancePage, requests, root, exports: csvExports, downloads, confirmations, audioPreviews, revokedAudioUrls, navigations,
+    page: window.CompanionMaintenancePage, window, requests, root, exports: csvExports, downloads, confirmations, audioPreviews, revokedAudioUrls, navigations,
     advanceTimers: elapsed => {
       for (const [id, timer] of [...timers]) {
         if (timer.delay <= elapsed) { timers.delete(id); timer.callback(); }
@@ -2212,6 +2212,83 @@ test('system prompt scene preview shows live char/token breakdown, active-only f
   assert.match(previewHtml, /data-system-preview-jump="reply_policy"/);
   assert.doesNotMatch(previewHtml, /data-system-preview-jump="reply_time_style"/);
   assert.doesNotMatch(previewHtml, /data-system-preview-jump="reply_style"/);
+  h.page.unmount();
+});
+
+test('system prompt scene preview renders injection-slot pills, trigger conditions, purpose switcher, and setting jump', async () => {
+  const fields = {
+    contact_compose: {kind: 'text', default: '单阶段默认规则', prompt: {key: 'contact_compose', label: '单阶段主动联系', group: '主动联系', description: '单阶段规则', risk: '影响开场', can_disable: true}},
+  };
+  const jumped = [];
+  const section = {
+    settings: {contact_compose: '单阶段默认规则'},
+    fields,
+    edit_token: 'preview-slot-token',
+    prompt_preview: [{
+      key: 'contact',
+      label: '主动联系 · 单阶段',
+      proactive_purpose: 'chat',
+      purpose_guidance_options: [
+        {
+          key: 'chat', label: '日常话题', mode: 'off', state: 'disabled', active: false, feature_active: false,
+          text: '', trigger_condition: '联系目的「日常话题 (chat)」· 已关闭内置表达/提问引导',
+          inactive_reason: '已在主动联系契机中关闭「日常话题」内置表达/提问引导',
+          source_field: 'proactive.contact.chat.guidance_mode', edit_target: 'proactive.contact.chat.guidance_mode',
+          jump_target: {kind: 'setting', group: 'proactive.contact', section: 'bond', field: 'chat.guidance_mode'},
+          full_rhythm: false, rhythm_text: 'contact_intent.rhythm 仅事实摘要。', rhythm_state: 'custom',
+          rhythm_trigger_condition: '单阶段主动联系 · 仅保留今日已发与上限事实说明',
+        },
+        {
+          key: 'greeting', label: '问候与纪念', mode: 'default', state: 'default', active: true, feature_active: true,
+          text: '日期或时段本身就可成为问候由头。', trigger_condition: '联系目的「问候与纪念 (greeting)」· 沿用内置默认引导',
+          inactive_reason: '',
+          source_field: 'proactive.contact.greeting.guidance_mode', edit_target: 'proactive.contact.greeting.guidance_mode',
+          jump_target: {kind: 'setting', group: 'proactive.contact', section: 'daily', field: 'greeting.guidance_mode'},
+          full_rhythm: true, rhythm_text: '完整节奏与换话题提示。', rhythm_state: 'default',
+          rhythm_trigger_condition: '单阶段主动联系 · 附带节奏与换话题提示',
+        },
+      ],
+      blocks: [
+        {key: 'contact_compose', label: '单阶段主动联系', injection_slot: 'system', injection_slot_label: 'System 规则', trigger_condition: '主动联系 · 单阶段生成', feature_active: true, source_field: 'system.prompts.contact_compose', edit_target: 'system.prompts.contact_compose'},
+        {dynamic_kind: 'proactive_role_state', label: '角色状态注入 · 主动联系', kind: 'placeholder', state: 'custom', active: true, feature_active: true, injection_slot: 'user_context', injection_slot_label: '本轮 User 上下文', trigger_condition: '主动联系 · 状态注入模式 = 仅带当前感受', placeholder: '仅带当前主观感受。', text: '仅带当前主观感受。', source_field: 'role.state.proactive_state_injection_mode', edit_target: 'role.state.proactive_state_injection_mode', jump_target: {kind: 'setting', group: 'role.state', section: 'home', field: 'proactive_state_injection_mode'}},
+        {dynamic_kind: 'proactive_purpose_guidance', label: '本轮目的表达指导（round_guidance） · 日常话题', kind: 'runtime_guidance', state: 'disabled', active: false, feature_active: false, injection_slot: 'round_guidance', injection_slot_label: '主动本轮指导', trigger_condition: '联系目的「日常话题 (chat)」· 已关闭内置表达/提问引导', inactive_reason: '已在主动联系契机中关闭「日常话题」内置表达/提问引导', text: '', source_field: 'proactive.contact.chat.guidance_mode', edit_target: 'proactive.contact.chat.guidance_mode', jump_target: {kind: 'setting', group: 'proactive.contact', section: 'bond', field: 'chat.guidance_mode'}},
+        {dynamic_kind: 'proactive_rhythm_guidance', label: '主动联系节奏说明（round_guidance）', kind: 'runtime_guidance', state: 'custom', active: true, feature_active: true, injection_slot: 'round_guidance', injection_slot_label: '主动本轮指导', trigger_condition: '单阶段主动联系 · 仅保留今日已发与上限事实说明', text: 'contact_intent.rhythm 仅事实摘要。', source_field: 'proactive.contact.chat.guidance_mode', edit_target: 'proactive.contact.chat.guidance_mode', jump_target: {kind: 'setting', group: 'proactive.contact', section: 'bond', field: 'chat.guidance_mode'}},
+      ],
+    }],
+  };
+  const h = harness({
+    maintenance: {generated_at: localStamp(), summary: {}, totals: {}, daily: [], history: [], recent: [], budget: {}},
+    systemPrompts: {sections: {'system.prompts': section}},
+  });
+  h.window.CompanionSettingJump = entry => jumped.push(entry);
+  h.page.mount(h.root, {activeView: 'system-prompts'});
+  await flush();
+  assert.match(h.root.innerHTML, /data-slot="system"[^>]*>System 规则/);
+  assert.match(h.root.innerHTML, /data-slot="user_context"[^>]*>本轮 User 上下文/);
+  assert.match(h.root.innerHTML, /data-slot="round_guidance"[^>]*>主动本轮指导/);
+  assert.match(h.root.innerHTML, /仅带当前感受/);
+  assert.match(h.root.innerHTML, /已在主动联系契机中关闭「日常话题」内置表达\/提问引导/);
+  assert.match(h.root.innerHTML, /去设置 <code>role\.state\.proactive_state_injection_mode<\/code>/);
+  assert.match(h.root.innerHTML, /去设置 <code>proactive\.contact\.chat\.guidance_mode<\/code>/);
+
+  // Switch previewed proactive purpose from chat (off) -> greeting (default).
+  h.root.change('[data-system-preview-purpose]', 'greeting');
+  await flush();
+  assert.match(h.root.innerHTML, /日期或时段本身就可成为问候由头/);
+  assert.match(h.root.innerHTML, /完整节奏与换话题提示/);
+
+  // Filter strictly to round_guidance slot.
+  h.root.click('[data-system-preview-slot-filter]', {systemPreviewSlotFilter: 'round_guidance'});
+  await flush();
+  const filteredHtml = h.root.innerHTML.split('aria-label="按场景预览"')[1] || '';
+  assert.match(filteredHtml, /data-preview-slot="round_guidance"/);
+  assert.doesNotMatch(filteredHtml, /data-preview-slot="system"/);
+  assert.doesNotMatch(filteredHtml, /data-preview-slot="user_context"/);
+
+  // Clicking a non-system-prompt setting jump routes to CompanionSettingJump.
+  h.root.click('[data-preview-setting-jump]', {jumpGroup: 'proactive.contact', jumpSection: 'daily', jumpField: 'greeting.guidance_mode'});
+  await flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(jumped)), [{group: 'proactive.contact', section: 'daily', field: 'greeting.guidance_mode'}]);
   h.page.unmount();
 });
 

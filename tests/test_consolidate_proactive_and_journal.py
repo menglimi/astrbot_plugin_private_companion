@@ -15,7 +15,7 @@ from companion_v2.model_gateway.routing import configuration_fields
 from companion_v2.proactive.persona_judge import DRAFT_PURPOSE, EXPRESSION_REVIEW_INSTRUCTION
 from companion_v2.proactive.service import persona_judge_profile
 from companion_v2.role_work.journal.models import JournalKind
-from companion_v2.role_work.journal.prompts import INLINE_DERIVATIVES_FORMAT
+from companion_v2.role_work.journal.prompts import INLINE_DERIVATIVES_CONTRACT, INLINE_DERIVATIVES_FORMAT
 from companion_v2.role_work.models import RoleActivity, RoleActivityState
 from tests.contact_schedule_support import ContactScheduleFixture
 from tests.test_management_access import ROLE, SCOPE
@@ -251,7 +251,8 @@ class JournalInlineDerivativesConsolidationTests(LifeFixture, unittest.IsolatedA
         self.assertEqual(result.unwrap().state, "written")
 
         self.assertEqual(formats_called, ["journal"])
-        self.assertIn(INLINE_DERIVATIVES_FORMAT, journal_instructions[0])
+        self.assertIn(INLINE_DERIVATIVES_CONTRACT, journal_instructions[0])
+        self.assertNotIn("摘要保留“写到/读到/想到/梦见”等限定", journal_instructions[0])
         self.assertIn(guidance, journal_instructions[0])
         target = self.app.journal_triggers.target(self.task_context, JournalKind.DIARY, "2026-09-21", "Asia/Shanghai")
         entry = self.app.role_journal.get(target.key)

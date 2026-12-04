@@ -4,6 +4,7 @@ import json
 
 from companion_v2.conversation.foreground import PromptMaterial, PromptRequest, SealedForegroundContext
 
+from ..background_gate import prefilter_journal_materials
 from .materials import MAX_JOURNAL_MATERIALS, material_document
 from .prompts import COMMON
 from .writing_output import object_output
@@ -25,8 +26,20 @@ def material_size(material):
     return len(json.dumps(material_document(material), ensure_ascii=False).encode("utf-8")) + 2
 
 
-def needs_selection(materials):
+def prefilter_materials(materials):
+    """0ms deterministic dedup and low-salience filler pruning before LLM selection."""
+    return prefilter_journal_materials(materials)
+
+
+def raw_needs_selection(materials):
     return len(materials) > MAX_JOURNAL_MATERIALS or sum(map(material_size, materials)) > SELECTION_INPUT_BYTES
+
+
+def needs_selection(materials):
+    """True only when candidates STILL exceed writing limits after 0ms deterministic pre-filtering."""
+    if not raw_needs_selection(materials):
+        return False
+    return raw_needs_selection(prefilter_materials(materials))
 
 
 def selection_batches(materials):

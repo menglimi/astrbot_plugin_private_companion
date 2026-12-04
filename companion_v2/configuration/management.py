@@ -793,13 +793,31 @@ class SystemPromptManagement(GroupEditor):
             owner = self.app.configuration.owners.get(fields[0].owner_id)
             if owner is None:
                 return None
-            target = ConfigTarget(
-                self.context.scope.installation_id,
-                ConfigLayer.ROLE,
-                self.context.role_binding.role,
-                bot_id=self.context.scope.bot_id,
-            )
-            snapshot = owner.read(target, fields)
+            target = None
+            if (self.context.scope.kind is ScopeKind.PRIVATE
+                    and ConfigLayer.WINDOW in fields[0].layers
+                    and self.context.scope.is_resolved):
+                subject = self.context.actor.subject if group_id == CONTACT_GROUP else None
+                candidate = ConfigTarget(
+                    self.context.scope.installation_id,
+                    ConfigLayer.WINDOW,
+                    self.context.role_binding.role,
+                    self.context.scope,
+                    subject=subject,
+                )
+                try:
+                    snapshot = owner.read(candidate, fields)
+                    target = candidate
+                except Exception:
+                    target = None
+            if target is None:
+                role_target = ConfigTarget(
+                    self.context.scope.installation_id,
+                    ConfigLayer.ROLE,
+                    self.context.role_binding.role,
+                    bot_id=self.context.scope.bot_id,
+                )
+                snapshot = owner.read(role_target, fields)
             prefix = group_id + "."
             return {
                 field.field_id.removeprefix(prefix): snapshot.fields[field.field_id].value
@@ -816,6 +834,7 @@ class SystemPromptManagement(GroupEditor):
             perception_values=self._role_group_values(PERCEPTION_GROUP),
             proactive_values=self._role_group_values(CONTACT_GROUP),
             state_values=self._role_group_values(STATE_GROUP),
+            life_values=self._role_group_values(LIFE_GROUP),
         )
         return {**base, "prompt_preview": preview}
 
