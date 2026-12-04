@@ -1513,6 +1513,10 @@ class MultiHostSession:
                 static_contract_features = None
                 native_contact_parts = ()
                 context_materials, preparation_steps = (), ()
+                channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
+                presealed_laya_decision = None
+                presealed_laya_cache = None
+                presealed_style_decision = None
                 try:
                     from .core_reply_context import build_core_reply_prompt
                     if not group_admission or group_admission.get("reason") != "repeat":
@@ -1535,6 +1539,29 @@ class MultiHostSession:
                             self.application, context, getattr(captured, "text", "") or "")
                         prompt_at = self.now()
                         private_group_context = await self._private_group_context(context, captured)
+                        try:
+                            from .core_reply_decision import preseal_laya_for_expression_style
+                            draft_prepared = {
+                                "channel": channel,
+                                "context": context,
+                                "native_input": captured,
+                                "text": captured.text,
+                                "instruction": captured.instruction,
+                                "event_id": captured.event_id,
+                                "turn_id": turn_id,
+                                "group_trigger": group_trigger,
+                                **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
+                            }
+                            presealed_laya_decision = await preseal_laya_for_expression_style(
+                                event, draft_prepared, application=self.application, at=prompt_at,
+                            )
+                            presealed_laya_cache = draft_prepared.get("_presealed_laya")
+                            presealed_style_decision = draft_prepared.get("laya_style_decision")
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as error:
+                            logger.debug("[CompanionV2] 表达风格前置 Laya 分类降级 error_type=%s",
+                                         type(error).__name__)
                         # 组装提示词要遍历来源依赖并逐节点读库；放在事件循环上会
                         # 让整条消息（以及同进程的群聊）一起卡住十几秒。
                         # 这一步是纯读：放到工作线程，锁仍是同一把，顺序不变。
@@ -1545,7 +1572,8 @@ class MultiHostSession:
                             external_memory=external_memory,
                             group_trigger=group_trigger,
                             private_group_context=private_group_context,
-                            official_knowledge_hits=official_knowledge_hits)
+                            official_knowledge_hits=official_knowledge_hits,
+                            laya_decision=presealed_laya_decision)
                         prompt_instruction = getattr(prompt, "context_instruction", prompt.instruction)
                         prompt_context_instruction = prompt_instruction
                         prompt_context_blocks = getattr(prompt, "context_blocks", ())
@@ -1567,7 +1595,6 @@ class MultiHostSession:
                 except Exception as error:
                     logger.warning("[CompanionV2] 核心回复背景准备降级 target=%s error_type=%s",
                                    target.target_id, type(error).__name__)
-                channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
                 reaction_reply_enabled = False
                 if not group_admission or group_admission.get("reason") != "repeat":
                     try:
@@ -1644,6 +1671,14 @@ class MultiHostSession:
                 else:
                     configured_voice_direction = await provider_direction(
                         self.bridge.context, configured_voice_policy, event.unified_msg_origin, channel)
+                stage_expression_signal_ids = expression_signal_ids
+                if isinstance(presealed_laya_cache, Mapping):
+                    pre_result = presealed_laya_cache.get("result")
+                    if isinstance(pre_result, Mapping):
+                        from companion_v2.decision.conversation import decision_advice as _decision_advice
+                        pre_active, _ = _decision_advice(pre_result)
+                        if pre_active.get("action") in ("wait", "silent"):
+                            stage_expression_signal_ids = ()
                 source_future = None
                 from .dsh.provenance import is_internal
                 from .dsh.commands import is_direct_command
@@ -1651,7 +1686,7 @@ class MultiHostSession:
                 if self.core_reply_observations is not None and not internal_report:
                     try:
                         source_future = self.core_reply_observations.input(context, captured, turn_id=turn_id,
-                            expression_signal_ids=expression_signal_ids)
+                            expression_signal_ids=stage_expression_signal_ids)
                     except Exception as error:
                         logger.warning("[CompanionV2] 入站后台观察调度降级 error_type=%s", type(error).__name__)
                 if not internal_report:
@@ -1685,6 +1720,8 @@ class MultiHostSession:
                     "context_materials": context_materials,
                     "preparation_steps": preparation_steps,
                     "expression_signal_ids": expression_signal_ids,
+                    **({"_presealed_laya": presealed_laya_cache} if presealed_laya_cache is not None else {}),
+                    **({"laya_style_decision": presealed_style_decision} if presealed_style_decision is not None else {}),
                     "turn_id": turn_id,
                     "native_input": captured,
                     "group_trigger": group_trigger,
