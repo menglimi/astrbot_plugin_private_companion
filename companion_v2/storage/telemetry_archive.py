@@ -594,6 +594,70 @@ def load_core_daily_rollups(
     return parsed
 
 
+def slim_live_core_observations(
+    runtime: Any,
+    *,
+    min_bytes: int = 4096,
+    batch_size: int = 256,
+    vacuum_pages: int = 256,
+) -> dict[str, int]:
+    """Safely slim oversized ``astrbot_core_reply_observations.record_json`` payloads in place.
+
+    Preserves 100% of token usage, cache diagnostics, latencies, and never touches any
+    conversation history table. Reclaims freed SQLite pages via bounded incremental vacuum.
+    """
+    from companion_v2.model_gateway.core_observations import slim_observation_record
+
+    stats = {"rows_scanned": 0, "rows_slimmed": 0, "bytes_reclaimed": 0, "vacuum_pages": 0}
+    if not table_exists(runtime, CORE_OBS_TABLE):
+        return stats
+    chunk = max(16, min(500, int(batch_size)))
+    threshold = max(256, int(min_bytes))
+    last_rowid = 0
+    while True:
+        rows = runtime.read_all(
+            f"""SELECT rowid, turn_id, revision, record_json
+                FROM {CORE_OBS_TABLE}
+                WHERE rowid > ? AND length(record_json) >= ?
+                ORDER BY rowid ASC LIMIT ?""",
+            (last_rowid, threshold, chunk),
+        )
+        if not rows:
+            break
+        updates: list[tuple[str, str, int]] = []
+        for row in rows:
+            last_rowid = int(row["rowid"])
+            stats["rows_scanned"] += 1
+            raw_json = str(row["record_json"] or "")
+            try:
+                parsed = json.loads(raw_json)
+            except (TypeError, ValueError):
+                continue
+            slimmed = slim_observation_record(parsed)
+            if slimmed is parsed:
+                continue
+            encoded = encode(slimmed)
+            if len(encoded) < len(raw_json):
+                updates.append((encoded, row["turn_id"], int(row["revision"] or 0)))
+                stats["bytes_reclaimed"] += len(raw_json.encode("utf-8")) - len(encoded.encode("utf-8"))
+        if updates:
+            with runtime.transaction() as connection:
+                for encoded, turn_id, rev in updates:
+                    cur = connection.execute(
+                        f"UPDATE {CORE_OBS_TABLE} SET record_json = ? WHERE turn_id = ? AND revision = ?",
+                        (encoded, turn_id, rev),
+                    )
+                    stats["rows_slimmed"] += int(cur.rowcount or 0)
+    if stats["bytes_reclaimed"] > 0 and vacuum_pages > 0:
+        inc = getattr(runtime, "incremental_vacuum", None)
+        if callable(inc):
+            try:
+                stats["vacuum_pages"] = int(inc(pages=vacuum_pages) or 0)
+            except Exception:
+                pass
+    return stats
+
+
 def archive_cold_telemetry(
     runtime: Any,
     *,
@@ -766,6 +830,9 @@ def archive_cold_telemetry(
                 stats["core_bytes_reclaimed_estimate"] += sum(item["raw_bytes"] for item in live_items)
 
     stats["core_rollup_days_updated"] = len(updated_rollup_keys)
+    slim_stats = slim_live_core_observations(runtime, batch_size=chunk)
+    stats["live_core_rows_slimmed"] = slim_stats["rows_slimmed"]
+    stats["live_core_bytes_reclaimed"] = slim_stats["bytes_reclaimed"]
 
     # 2. Archive heavyweight cold laya_decision_events request_json / response_json payloads
     #    and NULL them in place so live counters, outcomes, and indexes stay intact.
