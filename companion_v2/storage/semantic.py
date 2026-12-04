@@ -163,6 +163,7 @@ DEFAULTS = {"enabled": True, "embedding_provider": "", "rerank_provider": "", "a
             "reactions_collection_private_enabled": False, "reactions_collection_group_enabled": False,
             "reactions_collection_private_probability": 0.1, "reactions_collection_group_probability": 0.1,
             "reactions_collection_mode": "automatic",
+            "reactions_dedup_mode": "perceptual",
             "reactions_proactive_enabled": False,
             "reactions_trigger_probability": 0.2, "reactions_cooldown_seconds": 180,
             "reactions_delivery_mode": "separate_after", "reactions_image_format": "image",
@@ -196,6 +197,7 @@ PROBABILITY_FIELDS = frozenset(("reactions_trigger_probability", "reactions_coll
                                "reactions_collection_group_probability"))
 SETTING_OPTIONS = {
     "reactions_collection_mode": ("automatic", "confirm"),
+    "reactions_dedup_mode": ("perceptual", "exact_only"),
     "reactions_delivery_mode": ("separate_after", "same_message", "separate_before"),
     "reactions_image_format": ("image", "qq_emoji"),
 }
@@ -211,7 +213,7 @@ class SemanticStore:
         is_new = not self.path.exists()
         with self.db(enable_wal=True, set_incremental_vacuum=is_new) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8):
+            if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9):
                 raise ValueError("unsupported semantic catalog version")
             db.execute("""CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL,
@@ -289,7 +291,42 @@ class SemanticStore:
             db.execute("""CREATE TABLE IF NOT EXISTS reaction_owner_migrations (
                 source_owner TEXT NOT NULL, target_owner TEXT NOT NULL,
                 PRIMARY KEY(source_owner,target_owner))""")
-            db.execute("PRAGMA user_version=8")
+            db.execute("""CREATE TABLE IF NOT EXISTS reaction_fingerprints (
+                owner_key TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                phash TEXT NOT NULL,
+                dhash TEXT NOT NULL,
+                thumb64_rgb BLOB NOT NULL,
+                aspect_ratio REAL NOT NULL,
+                is_animated INTEGER NOT NULL DEFAULT 0,
+                keyframe_hashes_json TEXT NOT NULL DEFAULT '[]',
+                updated_at REAL NOT NULL,
+                PRIMARY KEY(owner_key, item_id))""")
+            db.execute("CREATE INDEX IF NOT EXISTS reaction_fingerprints_owner_sha ON reaction_fingerprints(owner_key, sha256)")
+            db.execute("""CREATE TABLE IF NOT EXISTS reaction_dedup_tombstones (
+                owner_key TEXT NOT NULL,
+                fingerprint_key TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                phash TEXT NOT NULL,
+                dhash TEXT NOT NULL,
+                thumb64_rgb BLOB NOT NULL,
+                aspect_ratio REAL NOT NULL DEFAULT 1.0,
+                is_animated INTEGER NOT NULL DEFAULT 0,
+                keyframe_hashes_json TEXT NOT NULL DEFAULT '[]',
+                reason TEXT NOT NULL,
+                expires_at REAL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY(owner_key, fingerprint_key))""")
+            db.execute("CREATE INDEX IF NOT EXISTS reaction_dedup_tombstones_owner_sha ON reaction_dedup_tombstones(owner_key, sha256)")
+            db.execute("CREATE INDEX IF NOT EXISTS reaction_dedup_tombstones_expires ON reaction_dedup_tombstones(owner_key, expires_at)")
+            db.execute("""CREATE TABLE IF NOT EXISTS reaction_dedup_ignored_pairs (
+                owner_key TEXT NOT NULL,
+                left_id TEXT NOT NULL,
+                right_id TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY(owner_key, left_id, right_id))""")
+            db.execute("PRAGMA user_version=9")
             row = db.execute("SELECT revision, payload, explicit FROM settings WHERE id=1").fetchone()
             configured = json.loads(row["payload"])
             explicit = set(json.loads(row["explicit"]))
@@ -312,29 +349,21 @@ class SemanticStore:
         return isinstance(value, (bytes, bytearray, memoryview)) and bytes(value).startswith(REACTION_FILE_MARKER)
 
     def _store_reaction_bytes(self, content: bytes, *, mime_type: str = "") -> bytes:
+        from .fs_paths import atomic_write_bytes
+
         raw = bytes(content)
         if not raw or self.is_reaction_file_marker(raw):
             return raw
         digest_hex = hashlib.sha256(raw).hexdigest()
         ext = image_extension(raw, mime_type)
         rel = f"{digest_hex[:2]}/{digest_hex}{ext}"
-        target_dir = self.reaction_media_root / digest_hex[:2]
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / f"{digest_hex}{ext}"
-        if not target.is_file() or target.stat().st_size != len(raw):
-            fd, tmp_name = tempfile.mkstemp(prefix=".react-", suffix=".tmp", dir=target_dir)
-            try:
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(raw)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_name, target)
-            finally:
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
+        target = self.reaction_media_root / digest_hex[:2] / f"{digest_hex}{ext}"
+        atomic_write_bytes(target, raw, prefix=".react-", suffix=".tmp")
         return REACTION_FILE_MARKER + rel.encode("ascii")
 
     def _load_reaction_bytes(self, value):
+        from .fs_paths import read_file_bytes
+
         if value is None:
             return None
         if isinstance(value, (bytearray, memoryview)):
@@ -349,7 +378,7 @@ class SemanticStore:
             raise TaskError("reaction_media_corrupt", "reaction media marker is invalid")
         path = self.reaction_media_root / rel
         try:
-            return path.read_bytes()
+            return read_file_bytes(path)
         except OSError as error:
             raise TaskError("reaction_media_missing", "reaction media file is unavailable") from error
 
@@ -710,6 +739,11 @@ class SemanticStore:
             db.execute("DELETE FROM vectors WHERE owner=? AND kind=? AND id=?", (owner, kind, identifier))
             if kind == "reaction":
                 db.execute("DELETE FROM reaction_frames WHERE owner=? AND id=?", (owner, identifier))
+                db.execute("DELETE FROM reaction_fingerprints WHERE owner_key=? AND item_id=?", (owner, identifier))
+                db.execute(
+                    "DELETE FROM reaction_dedup_ignored_pairs WHERE owner_key=? AND (left_id=? OR right_id=?)",
+                    (owner, identifier, identifier),
+                )
                 db.execute("DELETE FROM uses WHERE owner=? AND id=?", (owner, identifier))
                 db.execute("DELETE FROM reaction_deliveries WHERE owner=? AND id=?", (owner, identifier))
                 db.execute("DELETE FROM reaction_affinity WHERE owner=? AND id=?", (owner, identifier))
@@ -787,8 +821,21 @@ class SemanticStore:
                 db.execute("INSERT OR IGNORE INTO reaction_frames SELECT ?,id,position,content "
                            "FROM reaction_frames WHERE owner=? AND id=?",
                            (target_owner, source_owner, row["id"]))
+                db.execute("""INSERT OR IGNORE INTO reaction_fingerprints
+                    (owner_key,item_id,sha256,phash,dhash,thumb64_rgb,aspect_ratio,is_animated,keyframe_hashes_json,updated_at)
+                    SELECT ?,item_id,sha256,phash,dhash,thumb64_rgb,aspect_ratio,is_animated,keyframe_hashes_json,updated_at
+                    FROM reaction_fingerprints WHERE owner_key=? AND item_id=?""",
+                    (target_owner, source_owner, row["id"]))
                 db.execute("INSERT OR IGNORE INTO uses SELECT ?,id,batch,used_at FROM uses "
                            "WHERE owner=? AND id=?", (target_owner, source_owner, row["id"]))
+            db.execute("""INSERT OR IGNORE INTO reaction_dedup_tombstones
+                (owner_key,fingerprint_key,sha256,phash,dhash,thumb64_rgb,aspect_ratio,is_animated,keyframe_hashes_json,reason,expires_at,created_at)
+                SELECT ?,fingerprint_key,sha256,phash,dhash,thumb64_rgb,aspect_ratio,is_animated,keyframe_hashes_json,reason,expires_at,created_at
+                FROM reaction_dedup_tombstones WHERE owner_key=?""", (target_owner, source_owner))
+            db.execute("""INSERT OR IGNORE INTO reaction_dedup_ignored_pairs
+                (owner_key,left_id,right_id,created_at)
+                SELECT ?,left_id,right_id,created_at
+                FROM reaction_dedup_ignored_pairs WHERE owner_key=?""", (target_owner, source_owner))
             for row in db.execute("SELECT batch,call,payload FROM offers WHERE owner=?", (source_owner,)).fetchall():
                 try:
                     payload = json.loads(row["payload"])
@@ -879,3 +926,490 @@ class SemanticStore:
         with self.db(read_only=True) as db:
             return [(r["call"], json.loads(r["payload"])) for r in db.execute(
                 "SELECT * FROM offers WHERE batch=? AND owner=? ORDER BY call", (batch, owner))]
+
+    def upsert_reaction_fingerprint(self, owner, item_id, fingerprint, *, updated_at=None):
+        """Persist or refresh one reaction's perceptual fingerprint."""
+        ts = float(time.time() if updated_at is None else updated_at)
+        with self.db() as db:
+            db.execute(
+                """INSERT INTO reaction_fingerprints
+                   (owner_key, item_id, sha256, phash, dhash, thumb64_rgb,
+                    aspect_ratio, is_animated, keyframe_hashes_json, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(owner_key, item_id) DO UPDATE SET
+                     sha256=excluded.sha256,
+                     phash=excluded.phash,
+                     dhash=excluded.dhash,
+                     thumb64_rgb=excluded.thumb64_rgb,
+                     aspect_ratio=excluded.aspect_ratio,
+                     is_animated=excluded.is_animated,
+                     keyframe_hashes_json=excluded.keyframe_hashes_json,
+                     updated_at=excluded.updated_at""",
+                (
+                    owner,
+                    item_id,
+                    fingerprint.sha256,
+                    fingerprint.phash_hex,
+                    fingerprint.dhash_hex,
+                    bytes(fingerprint.thumb64_rgb),
+                    float(fingerprint.aspect_ratio),
+                    int(bool(fingerprint.is_animated)),
+                    fingerprint.keyframe_hashes_json,
+                    ts,
+                ),
+            )
+
+    def get_reaction_fingerprint(self, owner, item_id):
+        from companion_v2.expression.reaction_dedup import ReactionFingerprint
+        with self.db(read_only=True) as db:
+            row = db.execute(
+                "SELECT * FROM reaction_fingerprints WHERE owner_key=? AND item_id=?",
+                (owner, item_id),
+            ).fetchone()
+        return ReactionFingerprint.from_row(row) if row is not None else None
+
+    def list_reaction_fingerprint_entries(self, owner):
+        """Return ``(item_id, title, ReactionFingerprint)`` tuples for all indexed reactions."""
+        from companion_v2.expression.reaction_dedup import ReactionFingerprint
+        with self.db(read_only=True) as db:
+            rows = db.execute(
+                """SELECT rf.*, COALESCE(json_extract(i.payload, '$.name'), '') AS item_title
+                   FROM reaction_fingerprints rf
+                   JOIN items i ON i.owner=rf.owner_key AND i.kind='reaction' AND i.id=rf.item_id
+                   WHERE rf.owner_key=?""",
+                (owner,),
+            ).fetchall()
+        return [
+            (row["item_id"], str(row["item_title"] or ""), ReactionFingerprint.from_row(row))
+            for row in rows
+        ]
+
+    def count_missing_reaction_fingerprints(self, owner) -> int:
+        with self.db(read_only=True) as db:
+            row = db.execute(
+                """SELECT COUNT(*) FROM items i
+                   LEFT JOIN reaction_fingerprints rf
+                     ON rf.owner_key=i.owner AND rf.item_id=i.id
+                   WHERE i.owner=? AND i.kind='reaction' AND i.content IS NOT NULL AND rf.item_id IS NULL""",
+                (owner,),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def backfill_reaction_fingerprints(self, owner, *, limit=None, now=None) -> dict[str, int]:
+        """Lazily backfill perceptual fingerprints for existing catalog reactions."""
+        from companion_v2.expression.reaction_dedup import compute_fingerprint_from_bytes
+        ts = float(time.time() if now is None else now)
+        query = """SELECT i.id, i.payload, i.content FROM items i
+                   LEFT JOIN reaction_fingerprints rf
+                     ON rf.owner_key=i.owner AND rf.item_id=i.id
+                   WHERE i.owner=? AND i.kind='reaction' AND i.content IS NOT NULL AND rf.item_id IS NULL
+                   ORDER BY i.rowid ASC"""
+        params: list = [owner]
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(max(1, int(limit)))
+        with self.db(read_only=True) as db:
+            rows = db.execute(query, params).fetchall()
+        if not rows:
+            return {"backfilled": 0, "skipped": 0, "failed": 0}
+        records = []
+        failed = 0
+        skipped = 0
+        for row in rows:
+            item_id = row["id"]
+            try:
+                content = self._load_reaction_bytes(row["content"])
+            except Exception:
+                failed += 1
+                continue
+            if not content:
+                skipped += 1
+                continue
+            try:
+                payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else {}
+            except (TypeError, ValueError):
+                payload = {}
+            desc = payload.get("descriptor") if isinstance(payload, dict) and isinstance(payload.get("descriptor"), dict) else {}
+            width = int(desc.get("width") or 0)
+            height = int(desc.get("height") or 0)
+            is_animated = None
+            frame_contents = None
+            if desc.get("frames"):
+                try:
+                    frame_contents = self.reaction_frames(owner, item_id)
+                    if frame_contents:
+                        frame_count = int(desc.get("frame_count") or len(frame_contents))
+                        is_animated = frame_count > 1 or len(frame_contents) > 1
+                except Exception:
+                    frame_contents = None
+            try:
+                fp = compute_fingerprint_from_bytes(
+                    content,
+                    frame_contents=frame_contents,
+                    sha256=str(desc.get("content_hash") or "") or hashlib.sha256(content).hexdigest(),
+                    is_animated=is_animated,
+                    width=width,
+                    height=height,
+                )
+            except Exception:
+                failed += 1
+                continue
+            records.append((
+                owner,
+                item_id,
+                fp.sha256,
+                fp.phash_hex,
+                fp.dhash_hex,
+                bytes(fp.thumb64_rgb),
+                float(fp.aspect_ratio),
+                int(bool(fp.is_animated)),
+                fp.keyframe_hashes_json,
+                ts,
+            ))
+        if records:
+            with self.db() as db:
+                db.executemany(
+                    """INSERT INTO reaction_fingerprints
+                       (owner_key, item_id, sha256, phash, dhash, thumb64_rgb,
+                        aspect_ratio, is_animated, keyframe_hashes_json, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(owner_key, item_id) DO UPDATE SET
+                         sha256=excluded.sha256,
+                         phash=excluded.phash,
+                         dhash=excluded.dhash,
+                         thumb64_rgb=excluded.thumb64_rgb,
+                         aspect_ratio=excluded.aspect_ratio,
+                         is_animated=excluded.is_animated,
+                         keyframe_hashes_json=excluded.keyframe_hashes_json,
+                         updated_at=excluded.updated_at""",
+                    records,
+                )
+        return {"backfilled": len(records), "skipped": skipped, "failed": failed}
+
+    def put_reaction_tombstone(self, owner, fingerprint, *, reason, ttl_seconds=None, now=None):
+        """Record a negative-cache tombstone for a rejected or deleted reaction."""
+        from companion_v2.expression.reaction_dedup import TOMBSTONE_REASONS
+        if reason not in TOMBSTONE_REASONS:
+            raise ValueError("invalid tombstone reason")
+        ts = float(time.time() if now is None else now)
+        expires_at = None if ttl_seconds is None else ts + max(0.0, float(ttl_seconds))
+        with self.db() as db:
+            db.execute(
+                """INSERT INTO reaction_dedup_tombstones
+                   (owner_key, fingerprint_key, sha256, phash, dhash, thumb64_rgb,
+                    aspect_ratio, is_animated, keyframe_hashes_json, reason, expires_at, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(owner_key, fingerprint_key) DO UPDATE SET
+                     sha256=excluded.sha256,
+                     phash=excluded.phash,
+                     dhash=excluded.dhash,
+                     thumb64_rgb=excluded.thumb64_rgb,
+                     aspect_ratio=excluded.aspect_ratio,
+                     is_animated=excluded.is_animated,
+                     keyframe_hashes_json=excluded.keyframe_hashes_json,
+                     reason=excluded.reason,
+                     expires_at=excluded.expires_at,
+                     created_at=excluded.created_at""",
+                (
+                    owner,
+                    fingerprint.fingerprint_key,
+                    fingerprint.sha256,
+                    fingerprint.phash_hex,
+                    fingerprint.dhash_hex,
+                    bytes(fingerprint.thumb64_rgb),
+                    float(fingerprint.aspect_ratio),
+                    int(bool(fingerprint.is_animated)),
+                    fingerprint.keyframe_hashes_json,
+                    reason,
+                    expires_at,
+                    ts,
+                ),
+            )
+
+    def list_reaction_tombstones(self, owner, *, now=None, include_expired=False):
+        """Return active ``(fingerprint_key, reason, ReactionFingerprint)`` tuples."""
+        from companion_v2.expression.reaction_dedup import ReactionFingerprint
+        ts = float(time.time() if now is None else now)
+        with self.db(read_only=True) as db:
+            if include_expired:
+                rows = db.execute(
+                    "SELECT * FROM reaction_dedup_tombstones WHERE owner_key=?",
+                    (owner,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM reaction_dedup_tombstones WHERE owner_key=? AND (expires_at IS NULL OR expires_at>?)",
+                    (owner, ts),
+                ).fetchall()
+        return [
+            (str(row["fingerprint_key"]), str(row["reason"]), ReactionFingerprint.from_row(row))
+            for row in rows
+        ]
+
+    def count_reaction_tombstones(self, owner, *, now=None) -> dict:
+        ts = float(time.time() if now is None else now)
+        by_reason = {"manual_reject": 0, "manual_delete": 0, "vlm_rejected": 0}
+        with self.db(read_only=True) as db:
+            rows = db.execute(
+                """SELECT reason, COUNT(*) AS cnt FROM reaction_dedup_tombstones
+                   WHERE owner_key=? AND (expires_at IS NULL OR expires_at>?)
+                   GROUP BY reason""",
+                (owner, ts),
+            ).fetchall()
+        total = 0
+        for row in rows:
+            cnt = int(row["cnt"])
+            total += cnt
+            if row["reason"] in by_reason:
+                by_reason[row["reason"]] = cnt
+        return {"total": total, "by_reason": by_reason}
+
+    def delete_matching_reaction_tombstones(self, owner, fingerprint, *, mode="perceptual", now=None) -> int:
+        """Clear tombstones matching *fingerprint* (used when a user explicitly uploads an image)."""
+        from companion_v2.expression.reaction_dedup import compare_fingerprints
+        tombstones = self.list_reaction_tombstones(owner, now=now, include_expired=True)
+        matched_keys: list[str] = []
+        for fp_key, _reason, tomb_fp in tombstones:
+            if fingerprint.sha256 and tomb_fp.sha256 == fingerprint.sha256:
+                matched_keys.append(fp_key)
+            elif mode == "perceptual":
+                match = compare_fingerprints(fingerprint, tomb_fp, is_tombstone=True, allow_soft=False)
+                if match is not None and match.is_hard:
+                    matched_keys.append(fp_key)
+        if not matched_keys:
+            return 0
+        with self.db() as db:
+            marks = ",".join("?" for _ in matched_keys)
+            return db.execute(
+                f"DELETE FROM reaction_dedup_tombstones WHERE owner_key=? AND fingerprint_key IN ({marks})",
+                (owner, *matched_keys),
+            ).rowcount
+
+    def clear_reaction_tombstones(self, owner, *, reason=None) -> int:
+        from companion_v2.expression.reaction_dedup import TOMBSTONE_REASONS
+        if reason is not None and reason not in TOMBSTONE_REASONS:
+            raise ValueError("invalid tombstone reason")
+        with self.db() as db:
+            if reason is None:
+                return db.execute("DELETE FROM reaction_dedup_tombstones WHERE owner_key=?", (owner,)).rowcount
+            return db.execute(
+                "DELETE FROM reaction_dedup_tombstones WHERE owner_key=? AND reason=?",
+                (owner, reason),
+            ).rowcount
+
+    def reaction_usage_and_affinity_stats(self, owner):
+        """Return per-item usage counts and cumulative affinity scores for one owner."""
+        usage_counts: dict[str, int] = {}
+        affinity_scores: dict[str, int] = {}
+        with self.db(read_only=True) as db:
+            for row in db.execute("SELECT id, COUNT(*) AS cnt FROM uses WHERE owner=? GROUP BY id", (owner,)):
+                usage_counts[str(row["id"])] = int(row["cnt"])
+            for row in db.execute(
+                "SELECT id, COALESCE(SUM(score), 0) AS total_score FROM reaction_affinity WHERE owner=? GROUP BY id",
+                (owner,),
+            ):
+                affinity_scores[str(row["id"])] = int(row["total_score"])
+        return usage_counts, affinity_scores
+
+    def reaction_dedup_state_token(self, owner) -> str:
+        """Compute a deterministic 64-char edit token guarding dedup cleanup mutations."""
+        with self.db(read_only=True) as db:
+            items = [
+                (row["id"], int(row["revision"]), int(row["enabled"]))
+                for row in db.execute(
+                    "SELECT id, revision, enabled FROM items WHERE owner=? AND kind='reaction' ORDER BY id",
+                    (owner,),
+                ).fetchall()
+            ]
+            tomb_row = db.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(created_at), 0) AS latest FROM reaction_dedup_tombstones WHERE owner_key=?",
+                (owner,),
+            ).fetchone()
+        return digest([
+            "reaction-dedup-state.v1",
+            owner,
+            items,
+            int(tomb_row["cnt"]) if tomb_row else 0,
+            round(float(tomb_row["latest"]), 3) if tomb_row else 0.0,
+        ])
+
+    def list_reactions_with_fingerprints(self, owner):
+        """Return all reaction items with their indexed fingerprints (after lazy backfill)."""
+        from companion_v2.expression.reaction_dedup import ReactionFingerprint
+        with self.db(read_only=True) as db:
+            rows = db.execute(
+                """SELECT i.id, i.revision, i.enabled, i.payload,
+                          rf.sha256, rf.phash, rf.dhash, rf.thumb64_rgb,
+                          rf.aspect_ratio, rf.is_animated, rf.keyframe_hashes_json
+                   FROM items i
+                   JOIN reaction_fingerprints rf
+                     ON rf.owner_key=i.owner AND rf.item_id=i.id
+                   WHERE i.owner=? AND i.kind='reaction'
+                   ORDER BY i.rowid ASC""",
+                (owner,),
+            ).fetchall()
+        results = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else {}
+            except (TypeError, ValueError):
+                payload = {}
+            results.append({
+                "id": str(row["id"]),
+                "revision": int(row["revision"]),
+                "enabled": bool(row["enabled"]),
+                "payload": payload if isinstance(payload, dict) else {},
+                "fingerprint": ReactionFingerprint.from_row(row),
+            })
+        return results
+
+    def merge_reaction_duplicate(
+        self,
+        owner,
+        keep_id,
+        remove_id,
+        *,
+        expected_keep_revision=None,
+        expected_remove_revision=None,
+    ) -> dict:
+        """Atomically merge *remove_id* into *keep_id*, preserving usage, affinity, and missing metadata."""
+        if not keep_id or not remove_id or keep_id == remove_id:
+            raise ValueError("keep_id and remove_id must be distinct non-empty IDs")
+        metadata_fields = ("name", "description", "visible_text", "tags", "emotions", "intents")
+        with self.db() as db:
+            keep_row = db.execute(
+                "SELECT * FROM items WHERE owner=? AND kind='reaction' AND id=?",
+                (owner, keep_id),
+            ).fetchone()
+            remove_row = db.execute(
+                "SELECT * FROM items WHERE owner=? AND kind='reaction' AND id=?",
+                (owner, remove_id),
+            ).fetchone()
+            if keep_row is None or remove_row is None:
+                raise TaskError("semantic_item_missing", "catalog item is unavailable")
+            if expected_keep_revision is not None and keep_row["revision"] != expected_keep_revision:
+                raise TaskError("semantic_conflict", "kept reaction changed; refresh before merging")
+            if expected_remove_revision is not None and remove_row["revision"] != expected_remove_revision:
+                raise TaskError("semantic_conflict", "duplicate reaction changed; refresh before merging")
+
+            # Merge usage logs
+            merged_uses = db.execute(
+                """INSERT OR IGNORE INTO uses (owner, id, batch, used_at)
+                   SELECT owner, ?, batch, used_at FROM uses WHERE owner=? AND id=?""",
+                (keep_id, owner, remove_id),
+            ).rowcount
+
+            # Merge delivery history
+            db.execute(
+                """INSERT OR IGNORE INTO reaction_deliveries
+                   (owner, actor, batch, id, delivered_at, feedback_event, feedback_signal)
+                   SELECT owner, actor, batch, ?, delivered_at, feedback_event, feedback_signal
+                   FROM reaction_deliveries WHERE owner=? AND id=?""",
+                (keep_id, owner, remove_id),
+            )
+
+            # Merge per-actor affinity scores and feedback counters
+            affinity_rows = db.execute(
+                "SELECT actor, score, positive_count, negative_count FROM reaction_affinity WHERE owner=? AND id=?",
+                (owner, remove_id),
+            ).fetchall()
+            merged_affinity = 0
+            for aff in affinity_rows:
+                db.execute(
+                    """INSERT INTO reaction_affinity (owner, actor, id, score, positive_count, negative_count)
+                       VALUES (?,?,?,?,?,?)
+                       ON CONFLICT(owner, actor, id) DO UPDATE SET
+                         score=reaction_affinity.score+excluded.score,
+                         positive_count=reaction_affinity.positive_count+excluded.positive_count,
+                         negative_count=reaction_affinity.negative_count+excluded.negative_count""",
+                    (owner, aff["actor"], keep_id, int(aff["score"]), int(aff["positive_count"]), int(aff["negative_count"])),
+                )
+                merged_affinity += 1
+
+            # Backfill any blank metadata fields on keep from remove
+            keep_payload = json.loads(keep_row["payload"])
+            remove_payload = json.loads(remove_row["payload"])
+            payload_changed = False
+            for field in metadata_fields:
+                if not str(keep_payload.get(field) or "").strip() and str(remove_payload.get(field) or "").strip():
+                    keep_payload[field] = remove_payload[field]
+                    payload_changed = True
+            existing_similar = keep_payload.get("similar_items")
+            if isinstance(existing_similar, list):
+                filtered_similar = [
+                    entry for entry in existing_similar
+                    if not (isinstance(entry, dict) and str(entry.get("id") or "") == remove_id)
+                ]
+                if len(filtered_similar) != len(existing_similar):
+                    if filtered_similar:
+                        keep_payload["similar_items"] = filtered_similar
+                    else:
+                        keep_payload.pop("similar_items", None)
+                    payload_changed = True
+            keep_revision = int(keep_row["revision"])
+            if payload_changed:
+                keep_payload["text"] = "；".join(str(keep_payload.get(k) or "") for k in metadata_fields)
+                keep_revision += 1
+                db.execute(
+                    "UPDATE items SET revision=?, payload=? WHERE owner=? AND kind='reaction' AND id=?",
+                    (keep_revision, encode(keep_payload), owner, keep_id),
+                )
+                db.execute("DELETE FROM vectors WHERE owner=? AND kind='reaction' AND id=?", (owner, keep_id))
+
+            # Cleanly delete the duplicate item and its dependent rows
+            db.execute("DELETE FROM vectors WHERE owner=? AND kind='reaction' AND id=?", (owner, remove_id))
+            db.execute("DELETE FROM reaction_frames WHERE owner=? AND id=?", (owner, remove_id))
+            db.execute("DELETE FROM reaction_fingerprints WHERE owner_key=? AND item_id=?", (owner, remove_id))
+            db.execute(
+                "DELETE FROM reaction_dedup_ignored_pairs WHERE owner_key=? AND (left_id=? OR right_id=?)",
+                (owner, remove_id, remove_id),
+            )
+            db.execute("DELETE FROM uses WHERE owner=? AND id=?", (owner, remove_id))
+            db.execute("DELETE FROM reaction_deliveries WHERE owner=? AND id=?", (owner, remove_id))
+            db.execute("DELETE FROM reaction_affinity WHERE owner=? AND id=?", (owner, remove_id))
+            db.execute("DELETE FROM items WHERE owner=? AND kind='reaction' AND id=?", (owner, remove_id))
+
+        return {
+            "keep_id": keep_id,
+            "keep_revision": keep_revision,
+            "remove_id": remove_id,
+            "merged_uses": merged_uses,
+            "merged_affinity": merged_affinity,
+            "metadata_enriched": payload_changed,
+        }
+
+    def add_ignored_reaction_pair(self, owner, left_id, right_id, *, now=None) -> tuple[str, str]:
+        """Mark two reactions as distinct so future dedup scans suppress soft-match suggestions."""
+        if (type(left_id) is not str or type(right_id) is not str
+                or not left_id or not right_id or left_id == right_id):
+            raise ValueError("left_id and right_id must be distinct non-empty IDs")
+        a, b = (left_id, right_id) if left_id < right_id else (right_id, left_id)
+        ts = float(time.time() if now is None else now)
+        with self.db() as db:
+            db.execute(
+                """INSERT INTO reaction_dedup_ignored_pairs (owner_key, left_id, right_id, created_at)
+                   VALUES (?,?,?,?)
+                   ON CONFLICT(owner_key, left_id, right_id) DO UPDATE SET
+                     created_at=excluded.created_at""",
+                (owner, a, b, ts),
+            )
+        return a, b
+
+    def list_ignored_reaction_pairs(self, owner) -> frozenset[tuple[str, str]]:
+        """Return canonical ``(left_id, right_id)`` pairs explicitly marked distinct."""
+        with self.db(read_only=True) as db:
+            rows = db.execute(
+                "SELECT left_id, right_id FROM reaction_dedup_ignored_pairs WHERE owner_key=?",
+                (owner,),
+            ).fetchall()
+        return frozenset((str(row["left_id"]), str(row["right_id"])) for row in rows)
+
+    def remove_ignored_reaction_pair(self, owner, left_id, right_id) -> int:
+        if type(left_id) is not str or type(right_id) is not str or not left_id or not right_id:
+            return 0
+        a, b = (left_id, right_id) if left_id < right_id else (right_id, left_id)
+        with self.db() as db:
+            return db.execute(
+                "DELETE FROM reaction_dedup_ignored_pairs WHERE owner_key=? AND left_id=? AND right_id=?",
+                (owner, a, b),
+            ).rowcount

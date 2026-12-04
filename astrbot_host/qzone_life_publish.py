@@ -396,13 +396,19 @@ class QzoneLifePublisher:
         provider = controller.context.get_provider_by_id(provider_id) if provider_id else None
         if provider is None or not callable(getattr(provider, "text_chat", None)):
             raise RuntimeError("text provider unavailable")
-        profile = self._profile(session, context)
-        diaries = self._recent_diaries(session, context, at, JournalKind)
-        activities = self._recent_activities(session, context, at)
-        schedules = self._recent_schedules(session, context, at)
-        album_candidates = self._album_candidates(session, context, at)
-        life_images = getattr(application, "qzone_life_images", None)
-        can_generate = bool(life_images is not None and life_images.available(context, at))
+        def _load_draft_materials():
+            profile = self._profile(session, context)
+            diaries = self._recent_diaries(session, context, at, JournalKind)
+            activities = self._recent_activities(session, context, at)
+            schedules = self._recent_schedules(session, context, at)
+            album_candidates = self._album_candidates(session, context, at)
+            life_images = getattr(application, "qzone_life_images", None)
+            can_generate = bool(life_images is not None and life_images.available(context, at))
+            return profile, diaries, activities, schedules, album_candidates, can_generate
+
+        profile, diaries, activities, schedules, album_candidates, can_generate = await asyncio.to_thread(
+            _load_draft_materials
+        )
         request = life_publish.build_request(
             profile, diaries, now=at,
             style=settings.get("life_publish_style_prompt", ""),

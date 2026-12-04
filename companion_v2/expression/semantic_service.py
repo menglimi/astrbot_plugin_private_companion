@@ -35,6 +35,8 @@ REACTION_CAPTURE_KEY = "reaction-capture:"
 REACTION_COLLECTION_CIRCUIT_THRESHOLD = 5
 REACTION_COLLECTION_BASE_COOLDOWN_SECONDS = 300.0
 REACTION_COLLECTION_MAX_COOLDOWN_SECONDS = 1800.0
+REACTION_WITHDRAW_CODES = frozenset({"message_withdrawn", "source_revoked", "source_expired"})
+REACTION_CANCEL_CODES = frozenset({"reaction_capture_disabled"}) | REACTION_WITHDRAW_CODES
 
 
 def _classify_reaction_error(error, *, timeout_seconds=None):
@@ -90,6 +92,7 @@ class SemanticService:
         self.locks, self.background, self.errors = {}, {}, {}
         self.backfill_runs = {}
         self.reaction_capture_runs = {}
+        self.inflight_fingerprints = self.reactions._inflight_fingerprints
         self._reaction_collection_failures = 0
         self._reaction_collection_cooldown_until = 0.0
         self._reaction_collection_last_error_code = ""
@@ -685,6 +688,14 @@ class SemanticService:
         try:
             images = (native_images if native_images is not None else
                       self.app.messages.images.read(context, (original_event,), self.app.now()))
+        except TaskError as error:
+            self.errors["reaction_collection"] = error.code
+            if error.code in REACTION_WITHDRAW_CODES:
+                self._record_reaction_collection(owner, run_key, source, "cancelled",
+                                                 code=error.code, detail="原消息已撤回或失效，已取消收录")
+            else:
+                self._record_reaction_collection(owner, run_key, source, "failed", code=error.code)
+            return
         except Exception as error:
             self.errors["reaction_collection"] = getattr(error, "code", type(error).__name__)
             self._record_reaction_collection(owner, run_key, source, "failed",
@@ -720,13 +731,27 @@ class SemanticService:
             provider_id = str(cfg_snapshot.get("analysis_provider") or "").strip()
             timeout_seconds = cfg_snapshot.get("analysis_timeout_seconds", cfg_snapshot["timeout_seconds"])
             try:
-                status, item = await self.reactions.collect_candidate(owner, candidate, source, validate_capture)
-                self._record_reaction_collection(owner, run_key, source, status,
-                                                 item_id=item["id"] if item else None)
-                self._record_reaction_collection_success()
+                report = {}
+                status, item = await self.reactions.collect_candidate(
+                    owner, candidate, source, validate_capture, report=report)
+                self._record_reaction_collection(
+                    owner,
+                    run_key,
+                    source,
+                    status,
+                    code=report.get("code"),
+                    item_id=item["id"] if item else report.get("matched_item_id"),
+                    detail=report.get("detail"),
+                )
+                if not report.get("skipped_vlm"):
+                    self._record_reaction_collection_success()
             except TaskError as error:
-                if error.code == "reaction_capture_disabled" or self.closed:
-                    self._record_reaction_collection(owner, run_key, source, "cancelled", code=error.code)
+                if error.code in REACTION_CANCEL_CODES or self.closed:
+                    if error.code in REACTION_WITHDRAW_CODES:
+                        self.errors["reaction_collection"] = error.code
+                    cancel_detail = "原消息已撤回或失效，已取消收录" if error.code in REACTION_WITHDRAW_CODES else None
+                    self._record_reaction_collection(owner, run_key, source, "cancelled",
+                                                     code=error.code, detail=cancel_detail)
                 else:
                     code, detail = _classify_reaction_error(error, timeout_seconds=timeout_seconds)
                     self._record_reaction_collection_failure(

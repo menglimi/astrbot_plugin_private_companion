@@ -88,12 +88,15 @@ def install_core_reply_turn(event, run_context):
         if not callable(source) or not callable(getattr(runner, "_handle_function_tools", None)):
             logger.warning("[CompanionV2] 工具轮文本闸门不可用 reason=no_response_stream")
             return None
+        downstream_buffered = (not getattr(runner, "streaming", False)) or _downstream_buffers(event)
+        has_tools = _runner_has_tools(runner)
         gate = {"runner": runner, "run_context": run_context, "event": event, "methods": {},
-                "hold_fragments": _hold_fragments(event, runner), "draft": None,
+                "downstream_buffered": downstream_buffered,
+                "hold_fragments": downstream_buffered or has_tools, "draft": None,
                 "withheld_rounds": [],
                 "emitted": False, "blank": None, "failed": False, "rounds_with_tools": 0,
                 "deferred": 0, "released": 0, "restored": False, "closed": False,
-                "had_tools": getattr(getattr(runner, "req", None), "func_tool", None) is not None}
+                "had_tools": has_tools}
 
         async def gated_responses(*args, **kwargs):
             try:
@@ -154,8 +157,6 @@ def install_core_reply_turn(event, run_context):
                            type(error).__name__)
             return None
         event.set_extra(CORE_TURN_GATE_EXTRA, gate)
-        if not gate["hold_fragments"]:
-            logger.info("[CompanionV2] 工具轮文本闸门仅拦截终响应 reason=not_buffered")
         return gate
     except Exception as error:
         logger.warning("[CompanionV2] 工具轮文本闸门不可用 reason=install_failed error_type=%s",
@@ -310,12 +311,13 @@ async def close_core_reply_turn(event, response=None, *, release=False):
 async def _turn_round(gate, source):
     """Decide what one model round may show, then yield exactly that."""
     fragments, final = [], None
+    hold_round = _hold_round_fragments(gate)
     try:
         async for response in source:
             if getattr(response, "is_chunk", False):
                 if _is_skipped(gate.get("event")):
                     continue
-                if gate["hold_fragments"]:
+                if hold_round:
                     fragments.append(response)
                 else:
                     yield response
@@ -334,7 +336,7 @@ async def _turn_round(gate, source):
                 yield response
             return
         try:
-            pending = (_round_plan(gate, fragments, final)
+            pending = (_round_plan(gate, fragments, final, hold_fragments=hold_round)
                        if not gate.get("failed") or _is_skipped(gate.get("event")) else None)
         except Exception as error:
             # Fail open with everything this round produced -- duplicating is
@@ -358,8 +360,10 @@ async def _turn_round(gate, source):
             _finish_gate(gate)
 
 
-def _round_plan(gate, fragments, final):
+def _round_plan(gate, fragments, final, *, hold_fragments=None):
     """The responses this round may expose, after the draft rules are applied."""
+    if hold_fragments is None:
+        hold_fragments = bool(gate.get("hold_fragments"))
     if discard_skipped_core_reply(gate.get("event")):
         _clear_response_text(final)
         return [final]
@@ -386,7 +390,7 @@ def _round_plan(gate, fragments, final):
             return [*fragments, final]
         withheld = {"fragments": fragments, "text": _text_of(final),
                     "chain": getattr(final, "result_chain", None)}
-        if gate["hold_fragments"]:
+        if hold_fragments:
             # Only the latest draft can be what the turn meant to say.
             gate["draft"], gate["deferred"] = withheld, gate["deferred"] + 1
         else:
@@ -398,7 +402,7 @@ def _round_plan(gate, fragments, final):
             # everything it produced rather than hold a copy that is still live.
             gate["draft"], gate["emitted"] = None, True
             return [*fragments, final]
-        if gate["hold_fragments"]:
+        if hold_fragments:
             gate.setdefault("withheld_rounds", []).append({"response": final})
         return [final]
     if _error_round(final):
@@ -664,22 +668,49 @@ def _restore_methods(gate):
             pass
 
 
-def _hold_fragments(event, runner):
-    """Whether this turn's fragments can be withheld without costing a stream.
+def _runner_has_tools(runner):
+    """Whether the runner currently exposes executable tools on this round."""
+    tool_set = getattr(getattr(runner, "req", None), "func_tool", None)
+    if tool_set is None:
+        return False
+    empty_check = getattr(tool_set, "empty", None)
+    if callable(empty_check):
+        try:
+            return not bool(empty_check())
+        except Exception:
+            return True
+    tools = getattr(tool_set, "tools", None)
+    if tools is not None:
+        return bool(tools)
+    return True
 
-    A non-streaming runner has no fragments to withhold at all, so holding is
-    free.  A streaming runner is held only when the turn's text is collected
-    downstream before sending; otherwise its fragments are already on their way to
-    the reader and only the final response can be withheld.
 
-    Known limitation: with true incremental streaming the downstream publishes
-    every fragment as it arrives, so a tool round whose prose differs from the
-    answer still sends two messages.  The gate only withholds text it can put
-    back; it never withholds fragments that already reached the reader.
+def _hold_round_fragments(gate):
+    """Decide per round whether streamed chunks must wait for tool-call resolution.
+
+    - Non-streaming rounds and buffered downstreams always hold (free).
+    - Incremental rounds WITH tools offered hold only until the round's final
+      frame confirms whether a tool call was requested, eliminating tool-turn
+      double-send even in ``incremental`` mode.
+    - Incremental rounds WITHOUT tools offered (e.g. pure chat or forced final
+      step with ``func_tool=None``) pass every chunk through immediately for
+      minimum first-bubble latency.
     """
+    if gate.get("downstream_buffered"):
+        return True
+    runner = gate.get("runner")
+    if runner is None:
+        return bool(gate.get("hold_fragments"))
     if not getattr(runner, "streaming", False):
         return True
-    return _downstream_buffers(event)
+    return _runner_has_tools(runner)
+
+
+def _hold_fragments(event, runner):
+    """Whether this turn's fragments can be withheld to prevent tool-turn double-send."""
+    if not getattr(runner, "streaming", False):
+        return True
+    return _downstream_buffers(event) or _runner_has_tools(runner)
 
 
 def _downstream_buffers(event):
@@ -690,13 +721,17 @@ def _downstream_buffers(event):
     withhold fragments, because an unjudgeable stream must never cost a reply.
     """
     try:
-        from .core_reply_segmentation import uses_managed_group_stream
+        from .core_reply_segmentation import (
+            core_stream_requires_buffering,
+            uses_managed_core_stream,
+            uses_managed_group_stream,
+        )
     except ImportError as error:
         logger.warning("[CompanionV2] 工具轮文本闸门无法判定下游缓冲 reason=dependency_missing "
                        "error_type=%s", type(error).__name__)
         return False
     try:
-        managed = uses_managed_group_stream(event)
+        managed = bool(uses_managed_group_stream(event) or uses_managed_core_stream(event))
     except ImportError as error:
         logger.warning("[CompanionV2] 工具轮文本闸门无法判定下游缓冲 reason=dependency_missing "
                        "error_type=%s", type(error).__name__)
@@ -711,15 +746,7 @@ def _downstream_buffers(event):
         return False
     if managed:
         try:
-            from .core_reply import CORE_REPLY_CONTEXT_EXTRA
-            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-            state = (core.get("_group_segmentation") or core.get("_reply_segmentation")
-                     if isinstance(core, dict) else None)
-            policy = state.get("policy") if isinstance(state, dict) else None
-            # send_group_stream sends one chain per turn unless the policy
-            # publishes every fragment as it arrives.
-            return not (getattr(policy, "enabled", False)
-                        and getattr(policy, "streaming_mode", "") == "incremental")
+            return bool(core_stream_requires_buffering(event))
         except (AttributeError, TypeError, KeyError) as error:
             logger.warning("[CompanionV2] 工具轮文本闸门无法判定下游缓冲 reason=shape_changed "
                            "error_type=%s", type(error).__name__)

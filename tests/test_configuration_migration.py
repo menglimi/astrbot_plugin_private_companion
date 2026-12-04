@@ -852,7 +852,7 @@ class SemanticStoreMigrationTests(unittest.TestCase):
             self.assertEqual(snapshot["values"]["timeout_seconds"], 12)
             self.assertEqual(snapshot["explicit"], {"reactions_enabled", "timeout_seconds"})
             with store.db() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
 
     def test_newly_configured_settings_are_marked_explicit(self):
         from tempfile import TemporaryDirectory

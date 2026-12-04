@@ -270,29 +270,77 @@ def event_native_client(platform, event):
     return platform.get_client()
 
 
+def safe_platform_client(platform):
+    """Safely invoke ``platform.get_client()`` when present.
+
+    Returns ``(client, has_getter)``. Non-OneBot adapters (such as third-party
+    WeChat plugins like ``weixin_personal_bshd``) may omit ``get_client()`` or
+    raise ``NotImplementedError``; callers must never crash with
+    ``AttributeError`` while probing account availability.
+    """
+    if platform is None:
+        return None, False
+    getter = getattr(platform, "get_client", None)
+    if not callable(getter):
+        return None, False
+    try:
+        return getter(), True
+    except (AttributeError, NotImplementedError, TypeError, ValueError, RuntimeError):
+        return None, False
+
+
+def _platform_alive_without_client(platform):
+    """Best-effort liveness probe for non-OneBot adapters lacking ``get_client()``."""
+    if getattr(platform, "stopped", False) or getattr(platform, "_terminating", False):
+        return False
+    if getattr(platform, "is_shutting_down", False):
+        return False
+    try:
+        closed = getattr(platform, "is_closed", None)
+        if callable(closed) and closed():
+            return False
+    except Exception:
+        return False
+    return True
+
+
 def native_client_connected(platform, account_id, client=None):
     """Whether one configured account currently has a usable native client."""
     if platform is None:
         return False
     try:
         meta = platform.meta()
-        client = client if client is not None else platform.get_client()
     except (AttributeError, TypeError, ValueError):
         return False
-    if client is None or not supported_platform_name(getattr(meta, "name", None)):
+    if client is not None:
+        has_getter = True
+    else:
+        client, has_getter = safe_platform_client(platform)
+    meta_name = getattr(meta, "name", None)
+    if not supported_platform_name(meta_name):
         return False
-    if meta.name == "telegram":
+    if client is None:
+        # Preserve strict client checks for OneBot and adapters that implement
+        # get_client() (e.g. an adapter waiting to attach its first client).
+        # Only non-OneBot adapters that genuinely lack get_client() fall back
+        # to platform-level liveness flags.
+        if has_getter or meta_name == "aiocqhttp":
+            return False
+        if getattr(meta, "id", None) != account_id:
+            return False
+        return _platform_alive_without_client(platform)
+    if meta_name == "telegram":
         application = getattr(platform, "application", None)
         if (meta.id != account_id or getattr(platform, "_terminating", False)
                 or not getattr(platform, "_application_started", True)
                 or not getattr(application, "running", True)
                 or not getattr(getattr(application, "updater", None), "running", True)):
             return False
-    if meta.name == "wechat_native":
+    if meta_name == "wechat_native":
         return (meta.id == account_id and not getattr(platform, "stopped", True)
                 and not getattr(client, "closed", True)
                 and getattr(client, "account_id", None) == platform.native_config.account_id)
-    if meta.name == "aiocqhttp":
+    if meta_name == "aiocqhttp":
         clients = getattr(client, "_wsr_api_clients", None)
         if not isinstance(clients, dict):
             return False

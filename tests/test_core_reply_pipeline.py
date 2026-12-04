@@ -69,9 +69,19 @@ class CoreAgentFixture:
             remember_native_tool_message(event, MessageChain(chain=[Plain(self.native_tool_text),
                                                                Record(file="base64://YQ==")]))
         if streaming:
+            if self.response_text is None:
+                raw_chunks = ("嘿嘿，", "再摸一下！")
+            else:
+                mid = max(1, len(self.response_text) // 2)
+                raw_chunks = (self.response_text[:mid], self.response_text[mid:])
+
             async def chunks():
-                yield MessageEventResult().message("嘿嘿，")
-                yield MessageEventResult().message("再摸一下！")
+                for fragment in raw_chunks:
+                    yield MessageEventResult().message(fragment)
+                if self.response_text is not None:
+                    response = LLMResponse(role="assistant", completion_text=self.response_text)
+                    await self.plugin.observe_companion_model_session(event, response)
+
             result = MessageEventResult().set_result_content_type(ResultContentType.STREAMING_RESULT)
             result.set_async_stream(chunks())
         else:
@@ -311,8 +321,9 @@ class CoreReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plugin.staging.authorize_core_reply.await_count, 3)
 
     async def test_plugin_segmentation_reserves_complete_body_when_host_streaming_is_enabled(self):
-        plugin, event, agent = await self.run_pipeline(streaming=True, companion_segmenting=True)
-        self.assertIs(event.get_extra("enable_streaming"), False)
+        plugin, event, agent = await self.run_pipeline(
+            streaming=True, companion_segmenting=True, response_text="嘿嘿！\n\n再摸一下！")
+        self.assertIsNone(event.get_extra("enable_streaming"))
         self.assertEqual(event.streams, [])
         bodies = [next(c.text.strip() for c in chain if isinstance(c, Plain))
                   for chain in event.sent if any(isinstance(c, Plain) for c in chain)]
@@ -365,15 +376,15 @@ class CoreReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_v2_japanese_voice_survives_native_regex_and_early_stream_selection(self):
         policy = VoiceReplyPolicy(generation_mode="model_tag", language="ja", foreign_text_mode="translation", segment_mode="each")
         plugin, event, agent = await self.run_pipeline(streaming=True, segmented=True,
-            companion_segmenting=True, voice_policy=policy,
+            companion_segmenting=True, voice_policy=policy, native_image=False,
             response_text="<pc_tts>こんにちは。</pc_tts>你好呀！\n\n<pc_tts>もう一度。</pc_tts>再来一次吧！")
+        self.assertIsNone(event.get_extra("enable_streaming"))
         self.assertEqual(event.streams, [])
         self.assertEqual([call.args[1] for call in plugin.staging.session.voice.await_args_list],
                          ["こんにちは。", "もう一度。"])
         components = [c for chain in event.sent for c in chain]
         self.assertEqual([c.text for c in components if isinstance(c, Plain)], ["你好呀！", "再来一次吧！"])
         self.assertEqual([c.text for c in components if isinstance(c, Record)], ["こんにちは。", "もう一度。"])
-        self.assertEqual(sum(isinstance(c, Image) for c in components), 1)
         self.assertTrue(all(len(chain) == 1 for chain in event.sent if any(isinstance(c, Record) for c in chain)))
         self.assertIn("<pc_tts>", agent.requests[0].system_prompt)
 

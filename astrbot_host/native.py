@@ -33,6 +33,7 @@ from companion_v2.adapters.astrbot.staging_config import REQUIRED_CAPABILITIES, 
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.refs import ScopeKind, ScopeRef, SubjectKind, SubjectRef
 
+from .live_provider_catalog import get_live_provider
 from .settings import HostControlError, HostSettings, INSTALLATION_PREFIX
 from .media import load_native_image
 from .audio.loader import load_native_audio
@@ -392,7 +393,7 @@ class NativeProbeService:
             connected_accounts = ([settings.account_id]
                                   if native_client_connected(platform, settings.account_id, client) else [])
 
-        provider = self.context.get_provider_by_id(settings.provider_id) if settings.provider_id else None
+        provider = get_live_provider(self.context, settings.provider_id, kind="text") if settings.provider_id else None
         if provider is None and not settings.provider_id:
             provider = self.context.get_using_provider()
         provider_id = ""
@@ -468,7 +469,7 @@ class NativeProbeService:
             raise HostControlError("staging_persona_mismatch", "the configured persona does not match the target conversation")
         instruction = persona_instruction(persona)
 
-        provider = self.context.get_provider_by_id(settings.provider_id)
+        provider = get_live_provider(self.context, settings.provider_id, kind="text")
         if not native_text_provider(self.native_types, provider):
             raise HostControlError("staging_provider_unsupported", "the configured provider does not use the verified AstrBot adapter")
         assemble_providers(self.context, bridge=None, native_types=self.native_types,

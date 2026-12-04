@@ -203,14 +203,13 @@ class CoreReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
         settings = {**CLEANUP, "content_cleanup_scope": "all"}
         for mode in ("buffered", "incremental"):
             with self.subTest(mode=mode):
-                event = self.prepare(settings, channel="private",
+                event = self.prepare(settings, channel="private", stream=True,
                     segmentation=SegmentationPolicy(streaming_mode=mode, min_segment_chars=5,
                         split_words=json.dumps(["，", "…"], ensure_ascii=False)))
                 event.set_extra("enable_streaming", True)
                 prepare_core_reply_streaming_boundary(event)
-                self.assertIs(event.get_extra("enable_streaming"), False)
-                activate_core_reply_delivery_guard(event)
-                await event.send(MessageChain(chain=[Plain("哼，才不笨呢，比折大人才是大笨蛋…")]))
+                self.assertIs(event.get_extra("enable_streaming"), True)
+                await event.send_streaming(self.chunks("哼，才不", "笨呢，比折大人", "才是大笨蛋…"))
                 self.assertEqual(self.texts(event), ["哼才不笨呢", "比折大人才是大笨蛋…"])
 
     async def test_group_streamed_comma_boundaries_survive_all_cleanup(self):
