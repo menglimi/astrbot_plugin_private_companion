@@ -166,7 +166,7 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(streamed.sent, [((FIRST + SECOND,), {})])
 
         configured_stream = self.prepare(channel="private", streaming=True)
-        self.assertIs(configured_stream.get_extra("enable_streaming"), False)
+        self.assertIsNone(configured_stream.get_extra("enable_streaming"))
         activate_core_reply_delivery_guard(configured_stream)
         await configured_stream.send(FIRST + SECOND)
         self.assertEqual([args[0] for args, _ in configured_stream.sent], [FIRST, SECOND])

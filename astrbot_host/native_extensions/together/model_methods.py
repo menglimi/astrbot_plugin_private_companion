@@ -1,7 +1,7 @@
 """V2 together model services."""
 from __future__ import annotations
 
-from companion_v2.conversation.text_processing import strip_tool_call_protocol
+from companion_v2.conversation.text_processing import InternalExpressionProtocolFilter, strip_tool_call_protocol
 
 from .common import *
 from .native_context import (
@@ -906,6 +906,7 @@ class TogetherModelMethods:
         stream_method = getattr(provider, 'text_chat_stream', None)
         if callable(stream_method):
             stream_started = time.perf_counter()
+            protocol_filter = InternalExpressionProtocolFilter() if stream_to_room else None
             try:
                 async with asyncio.timeout(150):
                     async for response in stream_method(prompt=prompt, contexts=contexts, system_prompt=system_prompt, image_urls=image_urls):
@@ -915,8 +916,10 @@ class TogetherModelMethods:
                             continue
                         if bool(getattr(response, 'is_chunk', False)):
                             chunks.append(text)
-                            if stream_to_room:
-                                await self.send_room_payload(room, {'type': 'bot_delta', 'text': text})
+                            if protocol_filter is not None:
+                                visible = protocol_filter.feed(text)
+                                if visible:
+                                    await self.send_room_payload(room, {'type': 'bot_delta', 'text': visible})
                             if callable(on_stream_chunk):
                                 await on_stream_chunk(text)
                         else:
@@ -934,6 +937,10 @@ class TogetherModelMethods:
                     logger.debug('[TogetherCompanion] 流式回复中断，保留已生成文本', exc_info=True)
                 else:
                     raise
+            if protocol_filter is not None:
+                tail = protocol_filter.finish()
+                if tail:
+                    await self.send_room_payload(room, {'type': 'bot_delta', 'text': tail})
         if not final_text and chunks:
             final_text = ''.join(chunks)
         if final_text and callable(stream_method) and (not stream_recorded):

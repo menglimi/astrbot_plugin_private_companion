@@ -108,6 +108,10 @@ STANDARD_GROUP_ACTIONS = LEAN_GROUP_ACTIONS | frozenset((
 LEAN_GROUP_INSTRUCTION = ("【群聊精简工具】本轮工具集固定且很小。决定接话时直接写出回复，不要先调用 "
     "group.participation.choose；只有决定旁听或等待时才调用 choose(mode=skip)。"
     "不要因为缺少某个工具就声称无法回应，先用自然语言把当前能说的说完。")
+LEAN_GROUP_SETTLED_INSTRUCTION = (
+    "【群聊精简工具】本轮工具集固定且很小，群聊准入已由前置判断完成，直接用自然语言回复即可。"
+    "不要因为缺少某个工具就声称无法回应，先用自然语言把当前能说的说完。"
+)
 KB_TOOL_INSTRUCTION = (
     "需要查设定、文档、作品剧情、百科等知识库资料时，调用 astr_kb_search 并传入简短关键词；"
     "回忆与当前对话者的私人往事、偏好或群内历史发言时，使用记忆相关工具，不要混用。"
@@ -424,6 +428,20 @@ class CoreReplyToolSession:
             action=action, observed_at=app.tasks.now(),
         ).is_success
 
+    def _omit_group_participation_choose(self) -> bool:
+        """Omit group.participation.choose when pre-admission already settled this turn."""
+        if self.context.scope.kind is not ScopeKind.GROUP:
+            return False
+        from .core_reply_decision import group_admission_settled
+        return group_admission_settled(self.prepared)
+
+    def _group_pre_gate_configured(self) -> bool:
+        """Window-level static check for whether a group pre-gate handles admission."""
+        if self.context.scope.kind is not ScopeKind.GROUP:
+            return False
+        from .core_reply_decision import group_admission_pre_gate_active
+        return group_admission_pre_gate_active(self.application, self.context)
+
     def catalog(self, *, include_gated_games: bool = False):
         app, context = self.application, self.context
         app.require_running()
@@ -484,15 +502,20 @@ class CoreReplyToolSession:
                     offered.extend(_OfferedTool(spec, owner) for spec in reader.catalog_for(context))
         else:
             participation = getattr(tools, "group_participation", None)
-            # An explicit @ already selected this turn for a reply, but hiding
-            # the participation tool here does not stop the model from calling
-            # it: the call is in the conversation history, so the host answers
-            # "tool not found" and the turn is wasted. The duplicate send that
-            # hiding used to avoid is handled where the tool-step prose is
-            # deferred (core_reply_tool_dispatch), not by removing a tool the
-            # model is going to call.
+            # When Laya or an optional lightweight pre-gate has already settled
+            # group admission cleanly for this turn, omit the redundant
+            # group.participation.choose schema to save tool tokens and avoid an
+            # extra round-trip (history_guard already strips undeclared calls
+            # from prior turns). Whenever pre-admission was undecided (Laya off,
+            # action disabled, or transient failure), keep the tool mounted so
+            # the main model can still safely choose skip.
             if participation is not None:
-                offered.extend(_OfferedTool(spec, "participation") for spec in participation.catalog_for(context))
+                omit_choose = self._omit_group_participation_choose()
+                offered.extend(
+                    _OfferedTool(spec, "participation")
+                    for spec in participation.catalog_for(context)
+                    if not (omit_choose and spec.action == "group.participation.choose")
+                )
                 behavior = getattr(participation, "behavior", None)
                 if behavior is not None and _field(self.prepared, "native_input") is not None:
                     offered.extend(_OfferedTool(spec, "behavior") for spec in behavior.catalog_for(context))
@@ -1300,9 +1323,21 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         current = getattr(req, "system_prompt", "") or ""
         if TOOL_INSTRUCTION not in current:
             req.system_prompt = (current.rstrip() + "\n\n" + TOOL_INSTRUCTION).lstrip()
-        if (session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP
-                and LEAN_GROUP_INSTRUCTION not in req.system_prompt):
-            req.system_prompt = (req.system_prompt.rstrip() + "\n\n" + LEAN_GROUP_INSTRUCTION).lstrip()
+        if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
+            use_settled = (
+                session._group_pre_gate_configured()
+                or session._omit_group_participation_choose()
+            )
+            lean_instruction = LEAN_GROUP_SETTLED_INSTRUCTION if use_settled else LEAN_GROUP_INSTRUCTION
+            other_instruction = LEAN_GROUP_INSTRUCTION if use_settled else LEAN_GROUP_SETTLED_INSTRUCTION
+            if other_instruction in req.system_prompt:
+                req.system_prompt = (
+                    req.system_prompt.replace("\n\n" + other_instruction, "", 1)
+                    .replace(other_instruction, "", 1)
+                    .strip()
+                )
+            if lean_instruction not in req.system_prompt:
+                req.system_prompt = (req.system_prompt.rstrip() + "\n\n" + lean_instruction).lstrip()
         if any(item.owner == "phone" for item in offered) and PHONE_TASK_INSTRUCTION not in req.system_prompt:
             req.system_prompt += "\n\n" + PHONE_TASK_INSTRUCTION
         if any(item.spec.action == PHONE_SCREEN_ACTION for item in offered) and PHONE_SCREEN_INSTRUCTION not in req.system_prompt:

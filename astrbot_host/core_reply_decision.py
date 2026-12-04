@@ -1,10 +1,20 @@
 """Run the optional Laya classifier before AstrBot wakes its reply model."""
 
 import asyncio
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from inspect import isawaitable
+import json
 import logging
+import re
 from time import perf_counter
 
+from companion_v2.decision.contract import (
+    ACTIONS,
+    CONFIGURABLE_DECISION_FIELDS,
+    REPLY_INTENTS,
+    REPLY_STYLES,
+)
 from companion_v2.decision.conversation import decision_advice
 from companion_v2.decision.store import LayaSettingsError
 from companion_v2.execution.models import require, stamp
@@ -12,6 +22,16 @@ from .group_admission import group_trigger_facts
 
 
 logger = logging.getLogger(__name__)
+SETTLED_GROUP_REPLY_ACTIONS = frozenset({"reply", "interject", "clarify"})
+STYLE_INTENT_FIELDS = frozenset({"reply_intent", "reply_style"})
+REPLY_TO_BOT_REASONS = frozenset({"quoted_reply", "native_quote"})
+_PRE_GATE_FALLBACK_REASONS = frozenset({
+    "laya_disabled",
+    "laya_resolver_unavailable",
+    "laya_no_decision_fields",
+    "laya_gpu_unavailable",
+})
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
 def _recent_private_messages(application, context, event_id, at):
@@ -173,6 +193,400 @@ def core_decision_facts(event, prepared, application, *, at):
     return facts
 
 
+def is_explicit_mention_or_forced(prepared) -> tuple[bool, bool]:
+    """Return ``(addressed_by_mention_or_force, forced_by_policy)`` for a group turn."""
+    if not isinstance(prepared, Mapping) or prepared.get("channel") != "group":
+        return False, False
+    admission = prepared.get("group_admission") or {}
+    trigger = prepared.get("group_trigger") or {}
+    policy = admission.get("participation_policy") if isinstance(admission, Mapping) else {}
+    policy = policy if isinstance(policy, Mapping) else {}
+    mentioned = (
+        (isinstance(admission, Mapping) and admission.get("mentioned") is True)
+        or (isinstance(trigger, Mapping) and trigger.get("mentioned") is True)
+    )
+    forced = policy.get("mention_force_reply_enabled") is True and (
+        mentioned
+        or (isinstance(trigger, Mapping) and trigger.get("native_wakeup") is True)
+        or (isinstance(admission, Mapping) and admission.get("reason") == "direct_word")
+    )
+    return bool(mentioned or forced), bool(forced)
+
+
+def is_reply_to_bot_turn(prepared, facts=None) -> bool:
+    """Return True when a group member explicitly replied to / quoted the bot."""
+    if not isinstance(prepared, Mapping) or prepared.get("channel") != "group":
+        return False
+    if isinstance(facts, Mapping) and facts.get("is_bot_message") is True:
+        return False
+    admission = prepared.get("group_admission")
+    trigger = prepared.get("group_trigger")
+    if isinstance(admission, Mapping) and admission.get("reason") in REPLY_TO_BOT_REASONS:
+        return True
+    if isinstance(trigger, Mapping) and trigger.get("quoted_bot") is True:
+        return True
+    if isinstance(facts, Mapping) and facts.get("quoted_bot_message") is True:
+        return True
+    return False
+
+
+def _laya_service_config(application, context):
+    """Inspect Laya configuration without triggering model inference."""
+    if application is None or context is None:
+        return None, None
+    resolver = getattr(application, "laya_decision_resolver", None)
+    if not callable(resolver):
+        return None, None
+    try:
+        service = resolver(context)
+    except Exception:
+        return None, None
+    if service is None:
+        return None, None
+    store = getattr(service, "store", None)
+    raw_fn = getattr(store, "raw", None)
+    if callable(raw_fn):
+        try:
+            values = raw_fn()
+            if isinstance(values, Mapping):
+                return service, values
+        except Exception:
+            return service, None
+    return service, None
+
+
+def group_admission_pre_gate_active(application, context) -> bool:
+    """Return True when static window/installation config enables a group admission pre-gate.
+
+    Depends strictly on static configuration (never on per-turn inference outcomes),
+    so system_prompt and tools_hash stay invariant across turns in a group.
+    """
+    if application is None or context is None:
+        return False
+    pre_gate = getattr(application, "group_pre_gate_resolver", None)
+    if callable(pre_gate):
+        try:
+            gate = pre_gate(context)
+            if gate is not None and getattr(gate, "enabled", True) is not False:
+                return True
+        except Exception:
+            pass
+    service, values = _laya_service_config(application, context)
+    if service is None:
+        return False
+    if isinstance(values, Mapping):
+        if values.get("enabled") is not True:
+            return False
+        fields = values.get("decision_fields")
+        if isinstance(fields, Mapping):
+            return fields.get("action", True) is True
+        return True
+    if getattr(service, "enabled", True) is False:
+        return False
+    stub_fields = getattr(service, "decision_fields", None)
+    if isinstance(stub_fields, Mapping):
+        return stub_fields.get("action", True) is True
+    return callable(getattr(service, "decide", None))
+
+
+def laya_style_classifier_active(application, context) -> bool:
+    """Return True when Laya is configured to classify reply_intent and/or reply_style."""
+    service, values = _laya_service_config(application, context)
+    if service is None:
+        return False
+    if isinstance(values, Mapping):
+        if values.get("enabled") is not True:
+            return False
+        fields = values.get("decision_fields")
+        if isinstance(fields, Mapping):
+            return any(fields.get(name, True) is True for name in STYLE_INTENT_FIELDS)
+        return True
+    if getattr(service, "enabled", True) is False:
+        return False
+    stub_fields = getattr(service, "decision_fields", None)
+    if isinstance(stub_fields, Mapping):
+        return any(stub_fields.get(name, True) is True for name in STYLE_INTENT_FIELDS)
+    return callable(getattr(service, "decide", None))
+
+
+def group_admission_settled(prepared) -> bool:
+    """Return True when group admission for this turn is already settled for reply."""
+    if not isinstance(prepared, Mapping):
+        return False
+    laya = prepared.get("laya_decision")
+    if not isinstance(laya, Mapping):
+        return False
+    if laya.get("suppress_reply") is True:
+        return False
+    if laya.get("admission_settled") is True:
+        return True
+    if laya.get("status") == "ok":
+        applied = laya.get("applied_decision")
+        if not isinstance(applied, Mapping):
+            applied, _ = decision_advice(laya)
+        return applied.get("action") in SETTLED_GROUP_REPLY_ACTIONS
+    return False
+
+
+def group_admission_settled_action(prepared) -> str:
+    """Return the settled reply action when group admission is already settled."""
+    if not group_admission_settled(prepared):
+        return ""
+    laya = prepared.get("laya_decision") or {}
+    applied = laya.get("applied_decision")
+    if isinstance(applied, Mapping):
+        action = applied.get("action")
+        if isinstance(action, str) and action in SETTLED_GROUP_REPLY_ACTIONS:
+            return action
+    return "reply"
+
+
+def extract_style_laya_decision(laya_decision) -> dict[str, str] | None:
+    """Extract validated reply_intent / reply_style fields from a Laya result or style dict."""
+    if not isinstance(laya_decision, Mapping):
+        return None
+    if "status" in laya_decision:
+        if laya_decision.get("status") != "ok":
+            return None
+        source = laya_decision.get("applied_decision")
+        if isinstance(source, Mapping):
+            enabled = None
+        else:
+            source = laya_decision.get("decision")
+            raw_enabled = laya_decision.get("enabled_fields")
+            enabled = raw_enabled if isinstance(raw_enabled, Mapping) else {}
+    else:
+        source = laya_decision
+        enabled = None
+    if not isinstance(source, Mapping):
+        return None
+    extracted: dict[str, str] = {}
+    intent = source.get("reply_intent")
+    if (isinstance(intent, str) and intent in REPLY_INTENTS
+            and (enabled is None or enabled.get("reply_intent", True) is True)):
+        extracted["reply_intent"] = intent
+    style = source.get("reply_style")
+    if (isinstance(style, str) and style in REPLY_STYLES
+            and (enabled is None or enabled.get("reply_style", True) is True)):
+        extracted["reply_style"] = style
+    return extracted or None
+
+
+def build_lightweight_pre_gate_prompt(facts: Mapping) -> str:
+    """Build a bounded JSON-only prompt for an optional lightweight LLM group pre-gate."""
+    policy = facts.get("group_participation_policy") if isinstance(facts.get("group_participation_policy"), Mapping) else {}
+    recent = [
+        {"speaker": "当前发言者" if item.get("speaker_id") == facts.get("speaker_id") else "群成员",
+         "text": str(item.get("text", ""))[:200]}
+        for item in (facts.get("recent_group_messages") or ())[-4:]
+        if isinstance(item, Mapping) and str(item.get("text", "")).strip()
+    ]
+    payload = {
+        "user_text": str(facts.get("user_text", ""))[:1000],
+        "candidate_reason": str(facts.get("candidate_reason", "")),
+        "question_enabled": policy.get("question_enabled", True),
+        "interjection_enabled": policy.get("interjection_enabled", True),
+        "recent_group_messages": recent,
+    }
+    return (
+        "你是群聊前置准入分类器。只输出一行合法 JSON："
+        '{"action":"reply|interject|clarify|wait|silent"}。'
+        "未叫机器人或他人闲聊选 silent，话未说完选 wait，适合回应选 reply，自然插话选 interject，对象不清选 clarify。\n"
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+def parse_lightweight_pre_gate_decision(raw) -> dict[str, str] | None:
+    """Validate and normalize output from a lightweight group pre-gate fallback."""
+    data = raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        fenced = _JSON_FENCE_RE.search(text)
+        if fenced is not None:
+            text = fenced.group(1).strip()
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(data, Mapping):
+        return None
+    if "status" in data:
+        if data.get("status") != "ok":
+            return None
+        inner = data.get("decision")
+        if isinstance(inner, Mapping):
+            data = inner
+        else:
+            return None
+    action = data.get("action")
+    if action is None and isinstance(data.get("mode"), str):
+        mode = data["mode"].strip().lower()
+        action = "silent" if mode == "skip" else ("reply" if mode == "reply" else None)
+    if not isinstance(action, str) or action not in ACTIONS:
+        return None
+    normalized: dict[str, str] = {"action": action}
+    intent = data.get("reply_intent")
+    if isinstance(intent, str) and intent in REPLY_INTENTS:
+        normalized["reply_intent"] = intent
+    style = data.get("reply_style")
+    if isinstance(style, str) and style in REPLY_STYLES:
+        normalized["reply_style"] = style
+    return normalized
+
+
+async def run_lightweight_group_pre_gate(event, prepared, *, application, at, facts=None, timeout_seconds=2.5):
+    """Run an optional routed lightweight-LLM pre-gate fallback when Laya is off."""
+    pre_gate_resolver = getattr(application, "group_pre_gate_resolver", None)
+    if not callable(pre_gate_resolver) or prepared.get("channel") != "group":
+        return None
+    mentioned_or_forced, _ = is_explicit_mention_or_forced(prepared)
+    if mentioned_or_forced or is_reply_to_bot_turn(prepared, facts):
+        return None
+    try:
+        gate = pre_gate_resolver(prepared.get("context"))
+    except Exception as error:
+        logger.debug("[CompanionV2] 轻量群聊前置门控解析降级 error_type=%s", type(error).__name__)
+        return None
+    if gate is None or getattr(gate, "enabled", True) is False:
+        return None
+    started = perf_counter()
+    try:
+        if facts is None:
+            facts = core_decision_facts(event, prepared, application, at=at)
+        if facts.get("is_bot_message") is True or is_reply_to_bot_turn(prepared, facts):
+            return None
+        timeout = getattr(gate, "timeout_seconds", timeout_seconds)
+        if not isinstance(timeout, (int, float)) or timeout <= 0:
+            timeout = timeout_seconds
+        decide_fn = getattr(gate, "decide", None)
+        if callable(decide_fn):
+            call = decide_fn(facts)
+        elif callable(gate):
+            call = gate(facts)
+        else:
+            return None
+        raw = await asyncio.wait_for(call, timeout=timeout) if isawaitable(call) else call
+        parsed = parse_lightweight_pre_gate_decision(raw)
+        if parsed is None:
+            return None
+        enabled_fields = {name: True for name in parsed if name in CONFIGURABLE_DECISION_FIELDS}
+        return {
+            "status": "ok",
+            "source": "lightweight_pre_gate",
+            "reason": "lightweight_pre_gate",
+            "decision": parsed,
+            "enabled_fields": enabled_fields,
+            "elapsed_ms": round((perf_counter() - started) * 1000),
+        }
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug("[CompanionV2] 轻量群聊前置门控降级 error_type=%s", type(error).__name__)
+        return None
+
+
+async def _call_laya_decide(service, facts, *, only_fields=None):
+    """Invoke ``service.decide`` with ``only_fields`` while staying compatible with 1-arg test stubs."""
+    if only_fields is None:
+        return await service.decide(facts)
+    try:
+        return await service.decide(facts, only_fields=only_fields)
+    except TypeError as error:
+        if "only_fields" not in str(error) and "unexpected keyword" not in str(error):
+            raise
+        return await service.decide(facts)
+
+
+async def preseal_laya_for_expression_style(event, prepared, *, application, at, timeout_seconds=1.5):
+    """Run Laya reply_intent/reply_style before sealing expression_style rules.
+
+    Only runs when this turn actually has adopted narrow-intent expression style
+    candidates and Laya has ``reply_intent`` or ``reply_style`` enabled:
+    - On non-@ / non-reply-to-bot group candidates without a prior semantic review,
+      runs one full ``service.decide(facts)`` and caches it on
+      ``prepared["_presealed_laya"]`` so ``prepare_core_reply_decision`` reuses it
+      with zero duplicate Laya inference.
+    - On private turns, explicit @mentions, reply-to-bot turns, or turns that
+      already ran an action-only ``semantic_review``, runs a lightweight 2-head
+      ``reply_intent``/``reply_style`` classification (~30ms local) without ever
+      evaluating ``action`` or suppressing the reply.
+    """
+    if application is None or not isinstance(prepared, dict):
+        return None
+    context = prepared.get("context")
+    if context is None or not laya_style_classifier_active(application, context):
+        return None
+    from .core_reply_context import has_narrow_expression_style_candidates
+    has_narrow = await asyncio.to_thread(has_narrow_expression_style_candidates, application, context, at)
+    if not has_narrow:
+        return None
+    resolver = getattr(application, "laya_decision_resolver", None)
+    if not callable(resolver):
+        return None
+    try:
+        service = resolver(context)
+        if service is None:
+            return None
+        facts = core_decision_facts(event, prepared, application, at=at)
+        if facts.get("is_bot_message") is True:
+            return None
+        channel = prepared.get("channel")
+        admission = prepared.get("group_admission")
+        mentioned_or_forced, _ = is_explicit_mention_or_forced(prepared) if channel == "group" else (False, False)
+        reply_to_bot = is_reply_to_bot_turn(prepared, facts) if channel == "group" else False
+        prior = admission.get("semantic_review") if isinstance(admission, Mapping) else None
+        full_group_reuse = (
+            channel == "group"
+            and isinstance(admission, Mapping)
+            and not mentioned_or_forced
+            and not reply_to_bot
+            and not isinstance(prior, dict)
+        )
+        trace = getattr(service, "set_trace", None)
+        if full_group_reuse:
+            if callable(trace):
+                trace(event_ref=prepared.get("turn_id"), source="conversation")
+            result = await service.decide(facts)
+            if not isinstance(result, dict):
+                return None
+            prepared["_presealed_laya"] = {"result": result, "service": service}
+            style_only = extract_style_laya_decision(result)
+            if style_only is not None:
+                prepared["laya_style_decision"] = style_only
+            return result
+        if callable(trace):
+            trace(event_ref=prepared.get("turn_id"), source="expression_style_preseal")
+        style_facts = dict(facts)
+        if reply_to_bot:
+            # Style-only classification never decides ``action`` or suppresses a turn;
+            # clear the quote-skip flag so human replies to the bot can still narrow style rules.
+            style_facts["quoted_bot_message"] = False
+        raw = await asyncio.wait_for(
+            _call_laya_decide(service, style_facts, only_fields=STYLE_INTENT_FIELDS),
+            timeout=timeout_seconds,
+        )
+        if not isinstance(raw, dict) or raw.get("status") != "ok":
+            return None
+        style_only = extract_style_laya_decision(raw)
+        if style_only is None:
+            return None
+        prepared["laya_style_decision"] = style_only
+        return {
+            "status": "ok",
+            "decision": dict(style_only),
+            "enabled_fields": {name: True for name in style_only},
+            "applied_decision": dict(style_only),
+            "elapsed_ms": raw.get("elapsed_ms", 0),
+        }
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug("[CompanionV2] Laya 表达风格前置分类降级 error_type=%s", type(error).__name__)
+        return None
+
+
 async def review_group_candidate(event, prepared, *, application, at):
     """Use the configured Laya route once and retain rule admission on failure."""
     resolver = getattr(application, "laya_decision_resolver", None)
@@ -195,9 +609,11 @@ async def review_group_candidate(event, prepared, *, application, at):
 async def prepare_core_reply_decision(event, prepared, *, application, now=None):
     """Inference failures retain the ordinary authorized core reply path."""
     started = perf_counter()
+    presealed = prepared.pop("_presealed_laya", None)
     if prepared.get("channel") == "private":
         result = {"status": "skipped", "reason": "private_default_reply",
                   "applied_decision": {}, "suppress_reply": False,
+                  "admission_settled": False,
                   "elapsed_ms": round((perf_counter() - started) * 1000)}
         prepared["laya_decision"] = result
         logger.info(
@@ -212,20 +628,18 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
     # explicit wake-up.  Keep the decision record for diagnostics and skip the
     # extra inference entirely.
     if prepared.get("channel") == "group":
-        admission = prepared.get("group_admission") or {}
-        trigger = prepared.get("group_trigger") or {}
-        policy = admission.get("participation_policy") or {}
-        forced = policy.get("mention_force_reply_enabled") is True and (
-            admission.get("mentioned") is True or trigger.get("mentioned") is True
-            or trigger.get("native_wakeup") is True or admission.get("reason") == "direct_word"
-        )
-        if admission.get("mentioned") is True or forced:
+        mentioned_or_forced, forced = is_explicit_mention_or_forced(prepared)
+        if mentioned_or_forced:
             if forced:
                 prepared["prompt_instruction"] = (prepared.get("prompt_instruction", "") +
                     "\n\n本群已开启被 @ 强制应答。直接回应点名或唤醒词所在的消息，无需调用群聊参与判断。").strip()
+            settled = forced or group_admission_pre_gate_active(application, prepared.get("context"))
+            settled_by = "mention_force_reply" if forced else ("explicit_mention" if settled else "")
             result = {
                 "status": "skipped", "reason": "explicit_mention",
                 "applied_decision": {"action": "reply"}, "suppress_reply": False,
+                "admission_settled": settled,
+                **({"admission_settled_by": settled_by} if settled_by else {}),
                 "elapsed_ms": round((perf_counter() - started) * 1000),
             }
             prepared["laya_decision"] = result
@@ -237,33 +651,56 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
             return result
     resolver = getattr(application, "laya_decision_resolver", None)
     service = None
+    facts = None
+    at = getattr(prepared.get("native_input"), "at", None) or (now or (lambda: datetime.now(timezone.utc)))()
     prior = (prepared.get("group_admission") or {}).get("semantic_review")
-    result = prior if isinstance(prior, dict) else {"status": "skipped", "reason": "laya_resolver_unavailable"}
-    try:
-        if not isinstance(prior, dict) and callable(resolver):
-            service = resolver(prepared.get("context"))
-        if service is not None:
-            trace = getattr(service, "set_trace", None)
-            if callable(trace):
-                trace(event_ref=prepared.get("turn_id"), source="conversation")
-            at = getattr(prepared.get("native_input"), "at", None) or (now or (lambda: datetime.now(timezone.utc)))()
-            facts = core_decision_facts(event, prepared, application, at=at)
-            result = await service.decide(facts)
-            if not isinstance(result, dict):
-                raise ValueError("Laya service returned an invalid decision")
-    except asyncio.CancelledError:
-        raise
-    except Exception as error:
-        result = {"status": "failed", "reason": getattr(error, "code", type(error).__name__)}
-        # LayaSettingsError keeps the actionable cause in `reason` (for example
-        # "mode 必须是 ..."); logging only the code turns a configuration
-        # mistake into an opaque failure code. The detail never carries user
-        # text, so it is safe next to the code.
-        detail = getattr(error, "reason", "") if isinstance(error, LayaSettingsError) else ""
-        if detail:
-            result["reason_detail"] = detail
+    reused_presealed = isinstance(presealed, Mapping) and isinstance(presealed.get("result"), dict)
+    if reused_presealed:
+        result = dict(presealed["result"])
+        service = presealed.get("service")
+    else:
+        result = dict(prior) if isinstance(prior, dict) else {"status": "skipped", "reason": "laya_resolver_unavailable"}
+        try:
+            if not isinstance(prior, dict) and callable(resolver):
+                service = resolver(prepared.get("context"))
+            if service is not None:
+                trace = getattr(service, "set_trace", None)
+                if callable(trace):
+                    trace(event_ref=prepared.get("turn_id"), source="conversation")
+                facts = core_decision_facts(event, prepared, application, at=at)
+                result = await service.decide(facts)
+                if not isinstance(result, dict):
+                    raise ValueError("Laya service returned an invalid decision")
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            result = {"status": "failed", "reason": getattr(error, "code", type(error).__name__)}
+            # LayaSettingsError keeps the actionable cause in `reason` (for example
+            # "mode 必须是 ..."); logging only the code turns a configuration
+            # mistake into an opaque failure code. The detail never carries user
+            # text, so it is safe next to the code.
+            detail = getattr(error, "reason", "") if isinstance(error, LayaSettingsError) else ""
+            if detail:
+                result["reason_detail"] = detail
+    if isinstance(prior, dict) and result.get("status") == "ok":
+        presealed_style = extract_style_laya_decision(prepared.get("laya_style_decision"))
+        if presealed_style:
+            merged_decision = {**(result.get("decision") or {}), **presealed_style}
+            merged_enabled = {**(result.get("enabled_fields") or {}), **{name: True for name in presealed_style}}
+            result = {**result, "decision": merged_decision, "enabled_fields": merged_enabled}
+    reply_to_bot = is_reply_to_bot_turn(prepared, facts)
+    if (prepared.get("channel") == "group" and not reply_to_bot
+            and result.get("status") != "ok"
+            and result.get("reason") in _PRE_GATE_FALLBACK_REASONS):
+        gate_result = await run_lightweight_group_pre_gate(
+            event, prepared, application=application, at=at, facts=facts,
+        )
+        if gate_result is not None:
+            result = gate_result
     active, instruction = decision_advice(result)
-    suppress_reply = active.get("action") in ("wait", "silent")
+    if reply_to_bot and active.get("action") in ("wait", "silent"):
+        active = {key: value for key, value in active.items() if key != "action"}
+    suppress_reply = (not reply_to_bot) and active.get("action") in ("wait", "silent")
     if suppress_reply and prepared.get("channel") == "group":
         from companion_v2.conversation.media.output_settings import is_rule_image_request
         native = prepared.get("native_input")
@@ -282,7 +719,25 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
             suppress_reply = False
             active = {**active, "action": "reply"}
             result = {**result, "reason": "explicit_image_request_protected"}
-    result = {**result, "applied_decision": active, "suppress_reply": suppress_reply}
+    admission_settled = False
+    admission_settled_by = ""
+    if prepared.get("channel") == "group" and not suppress_reply:
+        if (result.get("status") == "ok" and result.get("reason") != "explicit_image_request_protected"
+                and active.get("action") in SETTLED_GROUP_REPLY_ACTIONS):
+            admission_settled = True
+            admission_settled_by = (
+                "lightweight_pre_gate" if result.get("source") == "lightweight_pre_gate" else "laya"
+            )
+        elif reply_to_bot and group_admission_pre_gate_active(application, prepared.get("context")):
+            admission_settled = True
+            admission_settled_by = "reply_to_bot"
+    result = {
+        **result,
+        "applied_decision": active,
+        "suppress_reply": suppress_reply,
+        "admission_settled": admission_settled,
+        **({"admission_settled_by": admission_settled_by} if admission_settled_by else {}),
+    }
     record_application = getattr(service, "record_application", None)
     if callable(record_application):
         record_application({"applied_decision": active, "suppress_reply": result["suppress_reply"]})
