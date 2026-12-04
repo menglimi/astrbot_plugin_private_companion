@@ -73,6 +73,7 @@ def _resolve_provider_pricing_meta(router_providers, provider_metadata):
     provider_models = {item.binding.provider: item.model for item in router_providers}
     provider_clusters = {}
     provider_own_sources = {}
+    provider_official_vendors = {}
     for pid_key, info in meta_map.items():
         if type(pid_key) is not str or not isinstance(info, dict):
             continue
@@ -82,7 +83,9 @@ def _resolve_provider_pricing_meta(router_providers, provider_metadata):
             provider_clusters[pid_key] = info["cluster_id"]
         if isinstance(info.get("own_source_ids"), (set, frozenset, list, tuple)):
             provider_own_sources[pid_key] = frozenset(str(x) for x in info["own_source_ids"] if x)
-    return provider_models, provider_clusters, provider_own_sources
+        if type(info.get("official_vendor")) is str and info["official_vendor"].strip():
+            provider_official_vendors[pid_key] = info["official_vendor"].strip()
+    return provider_models, provider_clusters, provider_own_sources, provider_official_vendors
 
 
 def _make_pricing_resolver(
@@ -91,7 +94,9 @@ def _make_pricing_resolver(
     provider_models,
     provider_clusters,
     provider_own_sources,
+    provider_official_vendors=None,
 ):
+    official_vendors = provider_official_vendors if isinstance(provider_official_vendors, dict) else {}
     usd_cny_rate = effective_usd_cny_rate(pricing_settings)
     raw_base_pair_cache = {}
     has_schedule_pair_cache = {}
@@ -111,6 +116,7 @@ def _make_pricing_resolver(
                 pricing_settings,
                 catalog=pricing_catalog,
                 own_source_ids=provider_own_sources.get(pid, frozenset()),
+                official_vendor=official_vendors.get(pid, ""),
             )
         return raw_base_pair_cache[pair]
 
@@ -130,6 +136,7 @@ def _make_pricing_resolver(
                     catalog=pricing_catalog,
                     cluster_id=provider_clusters.get(pid),
                     own_source_ids=provider_own_sources.get(pid, frozenset()),
+                    official_vendor=official_vendors.get(pid, ""),
                     precomputed_base=_raw_base_for_pair(pid, cmodel),
                 )
             return static_eff_pair_cache[pair]
@@ -141,6 +148,7 @@ def _make_pricing_resolver(
             cluster_id=provider_clusters.get(pid),
             timestamp=call_ts,
             own_source_ids=provider_own_sources.get(pid, frozenset()),
+            official_vendor=official_vendors.get(pid, ""),
             precomputed_base=_raw_base_for_pair(pid, cmodel),
         )
 
@@ -663,12 +671,13 @@ class ModelManagement:
                 pre_pricing_file_key = pricing_fingerprint(runtime, pricing_revision)
                 pre_pricing_settings = PricingSettingsStore(runtime.data_root).read_safe()
                 pre_pricing = pricing_summary(pre_pricing_settings, now=pre_now)
-                pre_models, pre_clusters, pre_own_sources = _resolve_provider_pricing_meta(
+                pre_models, pre_clusters, pre_own_sources, pre_official_vendors = _resolve_provider_pricing_meta(
                     self.app.router.providers.values(), provider_metadata
                 )
                 pre_pricing_key = (
                     pre_pricing_file_key, pre_pricing["revision"], tuple(sorted(pre_models.items())),
                     tuple(sorted(pre_clusters.items())), tuple(sorted(pre_own_sources.items())),
+                    tuple(sorted(pre_official_vendors.items())),
                 )
                 pre_cache_ver = (pre_pricing_key, pre_gen)
                 if pre_cache.needs_core_history_prewarm(
@@ -686,6 +695,7 @@ class ModelManagement:
                         pre_models,
                         pre_clusters,
                         pre_own_sources,
+                        pre_official_vendors,
                     )
                     preloaded_hist = pre_cache.prewarm_core_history(
                         runtime,
@@ -734,13 +744,14 @@ class ModelManagement:
                 preloaded_hist = None
                 pre_pricing_catalog = None
             pricing = pricing_summary(pricing_settings, now=now)
-            provider_models, provider_clusters, provider_own_sources = _resolve_provider_pricing_meta(
+            provider_models, provider_clusters, provider_own_sources, provider_official_vendors = _resolve_provider_pricing_meta(
                 self.app.router.providers.values(), provider_metadata
             )
 
             pricing_key = (
                 file_key, pricing["revision"], tuple(sorted(provider_models.items())),
                 tuple(sorted(provider_clusters.items())), tuple(sorted(provider_own_sources.items())),
+                tuple(sorted(provider_official_vendors.items())),
             )
             cache = None
             disk_clear_epoch = None
@@ -794,6 +805,7 @@ class ModelManagement:
                 provider_models,
                 provider_clusters,
                 provider_own_sources,
+                provider_official_vendors,
             )
 
             base_rule_cache = {}
@@ -815,6 +827,7 @@ class ModelManagement:
                         catalog=pricing_catalog,
                         cluster_id=provider_clusters.get(pid),
                         own_source_ids=provider_own_sources.get(pid, frozenset()),
+                        official_vendor=provider_official_vendors.get(pid, ""),
                     )
                 return complex_cache[pid]
 

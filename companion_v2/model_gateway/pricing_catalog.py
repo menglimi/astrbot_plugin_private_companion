@@ -19,6 +19,7 @@ import re
 import tempfile
 import threading
 from typing import Any
+from urllib.parse import urlsplit
 
 from .pricing_expr import (
     PricingExprError,
@@ -60,6 +61,98 @@ PUBLIC_SOURCE_SPECS: tuple[dict[str, str], ...] = (
 )
 PUBLIC_SOURCE_IDS: frozenset[str] = frozenset(spec["source_id"] for spec in PUBLIC_SOURCE_SPECS)
 _SOURCE_PRIORITY = {"modelsdev": 1, "litellm": 2, "openrouter": 3}
+
+# Unified registry of official direct provider hosts -> canonical vendor key.
+# Shared across pricing_catalog, pricing_inventory, and pricing_sources (skips
+# New API /api/pricing probes on known non-New-API official endpoints and boosts
+# official vendor affinity during candidate ranking).
+_OFFICIAL_HOST_VENDORS: dict[str, str] = {
+    "api.deepseek.com": "deepseek",
+    "api.openai.com": "openai",
+    "generativelanguage.googleapis.com": "google",
+    "api.anthropic.com": "anthropic",
+    "dashscope.aliyuncs.com": "qwen",
+    "dashscope-intl.aliyuncs.com": "qwen",
+    "open.bigmodel.cn": "zhipu",
+    "api.moonshot.cn": "moonshot",
+    "api.moonshot.ai": "moonshot",
+    "api.x.ai": "xai",
+    "api.minimaxi.com": "minimax",
+    "api.minimax.chat": "minimax",
+    "api.siliconflow.cn": "siliconflow",
+    "api.siliconflow.com": "siliconflow",
+    "ai.gitee.com": "gitee",
+}
+OFFICIAL_HOST_VENDORS: dict[str, str] = _OFFICIAL_HOST_VENDORS
+
+_VENDOR_ALIASES: dict[str, str] = {
+    "deepseek": "deepseek",
+    "openai": "openai",
+    "anthropic": "anthropic",
+    "google": "google",
+    "gemini": "google",
+    "googleai": "google",
+    "googleaistudio": "google",
+    "qwen": "qwen",
+    "alibaba": "qwen",
+    "alibabacn": "qwen",
+    "alibabacloud": "qwen",
+    "dashscope": "qwen",
+    "zhipu": "zhipu",
+    "zhipuai": "zhipu",
+    "zai": "zhipu",
+    "bigmodel": "zhipu",
+    "glm": "zhipu",
+    "moonshot": "moonshot",
+    "moonshotai": "moonshot",
+    "kimi": "moonshot",
+    "xai": "xai",
+    "minimax": "minimax",
+    "minimaxi": "minimax",
+    "siliconflow": "siliconflow",
+    "gitee": "gitee",
+    "giteeai": "gitee",
+}
+_VENDOR_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+
+
+def normalize_vendor_key(vendor: object) -> str:
+    """Normalize a vendor/provider label into a canonical vendor key."""
+    if type(vendor) is not str:
+        return ""
+    cleaned = _VENDOR_CLEAN_RE.sub("", vendor.strip().lower())
+    if not cleaned:
+        return ""
+    return _VENDOR_ALIASES.get(cleaned, cleaned)
+
+
+def official_vendor_for_api_base(api_base: object) -> str:
+    """Return canonical official vendor key if ``api_base`` points to a known official direct host."""
+    if type(api_base) is not str or not api_base.strip():
+        return ""
+    try:
+        parsed = urlsplit(api_base.strip())
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ""
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return ""
+    return _OFFICIAL_HOST_VENDORS.get(host, "")
+
+
+def is_official_direct_api_base(api_base: object) -> bool:
+    """Return True if ``api_base`` targets a known official direct vendor host."""
+    return bool(official_vendor_for_api_base(api_base))
+
+
+def is_official_vendor_match(candidate_vendor: object, official_vendor: object) -> bool:
+    """Return True when a candidate's vendor matches the provider's official direct vendor."""
+    target = normalize_vendor_key(official_vendor)
+    if not target:
+        return False
+    return normalize_vendor_key(candidate_vendor) == target
 
 _CATALOG_LOCK = threading.RLock()
 
@@ -203,7 +296,11 @@ _BUILTIN_PRESETS: tuple[PresetTariff, ...] = (
     _preset("gemini-2.0-flash", "Google", "Gemini 2.0 Flash", 0.1, 0.025, 0.4),
     _preset("gemini-1.5-pro", "Google", "Gemini 1.5 Pro", 1.25, 0.3125, 5.0),
     _preset("gemini-1.5-flash", "Google", "Gemini 1.5 Flash", 0.075, 0.01875, 0.3),
-    # DeepSeek
+    # DeepSeek (peak USD list prices; off-peak Beijing time 50% discount:
+    # deepseek-flash: peak $0.30/$0.006/$1.20 (CNY ¥2.00/¥0.04/¥8.00), off-peak $0.15/$0.003/$0.60 (CNY ¥1.00/¥0.02/¥4.00)
+    # deepseek-v4-pro: peak $1.32/$0.044/$3.96 (CNY ¥9.00/¥0.30/¥27.00), off-peak $0.66/$0.022/$1.98 (CNY ¥4.50/¥0.15/¥13.50))
+    _preset("deepseek-v4-pro", "DeepSeek", "DeepSeek V4 Pro", 1.32, 0.044, 3.96),
+    _preset("deepseek-flash", "DeepSeek", "DeepSeek Flash", 0.30, 0.006, 1.20),
     _preset("deepseek-v4", "DeepSeek", "DeepSeek V4", 0.3, 0.03, 0.5),
     _preset("deepseek-reasoner", "DeepSeek", "DeepSeek Reasoner", 0.28, 0.028, 0.42),
     _preset("deepseek-r1", "DeepSeek", "DeepSeek R1", 0.55, 0.14, 2.19),
@@ -377,6 +474,129 @@ def catalog_presets() -> list[dict[str, Any]]:
     return [item.to_usd_dict() for item in _BUILTIN_PRESETS]
 
 
+# DeepSeek official peak / 50%-off-peak tariff tables (USD and CNY per 1M tokens).
+DEEPSEEK_OFFICIAL_TARIFFS: dict[str, dict[str, dict[str, tuple[float, float, float]]]] = {
+    "deepseek-flash": {
+        "USD": {"peak": (0.30, 0.006, 1.20), "off_peak": (0.15, 0.003, 0.60)},
+        "CNY": {"peak": (2.00, 0.04, 8.00), "off_peak": (1.00, 0.02, 4.00)},
+    },
+    "deepseek-v4-pro": {
+        "USD": {"peak": (1.32, 0.044, 3.96), "off_peak": (0.66, 0.022, 1.98)},
+        "CNY": {"peak": (9.00, 0.30, 27.00), "off_peak": (4.50, 0.15, 13.50)},
+    },
+}
+
+
+def deepseek_official_pricing_preset(
+    model: str = "deepseek-flash",
+    *,
+    currency: str = "CNY",
+    schedule_mode: str = "multiplier",
+) -> dict[str, Any]:
+    """Build a DeepSeek official peak base rule + Beijing Time off-peak 50% schedule template.
+
+    Peak hours (Asia/Shanghai): Mon-Fri 09:00-12:00 and 14:00-18:00 (1.0x base rule).
+    Off-peak hours: Mon-Fri 00:00-09:00, 12:00-14:00, 18:00-24:00, and Sat-Sun all day (0.5x).
+    """
+    norm_model = _slug_key(_normalize_model_name(model))
+    model_key = norm_model if norm_model in DEEPSEEK_OFFICIAL_TARIFFS else "deepseek-flash"
+    cur = "USD" if str(currency or "").strip().upper() == "USD" else "CNY"
+    table = DEEPSEEK_OFFICIAL_TARIFFS[model_key][cur]
+    peak_in, peak_cached, peak_out = table["peak"]
+    off_in, off_cached, off_out = table["off_peak"]
+    peak_rule = _make_per_token_rule(peak_in, peak_cached, None, peak_out, currency=cur)
+    off_peak_rule = _make_per_token_rule(off_in, off_cached, None, off_out, currency=cur)
+    schedule = deepseek_official_schedule_template(
+        model=model_key,
+        currency=cur,
+        mode=schedule_mode,
+    )
+    return {
+        "model": model_key,
+        "currency": cur,
+        "base_rule": peak_rule,
+        "off_peak_rule": off_peak_rule,
+        "schedule": schedule,
+    }
+
+
+def deepseek_official_schedule_template(
+    *,
+    model: str = "deepseek-flash",
+    currency: str = "CNY",
+    mode: str = "multiplier",
+) -> dict[str, Any]:
+    """Return a validated Pricing v2 time-of-day schedule matching DeepSeek's official 50% off-peak hours."""
+    norm_model = _slug_key(_normalize_model_name(model))
+    model_key = norm_model if norm_model in DEEPSEEK_OFFICIAL_TARIFFS else "deepseek-flash"
+    cur = "USD" if str(currency or "").strip().upper() == "USD" else "CNY"
+    use_override = str(mode or "").strip().lower() == "override"
+    off_in, off_cached, off_out = DEEPSEEK_OFFICIAL_TARIFFS[model_key][cur]["off_peak"]
+    off_rule = _make_per_token_rule(off_in, off_cached, None, off_out, currency=cur)
+
+    def _period(pid: str, name: str, days: list[int], *, all_day: bool, start: str, end: str) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "id": pid,
+            "name": name,
+            "days": days,
+            "all_day": all_day,
+            "start": start,
+            "end": end,
+            "mode": "override" if use_override else "multiplier",
+        }
+        if use_override:
+            entry["override"] = deepcopy(off_rule)
+        else:
+            entry["multiplier"] = 0.5
+        return entry
+
+    return {
+        "enabled": True,
+        "timezone": "Asia/Shanghai",
+        "periods": [
+            _period("deepseek_weekday_night_morning", "工作日空闲 5 折 (00:00-09:00)", [1, 2, 3, 4, 5], all_day=False, start="00:00", end="09:00"),
+            _period("deepseek_weekday_noon", "工作日午间空闲 5 折 (12:00-14:00)", [1, 2, 3, 4, 5], all_day=False, start="12:00", end="14:00"),
+            _period("deepseek_weekday_evening", "工作日夜间空闲 5 折 (18:00-24:00)", [1, 2, 3, 4, 5], all_day=False, start="18:00", end="24:00"),
+            _period("deepseek_weekend", "周末全天空闲 5 折", [6, 7], all_day=True, start="00:00", end="24:00"),
+        ],
+    }
+
+
+def builtin_catalog_price(price_key: object) -> CatalogPrice | None:
+    """Resolve a ``builtin:<preset_id>`` key into a selectable ``CatalogPrice``."""
+    if type(price_key) is not str or not price_key.startswith("builtin:"):
+        return None
+    preset_id = price_key.removeprefix("builtin:").strip()
+    if not preset_id:
+        return None
+    preset = DEFAULT_MODEL_TARIFFS.get(preset_id) or _PRESETS_BY_SLUG.get(_slug_key(preset_id))
+    if preset is None:
+        return None
+    return CatalogPrice(
+        price_key=f"builtin:{preset.preset_id}",
+        source_id="builtin",
+        source_label=f"内置官方参考 · {preset.vendor}",
+        model_id=preset.preset_id,
+        vendor=preset.vendor,
+        display_name=preset.label,
+        rule=preset.to_rule(),
+    )
+
+
+def lookup_catalog_price(catalog: dict[str, Any] | None, price_key: object) -> dict[str, Any] | None:
+    """Look up a price entry from synced catalog prices or built-in ``builtin:<preset_id>`` references."""
+    if type(price_key) is not str or not price_key:
+        return None
+    if isinstance(catalog, dict):
+        prices = catalog.get("prices")
+        if isinstance(prices, dict):
+            entry = prices.get(price_key)
+            if isinstance(entry, dict) and isinstance(entry.get("rule"), dict):
+                return entry
+    builtin = builtin_catalog_price(price_key)
+    return builtin.to_dict() if builtin is not None else None
+
+
 @dataclass(frozen=True)
 class CatalogPrice:
     price_key: str
@@ -478,6 +698,7 @@ class Candidate:
     score: float
     is_own_gateway: bool
     rule: dict[str, Any]
+    official_match: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -489,6 +710,7 @@ class Candidate:
             "display_name": self.display_name,
             "score": round(self.score, 4),
             "is_own_gateway": self.is_own_gateway,
+            "official_match": self.official_match,
             "rule": deepcopy(self.rule),
         }
 
@@ -1746,12 +1968,24 @@ def score_candidate_match(query_model: str, candidate_model: str) -> float:
     )
 
 
-def _source_sort_rank(source_id: str, is_own_gateway: bool) -> int:
+def _source_sort_rank(
+    source_id: str,
+    is_own_gateway: bool,
+    *,
+    official_match: bool = False,
+) -> tuple[int, int]:
+    """Return ``(tier, sub_rank)`` prioritizing own gateway > official vendor > public catalogs."""
     if is_own_gateway:
-        return 0
+        return (0, 0)
     if source_id.startswith("newapi:"):
-        return 1
-    return _SOURCE_PRIORITY.get(source_id, 10) + 1
+        return (9, 99)
+    if official_match:
+        if source_id == "builtin":
+            return (1, 50)
+        return (1, _SOURCE_PRIORITY.get(source_id, 10))
+    if source_id == "builtin":
+        return (2, 50)
+    return (2, _SOURCE_PRIORITY.get(source_id, 10))
 
 
 def find_candidates(
@@ -1761,19 +1995,27 @@ def find_candidates(
     provider_id: str = "",
     own_source_ids: frozenset[str] = frozenset(),
     enabled_sources: set[str] | frozenset[str] | None = None,
+    official_vendor: str = "",
+    include_builtin: bool = True,
     limit: int = MAX_CANDIDATES_PER_MODEL,
 ) -> list[Candidate]:
-    """Find and rank matching catalog candidates for a model name."""
+    """Find and rank matching catalog candidates for a model name.
+
+    Foreign ``newapi:*`` relays (where ``not is_own_gateway``) are strictly isolated
+    and excluded so one third-party relay's custom pricing can never pollute another
+    provider or an official direct endpoint.
+    """
     query = str(model_name or "").strip()
     if not query or not isinstance(catalog, dict):
         return []
     prices = catalog.get("prices")
-    if not isinstance(prices, dict) or not prices:
-        return []
+    if not isinstance(prices, dict):
+        prices = {}
 
     own_ids = set(own_source_ids)
     if provider_id:
         own_ids.add(f"newapi:{provider_id}")
+    norm_official = normalize_vendor_key(official_vendor)
 
     q_feat = _match_features(query)
     if not q_feat[0]:
@@ -1786,31 +2028,58 @@ def find_candidates(
         source_id = str(raw.get("source_id") or "")
         if not source_id:
             continue
+        is_own = source_id in own_ids
+        # Strict cross-gateway isolation: never expose or match foreign New API relays.
+        if source_id.startswith("newapi:") and not is_own:
+            continue
         if enabled_sources is not None and source_id not in enabled_sources:
             continue
         cand_model = str(raw.get("model_id") or "")
         score = _score_features(q_feat, _match_features(cand_model))
         if score <= 0.0:
             continue
-        is_own = source_id in own_ids
+        vendor = str(raw.get("vendor") or "")
+        is_official = (not is_own) and bool(norm_official) and is_official_vendor_match(vendor, norm_official)
         candidates.append(Candidate(
             price_key=str(raw.get("price_key") or price_key),
             source_id=source_id,
             source_label=str(raw.get("source_label") or source_id),
             model_id=cand_model,
-            vendor=str(raw.get("vendor") or ""),
+            vendor=vendor,
             display_name=str(raw.get("display_name") or cand_model),
             score=score,
             is_own_gateway=is_own,
+            official_match=is_official,
             rule=deepcopy(raw.get("rule") or {}),
         ))
+
+    if include_builtin and (prices or norm_official):
+        preset = match_builtin_tariff(query)
+        if preset is not None:
+            p_score = _score_features(q_feat, _match_features(preset.preset_id))
+            if p_score > 0.0:
+                p_official = bool(norm_official) and is_official_vendor_match(preset.vendor, norm_official)
+                candidates.append(Candidate(
+                    price_key=f"builtin:{preset.preset_id}",
+                    source_id="builtin",
+                    source_label=f"内置官方参考 · {preset.vendor}",
+                    model_id=preset.preset_id,
+                    vendor=preset.vendor,
+                    display_name=preset.label,
+                    score=p_score,
+                    is_own_gateway=False,
+                    official_match=p_official,
+                    rule=preset.to_rule(),
+                ))
 
     candidates.sort(
         key=lambda c: (
             not (c.is_own_gateway and c.score >= AUTO_MATCH_THRESHOLD),
+            not (c.official_match and c.score >= AUTO_MATCH_THRESHOLD),
             -c.score,
             not c.is_own_gateway,
-            _source_sort_rank(c.source_id, c.is_own_gateway),
+            not c.official_match,
+            _source_sort_rank(c.source_id, c.is_own_gateway, official_match=c.official_match),
             c.model_id.lower(),
             c.price_key.lower(),
         )
@@ -1825,14 +2094,17 @@ def select_auto_candidate(
 ) -> Candidate | None:
     """Select an automatic catalog match only when confidence >= threshold and unambiguous.
 
-    Per-call rules (``per_turn`` / ``per_request``) require a near-exact match
-    (``>= PER_CALL_AUTO_MATCH_THRESHOLD``) so token-billed models never auto-match
-    onto per-call SKUs, and a weak own-gateway fuzzy match cannot override an exact match.
+    Precedence:
+      0. Own New API gateway (never foreign ``newapi:*`` relays)
+      1. Official direct vendor match (online public catalog before built-in official preset)
+      2. Public standard catalogs (``models.dev`` > ``LiteLLM`` > ``OpenRouter``)
     """
     eligible = [
         c
         for c in candidates
-        if c.score >= (
+        if not (c.source_id.startswith("newapi:") and not c.is_own_gateway)
+        and not (c.source_id == "builtin" and not c.official_match)
+        and c.score >= (
             max(threshold, PER_CALL_AUTO_MATCH_THRESHOLD)
             if str((c.rule or {}).get("mode") or "") in ("per_turn", "per_request")
             else threshold
@@ -1844,13 +2116,25 @@ def select_auto_candidate(
     max_all = max(c.score for c in eligible)
     own = [c for c in eligible if c.is_own_gateway]
     max_own = max((c.score for c in own), default=0.0)
-    pool = own if (own and (max_own >= 0.92 or max_own >= max_all - 0.05)) else eligible
+    official = [c for c in eligible if c.official_match]
+    max_official = max((c.score for c in official), default=0.0)
+    if own and (max_own >= 0.92 or max_own >= max_all - 0.05):
+        pool = own
+    elif official and (max_official >= 0.92 or max_official >= max_all - 0.05):
+        pool = official
+    else:
+        pool = eligible
     top_score = max(c.score for c in pool)
     top_group = [c for c in pool if abs(c.score - top_score) < 1e-9]
     distinct_models = {_slug_key(_normalize_model_name(c.model_id)) for c in top_group}
     if len(distinct_models) != 1:
         return None
-    top_group.sort(key=lambda c: (_source_sort_rank(c.source_id, c.is_own_gateway), c.price_key.lower()))
+    top_group.sort(
+        key=lambda c: (
+            _source_sort_rank(c.source_id, c.is_own_gateway, official_match=c.official_match),
+            c.price_key.lower(),
+        )
+    )
     return top_group[0]
 
 
@@ -1941,7 +2225,9 @@ class PriceCatalogStore:
         if type(price_key) is not str or not price_key:
             return None
         raw = self.read_safe(copy=False).get("prices", {}).get(price_key)
-        return CatalogPrice.from_dict(raw) if isinstance(raw, dict) else None
+        if isinstance(raw, dict):
+            return CatalogPrice.from_dict(raw)
+        return builtin_catalog_price(price_key)
 
     def save_source_result(
         self,

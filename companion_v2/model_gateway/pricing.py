@@ -33,6 +33,7 @@ from .pricing_catalog import (
     _slug_key,
     catalog_presets,
     find_candidates,
+    lookup_catalog_price,
     match_builtin_tariff,
     select_auto_candidate,
 )
@@ -1315,28 +1316,28 @@ def _resolve_non_user_fallback(
     catalog: dict[str, Any] | None,
     *,
     own_source_ids: frozenset[str] = frozenset(),
+    official_vendor: str = "",
 ) -> EffectivePricingRule | None:
     """Resolve Tier 2 (selection) -> Tier 4 (auto catalog) -> Tier 5 (built-in preset)."""
     pid = str(provider_id or "").strip()
     model = str(model_name or "").strip()
     enabled_sources = _enabled_source_ids(settings)
 
-    # Tier 2: Persisted catalog selection
+    # Tier 2: Persisted catalog selection (including builtin:<preset_id>)
     selections = settings.get("price_selections") or {}
     if pid and model and isinstance(selections.get(pid), dict):
         price_key = selections[pid].get(model)
-        if type(price_key) is str and price_key and isinstance(catalog, dict):
-            entry = (catalog.get("prices") or {}).get(price_key)
-            if isinstance(entry, dict) and isinstance(entry.get("rule"), dict):
-                return EffectivePricingRule(
-                    rule=deepcopy(entry["rule"]),
-                    source="catalog_selected",
-                    price_key=price_key,
-                    source_id=str(entry.get("source_id") or ""),
-                    source_label=str(entry.get("source_label") or entry.get("source_id") or ""),
-                    currency=str(entry["rule"].get("currency") or "USD"),
-                    matched_key=price_key,
-                )
+        entry = lookup_catalog_price(catalog, price_key)
+        if entry is not None:
+            return EffectivePricingRule(
+                rule=deepcopy(entry["rule"]),
+                source="catalog_selected",
+                price_key=price_key,
+                source_id=str(entry.get("source_id") or ""),
+                source_label=str(entry.get("source_label") or entry.get("source_id") or ""),
+                currency=str(entry["rule"].get("currency") or "USD"),
+                matched_key=price_key,
+            )
 
     # Tier 4: Auto-matched catalog candidate (score >= 0.85, not persisted)
     if model and isinstance(catalog, dict) and catalog.get("prices"):
@@ -1346,9 +1347,22 @@ def _resolve_non_user_fallback(
             provider_id=pid,
             own_source_ids=own_source_ids,
             enabled_sources=enabled_sources,
+            official_vendor=official_vendor,
+            include_builtin=bool(settings.get("use_builtin_presets", True)),
         )
         auto = select_auto_candidate(candidates)
         if auto is not None:
+            if auto.source_id == "builtin":
+                return EffectivePricingRule(
+                    rule=deepcopy(auto.rule),
+                    source="builtin_preset",
+                    preset_id=auto.model_id,
+                    price_key=auto.price_key,
+                    source_id=auto.source_id,
+                    source_label=auto.source_label,
+                    currency=str(auto.rule.get("currency") or "USD"),
+                    matched_key=auto.price_key,
+                )
             return EffectivePricingRule(
                 rule=deepcopy(auto.rule),
                 source="catalog_auto",
@@ -1382,6 +1396,7 @@ def resolve_pricing_rule(
     catalog: dict[str, Any] | None = None,
     legacy_tariff: UsageTariff | None = None,
     own_source_ids: frozenset[str] = frozenset(),
+    official_vendor: str = "",
 ) -> EffectivePricingRule | None:
     """Resolve the 6-tier base pricing rule (before schedule overlay & cluster multiplier).
 
@@ -1411,7 +1426,12 @@ def resolve_pricing_rule(
         raw_rule = rules[exact_key]
         fallback = (
             _resolve_non_user_fallback(
-                pid, model_text, cfg, catalog, own_source_ids=own_source_ids
+                pid,
+                model_text,
+                cfg,
+                catalog,
+                own_source_ids=own_source_ids,
+                official_vendor=official_vendor,
             )
             if _rule_needs_fallback(raw_rule)
             else None
@@ -1430,22 +1450,21 @@ def resolve_pricing_rule(
                 matched_key=exact_key,
             )
 
-    # Tier 2: Persisted catalog selection
+    # Tier 2: Persisted catalog selection (including builtin:<preset_id>)
     selections = cfg.get("price_selections") or {}
     if pid and model_text and isinstance(selections.get(pid), dict):
         price_key = selections[pid].get(model_text)
-        if type(price_key) is str and price_key and isinstance(catalog, dict):
-            entry = (catalog.get("prices") or {}).get(price_key)
-            if isinstance(entry, dict) and isinstance(entry.get("rule"), dict):
-                return EffectivePricingRule(
-                    rule=deepcopy(entry["rule"]),
-                    source="catalog_selected",
-                    price_key=price_key,
-                    source_id=str(entry.get("source_id") or ""),
-                    source_label=str(entry.get("source_label") or entry.get("source_id") or ""),
-                    currency=str(entry["rule"].get("currency") or "USD"),
-                    matched_key=price_key,
-                )
+        entry = lookup_catalog_price(catalog, price_key)
+        if entry is not None:
+            return EffectivePricingRule(
+                rule=deepcopy(entry["rule"]),
+                source="catalog_selected",
+                price_key=price_key,
+                source_id=str(entry.get("source_id") or ""),
+                source_label=str(entry.get("source_label") or entry.get("source_id") or ""),
+                currency=str(entry["rule"].get("currency") or "USD"),
+                matched_key=price_key,
+            )
 
     # Tier 3: Provider-level override (exact provider_id, then fuzzy bare-key match on model)
     tier3_key: str | None = None
@@ -1458,7 +1477,12 @@ def resolve_pricing_rule(
         raw_rule = rules[tier3_key]
         fallback = (
             _resolve_non_user_fallback(
-                pid, model_text, cfg, catalog, own_source_ids=own_source_ids
+                pid,
+                model_text,
+                cfg,
+                catalog,
+                own_source_ids=own_source_ids,
+                official_vendor=official_vendor,
             )
             if _rule_needs_fallback(raw_rule)
             else None
@@ -1516,7 +1540,12 @@ def resolve_pricing_rule(
 
     # Tier 4 (auto catalog) & Tier 5 (built-in preset)
     return _resolve_non_user_fallback(
-        pid, model_text, cfg, catalog, own_source_ids=own_source_ids
+        pid,
+        model_text,
+        cfg,
+        catalog,
+        own_source_ids=own_source_ids,
+        official_vendor=official_vendor,
     )
 
 
@@ -1578,6 +1607,7 @@ def resolve_effective_pricing(
     cluster_id: str | None = None,
     timestamp: object = None,
     own_source_ids: frozenset[str] = frozenset(),
+    official_vendor: str = "",
     precomputed_base: Any = _BASE_UNSET,
 ) -> EffectivePricingRule | None:
     """Full Pricing v2 resolution: 6-tier base -> schedule overlay -> cluster multiplier (last!)."""
@@ -1592,6 +1622,7 @@ def resolve_effective_pricing(
             catalog=catalog,
             legacy_tariff=legacy_tariff,
             own_source_ids=own_source_ids,
+            official_vendor=official_vendor,
         )
     else:
         base = precomputed_base
@@ -1667,6 +1698,7 @@ def provider_needs_per_call_repricing(
     catalog: dict[str, Any] | None = None,
     cluster_id: str | None = None,
     own_source_ids: frozenset[str] = frozenset(),
+    official_vendor: str = "",
 ) -> bool:
     """Return True iff repricing requires per-call timestamp/context evaluation."""
     cfg = settings if isinstance(settings, dict) else {}
@@ -1701,6 +1733,7 @@ def provider_needs_per_call_repricing(
         catalog=catalog,
         cluster_id=cluster_id,
         own_source_ids=own_source_ids,
+        official_vendor=official_vendor,
     )
     if resolved is None:
         return False
@@ -1774,6 +1807,7 @@ def resolve_tariff(
     cluster_id: str | None = None,
     timestamp: object = None,
     own_source_ids: frozenset[str] = frozenset(),
+    official_vendor: str = "",
 ) -> ResolvedTariff | None:
     """Resolve a v1-compatible ``ResolvedTariff`` backed by the v2 6-tier engine."""
     cfg = settings if isinstance(settings, dict) else default_pricing_settings()
@@ -1787,6 +1821,7 @@ def resolve_tariff(
         cluster_id=cluster_id,
         timestamp=timestamp,
         own_source_ids=own_source_ids,
+        official_vendor=official_vendor,
     )
     if effective is None:
         return None
