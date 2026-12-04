@@ -190,7 +190,13 @@ def observe_core_voice_response(event, response, *, final=True):
         spans = ()
     core["_voice_checked_code_reply"] = visible if any(is_code for is_code, _ in markdown_code_runs(visible)) else ""
     repaired = core.pop("_voice_repaired_response", None)
-    if repaired is not None and repaired["response"] is response:
+    existing_authored = core.get("_voice_authored")
+    if isinstance(existing_authored, dict) and existing_authored.get("_incremental_stream"):
+        # Incremental stream delivery already tracks live cursor offsets against
+        # emitted bubbles; keep its cursor/used state while recording singing.
+        if final and singsing and authored_singing(text):
+            existing_authored["singing"] = True
+    elif repaired is not None and repaired["response"] is response:
         core["_voice_authored"] = repaired["plan"]
         spans = repaired["plan"]["spans"]
     elif spans:
@@ -260,7 +266,15 @@ def capture_core_voice_message(event, message):
     ))
     visible, spans, cleaned = _clean_plain_runs(message, cleanup_policy, singsing=singsing)
     if spans and isinstance(policy, VoiceReplyPolicy):
-        core["_voice_authored"] = {"visible": visible, "spans": spans, "cursor": 0, "used": set()}
+        existing_authored = core.get("_voice_authored") if isinstance(core, dict) else None
+        singing_flag = bool(
+            (isinstance(existing_authored, dict) and existing_authored.get("singing"))
+            or (singsing and authored_singing(source))
+        )
+        core["_voice_authored"] = {
+            "visible": visible, "spans": spans, "cursor": 0, "used": set(),
+            "singing": singing_flag,
+        }
         return cleaned
     if visible == source:
         return message
@@ -1054,15 +1068,16 @@ async def prepare_core_reply_voice_message(
 
 
 def prepare_core_reply_voice(event):
-    """Prepare voice policy from the already captured core reply context."""
+    """Prepare voice policy from the already captured core reply context.
+
+    Upstream SSE streaming stays enabled so long thinking turns keep the relay
+    connection alive; downstream managed streaming handles per-segment or
+    whole-reply voice synthesis without forcing ``enable_streaming=False``.
+    """
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     prepared = core.get("prepared") if isinstance(core, dict) else None
     if not isinstance(prepared, dict) or not isinstance(prepared.get("voice_reply_policy"), VoiceReplyPolicy):
         return
-
-    setter = getattr(event, "set_extra", None)
-    if callable(setter):
-        setter("enable_streaming", False)
 
 
 def release_pending_voice_claim(event):

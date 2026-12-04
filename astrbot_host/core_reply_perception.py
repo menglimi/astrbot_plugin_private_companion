@@ -39,7 +39,10 @@ from companion_v2.conversation.life_context import LIFE_INSTRUCTION
 from companion_v2.conversation.location_context import LOCATION_CONTEXT_INSTRUCTION
 from companion_v2.conversation.media.understanding import ASTRBOT_ANIMATED_IMAGE_INSTRUCTION
 from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITEMS_INSTRUCTION
-from companion_v2.conversation.participation_prompts import STATIC_GROUP_PARTICIPATION_RULES
+from companion_v2.conversation.participation_prompts import (
+    STATIC_GROUP_PARTICIPATION_RULES,
+    STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+)
 from companion_v2.conversation.phone_context import PHONE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.private_reply_context import INSTRUCTION as PRIVATE_REPLY_INSTRUCTION
 from companion_v2.conversation.relationship_context import RELATIONSHIP_INSTRUCTION
@@ -217,12 +220,20 @@ def build_static_contract(scope_kind, features=None):
     else:
         return "", (), ""
 
+    pre_settled_group = bool(
+        scope_kind is ScopeKind.GROUP and features.get("group_admission_pre_settled", False)
+    )
     selected = []
     hoisted = []
     for flag, rule in entries:
         if not features.get(flag, True):
             continue
-        selected.append(rule)
+        effective_rule = (
+            STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED
+            if (pre_settled_group and rule == STATIC_GROUP_PARTICIPATION_RULES)
+            else rule
+        )
+        selected.append(effective_rule)
         if rule != STATIC_GROUP_PARTICIPATION_RULES:
             hoisted.append(rule)
         if flag == "current_time":
@@ -269,12 +280,13 @@ def _strip_hoisted_rules(text, hoisted_rules):
     return "\n".join(lines)
 
 
-def _compact_group_participation_hint(prepared):
+def _compact_group_participation_hint(prepared, *, pre_settled_contract=False):
     """Compact dynamic admission facts paired with STATIC_GROUP_PARTICIPATION_RULES."""
     admission = prepared.get("group_admission")
     if not isinstance(admission, Mapping) or admission.get("mentioned"):
         return None
     from companion_v2.conversation.group_admission import REASONS
+    from .core_reply_decision import group_admission_settled, group_admission_settled_action
 
     reason = admission.get("reason")
     hint = {
@@ -282,6 +294,19 @@ def _compact_group_participation_hint(prepared):
         "reason": reason or "autonomous",
         "reason_label": REASONS.get(reason, "原人格自主判断参与"),
     }
+    if group_admission_settled(prepared):
+        hint["admission_settled"] = True
+        settled_action = group_admission_settled_action(prepared)
+        if settled_action:
+            hint["settled_action"] = settled_action
+    elif pre_settled_contract:
+        # Rare pre-gate failure fallback: static system prompt stayed invariant,
+        # while group.participation.choose was preserved for this turn only.
+        hint["choose_skip_fallback"] = True
+        hint["instruction"] = (
+            "本轮前置准入判断暂不可用，若不适合参与可调用 group.participation.choose(mode=skip)，"
+            "决定接话时直接写出回复。"
+        )
     if reason in ("active_follow_up", "reply_follow_up"):
         continuation = admission.get("continuation") or {}
         if continuation.get("enabled"):
@@ -496,17 +521,32 @@ def _group_participation_hint(prepared):
     if not isinstance(admission, Mapping) or admission.get("mentioned"):
         return ""
     from companion_v2.conversation.group_admission import REASONS
+    from .core_reply_decision import group_admission_settled
 
     reason = admission.get("reason")
-    hint = ("本轮没有明确 @，入站候选依据是：" + REASONS.get(reason, "原人格自主判断参与")
-            + "。候选只表示可以考虑参与，默认旁听；弱相关词不代表在叫你，近期同一成员发言也不代表仍在对你说话。"
-            "没有清楚的参与邀请、他人在交流、已有回答或近期已说够时，调用 group.participation.choose 选择 skip，"
-            "决定接话时直接写出回复，不要先调用 group.participation.choose。")
+    settled = group_admission_settled(prepared)
+    if settled:
+        hint = (
+            "本轮没有明确 @，前置判断已确认本轮准入（依据："
+            + REASONS.get(reason, "原人格自主判断参与")
+            + "），请直接自然回应当前话题，保持克制简短。"
+        )
+    else:
+        hint = ("本轮没有明确 @，入站候选依据是：" + REASONS.get(reason, "原人格自主判断参与")
+                + "。候选只表示可以考虑参与，默认旁听；弱相关词不代表在叫你，近期同一成员发言也不代表仍在对你说话。"
+                "没有清楚的参与邀请、他人在交流、已有回答或近期已说够时，调用 group.participation.choose 选择 skip，"
+                "决定接话时直接写出回复，不要先调用 group.participation.choose。")
     if reason in ("active_follow_up", "reply_follow_up"):
-        hint += ("这是机器人上一轮互动后的非点名接话候选，发言者可能是另一位群成员；请结合上一轮群聊上下文，"
-                 "判断对方是在回答你的追问、补充刚才未说完的信息或顺着刚才与你的话头继续聊（此时直接自然接住回复），"
-                 "还是已经自然收尾、转向与其他群友交流或单发无关内容（此时安静旁听并选择 skip）。"
-                 "时间接近、发言者相同和话题相关都不等于持续邀请；不要为了延续聊天而每句追答，也不必逐次回应礼貌收尾。")
+        if settled:
+            hint += (
+                "这是机器人上一轮互动后的非点名接续；结合上一轮群聊上下文自然接住话头，"
+                "不要为了延续聊天而每句追答或无故拉长话题。"
+            )
+        else:
+            hint += ("这是机器人上一轮互动后的非点名接话候选，发言者可能是另一位群成员；请结合上一轮群聊上下文，"
+                     "判断对方是在回答你的追问、补充刚才未说完的信息或顺着刚才与你的话头继续聊（此时直接自然接住回复），"
+                     "还是已经自然收尾、转向与其他群友交流或单发无关内容（此时安静旁听并选择 skip）。"
+                     "时间接近、发言者相同和话题相关都不等于持续邀请；不要为了延续聊天而每句追答，也不必逐次回应礼貌收尾。")
         continuation = admission.get("continuation") or {}
         if continuation.get("enabled"):
             used, maximum = continuation["used_turns"], continuation["max_turns"]
@@ -545,8 +585,9 @@ def inject_core_reply_perception_policy(event, request):
         policy_body = CORE_REPLY_POLICY
     effective_policy = "\n".join(filter(None, (policy_body, PRIVATE_REPLY_INSTRUCTION)))
     scope_kind = getattr(getattr(prepared.get("context"), "scope", None), "kind", None)
+    static_features = prepared.get("static_contract_features")
     static_contract, hoisted_rules, hoisted_channel = build_static_contract(
-        scope_kind, prepared.get("static_contract_features"))
+        scope_kind, static_features)
     block = "\n\n【陪伴感知与自然表达】\n" + "\n".join(filter(None, (style, effective_policy, static_contract)))
     if block not in prompt:
         prompt = prompt.rstrip() + block
@@ -554,6 +595,11 @@ def inject_core_reply_perception_policy(event, request):
     state["_perception_policy"] = block
     state["_hoisted_static_rules"] = hoisted_rules
     state["_hoisted_channel"] = hoisted_channel
+    state["_hoisted_group_pre_settled"] = bool(
+        scope_kind is ScopeKind.GROUP
+        and isinstance(static_features, Mapping)
+        and static_features.get("group_admission_pre_settled", False)
+    )
 
 
 async def _selected_provider(native_context, event):
@@ -1161,6 +1207,21 @@ def _structured_background(prepared, turn_context, private_context=None, *,
             # STATIC_GROUP_PARTICIPATION_RULES is already in cached system_prompt;
             # keep only the compact per-turn JSON facts in <companion_v2_context>.
             section.pop("instruction", None)
+        elif section.get("title") == "群聊参与参考" and isinstance(section.get("instruction"), str):
+            from .core_reply_decision import group_admission_settled
+            if group_admission_settled(prepared):
+                from companion_v2.conversation.participation import INSTRUCTION as PARTICIPATION_INSTRUCTION
+                cleaned = _strip_hoisted_rules(section["instruction"], (PARTICIPATION_INSTRUCTION, *hoisted_rules))
+                if cleaned:
+                    section["instruction"] = cleaned
+                else:
+                    section.pop("instruction", None)
+            elif hoisted_rules:
+                remaining = _strip_hoisted_rules(section["instruction"], hoisted_rules)
+                if remaining:
+                    section["instruction"] = remaining
+                else:
+                    section.pop("instruction", None)
         elif hoisted_rules:
             if isinstance(section.get("instruction"), str):
                 remaining = _strip_hoisted_rules(section["instruction"], hoisted_rules)
@@ -1382,8 +1443,14 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             hoisted_channel=hoisted_channel)
         if background:
             details["companion_background"] = background
-    participation_hint = (_compact_group_participation_hint(prepared) if hoisted_channel == "group"
-                          else _group_participation_hint(prepared))
+    participation_hint = (
+        _compact_group_participation_hint(
+            prepared,
+            pre_settled_contract=bool(state.get("_hoisted_group_pre_settled")),
+        )
+        if hoisted_channel == "group"
+        else _group_participation_hint(prepared)
+    )
     if participation_hint:
         details["group_participation_hint"] = participation_hint
 

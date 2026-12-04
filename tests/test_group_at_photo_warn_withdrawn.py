@@ -208,7 +208,7 @@ class GroupBareAtIntakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event_fallback.message_str, SELF_MENTION)
         self.assertEqual(event_fallback.message_obj.message_str, SELF_MENTION)
         self.assertIsNone(event_fallback.get_extra("provider_request"))
-        self.assertIs(event_fallback.get_extra("enable_streaming"), False)
+        self.assertIsNone(event_fallback.get_extra("enable_streaming"))
         self.assertTrue(event_fallback.is_wake)
         self.assertTrue(event_fallback.is_at_or_wake_command)
 
@@ -234,7 +234,7 @@ class GroupBareAtIntakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(provider_req)
         self.assertEqual(provider_req.prompt, " ")
         self.assertIs(provider_req.conversation, conv)
-        self.assertIs(event.get_extra("enable_streaming"), False)
+        self.assertIsNone(event.get_extra("enable_streaming"))
         self.assertTrue(event.is_wake)
         self.assertTrue(event.is_at_or_wake_command)
 
