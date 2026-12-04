@@ -269,8 +269,10 @@ class MainNoReplyTests(unittest.IsolatedAsyncioTestCase):
 class StartupRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_plugin_retries_startup_until_onebot_account_is_ready(self):
         plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        plugin.config = {}
         plugin._host_start_task = None
         plugin._session_settings_warm_task = None
+        plugin._automatic_backup = NS()
         plugin._qzone_life_publisher = NS()
         plugin.staging = NS(
             settings=NS(enabled=True),
@@ -295,8 +297,10 @@ class StartupRetryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plugin_retries_a_failed_startup_until_the_shared_host_accepts(self):
         plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        plugin.config = {}
         plugin._host_start_task = None
         plugin._session_settings_warm_task = None
+        plugin._automatic_backup = NS()
         plugin._qzone_life_publisher = NS()
         plugin._startup_failure_key = None
         plugin._startup_failure_at = 0.0

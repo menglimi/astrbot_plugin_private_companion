@@ -246,7 +246,7 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(request.extra_user_content_parts[-1]._no_save)
         steps = event.get_extra(ENTRY.CORE_REPLY_CONTEXT_EXTRA)["_preparation_steps"]
         self.assertEqual([item["name"] for item in steps], ["request_authorization", "prompt_injection",
-            "send_tool_injection", "perception_injection"])
+            "passive_cadence", "send_tool_injection", "perception_injection"])
         self.assertTrue(all(type(item["elapsed_ms"]) is int and item["elapsed_ms"] >= 0 for item in steps))
         staging.authorize_core_reply.assert_awaited_once()
         authorization_args = staging.authorize_core_reply.await_args.args
