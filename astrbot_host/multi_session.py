@@ -77,6 +77,11 @@ from companion_v2.expression.style_service import expression_learning_profile
 from companion_v2.expression.review import expression_review_profile
 from companion_v2.conversation.relay_settings import configuration_fields as relay_configuration_fields
 from .multi_authority import HOST_ID
+from .live_provider_catalog import (
+    catalog_signature as live_catalog_signature,
+    get_live_provider,
+    live_provider_ids_if_available,
+)
 from .model_settings import PROVIDER_OUTPUT_FLOOR, conversation_provider_resolver
 from .group_settings import GroupTarget
 from .group_admission import group_trigger_facts, mentioned_account_ids
@@ -641,6 +646,8 @@ class MultiHostSession:
             budget_soft=common.budget_soft,
             default_provider_resolver=conversation_provider_resolver(native_context),
             provider_lookup=self._load_model_provider,
+            live_provider_ids=self._live_provider_ids,
+            catalog_signature=self._catalog_signature,
             sender=LocalSender(self.sender_binding, self.send, supports_images=True, supports_poke=True), policy=common.policy, limits=common.limits, now=now,
             tool_port=tool_port, segmentation=common.segmentation,
             # 记忆归属读的是别家插件自己公开的声明；跨插件读取只在这一个适配函数里，
@@ -693,8 +700,14 @@ class MultiHostSession:
         except Exception as error:
             logger.warning("[CompanionV2] 原生聊天观察初始化降级 error_type=%s", type(error).__name__)
 
+    def _live_provider_ids(self):
+        return live_provider_ids_if_available(self.bridge.context, kind="text")
+
+    def _catalog_signature(self):
+        return live_catalog_signature(self.bridge.context, kind="text")
+
     def _load_model_provider(self, provider_id):
-        if self.bridge.context.get_provider_by_id(provider_id) is None:
+        if get_live_provider(self.bridge.context, provider_id, kind="text") is None:
             return None
         models = assemble_providers(self.bridge.context, bridge=self.bridge, native_types=self.types,
             primary_id=self.settings.common.provider_id,

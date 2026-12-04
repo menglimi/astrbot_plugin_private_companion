@@ -118,7 +118,7 @@ class NativeAccountConnections:
         record.state, record.reason_code = state, reason
 
     def _refresh(self, record):
-        from .native import native_client_connected, supported_platform_name
+        from .native import native_client_connected, safe_platform_client, supported_platform_name
 
         account = record.account
         platform = self.context.get_platform_inst(account.platform_id)
@@ -132,7 +132,7 @@ class NativeAccountConnections:
         if not supported_platform_name(meta.name) or meta.id != account.platform_id:
             self._unavailable(record, "identity_changed", "host_platform_changed")
             return
-        client = platform.get_client()
+        client, _has_getter = safe_platform_client(platform)
         identity = _identity(platform, account, meta.name, client)
         changed = record.platform is not None and (record.platform is not platform or record.client is not client)
         if (record.platform_name and record.platform_name != meta.name

@@ -593,8 +593,32 @@ class AstrBotTextProvider:
         actual = str(getattr(provider, "provider_config", {}).get("type") or "")
         return bool(expected) and actual == expected
 
+    def _lookup_live_native(self):
+        """Look up ``self.provider_id`` without triggering Core ``was not found`` warnings."""
+        all_getter = getattr(self.context, "get_all_providers", None)
+        if callable(all_getter):
+            try:
+                inventory = tuple(all_getter() or ())
+            except Exception:
+                inventory = ()
+            if not inventory:
+                return None
+            for item in inventory:
+                if item is None:
+                    continue
+                meta_fn = getattr(item, "meta", None)
+                meta = meta_fn() if callable(meta_fn) else None
+                pid = getattr(meta, "id", None) if meta is not None else None
+                if not isinstance(pid, str) or not pid.strip():
+                    cfg = getattr(item, "provider_config", None)
+                    pid = cfg.get("id") if isinstance(cfg, dict) else None
+                if isinstance(pid, str) and pid.strip() == self.provider_id:
+                    return item
+            return None
+        return self.context.get_provider_by_id(self.provider_id)
+
     def _current(self):
-        current = self.context.get_provider_by_id(self.provider_id)
+        current = self._lookup_live_native()
         if current is None:
             raise TaskError(
                 "host_provider_changed",

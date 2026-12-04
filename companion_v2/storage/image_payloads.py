@@ -10,10 +10,10 @@ migration tool rewrites them; reads accept both shapes.
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 import re
-import tempfile
+
+from .fs_paths import atomic_write_bytes, read_file_bytes
 
 MARKER_PREFIX = b"\x00PCIMG1/"
 
@@ -49,21 +49,10 @@ def store_image(data_root: Path, content: bytes, *, mime_type: str = "") -> byte
     if is_marker(content):
         return bytes(content)
     root = image_root(data_root)
-    root.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(content).hexdigest()
     name = digest + image_extension(content, mime_type)
     target = root / name
-    if not target.is_file() or target.stat().st_size != len(content):
-        handle, temporary = tempfile.mkstemp(prefix=".image-", suffix=".tmp", dir=root)
-        try:
-            with os.fdopen(handle, "wb") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, target)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+    atomic_write_bytes(target, content, prefix=".image-", suffix=".tmp")
     return MARKER_PREFIX + name.encode("ascii")
 
 
@@ -80,7 +69,7 @@ def load_image(data_root: Path, value) -> bytes:
     if not name or re.fullmatch(r"[0-9a-f]{64}\.(?:png|jpg|webp|gif|bin)", name) is None:
         raise ValueError("image payload marker is invalid")
     path = image_root(data_root) / name
-    return path.read_bytes()
+    return read_file_bytes(path)
 
 
 def migration_rows(connection):

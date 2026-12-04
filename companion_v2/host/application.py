@@ -274,6 +274,7 @@ class CompanionApplication:
                  weather_port=None, weather_alert_port=None, balance_port=None, news_port=None,
                  solar_term_port=None, budget_soft=None, capability_owners=(),
                  qzone_transport=None, default_provider_resolver=None, provider_lookup=None,
+                 live_provider_ids=None, catalog_signature=None,
                  knowledge=None, memory_owner=DEFAULT_MEMORY_OWNER, memory_push=DEFAULT_MEMORY_PUSH, wake_port=None,
                  search_port_factory=None, configuration_store=None, reference_owner_resolver=None):
         if type(owns_runtime) is not bool or not any(p.kind == REPLY_KIND and p.lane is Lane.FOREGROUND for p in profiles):
@@ -522,7 +523,9 @@ class CompanionApplication:
         self.messages.reply_pokes = sender.supports_poke
         self.router = ModelRouter(self.configuration, profiles, providers,
                                   default_provider_resolver=default_provider_resolver,
-                                  provider_lookup=provider_lookup)
+                                  provider_lookup=provider_lookup,
+                                  live_provider_ids=live_provider_ids,
+                                  catalog_signature=catalog_signature)
         self.gateway = LocalModelGateway(self.router, BudgetLedger(runtime, budget, budget_soft), self.tasks)
         self.background_waiting = BackgroundTaskQueue(self.tasks)
         self.authoring.attach(self.gateway, require_running=self.require_running, waiting=self.background_waiting)
