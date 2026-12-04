@@ -149,6 +149,81 @@ def render_turn_completeness_state(facts):
                       ensure_ascii=False, separators=(",", ":"))
 
 
+QZONE_GATE_CHOICES = {
+    "post_worthy": frozenset({"post", "skip"}),
+    "draft_quality": frozenset({"natural_moment", "ai_diary_essay"}),
+    "comment_triage": frozenset({"reply", "like_only", "skip"}),
+}
+
+QZONE_GATE_QUESTIONS = {
+    "post_worthy": {
+        "type": "choice",
+        "instructions": (
+            "判断角色最近的生活素材（日记、活动、日程）是否值得发一条新的 QQ 空间说说。"
+            "若素材里有具体且未发过的真实经历或新进展，选 post；"
+            "若素材空泛、全是未发生计划或与最近说说高度重复，选 skip。"
+        ),
+        "criteria": {
+            "post": "有真实、具体且不重复的生活片段或新进展，值得发一条自然动态。",
+            "skip": "素材空泛、没有新变化或与最近发过的说说重复，本次不发。",
+        },
+    },
+    "draft_quality": {
+        "type": "choice",
+        "instructions": (
+            "判断一条待发的 QQ 空间说说草稿是否像真人随手发的自然动态。"
+            "口语、具体、节奏自然选 natural_moment；"
+            "像 AI 日记小作文（过度抒情、结尾鸡汤升华、流水账总结或明显过长）选 ai_diary_essay。"
+        ),
+        "criteria": {
+            "natural_moment": "像真人随手发的自然说说，具体口语、不端着、无总结腔。",
+            "ai_diary_essay": "像 AI 写的小作文或日记总结，堆砌抒情、升华感悟或篇幅冗长。",
+        },
+    },
+    "comment_triage": {
+        "type": "choice",
+        "instructions": (
+            "判断 QQ 空间说说下的一条简短评论是否需要专门生成文字回复。"
+            "有提问、具体互动意图或值得接话的感受选 reply；"
+            "简短夸赞、附和或轻情绪表达点个赞即可选 like_only；无意义刷屏选 skip。"
+        ),
+        "criteria": {
+            "reply": "评论包含提问、分享或明确互动意图，值得生成针对性文字回复。",
+            "like_only": "简短附和、夸赞、感叹或轻互动，点个赞回应即可，无需写回复。",
+            "skip": "无意义内容、乱码或无需任何公开互动，直接跳过。",
+        },
+    },
+}
+
+
+def qzone_gate_question(kind: str):
+    """Build one single-head QZone semantic gate question for Laya / JEV."""
+    if kind not in QZONE_GATE_QUESTIONS:
+        raise ValueError(f"unsupported qzone gate kind: {kind}")
+    return {kind: deepcopy(QZONE_GATE_QUESTIONS[kind])}
+
+
+def render_qzone_gate_state(kind: str, facts: dict):
+    """Render a compact bounded state envelope for one QZone semantic gate check."""
+    if kind not in QZONE_GATE_QUESTIONS:
+        raise ValueError(f"unsupported qzone gate kind: {kind}")
+    payload = facts if isinstance(facts, dict) else {}
+    summary = str(payload.get("user_text") or payload.get("draft_text") or payload.get("comment_text") or "")[:2000]
+    qzone_context = _clean({
+        key: value for key, value in payload.items()
+        if key not in {"scope_kind", "message_kind"}
+    })
+    model_facts = {
+        "message_kind": "text",
+        "scope_kind": "qzone",
+        "user_text": summary,
+        "qzone_gate_kind": kind,
+        "qzone_context": qzone_context,
+    }
+    return json.dumps({"facts": model_facts, "decision_fields": [kind]},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
 def intervention_question(facts):
     """Build one small asynchronous classification question for role changes."""
     question = deepcopy(INTERVENTION_QUESTION["intervention_need"])
@@ -381,7 +456,13 @@ def render_model_state(state: str) -> str:
         parts = facts.get("input_parts")
         if isinstance(parts, list) and parts:
             model["input_parts"] = [str(item)[:600] for item in parts[-8:] if str(item).strip()]
-    return json.dumps({"facts": model, "decision_fields": document.get("decision_fields", [])},
+    fields_list = document.get("decision_fields", [])
+    if len(fields_list) == 1 and fields_list[0] in QZONE_GATE_QUESTIONS:
+        if facts.get("qzone_gate_kind"):
+            model["qzone_gate_kind"] = str(facts["qzone_gate_kind"])[:40]
+        if isinstance(facts.get("qzone_context"), dict):
+            model["qzone_context"] = _clean(facts["qzone_context"])
+    return json.dumps({"facts": model, "decision_fields": fields_list},
                       ensure_ascii=False, separators=(",", ":"))
 
 

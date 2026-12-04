@@ -72,6 +72,8 @@ FIELD_METADATA = {
         ),
     },
 }
+GATE_ENGINES = ("auto_jev", "llm", "rules_only")
+GATE_ENGINE_SET = frozenset(GATE_ENGINES)
 
 DEFAULTS = {
     # Master switch: off means no Zone call at all, and no model spend on one.
@@ -88,6 +90,10 @@ DEFAULTS = {
     "max_actions_per_tick": 1,
     # How many of the role's own posts a comment reply may scan.
     "comment_recent_posts": 5,
+    # Hybrid gate engine for life-publish screening & ambiguous comment triage:
+    # auto_jev (prefer Laya JEV ~30ms, silent fallback to Tier-1 rules),
+    # llm (reuse routed lightweight LLM), or rules_only (0ms local rules only).
+    "qzone_gate_engine": "auto_jev",
     # One switch governs the total, per-topic and life-publish daily ceilings.
     "daily_limits_enabled": True,
     # Daily ceiling for self-published posts when daily limits are enabled.
@@ -146,7 +152,7 @@ BOOLEAN_FIELDS = ("enabled", "like_enabled", "comment_enabled", "publish_enabled
 INTEGER_FIELDS = tuple(LIMITS)
 PROBABILITY_FIELDS = ("life_publish_probability",) + tuple(
     f"{item.topic.value}_min_confidence" for item in TOPIC_SPECS)
-TEXT_FIELDS = ("topic_prompt_guidance", "life_publish_active_hours", "life_publish_style_prompt",
+TEXT_FIELDS = ("qzone_gate_engine", "topic_prompt_guidance", "life_publish_active_hours", "life_publish_style_prompt",
                "life_publish_style_preset", "life_publish_length_rhythm", "owner_uin") + tuple(
     f"{item.topic.value}_scenes" for item in TOPIC_SPECS)
 _ACTIVE_HOURS_PATTERN = re.compile(r"([0-9]{1,2})(?::([0-5][0-9]))?\s*-\s*([0-9]{1,2})(?::([0-5][0-9]))?")
@@ -179,6 +185,12 @@ def validate(values):
         value = values[name]
         if (isinstance(value, bool) or type(value) not in (int, float) or not 0 <= value <= 1):
             raise ConfigurationError("qzone_configuration_invalid", f"{name} must be a confidence from 0 to 1")
+    gate_engine = values["qzone_gate_engine"]
+    if type(gate_engine) is not str or gate_engine not in GATE_ENGINE_SET:
+        raise ConfigurationError(
+            "qzone_configuration_invalid",
+            "qzone_gate_engine must be one of auto_jev, llm, rules_only",
+        )
     if type(values["topic_prompt_guidance"]) is not str or len(values["topic_prompt_guidance"]) > 4000:
         raise ConfigurationError("qzone_configuration_invalid", "topic_prompt_guidance is too long")
     parse_life_publish_active_hours(values["life_publish_active_hours"])
@@ -230,7 +242,7 @@ def configuration_fields():
             options["maximum_chars"] = 4000
         elif name == "life_publish_style_prompt":
             options["maximum_chars"] = LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS
-        elif name in ("life_publish_style_preset", "life_publish_length_rhythm"):
+        elif name in ("life_publish_style_preset", "life_publish_length_rhythm", "qzone_gate_engine"):
             options["maximum_chars"] = 32
         elif name == "life_publish_active_hours":
             options["maximum_chars"] = 16
@@ -286,7 +298,7 @@ class QzoneSettings:
         return validate({key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()})
 
 
-__all__ = ["BOOLEAN_FIELDS", "DEFAULTS", "FIELD_METADATA", "GROUP", "INTEGER_FIELDS",
+__all__ = ["BOOLEAN_FIELDS", "DEFAULTS", "FIELD_METADATA", "GATE_ENGINES", "GATE_ENGINE_SET", "GROUP", "INTEGER_FIELDS",
            "LIFE_PUBLISH_LENGTH_RHYTHMS", "LIFE_PUBLISH_STYLE_PRESETS",
            "LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS", "LIMITS", "OWNER",
            "QzoneConfigurationOwner", "QzoneSettings", "configuration_fields", "target_for", "validate"]

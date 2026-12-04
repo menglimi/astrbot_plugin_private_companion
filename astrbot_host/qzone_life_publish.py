@@ -29,7 +29,12 @@ from companion_v2.execution.models import TaskError, stamp
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeRef
 from companion_v2.qzone import life_publish
 from companion_v2.qzone.capability import PUBLISH_CONVERSATION_CHANGED
-from companion_v2.qzone.policy import local_day
+from companion_v2.qzone.hybrid_gate import (
+    QzoneHybridGate,
+    normalize_gate_engine,
+    resolve_routed_light_provider,
+)
+from companion_v2.qzone.policy import life_publish_pause_reason, local_day, note_material_fingerprint
 from companion_v2.qzone.service import owner_key
 
 logger = logging.getLogger(__name__)
@@ -39,6 +44,7 @@ DRAFT_TIMEOUT_SECONDS = 120
 _QUIET_REASONS = frozenset({
     "host_not_running", "qzone_unavailable", "life_publish_disabled",
     "publish_disabled", "qzone_disabled", "interval", "probability_miss", "out_of_window", "role_sleeping",
+    "no_new_material", "not_post_worthy",
 })
 _UNKNOWN_DELIVERY_CODES = frozenset({
     "qzone_delivery_unknown", "qzone_operation_unresolved",
@@ -58,6 +64,8 @@ _REASON_PRIORITY = {
     "daily_limit": 4,
     "qzone_topic_daily_limit": 4,
     "retry_wait": 4,
+    "no_new_material": 5,
+    "not_post_worthy": 5,
     "probability_miss": 5,
     "interval": 5,
     "qzone_topic_cooldown": 5,
@@ -72,10 +80,12 @@ _REASON_PRIORITY = {
 
 
 class QzoneLifePublisher:
-    def __init__(self, controller, *, interval_seconds=CHECK_SECONDS, draw=random.random):
+    def __init__(self, controller, *, interval_seconds=CHECK_SECONDS, draw=random.random, gate=None):
         self.controller = controller
         self.interval_seconds = max(60, int(interval_seconds))
         self.draw = draw
+        self._injected_gate = gate
+        self._skipped_worthy_fingerprints: dict[str, tuple[str, str]] = {}
         self._task = None
         self._closed = False
 
@@ -167,6 +177,32 @@ class QzoneLifePublisher:
             return {"reason": blocked}
         if not life_publish.should_attempt(settings, self.draw()):
             return {"reason": "probability_miss"}
+        # Tier-1 0ms Material-Delta Gate: inspect recent diary/activity/schedule
+        # materials BEFORE recording ATTEMPT_KEY or spending any LLM / T2I budget.
+        diaries, activities, schedules = await asyncio.to_thread(
+            self._collect_materials, session, context, at,
+        )
+        material_fp = life_publish.material_fingerprint(
+            diaries=diaries, activities=activities, schedules=schedules,
+        )
+        if not life_publish.has_material_delta(material_fp, state.last_material_fingerprint):
+            return {"reason": "no_new_material"}
+        gate = self._gate(session, application)
+        gate_engine = normalize_gate_engine(settings)
+        if material_fp and self._skipped_worthy_fingerprints.get(owner) == (gate_engine, material_fp):
+            return {"reason": "not_post_worthy"}
+        # Tier-2 optional pre-draft post_worthy gate (auto_jev / llm / rules_only).
+        worthy = await gate.check_post_worthy(
+            context, settings,
+            diaries=diaries, activities=activities, schedules=schedules,
+            recent_publish_texts=state.recent_publish_texts, at=at,
+        )
+        if worthy.choice == "skip":
+            if material_fp:
+                self._skipped_worthy_fingerprints[owner] = (gate_engine, material_fp)
+            return {"reason": "not_post_worthy", "gate_tier": worthy.tier}
+        if self._closed or getattr(application, "state", "") != "running":
+            return {"reason": "host_not_running"}
         # Record the attempt before the model call and clear any expired short
         # retry marker so a crash or deterministic block respects the normal
         # interval instead of looping on a stale retry timestamp.
@@ -174,11 +210,14 @@ class QzoneLifePublisher:
         attempt_actions.pop(life_publish.RETRY_KEY, None)
         attempt = replace(state, last_action_at=attempt_actions)
         service.store.write(owner, attempt, at=at)
+        profile = await asyncio.to_thread(self._profile, session, context)
         try:
             plan = await self._draft_plan(
                 session, application, context, settings, at,
                 recent_publish_texts=state.recent_publish_texts,
                 timezone_name=role_timezone,
+                diaries=diaries, activities=activities, schedules=schedules,
+                profile=profile,
             )
         except Exception as error:  # noqa: BLE001 - no draft means no public post
             logger.warning("[CompanionV2] 生活说说草稿生成失败 error_type=%s", type(error).__name__)
@@ -188,8 +227,9 @@ class QzoneLifePublisher:
             self._schedule_retry(service, context, attempt, at, settings)
             return {"reason": "draft_unavailable"}
         # Re-verify the exact drafted context is still active and authorized
-        # right before resolving/generating images or publishing so mid-draft
-        # revocations or persona switches never act with stale consent.
+        # right before post-draft screening, image resolution, or publishing so
+        # mid-draft revocations or persona switches never spend extra model
+        # calls or act with stale consent.
         if self._closed or getattr(application, "state", "") != "running":
             return {"reason": "host_not_running"}
         if not self._is_context_active(context, self._target_contexts(session, at)):
@@ -197,6 +237,33 @@ class QzoneLifePublisher:
         authorization_reason = self._publish_authorization_reason(service, context)
         if authorization_reason:
             return {"reason": authorization_reason}
+        # Tier-2 optional post-draft natural_moment vs ai_diary_essay screen
+        # (at most 1 concise trim if essay-like).
+        if plan.text and settings.get("life_publish_style_preset", "natural_feed") == "natural_feed":
+            cadence = life_publish.cadence_profile(state.recent_publish_texts, now=at)
+            draft_provider = self._draft_provider(self.controller, session)
+            draft_screen = await gate.screen_draft(
+                context, settings,
+                text=plan.text, recent_publish_texts=state.recent_publish_texts,
+                cadence=cadence, at=at, fallback_provider=draft_provider,
+            )
+            if draft_screen.choice == "ai_diary_essay":
+                trimmed = await gate.trim_essay_draft(
+                    context, settings,
+                    text=plan.text, profile=profile,
+                    style=settings.get("life_publish_style_prompt", ""),
+                    cadence=cadence, at=at, fallback_provider=draft_provider,
+                )
+                if trimmed and trimmed != plan.text:
+                    plan = replace(plan, text=trimmed)
+            if draft_screen.tier != "rules":
+                if self._closed or getattr(application, "state", "") != "running":
+                    return {"reason": "host_not_running"}
+                if not self._is_context_active(context, self._target_contexts(session, at)):
+                    return {"reason": "qzone_unavailable"}
+                authorization_reason = self._publish_authorization_reason(service, context)
+                if authorization_reason:
+                    return {"reason": authorization_reason}
         image_at = self.controller.now()
         tz_now = await asyncio.to_thread(self._role_timezone, session, application, service, context)
         try:
@@ -249,6 +316,15 @@ class QzoneLifePublisher:
             return {"reason": "publish_failed", "code": code}
         if result.get("status") == "skipped":
             return {"reason": result["reason"]}
+        if material_fp:
+            try:
+                latest_state = service.state(context)
+                service.store.write(
+                    owner, note_material_fingerprint(latest_state, material_fp), at=at,
+                )
+            except Exception:  # noqa: BLE001 - post already succeeded; never fail delivery receipt
+                pass
+            self._skipped_worthy_fingerprints.pop(owner, None)
         logger.info("[CompanionV2] 生活说说已发布 status=%s image_count=%s", result.get("status"), len(images))
         reply = {"reason": "published", "status": result.get("status"),
                  "operation_id": result.get("operation_id")}
@@ -429,6 +505,37 @@ class QzoneLifePublisher:
 
     # ---- drafting & images ---------------------------------------------
 
+    def _gate(self, session, application):
+        if self._injected_gate is not None:
+            return self._injected_gate
+        laya_resolver = getattr(application, "laya_decision_resolver", None)
+        return QzoneHybridGate(
+            laya_resolver=laya_resolver,
+            llm_provider_resolver=lambda ctx, *, at=None, fallback_provider=None: resolve_routed_light_provider(
+                self.controller, session, application, ctx, at=at, fallback_provider=fallback_provider,
+            ),
+        )
+
+    @classmethod
+    def _draft_provider(cls, controller, session):
+        provider_id = cls._provider_id(controller, session)
+        if not provider_id:
+            return None
+        getter = getattr(getattr(controller, "context", None), "get_provider_by_id", None)
+        if not callable(getter):
+            return None
+        provider = getter(provider_id)
+        return provider if (provider is not None and callable(getattr(provider, "text_chat", None))) else None
+
+    @classmethod
+    def _collect_materials(cls, session, context, at):
+        from companion_v2.role_work.journal.models import JournalKind
+
+        diaries = cls._recent_diaries(session, context, at, JournalKind)
+        activities = cls._recent_activities(session, context, at)
+        schedules = cls._recent_schedules(session, context, at)
+        return diaries, activities, schedules
+
     async def _draft(self, session, context, settings, at, *, recent_publish_texts=()):
         plan = await self._draft_plan(
             session, session.application, context, settings, at,
@@ -437,7 +544,8 @@ class QzoneLifePublisher:
         return plan.text
 
     async def _draft_plan(self, session, application, context, settings, at, *,
-                          recent_publish_texts=(), timezone_name=None):
+                          recent_publish_texts=(), timezone_name=None,
+                          diaries=None, activities=None, schedules=None, profile=None):
         from companion_v2.role_work.journal.models import JournalKind
 
         controller = self.controller
@@ -446,17 +554,17 @@ class QzoneLifePublisher:
         if provider is None or not callable(getattr(provider, "text_chat", None)):
             raise RuntimeError("text provider unavailable")
         def _load_draft_materials():
-            profile = self._profile(session, context)
-            diaries = self._recent_diaries(session, context, at, JournalKind)
-            activities = self._recent_activities(session, context, at)
-            schedules = self._recent_schedules(session, context, at)
-            album_candidates = self._album_candidates(session, context, at)
+            draft_profile = self._profile(session, context) if profile is None else profile
+            draft_diaries = self._recent_diaries(session, context, at, JournalKind) if diaries is None else diaries
+            draft_activities = self._recent_activities(session, context, at) if activities is None else activities
+            draft_schedules = self._recent_schedules(session, context, at) if schedules is None else schedules
+            candidates = self._album_candidates(session, context, at)
             life_images = getattr(application, "qzone_life_images", None)
             can_generate = bool(life_images is not None and life_images.available(context, at))
-            return profile, diaries, activities, schedules, album_candidates, can_generate
+            return draft_profile, draft_diaries, draft_activities, draft_schedules, candidates, can_generate
 
         profile, diaries, activities, schedules, album_candidates, can_generate = await asyncio.to_thread(
-            _load_draft_materials
+            _load_draft_materials,
         )
         can_attach_image = bool(can_generate or album_candidates)
         allow_photo_only = bool(settings.get("life_publish_allow_photo_only", False))
