@@ -810,8 +810,10 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(preferences.scores(context), {first["id"]: -1})
 
         async def same_candidates(*_args, **_kwargs):
-            return {"items": [{"id": first["id"], "score": 0.9},
-                              {"id": second["id"], "score": 0.85}], "mode": "test"}
+            return {"items": [
+                {"id": first["id"], "revision": first["revision"], "score": 0.9},
+                {"id": second["id"], "revision": second["revision"], "score": 0.85},
+            ], "mode": "test"}
 
         self.semantic.search.search = same_candidates
         self.assertEqual((await self.semantic.reactions.search(context, batch, "ranked", "安慰"))
