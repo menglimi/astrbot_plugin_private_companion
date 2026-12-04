@@ -66,6 +66,32 @@ class JudgeVerdict:
                 "task_id": self.task_id or None, "category": self.category}
 
 
+JUDGE_DIALOGUE_TURN_LIMIT = 6
+JUDGE_DIALOGUE_MAX_CHARS = 1800
+JUDGE_HISTORY_ITEM_LIMIT = 3
+
+
+def _slim_judge_dialogue(dialogue):
+    """Bound judge dialogue input to the most recent turns so judge stays lean without losing context."""
+    if not isinstance(dialogue, (list, tuple)) or not dialogue:
+        return ()
+    tail = list(dialogue)[-JUDGE_DIALOGUE_TURN_LIMIT:]
+    kept = []
+    remaining = JUDGE_DIALOGUE_MAX_CHARS
+    for item in reversed(tail):
+        if isinstance(item, dict):
+            text = str(item.get("text") or "")
+            if remaining <= 0:
+                break
+            if len(text) > remaining:
+                item = {**item, "text": text[:remaining].rstrip() + "…"}
+            remaining -= len(str(item.get("text") or ""))
+            kept.append(item)
+        else:
+            kept.append(item)
+    return tuple(reversed(kept))
+
+
 def judge_request(job, *, prompt_overrides=None):
     """Review the finished body against the verified conversation."""
     overrides = prompt_overrides or {}
@@ -95,7 +121,10 @@ def judge_request(job, *, prompt_overrides=None):
     dedup_instruction = job.get("dedup_instruction", "")
     materials = [PromptMaterial(GROUP, DRAFT_PURPOSE, json.dumps(draft, ensure_ascii=False))]
     materials.extend(evidence_materials(job.get("records", ())))
-    materials.extend(history_materials(job.get("history", ()), dialogue=job.get("dialogue", ()),
+    raw_history = job.get("history", ())
+    slim_history = tuple(raw_history)[-JUDGE_HISTORY_ITEM_LIMIT:] if isinstance(raw_history, (list, tuple)) else raw_history
+    slim_dialogue = _slim_judge_dialogue(job.get("dialogue", ()))
+    materials.extend(history_materials(slim_history, dialogue=slim_dialogue,
                                        last_reply=job.get("last_reply"), dedup_active=bool(dedup_instruction),
                                        sent_cutoff=job.get("dedup_cutoff"), reply_for_dedup=bool(dedup_instruction)))
     if expression_rules:

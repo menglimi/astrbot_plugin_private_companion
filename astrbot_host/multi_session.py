@@ -1532,32 +1532,44 @@ class MultiHostSession:
                 native_contact_parts = ()
                 context_materials, preparation_steps = (), ()
                 try:
-                    from .core_reply_context import build_core_reply_prompt
+                    from .core_reply_context import build_core_reply_prompt_async
                     if not group_admission or group_admission.get("reason") != "repeat":
                         build_started_at = self.now()
-                        keyword_entries = ()
-                        registry = getattr(self.application, "keyword_materials", None)
-                        if registry is not None:
+                        from .external_memory import prepare_external_memory
+                        from .knowledge_sources import prepare_official_knowledge_hits
+
+                        async def _load_keywords():
+                            registry = getattr(self.application, "keyword_materials", None)
+                            if registry is None:
+                                return ()
                             try:
-                                keyword_entries = await registry.prepare(
+                                return await registry.prepare(
                                     context, getattr(captured, "text", "") or "", at=self.now())
                             except Exception as error:
                                 logger.warning("[CompanionV2] 关键词材料未注入 error_type=%s",
                                                type(error).__name__)
-                        health_material = await self._huawei_health_material(context, self.now())
-                        from .external_memory import prepare_external_memory
-                        external_memory = await prepare_external_memory(
-                            self.bridge.context, self.application, context, captured)
-                        from .knowledge_sources import prepare_official_knowledge_hits
-                        official_knowledge_hits = await prepare_official_knowledge_hits(
-                            self.application, context, getattr(captured, "text", "") or "")
+                                return ()
+
+                        (
+                            keyword_entries,
+                            health_material,
+                            external_memory,
+                            official_knowledge_hits,
+                            private_group_context,
+                        ) = await asyncio.gather(
+                            _load_keywords(),
+                            self._huawei_health_material(context, self.now()),
+                            prepare_external_memory(self.bridge.context, self.application, context, captured),
+                            prepare_official_knowledge_hits(
+                                self.application, context, getattr(captured, "text", "") or ""),
+                            self._private_group_context(context, captured),
+                        )
                         prompt_at = self.now()
-                        private_group_context = await self._private_group_context(context, captured)
                         # 组装提示词要遍历来源依赖并逐节点读库；放在事件循环上会
                         # 让整条消息（以及同进程的群聊）一起卡住十几秒。
                         # 这一步是纯读：放到工作线程，锁仍是同一把，顺序不变。
-                        prompt = await asyncio.to_thread(
-                            build_core_reply_prompt, self.application, context, captured, at=prompt_at,
+                        prompt = await build_core_reply_prompt_async(
+                            self.application, context, captured, at=prompt_at,
                             keyword_materials=keyword_entries,
                             health_material=health_material,
                             external_memory=external_memory,
