@@ -667,6 +667,10 @@ class MultiHostSession:
             wake_port=self._wake_snapshot,
             presence_port=MultiPresence(self))
         self.application = self.host.application
+        from .external_memory import background_external_memory_reader
+        self.application.proactive.attach_external_memory(
+            background_external_memory_reader(native_context, self.application)
+        )
         from .account_recovery import AccountExecutionGuard
         connection_guard = AccountExecutionGuard(self.bridge.connections, self.runtime)
         self.application.tasks.bind_execution_guard(connection_guard)
@@ -1472,6 +1476,10 @@ class MultiHostSession:
                             segmentation_settings["private_interrupt_mode"] = raw_interrupt_mode
                         else:
                             segmentation_settings["private_interrupt_mode"] = "text_only"
+                        from companion_v2.conversation.multimodal_gate import normalize_gate_engine
+                        multimodal_gate_engine = normalize_gate_engine(
+                            snapshot.values.get(GROUP + ".multimodal_gate_engine", "auto_jev")
+                        )
                         if context.scope.kind is ScopeKind.PRIVATE:
                             try:
                                 from companion_v2.role_work.state import humanized
@@ -1637,8 +1645,19 @@ class MultiHostSession:
                 singsing_enabled = False
                 configured_singsing_enabled = False
                 voice_primary_mention = False
+                voice_explicit_request = False
+                voice_random_flip = False
+                voice_multimodal_gate = None
+                try:
+                    multimodal_gate_engine
+                except NameError:
+                    multimodal_gate_engine = "auto_jev"
                 is_group_repeat = group_admission and group_admission.get("reason") == "repeat"
                 if not is_group_repeat:
+                    from companion_v2.conversation.multimodal_gate import (
+                        evaluate_voice_turn_gate,
+                        is_explicit_voice_request,
+                    )
                     from companion_v2.conversation.voice_reply import eligible, voice_policy_for_turn
                     if voice_settings_available:
                         configured_voice_policy = captured_voice_policy
@@ -1663,10 +1682,16 @@ class MultiHostSession:
                     if admin_override is not None:
                         configured_voice_policy = configured_voice_policy or admin_override
                         voice_policy = admin_override
+                        voice_explicit_request = True
                     elif configured_voice_policy is not None:
                         candidate = voice_policy_for_turn(configured_voice_policy, captured.text)
                         primary_mention = self._core_user_mention_matches(
                             event, context, candidate, captured.text, captured.at)
+                        voice_explicit_request = is_explicit_voice_request(
+                            captured.text, policy=candidate, primary_mention=primary_mention)
+                        voice_random_flip = (
+                            candidate.chance(channel) < 1.0 and not voice_explicit_request
+                        )
                         allow_singing = (getattr(self.settings.common, "voice_singsing_enabled", False)
                                          and candidate.uses_model_tags and candidate.direction_mode != "off")
                         voice_eligible = eligible(candidate, input_text=captured.text, kind=channel,
@@ -1682,16 +1707,30 @@ class MultiHostSession:
                                     self.bridge.context, event.unified_msg_origin,
                                     candidate.provider_for_language(channel), config_umo=singsing_config_origin(event))
                         if voice_eligible or singsing_enabled:
-                            if primary_mention:
-                                voice_primary_mention = True
-                                mention_prompt = "主要用户的已认证账号在本轮原生消息中被提及，且正文命中定向语音词。"
-                                extra_prompt = "\n".join(part for part in (
-                                    candidate.extra_prompt.strip(), mention_prompt,
-                                    candidate.primary_mention_prompt.strip()) if part)
-                                candidate = replace(candidate, trigger_mode="adaptive", cooldown_seconds=0,
-                                    private_cooldown_seconds=-1, group_cooldown_seconds=-1,
-                                                    extra_prompt=extra_prompt)
-                            voice_policy = candidate
+                            gate = evaluate_voice_turn_gate(
+                                user_text=captured.text,
+                                policy=candidate,
+                                primary_mention=primary_mention,
+                                engine=multimodal_gate_engine,
+                                random_flip=voice_random_flip,
+                            )
+                            voice_multimodal_gate = gate.to_dict()
+                            if gate.allow or singsing_enabled:
+                                if primary_mention:
+                                    voice_primary_mention = True
+                                    mention_prompt = "主要用户的已认证账号在本轮原生消息中被提及，且正文命中定向语音词。"
+                                    extra_prompt = "\n".join(part for part in (
+                                        candidate.extra_prompt.strip(), mention_prompt,
+                                        candidate.primary_mention_prompt.strip()) if part)
+                                    candidate = replace(candidate, trigger_mode="adaptive", cooldown_seconds=0,
+                                        private_cooldown_seconds=-1, group_cooldown_seconds=-1,
+                                                        extra_prompt=extra_prompt)
+                                voice_policy = candidate
+                            else:
+                                logger.info(
+                                    "[CompanionV2][media] stage=gate media=voice state=suppressed reason=%s tier=%s",
+                                    gate.reason, gate.tier,
+                                )
                 from .fish_audio import provider_direction
                 voice_direction = await provider_direction(self.bridge.context, voice_policy, event.unified_msg_origin, channel)
                 if configured_voice_policy is None:
@@ -1770,6 +1809,10 @@ class MultiHostSession:
                     "configured_voice_singsing_enabled": configured_singsing_enabled,
                     "configured_voice_provider_instruction": configured_voice_direction,
                     "voice_primary_mention": voice_primary_mention,
+                    "voice_explicit_request": voice_explicit_request,
+                    "voice_random_flip": voice_random_flip,
+                    "voice_multimodal_gate": voice_multimodal_gate,
+                    "multimodal_gate_engine": multimodal_gate_engine,
                     "voice_provider_instruction": voice_direction,
                     "reaction_reply_enabled": reaction_reply_enabled,
                 })

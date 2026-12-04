@@ -20,6 +20,7 @@ from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 from companion_v2.model_gateway.models import PromptSection
 
 from .configuration import GROUP, PURPOSES
+from .cadence import CADENCE_INSTRUCTION
 from . import rhythm
 from .calendar_events import SOURCE_OWNER as CALENDAR_SOURCE_OWNER
 from .events import SOURCE_OWNER
@@ -31,6 +32,7 @@ from .weather_change_events import SOURCE_OWNER as WEATHER_CHANGE_SOURCE_OWNER
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
 from .balance_events import SOURCE_OWNER as BALANCE_SOURCE_OWNER
 from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER
+from .reminder_events import SOURCE_OWNER as REMINDER_SOURCE_OWNER
 from .prompt_templates import (EXPRESSION_INSTRUCTION, LENGTH_INSTRUCTION, NEWS_LENGTH_INSTRUCTION,
                                NEWS_SHARING_INSTRUCTION, effective_template)
 
@@ -169,7 +171,8 @@ def evidence_materials(records):
         payload = record.payload
         if record.reference.owner in (SOURCE_OWNER, GROWTH_SOURCE_OWNER, JOURNAL_SOURCE_OWNER, CALENDAR_SOURCE_OWNER,
                                       REMINISCENCE_SOURCE_OWNER, WEATHER_SOURCE_OWNER, WEATHER_CHANGE_SOURCE_OWNER,
-                                      OFFICIAL_ALERT_SOURCE_OWNER, BALANCE_SOURCE_OWNER, NEWS_SOURCE_OWNER):
+                                      OFFICIAL_ALERT_SOURCE_OWNER, BALANCE_SOURCE_OWNER, NEWS_SOURCE_OWNER,
+                                      REMINDER_SOURCE_OWNER):
             body = json.loads(payload)
             body.pop("_receipt")
             payload = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -223,7 +226,7 @@ PURPOSE_INSTRUCTIONS = {
     "说出想法时保持提议的语气，执行按实际意愿和能力推进。",
     "reminder": "仅提醒证据确认仍有效且由人接受的约定，围绕原时间和事项简短表达；不说成已经发生，也不假定对方已收到、记得或必须赴约。",
     "environment": "先辨明本次材料属于天气观测、天气变化、官方预警还是服务余额，再按其专属来源边界表达；不推断对方所在地、个人责任或未提供的风险，也不扩大建议范围。",
-    "meal": "饭点只是角色自己的生活节奏背景，不是给用户的三餐打卡，也不要求每顿都开口。优先分享角色自己的用餐念头、刚忙完的一点日常或接回原对话里仍有意义的话题；食物不是必选话题。想分享吃饭时，可以直接说具体的食物细节、手边可用的图片/表情，或偶尔让对方猜；“我正在吃饭”也不是不能说，只是后面最好有具体内容或情绪。猜谜不必每顿都用，也不要每次都问。不默认问对方吃没吃、不提醒按时吃饭、不作健康建议，也不把饭点说成对方已经用餐的事实。用户已答过同一餐次时不要再换说法确认；没有新内容、刚联系过或显得打扰时 skip。",
+    "meal": "饭点只是角色自己的生活节奏背景，不是给用户的三餐打卡，也不要求每顿都开口。优先分享角色自己的用餐念头、手头暂告一段落的日常或接回原对话里仍有意义的话题；食物不是必选话题。想分享吃饭时，可以直接说具体的食物细节、手边可用的图片/表情，或偶尔让对方猜；“我正在吃饭”也不是不能说，只是后面最好有具体内容或情绪。猜谜不必每顿都用，也不要每次都问。不默认问对方吃没吃、不提醒按时吃饭、不作健康建议，也不把饭点说成对方已经用餐的事实。用户已答过同一餐次时不要再换说法确认；没有新内容、刚联系过或显得打扰时 skip。",
     "screen": "只提及授权分析明确支持、与当前切口直接相关的一点观察；不暴露无关应用、窗口、文字或隐私细节，不推断用户意图、身份、情绪或正在执行的任务。",
 }
 
@@ -250,9 +253,9 @@ ORIGIN_INSTRUCTIONS = {
     "outfit_event": "分享角色当天已经生成的穿搭图，正文自然说出一点搭配想法。行程素材只表示计划，画面是角色创作；不补写未发生的出行或体验。",
     "relationship_event": "这是主动表达方向，不代表用户说过特定关键词或当前有同等意愿。关系修复须有可核验分歧，否则改为自然表达或 skip。",
     "activity_event": "只分享回执明确确认的角色活动、阅读或作品片段与时间范围；计划、准备和设想不是完成回执，缺少结果不补过程或感受。",
-    "growth_event": "只分享已确认记录的角色技能练习手感、阶段进展或刚达成的长期目标；保持日常聊天的真实摸索感或小确幸，不编造考级、分数或未记录的成果。",
+    "growth_event": "只分享已确认记录的角色技能练习手感、阶段进展或已达成的长期目标；保持日常聊天的真实摸索感或小确幸，不编造考级、分数或未记录的成果。",
     "journal_event": "日记或梦只取适合分享的一点，保留主观书写语境；梦非现实、预兆或用户经历，不暴露整篇或补写缺失细节。",
-    "calendar_event": "先区分是即将开始的约定提醒、约定时间刚过的余温回访，还是角色自身日程刚走完预定时间段；均沿用原时间与事项，不把时间开始或结束说成线下已见面或已拿到完成回执，描述有歧义时 skip。",
+    "calendar_event": "先区分是即将开始的约定提醒、约定时间已过的余温回访，还是角色自身日程已走完预定时间段；均沿用原时间与事项，不把时间开始或结束说成线下已见面或已拿到完成回执，描述有歧义时 skip。",
     "reminiscence_event": "这是角色对过往已确认关系理解或情绪片段的偶然回想；带着熟稔余温顺口提起或轻轻挂念，不把过去那次情绪当成对方此刻正在经历的现状，也不背诵记录原文。",
     "date_event": "日期本身不证明对方生日，也不证明日期属于对方、双方有约定或正在庆祝；关系和称谓未明确时不祝生日或赋予个人意义。",
     "meal_event": "饭点只表示角色自己的时间背景，不证明对方时区、是否吃过或正在用餐，也不是必须询问饮食的理由；优先说角色自己的具体日常或接回原话题，没有自然内容就 skip。",
@@ -262,6 +265,7 @@ ORIGIN_INSTRUCTIONS = {
     "news_event": "新闻按来源标题、摘要与发布时间分享，不表示亲历、读完全文或独立核实。正文只聊内容和感受，出处与链接留给追问。",
     "screen_event": "屏幕内容仅以本次授权分析明确支持的观察为准，只提一项相关细节；不暴露无关隐私或断言用户意图、身份和行为。",
     "reality_location_event": "手机陪伴终端上报的当前地点标签只代表经授权共享的地点线索，不是用户行为、心情、行程意图或安全状态的证明；只在自然适合关心时轻声提起，不追问行踪、不表现出监控感，没有自然话头就 skip。",
+    "reminder_voice_event": "这是用户明确设定的私聊提醒（reminder_due）或未回复后的温和追催（reminder_followup）。围绕来源中的原提醒事项（reason）与到期时间（due_at），结合近期聊天语境用角色自然口吻开口，不照搬机械通知模板、不暴露内部字段。reminder_due 应主动发出提醒（优先 decision=send，不无故 skip）；reminder_followup 时参考已发送背景中此前发过的提醒与 followup_index / max_followups（是否为最后一次追催），温和自然地换一种说法轻轻提一句，不逐字重复上一句、不指责施压、不假设对方已读或故意不回；若近期对话里对方已明确回应或办妥，选择 skip。",
 }
 SOURCE_ORIGINS = {
     SOURCE_OWNER: "activity_event",
@@ -273,6 +277,7 @@ SOURCE_ORIGINS = {
     WEATHER_CHANGE_SOURCE_OWNER: "weather_change_event",
     BALANCE_SOURCE_OWNER: "balance_event",
     NEWS_SOURCE_OWNER: "news_event",
+    REMINDER_SOURCE_OWNER: "reminder_voice_event",
     "reality.location": "reality_location_event",
 }
 DEDUP_INSTRUCTION = (
@@ -305,7 +310,7 @@ def dedup_guidance(preferences, purpose, origin):
             f"较长话题最低重叠比例 {values['dedup_min_overlap_ratio']:.2f}。", cutoff)
 REACTION_INSTRUCTION = (
     "发送正文前主动检查图库表情能否让这次表达更生动，不需要等用户明确要求图片。"
-    "图库表情适合补充语气或情绪。生活分享也可以选表情，例如看到小发现时的惊喜，让画面带出当时的感受。"
+    "生活切片（吃饭、路上小发现、新完成的作品）如果图片能替你说出“你看这个”，可以给出 reaction_intent，让画面承担一部分分享；没有合适图时直接说文字也很好，不必为了配图硬找。"
     "轻松问候、撒娇、调侃、惊讶、开心或安慰等情绪明确的日常互动，如果配图能补足态度且不会抢正文，通常给出 reaction_intent。"
     "写清想表达的情绪或动作、对象和不适合的语境，供程序检索相符的原图；不要猜具体图片或声称已选中、已发送。"
     "例如：{\"decision\":\"send\",\"text\":\"你居然还记得这件事呀。\","
@@ -431,7 +436,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
                 reactions_available=False, generated_images_available=False,
                 voice_available=False, poke_available=False, memory=(), expression=(), dialogue=(),
                 rhythm_snapshot=None, role_state=None, recent_life=None, invitation_schedule=None, annual_calendars=(),
-                prompt_overrides=None):
+                cadence=None, prompt_overrides=None):
     """One proactive prompt; memory is optional material, never a requirement.
 
     The proactive path had no memory entry point at all, so a stored fact (for
@@ -459,7 +464,10 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         **local_time_fields(preferences.observed_at, preferences.values["quiet_timezone"],
                             annual_calendars),
     }
-    recent_timing = _recent_timing(dialogue, history, last_reply, preferences.observed_at)
+    recent_timing = _recent_timing(
+        dialogue, history, last_reply, preferences.observed_at,
+        timezone_name=preferences.values["quiet_timezone"],
+    )
     if recent_timing:
         contact_intent["recent_timing"] = recent_timing
     if rhythm_snapshot is not None and not administrator_test:
@@ -470,6 +478,8 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         contact_intent["recent_life"] = recent_life
     if invitation_schedule is not None and not administrator_test:
         contact_intent["invitation_schedule"] = invitation_schedule
+    if cadence is not None and not administrator_test:
+        contact_intent["cadence"] = cadence
     materials = [PromptMaterial(GROUP, "contact_intent", json.dumps(contact_intent, ensure_ascii=False))]
     materials.extend(evidence_materials(records))
     if job.interaction is not None and not administrator_test:
@@ -593,6 +603,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         EXPRESSION_STYLE_INSTRUCTION if expression_materials else "",
         DIALOGUE_INSTRUCTION if dialogue else "",
         TIMING_ANCHOR_INSTRUCTION if recent_timing else "",
+        CADENCE_INSTRUCTION if cadence is not None and not administrator_test else "",
         diagnostic_instruction.strip(),
     ]
     variable_instruction = "\n".join(part for part in variable_parts if part)
@@ -603,9 +614,10 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
 
 
 TIMING_ANCHOR_INSTRUCTION = (
-    "核对时间间隔时区分 recent_timing 中的真实私聊时间（latest_dialogue_at / minutes_since_latest_dialogue）"
-    "与上次主动联系时间（latest_proactive_at / minutes_since_latest_proactive），"
+    "核对时间间隔时区分 recent_timing 中的真实私聊时间（latest_dialogue_at / latest_dialogue_local_at / minutes_since_latest_dialogue）"
+    "与上次主动联系时间（latest_proactive_at / latest_proactive_local_at / minutes_since_latest_proactive），"
     "不要把刚刚发出的主动气泡误当成刚结束的一轮双向对话；"
+    "历史条目中的 +00:00 时间戳是 UTC 机器时间，核对间隔和本地钟点一律以 recent_timing 中的 minutes_since_* 与 *_local_at 为准，勿把 UTC 钟点误当本地时间；"
     "若真实私聊中的进展比 role_state 更新，以 recent_private_dialogue 中的最新互动为准，不复述已过时的旧状态。"
 )
 
@@ -622,7 +634,7 @@ def _parse_timing_entries(raw):
     return parsed
 
 
-def _recent_timing(dialogue, history, last_reply, now):
+def _recent_timing(dialogue, history, last_reply, now, *, timezone_name=None):
     if now.tzinfo is None or now.utcoffset() is None:
         return None
     dialogue_raw = []
@@ -654,7 +666,7 @@ def _recent_timing(dialogue, history, last_reply, now):
     latest_dialogue = latest(dialogue_parsed)
     latest_user = latest(dialogue_parsed, "user")
     latest_proactive = latest(proactive_parsed)
-    return {
+    timing = {
         "latest_message_role": most_recent[0],
         "latest_message_at": most_recent[1].isoformat(),
         "minutes_since_latest_message": age_minutes(most_recent),
@@ -668,6 +680,28 @@ def _recent_timing(dialogue, history, last_reply, now):
         "latest_proactive_at": latest_proactive[1].isoformat() if latest_proactive else None,
         "minutes_since_latest_proactive": age_minutes(latest_proactive) if latest_proactive else None,
     }
+    if isinstance(timezone_name, str) and timezone_name:
+        try:
+            local_zone = ZoneInfo(timezone_name)
+        except Exception:
+            local_zone = None
+        if local_zone is not None:
+            timing.update({
+                "latest_message_local_at": most_recent[1].astimezone(local_zone).isoformat(),
+                "latest_assistant_message_local_at": (
+                    latest_assistant[1].astimezone(local_zone).isoformat() if latest_assistant else None
+                ),
+                "latest_dialogue_local_at": (
+                    latest_dialogue[1].astimezone(local_zone).isoformat() if latest_dialogue else None
+                ),
+                "latest_user_message_local_at": (
+                    latest_user[1].astimezone(local_zone).isoformat() if latest_user else None
+                ),
+                "latest_proactive_local_at": (
+                    latest_proactive[1].astimezone(local_zone).isoformat() if latest_proactive else None
+                ),
+            })
+    return timing
 
 
 def contact_output(text, *, official_alert=None, require_confidence=False):

@@ -277,7 +277,7 @@
     ["免打扰", "防打扰", "安静时段", "防骚扰", "静默时段", "勿扰", "quiet"],
     ["递话", "转告", "传话", "跨窗口递话", "跨群递话", "relay"],
     ["生图", "画图", "图像生成", "文生图", "出图", "配图", "画画", "comfyui", "sd webui"],
-    ["戳一戳", "拍一拍", "poke"],
+    ["戳一戳", "拍一拍", "回戳", "纯回戳", "poke"],
     ["语音", "朗读", "tts", "发音人", "音色", "配音", "voice"],
     ["日记", "手账", "生活记录", "diary", "journal"],
     ["睡眠", "作息", "入睡", "熬夜", "休息", "sleep", "rest"],
@@ -326,6 +326,12 @@
     ["仅带当前感受", "状态注入模式", "私聊状态注入", "主动状态注入", "feeling_only", "reply_state_injection_mode", "proactive_state_injection_mode"],
     ["普通聊天阶段表达建议", "聊天阶段建议", "周期阶段建议", "仅用角色阶段偏好", "关闭额外阶段建议", "reply_cycle_hint_mode", "phase_preference"],
     ["本轮指导", "本轮指导模式", "自定义本轮指导", "关闭内置表达引导", "round_guidance", "guidance_mode", "guidance_prompt"],
+    ["日常对话防单调节奏引擎", "防单调", "防单调节奏", "节奏守卫", "防追问", "反问句连击", "防刚开头", "客服腔", "长文漂移", "laya jev", "passive_cadence", "passive_cadence_engine", "passive_cadence_enabled"],
+    ["智能触发门控", "多模态门控", "语音门控", "表情包门控", "配图门控", "主动生图门控", "multimodal_gate_engine", "laya jev"],
+    ["自然人格开口提醒", "自然提醒", "主动提醒", "人格提醒", "提醒自然开口", "reminder_persona_voice_enabled"],
+    ["未回复温和追催", "提醒追催", "未回复追催", "温和追催", "reminder_followup_enabled"],
+    ["追催间隔", "提醒追催间隔", "reminder_followup_interval_minutes"],
+    ["最多追催次数", "追催次数", "提醒追催次数", "reminder_followup_max_count"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */

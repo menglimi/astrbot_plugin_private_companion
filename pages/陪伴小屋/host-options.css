@@ -108,6 +108,7 @@
 }
 .host-options-percent input,
 .host-options-number,
+.host-options-select,
 .host-options-replies textarea {
   box-sizing: border-box;
   width: 100%;
@@ -122,6 +123,7 @@
 }
 .host-options-percent input { min-height: 36px; padding: 0 var(--sp-2); }
 .host-options-number { width: 100%; max-width: 180px; min-height: 36px; padding: 0 var(--sp-2); }
+.host-options-select { width: 100%; max-width: 240px; min-height: 36px; padding: 0 var(--sp-2); cursor: pointer; }
 .host-options-inherit {
   display: inline-flex;
   align-items: center;
@@ -221,6 +223,7 @@
 .host-options-empty { display: grid; justify-items: start; gap: var(--sp-2); padding: var(--sp-3) 0; }
 .host-options-percent input:focus-visible,
 .host-options-number:focus-visible,
+.host-options-select:focus-visible,
 .host-options-replies textarea:focus-visible { outline: 2px solid var(--t-focus); outline-offset: 2px; border-color: var(--t-accent); }
 .host-options-panel [hidden] { display: none !important; }
 @media (max-width: 680px) {
@@ -257,5 +260,6 @@
   .host-options-switch > span::after,
   .host-options-percent input,
   .host-options-number,
+  .host-options-select,
   .host-options-replies textarea { transition: none; }
 }

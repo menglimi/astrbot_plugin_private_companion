@@ -2182,6 +2182,8 @@ window.CompanionContactPage = (() => {
     const followupOn = screenOn && value("screen_glance_followup_enabled") === true;
     const voiceOn = value("voice_action_enabled") === true;
     const pokeOn = value("poke_action_enabled") === true;
+    const reminderVoiceOn = value("reminder_persona_voice_enabled") === true;
+    const reminderFollowupOn = reminderVoiceOn && value("reminder_followup_enabled") === true;
     const judgeOn = value("enable_llm_proactive_persona_judge") === true;
     const balanceOn = value("balance_awareness_enabled") === true;
 
@@ -2271,7 +2273,19 @@ window.CompanionContactPage = (() => {
           srcNumber("appointment_lag_minutes", "约定延后量", "分钟", 0, 180, ""),
           srcNumber("appointment_pre_silence_minutes", "约定前静默", "分钟", 0, 240, "约定前先安静一段，避免连着说两遍。", {span:true}),
         ]},
+        {master:srcToggle("reminder_persona_voice_enabled", "自然人格开口提醒（默认关闭）", "开启后，私聊到期提醒会按角色人格自然开口，进入对话上下文与记忆，并由现有语音策略决定文字或语音。", {master:true}),
+          active:reminderVoiceOn, fields:[
+            srcToggle("reminder_followup_enabled", "未回复温和追催（默认关闭）", "提醒发出后若对方尚未回复，按间隔温和追催；对方回复任意消息立即取消。", {span:true}),
+            srcNumber("reminder_followup_interval_minutes", "追催间隔", "分钟", 3, 120, "未收到回复后等待多久发出下一次追催（3–120 分钟）。", {muted:!reminderFollowupOn}),
+            srcNumber("reminder_followup_max_count", "最多追催次数", "次", 1, 5, "单次提醒最多追催几次（1–5 次）；达到上限或对方回复即停止。", {muted:!reminderFollowupOn}),
+          ]},
         {title:"生成方式与历史上下文", active:true, fields:[
+          srcSelect("proactive_expression_style", "主动消息表达风格",
+            [["casual_im","真人随口（推荐）"],["classic_full","经典完整"]],
+            "真人随口允许 5–25 字独立短句、观察碎片与自然陈述收尾，减少铺垫解释和句尾追问；经典完整保留原有较完整展开写法。", {span:true}),
+          srcSelect("proactive_cadence_engine", "主动节奏语义辅助引擎",
+            [["auto_jev","自动优先 Laya JEV（推荐）"],["llm","轻量 LLM 辅助（复用任务路由）"],["rules_only","仅本地规则"]],
+            "在本地防单调规则之上选开场姿态并筛查 AI 模板味。自动模式检测到可用 Laya / JEV 时自动启用，未配置或离线时静默回退本地规则、绝不消耗付费 LLM；轻量 LLM 模式复用「模型与连接 → 任务路由」里的轻量模型。", {span:true}),
           srcSelect("generation_mode", "生成方式", [["single","一次调用"],["two_stage","先规划再写作"]],
             "两阶段先规划，决定发送后再写作；规划模型可在模型路由中单独设置。实际费用见运行统计。", {span:true}),
           srcNumber("generation_history_limit", "近期对话轮数", "轮", 0, 64, "同一轮中的分段消息会合并计数，并受上下文字数预算约束。"),
@@ -2755,6 +2769,8 @@ window.CompanionContactPage = (() => {
     proactive_closing_grace_minutes: "budgets",
     proactive_closing_contacts_threshold: "budgets",
     proactive_share_probability: "budgets",
+    proactive_expression_style: "sources",
+    proactive_cadence_engine: "sources",
     generation_mode: "sources",
   };
   const SECTION_VIEW_MAP = {
@@ -2797,7 +2813,8 @@ window.CompanionContactPage = (() => {
     if (section === "web" || section === "selflink") return "explore";
     if (section === "screen" || section === "action") return "screen";
     if (section === "balance") return "balance";
-    if (["appointment", "context", "judgement", "prompts"].includes(section) || field === "generation_mode") return "context";
+    if (["appointment", "context", "judgement", "prompts"].includes(section)
+        || ["generation_mode", "proactive_expression_style", "proactive_cadence_engine"].includes(field)) return "context";
     return "";
   }
   function expandContactDetails(node) {

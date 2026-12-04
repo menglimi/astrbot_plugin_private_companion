@@ -247,7 +247,8 @@ class AstrBotStagingSession:
                  weather_alert_port=None, balance_port=None, news_port=None, solar_term_port=None, qzone_transport=None, additional_providers=(), fallback_provider_id="", replacement_rules="[]",
                  fallback_on_refusal=False, review_only=False, profile_field_shapes=None,
                  bootstrap_receipt_validated=False, default_provider_resolver=None,
-                 relay_tool_port_factory=None, search_port_factory=None):
+                 relay_tool_port_factory=None, search_port_factory=None,
+                 external_memory_reader=None):
         if runtime.installation_id != profile.target.scope.installation_id:
             raise ValueError("staging storage and target must have the same installation")
         self.runtime, self.profile, self.native_types = runtime, profile, native_types
@@ -383,6 +384,7 @@ class AstrBotStagingSession:
             # 完成后推给它，推送失败不影响已经完成的事（见 capabilities/memory_push.py）。
             memory_owner=memory_owner_provider(context),
             memory_push=memory_push_provider(context),
+            external_memory_reader=external_memory_reader,
             weather_port=weather_port, weather_alert_port=weather_alert_port, balance_port=balance_port,
             solar_term_port=solar_term_port,
             news_port=news_port,

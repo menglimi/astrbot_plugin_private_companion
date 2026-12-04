@@ -12,7 +12,10 @@ from companion_v2.foundation.refs import ScopeKind, ScopeRef
 
 from .segmentation import SegmentationPolicy
 from .segmentation import PART_GAP_MODES
+from .multimodal_gate import MULTIMODAL_GATE_DEFAULTS, MULTIMODAL_GATE_ENGINES
 from .outbound_plan import component_order
+from .passive_cadence import DEFAULTS as PASSIVE_CADENCE_DEFAULTS
+from .passive_cadence import PassiveCadenceSettings
 from .private_closing import DEFAULTS as PRIVATE_CLOSING_DEFAULTS
 from .private_closing import LIMITS as PRIVATE_CLOSING_LIMITS
 from .private_closing import Settings as PrivateClosingSettings
@@ -178,9 +181,10 @@ ROLE_SHARED_FIELDS = (frozenset(asdict(SegmentationPolicy())) | SPACING_FIELDS
     | frozenset(GROUP_SAFETY_DEFAULTS) | frozenset(SILENCE_DEFAULTS) | frozenset(OUTBOUND_DEFAULTS) | frozenset(TEXT_DEFAULTS)
     | frozenset(FORWARD_DEFAULTS) | frozenset(CONTEXT_IMAGE_DEFAULTS)
     | frozenset(IMAGE_NARRATION_DEFAULTS) | frozenset(UNDERSTANDING_DEFAULTS)
-    | frozenset(DIAGNOSTIC_DEFAULTS) | frozenset(T2I_DEFAULTS) | frozenset(PRIVATE_INTERRUPT_DEFAULTS)
+    | frozenset(DIAGNOSTIC_DEFAULTS) | frozenset(T2I_DEFAULTS)
+    | frozenset(PRIVATE_INTERRUPT_DEFAULTS) | frozenset(MULTIMODAL_GATE_DEFAULTS)
     | frozenset(GROUP_TOOL_DEFAULTS)
-    | frozenset(PRIVATE_TOOL_DEFAULTS) | ROLE_PROMPT_FIELDS)
+    | frozenset(PRIVATE_TOOL_DEFAULTS) | frozenset(PASSIVE_CADENCE_DEFAULTS) | ROLE_PROMPT_FIELDS)
 
 
 def private_tool_groups_set(raw):
@@ -257,6 +261,11 @@ def silence_settings(values):
     if any(type(value) is not bool for value in settings.values()):
         raise ConfigurationError("reply_configuration_invalid", "silence switches must be boolean")
     return settings
+
+
+def passive_cadence_settings(values):
+    """Validate and return normalized passive chat anti-monotony settings."""
+    return PassiveCadenceSettings.from_values(values)
 
 
 def group_air_settings(values):
@@ -407,12 +416,14 @@ def validate(values):
     diagnostics = set(DIAGNOSTIC_DEFAULTS)
     t2i = set(T2I_DEFAULTS)
     private_interrupt = set(PRIVATE_INTERRUPT_DEFAULTS)
+    multimodal_gate = set(MULTIMODAL_GATE_DEFAULTS)
     tool = set(GROUP_TOOL_DEFAULTS) | set(PRIVATE_TOOL_DEFAULTS)
+    passive_cadence = set(PASSIVE_CADENCE_DEFAULTS)
     optional = set(values) - expected - {"image_position"}
     provided = set(values)
     wakeup_fields = (optional & wakeup) - {GROUP_WAKEUP_REVIEW_FIELD}
     if (not legacy_required <= provided
-            or optional - voice - air - continuation - private_closing - private_debounce - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration - understanding - spacing - diagnostics - t2i - private_interrupt - tool
+            or optional - voice - air - continuation - private_closing - private_debounce - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - passive_cadence
             or (optional & voice and not (voice - {"voice_conversion_scope"}) <= optional)
             or any(optional & block and not block <= optional for block in
                    (air, continuation, private_closing, private_debounce_timing, presentation))
@@ -434,6 +445,9 @@ def validate(values):
         interrupt_mode = values.get("private_interrupt_mode", PRIVATE_INTERRUPT_DEFAULTS["private_interrupt_mode"])
         if interrupt_mode not in PRIVATE_INTERRUPT_MODES:
             raise ValueError("invalid private interrupt mode")
+        gate_engine = values.get("multimodal_gate_engine", MULTIMODAL_GATE_DEFAULTS["multimodal_gate_engine"])
+        if type(gate_engine) is not str or gate_engine not in MULTIMODAL_GATE_ENGINES:
+            raise ValueError("invalid multimodal gate engine")
         policy = SegmentationPolicy(**{key: values.get(key, default)
                                        for key, default in segmentation_defaults.items()})
         if type(values["streaming"]) is not bool or type(values["part_gap_ms"]) is not int or not 0 <= values["part_gap_ms"] <= 60000:
@@ -459,6 +473,7 @@ def validate(values):
         group_wakeup_settings(values)
         group_safety_settings(values)
         silence_settings(values)
+        passive_cadence_settings(values)
         outbound_settings(values)
         forward_values = {**FORWARD_DEFAULTS, **{name: values[name] for name in forward if name in values}}
         if type(forward_values["forward_message_adaptation_enabled"]) is not bool:
@@ -518,8 +533,10 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults.update(DIAGNOSTIC_DEFAULTS)
     defaults.update(T2I_DEFAULTS)
     defaults.update(PRIVATE_INTERRUPT_DEFAULTS)
+    defaults.update(MULTIMODAL_GATE_DEFAULTS)
     defaults.update(GROUP_TOOL_DEFAULTS)
     defaults.update(PRIVATE_TOOL_DEFAULTS)
+    defaults.update(PASSIVE_CADENCE_DEFAULTS)
     validate(defaults)
     limits = {"threshold": (1, 65536), "min_segment_chars": (1, 65536), "max_segments": (1, 64),
               "part_gap_ms": (0, 60000), "voice_cooldown_seconds": (0, 86400),

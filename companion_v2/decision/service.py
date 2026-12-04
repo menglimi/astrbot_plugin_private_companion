@@ -574,6 +574,192 @@ class LayaDecisionService:
         self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
 
+    async def classify_multimodal_gate(
+        self,
+        facts: dict,
+        *,
+        question_key: str,
+        timeout_seconds: float | None = None,
+    ) -> dict:
+        """Run a single-head multimodal trigger gate micro-check via Laya/JEV."""
+        values = self.store.raw()
+        if not values["enabled"]:
+            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            return {"status": "skipped", "reason": "laya_disabled"}
+        started = perf_counter()
+        client = None
+        try:
+            client = self._client(values)
+            classify = getattr(client, "classify_multimodal_gate", None)
+            if not callable(classify):
+                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+                             reason_code="laya_multimodal_gate_unsupported")
+                return {"status": "skipped", "reason": "laya_multimodal_gate_unsupported"}
+            if timeout_seconds is not None:
+                choice = await classify(facts, question_key=question_key, timeout_seconds=timeout_seconds)
+            else:
+                choice = await classify(facts, question_key=question_key)
+        except LayaClientError as error:
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_endpoint_missing"}:
+                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+                    reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
+                return {"status": "skipped", "reason": error.code}
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                reason_code=error.code,
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
+                trace=_intervention_trace(client))
+            raise
+        except Exception as error:
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
+                trace=_intervention_trace(client))
+            raise
+        elapsed_ms = round((perf_counter() - started) * 1000)
+        result = {question_key: choice}
+        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+
+
+    async def classify_passive_posture(self, facts: dict, *,
+                                       timeout_seconds: float | None = None) -> dict:
+        """Run a single-head float32-safe turn_posture Laya check for passive chat cadence."""
+        values = self.store.raw()
+        if not values["enabled"]:
+            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            return {"status": "skipped", "reason": "laya_disabled"}
+        started = perf_counter()
+        client = None
+        try:
+            client = self._client(values)
+            if timeout_seconds is not None:
+                choice = await client.classify_passive_posture(facts, timeout_seconds=timeout_seconds)
+            else:
+                choice = await client.classify_passive_posture(facts)
+        except LayaClientError as error:
+            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
+                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+                             reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
+                return {"status": "skipped", "reason": error.code}
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                         reason_code=error.code,
+                         reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
+                         trace=_intervention_trace(client))
+            raise
+        except Exception as error:
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                         reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
+                         trace=_intervention_trace(client))
+            raise
+        elapsed_ms = round((perf_counter() - started) * 1000)
+        trace = _intervention_trace(client)
+        confidence = (trace or {}).get("processing", {}).get("confidence") if isinstance(trace, dict) else None
+        result = {"turn_posture": choice}
+        self._record(values, "ok", elapsed_ms, decision=result, trace=trace)
+        return {
+            "status": "ok",
+            **result,
+            "confidence": confidence,
+            "mode": values["mode"],
+            "elapsed_ms": elapsed_ms,
+        }
+
+    async def classify_poke_action(self, facts: dict, *,
+                                   timeout_seconds: float | None = None) -> dict:
+        """Run a fast single-head 4-way poke_action classification via Laya/JEV."""
+        values = self.store.raw()
+        if not values["enabled"]:
+            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            return {"status": "skipped", "reason": "laya_disabled"}
+        started = perf_counter()
+        client = None
+        try:
+            client = self._client(values)
+            if timeout_seconds is not None:
+                choice = await client.classify_poke_action(facts, timeout_seconds=timeout_seconds)
+            else:
+                choice = await client.classify_poke_action(facts)
+        except LayaClientError as error:
+            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
+                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+                    reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
+                return {"status": "skipped", "reason": error.code}
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                reason_code=error.code,
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
+                trace=_intervention_trace(client))
+            raise
+        except Exception as error:
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
+                trace=_intervention_trace(client))
+            raise
+        elapsed_ms = round((perf_counter() - started) * 1000)
+        result = {"poke_action": choice}
+        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+
+    async def classify_poke_context_gate(self, facts: dict, *,
+                                         timeout_seconds: float | None = None) -> dict:
+        """Run a fast boolean pre-gate before Stream B generative LLM."""
+        values = self.store.raw()
+        if not values["enabled"]:
+            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            return {"status": "skipped", "reason": "laya_disabled"}
+        started = perf_counter()
+        client = None
+        try:
+            client = self._client(values)
+            if timeout_seconds is not None:
+                should_join = await client.classify_poke_context_gate(facts, timeout_seconds=timeout_seconds)
+            else:
+                should_join = await client.classify_poke_context_gate(facts)
+        except LayaClientError as error:
+            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
+                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+                    reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
+                return {"status": "skipped", "reason": error.code}
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                reason_code=error.code,
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
+                trace=_intervention_trace(client))
+            raise
+        except Exception as error:
+            self._record(values, "failed", round((perf_counter() - started) * 1000),
+                reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
+                trace=_intervention_trace(client))
+            raise
+        elapsed_ms = round((perf_counter() - started) * 1000)
+        choice = "join" if should_join else "skip"
+        result = {"poke_context_join": choice, "should_join": bool(should_join)}
+        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        return {"status": "ok", "should_join": bool(should_join), "choice": choice,
+                "mode": values["mode"], "elapsed_ms": elapsed_ms}
+
+    async def classify_choice(self, head: str, question: dict, state: str, *,
+                              allowed_choices, timeout_seconds: float | None = None) -> dict:
+        """Run one bounded single-head choice check (e.g. proactive cadence micro-judgments)."""
+        values = self.store.raw()
+        if not values["enabled"]:
+            return {"status": "skipped", "reason": "laya_disabled"}
+        started = perf_counter()
+        client = None
+        try:
+            client = self._client(values)
+            classify = getattr(client, "classify_choice", None)
+            if not callable(classify):
+                return {"status": "skipped", "reason": "laya_client_unsupported"}
+            choice = await classify(head, question, state,
+                                    allowed_choices=allowed_choices,
+                                    timeout_seconds=timeout_seconds)
+        except LayaClientError as error:
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_endpoint_missing"}:
+                return {"status": "skipped", "reason": error.code}
+            return {"status": "failed", "reason": error.code}
+        except Exception as error:
+            return {"status": "failed", "reason": type(error).__name__}
+        elapsed_ms = round((perf_counter() - started) * 1000)
+        return {"status": "ok", "choice": choice, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+
     async def classify_state_delta(self, facts: dict, *,
                                    timeout_seconds: float | None = None) -> dict:
         """Run a single-head `state_delta_present` Laya check before full background state maintenance."""

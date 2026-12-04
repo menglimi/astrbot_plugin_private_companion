@@ -878,6 +878,28 @@
         "default": 5,
         "minimum": 0,
         "maximum": 30
+      },
+      "poke_response_mode": {
+        "description": "戳一戳响应模式",
+        "hint": "控制文字回复与回戳的组合方式：independent（独立判定回复与回戳，支持纯回戳不发文字）、weighted_pool（权重随机池）、after_reply_legacy（仅回复后再回戳）。",
+        "type": "string",
+        "options": [
+          "independent",
+          "weighted_pool",
+          "after_reply_legacy"
+        ],
+        "default": "independent"
+      },
+      "poke_decision_engine": {
+        "description": "戳一戳智能决策引擎",
+        "hint": "auto_jev（自动优先 Laya JEV，不可用时静默回退本地概率规则）、llm（轻量 LLM 辅助，复用任务模型路由）、rules_only（仅概率规则）。",
+        "type": "string",
+        "options": [
+          "auto_jev",
+          "llm",
+          "rules_only"
+        ],
+        "default": "auto_jev"
       }
     }
   },

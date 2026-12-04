@@ -1214,6 +1214,26 @@ class AstrBotMultiController:
 
         self.session.application.attach_laya_decision(laya_for_context)
 
+        def host_decision_provider():
+            getter = getattr(self.context, "get_using_decision_provider", None)
+            if callable(getter):
+                try:
+                    provider = getter()
+                    if provider is not None:
+                        return provider
+                except Exception:
+                    pass
+            manager = getattr(self.context, "provider_manager", None)
+            if manager is None:
+                return None
+            current = getattr(manager, "curr_decision_provider_inst", None)
+            if current is not None:
+                return current
+            insts = getattr(manager, "decision_provider_insts", None)
+            return insts[0] if isinstance(insts, (list, tuple)) and insts else None
+
+        self.session.application.attach_decision_provider(host_decision_provider)
+
     def _idle(self):
         if self.session is not None and self.session.application.state not in ("new", "stopped"):
             raise TaskError("host_must_stop", "stop the shared host and its outstanding work before changing configuration")

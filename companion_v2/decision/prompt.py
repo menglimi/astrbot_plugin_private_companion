@@ -109,6 +109,112 @@ INTERVENTION_CHOICES = frozenset({"none", "state", "calendar", "both"})
 
 TURN_COMPLETENESS_CHOICES = frozenset({"complete", "unfinished", "uncertain"})
 
+PASSIVE_POSTURE_CHOICES = frozenset({
+    "casual_banter",
+    "emotional_comfort",
+    "practical_task",
+    "brief_ack",
+})
+
+PASSIVE_POSTURE_QUESTION = {
+    "turn_posture": {
+        "type": "choice",
+        "instructions": (
+            "判断用户当前这条被动聊天消息的对话姿态，只做四分类，不回答消息本身。"
+            "轻松日常闲聊、打趣、随口分享生活选 casual_banter；"
+            "倾诉低落、疲惫、焦虑、委屈或寻求安慰陪伴选 emotional_comfort；"
+            "明确提问、技术排错、代码、步骤、分析、总结或具体办事需求选 practical_task；"
+            "单纯应声、哈哈附和、表情回应或简短确认（如“嗯”“哈哈”“好的”“行”）选 brief_ack。"
+        ),
+        "criteria": {
+            "casual_banter": "轻松日常闲聊、开玩笑、随口分享生活，适合简短自然接话。",
+            "emotional_comfort": "倾诉负面情绪、疲惫压力或寻求倾听安慰，需要温和接住情绪。",
+            "practical_task": "知识问答、技术排错、代码解释、步骤分析或具体任务，需要完整准确解答。",
+            "brief_ack": "简短应声、哈哈附和、表情或确认，无需长篇展开。",
+        },
+    }
+}
+
+
+
+STICKER_APPROPRIATE_CHOICES = frozenset({"appropriate", "inappropriate"})
+VISUAL_SCENE_WORTHY_CHOICES = frozenset({"worthy", "skip"})
+
+MULTIMODAL_GATE_CHOICES = {
+    "sticker_appropriate": STICKER_APPROPRIATE_CHOICES,
+    "visual_scene_worthy": VISUAL_SCENE_WORTHY_CHOICES,
+}
+
+MULTIMODAL_GATE_QUESTIONS = {
+    "sticker_appropriate": {
+        "sticker_appropriate": {
+            "type": "choice",
+            "instructions": (
+                "判断当前对话回复是否适合附带一张日常表情包，只做二选一判断，不生成回复内容。"
+                "严肃冲突、悲伤倾诉、代码或技术报错排查、长篇结构化讲解或纯事务通知选 inappropriate；"
+                "轻松日常、问候、接梗、庆祝或温和陪伴且配图自然时选 appropriate。"
+            ),
+            "criteria": {
+                "appropriate": "轻松、日常或情感互动自然，适合附带一张表情包补足语气。",
+                "inappropriate": "严肃、冲突、悲伤、技术排障、长篇说理或纯信息通知，附带表情包会显得突兀或敷衍。",
+            },
+        }
+    },
+    "visual_scene_worthy": {
+        "visual_scene_worthy": {
+            "type": "choice",
+            "instructions": (
+                "判断这条主动消息是否具备清晰可绘制的视觉场景，值得消耗一次文生图配图额度。"
+                "包含具体场景、光影、静物、食物、风景、穿搭或可见动作时选 worthy；"
+                "属于纯抽象想法、待办提醒、简单问候或无明确视觉主体时选 skip。"
+            ),
+            "criteria": {
+                "worthy": "有明确具体的视觉主体、场景或氛围，适合生成配图。",
+                "skip": "偏抽象念头、事务提醒、纯文字问候或缺乏可绘制视觉画面，应跳过生图。",
+            },
+        }
+    },
+}
+
+
+def multimodal_gate_question(question_key):
+    """Build one single-head multimodal trigger gate question for Laya/JEV."""
+    if question_key not in MULTIMODAL_GATE_QUESTIONS:
+        raise ValueError(f"unsupported multimodal gate question: {question_key}")
+    return deepcopy(MULTIMODAL_GATE_QUESTIONS[question_key])
+
+
+def render_multimodal_gate_state(facts, question_key):
+    """Render a minimal bounded state for single-head multimodal trigger gating."""
+    if question_key not in MULTIMODAL_GATE_QUESTIONS:
+        raise ValueError(f"unsupported multimodal gate question: {question_key}")
+    raw = facts if isinstance(facts, dict) else {}
+    model_facts = {"message_kind": "text", "scope_kind": "private"}
+    if question_key == "sticker_appropriate":
+        model_facts["user_text"] = str(raw.get("user_text", ""))[:1200]
+        reply_text = str(raw.get("reply_text", "")).strip()
+        if reply_text:
+            model_facts["reply_text"] = reply_text[:1200]
+        intent_text = str(raw.get("intent_text", "")).strip()
+        if intent_text:
+            model_facts["sticker_intent"] = intent_text[:600]
+    else:
+        purpose = str(raw.get("purpose", "")).strip()
+        if purpose:
+            model_facts["purpose"] = purpose[:64]
+        thought_text = str(raw.get("thought_text", "")).strip()
+        body_text = str(raw.get("body_text", "")).strip()
+        prompt_text = str(raw.get("prompt_text", "")).strip()
+        model_facts["user_text"] = (prompt_text or body_text or thought_text)[:1200]
+        if thought_text:
+            model_facts["thought_summary"] = thought_text[:1000]
+        if body_text:
+            model_facts["message_body"] = body_text[:1000]
+        if prompt_text:
+            model_facts["image_prompt"] = prompt_text[:1200]
+    return json.dumps({"facts": model_facts, "decision_fields": [question_key]},
+                      ensure_ascii=False, separators=(",", ":"))
+
 STATE_DELTA_CHOICES = frozenset({"yes", "no"})
 
 STATE_DELTA_QUESTION = {
@@ -146,10 +252,134 @@ TURN_COMPLETENESS_QUESTION = {
     }
 }
 
+POKE_ACTION_CHOICES = frozenset({"ignore", "poke_back_only", "reply_only", "reply_and_poke_back"})
+
+POKE_ACTION_QUESTION = {
+    "poke_action": {
+        "type": "choice",
+        "instructions": (
+            "收到一次戳一戳/拍一拍互动。结合聊天场景（私聊/群聊）、对方是否为核心对象、近期被戳次数与角色当下状态（心情/精力/忙碌），"
+            "选择最自然的动作。只允许从当前开放的选项中挑选，避免每次机械重复同一种反应。"
+        ),
+        "criteria": {
+            "ignore": "忽略：角色正忙/很累、群聊连续刷屏被戳、或此时安静不理更自然。",
+            "poke_back_only": "仅回戳：俏皮轻松地回戳对方，不额外发文字消息。",
+            "reply_only": "仅文字回复：说一句简短自然的文字回应，不再戳回去。",
+            "reply_and_poke_back": "回复并回戳：亲近活跃的互动，文字回应并同时回戳对方。",
+        },
+    }
+}
+
+POKE_CONTEXT_GATE_CHOICES = frozenset({"join", "skip"})
+
+POKE_CONTEXT_GATE_QUESTION = {
+    "poke_context_join": {
+        "type": "choice",
+        "instructions": (
+            "群聊里刚刚有人拍了拍机器人，以下是拍一拍前后短时间内的未接话群消息。"
+            "判断是否值得进入生成模型插话接住：只有当最新消息里有人点名/提到机器人、提出未答问题、"
+            "或明显期待机器人接话时选 join；若只是无关闲聊、互相起哄或话题已经结束则选 skip。"
+        ),
+        "criteria": {
+            "join": "值得接话：最新群消息与机器人有关、有未接住的提问或明显在招呼机器人。",
+            "skip": "无需接话：与机器人无关、普通闲聊刷屏或话题已收尾，保持安静。",
+        },
+    }
+}
+
+
+def poke_action_question(facts=None):
+    """Build a single-head 4-way poke_action question filtered by allowed actions."""
+    question = deepcopy(POKE_ACTION_QUESTION["poke_action"])
+    allowed = tuple(item for item in ((facts or {}).get("allowed_actions") or ()) if item in POKE_ACTION_CHOICES)
+    if allowed:
+        question["criteria"] = {key: value for key, value in question["criteria"].items() if key in allowed}
+    return {"poke_action": question}
+
+
+def render_poke_action_state(facts):
+    """Render compact companion state for fast single-head poke_action classification."""
+    scope_kind = "group" if str(facts.get("scope_kind", "")) == "group" else "private"
+    poke_context = {
+        "scope_kind": scope_kind,
+        "poker_is_core": facts.get("poker_is_core") is True,
+        "recent_poke_count": max(0, int(facts.get("recent_poke_count") or 0)),
+        "poke_response_mode": str(facts.get("poke_response_mode") or "independent")[:32],
+    }
+    allowed = [item for item in (facts.get("allowed_actions") or ()) if item in POKE_ACTION_CHOICES]
+    if allowed:
+        poke_context["allowed_actions"] = allowed
+    role_state = facts.get("role_state_summary")
+    model_facts = {
+        "message_kind": "poke_notice",
+        "scope_kind": scope_kind,
+        "user_text": str(facts.get("user_text") or "收到一次戳一戳")[:240],
+        "poke_context": poke_context,
+    }
+    if isinstance(role_state, dict) and role_state:
+        model_facts["role_state_summary"] = _clean(role_state)
+    return json.dumps({"facts": model_facts, "decision_fields": ["poke_action"]},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+def poke_context_gate_question(_facts=None):
+    """Build a fast 2-way pre-gate question before Stream B generative LLM."""
+    return deepcopy(POKE_CONTEXT_GATE_QUESTION)
+
+
+def render_poke_context_gate_state(facts):
+    """Render bounded group timeline context for Stream B pre-gate classification."""
+    recent_context = str(facts.get("recent_context", "")).strip()[:2000]
+    poke_context = {
+        "scope_kind": "group",
+        "poker_is_core": facts.get("poker_is_core") is True,
+        "recent_poke_count": max(0, int(facts.get("recent_poke_count") or 0)),
+        "poker_label": str(facts.get("poker_label") or "")[:64],
+    }
+    model_facts = {
+        "message_kind": "poke_context_gate",
+        "scope_kind": "group",
+        "user_text": recent_context,
+        "poke_context": poke_context,
+    }
+    role_state = facts.get("role_state_summary")
+    if isinstance(role_state, dict) and role_state:
+        model_facts["role_state_summary"] = _clean(role_state)
+    return json.dumps({"facts": model_facts, "decision_fields": ["poke_context_join"]},
+                      ensure_ascii=False, separators=(",", ":"))
+
 
 def turn_completeness_question(_facts=None):
     """Build one single-head turn_state question for private continuous-input debounce."""
     return deepcopy(TURN_COMPLETENESS_QUESTION)
+
+
+def passive_posture_question(_facts=None):
+    """Build one single-head turn_posture question for passive chat cadence assist."""
+    return deepcopy(PASSIVE_POSTURE_QUESTION)
+
+
+def render_passive_posture_state(facts):
+    """Render a minimal bounded state for passive chat posture classification."""
+    scope_kind = "group" if facts.get("scope_kind") == "group" else "private"
+    user_text = str(facts.get("user_text", "")).strip()[:1200]
+    recent = []
+    for item in (facts.get("recent_dialogue") or ())[-4:]:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role") or item.get("speaker")
+        text = str(item.get("text", "")).strip()[:240]
+        if role in {"user", "assistant"} and text:
+            recent.append({"speaker": role, "text": text})
+    model_facts = {
+        "message_kind": "text",
+        "scope_kind": scope_kind,
+        "user_text": user_text,
+    }
+    if recent:
+        model_facts["recent_dialogue"] = recent
+    return json.dumps({"facts": model_facts, "decision_fields": ["turn_posture"]},
+                      ensure_ascii=False, separators=(",", ":"))
 
 
 def state_delta_question(_facts=None):
@@ -436,5 +666,23 @@ def render_model_state(state: str) -> str:
         parts = facts.get("input_parts")
         if isinstance(parts, list) and parts:
             model["input_parts"] = [str(item)[:600] for item in parts[-8:] if str(item).strip()]
+    if document.get("decision_fields") == ["turn_posture"]:
+        recent = facts.get("recent_dialogue")
+        if isinstance(recent, list) and recent:
+            model["recent_dialogue"] = [
+                {"speaker": item.get("speaker"), "message": str(item.get("text", ""))[:240]}
+                for item in recent[-4:]
+                if isinstance(item, dict) and item.get("speaker") in {"user", "assistant"}
+                and str(item.get("text", "")).strip()
+            ]
+    if document.get("decision_fields") in (["sticker_appropriate"], ["visual_scene_worthy"]):
+        for key in ("reply_text", "sticker_intent", "purpose", "thought_summary", "message_body", "image_prompt"):
+            val = facts.get(key)
+            if isinstance(val, str) and val.strip():
+                model[key] = val.strip()[:1200]
+    if document.get("decision_fields") in (["poke_action"], ["poke_context_join"]):
+        poke_context = facts.get("poke_context")
+        if isinstance(poke_context, dict) and poke_context:
+            model["poke_context"] = _clean(poke_context)
     return json.dumps({"facts": model, "decision_fields": document.get("decision_fields", [])},
                       ensure_ascii=False, separators=(",", ":"))

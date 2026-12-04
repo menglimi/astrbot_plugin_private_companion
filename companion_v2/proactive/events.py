@@ -118,7 +118,7 @@ class ActivityContactEvents:
             body = {"event": "creative_artifact_completed", "completed_at": stamp(activity.updated_at),
                 "artifact_id": artifact.artifact_id,
                 "activity_title": activity.description[:256],
-                "meaning": "角色刚刚完成了一段创作文本作品；这是角色自己的随笔或小创作，不是现实发生的事件或用户经历。",
+                "meaning": "角色完成了一段创作文本作品；这是角色自己的随笔或小创作，不是现实发生的事件或用户经历。",
                 "excerpt": excerpt[:4096], "excerpt_truncated": len(excerpt) > 4096}
             return "creation", body, (artifact.source,)
         raise TaskError("contact_activity_unsupported", "this activity has no supported factual contact projection")
@@ -237,12 +237,13 @@ class ActivityContactEvents:
                 "operation_id": operation_id, "activity_hash": digest(activity), "purpose": candidate_purpose,
                 "expires_at": stamp(opportunity.expires_at)}
             if artifact is not None:
-                summary = ("角色刚写完一段自己的小作品或随笔，想顺手递给对方看看、分享一点创作时的念头；"
-                           "不夸大篇幅或外部发表事实，不合适就跳过。")
+                summary = ("角色完成了一段自己的小作品或随笔，可自然递给对方看看或顺口分享创作时的念头，"
+                           "不必套用「刚/刚才」起头或硬加追问；不夸大篇幅或外部发表事实，不合适就跳过。")
             elif candidate_purpose == "creation":
-                summary = ("刚完成了一段真实阅读，像合上书随手跟熟人念叨一句最触动或好玩的点，自然带出自己的感受，不写读书报告；不合适就跳过。")
+                summary = ("角色完成了一段真实阅读，像合上书随手跟熟人念叨一句最触动或好玩的点，"
+                           "自然带出自己的感受或碎片观察即可，不写读书报告，也不必强行追问；不合适就跳过。")
             else:
-                summary = ("角色的一段睡眠确实结束了，可以像刚缓过神来那样自然带一句此刻的状态或近况；不要凭空补出梦或醒后经历。")
+                summary = ("角色的一段睡眠已结束，可以按醒后的自然神态带一句此刻的感受或近况；不要凭空补出梦或醒后经历。")
             thought = Thought("activity-event-" + digest(marker), opportunity, ThoughtKind.CONVERSATION, summary,
                               EvidenceSnapshot(context.scope, at, (source,)), 1.0)
             return (opportunity, (ContactIntent(candidate_purpose, thought),), marker), True
