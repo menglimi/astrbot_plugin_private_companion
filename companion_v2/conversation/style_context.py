@@ -422,10 +422,11 @@ class ConversationExpressionStyleContext:
             scope_key=scope_key, delivered_at=delivered_at, rotation_record=record,
             family_scopes=lambda foreign: self._feedback_scope_keys(context, foreign))
 
-    def consume_feedback(self, connection, *, context, text, received_at):
+    def consume_feedback(self, connection, *, context, text, received_at, authoritative_feedback=None):
         return style_feedback.consume_feedback(connection,
             owner_key=digest(self.catalog.role_owner(context)), scope_key=digest(context.scope),
-            channel=context.scope.kind.value, text=text, received_at=received_at)
+            channel=context.scope.kind.value, text=text, received_at=received_at,
+            authoritative_feedback=authoritative_feedback)
 
     def stage_request(self, request, context, *, batch_id, at):
         """Record actual model guidance outside the read-only prompt projection."""

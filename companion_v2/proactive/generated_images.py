@@ -74,6 +74,7 @@ class ProactiveImages:
         request_hash,
         *,
         diagnostic=False,
+        subject_mode=None,
         thought_text="",
         body_text="",
         purpose="",
@@ -118,8 +119,11 @@ class ProactiveImages:
 
             app = getattr(self.port, "application", None)
             effective_prompt = prompt
-            include_character = False if diagnostic else infer_scene_includes_character(prompt)
-            subject_mode = "scene_only" if not include_character else None
+            if diagnostic:
+                subject_mode = "scene_only"
+            elif subject_mode not in ("character", "scene_only", "edit_preserve"):
+                subject_mode = None if infer_scene_includes_character(prompt) else "scene_only"
+            include_character = subject_mode != "scene_only"
             if detect_image_prompt_mode(app=app, port=self.port, context=context, operation="generate").is_tag_based:
                 role_profile, persona = (
                     ({}, "") if not include_character else await self._character_visuals(app, context, at)

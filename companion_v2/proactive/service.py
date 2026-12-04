@@ -812,7 +812,13 @@ class ProactiveContacts:
         if body is None or not body.strip():
             return None, None
         voice = poke = None
-        if decision.get("voice_intent") is True and self._voice_available(context, preferences, at):
+        voice_worthy = decision.get("voice_worthy")
+        wants_voice = (
+            voice_worthy is not False
+            and (decision.get("voice_intent") is True
+                 or (voice_worthy is True and decision.get("voice_intent") is not False))
+        )
+        if wants_voice and self._voice_available(context, preferences, at):
             policy = policy or VoiceReplyPolicy(position="after_text")
             # Foreign speech must be authored in the same model call. Never
             # silently route the Chinese display text to a foreign TTS voice.
@@ -2332,20 +2338,29 @@ class ProactiveContacts:
             # An image offer publishes original bytes, so it is never chosen before a
             # pending judgement: the judged payload stays body-only until it is allowed,
             # and the chosen reaction_intent is resolved once the judge approves it.
-            generated = pending_image_prompt = None
+            generated = pending_image_prompt = pending_image_subject_mode = None
             generation = image_preflight
+            visual_scene_worthy = decision_data.get("visual_scene_worthy")
+            image_subject_mode = decision_data.get("image_subject_mode")
+            voice_worthy = decision_data.get("voice_worthy")
             image_prompt = DIAGNOSTIC_PROMPT if job.diagnostic_generated_image else decision_data.get("image_prompt")
             if body is not None and outfit_event is not None and judge_task is None:
                 generated = await self._outfit_attachment(job.context, outfit_event)
+            elif (body is not None and generated_images_available and not job.diagnostic_generated_image
+                    and visual_scene_worthy is False):
+                generation = {"state": "skipped", "code": "proactive_image_not_visual_worthy"}
             elif (body is not None and generated_images_available and isinstance(image_prompt, str)
                     and 1 <= len(image_prompt.strip()) <= 1500):
                 reaction_intent = None
                 if judge_task is not None:
                     pending_image_prompt = image_prompt.strip()
+                    if isinstance(image_subject_mode, str):
+                        pending_image_subject_mode = image_subject_mode
                 else:
                     generation, generated = await self.images.generate(
                         run, contact_id, image_prompt.strip(),
                         job.request_hash,
+                        subject_mode=image_subject_mode,
                         diagnostic=job.diagnostic_generated_image,
                         thought_text=job.intent.thought.summary,
                         body_text=body,
@@ -2488,6 +2503,17 @@ class ProactiveContacts:
                             if pending_image_prompt is not None:
                                 document["pending_image_prompt"] = pending_image_prompt
                                 document["image_selection_seed"] = job.request_hash
+                                if pending_image_subject_mode is not None:
+                                    document["pending_image_subject_mode"] = pending_image_subject_mode
+                            media_hints = {
+                                key: value for key, value in (
+                                    ("visual_scene_worthy", visual_scene_worthy),
+                                    ("image_subject_mode", image_subject_mode),
+                                    ("voice_worthy", voice_worthy),
+                                ) if value is not None
+                            }
+                            if media_hints:
+                                document["media_hints"] = media_hints
                             if deferred_expression_review is not None:
                                 document["pending_expression_review"] = deferred_expression_review
                             if judge_task is not None:
@@ -3097,6 +3123,7 @@ class ProactiveContacts:
             generation, generated = await self.images.generate(
                 run, contact_id, data["pending_image_prompt"], data["image_selection_seed"],
                 diagnostic=diagnostic_generated,
+                subject_mode=data.get("pending_image_subject_mode"),
                 thought_text=data.get("thought_summary") or "",
                 body_text=row["body"] or "",
                 purpose=data.get("purpose") or "",
@@ -3121,6 +3148,7 @@ class ProactiveContacts:
                     document.pop("pending_reaction_intent", None)
                     document.pop("pending_expression_review", None)
                     document.pop("pending_image_prompt", None)
+                    document.pop("pending_image_subject_mode", None)
                     document.pop("image_selection_seed", None)
                     document.pop("judge_rewrite_guard", None)
                     if allowed and document.get("administrator_test") is not True and reminder_voice_marker(origin) is None:

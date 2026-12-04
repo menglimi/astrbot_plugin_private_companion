@@ -24,6 +24,7 @@ Tier 2 (optional semantic pre-gate for 15-min dialogue-fallback state maintenanc
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import logging
@@ -632,3 +633,81 @@ async def evaluate_state_maintenance_gate(
         gateway, context, task_kind=task_kind, request_id=request_id, at=at,
         dialogue_slice=dialogue_slice, previous=previous,
     )
+
+
+@dataclass(frozen=True)
+class StateMaintainGateDecision:
+    should_run: bool
+    reason: str
+    source: str
+    mood_shift: str = ""
+    activity: str = ""
+
+
+def _bounded_str(value: Any, limit: int = 160) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:limit]
+
+
+def evaluate_state_maintain_gate(
+    *,
+    text: str = "",
+    state_delta: Mapping[str, Any] | None = None,
+    force: bool = False,
+    include_clues: bool = True,
+) -> StateMaintainGateDecision:
+    """Decide whether a turn warrants scheduling ``role.state.maintain``.
+
+    Priority:
+    1. ``force=True`` -> run immediately.
+    2. Authoritative ``state_delta["needs_maintain"]`` boolean from trailing
+       ``<pc_meta>`` -> strictly trusted over any regex clue/transition match.
+    3. Fallback regex scan (``STATE_TRANSITION_RE``, then optional ``STATE_CLUE_RE``)
+       only when ``state_delta`` did not provide a boolean ``needs_maintain``.
+    """
+    if force:
+        return StateMaintainGateDecision(True, "force", "force")
+
+    if isinstance(state_delta, Mapping):
+        needs = state_delta.get("needs_maintain")
+        mood_shift = _bounded_str(state_delta.get("mood_shift"))
+        activity = _bounded_str(state_delta.get("activity"))
+        if type(needs) is bool:
+            if not needs:
+                return StateMaintainGateDecision(
+                    should_run=False,
+                    reason="state_delta_false",
+                    source="trailing_meta",
+                )
+            return StateMaintainGateDecision(
+                should_run=True,
+                reason="state_delta_true",
+                source="trailing_meta",
+                mood_shift=mood_shift,
+                activity=activity,
+            )
+
+    if isinstance(text, str) and text.strip():
+        if has_explicit_state_transition(text):
+            return StateMaintainGateDecision(True, "state_transition_re", "heuristic")
+        if include_clues and has_state_clue(text):
+            return StateMaintainGateDecision(True, "state_clue_re", "heuristic")
+
+    return StateMaintainGateDecision(False, "no_signal", "heuristic")
+
+
+def should_run_state_maintain(
+    *,
+    text: str = "",
+    state_delta: Mapping[str, Any] | None = None,
+    force: bool = False,
+    include_clues: bool = True,
+) -> bool:
+    """Boolean convenience wrapper around :func:`evaluate_state_maintain_gate`."""
+    return evaluate_state_maintain_gate(
+        text=text,
+        state_delta=state_delta,
+        force=force,
+        include_clues=include_clues,
+    ).should_run

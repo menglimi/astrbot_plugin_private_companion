@@ -9,8 +9,9 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
-from companion_v2.conversation.media.output_settings import (effective_settings, image_request_denial,
-                                                             is_rule_image_request, prompt_instruction)
+from companion_v2.conversation.media.output_settings import (
+    SUBJECT_MODES, effective_settings, image_request_denial, is_rule_image_request, prompt_instruction,
+)
 from companion_v2.execution.models import TaskError
 from companion_v2.references.prompts import (
     DAILY_OUTFIT_REFERENCE_INSTRUCTION,
@@ -67,9 +68,9 @@ _DELIVERY_AUTO_SEND = (
 
 
 _COMPACT_TOOL_PURPOSES = {
-    "image.generate": "从零生成全新图片（无底图/参考图时用；修改已有图或附图不要使用此工具）。",
-    "image.edit": "修改已有图片（附图/引用图/最近生成的图/产物）或按参考图一致生图；改本轮或刚生成的图只需传 prompt。",
-    "image.mask_edit": "按底图与蒙版做局部编辑。",
+    "image.generate": "无底图时从零生图；改图不要使用此工具。",
+    "image.edit": "改图或按参考生图；改本轮或最近生成的图只需传 prompt。",
+    "image.mask_edit": "按底图与蒙版局部编辑。",
 }
 
 
@@ -89,36 +90,61 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
                 "画面或修改描述；多参考图按顺序写明图一、图二等用途；"
                 "模仿附图姿势时实际选择该图并赋予 pose，不能只转述姿势后省略图片。"
             )
+        elif action == "image.mask_edit":
+            prompt["description"] = "局部修改描述。"
         else:
-            prompt["description"] = "画面或局部修改描述（规则见系统提示）。"
+            prompt["description"] = "画面描述。"
     if action == "image.edit" and isinstance(properties.get("reference_indices"), dict):
         properties["reference_indices"]["description"] = (
-            "0 起始本轮附图/引用图索引；省略自动选本轮图，无附图时自动回退当前会话最近生成的图；仅用 reference_ids 时传 []。"
+            "0起附图索引；省则自动回退当前会话最近生成的图；仅用reference_ids传[]。"
         )
     if action == "image.edit" and isinstance(properties.get("reference_ids"), dict):
         if has_limit:
             properties["reference_ids"]["description"] = (
-                f"角色参考素材 ID 列表（最多 {reference_limit} 张，优先用户指向的附图与 identity）。"
+                f"角色素材ID(最多{reference_limit}张，优先用户指向的附图与identity)。"
             )
         else:
-            properties["reference_ids"]["description"] = "角色参考素材 ID 列表。"
+            properties["reference_ids"]["description"] = "角色素材ID列表。"
     elif action == "image.mask_edit" and isinstance(properties.get("reference_ids"), dict):
-        properties["reference_ids"]["description"] = "角色素材 ID（须声明 edit_source/edit_mask）。"
+        properties["reference_ids"]["description"] = "角色素材ID(须声明edit_source/edit_mask)。"
     if action == "image.edit" and isinstance(properties.get("reference_roles"), dict):
-        properties["reference_roles"]["description"] = "按 reference_indices 后接 reference_ids 顺序声明用途。"
+        properties["reference_roles"]["description"] = "按参考图顺序写用途。"
     if action == "image.edit" and isinstance(properties.get("artifact_id"), dict):
-        properties["artifact_id"]["description"] = "已保存产物非空 ID；非产物编辑时省略，不要传空字符串。"
+        properties["artifact_id"]["description"] = "产物ID；不要传空字符串。"
     if isinstance(properties.get("aspect_ratio"), dict):
-        properties["aspect_ratio"]["description"] = "宽高比（留空默认；横 3:2/16:9，竖 2:3/9:16，方 1:1）。"
-    if isinstance(properties.get("subject_mode"), dict):
+        properties["aspect_ratio"]["description"] = "比例(默认留空;横3:2/16:9,竖2:3/9:16,方1:1)。"
+    if isinstance(properties.get("use_identity_reference"), dict):
+        properties["use_identity_reference"]["description"] = "传人设图(默认true;新人物false)。"
+    if action in ("image.generate", "image.edit"):
+        if isinstance(properties.get("subject_mode"), dict):
+            properties["subject_mode"]["type"] = "string"
+            properties["subject_mode"]["enum"] = list(SUBJECT_MODES)
+            properties["subject_mode"]["description"] = (
+                "主体:character=角色,scene_only=纯景,edit_preserve=保原主体。"
+            )
+        else:
+            properties["subject_mode"] = {
+                "type": "string",
+                "enum": list(SUBJECT_MODES),
+                "description": "主体:character=角色,scene_only=纯景,edit_preserve=保原主体。",
+            }
+        required = parameters.get("required")
+        if isinstance(required, list):
+            if "subject_mode" not in required:
+                required.append("subject_mode")
+        else:
+            parameters["required"] = ["prompt", "subject_mode"]
+    elif isinstance(properties.get("subject_mode"), dict):
+        properties["subject_mode"]["type"] = "string"
+        properties["subject_mode"]["enum"] = list(SUBJECT_MODES)
         properties["subject_mode"]["description"] = (
-            "主体模式：character=角色入镜，scene_only=无角色纯景物，edit_preserve=保留原图主体。"
+            "主体:character=角色,scene_only=纯景,edit_preserve=保原主体。"
         )
     if action == "image.mask_edit":
         if isinstance(properties.get("source_index"), dict):
-            properties["source_index"]["description"] = "底图序号（先本轮图后 reference_ids）。"
+            properties["source_index"]["description"] = "底图序号(先附图后素材)。"
         if isinstance(properties.get("mask_index"), dict):
-            properties["mask_index"]["description"] = "蒙版序号（先本轮图后 reference_ids）。"
+            properties["mask_index"]["description"] = "蒙版序号(先附图后素材)。"
     return description, parameters
 
 

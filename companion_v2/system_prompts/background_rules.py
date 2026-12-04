@@ -4,6 +4,8 @@
 CONTACT_IMAGE_GUIDANCE = (
     "本轮可以随消息生成一张新图。先从想说的事里找一个值得给对方看一眼的具体画面，"
     "比如刚摆好的早餐、路边的光影或当天的搭配。有主体、动作或场景能补充正文时，优先给出 image_prompt，"
+    "并可同时附带 visual_scene_worthy（true/false，明确本条是否真有值得出图的具象画面）与 "
+    "image_subject_mode（\"character\" 角色入镜或 \"scene_only\" 纯景物无角色）；不适合出图时可标 visual_scene_worthy:false 并省略 image_prompt。"
     "无需等对方请求，也无需把分享写成邀请对方一起画。用简短画面描述写出主体、场景和风格。"
     "生成图按角色创作来表达。纯问候或情绪用表情更贴切时可以留给表情图库，文字已足够时可以省略配图。"
     "避免把聊天原文、账号、地址等个人信息写入绘图描述。"
@@ -80,7 +82,7 @@ STATE_MOOD_GUIDANCE = (
 
 STATE_MAINTENANCE_FORMAT = """online_mode 是会实际改变 QQ 账号的在线状态，away 会触发 QQ 原生离开自动回复，busy 也会改变账号对外表现；本插件不会自动设置 away 或 busy。不能用这些模式表达普通困倦、待休息、看书、注意力变化或窗口暂时没有消息。这些生活感受写在 sleep/busy/presence 中。正常接话、近期仍在连续互动时保持 online；previous_simulation 中过时的 away/busy 不因沿用旧状态而续期，旧值也应通过在线状态恢复。隐身仍只在明确配置时使用。online_mode 通常只输出 online/invisible/null；null 只表示本轮不改变平台状态。
 如果角色确实有理由晚些时候再评估自己的状态，可以加 review_after_minutes，填 1 到 10080 的整数。通常省略或填 null，已有未来预约会保留。review_due_at 是已有预约，review_due 表示本轮已到复核时间。预约只决定何时再观察，届时按最新材料评估。
-仅输出 JSON：energy 为 0 到 100 的整数或 null；hunger、health、sleep、busy、mood、location、cycle、presence、online_mode 通常为简短文字或 null，mood/cycle 按本轮各自结构协议；conditions 是 kind/text/expires_at 对象数组，kind 选 hunger/health/sleep/busy/mood/cycle/other，无临时变化填空数组；可选附带与对应文字语义一致的结构化定性枚举（无明确倾向或对应项为 null 时可省略或填 null）：health_level（well/recovering/strained）、hunger_level（sated/hungry/full）、sleep_level（awake/sleepy/restless/rest）、busy_level（free/busy）。
+仅输出 JSON：energy 为 0 到 100 的整数或 null；hunger、health、sleep、busy、mood、location、cycle、presence、online_mode 通常为简短文字或 null，mood/cycle 按本轮各自结构协议；conditions 是 kind/text/expires_at 对象数组，kind 选 hunger/health/sleep/busy/mood/cycle/other，无临时变化填空数组；可选附带与对应文字语义一致的结构化定性枚举（无明确倾向或对应项为 null 时可省略或填 null）：health_level（well/recovering/strained）、hunger_level（sated/hungry/full）、sleep_level（awake/sleepy/restless/rest）、busy_level（free/busy）；可选附带结构化空间/出行枚举（无明确场景时可省略或填 null）：room_category（bedroom/study/living/kitchen/balcony/studio/cafe/outdoor/transit/other）、outing_kind（stay_in/errand/walk/cafe/dining/transit/travel/social）。
 """
 
 

@@ -40,13 +40,15 @@ def _closing_tag_key(context):
     return _CLOSING_TAG_META_PREFIX + digest(context.key)
 
 
-def record_assistant_closing(runtime, context, *, reply_text, at=None):
-    """Persist a bounded closing-tag marker when the reply carries a valid <pc_closing/>."""
+def record_assistant_closing(runtime, context, *, reply_text, at=None, explicit_closing=None):
+    """Persist a bounded closing-tag marker when the reply carries <pc_closing/> or <pc_meta> closing=true."""
     if runtime is None or not isinstance(context, TaskContext) or not isinstance(reply_text, str):
         return False
-    if not has_closing_tag(reply_text):
+    if explicit_closing is False:
         return False
-    if not private_closing.role_closed(reply_text):
+    if explicit_closing is None and not has_closing_tag(reply_text):
+        return False
+    if not private_closing.role_closed(reply_text, explicit_closing=bool(explicit_closing)):
         return False
     visible = strip_voice_markup(strip_internal_expression_protocol(reply_text)).strip()
     if not visible:

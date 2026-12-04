@@ -49,6 +49,7 @@ from companion_v2.conversation.relationship_context import RELATIONSHIP_INSTRUCT
 from companion_v2.conversation.self_review_context import SELF_REVIEW_INSTRUCTION
 from companion_v2.conversation.state_context import FEELING_ONLY_STATE_INSTRUCTION
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
+from companion_v2.conversation.trailing_meta import TRAILING_META_STATIC_INSTRUCTION
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.knowledge.members import MEMBER_CLUE_INSTRUCTION
@@ -133,6 +134,7 @@ _COMMON_HOISTED_RULES = (
     KNOWLEDGE_INSTRUCTION,
     MEMBER_CLUE_INSTRUCTION,
     _EMOJI_EXPRESSION_INSTRUCTION,
+    TRAILING_META_STATIC_INSTRUCTION,
 )
 _PRIVATE_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
     SENT_CONTINUATION_INSTRUCTION,
@@ -175,6 +177,7 @@ _COMMON_RULE_ENTRIES = (
     ("knowledge", KNOWLEDGE_INSTRUCTION),
     ("knowledge_member", MEMBER_CLUE_INSTRUCTION),
     ("emoji", _EMOJI_EXPRESSION_INSTRUCTION),
+    ("trailing_meta", TRAILING_META_STATIC_INSTRUCTION),
 )
 _PRIVATE_RULE_ENTRIES = (
     ("sent_messages", SENT_CONTINUATION_INSTRUCTION),

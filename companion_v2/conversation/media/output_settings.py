@@ -284,7 +284,7 @@ def prompt_instruction(values):
         "没有身份参考图时，将人设中已经明确的种族、发型发色、瞳色和外貌识别点写入画面提示词，"
         "人设提供了专属角色词条和所属作品词时原样保留这些核心词，不用普通外貌描述替换；"
         "不要只写一个普通女孩或随机补成另一个角色；用户明确要求其他人物或纯风景时不套用角色外貌。"
-        "调用生图或改图工具时可通过 subject_mode 明确画面主体：角色本人入镜传 character；"
+        "调用生图或改图工具时必须通过 subject_mode 明确画面主体：角色本人入镜传 character；"
         "纯风景、纯物件、海报或不含角色传 scene_only；忠实保留原图主体与风格做局部编辑（不额外画入角色）传 edit_preserve。"
         "近期明确换装或换景优先，缺少的细节可自然创作，不把生成画面说成现实观测。"
         "自拍画面在 prompt 中写明 selfie，以便应用角色的自拍提示词。"
@@ -313,8 +313,9 @@ def resolve_image_subject_intent(arguments, action, values=None, *, reference_ro
     original = SCENE_MARKER.sub("", str(arguments.get("prompt") or "")).strip()
     negative = str(arguments.get("negative_prompt") or "").strip()
     explicit = arguments.get("subject_mode")
-    if isinstance(explicit, str) and explicit in SUBJECT_MODES:
-        subject_mode = explicit
+    normalized_explicit = explicit.strip().lower() if isinstance(explicit, str) else ""
+    if normalized_explicit in SUBJECT_MODES:
+        subject_mode = normalized_explicit
     else:
         explicit_selfie = bool(_SELFIE_OR_ROLE_RE.search(original))
         excluded_character = (not explicit_selfie) and (

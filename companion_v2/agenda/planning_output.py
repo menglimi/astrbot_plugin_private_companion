@@ -269,6 +269,23 @@ def _normalize_interruptibility(raw) -> str:
     return cleaned
 
 
+def _normalize_location_enum(raw, *, kind: str) -> str:
+    """Accept an optional structured ``room_category`` or ``outing_kind`` enum."""
+    if raw is None:
+        return ""
+    if type(raw) is not str:
+        raise ValueError(f"invalid {kind}")
+    if not raw.strip():
+        return ""
+    from companion_v2.role_work.state.model_wire import normalize_outing_kind, normalize_room_category
+    normalized = (
+        normalize_room_category(raw) if kind == "room_category" else normalize_outing_kind(raw)
+    )
+    if normalized is None:
+        raise ValueError(f"invalid {kind}")
+    return normalized
+
+
 def parse_output(text, job, *, outfit=None, exploration_queries=None):
     try:
         data = decode(text)
@@ -301,10 +318,12 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
     for index, item in enumerate(data["items"]):
         try:
             if (type(item) is not dict or not {"title", "start", "minutes"}.issubset(item)
-                    or set(item) - {"title", "start", "minutes", "detail", "goal_id", "parent_id", "routine", "presence", "interruptibility"}
+                    or set(item) - {"title", "start", "minutes", "detail", "goal_id", "parent_id", "routine", "presence", "interruptibility", "room_category", "outing_kind"}
                     or item.get("routine") not in (None, "reading", "writing")):
                 raise ValueError("invalid fields")
             interruptibility = _normalize_interruptibility(item.get("interruptibility"))
+            room_category = _normalize_location_enum(item.get("room_category"), kind="room_category")
+            outing_kind = _normalize_location_enum(item.get("outing_kind"), kind="outing_kind")
             start = datetime.fromisoformat(item["start"])
             if start.tzinfo is None or not job["at"] <= start < job["end"]:
                 raise ValueError("outside the current planning window")
@@ -327,7 +346,9 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
             accepted.append((event, {"mode": job["mode"], "slot": job["slot"],
                 "goal": job["goal_refs"].get(goal), "parent": job["calendar_refs"].get(parent),
                 **({"routine": item["routine"]} if item.get("routine") else {}),
-                **({"interruptibility": interruptibility} if interruptibility else {})}))
+                **({"interruptibility": interruptibility} if interruptibility else {}),
+                **({"room_category": room_category} if room_category else {}),
+                **({"outing_kind": outing_kind} if outing_kind else {})}))
         except (ValueError, TypeError, KeyError, TaskError):
             rejected.append({"index": index, "code": "invalid_plan_item"})
     if data["items"] and not accepted and any(r["code"] != "duplicate_plan" for r in rejected):
@@ -351,9 +372,11 @@ def parse_intervention(data, job):
             action = change["action"]
             if action == "create":
                 if (not {"action", "title", "start", "minutes", "detail"}.issubset(change)
-                        or set(change) - {"action", "title", "start", "minutes", "detail", "presence", "interruptibility"}):
+                        or set(change) - {"action", "title", "start", "minutes", "detail", "presence", "interruptibility", "room_category", "outing_kind"}):
                     raise ValueError("invalid create fields")
                 interruptibility = _normalize_interruptibility(change.get("interruptibility"))
+                room_category = _normalize_location_enum(change.get("room_category"), kind="room_category")
+                outing_kind = _normalize_location_enum(change.get("outing_kind"), kind="outing_kind")
                 start = datetime.fromisoformat(change["start"])
                 if start.tzinfo is None or not job["at"] <= start < job["end"]:
                     raise ValueError("outside intervention window")
@@ -369,7 +392,9 @@ def parse_intervention(data, job):
                     raise ValueError("duplicate creation")
                 seen.add(signature)
                 accepted.append({"action": "create", "data": event,
-                    **({"interruptibility": interruptibility} if interruptibility else {})})
+                    **({"interruptibility": interruptibility} if interruptibility else {}),
+                    **({"room_category": room_category} if room_category else {}),
+                    **({"outing_kind": outing_kind} if outing_kind else {})})
                 continue
 
             if action not in {"move", "refine", "cancel"}:
