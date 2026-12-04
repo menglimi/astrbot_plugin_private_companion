@@ -559,13 +559,14 @@ class LocalReplyGenerator:
                 request = _promote_instruction_suffix(request, "\n" + VIDEO_INSTRUCTION)
         if laya is not None:
             segment_mode = decision.get("segment_mode")
+            # Keep upstream SSE streaming untouched for relay keepalive; only
+            # switch downstream segmentation delivery to buffered when Laya asks
+            # for single/keep_together/natural post-processing.
             if segment_mode in ("single", "keep_together"):
                 segmentation = replace(segmentation, enabled=False, llm_controlled=False,
                                        streaming_mode="buffered")
-                streaming = False
             elif segment_mode == "natural" and segmentation.enabled:
                 segmentation = replace(segmentation, llm_controlled=True, streaming_mode="buffered")
-                streaming = False
             guidance = {
                 "brief": "简洁回应，保留完成任务所需的信息。",
                 "normal": "按自然对话长度回应，不刻意拉长。",

@@ -150,8 +150,8 @@ class ResponsesProviderTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(adapter.kind, "openai_responses")
         self.assertEqual(adapter.local_provider().transport, "astrbot_openai_responses")
-        self.assertFalse(adapter.streaming_supported)
-        self.assertFalse(adapter.streaming)
+        self.assertTrue(adapter.streaming_supported)
+        self.assertTrue(adapter.streaming)
 
     async def test_catalog_lists_responses_provider_with_its_own_transport(self):
         native, _state = make_provider()
@@ -462,9 +462,9 @@ class StagingStreamingReportTests(unittest.TestCase):
         with patch("companion_v2.adapters.astrbot.staging.require", lambda value: value):
             report = session._inspect(None)
         self.assertEqual(report["model_transport"], "astrbot_openai_responses")
-        self.assertFalse(report["streaming"]["available"])
-        self.assertFalse(report["streaming"]["ready"])
-        self.assertEqual(report["streaming"]["reason"], "streaming_transport_unavailable")
+        self.assertTrue(report["streaming"]["available"])
+        self.assertTrue(report["streaming"]["ready"])
+        self.assertIsNone(report["streaming"]["reason"])
 
 
 class ChatCompletionsRegressionTests(NativeFixture, unittest.IsolatedAsyncioTestCase):

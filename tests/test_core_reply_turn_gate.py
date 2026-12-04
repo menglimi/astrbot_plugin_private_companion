@@ -536,7 +536,6 @@ class TurnGateTests(unittest.IsolatedAsyncioTestCase):
         for first, streaming, buffered in (
             (tool_round(decorated="at"), False, True),
             (tool_round(media=True), False, True),
-            (tool_round(), True, False),
         ):
             with self.subTest(first=first, streaming=streaming):
                 result = await self.run_turn(
@@ -544,12 +543,19 @@ class TurnGateTests(unittest.IsolatedAsyncioTestCase):
                     skip_after=2, streaming=streaming, buffered=buffered,
                 )
                 self.assertIn(BODY, result["text"])
-                if streaming:
-                    self.assertEqual(result["provider"].responses[0].completion_text, BODY)
-                else:
-                    self.assertIn(BODY, [getattr(part, "text", "")
-                                         for part in result["messages"][1].content or ()])
+                self.assertIn(BODY, [getattr(part, "text", "")
+                                     for part in result["messages"][1].content or ()])
                 self.assertNotIn(OTHER, result["text"])
+        # Under incremental streaming (buffered=False), the turn gate now holds
+        # tool-round fragments until tool-call resolution, so a skip cleanly
+        # discards the draft without leaking transition prose.
+        streamed_skip = await self.run_turn(
+            [tool_round(), tool_round(LATER, call_id="call-2"), text_round(OTHER)],
+            skip_after=2, streaming=True, buffered=False,
+        )
+        self.assertEqual(streamed_skip["text"] + streamed_skip["sent"], "")
+        finals = [item for item in streamed_skip["provider"].responses if not getattr(item, "is_chunk", False)]
+        self.assertEqual(finals[0].completion_text, "")
 
     async def test_skip_discards_draft_at_step_limit_and_on_error(self):
         for ending in (silent_round(), failed_round(), raising_round()):
@@ -615,12 +621,12 @@ class TurnGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["text"], BODY + BODY, "fail open: duplicate, never silent")
         self.assertTrue(result["gate"]["failed"])
 
-    async def test_a_streaming_turn_without_a_buffered_downstream_keeps_its_fragments(self):
-        # Known residual: when nothing collects the fragments the gate can only
-        # withhold the final response. The identical answer is left to the send
-        # side, and no text is ever lost.
+    async def test_a_streaming_turn_without_a_buffered_downstream_withholds_tool_round_draft(self):
+        # Incremental streaming with tools offered holds fragments per round
+        # until tool-call resolution, eliminating tool-turn double-send.
         result = await self.run_turn([tool_round(), text_round(BODY)], streaming=True, buffered=False)
-        self.assertEqual(result["text"], BODY + BODY)
+        self.assertEqual(result["text"], BODY)
+        self.assertTrue(result["gate"]["hold_fragments"])
 
     # -- the gate does not depend on the provider's tool round role ----------
     async def test_the_tool_round_role_and_call_ids_do_not_change_the_outcome(self):

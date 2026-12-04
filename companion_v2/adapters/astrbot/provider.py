@@ -24,7 +24,7 @@ from companion_v2.model_gateway.response_diagnostics import ResponseDiagnostics,
 from .model_wire import build_wire, decode_response, decode_text_response, estimate_wire_tokens
 from .native import check_version, native_id
 from .memory_output import capture, explicit_refusal, response_format, responses_text_format
-from .streaming import StreamTranscript
+from .streaming import NativeStreamAccumulator, StreamTranscript
 from .response_diagnostics import observe_completion
 from .provider_transport import definitely_not_sent, extract_error_status_code, rejected_before_generation
 
@@ -504,13 +504,22 @@ class AstrBotTextProvider:
         self._tariff_resolver = tariff_resolver if callable(tariff_resolver) else None
         if type(streaming) is not bool:
             raise ValueError("streaming must be an explicit boolean")
-        # 只有 Chat Completions 的 chunk 协议与 StreamTranscript 兼容。Responses
-        # 的 _query_stream 产出 LLMResponse 事件，Gemini 同样是另一套协议：没有
-        # 完整验证过的 transcript 前一律降级为一次性返回，不能假装支持流式。
-        self.streaming_supported = self.kind == "openai"
+        # OpenAI Chat Completions 使用 StreamTranscript 校验 chunk；原生 Gemini /
+        # OpenAI Responses / Compat / Native 使用 NativeStreamAccumulator 走 SSE
+        # _query_stream / text_chat_stream 保活并累积完整响应，缺省流式方法时自动降级非流式。
+        has_native_stream = (
+            self.kind in ("gemini", "openai_responses", "native")
+            and (callable(getattr(self.native, "_query_stream", None))
+                 or callable(getattr(self.native, "text_chat_stream", None)))
+        )
+        has_compat_stream = (
+            self.kind == "compat"
+            and callable(getattr(self.native, "text_chat_stream", None))
+        )
+        self.streaming_supported = self.kind == "openai" or has_native_stream or has_compat_stream
         if streaming and not self.streaming_supported:
             streaming = False
-        if streaming and not callable(getattr(self.native, "_query_stream", None)):
+        if streaming and self.kind == "openai" and not callable(getattr(self.native, "_query_stream", None)):
             raise ValueError("the verified native provider has no streaming transport")
         self.streaming = streaming
         self.maximum_output_tokens, self.maximum_input_estimate = maximum_output_tokens, maximum_input_estimate
@@ -811,6 +820,7 @@ class AstrBotTextProvider:
         parse_failed = False
         verified_refusal = False
         transcript = None
+        native_stream = None
         response = None
         diagnostics = ResponseDiagnostics()
         try:
@@ -824,23 +834,70 @@ class AstrBotTextProvider:
             self._current()
             native = copy(self.native)
             native.provider_config = deepcopy(self.config)
+            streaming = self.streaming if envelope.original.streaming is None else envelope.original.streaming
+
+            def _build_incremental_prefix_handler():
+                if not (envelope.on_reply_prefix is not None
+                        and envelope.original.output_format == "conversation"
+                        and envelope.original.streaming_mode == "incremental"):
+                    return None
+                from .reply_stream import OrderedReplyStream
+                reply_stream = OrderedReplyStream(wire)
+
+                async def on_content(fragment):
+                    draft = reply_stream.feed(fragment)
+                    if draft is not None and (envelope.reply_prefix_ready is None or envelope.reply_prefix_ready(draft)):
+                        self._current()
+                        await self.bridge.verify_role(envelope.original.event.scope, envelope.original.role_binding,
+                                                      envelope.original.host_role_instruction)
+                        await envelope.on_reply_prefix(draft)
+                return on_content
+
             if self.kind == "compat":
-                # Providers that expose only AstrBot's public text_chat surface
-                # (for example plugin-provided MiMo/relay classes) still work
-                # for one-shot tasks.  V2 cannot own their tool loop, so the
-                # local capability set omits tools; the prompt and decoder are
-                # the same as every other transport.
-                response = await native.text_chat(prompt=None,
-                    contexts=deepcopy(wire.messages),
-                    model=envelope.model_override or self.model,
-                    request_max_retries=1)
+                # Providers that expose only AstrBot's public text_chat /
+                # text_chat_stream surface (for example plugin-provided
+                # MiMo/relay classes) still work for one-shot tasks.  V2 cannot
+                # own their tool loop, so the local capability set omits tools;
+                # the prompt and decoder are the same as every other transport.
+                compat_model = envelope.model_override or self.model
+                if streaming and callable(getattr(native, "text_chat_stream", None)):
+                    native_stream = NativeStreamAccumulator(_build_incremental_prefix_handler())
+                    try:
+                        response = await native_stream.query(
+                            native,
+                            {"model": compat_model, "messages": deepcopy(wire.messages)},
+                            None,
+                            fallback_contexts=deepcopy(wire.messages),
+                            compat=True,
+                        )
+                    except NotImplementedError:
+                        if native_stream.emitted:
+                            raise
+                        logger.info("[CompanionV2] Compat 模型不支持流式接口，自动回退非流式 provider=%s",
+                                    self.provider_id)
+                        native_stream = None
+                        response = await native.text_chat(prompt=None,
+                            contexts=deepcopy(wire.messages),
+                            model=compat_model,
+                            request_max_retries=1)
+                else:
+                    response = await native.text_chat(prompt=None,
+                        contexts=deepcopy(wire.messages),
+                        model=compat_model,
+                        request_max_retries=1)
                 if response is None:
                     raise ValueError("compat provider returned no result")
                 observed.append(response)
                 diagnostics = observe_completion(response)
                 verified_refusal = explicit_refusal(response)
-                usage = self._usage(response)
-                receipt = self._receipt(response, receipt)
+                raw_compat = (
+                    native_stream.usage_receipt
+                    if (native_stream is not None and native_stream.usage_receipt
+                        and getattr(response, "usage", None) is None)
+                    else response
+                )
+                usage = self._usage(raw_compat)
+                receipt = self._receipt(raw_compat, receipt)
                 self._current()
                 await self.bridge.verify_role(envelope.original.event.scope,
                     envelope.original.role_binding, envelope.original.host_role_instruction)
@@ -864,25 +921,14 @@ class AstrBotTextProvider:
                 native.client = _DeveloperRequestTrace(native.client, self.provider_id,
                     getattr(envelope.original.event, "event_id",
                             getattr(envelope.original.event, "request_id", "unknown"))).client_view()
-            streaming = self.streaming if envelope.original.streaming is None else envelope.original.streaming
-            if self.kind != "openai":
-                streaming = False
-            if streaming and envelope.original.output_format == "conversation":
+            if streaming and self.kind == "openai":
                 if not callable(getattr(native, "_query_stream", None)):
                     raise ValueError("native streaming transport is unavailable")
-                on_content = None
-                if envelope.on_reply_prefix is not None and envelope.original.streaming_mode == "incremental":
-                    from .reply_stream import OrderedReplyStream
-                    reply_stream = OrderedReplyStream(wire)
-
-                    async def on_content(fragment):
-                        draft = reply_stream.feed(fragment)
-                        if draft is not None and (envelope.reply_prefix_ready is None or envelope.reply_prefix_ready(draft)):
-                            self._current()
-                            await self.bridge.verify_role(envelope.original.event.scope, envelope.original.role_binding,
-                                                          envelope.original.host_role_instruction)
-                            await envelope.on_reply_prefix(draft)
-                transcript = StreamTranscript(native.client, on_content)
+                transcript = StreamTranscript(native.client, _build_incremental_prefix_handler())
+            elif streaming and self.kind in ("gemini", "openai_responses", "native"):
+                if (callable(getattr(native, "_query_stream", None))
+                        or callable(getattr(native, "text_chat_stream", None))):
+                    native_stream = NativeStreamAccumulator(_build_incremental_prefix_handler())
             tool_specs = [self.function_tool_type(**t, handler=None) for t in wire.tools]
             structured_tool = None
             if (self.is_anthropic and wire.output_format not in ("conversation", "memory_reflection")
@@ -1027,8 +1073,23 @@ class AstrBotTextProvider:
                                     diagnostics=diagnostics)
         failure = ModelFailure.TRANSPORT
         async def dispatch_once():
-            return (await transcript.query(native, payload, tools) if transcript is not None
-                    else await native._query(payload, tools, request_max_retries=1))
+            nonlocal native_stream
+            if transcript is not None:
+                return await transcript.query(native, payload, tools)
+            if native_stream is not None:
+                try:
+                    return await native_stream.query(
+                        native, payload, tools,
+                        fallback_contexts=deepcopy(wire.messages),
+                    )
+                except NotImplementedError:
+                    if native_stream.emitted:
+                        raise
+                    logger.info("[CompanionV2] 模型不支持流式接口，自动回退非流式 provider=%s kind=%s",
+                                self.provider_id, self.kind)
+                    native_stream = None
+                    return await native._query(payload, tools, request_max_retries=1)
+            return await native._query(payload, tools, request_max_retries=1)
         try:
             try:
                 response = await dispatch_once()
@@ -1042,23 +1103,31 @@ class AstrBotTextProvider:
                     logger.info("[CompanionV2] 模型协议不接受 response_format，降级重试 provider=%s error_type=%s",
                                 self.provider_id, type(error).__name__)
                     payload.pop("response_format", None)
+                    if transcript is not None and transcript.stream is None:
+                        transcript = StreamTranscript(transcript.client, transcript.on_content)
+                    if native_stream is not None and not native_stream.emitted:
+                        native_stream = NativeStreamAccumulator(native_stream.on_content)
                     response = await dispatch_once()
                 elif "response_mime_type" in payload and self._response_format_unsupported(error):
                     logger.info("[CompanionV2] 模型协议不接受 response_mime_type，降级重试 provider=%s error_type=%s",
                                 self.provider_id, type(error).__name__)
                     payload.pop("response_mime_type", None)
+                    if native_stream is not None and not native_stream.emitted:
+                        native_stream = NativeStreamAccumulator(native_stream.on_content)
                     response = await dispatch_once()
                 else:
                     raise
             if self.kind != "openai":
-                # Gemini 与 Responses 的 _query 都返回宿主归一化的 LLMResponse；
+                # Gemini 与 Responses 的 _query / _query_stream 都返回宿主归一化的 LLMResponse；
                 # 没有 ChatCompletion 解析钩子，直接观察该结果。
                 observed.append(response)
                 diagnostics = observe_completion(response)
                 verified_refusal = explicit_refusal(response)
             logger.debug("[CompanionV2][开发者追踪] 模型原始回复 provider=%s response=%s",
                          self.provider_id, _developer_completion(response))
-            raw = transcript.usage_receipt if transcript is not None and transcript.usage_receipt else (observed[-1] if observed else None)
+            raw = (transcript.usage_receipt if transcript is not None and transcript.usage_receipt
+                   else native_stream.usage_receipt if native_stream is not None and native_stream.usage_receipt
+                   else (observed[-1] if observed else None))
             usage = self._usage(raw)
             receipt = self._receipt(raw, receipt)
             failure = ModelFailure.PROVIDER_RECHECK
@@ -1111,7 +1180,9 @@ class AstrBotTextProvider:
         except Exception as error:
             logger.debug("[CompanionV2][开发者追踪] 模型回复处理失败 provider=%s stage=%s error_type=%s",
                          self.provider_id, failure.value, type(error).__name__, exc_info=True)
-            raw = transcript.usage_receipt if transcript is not None and transcript.usage_receipt else (observed[-1] if observed else None)
+            raw = (transcript.usage_receipt if transcript is not None and transcript.usage_receipt
+                   else native_stream.usage_receipt if native_stream is not None and native_stream.usage_receipt
+                   else (observed[-1] if observed else None))
             native_failure = _responses_failure(error) if self.kind == "openai_responses" else None
             if native_failure is ModelFailure.REFUSAL:
                 try:
@@ -1157,7 +1228,8 @@ class AstrBotTextProvider:
             diagnostics = replace(diagnostics, error_type=error_type,
                 error_code=task_error_code, status_code=status_code)
             status_label = status_code if status_code is not None else "unavailable"
-            if (raw is None and transcript is None
+            stream_started = bool(transcript is not None or (native_stream is not None and native_stream.emitted))
+            if (raw is None and not stream_started
                     and (definitely_not_sent(error) or rejected_before_generation(error))):
                 logger.warning(
                     "[CompanionV2] 模型请求确认未生成，标记为未开始 provider=%s model=%s failure=%s "
