@@ -278,12 +278,19 @@ async def receive_notice(controller, event):
             result = controller.session.application.platform_recall(record)
             if result.failure is None:
                 counts = result.unwrap()
+                from .core_reply import abort_active_core_reply
+                aborted = abort_active_core_reply(
+                    record,
+                    record.message_id,
+                    application=controller.session.application,
+                    now=getattr(controller, "now", None),
+                )
                 logger.info(
                     "[CompanionV2] 已记录消息撤回 notice=%s scope=%s message_id=%s "
-                    "withdrawn_inputs=%s revoked_quotes=%s recalled_replies=%s cancelled=%s",
+                    "withdrawn_inputs=%s revoked_quotes=%s recalled_replies=%s cancelled=%s aborted_active=%s",
                     record.kind.value, record.native_scope_id, record.message_id,
                     counts.get("withdrawn_inputs", 0), counts.get("revoked_quotes", 0),
-                    counts.get("recalled_replies", 0), counts.get("cancelled", 0))
+                    counts.get("recalled_replies", 0), counts.get("cancelled", 0), aborted)
             return result
         except TaskError as error:
             return Outcome.failed(error.code, str(error))

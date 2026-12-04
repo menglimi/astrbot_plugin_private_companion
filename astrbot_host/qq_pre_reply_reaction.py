@@ -142,7 +142,7 @@ def _inbound_message_id(event: Any) -> int | None:
             message_id = int(value)
         except (TypeError, ValueError):
             continue
-        if message_id > 0:
+        if message_id != 0:
             return message_id
     return None
 

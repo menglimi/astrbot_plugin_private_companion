@@ -428,8 +428,9 @@ async def _fetch_forward_nodes(
         {"message_id": forward_id},
         {"id": forward_id},
     ]
-    if forward_id.isdigit():
-        numeric = int(forward_id)
+    from companion_v2.adapters.astrbot.history import parse_signed_int
+    numeric = parse_signed_int(forward_id)
+    if numeric is not None and numeric != 0:
         params_list.extend([{"message_id": numeric}, {"id": numeric}])
 
     for params in params_list:
