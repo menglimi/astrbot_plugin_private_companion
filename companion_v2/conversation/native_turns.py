@@ -25,6 +25,7 @@ from companion_v2.storage.native_dedup import (
     store_context_json,
     store_role_instruction,
 )
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.storage.runtime import table_exists
 
 from .messages import source_from_document
@@ -177,18 +178,15 @@ def latest(runtime, context_key):
         ORDER BY observed_at DESC, rowid DESC LIMIT 1""", (context_key,)), runtime=runtime)
 
 
-def latest_scope(runtime, scope):
-    if not turns_available(runtime):
-        return None
-    scope_params = (
-        scope.installation_id,
-        scope.platform,
-        scope.kind.value,
-        scope.native_scope_id,
-        scope.bot_id,
-        scope.account_id,
-        scope.session_id,
-    )
+_NATIVE_TURN_TABLES = frozenset({"conversation_native_turns"})
+_NATIVE_SCOPE_TABLES = frozenset({
+    "conversation_native_turns",
+    "conversation_contexts",
+    "role_instruction_blobs",
+})
+
+
+def _load_latest_scope(runtime, scope_params):
     hashes = matching_context_hashes(
         runtime,
         """json_extract(context_json, '$.audience.scope.installation_id') = ?
@@ -230,6 +228,27 @@ def latest_scope(runtime, scope):
           AND json_extract(context_json, '$.audience.scope.account_id') = ?
           AND json_extract(context_json, '$.audience.scope.session_id') = ?
         ORDER BY observed_at DESC, rowid DESC LIMIT 1""", scope_params), runtime=runtime)
+
+
+def latest_scope(runtime, scope):
+    if not turns_available(runtime):
+        return None
+    scope_params = (
+        scope.installation_id,
+        scope.platform,
+        scope.kind.value,
+        scope.native_scope_id,
+        scope.bot_id,
+        scope.account_id,
+        scope.session_id,
+    )
+    cached = cached_read(
+        runtime,
+        ("native_turns.latest_scope", scope_params),
+        _NATIVE_SCOPE_TABLES,
+        lambda: _load_latest_scope(runtime, scope_params),
+    )
+    return dict(cached) if cached is not None else None
 
 
 def latest_input(runtime, context_key):
@@ -357,21 +376,30 @@ def has_open_turn(runtime, context_key, *, scope_kind=None):
     """True when any admitted turn for this context is still prepared or running."""
     if not turns_available(runtime):
         return False
-    if scope_kind:
+
+    def _load() -> bool:
+        if scope_kind:
+            return runtime.read_one(
+                """SELECT 1 FROM conversation_native_turns
+                   WHERE scope_kind = ? AND context_key = ?
+                     AND generation_state IN ('prepared', 'running')
+                   LIMIT 1""",
+                (scope_kind, context_key),
+            ) is not None
         return runtime.read_one(
             """SELECT 1 FROM conversation_native_turns
-               WHERE scope_kind = ? AND context_key = ?
+               WHERE context_key = ?
                  AND generation_state IN ('prepared', 'running')
                LIMIT 1""",
-            (scope_kind, context_key),
+            (context_key,),
         ) is not None
-    return runtime.read_one(
-        """SELECT 1 FROM conversation_native_turns
-           WHERE context_key = ?
-             AND generation_state IN ('prepared', 'running')
-           LIMIT 1""",
-        (context_key,),
-    ) is not None
+
+    return cached_read(
+        runtime,
+        ("native_turns.has_open_turn", scope_kind or "", context_key),
+        _NATIVE_TURN_TABLES,
+        _load,
+    )
 
 
 def latest_turn_activity(runtime, context_key, *, end=None, after=None):

@@ -4,6 +4,7 @@ It never substitutes a principal, issues a grant or opens another owner's data.
 Sharing CORE applies only within that explicit persona's private route, NOT to
 Dashboard/system administrator membership. Original explicit bans remain vetoes.
 """
+from copy import deepcopy
 import json
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.refs import ScopeKind
@@ -14,7 +15,7 @@ REVISION_BASE = 1_000_000_000
 CONFIRMATION = "share-private-identity-and-permissions"
 
 
-def group_for_scope(runtime, subject, scope, at):
+def _group_for_scope_readonly(runtime, subject, scope, at):
     if scope is None or scope.kind is not ScopeKind.PRIVATE:
         return None
     check = getattr(runtime, "private_account_link_persona", None)
@@ -24,11 +25,16 @@ def group_for_scope(runtime, subject, scope, at):
     if not resolved.is_success:
         return None
     role = resolved.unwrap().role.subject_id
-    return next((group for group in PrivateAccountLinks(runtime).read()["groups"]
+    return next((group for group in PrivateAccountLinks(runtime)._read_readonly()["groups"]
         if group.get("identity", {}).get("enabled") is True and any(
             (m["subject_id"], m["role_id"], m["platform"], m["bot_id"], m["account_id"], m["native_account_id"]) ==
             (subject.subject_id, role, scope.platform, scope.bot_id, scope.account_id, scope.native_scope_id)
             and check(m) == group["persona_id"] for m in group["members"])), None)
+
+
+def group_for_scope(runtime, subject, scope, at):
+    group = _group_for_scope_readonly(runtime, subject, scope, at)
+    return deepcopy(group) if group is not None else None
 
 
 def validate_identity(value):
@@ -40,20 +46,25 @@ def validate_identity(value):
         raise TaskError("account_link_identity_invalid", "select a private identity tier and explicit managed permissions")
 
 
-def effective(runtime, subject, scope, at):
-    group = group_for_scope(runtime, subject, scope, at)
+def _effective_readonly(runtime, subject, scope, at):
+    group = _group_for_scope_readonly(runtime, subject, scope, at)
     return group.get("identity") if group else None
 
 
+def effective(runtime, subject, scope, at):
+    identity = _effective_readonly(runtime, subject, scope, at)
+    return deepcopy(identity) if identity is not None else None
+
+
 def project_status(runtime, subject, scope, at, status):
-    group = group_for_scope(runtime, subject, scope, at)
+    group = _group_for_scope_readonly(runtime, subject, scope, at)
     if not group:
         return status
     from companion_v2.identity_policy.grants import PERSON_PERMISSION_GRANT_PREFIX
     from companion_v2.identity_policy.models import GrantState
     grants = PersistentIdentityDirectory(runtime).grants_for_subject(subject)
     identity = group["identity"]
-    revision = REVISION_BASE + PrivateAccountLinks(runtime).read()["revision"]
+    revision = REVISION_BASE + PrivateAccountLinks(runtime)._read_readonly()["revision"]
     result = {**status, "local_identity_tier": status["identity_tier"], "identity_tier": identity["tier"],
         "identity_revision": revision, "policy_revision": revision,
         "shared_identity": {"group_id": group["id"], "scope": "private-persona", "system_administrator": False}}

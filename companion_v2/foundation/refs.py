@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
+from functools import cached_property
 import hashlib
 import json
 
@@ -94,7 +95,7 @@ class ScopeRef:
     def restore(cls, value: dict) -> ScopeRef:
         return cls(**{**value, "kind": ScopeKind(value["kind"])})
 
-    @property
+    @cached_property
     def key(self) -> str:
         return hashlib.sha256(json.dumps(self.document(), sort_keys=True, separators=(",", ":"),
                                          ensure_ascii=True).encode("utf-8")).hexdigest()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from functools import cached_property
 import hashlib
 import json
 from types import MappingProxyType
@@ -99,7 +100,7 @@ class ConfigTarget:
             result["subject_id"] = self.subject.subject_id
         return result
 
-    @property
+    @cached_property
     def key(self) -> str:
         return fingerprint(self.document())
 
