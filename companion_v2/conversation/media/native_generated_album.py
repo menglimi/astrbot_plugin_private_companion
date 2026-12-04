@@ -188,14 +188,14 @@ def _origin_key_meta(owner, context, *, include_groups=False, origin_kind=None, 
         from .generated import IMAGE_ACTIONS
         try:
             task_rows = owner.runtime.read_all(
-                """SELECT DISTINCT t.origin_key, t.record_json
+                f"""SELECT DISTINCT t.origin_key, t.record_json
                    FROM runtime_metadata m
                    JOIN execution_tasks t ON t.task_id = json_extract(m.value, '$.task_id')
-                   WHERE m.key >= ? AND m.key < ?
+                   WHERE m.key >= '{PREFIX}' AND m.key < '{PREFIX_END}' AND json_valid(m.value)
                      AND json_extract(m.value, '$.action') IN (?,?,?)
                      AND json_extract(m.value, '$.state') = 'succeeded'
                      AND t.state = 'succeeded'""",
-                (PREFIX, PREFIX_END, *sorted(IMAGE_ACTIONS)),
+                (*sorted(IMAGE_ACTIONS),),
             )
         except sqlite3.OperationalError:
             task_rows = ()
@@ -236,11 +236,11 @@ def _selection(owner, context, *, origin_keys=None, include_groups=False, origin
                      origin_kind=origin_kind, origin_scope_id=origin_scope_id)
         if origin_keys is None else tuple(origin_keys)
     )
-    return ("""FROM runtime_metadata m JOIN execution_tasks t ON t.task_id = json_extract(m.value, '$.task_id')
-        WHERE m.key >= ? AND m.key < ? AND json_extract(m.value, '$.origin_key') IN
+    return (f"""FROM runtime_metadata m JOIN execution_tasks t ON t.task_id = json_extract(m.value, '$.task_id')
+        WHERE m.key >= '{PREFIX}' AND m.key < '{PREFIX_END}' AND json_valid(m.value) AND json_extract(m.value, '$.origin_key') IN
             (SELECT value FROM json_each(?))
         AND json_extract(m.value, '$.action') IN (?,?,?)""",
-            (PREFIX, PREFIX_END, encode(keys), *sorted(IMAGE_ACTIONS)))
+            (encode(keys), *sorted(IMAGE_ACTIONS)))
 
 
 def _album_descriptors(external, row):

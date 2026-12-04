@@ -578,6 +578,16 @@ def has_unhashed_context_rows(
                 )
                 is not None
             )
+        elif table == "astrbot_core_reply_observations":
+            found = (
+                _read_one(
+                    runtime_or_conn,
+                    "SELECT 1 FROM astrbot_core_reply_observations "
+                    "WHERE COALESCE(context_hash, '') = '' LIMIT 1",
+                    (),
+                )
+                is not None
+            )
         else:
             found = (
                 _read_one(

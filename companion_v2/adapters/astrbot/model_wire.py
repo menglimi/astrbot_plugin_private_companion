@@ -3,12 +3,18 @@
 from dataclasses import dataclass, field
 import base64
 import json
+import logging
 import math
 import re
 from types import MappingProxyType
 
 from companion_v2.conversation.foreground import ClaimKind, DraftClaim, ModelDraft
 from companion_v2.device.prompt_image import PhonePromptImage
+from companion_v2.execution.json_extract import (
+    extract_unique_json_object,
+    strict_json,
+    unwrap_code_fence,
+)
 from companion_v2.execution.models import digest, encode, encode_prompt
 from companion_v2.model_gateway.cache_diagnostics import estimated_text_tokens
 from companion_v2.model_gateway.media_budget import (
@@ -65,34 +71,7 @@ BACKGROUND_OUTPUT_NOTES = {
 }
 
 
-def strict_json(text):
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate JSON field")
-            result[key] = value
-        return result
-    def constant(_):
-        raise ValueError("nonfinite JSON number")
-    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
-
-
-_CODE_FENCE = re.compile(r"\A```[A-Za-z0-9_+.-]*[ \t]*\r?\n?(.*?)\r?\n?```[ \t]*\Z", re.S)
-
-
-def unwrap_code_fence(text):
-    """Strip exactly one Markdown fence that wraps the whole response.
-
-    Some relays drop ``response_format=json_object`` yet still ask the model for
-    JSON, and Claude-style replies come back as ```json … ```. Only a response
-    that is *entirely* one fence is unwrapped here. Each output contract decides
-    whether to accept any text outside that fence.
-    """
-    if not isinstance(text, str):
-        return text
-    match = _CODE_FENCE.match(text.strip())
-    return match.group(1).strip() if match is not None else text
+logger = logging.getLogger(__name__)
 
 
 def tool_alias(action):
@@ -492,26 +471,25 @@ def decode_text_response(raw_text, wire):
     """Decode a completed text response from a native non-OpenAI provider."""
     if not isinstance(raw_text, str) or len(raw_text) > 131072:
         raise ValueError("final result exceeds the wire limit")
-    json_text = unwrap_code_fence(raw_text)
-    try:
-        value = strict_json(json_text)
-    except json.JSONDecodeError:
-        if wire.output_format != "proactive_contact" or len(raw_text) > 65536:
-            raise
-        start, end = json_text.find("{"), json_text.rfind("}")
-        if (start < 0 or end < start
-                or any(char in "{}[]" for char in json_text[:start] + json_text[end + 1:])):
-            raise
-        # A single complete object may be surrounded by a fence or commentary.
-        # Parsing the whole span also rejects two objects or incomplete outer JSON.
-        json_text = json_text[start:end + 1]
-        value = strict_json(json_text)
-        raw_text = json_text
+    extracted = extract_unique_json_object(raw_text)
+    json_text = extracted.json_text
+    value = extracted.value
+    if extracted.parse_state == "salvaged":
+        logger.warning(
+            "[CompanionV2] 模型响应包含对象外文本，已安全提取唯一 JSON 对象 "
+            "parse_state=salvaged output_format=%s raw_chars=%d json_chars=%d prose_chars=%d",
+            wire.output_format,
+            len(raw_text),
+            len(json_text),
+            extracted.prose_chars,
+        )
     if wire.output_format != "conversation":
         if not isinstance(value, dict) or len(raw_text) > 65536:
             raise ValueError("private writing requires a bounded structured result")
-        # The journal owner validates fields and provenance before saving anything.
-        return ModelDraft(json_text if wire.output_format == "content_authoring" else raw_text, ()), ()
+        # Always return the clean extracted json_text so downstream json.loads()
+        # works for every non-conversation format (proactive_contact, role_state,
+        # calendar_planning, content_authoring, etc.).
+        return ModelDraft(json_text, ()), ()
     if not isinstance(value, dict) or set(value) not in (
             {"text", "claims"}, {"text", "claims", "images"},
             {"action", "text", "claims"}, {"action", "text", "claims", "images"}):
