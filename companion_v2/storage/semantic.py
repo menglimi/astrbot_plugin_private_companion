@@ -312,29 +312,21 @@ class SemanticStore:
         return isinstance(value, (bytes, bytearray, memoryview)) and bytes(value).startswith(REACTION_FILE_MARKER)
 
     def _store_reaction_bytes(self, content: bytes, *, mime_type: str = "") -> bytes:
+        from .fs_paths import atomic_write_bytes
+
         raw = bytes(content)
         if not raw or self.is_reaction_file_marker(raw):
             return raw
         digest_hex = hashlib.sha256(raw).hexdigest()
         ext = image_extension(raw, mime_type)
         rel = f"{digest_hex[:2]}/{digest_hex}{ext}"
-        target_dir = self.reaction_media_root / digest_hex[:2]
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / f"{digest_hex}{ext}"
-        if not target.is_file() or target.stat().st_size != len(raw):
-            fd, tmp_name = tempfile.mkstemp(prefix=".react-", suffix=".tmp", dir=target_dir)
-            try:
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(raw)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_name, target)
-            finally:
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
+        target = self.reaction_media_root / digest_hex[:2] / f"{digest_hex}{ext}"
+        atomic_write_bytes(target, raw, prefix=".react-", suffix=".tmp")
         return REACTION_FILE_MARKER + rel.encode("ascii")
 
     def _load_reaction_bytes(self, value):
+        from .fs_paths import read_file_bytes
+
         if value is None:
             return None
         if isinstance(value, (bytearray, memoryview)):
@@ -349,7 +341,7 @@ class SemanticStore:
             raise TaskError("reaction_media_corrupt", "reaction media marker is invalid")
         path = self.reaction_media_root / rel
         try:
-            return path.read_bytes()
+            return read_file_bytes(path)
         except OSError as error:
             raise TaskError("reaction_media_missing", "reaction media file is unavailable") from error
 

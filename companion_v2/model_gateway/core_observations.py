@@ -662,8 +662,54 @@ def query_observed_model_catalog(runtime, *, role_key_value=None):
     ]
 
 
+def _slim_signature_dict(sig):
+    """Strip bloated per-material ``context_hashes`` arrays while preserving digests & token counts."""
+    if type(sig) is not dict:
+        return sig
+    hashes = sig.get("context_hashes")
+    if isinstance(hashes, list) and hashes:
+        return {**sig, "context_hashes": []}
+    return sig
+
+
+def slim_observation_record(record):
+    """Return a slimmed copy of one core-reply telemetry record with zero metric loss.
+
+    Never touches conversation history or token/cache/latency counters; only strips
+    redundant large hash arrays (e.g. legacy 256-entry ``context_hashes`` blobs that
+    caused ``record_json`` to bloat to 38 KB–1.8 MB per row).
+    """
+    if type(record) is not dict:
+        return record
+    changed = False
+    out = dict(record)
+    hook_sig = out.get("request_hook_signature")
+    slim_hook = _slim_signature_dict(hook_sig)
+    if slim_hook is not hook_sig:
+        out["request_hook_signature"] = slim_hook
+        changed = True
+    requests = out.get("requests")
+    if isinstance(requests, list) and requests:
+        new_requests = []
+        req_changed = False
+        for req in requests:
+            if type(req) is dict and "signature" in req:
+                orig_sig = req["signature"]
+                slim_sig = _slim_signature_dict(orig_sig)
+                if slim_sig is not orig_sig:
+                    new_requests.append({**req, "signature": slim_sig})
+                    req_changed = True
+                    continue
+            new_requests.append(req)
+        if req_changed:
+            out["requests"] = new_requests
+            changed = True
+    return out if changed else record
+
+
 def record_observation(runtime, context, record):
     """Revision fences let asynchronous snapshots finish in any order."""
+    record = slim_observation_record(record)
     _validate_record(record)
     _ensure_schema(runtime)
     raw_ctx = encode(context)

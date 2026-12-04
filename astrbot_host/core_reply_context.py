@@ -285,8 +285,105 @@ def _window_static_contract_features(application, context, settings, at) -> dict
     else:
         features["group_core"] = True
         features["private_group_context"] = True
+        from .core_reply_decision import group_admission_pre_gate_active
+        features["group_admission_pre_settled"] = group_admission_pre_gate_active(application, context)
 
     return features
+
+
+def has_narrow_expression_style_candidates(application, context, at) -> bool:
+    """Return True when this turn has adopted style rules gated on a non-``any`` intent."""
+    if application is None or context is None:
+        return False
+    messages = getattr(application, "messages", None)
+    owner = getattr(messages, "expression_style_context", None)
+    runtime = getattr(application, "runtime", None)
+    if owner is None or runtime is None:
+        return False
+    try:
+        from companion_v2.expression.configuration import read_settings
+        from companion_v2.expression import learning as style_learning
+
+        policy = read_settings(runtime, context)
+        if not policy.applies_to(context):
+            return False
+        snapshot = owner.capture(context, at, policy=policy)
+        if not isinstance(snapshot, Mapping) or snapshot.get("state") != "ready":
+            return False
+        refs = snapshot.get("references") or ()
+        signal_ids = [ref["signal_id"] for ref in refs if isinstance(ref, Mapping) and ref.get("signal_id")]
+        if not signal_ids:
+            return False
+        placeholders = ",".join("?" * len(signal_ids))
+        rows = runtime.read_all(
+            f"SELECT applicability_json FROM expression_style_signals "
+            f"WHERE state = 'adopted' AND signal_id IN ({placeholders})",
+            tuple(signal_ids),
+        )
+        for row in rows:
+            try:
+                applicability = style_learning.normalize_applicability(json.loads(row["applicability_json"]))
+            except (TypeError, ValueError, KeyError):
+                continue
+            if applicability.get("intent", "any") != "any":
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _narrow_expression_style_contributions(contributions, style_decision, *, max_rules):
+    """Narrow candidate-pool expression style rules by Laya reply_intent/reply_style."""
+    if not contributions:
+        return (), ()
+    from companion_v2.expression import learning as style_learning
+
+    summary = None
+    non_rule = []
+    selected_rules = []
+    selected_ids = []
+    for item in contributions:
+        if item.purpose == "expression_style_context":
+            summary = item
+            continue
+        if item.purpose != "expression_style_rule":
+            non_rule.append(item)
+            continue
+        if max_rules is not None and len(selected_rules) >= max_rules:
+            continue
+        if item.state is not ContributionState.READY or not item.payload:
+            continue
+        try:
+            payload = json.loads(item.payload)
+            applicability = style_learning.normalize_applicability(payload.get("applicability"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if style_learning.laya_intent_matches(applicability, style_decision):
+            selected_rules.append(item)
+            signal_id = payload.get("signal_id")
+            if isinstance(signal_id, str) and signal_id:
+                selected_ids.append(signal_id)
+    if not selected_rules:
+        if summary is not None and summary.state is not ContributionState.READY:
+            return (summary, *non_rule), ()
+        return tuple(non_rule), ()
+    narrowed = []
+    if summary is not None:
+        if summary.state is ContributionState.READY and summary.payload:
+            try:
+                details = json.loads(summary.payload)
+                details["rules_injected"] = len(selected_rules)
+                details["selection_partial"] = len(selected_rules) < details.get("rules_available", len(selected_rules))
+                summary = replace(
+                    summary,
+                    payload=json.dumps(details, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                )
+            except (TypeError, ValueError):
+                pass
+        narrowed.append(summary)
+    narrowed.extend(non_rule)
+    narrowed.extend(selected_rules)
+    return tuple(narrowed), tuple(selected_ids)
 
 
 @dataclass(frozen=True)
@@ -498,7 +595,8 @@ def _input_received_at(native_input, fallback):
 
 def build_core_reply_prompt(application, context, native_input, *, at, keyword_materials=(), health_material=None,
                             external_memory=None, private_group_context="", group_trigger=None,
-                            official_knowledge_hits=None, include_official_knowledge=None):
+                            official_knowledge_hits=None, include_official_knowledge=None,
+                            laya_decision=None):
     """Build optional background independently; no failed section blocks reply."""
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
     sent_rounds, sent_round_refs, native_contact_parts = {}, {}, []
@@ -980,16 +1078,29 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     def expression_style():
         from companion_v2.expression.configuration import read_settings
+        from .core_reply_decision import extract_style_laya_decision
+
         owner = getattr(messages, "expression_style_context", None)
         if owner is None:
             return ""
         policy = read_settings(application.runtime, context)
         snapshot = owner.capture(context, at, policy=policy)
-        # This prompt is sealed before the optional Laya decision runs, so the
-        # native path cannot narrow rules by intent: it pins the rotation's first
-        # ``rules_per_turn`` rules and records exactly those identifiers as the
-        # injection. Selecting a rule that sits behind unrelated ones by intent
-        # belongs to the V2 reply generator, which has the decision in hand.
+        style_decision = extract_style_laya_decision(laya_decision)
+        if style_decision is not None:
+            with validation_batch(runtime, at):
+                pool = owner.contributions(snapshot, context, at, policy=policy, candidate_pool=True)
+            policy_limit = getattr(policy, "rules_per_turn", None)
+            snap_limit = snapshot.get("rules_per_turn") if isinstance(snapshot, Mapping) else None
+            limits = [value for value in (snap_limit, policy_limit) if type(value) is int and value >= 1]
+            rule_limit = min(limits) if limits else None
+            narrowed, selected_ids = _narrow_expression_style_contributions(
+                pool, style_decision, max_rules=rule_limit,
+            )
+            if selected_ids:
+                expression_signal_ids.extend(selected_ids)
+            return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION, narrowed)
+        # Fallback when Laya reply_intent/reply_style is unavailable: pin the
+        # rotation's first ``rules_per_turn`` rules and record exactly those IDs.
         with validation_batch(runtime, at):
             return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION,
                 owner.contributions(snapshot, context, at, policy=policy,

@@ -34,6 +34,9 @@ STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_core_reply_role_scope_ctxhash "
     "ON astrbot_core_reply_observations("
     "role_key, scope_kind, context_hash, received_at DESC, turn_id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_core_reply_empty_ctxhash "
+    "ON astrbot_core_reply_observations(turn_id) "
+    "WHERE COALESCE(context_hash, '') = ''",
     """CREATE TABLE IF NOT EXISTS core_reply_daily_rollups (
         role_key TEXT NOT NULL,
         day TEXT NOT NULL,
@@ -117,6 +120,12 @@ def ensure_core_reply_telemetry_migrations(connection) -> bool:
                 "CREATE INDEX IF NOT EXISTS idx_core_reply_role_scope_ctxhash "
                 "ON astrbot_core_reply_observations("
                 "role_key, scope_kind, context_hash, received_at DESC, turn_id DESC)",
+            ),
+            (
+                "idx_core_reply_empty_ctxhash",
+                "CREATE INDEX IF NOT EXISTS idx_core_reply_empty_ctxhash "
+                "ON astrbot_core_reply_observations(turn_id) "
+                "WHERE COALESCE(context_hash, '') = ''",
             ),
         ):
             if index_name not in existing_indexes:

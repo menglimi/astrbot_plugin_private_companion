@@ -123,6 +123,14 @@ MATERIALIZED_INDEX_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_native_obs_ctx_effective "
     "ON conversation_native_observations(context_key, effective_at) "
     "WHERE delivery_state IN ('input_observed', 'send_returned')",
+    # Dedicated covering partial index for ``native_turns.latest_assistant_reply_at``
+    # (WHERE context_key=? AND kind='assistant' AND delivery_state='send_returned'
+    # AND effective_at<=? ORDER BY effective_at DESC, rowid DESC LIMIT 1):
+    # ascending effective_at aligns with implicit trailing rowid ASC so a single
+    # backwards scan satisfies both ORDER BY terms with zero temp B-tree.
+    "CREATE INDEX IF NOT EXISTS idx_native_obs_ctx_kind_effective "
+    "ON conversation_native_observations(context_key, kind, effective_at) "
+    "WHERE delivery_state = 'send_returned'",
     # Materialized (memory_owner, scope_kind, effective_at, observation_id) serves
     # ``native_observations.rows_for_context`` backwards with zero json_extract or temp B-tree.
     "CREATE INDEX IF NOT EXISTS idx_native_obs_owner_kind_effective "
@@ -581,6 +589,12 @@ def ensure_native_conversation_migrations(connection) -> bool:
                 "CREATE INDEX IF NOT EXISTS idx_native_obs_ctx_effective "
                 "ON conversation_native_observations(context_key, effective_at) "
                 "WHERE delivery_state IN ('input_observed', 'send_returned')",
+            ),
+            (
+                "idx_native_obs_ctx_kind_effective",
+                "CREATE INDEX IF NOT EXISTS idx_native_obs_ctx_kind_effective "
+                "ON conversation_native_observations(context_key, kind, effective_at) "
+                "WHERE delivery_state = 'send_returned'",
             ),
             (
                 "idx_native_obs_owner_kind_effective",
