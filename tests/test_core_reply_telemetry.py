@@ -277,6 +277,29 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         for private in ("private system prompt", "private latest prompt", "private tool description", req.system_prompt):
             self.assertNotIn(private, encoded)
 
+    async def test_passive_cadence_preparation_stage_persists_while_unknown_stage_is_rejected(self):
+        event, prepared, _ = await self.prepare("passive-cadence-stage", inject=True)
+        with measure_core_preparation(event, "passive_cadence", now=self.clock.now):
+            pass
+        with measure_core_preparation(event, "send_tool_injection", now=self.clock.now):
+            pass
+        observe_core_llm_response(event, response())
+        self.flush()
+        records = observations_for_role(self.app.runtime, prepared["context"])
+        self.assertEqual(len(records), 1)
+        step_names = [item["name"] for item in records[0]["preparation_steps"]]
+        self.assertIn("passive_cadence", step_names)
+        self.assertIn("send_tool_injection", step_names)
+
+        bad_record = {key: value for key, value in records[0].items() if key not in ("context_key", "context_json")}
+        bad_record["preparation_steps"] = [
+            *bad_record["preparation_steps"],
+            {"name": "undeclared_stage", "state": "returned", "started_at": bad_record["received_at"],
+             "finished_at": bad_record["received_at"], "elapsed_ms": 0},
+        ]
+        with self.assertRaises(ValueError):
+            record_observation(self.app.runtime, prepared["context"], bad_record)
+
     async def native_buffered_stream(self, identifier, *, preceding_send=False):
         from astrbot.api.event import MessageChain
         from astrbot.api.message_components import Plain
