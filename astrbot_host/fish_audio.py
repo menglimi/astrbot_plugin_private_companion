@@ -1,9 +1,19 @@
 """Fish Audio model capabilities at the native Provider boundary."""
 
-from companion_v2.system_prompts.catalog import DRAMA_DIRECTION, INDEXTTS_DIRECTION
+import asyncio
+from random import uniform
+
+from companion_v2.conversation.voice_markup import VOICE_LANGUAGES
+from companion_v2.system_prompts.catalog import DRAMA_DIRECTION, INDEXTTS_DIRECTION, S3_PRO_DIRECTION
 
 
+_FISH_PROVIDER_TYPE = "fishaudio_tts_api"
+S3_PRO_MODEL = "s3-pro"
+S3_PRO_FREE_MODEL = "s3-pro-free"
+_S3_PRO_MODELS = {S3_PRO_MODEL, S3_PRO_FREE_MODEL}
 MODEL_OPTIONS = [
+    {"value": S3_PRO_MODEL, "label": "S3 Pro（官方推荐）"},
+    {"value": S3_PRO_FREE_MODEL, "label": "S3 Pro Free"},
     {"value": "drama-3", "label": "Drama 3 Preview"},
     {"value": "s2.1-pro-free", "label": "S2.1 Pro Free"},
     {"value": "s2.1-pro", "label": "S2.1 Pro"},
@@ -12,19 +22,71 @@ MODEL_OPTIONS = [
 ]
 
 
-def _is_fish_drama3(provider_type, model):
-    return provider_type == "fishaudio_tts_api" and str(model).strip().casefold() == "drama-3"
+def _is_fish_model(provider_type, model, expected):
+    return provider_type == _FISH_PROVIDER_TYPE and str(model).strip().casefold() == expected
+
+
+def _provider_model(provider, config):
+    getter = getattr(provider, "get_model", None)
+    return getter() if callable(getter) else config.get("model", "")
+
+
+def s3_pro_model(provider):
+    config = getattr(provider, "provider_config", None)
+    if not isinstance(config, dict) or config.get("type") != _FISH_PROVIDER_TYPE:
+        return ""
+    model = str(_provider_model(provider, config)).strip().casefold()
+    return model if model in _S3_PRO_MODELS else ""
+
+
+class S3ProHTTPError(RuntimeError):
+    def __init__(self, status_code):
+        self.status_code = status_code
+        super().__init__(f"Fish Audio S3 Pro HTTP {status_code}")
+
+
+async def synthesize_s3_pro(provider, text, *, model, language, max_bytes):
+    """Send the S3 request with AstrBot's voice selection and transport settings."""
+    from httpx import AsyncClient, Headers
+    import ormsgpack
+
+    request = await provider._generate_request(text)
+    payload = request.model_dump(include={"reference_id", "references", "normalize"},
+                                 exclude_none=True, exclude_defaults=True)
+    payload.update(text=text, format="wav", latency="balanced")
+    if language in VOICE_LANGUAGES:
+        payload["language"] = language
+    headers = Headers(provider.headers)
+    headers.update({"model": model, "content-type": "application/msgpack"})
+    body = ormsgpack.packb(payload)
+    async with AsyncClient(base_url=provider.api_base, proxy=provider.proxy or None,
+                           timeout=provider.timeout) as client:
+        for retry_delay in (0.4, 0.8, None):
+            async with client.stream("POST", "/tts", headers=headers, content=body) as response:
+                status = response.status_code
+                if status == 200:
+                    if not response.headers.get("content-type", "").lower().startswith("audio/"):
+                        raise ValueError("Fish Audio S3 Pro returned an unexpected content type")
+                    audio = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        audio.extend(chunk[:max_bytes + 1 - len(audio)])
+                        if len(audio) > max_bytes:
+                            break
+                    return bytes(audio)
+                if status != 429 or retry_delay is None:
+                    raise S3ProHTTPError(status)
+            await asyncio.sleep(retry_delay * uniform(0.8, 1.2))
 
 
 def supports_singsing(provider):
     config = getattr(provider, "provider_config", None)
     if not isinstance(config, dict):
         return False
-    getter = getattr(provider, "get_model", None)
-    model = getter() if callable(getter) else config.get("model")
+    model = _provider_model(provider, config)
     headers = getattr(provider, "headers", None)
     request_model = headers.get("model", model) if isinstance(headers, dict) else model
-    return _is_fish_drama3(config.get("type"), model) and _is_fish_drama3(config.get("type"), request_model)
+    return (_is_fish_model(config.get("type"), model, "drama-3")
+            and _is_fish_model(config.get("type"), request_model, "drama-3"))
 
 
 def _is_index_tts(provider_type, model):
@@ -40,12 +102,15 @@ def _direction_for(policy, provider_type, model, overrides=None):
     mode = getattr(policy, "direction_mode", "auto")
     if mode == "off":
         return ""
+    if (mode in {"auto", "fishaudio"} and provider_type == _FISH_PROVIDER_TYPE
+            and str(model).strip().casefold() in _S3_PRO_MODELS):
+        return str(overrides.get("voice_s3_pro") or "").strip() or S3_PRO_DIRECTION
     if mode == "fishaudio":
-        return drama if str(provider_type) == "fishaudio_tts_api" else ""
+        return drama if provider_type == _FISH_PROVIDER_TYPE else ""
     if mode == "indextts2":
         return index if _is_index_tts(provider_type, model) else ""
     # auto：只对明确支持表演指令的引擎开口，其他保持沉默。
-    if _is_fish_drama3(provider_type, model):
+    if _is_fish_model(provider_type, model, "drama-3"):
         return drama
     if _is_index_tts(provider_type, model):
         return index
@@ -70,8 +135,7 @@ async def provider_direction(context, policy, umo, channel="", overrides=None):
         config = getattr(provider, "provider_config", {})
         if not isinstance(config, dict):
             return ""
-        getter = getattr(provider, "get_model", None)
-        model = getter() if callable(getter) else config.get("model", "")
+        model = getattr(policy, "_model_override", "") or _provider_model(provider, config)
         return _direction_for(policy, config.get("type", ""), model, overrides)
     except Exception:
         # Optional performance guidance must never interrupt a core reply.
