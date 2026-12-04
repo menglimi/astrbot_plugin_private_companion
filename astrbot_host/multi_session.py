@@ -1516,6 +1516,46 @@ class MultiHostSession:
                                 base_text, parsed_forwards, adaptation_enabled=False,
                             ),
                         )
+                channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
+                laya_turn_bundle = None
+                laya_bundle_decision = None
+                if not group_admission or group_admission.get("reason") != "repeat":
+                    try:
+                        from .turn_intent_router import prepare_turn_intent_bundle
+                        voice_hint = (
+                            captured_voice_policy
+                            if voice_settings_available
+                            else (self.settings.common.voice_reply_policy
+                                  if self.settings.common.voice_reply_enabled else None)
+                        )
+                        bundle_carrier = {
+                            "channel": channel,
+                            "turn_id": turn_id,
+                            "event_id": captured.event_id,
+                            "context": context,
+                            "native_input": captured,
+                            "text": captured.text,
+                            **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
+                            **({"group_trigger": dict(group_trigger)} if group_trigger is not None else {}),
+                        }
+                        laya_turn_bundle = await prepare_turn_intent_bundle(
+                            event=event,
+                            application=self.application,
+                            context=context,
+                            captured=captured,
+                            prepared=bundle_carrier,
+                            scope_kind=channel,
+                            at=self.now(),
+                            voice_policy=voice_hint,
+                            group_admission=group_admission,
+                            group_trigger=group_trigger,
+                            include_group_decision=(channel == "group"),
+                        )
+                        laya_bundle_decision = bundle_carrier.get("_laya_bundle_decision")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        logger.warning("[CompanionV2] Laya 单次意图路由准备降级 error_type=%s", type(error).__name__)
                 prompt_instruction, stable_prompt_instruction = "", ""
                 prompt_context_instruction, prompt_context_blocks = "", ()
                 context_sections, expression_signal_ids = (), ()
@@ -1546,7 +1586,8 @@ class MultiHostSession:
                         health_material = await self._huawei_health_material(context, self.now())
                         from .external_memory import prepare_external_memory
                         external_memory = await prepare_external_memory(
-                            self.bridge.context, self.application, context, captured)
+                            self.bridge.context, self.application, context, captured,
+                            **({"turn_intent_bundle": laya_turn_bundle} if laya_turn_bundle is not None else {}))
                         from .knowledge_sources import prepare_official_knowledge_hits
                         official_knowledge_hits = await prepare_official_knowledge_hits(
                             self.application, context, getattr(captured, "text", "") or "")
@@ -1565,11 +1606,18 @@ class MultiHostSession:
                                 "group_trigger": group_trigger,
                                 **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
                             }
-                            presealed_laya_decision = await preseal_laya_for_expression_style(
-                                event, draft_prepared, application=self.application, at=prompt_at,
-                            )
-                            presealed_laya_cache = draft_prepared.get("_presealed_laya")
-                            presealed_style_decision = draft_prepared.get("laya_style_decision")
+                            if laya_turn_bundle is None:
+                                presealed_laya_decision = await preseal_laya_for_expression_style(
+                                    event, draft_prepared, application=self.application, at=prompt_at,
+                                )
+                                presealed_laya_cache = draft_prepared.get("_presealed_laya")
+                                presealed_style_decision = draft_prepared.get("laya_style_decision")
+                            else:
+                                presealed_style_decision = {
+                                    name: choice for name in ("reply_intent", "reply_style")
+                                    if (choice := getattr(laya_turn_bundle, name, None)) is not None
+                                } or None
+                                presealed_laya_decision = presealed_style_decision
                         except asyncio.CancelledError:
                             raise
                         except Exception as error:
@@ -1613,7 +1661,8 @@ class MultiHostSession:
                     try:
                         from .core_reply_reaction_delivery import prepare_reaction_turn
                         reaction_reply_enabled = prepare_reaction_turn(
-                            getattr(self.application.tools, "semantic", None), context, captured, turn_id)
+                            getattr(self.application.tools, "semantic", None), context, captured, turn_id,
+                            **({"turn_intent_bundle": laya_turn_bundle} if laya_turn_bundle is not None else {}))
                     except Exception as error:
                         logger.warning("[CompanionV2] 表情回复准备降级 error_type=%s", type(error).__name__)
                 voice_policy, configured_voice_policy = None, None
@@ -1647,16 +1696,17 @@ class MultiHostSession:
                         configured_voice_policy = configured_voice_policy or admin_override
                         voice_policy = admin_override
                     elif configured_voice_policy is not None:
-                        candidate = voice_policy_for_turn(configured_voice_policy, captured.text)
+                        bundle_kw = {"turn_intent_bundle": laya_turn_bundle} if laya_turn_bundle is not None else {}
+                        candidate = voice_policy_for_turn(configured_voice_policy, captured.text, **bundle_kw)
                         primary_mention = self._core_user_mention_matches(
                             event, context, candidate, captured.text, captured.at)
                         allow_singing = (getattr(self.settings.common, "voice_singsing_enabled", False)
                                          and candidate.uses_model_tags and candidate.direction_mode != "off")
                         voice_eligible = eligible(candidate, input_text=captured.text, kind=channel,
-                                                  batch_id=turn_id, primary_mention=primary_mention)
+                                                  batch_id=turn_id, primary_mention=primary_mention, **bundle_kw)
                         if allow_singing and (voice_eligible or eligible(
                                 candidate, input_text=captured.text, kind=channel, batch_id=turn_id,
-                                primary_mention=primary_mention, allow_singing=True)):
+                                primary_mention=primary_mention, allow_singing=True, **bundle_kw)):
                             if (candidate.provider_for_language(channel)
                                     == configured_voice_policy.provider_for_language(channel)):
                                 singsing_enabled = configured_singsing_enabled
@@ -1755,6 +1805,8 @@ class MultiHostSession:
                     "voice_primary_mention": voice_primary_mention,
                     "voice_provider_instruction": voice_direction,
                     "reaction_reply_enabled": reaction_reply_enabled,
+                    "laya_turn_bundle": laya_turn_bundle,
+                    **({"_laya_bundle_decision": laya_bundle_decision} if laya_bundle_decision is not None else {}),
                 })
             except TaskError as error:
                 return CoreReplyOutcome.from_failure(error)

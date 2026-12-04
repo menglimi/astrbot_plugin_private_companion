@@ -19,9 +19,14 @@ def offer_generated_images(session, tool_name, call_id, artifact_ids):
         return
     original = session.prepared.get("native_input")
     command = session.state.get("functional_command")
-    if (getattr(command, "intent", None) not in {"image_generate", "image_edit"}
-            and not is_rule_image_request(getattr(original, "text", ""),
-                                          has_images=bool(getattr(original, "images", ())))):
+    bundle = session.prepared.get("laya_turn_bundle")
+    from .core_reply_image_prompt import is_effective_image_request
+    if not is_effective_image_request(
+        getattr(original, "text", ""),
+        command=command,
+        has_images=bool(getattr(original, "images", ())),
+        turn_intent_bundle=bundle,
+    ):
         return
     delivery = session.state.setdefault("_generated_image_delivery", {"offers": {}, "cached": {}})
     delivery["offers"][(tool_name, call_id)] = frozenset(artifact_ids)

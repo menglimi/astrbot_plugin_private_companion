@@ -5,6 +5,7 @@ import re
 from datetime import datetime
 
 from companion_v2.conversation.messages import source_from_document
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError, digest
 
 
@@ -117,18 +118,33 @@ class ReactionPreferences:
             db.execute("INSERT OR REPLACE INTO reaction_turns VALUES (?,?,?,?)",
                        (batch_id, owner, actor, int(requested)))
 
-    def prepare_native(self, context, turn_id, *, event_id, text, at):
+    def prepare_native(self, context, turn_id, *, event_id, text, at, turn_intent_bundle=None):
         self.service.check(context)
         owner, actor = self.service.owner(context), self.actor(context)
-        self._observe(owner, actor, "native:" + digest([context.key, event_id]), text, at.timestamp())
-        requested = matches(REQUEST, text) and not matches(OPT_OUT, text)
+        bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+        if bundle is not None and bundle.is_laya_bundle and (
+                bundle.has_head("sticker_pref_signal") or bundle.has_head("media_request")):
+            sticker_signal = bundle.sticker_pref_signal if bundle.has_head("sticker_pref_signal") else None
+            media_request = bundle.media_request if bundle.has_head("media_request") else None
+            out = sticker_signal == "opt_out"
+            enabled = sticker_signal == "opt_in"
+            requested = (not out) and (sticker_signal == "explicit_request" or media_request == "sticker")
+            self._observe(owner, actor, "native:" + digest([context.key, event_id]), text, at.timestamp(),
+                          bundle_override=(out, enabled))
+        else:
+            self._observe(owner, actor, "native:" + digest([context.key, event_id]), text, at.timestamp())
+            requested = matches(REQUEST, text) and not matches(OPT_OUT, text)
         with self.store.db() as db:
             db.execute("INSERT OR REPLACE INTO reaction_turns VALUES (?,?,?,?)",
                        (turn_id, owner, actor, int(requested)))
 
-    def _observe(self, owner, actor, event_key, text, received_at):
-        out, enabled = matches(OPT_OUT, text), matches(OPT_IN, text)
-        signal = "negative" if out or matches(NEGATIVE, text) else "positive" if matches(POSITIVE, text) else ""
+    def _observe(self, owner, actor, event_key, text, received_at, *, bundle_override=None):
+        if bundle_override is not None:
+            out, enabled = bool(bundle_override[0]), bool(bundle_override[1])
+            signal = "negative" if out else ""
+        else:
+            out, enabled = matches(OPT_OUT, text), matches(OPT_IN, text)
+            signal = "negative" if out or matches(NEGATIVE, text) else "positive" if matches(POSITIVE, text) else ""
         with self.store.db() as db:
             if not db.execute("""INSERT OR IGNORE INTO reaction_inputs
                 (owner,event_key,actor,received_at,signal) VALUES (?,?,?,?,?)""",

@@ -10,6 +10,7 @@ import unicodedata
 
 from companion_v2.conversation.segment_control import control_token_ranges, controlled_parts
 from companion_v2.conversation.text_processing import markdown_code_runs, mask_markdown_code
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import digest, stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.system_prompts.catalog import VOICE_RULES, VOICE_RULES_FOREIGN_TRANSLATION
@@ -56,8 +57,11 @@ _TURN_LANGUAGE_NAMES = {
 }
 
 
-def requested_voice_language(input_text):
+def requested_voice_language(input_text, *, turn_intent_bundle=None):
     """Recognize a direct, turn-local language request without changing settings."""
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("voice_lang"):
+        return "" if bundle.voice_lang == "auto" else bundle.voice_lang
     if not isinstance(input_text, str) or not input_text.strip():
         return ""
     text = input_text.strip()
@@ -104,11 +108,11 @@ def requested_voice_language(input_text):
     return ""
 
 
-def voice_policy_for_turn(policy, input_text):
+def voice_policy_for_turn(policy, input_text, *, turn_intent_bundle=None):
     """Apply an explicit request to this turn's copy of the saved voice policy."""
     if policy is None:
         return None
-    language = requested_voice_language(input_text)
+    language = requested_voice_language(input_text, turn_intent_bundle=turn_intent_bundle)
     return replace(policy, language=language) if language and language != policy.language else policy
 
 
@@ -1475,15 +1479,26 @@ def planned_speech(visible, parts, spans, policy):
     return tuple(speech for speech, _ in speech_decisions(visible, parts, spans, policy))
 
 
-def eligible(policy, *, input_text, kind, batch_id, primary_mention=False, allow_singing=False):
+def eligible(policy, *, input_text, kind, batch_id, primary_mention=False, allow_singing=False,
+             turn_intent_bundle=None):
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if (bundle is not None and bundle.is_laya_bundle
+            and bundle.has_head("media_request") and bundle.media_request == "text_only"):
+        return False
     primary_trigger = (primary_mention and policy.primary_mention_probability > 0
         and any(word in input_text.casefold() for word in policy.primary_mention_words()))
     if policy.trigger_mode == "request" and not primary_trigger:
-        keywords = policy.keywords() or ("语音", "说给我听", "念给我听", "读给我听", "voice", "tts")
-        singing_request = (allow_singing and not _NEGATED_SINGING.search(input_text)
-                           and _SINGING_REQUEST.search(input_text.strip()))
-        if not singing_request and not any(word in input_text.casefold() for word in keywords):
-            return False
+        if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+            voice_requested = bundle.media_request == "voice"
+            singing_requested = allow_singing and bundle.media_request == "voice_sing"
+            if not (voice_requested or singing_requested):
+                return False
+        else:
+            keywords = policy.keywords() or ("语音", "说给我听", "念给我听", "读给我听", "voice", "tts")
+            singing_request = (allow_singing and not _NEGATED_SINGING.search(input_text)
+                               and _SINGING_REQUEST.search(input_text.strip()))
+            if not singing_request and not any(word in input_text.casefold() for word in keywords):
+                return False
     chance = max(policy.chance(kind), policy.primary_mention_probability) if primary_trigger else policy.chance(kind)
     return chance >= 1 or chance > 0 and int(digest(batch_id)[:12], 16) / 0xFFFFFFFFFFFF < chance
 

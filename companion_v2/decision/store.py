@@ -59,6 +59,10 @@ DEFAULTS = {
     # 0 disables the host-side gate. Values are percentages because the model
     # page exposes a familiar 0-100 control; Laya reports a 0-1 probability.
     "followup_confidence_threshold": 0,
+    # Opt-in single-pass multi-head turn intent router when Laya is enabled
+    # (exposed in Laya settings UI/API; kept False by default for backward
+    # compatibility with legacy group-only Laya decision setups).
+    "turn_intent_bundle_enabled": False,
     "decision_fields": DEFAULT_DECISION_FIELDS,
 }
 ALLOWED_CHANGES = frozenset(DEFAULTS)
@@ -280,6 +284,8 @@ class LayaSettingsStore:
         threshold = values["followup_confidence_threshold"]
         if type(threshold) is not int or not 0 <= threshold <= 100:
             raise LayaSettingsError("laya_config_invalid", "followup_confidence_threshold 超出范围")
+        if type(values.get("turn_intent_bundle_enabled", False)) is not bool:
+            raise LayaSettingsError("laya_config_invalid", "turn_intent_bundle_enabled 必须是布尔值")
         fields = values["decision_fields"]
         if type(fields) is not dict or set(fields) != set(DEFAULT_DECISION_FIELDS) or any(
                 type(value) is not bool for value in fields.values()):
@@ -309,6 +315,7 @@ class LayaSettingsStore:
             "proxy_set": bool(values["proxy"]),
             "timeout_seconds": values["timeout_seconds"],
             "followup_confidence_threshold": values["followup_confidence_threshold"],
+            "turn_intent_bundle_enabled": values["turn_intent_bundle_enabled"],
             "decision_fields": dict(values["decision_fields"]),
             "package_installed": installed,
             "package_version": version,

@@ -654,6 +654,9 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
     facts = None
     at = getattr(prepared.get("native_input"), "at", None) or (now or (lambda: datetime.now(timezone.utc)))()
     prior = (prepared.get("group_admission") or {}).get("semantic_review")
+    bundled_decision = prepared.get("_laya_bundle_decision")
+    if not isinstance(prior, dict) and isinstance(bundled_decision, dict):
+        prior = bundled_decision
     reused_presealed = isinstance(presealed, Mapping) and isinstance(presealed.get("result"), dict)
     if reused_presealed:
         result = dict(presealed["result"])
