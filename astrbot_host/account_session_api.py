@@ -483,20 +483,29 @@ class AccountSessionWebAPI:
                     or type(body.get("provider_id")) is not str):
                 raise TaskError("account_model_provider_invalid", "choose a valid default model provider")
             provider_id = body["provider_id"].strip()
-            if not provider_id or len(provider_id) > 512:
+            if len(provider_id) > 512:
                 raise TaskError("account_model_provider_invalid", "the shared model provider id is invalid")
 
             def persist_provider_sync():
                 available = {item["id"] for item in self._model_view()["providers"]}
                 expected_type = text_provider_predicate(getattr(self.controller, "native_types", None))
-                provider = (self.controller.context.get_provider_by_id(provider_id)
-                            if getattr(self.controller, "context", None) is not None else None)
-                # ``expected_type`` may be NativeAdapterTypes.is_text_provider, a bound
-                # method; never use it as the second argument of isinstance().
-                if (provider is None or provider_id not in available
-                        or not supported_text_provider(provider, expected_type)):
-                    raise TaskError("host_provider_unavailable",
-                                    "choose a loaded AstrBot text provider supported by V2")
+                context = getattr(self.controller, "context", None)
+                effective_auto_id = ""
+                if provider_id:
+                    provider = (context.get_provider_by_id(provider_id)
+                                if context is not None else None)
+                    # ``expected_type`` may be NativeAdapterTypes.is_text_provider, a bound
+                    # method; never use it as the second argument of isinstance().
+                    if (provider is None or provider_id not in available
+                            or not supported_text_provider(provider, expected_type)):
+                        raise TaskError("host_provider_unavailable",
+                                        "choose a loaded AstrBot text provider supported by V2")
+                else:
+                    auto_selection = (resolve_bootstrap_provider(context, expected_type, "")
+                                      if context is not None else None)
+                    if (auto_selection is not None and auto_selection.source == "auto"
+                            and auto_selection.provider_id):
+                        effective_auto_id = auto_selection.provider_id
                 config = self.controller.config
                 if not isinstance(config, dict):
                     raise TaskError("account_config_persistence_unavailable",
@@ -514,19 +523,20 @@ class AccountSessionWebAPI:
                     requested = requested_fallback_ids(body, model_settings)
                 except ValueError as error:
                     raise TaskError("account_model_provider_invalid", "check the ordered fallback models") from error
-                if "fallback_provider_id" in body and provider_id in requested:
+                if "fallback_provider_id" in body and provider_id and provider_id in requested:
                     raise TaskError("model_fallback_duplicate",
                                     "fallback model provider must differ from the primary provider")
-                backups = tuple(item for item in requested if item != provider_id)
+                effective_primary = provider_id or effective_auto_id
+                backups = tuple(item for item in requested if item != effective_primary)
                 saved = configured_fallback_ids(model_settings)
                 for item in backups:
                     if item not in saved and (item not in available or not supported_text_provider(
-                            self.controller.context.get_provider_by_id(item), expected_type)):
+                            context.get_provider_by_id(item) if context is not None else None, expected_type)):
                         raise TaskError("host_provider_unavailable",
                                         "choose a loaded AstrBot text provider for the fallback model")
                 model_settings["provider_id"] = provider_id
                 profiles = model_settings.get("additional_providers")
-                if type(profiles) is list:
+                if provider_id and type(profiles) is list:
                     model_settings["additional_providers"] = [
                         profile for profile in profiles
                         if not isinstance(profile, dict) or profile.get("provider_id") != provider_id

@@ -24,8 +24,8 @@ from companion_v2.adapters.astrbot.platform_sender import AstrBotPlatformSender
 from companion_v2.adapters.astrbot.presence import native_presence_port
 from companion_v2.adapters.astrbot.provider import AstrBotTextProvider, REPLY_TASK_CAPABILITIES
 from companion_v2.configuration.store import open_configuration_store
-from companion_v2.adapters.astrbot.provider_catalog import (TextProviderSettings, assemble_providers,
-    attach_native_video, loaded_routing)
+from companion_v2.adapters.astrbot.provider_catalog import (TextProviderSettings, apply_global_fallback_profiles,
+    assemble_providers, attach_native_video, loaded_routing)
 from companion_v2.model_gateway.pricing import tariff_resolver_for
 from companion_v2.adapters.astrbot.tools import CompositeAstrBotToolPort
 from companion_v2.configuration.registry import FieldRegistry
@@ -82,7 +82,7 @@ from .live_provider_catalog import (
     get_live_provider,
     live_provider_ids_if_available,
 )
-from .model_settings import PROVIDER_OUTPUT_FLOOR, conversation_provider_resolver
+from .model_settings import PROVIDER_OUTPUT_FLOOR, conversation_provider_resolver, live_global_auto_provider
 from .group_settings import GroupTarget
 from .group_admission import group_trigger_facts, mentioned_account_ids
 from .voice import NativeVoiceReply, singsing_config_origin, singsing_route_available
@@ -521,7 +521,7 @@ class MultiHostSession:
                  provider_fingerprint, runtime_instance_id, now, native_tool_port=None, news_port=None,
                  solar_term_port=None, qzone_transport=None, balance_port=None, weather_ports=None,
                  persona_window_snapshot_lookup=None, persona_window_snapshot_update=None, private_session_lookup=None,
-                 search_port_factory=None, connection_manager=None):
+                 search_port_factory=None, connection_manager=None, config_reader=None):
         self.runtime, self.settings, self.authority, self.types, self.now = runtime, settings, authority, native_types, now
         self.native_tool_port = native_tool_port
         self.search_port_factory = search_port_factory
@@ -618,15 +618,28 @@ class MultiHostSession:
                     *writing_profiles(common.provider_id, max_output_tokens=common.max_output_tokens),
                     *((image_narration_profile(image_provider),) if image_provider is not None else ()),
                     *((video_narration_profile(video_provider),) if video_provider is not None else ()))
-        backups = fallback_ids(fallback_provider_id)
-        if backups:
-            local_by_id = dict(local_providers)
-            profiles = tuple(replace(profile, default_fallback="\n".join(
-                provider_id for provider_id in backups if provider_id != profile.default_provider
-                and provider_supports_task(profile.kind, profile.capabilities, local_by_id[provider_id])))
-                for profile in profiles)
+        profiles = apply_global_fallback_profiles(profiles, fallback_provider_id, local_providers)
         # The host budget is a reply budget; structural tasks register a larger default.
         profiles = with_thinking_margins(profiles)
+        local_providers_by_id = dict(local_providers)
+
+        def _resolve_local_provider(provider_id):
+            host = getattr(self, "host", None)
+            router = getattr(getattr(host, "application", None), "router", None)
+            if router is not None:
+                return router.provider_for(provider_id)
+            return local_providers_by_id.get(provider_id)
+
+        auto_provider = (
+            live_global_auto_provider(
+                native_context,
+                config_reader=config_reader,
+                native_types=native_types,
+                provider_resolver=_resolve_local_provider,
+            )
+            if config_reader is not None
+            else None
+        )
         modes = ["onebot_private", "onebot_group"]
         self.sender_binding = ProviderBinding("message.delivery", "astrbot-multi." + ".".join(modes),
             native_types.version, digest([runtime.installation_id, *modes]))
@@ -644,7 +657,8 @@ class MultiHostSession:
             registry=FieldRegistry(version="astrbot-multi.v1", fields=registry_fields),
             profiles=profiles, providers=tuple(model.local_provider() for model in self.models), budget=common.budget,
             budget_soft=common.budget_soft,
-            default_provider_resolver=conversation_provider_resolver(native_context),
+            default_provider_resolver=conversation_provider_resolver(
+                native_context, global_auto_provider=auto_provider),
             provider_lookup=self._load_model_provider,
             live_provider_ids=self._live_provider_ids,
             catalog_signature=self._catalog_signature,

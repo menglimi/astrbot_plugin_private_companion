@@ -561,6 +561,7 @@ class SetupWebAPI:
                 "binding": binding, "binding_confirmed": confirmed, "prepared": prepared,
                 "completed": completed, "skipped": skipped,
                 "model": {"provider_id": active_provider_id,
+                          "configured_provider_id": self._configured_provider_id(),
                           "fallback_provider_id": next(iter(backups), ""),
                           "fallback_provider_ids": list(backups),
                           "provider_source": (selection.source if selection_id and selection is not None
@@ -1098,7 +1099,7 @@ class SetupWebAPI:
                     or ("complete_step" in data and type(data["complete_step"]) is not bool)):
                 raise ValueError("invalid model fields")
             provider_id = data["provider_id"]
-            if type(provider_id) is not str or not provider_id.strip() or len(provider_id) > 512:
+            if type(provider_id) is not str or len(provider_id.strip()) > 512:
                 raise ValueError("invalid provider")
             provider_id = provider_id.strip()
             vision_provider_id = ""
@@ -1119,13 +1120,23 @@ class SetupWebAPI:
                 if not status["binding_confirmed"]:
                     raise TaskError("setup_step_order_invalid", "confirm the core administrator window before choosing a model")
                 available = {item["id"] for item in status["model"]["providers"]}
-                provider = self.controller.context.get_provider_by_id(provider_id)
                 expected_type = text_provider_predicate(getattr(self.controller, "native_types", None))
-                if (provider_id not in available or expected_type is None
-                        or not supported_text_provider(provider, expected_type)):
-                    raise TaskError("host_provider_unavailable", "choose a loaded AstrBot text provider supported by V2")
+                context = getattr(self.controller, "context", None)
+                effective_auto_id = ""
+                if provider_id:
+                    provider = context.get_provider_by_id(provider_id) if context is not None else None
+                    if (provider_id not in available or expected_type is None
+                            or not supported_text_provider(provider, expected_type)):
+                        raise TaskError("host_provider_unavailable", "choose a loaded AstrBot text provider supported by V2")
+                else:
+                    auto_selection = (resolve_bootstrap_provider(context, expected_type, "")
+                                      if context is not None and expected_type is not None else None)
+                    if (auto_selection is None or auto_selection.source != "auto"
+                            or not auto_selection.provider_id or auto_selection.provider_id not in available):
+                        raise TaskError("host_provider_unavailable", "choose a loaded AstrBot text provider supported by V2")
+                    effective_auto_id = auto_selection.provider_id
                 if vision_provider_id:
-                    vision_provider = self.controller.context.get_provider_by_id(vision_provider_id)
+                    vision_provider = context.get_provider_by_id(vision_provider_id) if context is not None else None
                     if (vision_provider_id not in available
                             or not supported_text_provider(vision_provider, expected_type)):
                         raise TaskError("host_provider_unavailable",
@@ -1144,19 +1155,20 @@ class SetupWebAPI:
                     requested = requested_fallback_ids(data, model_settings)
                 except ValueError as error:
                     raise TaskError("setup_model_invalid", "choose valid ordered fallback providers") from error
-                if "fallback_provider_id" in data and provider_id in requested:
+                if "fallback_provider_id" in data and provider_id and provider_id in requested:
                     raise TaskError("model_fallback_duplicate",
                                     "fallback model provider must differ from the primary provider")
-                backups = tuple(item for item in requested if item != provider_id)
+                effective_primary = provider_id or effective_auto_id
+                backups = tuple(item for item in requested if item != effective_primary)
                 saved = configured_fallback_ids(model_settings)
                 for item in backups:
                     if item not in saved and (item not in available or not supported_text_provider(
-                            self.controller.context.get_provider_by_id(item), expected_type)):
+                            context.get_provider_by_id(item) if context is not None else None, expected_type)):
                         raise TaskError("host_provider_unavailable",
                                         "choose a loaded AstrBot text provider for the fallback model")
                 model_settings["provider_id"] = provider_id
                 profiles = model_settings.get("additional_providers")
-                if type(profiles) is list:
+                if provider_id and type(profiles) is list:
                     model_settings["additional_providers"] = [
                         profile for profile in profiles
                         if not isinstance(profile, dict) or profile.get("provider_id") != provider_id
