@@ -72,19 +72,47 @@ def daily_observation(planner, context, slot, local):
     """A new daypart re-plans only future time; never release or replay an old slot.
 
     A terminal task with no local effect can be superseded by a later observation.
-    Committed/uncertain effects and intentional empty plans remain final. Missed
-    dayparts are not caught up, and each daypart has its own durable marker.
+    Committed/uncertain effects, active attempts, and intentional empty plans
+    remain final across the base slot, all ``:retry:N`` attempts, and all
+    ``:review:H`` daypart observations. Missed dayparts are not caught up, and
+    each observation carries its own durable marker.
     """
-    result = task_result(planner, context, planner._automatic_task_id(context, slot))
-    for hour in REVIEW_HOURS:
+    attempts = []
+    base_result = task_result(planner, context, planner._automatic_task_id(context, slot))
+    if base_result is not None:
+        attempts.append((0, 0, base_result))
+    for order, minutes in enumerate(RETRY_MINUTES, start=1):
+        candidate = slot + ":retry:" + str(minutes)
+        identifier = planner._automatic_task_id(context, candidate)
+        if identifier is not None:
+            retry_result = task_result(planner, context, identifier)
+            if retry_result is not None:
+                attempts.append((1, order, retry_result))
+    for order, hour in enumerate(REVIEW_HOURS, start=1):
         if hour > local.hour:
             break
         candidate = slot + ":review:" + str(hour)
         identifier = planner._automatic_task_id(context, candidate)
         if identifier is not None:
-            result = task_result(planner, context, identifier)
-    if not needs_review(result):
-        return result, None, None
+            review_result = task_result(planner, context, identifier)
+            if review_result is not None:
+                attempts.append((2, order, review_result))
+    if not attempts:
+        return None, None, None
+    # Once any attempt (base, :retry:N, or :review:H) succeeds, commits, becomes
+    # uncertain, or is actively running, the daily slot is settled — never fire
+    # subsequent :retry:N or :review:H slots on top of it.
+    settled = [entry for entry in attempts if not needs_review(entry[2])]
+    if settled:
+        _, _, latest_settled = max(
+            settled,
+            key=lambda entry: (str(entry[2].get("observed_at", "")), entry[0], entry[1]),
+        )
+        return latest_settled, None, None
+    _, _, result = max(
+        attempts,
+        key=lambda entry: (str(entry[2].get("observed_at", "")), entry[0], entry[1]),
+    )
     observed_at = datetime.fromisoformat(result["observed_at"]).astimezone(local.tzinfo)
     # A model can corrupt one JSON response and then succeed immediately on a
     # retry.  Give the failed automatic slot short backoff attempts before the

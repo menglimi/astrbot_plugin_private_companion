@@ -1,6 +1,6 @@
 """Bounded planning material from the original calendar, goals and memory owners."""
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 import json
 from zoneinfo import ZoneInfo
 
@@ -208,15 +208,32 @@ def _content_authoring_summary(app, context, at):
     return summary
 
 
-def calendar_inventory(app, context, *, role_global=False):
-    if not role_global:
-        inventory = app.calendar.inventory(context, limit=100)
-        return inventory, digest(inventory)
-    app.calendar.access.check(context, "calendar.read")
-    records, partial = app.calendar.records.shared_role_plans(context, limit=100)
-    items = tuple(item for item in records if not item["sources"])
-    return {"items": items, "next_cursor": None, "skipped": 0, "partial": partial}, \
-        digest({"items": items, "partial": partial})
+def calendar_inventory(app, context, *, role_global=False, daily_at=None):
+    # A one-off can last up to 24 hours. Keep enough lookback for ongoing plans.
+    active_since = (daily_at.astimezone(timezone.utc) - timedelta(days=1)
+                    if daily_at is not None else None)
+    if role_global:
+        app.calendar.access.check(context, "calendar.read")
+        records, partial = app.calendar.records.shared_role_plans(context, limit=100, active_since=active_since)
+        items = tuple(item for item in records if not item["sources"])
+        inventory = {"items": items, "next_cursor": None, "skipped": 0, "partial": partial}
+    else:
+        inventory = app.calendar.inventory(context, limit=100, active_since=active_since)
+    if daily_at is not None:
+        upcoming = []
+        for item in inventory["items"]:
+            schedule = item["schedule"]
+            if schedule["frequency"] == "once":
+                start = item["exceptions"].get("0", schedule["anchor"])
+                if start is None or datetime.fromisoformat(start) + timedelta(minutes=item["duration_minutes"]) <= daily_at:
+                    continue
+            upcoming.append(item)
+        midnight = datetime.combine(daily_at.date(), time.min, daily_at.tzinfo)
+        recent, partial = app.calendar.records.recent_daily_plans(
+            context, start=midnight - timedelta(days=7), end=midnight,
+        )
+        inventory.update(items=tuple(upcoming), recent_daily_plans=recent, recent_daily_plans_partial=partial)
+    return inventory, digest(inventory)
 
 
 def _daily_replacements(app, context, start, end, *, at):
@@ -243,9 +260,10 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
     if mode != "intervention" and settings["schedule_simulation_mode"] != SCHEDULE_MODE_ORCHESTRATED:
         raise TaskError("planning_mode_inactive", "automatic planning is inactive in continuous schedule mode")
     zone = ZoneInfo(settings["planning_timezone"])
+    daily_at = at.astimezone(zone) if mode == "daily" else None
     window_days = min(31, settings["planning_horizon_days"]) if mode == "intervention" else settings["planning_horizon_days"]
-    end = (datetime.combine(at.astimezone(zone).date() + timedelta(days=1), time(), zone)
-           if mode == "daily" else at + timedelta(days=window_days))
+    end = (datetime.combine(daily_at.date() + timedelta(days=1), time.min, zone)
+           if daily_at is not None else at + timedelta(days=window_days))
     from companion_v2.conversation.perception_settings import read_perception_values
     perception = read_perception_values(app, context, at, role_only=role_global)
     solar_term_port = getattr(getattr(app, "messages", None), "solar_term_port", None)
@@ -257,7 +275,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         automatic_solar_terms_enabled=perception["automatic_solar_terms_enabled"],
         solar_term_port=solar_term_port,
     )
-    inventory, calendar_snapshot = calendar_inventory(app, context, role_global=role_global)
+    inventory, calendar_snapshot = calendar_inventory(app, context, role_global=role_global, daily_at=daily_at)
     replace_daily = mode == "daily" and (role_global or (manual and refresh))
     refresh_plans = _daily_replacements(app, context, at, end, at=at) if replace_daily else []
     refresh_ids = {item["id"] for item in refresh_plans}
@@ -450,6 +468,17 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             if used_chars + size <= MATERIAL_CHARS:
                 material["content_authoring"] = content_authoring
                 used_chars += size
+    if daily_at is not None:
+        recent_daily_plans = []
+        coverage["recent_daily_plans_partial"] = inventory["recent_daily_plans_partial"]
+        for start, record in inventory["recent_daily_plans"]:
+            detail = record.get("details", {}).get("0", record["detail"])
+            projected = {"date": datetime.fromisoformat(start).astimezone(zone).date().isoformat(),
+                         "title": record["title"][:96], "detail": detail[:120]}
+            if not offer(recent_daily_plans, projected, ()):
+                coverage["recent_daily_plans_partial"] = True
+                break
+        material["recent_daily_plans"] = recent_daily_plans
     return {"context": context, "instruction": instruction, "mode": mode, "slot": slot, "at": at, "end": end,
         "settings": settings, "sources": tuple(sources),
         "goal_refs": goal_refs, "calendar_refs": calendar_refs, "memory_refs": memory_refs, "growth_refs": growth_refs,
@@ -481,7 +510,10 @@ def validate(planner, job, at, *, committed=False):
         dialogue = _intervention_dialogue(app, context, at)
         if _dialogue_fingerprint(dialogue) != job.get("intervention_dialogue_fingerprint"):
             raise TaskError("planning_inputs_changed", "the intervention dialogue changed")
-    _, current_calendar_snapshot = calendar_inventory(app, context, role_global=job.get("role_global", False))
+    daily_at = job["at"].astimezone(ZoneInfo(job["settings"]["planning_timezone"])) if job["mode"] == "daily" else None
+    _, current_calendar_snapshot = calendar_inventory(
+        app, context, role_global=job.get("role_global", False), daily_at=daily_at,
+    )
     if current_calendar_snapshot != job["calendar_snapshot"]:
         raise TaskError("planning_calendar_changed", "calendar changed while planning")
     if job.get("replace_daily") and _daily_replacements(

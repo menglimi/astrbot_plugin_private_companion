@@ -9,7 +9,7 @@ from astrbot.core.message.components import Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
 
 from companion_v2.execution.models import TaskError
-from companion_v2.conversation.voice_reply import separate_spoken
+from companion_v2.conversation.voice_reply import VoiceReplyPolicy, separate_spoken
 from companion_v2.expression.reactions import MAX_REVIEW_ATTEMPTS
 from companion_v2.expression.reply_intent import (
     INSTRUCTION, TURN_INSTRUCTION, authored_reply_decision, extract_reply_intent, reply_context_intent,
@@ -69,12 +69,20 @@ def prepare_reaction_turn(semantic, context, original, turn_id):
     return semantic.reaction_available(context, turn_id)
 
 
-def _reaction_turn_note(capable, enabled):
+def _reaction_turn_note(capable, enabled, *, voice_policy=None):
     """Tell the model this turn's choice without touching the cached prefix."""
     if not capable:
         return ""
     if enabled:
-        return TURN_INSTRUCTION
+        note = TURN_INSTRUCTION
+        if (isinstance(voice_policy, VoiceReplyPolicy) and voice_policy.language == "ja"
+                and voice_policy.foreign_text_mode == "translation"
+                and (voice_policy.generation_mode == "model_tag" or voice_policy.trigger_mode == "adaptive")):
+            note += ('\n当本轮允许表情判定且启用语音时，两者彼此独立。完整格式示例：'
+                     '<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。'
+                     '<pc_reaction_expression>{"intent":"温柔道晚安，关心对方休息"}</pc_reaction_expression>。'
+                     '实际回复按本轮语境和角色语气生成，不照抄示例。')
+        return note
     return "本轮不使用图库表情。直接给出面向用户的回复。"
 
 
@@ -82,7 +90,8 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id):
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(core, dict):
         return
-    context = core["prepared"]["context"]
+    prepared = core["prepared"]
+    context = prepared["context"]
     capable = semantic.reaction_capable(context)
     enabled = capable and semantic.reaction_available(context, turn_id)
     previous = core.get("_reaction_reply")
@@ -99,9 +108,14 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id):
     # prefix: flipping it there would invalidate the whole cached conversation.
     # The host clears turn context after tool injection, so record it here and
     # let the caller apply it once that pass has finished.
+    voice_policy = (
+        prepared.get("voice_reply_policy")
+        or prepared.get("configured_voice_reply_policy")
+        if isinstance(prepared, dict) else None
+    )
     notes = core.setdefault("_turn_notes", {})
     if isinstance(notes, dict):
-        notes["reactions"] = _reaction_turn_note(capable, enabled)
+        notes["reactions"] = _reaction_turn_note(capable, enabled, voice_policy=voice_policy)
 
 
 def capture_core_reaction_intent(event, message):

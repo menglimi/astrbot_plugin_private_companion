@@ -1068,10 +1068,14 @@ class ModelSession:
             if request.images and any("image" not in provider.capabilities for provider in self.plan.providers):
                 raise TaskError("model_capability_mismatch", "generated images require image-capable continuation providers")
             from companion_v2.conversation.media.generated import INSTRUCTION as GENERATED_INSTRUCTION
-            # The image owner verified the originals above. Only its exact
-            # additive attribution text may accompany them without another owner.
-            image_instruction_refresh = (
-                request.instruction == original.instruction + "\n" + GENERATED_INSTRUCTION)
+            from companion_v2.conversation.media.screen import INSTRUCTION as SCREEN_INSTRUCTION, ScreenPromptImage
+            # The media owner verified the original images and their material above.
+            media_instruction = original.instruction
+            if any(isinstance(image, ScreenPromptImage) for image in request.images):
+                media_instruction += "\n" + SCREEN_INSTRUCTION
+            image_instruction_refresh = request.instruction in (
+                media_instruction, media_instruction + "\n" + GENERATED_INSTRUCTION,
+            )
         if not isinstance(history, tuple) or len(history) < len(self.history) or tuple(item.call for item in history[len(self.history):]) != self.pending:
             raise TaskError("model_tool_results_missing", "every requested tool needs its ordered original result")
         changed = []

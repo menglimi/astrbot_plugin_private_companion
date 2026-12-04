@@ -33,4 +33,5 @@ support_platforms:
   - weixin_oc
   - wechat_native
   - telegram
+  - douyin
 astrbot_version: ">=4.27.2"

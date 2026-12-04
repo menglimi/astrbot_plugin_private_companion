@@ -22,7 +22,11 @@ def register_internal(event, cause):
 
 
 def internal_cause(event):
-    return _causes.get(event)
+    try:
+        return _causes.get(event)
+    except TypeError:
+        # Only events that can be registered can carry report provenance.
+        return None
 
 
 def is_internal(event):

@@ -6198,8 +6198,9 @@ function learningReviewSources({includeGroups=false,scopeKey=null}={}){
     if(group&&!includeGroups)return [];
     return (target.roles||[]).filter(role=>matchesCottageRole(target,role)&&typeof role.reply_api==='string'&&role.reply_api
       &&(group||typeof role.growth_api==='string'&&role.growth_api))
-      .map((role,index)=>({api:role.growth_api||'',growthApi:role.growth_api||'',replyApi:role.reply_api,
+      .map((role,index)=>({api:group?'':(role.growth_api||''),growthApi:group?'':(role.growth_api||''),replyApi:role.reply_api,
         key:JSON.stringify([target.target_id,role.role_id]),target,role,
+        scope_kind:group?'group':'private',isPrivate:!group,
         label:learningRecordLabel(product,target,role,index)}));
   });
   if(!scopeKey)return sources;

@@ -10,17 +10,36 @@ from companion_v2.execution.models import TaskError, digest
 
 ASSET = r"(?:表情包|表情|反应图|贴纸|梗图|斗图)"
 OPT_OUT = (
-    rf"(?:别|不要|不用再|停止).{{0,8}}(?:发|用).{{0,8}}{ASSET}",
+    rf"(?:别|不要|不用再|停止).{{0,8}}(?:发|用|贴).{{0,8}}{ASSET}",
     rf"(?:不想看|不需要|关闭|停用).{{0,6}}{ASSET}",
-    rf"{ASSET}.{{0,6}}(?:以后)?(?:别|不要|不用再).{{0,4}}(?:发|用)",
+    rf"{ASSET}.{{0,6}}(?:以后)?(?:别|不要|不用再).{{0,4}}(?:发|用|贴)",
 )
 OPT_IN = (
     rf"(?:继续|恢复|重新开启|重新启用).{{0,6}}(?:自动)?(?:发|用)?{ASSET}",
     rf"(?:开启|启用|打开).{{0,6}}(?:自动)?{ASSET}",
 )
+_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?;；\n]+")
+_REQUEST_LEADIN = r"(?:顺便|另外|还有|对了|再|也|然后|并且|最后|而且)"
+_REQUEST_PREFIX = (
+    rf"(?:{_REQUEST_LEADIN}){{0,2}}"
+    rf"(?:你)?(?:可以|能不能|能)?(?:{_REQUEST_LEADIN})?"
+    rf"(?:请|帮我|帮忙|快|再)?"
+)
+_REQUEST_TARGET = r"给(?:这条消息|那条消息|这条|那条|我的回复|我的消息|我|它)?"
+_REQUEST_VERB = r"(?:贴|发|来|配|补|整|甩|找)"
+_REQUEST_GAP = r"(?:(?!别|不要|不用|停止).){0,12}"
+_REQUEST_TAIL = (
+    r"(?:(?:试试看?|看看|瞧瞧|玩玩)(?:吧|呀|啊|呗|嘛|哦|呢|吗|好不好|行不行|可以吗)?"
+    r"|(?:吧|呀|啊|呗|嘛|哦|呢|吗|好不好|行不行|可以吗))?"
+    r"[!！?？~～.。…]*"
+)
 REQUEST = (
-    rf"^(?:请|给我|帮我|来|发|找|想看|要看).{{0,12}}{ASSET}(?:吧|呀|啊|看看)?$",
-    rf"^{ASSET}(?:来|发|找)?(?:一张|一个|吧|呀|啊|看看)?$",
+    rf"^{_REQUEST_PREFIX}(?:{_REQUEST_TARGET})?"
+    rf"{_REQUEST_VERB}(?![了过]){_REQUEST_GAP}{ASSET}{_REQUEST_TAIL}$",
+    rf"^(?:{_REQUEST_LEADIN}){{0,2}}(?:(?:你)?(?:可以|能不能|能)?(?:{_REQUEST_LEADIN})?(?:请|帮我)?(?:想看|要看)"
+    rf"|(?:你)?(?:可以|能不能|能)?(?:{_REQUEST_LEADIN})?(?:请)?(?:给我|帮我))"
+    rf"{_REQUEST_GAP}{ASSET}{_REQUEST_TAIL}$",
+    rf"^(?:{_REQUEST_LEADIN}){{0,2}}{ASSET}(?:{_REQUEST_VERB}(?![了过])(?:一?[张个枚])?|一?[张个枚]){_REQUEST_TAIL}$",
 )
 NEGATIVE = (
     rf"(?:刚才|上一张|那张|这张).{{0,10}}(?:{ASSET})?.{{0,8}}(?:不合适|不贴切|不喜欢|尴尬|难看)",
@@ -34,8 +53,29 @@ POSITIVE = (
 REACTION_FEEDBACK_WINDOW_SECONDS = 15 * 60
 
 
+def _compact(text):
+    return re.sub(r"\s+", "", text or "").casefold()
+
+
+def split_clauses(text):
+    clauses = []
+    for part in _CLAUSE_SPLIT_RE.split(text or ""):
+        compact = _compact(part)
+        if compact:
+            clauses.append(compact)
+    return clauses
+
+
 def matches(patterns, text):
-    compact = re.sub(r"\s+", "", text or "").casefold()
+    compact = _compact(text)
+    if patterns is REQUEST:
+        if any(re.search(pattern, compact) for pattern in OPT_OUT):
+            return False
+        return any(
+            re.search(pattern, clause)
+            for clause in split_clauses(text)
+            for pattern in patterns
+        )
     return any(re.search(pattern, compact) for pattern in patterns)
 
 

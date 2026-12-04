@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
+from functools import cached_property
 import hashlib
 import json
 
@@ -18,6 +19,7 @@ from companion_v2.foundation.refs import (
     ReferenceValidationError, RoleOwnerRef, ScopeKind, ScopeRef, SubjectKind, SubjectRef, normalize_utc,
 )
 from companion_v2.storage.codec import scope_values
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.storage.runtime import StorageRuntime
 
 from .models import RoleBinding, _opaque
@@ -84,7 +86,7 @@ class PersonaSelector:
         if self.kind is SelectorKind.CONVERSATION_USER and self.conversation_kind is ScopeKind.GROUP:
             raise ReferenceValidationError("group member persona selection is not enabled")
 
-    @property
+    @cached_property
     def key(self) -> str:
         return hashlib.sha256(_json(asdict(self)).encode("utf-8")).hexdigest()
 
@@ -252,16 +254,28 @@ class RuntimeIdentity:
                             route, persona)
 
 
+_ROUTE_TABLES = frozenset({"conversation_routes"})
+_RESOLVE_TABLES = frozenset({"conversation_routes", "persona_binding_events"})
+
+
 class PersonaDirectory:
     """Trusted control-plane primitives; public routes must authorize management."""
 
     def __init__(self, runtime: StorageRuntime) -> None:
         self.runtime = runtime
 
-    def route(self, scope: ScopeRef) -> ConversationRoute | None:
-        self._installation(scope.installation_id)
+    def _load_route(self, scope: ScopeRef) -> ConversationRoute | None:
         row = self.runtime.read_one("SELECT record_json FROM conversation_routes WHERE scope_key = ?", (scope.key,))
         return ConversationRoute.restore(json.loads(row["record_json"])) if row else None
+
+    def route(self, scope: ScopeRef) -> ConversationRoute | None:
+        self._installation(scope.installation_id)
+        return cached_read(
+            self.runtime,
+            ("persona.route", scope.key),
+            _ROUTE_TABLES,
+            lambda: self._load_route(scope),
+        )
 
     def _installation(self, installation_id: str) -> None:
         if installation_id != self.runtime.installation_id:
@@ -361,18 +375,50 @@ class PersonaDirectory:
         selected = winners[0]
         return ("selected", selected.binding_id, selected.revision), selected
 
-    def resolve(self, scope: ScopeRef, *, observed_at: datetime) -> Outcome[PersonaResolution]:
-        now = normalize_utc(observed_at, field="observed_at")
-        if scope.installation_id != self.runtime.installation_id:
-            return Outcome.failed("scope_installation_mismatch", "persona belongs to another installation")
+    @classmethod
+    def _replay_points(
+        cls,
+        scope: ScopeRef,
+        route: ConversationRoute,
+        ranks: dict[str, int],
+        sorted_points: tuple[tuple[datetime, int, int, PersonaBinding], ...],
+        now: datetime | None,
+    ) -> Outcome[PersonaResolution]:
+        current: dict[str, PersonaBinding] = {}
+        signature, selected = ("role_binding_missing",), None
+        revision = route.initial_revision
+        for at, _, boundary, binding in sorted_points:
+            if now is not None and at > now:
+                break
+            if boundary:
+                if current.get(binding.binding_id) != binding:
+                    continue
+            else:
+                current[binding.binding_id] = binding
+            next_signature, selected = cls._select(current, ranks, at)
+            if signature != next_signature:
+                revision += 1
+                signature = next_signature
+        if selected is None:
+            return Outcome.failed(signature[0], "no unambiguous active persona binding for this conversation")
+        return Outcome.success(PersonaResolution(RoleBinding(scope, selected.role, revision), selected, route))
+
+    def _load_timeline(self, scope: ScopeRef):
         with self.runtime.read_snapshot():
             route = self.route(scope)
             if route is None:
-                return Outcome.failed("scope_unresolved", "conversation participants have not been registered")
+                return (
+                    None,
+                    None,
+                    (),
+                    None,
+                    Outcome.failed("scope_unresolved", "conversation participants have not been registered"),
+                )
             ranks = {selector.key: rank for selector, rank in route.selectors()}
             placeholders = ",".join("?" for _ in ranks)
             rows = self.runtime.read_all(
-                f"SELECT * FROM persona_binding_events WHERE selector_key IN ({placeholders}) ORDER BY sequence", tuple(ranks),
+                f"SELECT * FROM persona_binding_events WHERE selector_key IN ({placeholders}) ORDER BY sequence",
+                tuple(ranks),
             )
             points = []
             for row in rows:
@@ -382,21 +428,21 @@ class PersonaDirectory:
                 for boundary in (binding.effective_from, binding.effective_until):
                     if boundary is not None and boundary > recorded:
                         points.append((boundary, row["sequence"], 1, binding))
-            current: dict[str, PersonaBinding] = {}
-            signature, selected = ("role_binding_missing",), None
-            revision = route.initial_revision
-            for at, _, boundary, binding in sorted(points, key=lambda point: point[:3]):
-                if at > now:
-                    break
-                if boundary:
-                    if current.get(binding.binding_id) != binding:
-                        continue
-                else:
-                    current[binding.binding_id] = binding
-                next_signature, selected = self._select(current, ranks, at)
-                if signature != next_signature:
-                    revision += 1
-                    signature = next_signature
-            if selected is None:
-                return Outcome.failed(signature[0], "no unambiguous active persona binding for this conversation")
-            return Outcome.success(PersonaResolution(RoleBinding(scope, selected.role, revision), selected, route))
+            sorted_points = tuple(sorted(points, key=lambda point: point[:3]))
+            max_point_at = sorted_points[-1][0] if sorted_points else None
+            final_outcome = self._replay_points(scope, route, ranks, sorted_points, None)
+            return route, ranks, sorted_points, max_point_at, final_outcome
+
+    def resolve(self, scope: ScopeRef, *, observed_at: datetime) -> Outcome[PersonaResolution]:
+        now = normalize_utc(observed_at, field="observed_at")
+        if scope.installation_id != self.runtime.installation_id:
+            return Outcome.failed("scope_installation_mismatch", "persona belongs to another installation")
+        route, ranks, sorted_points, max_point_at, final_outcome = cached_read(
+            self.runtime,
+            ("persona.timeline", scope.key),
+            _RESOLVE_TABLES,
+            lambda: self._load_timeline(scope),
+        )
+        if route is None or max_point_at is None or now >= max_point_at:
+            return final_outcome
+        return self._replay_points(scope, route, ranks, sorted_points, now)

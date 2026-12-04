@@ -6,6 +6,7 @@ including direct runtime readers, see the overlay; disabling exposes untouched l
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 import json
 
 from companion_v2.configuration.models import ConfigLayer, ConfigurationError, EffectiveValue
@@ -69,7 +70,7 @@ def target_matches(target, member, subject_id=None):
         (member["platform"], member["account_id"], member["native_account_id"]))
 
 
-def group_for_target(runtime, target):
+def _group_for_target_readonly(runtime, target):
     if target.layer not in (ConfigLayer.RELATIONSHIP, ConfigLayer.WINDOW):
         return None
     check = getattr(runtime, "private_account_link_persona", None)
@@ -87,16 +88,21 @@ def group_for_target(runtime, target):
         if route is None or route.user is None:
             return None
         subject_id = route.user.subject_id
-    matches = [group for group in PrivateAccountLinks(runtime).read()["groups"]
+    matches = [group for group in PrivateAccountLinks(runtime)._read_readonly()["groups"]
         if any(target_matches(target, member, subject_id) and check(member) == group["persona_id"]
                for member in group["members"])]
     return matches[0] if len(matches) == 1 else None
 
 
+def group_for_target(runtime, target):
+    group = _group_for_target_readonly(runtime, target)
+    return deepcopy(group) if group is not None else None
+
+
 def overlay_snapshot(runtime, target, fields, local):
     if _LOCAL.get():
         return local
-    group = group_for_target(runtime, target)
+    group = _group_for_target_readonly(runtime, target)
     if not group:
         return local
     values = dict(local.fields)
@@ -114,7 +120,7 @@ def overlay_snapshot(runtime, target, fields, local):
 
 def split_write(runtime, target, fields, *, changes, reset, observed_at):
     """Called inside the owner's configuration-store transaction; no dual write."""
-    group = group_for_target(runtime, target)
+    group = _group_for_target_readonly(runtime, target)
     if not group:
         return changes, reset, ()
     selected = {key for keys in group.get("sharing", {}).values() for key in keys}
@@ -164,7 +170,7 @@ def seed_values(application, context):
 
 def change_keys(runtime, target, group_id):
     keys = [layer.key for layer in target.chain()]
-    group = group_for_target(runtime, target)
+    group = _group_for_target_readonly(runtime, target)
     if group and any(key.startswith(group_id + ".") for values in group.get("sharing", {}).values() for key in values):
         keys.extend(group.get("configuration_targets", {}).get(group_id, ()))
     return tuple(dict.fromkeys(keys))

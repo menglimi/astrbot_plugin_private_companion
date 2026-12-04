@@ -2234,10 +2234,17 @@ window.CompanionPricingWorkbench = (() => {
       const candDualAttrs = candParts.dual
         ? ` data-pw-dual-src="${esc(candCustom.sourceId)}" data-pw-fiat="${esc(candParts.fiatText)}" data-pw-native="${esc(candParts.nativeText)}"`
         : "";
+      const srcLabel = String(c.source_label || c.source_id || "");
+      const vendorText = String(c.vendor || "").trim();
+      const showVendor = Boolean(
+        vendorText
+        && vendorText.toLowerCase() !== srcLabel.trim().toLowerCase()
+        && !srcLabel.toLowerCase().includes(vendorText.toLowerCase())
+      );
       return `<tr class="${isSelected ? "is-selected" : ""}">
         <td>
-          <span class="pw-cand-src">${esc(c.source_label || c.source_id)}</span>
-          ${c.is_own_gateway ? ' <span class="pw-badge is-ok">本网关</span>' : ""}
+          <span class="pw-cand-src">${esc(srcLabel)}</span>${showVendor ? ` <span class="pw-muted">· ${esc(vendorText)}</span>` : ""}
+          ${c.is_own_gateway ? ' <span class="pw-badge is-ok">本网关</span>' : ""}${c.official_match ? ' <span class="pw-badge is-ok">官方源</span>' : ""}
         </td>
         <td class="pw-mono">${esc(c.model_id)}</td>
         <td class="pw-num"${candDualAttrs}>${renderDualSummaryInner(c.rule, candCustom, candViewMode)}</td>

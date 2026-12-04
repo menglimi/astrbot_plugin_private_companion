@@ -18,6 +18,7 @@ from companion_v2.foundation.outcome import Outcome
 from companion_v2.delivery.history import VERSION as HISTORY_VERSION
 from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.life import rest_gate
+from companion_v2.storage.read_cache import cached_read
 
 from .contact_models import ContactIntent
 from .configuration import GROUP, PURPOSES, hour_activity_curve
@@ -153,8 +154,18 @@ class ContactSchedule:
     def _account_available(self, context):
         return self._connection_available is None or self._connection_available(context)
 
-    def _row_available(self, row, now):
+    def _row_context(self, row):
+        if isinstance(row, dict):
+            cached = row.get("_restored_context")
+            if cached is not None:
+                return cached
         context = TaskContext.restore(json.loads(row["context_json"]))
+        if isinstance(row, dict):
+            row["_restored_context"] = context
+        return context
+
+    def _row_available(self, row, now):
+        context = self._row_context(row)
         if self._account_available(context):
             return True
         self._note_window(context, row, now, "connection", "skipped", "host_account_offline")
@@ -699,7 +710,7 @@ class ContactSchedule:
 
     def _plan(self, row, at, *, context=None, preference_cache=None):
         if context is None:
-            context = TaskContext.restore(json.loads(row["context_json"]))
+            context = self._row_context(row)
         # 主动权限：操作员收回 proactive.contact 之后，这一轮直接不做。
         # 刻意**不写任何状态**——写进 proactive_contacts 会被判成"已退休"，
         # 等于把这个人永久封死；这里只是这一轮不联系，下一轮重新评估。
@@ -1519,14 +1530,39 @@ class ContactSchedule:
         This avoids both immediate fallback after a skip and treating silence
         from an unsent draft as another unanswered contact.
         """
+        cutoff = stamp(at - cooldown)
         if include_skips:
-            return self.runtime.read_one("""SELECT 1 FROM execution_tasks WHERE origin_key = ? AND kind = ?
-                AND created_at > ? LIMIT 1""", (context.key, CONTACT_KIND, stamp(at - cooldown))) is not None
-        return self.runtime.read_one("""SELECT 1 FROM execution_tasks t
-            LEFT JOIN proactive_contacts c ON c.task_id = t.task_id
-            WHERE t.origin_key = ? AND t.kind = ? AND t.created_at > ?
-              AND COALESCE(json_extract(c.record_json, '$.decision'), 'send') != 'skip'
-            LIMIT 1""", (context.key, CONTACT_KIND, stamp(at - cooldown))) is not None
+            latest = cached_read(
+                self.runtime,
+                ("proactive.recent_attempt_max", context.key, True),
+                frozenset({"execution_tasks"}),
+                lambda: (
+                    row["at"]
+                    if (row := self.runtime.read_one(
+                        "SELECT MAX(created_at) AS at FROM execution_tasks WHERE origin_key = ? AND kind = ?",
+                        (context.key, CONTACT_KIND),
+                    ))
+                    else None
+                ),
+            )
+            return latest is not None and latest > cutoff
+        latest = cached_read(
+            self.runtime,
+            ("proactive.recent_attempt_max", context.key, False),
+            frozenset({"execution_tasks", "proactive_contacts"}),
+            lambda: (
+                row["at"]
+                if (row := self.runtime.read_one(
+                    """SELECT MAX(t.created_at) AS at FROM execution_tasks t
+                        LEFT JOIN proactive_contacts c ON c.task_id = t.task_id
+                        WHERE t.origin_key = ? AND t.kind = ?
+                          AND COALESCE(json_extract(c.record_json, '$.decision'), 'send') != 'skip'""",
+                    (context.key, CONTACT_KIND),
+                ))
+                else None
+            ),
+        )
+        return latest is not None and latest > cutoff
 
     def _appointment_silence(self, context, preferences, at):
         """True while a voluntary contact is too close to an accepted appointment.
@@ -1812,7 +1848,7 @@ class ContactSchedule:
             return False
         try:
             if context is None:
-                context = TaskContext.restore(json.loads(row["context_json"]))
+                context = self._row_context(row)
             if not service.ready(context, at):
                 return False
             preferences = require(self._planning_preferences(context, at, preference_cache))
@@ -2005,7 +2041,7 @@ class ContactSchedule:
         """Evaluate one candidate off the write transaction."""
         if self._closed or row["origin_key"] in self._workers:
             return None
-        context = TaskContext.restore(json.loads(row["context_json"]))
+        context = self._row_context(row)
         if isinstance(row, dict) and row.get("role_event_only"):
             return self._plan_role_event(context, now, preference_cache=preference_cache)
         if self._peek(row, now, context=context, preference_cache=preference_cache):
@@ -2014,7 +2050,7 @@ class ContactSchedule:
         return self._plan(row, now, context=context, preference_cache=preference_cache)
 
     def _note_plan_error(self, row, now, error):
-        context = TaskContext.restore(json.loads(row["context_json"]))
+        context = self._row_context(row)
         if error.code == "contact_conversation_changed":
             return
         self._note_window(context, row, now, "validation", "failed", error.code)

@@ -23,8 +23,11 @@
   "speech": {
     "stt_mode": "auto",
     "stt_provider_id": "",
+    "deepseek_asr_api_key": "",
+    "deepseek_asr_api_base": "",
     "stt_correction_enabled": true,
     "browser_language": "zh-CN",
+    "call_tts_language": "follow_plugin_tts",
     "tts_provider_id": "",
     "browser_tts_fallback": true,
     "direct_multilingual_tts": true,

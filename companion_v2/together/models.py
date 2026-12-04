@@ -154,6 +154,7 @@ class RoomSession:
     watch_ending_epoch: int = -1
     watch_tts_enabled: bool = True
     call_tts_enabled: bool = True
+    call_tts_language: str = "follow_plugin_tts"
     shared_experience_task: asyncio.Task | None = None
     shared_experience_finalized: bool = False
     shared_experience_last_fingerprint: str = ""

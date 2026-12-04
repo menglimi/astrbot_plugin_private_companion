@@ -16,13 +16,15 @@ from dataclasses import replace
 
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_temp_path
 
-from companion_v2.conversation.voice_markup import SINGING_PROVIDER_CUE, strip_singing_provider_cue
+from companion_v2.conversation.voice_markup import (
+    SINGING_PROVIDER_CUE, prepare_s3_pro_speech, strip_singing_provider_cue,
+)
 from companion_v2.conversation.voice_reply import (
     VoiceReplyPolicy, requested_voice_language, with_voice_override,
 )
 from companion_v2.foundation.refs import ScopeKind
 
-from .fish_audio import supports_singsing
+from .fish_audio import S3ProHTTPError, s3_pro_model, supports_singsing, synthesize_s3_pro
 
 
 logger = logging.getLogger(__name__)
@@ -555,6 +557,21 @@ def _read_audio(path_value, *, allow_data=False):
                 logger.debug("[CompanionV2] 清理一次性 TTS 临时文件失败 path=%s", path.name, exc_info=True)
 
 
+async def _s3_pro_audio(provider, text, *, model):
+    speech = prepare_s3_pro_speech(text.strip())
+    if not speech:
+        return None
+    audio = await synthesize_s3_pro(provider, speech, model=model, language=getattr(text, "lang", ""),
+                                    max_bytes=MAX_RAW_AUDIO_BYTES)
+    if len(audio) > MAX_RAW_AUDIO_BYTES:
+        raise VoiceAudioTooLargeError(len(audio), MAX_RAW_AUDIO_BYTES, audio_format="wav",
+                                     detail="raw_audio_exceeds_read_limit")
+    audio = _finalize_streamed_wav(audio)
+    if not _wav_duration_seconds(audio):
+        return None
+    return await asyncio.to_thread(_prepare_audio_bytes, audio)
+
+
 def _configured_tts_provider(context, provider_id):
     provider = context.get_provider_by_id(provider_id)
     return provider if provider is not None and provider in context.get_all_tts_providers() else None
@@ -656,15 +673,18 @@ class NativeVoiceReply:
                 if not text or not supports_singsing(provider):
                     return None
                 text = SINGING_PROVIDER_CUE + text
-            audio = await self._synthesize(provider, text, timeout_seconds)
-            if audio is None and not singing:
-                # V2 normally uses AstrBot's TTS provider.  The V1 MiMo Voice
-                # Clone integration was a tool bridge, not a provider; keep it
-                # as an explicit fallback when no host provider can synthesize.
-                mimo = _find_mimo_voice_clone(self.context, scope)
-                if mimo is not None:
-                    logger.info("[CompanionV2] AstrBot TTS 不可用，尝试 MiMo Voice Clone 工具桥")
-                    audio = await self._synthesize(mimo, text, timeout_seconds, allow_data=True)
+            model = s3_pro_model(provider)
+            if model and callable(getattr(provider, "_generate_request", None)):
+                audio = await asyncio.wait_for(_s3_pro_audio(provider, text, model=model), timeout=timeout_seconds)
+            else:
+                audio = await self._synthesize(provider, text, timeout_seconds)
+                if audio is None and not singing:
+                    # V2 normally uses AstrBot's TTS provider. The V1 MiMo
+                    # tool bridge remains a fallback for the native path.
+                    mimo = _find_mimo_voice_clone(self.context, scope)
+                    if mimo is not None:
+                        logger.info("[CompanionV2] AstrBot TTS 不可用，尝试 MiMo Voice Clone 工具桥")
+                        audio = await self._synthesize(mimo, text, timeout_seconds, allow_data=True)
             if audio is not None:
                 return {"type": "record", "data": {"file": "base64://" + base64.b64encode(audio).decode("ascii")}}
         except VoiceAudioTooLargeError as error:
@@ -675,6 +695,9 @@ class NativeVoiceReply:
                 f"{error.duration_seconds:.1f}s" if error.duration_seconds is not None else "unknown",
             )
             raise
+        except S3ProHTTPError as error:
+            detail = "（检查 Fish Audio API 余额）" if error.status_code == 402 else ""
+            logger.warning("[CompanionV2] Fish Audio S3 Pro 合成失败 HTTP %s%s", error.status_code, detail)
         except Exception as error:
             logger.warning("V2 voice synthesis unavailable: %s", type(error).__name__)
         return None

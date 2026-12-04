@@ -1,6 +1,6 @@
 """Actual private-message timing for interpreting queued conversational follow-ups."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 import logging
 import re
@@ -178,12 +178,29 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
     sent_before, sent_after = [], []
     for contact in confirmed_contacts:
         sent_at = _moment(contact["delivered_at"])
-        if sent_at is None or sent_at > now or not contact["text"].strip():
+        raw_text = contact.get("text") if isinstance(contact.get("text"), str) else ""
+        image_count = contact.get("image_count")
+        has_image = type(image_count) is int and image_count > 0
+        rendered_text = raw_text.strip()
+        if has_image:
+            marker = "[图片]" if image_count == 1 else f"[{image_count}张图片]"
+            if not rendered_text:
+                rendered_text = marker
+            elif marker not in rendered_text:
+                rendered_text = f"{rendered_text}\n{marker}"
+        if sent_at is None or sent_at > now or not rendered_text:
             continue
         ref = contact["ref"]
-        entry = {"speaker": "assistant", "text": contact["text"], "at": stamp(sent_at),
+        entry = {"speaker": "assistant", "text": rendered_text, "at": stamp(sent_at),
                  "turn_id": "contact:" + ref, "sent_ref": ref, "part": contact["part"]}
-        (sent_before if sent_at <= received else sent_after).append(entry)
+        if has_image:
+            entry["image_count"] = image_count
+        same_truncated_second = (
+            received.microsecond == 0
+            and sent_at > received
+            and (sent_at - received) < timedelta(seconds=1)
+        )
+        (sent_before if sent_at <= received or same_truncated_second else sent_after).append(entry)
     if sent_before:
         earlier = sorted((*earlier, *sent_before), key=lambda item: item["at"])
     if sent_after:
@@ -198,7 +215,12 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
                 previous_speaker = None
                 continue
             moment = _moment(item["at"])
-            if moment is None or (moment > received) != after_input:
+            is_after = moment is not None and moment > received and not (
+                "sent_ref" in item
+                and received.microsecond == 0
+                and (moment - received) < timedelta(seconds=1)
+            )
+            if moment is None or is_after != after_input:
                 previous_speaker = None
                 continue
             if after_input and item["speaker"] != "assistant":
@@ -207,6 +229,8 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
             entry = {name: item[name] for name in ("speaker", "text", "at", "turn_id")}
             if "sent_ref" in item:
                 entry.update(sent_ref=item["sent_ref"], part=item["part"])
+                if "image_count" in item:
+                    entry["image_count"] = item["image_count"]
                 result.append(entry)
                 turn_bubbles.append(None)
             elif (entry["speaker"] == previous_speaker == "assistant" and entry["turn_id"]

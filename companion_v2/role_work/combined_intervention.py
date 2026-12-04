@@ -140,6 +140,9 @@ def apply_combined_calendar_changes(app, context, calendar_job, items, *, task_i
         op_key = f"{task_id}:cal:{index}"
         if change["action"] == "create":
             identifier = "planned-intervention-" + digest([task_id, "cal", index])
+            planning_meta = {"mode": "intervention", "slot": calendar_job["slot"]}
+            if change.get("interruptibility"):
+                planning_meta["interruptibility"] = change["interruptibility"]
             app.calendar.command(
                 context,
                 identifier=identifier,
@@ -148,7 +151,7 @@ def apply_combined_calendar_changes(app, context, calendar_job, items, *, task_i
                 operation_key=op_key,
                 data=change["data"],
                 sources=calendar_job["sources"],
-                planning={"mode": "intervention", "slot": calendar_job["slot"]},
+                planning=planning_meta,
             )
         else:
             app.calendar.command(

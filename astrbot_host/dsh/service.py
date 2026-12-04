@@ -57,8 +57,8 @@ class DshTasks:
         if not response or getattr(response, "role", None) != "assistant" or getattr(response, "tools_call_name", None):
             return
         offered = self._presentations.get(event, ())
-        clarification = self._continue_offers.get(event)
-        choice = clarification[0].prompt if clarification and clarification[1] else ""
+        continue_offer = self._continue_offers.get(event)
+        choice = continue_offer.clarification.prompt if continue_offer and continue_offer.append_prompt else ""
         if not offered and not choice:
             return
         from .reply import render_notice
