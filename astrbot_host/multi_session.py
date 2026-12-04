@@ -1798,8 +1798,11 @@ class MultiHostSession:
                                     "[CompanionV2][media] stage=gate media=voice state=suppressed reason=%s tier=%s",
                                     gate.reason, gate.tier,
                                 )
-                from .fish_audio import provider_direction
+                from .fish_audio import provider_direction, provider_is_breeze
                 voice_direction = await provider_direction(self.bridge.context, voice_policy, event.unified_msg_origin, channel)
+                # 可见正文的清洗按本轮真实 Provider 走：只有 Breeze 认那 34 个中文标签。
+                voice_provider_is_breeze = await provider_is_breeze(
+                    self.bridge.context, voice_policy, event.unified_msg_origin, channel)
                 if configured_voice_policy is None:
                     configured_voice_direction = ""
                 elif voice_policy == configured_voice_policy:
@@ -1881,6 +1884,7 @@ class MultiHostSession:
                     "voice_multimodal_gate": voice_multimodal_gate,
                     "multimodal_gate_engine": multimodal_gate_engine,
                     "voice_provider_instruction": voice_direction,
+                    "voice_provider_is_breeze": voice_provider_is_breeze,
                     "reaction_reply_enabled": reaction_reply_enabled,
                     "laya_turn_bundle": laya_turn_bundle,
                     **({"_laya_bundle_decision": laya_bundle_decision} if laya_bundle_decision is not None else {}),

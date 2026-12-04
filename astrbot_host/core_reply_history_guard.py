@@ -34,6 +34,10 @@ from companion_v2.conversation.history_legality import (
     repair_tool_call_pairing,
 )
 from companion_v2.conversation.text_processing import mask_markdown_code
+from companion_v2.conversation.voice_markup import (
+    extract_pc_instructions,
+    strip_pc_instructions,
+)
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_tool_guard import (
     _value,
@@ -168,6 +172,48 @@ def _trim_history_reasoning(messages, event, *, where):
                     where, trimmed, _event_ref(event))
 
 
+def _normalize_history_pc_instructions(messages, event, *, where):
+    """Rewrite Breeze performance notes in assistant history into the asked shape.
+
+    The conversation stores the model's raw output, so a <pc_instr> note -- and in
+    practice the broken shape that puts it inside <pc_tts> -- is replayed to the
+    model on the next turn.  History is normalised rather than blanked: a note the
+    extractor accepts is moved to its own line before the speech tags, so the
+    replayed example matches the rule; a stray note (mid/tail of a block, or
+    unterminated) is dropped.  <pc_tts> and every other character stay, no other
+    role is touched, and a text part holding a code fence is skipped whole -- a tag
+    there is sample code, not markup.
+    """
+    if not isinstance(messages, list):
+        return
+    stripped = 0
+    for index, message in enumerate(messages):
+        if _value(message, "role") != "assistant":
+            continue
+        content = _value(message, "content")
+        if not isinstance(content, list):
+            continue
+        updated = []
+        changed = False
+        for part in content:
+            text = _value(part, "text") if _value(part, "type") == "text" else None
+            if isinstance(text, str) and "<pc_instr" in text and "```" not in text:
+                notes = extract_pc_instructions(text)
+                cleaned = strip_pc_instructions(text)
+                if len(notes) == 1:
+                    cleaned = f"<pc_instr>{notes[0]}</pc_instr>\n" + cleaned.lstrip("\n")
+                if cleaned != text:
+                    part = _copy_with(part, "text", cleaned)
+                    changed = True
+            updated.append(part)
+        if changed:
+            messages[index] = _copy_with(message, "content", updated)
+            stripped += 1
+    if stripped:
+        logger.info("[CompanionV2] 已整理历史 Breeze 表演说明 where=%s messages=%s event_ref=%s",
+                    where, stripped, _event_ref(event))
+
+
 def canonicalize_request_tools(req: Any) -> bool:
     """Sort ``req.func_tool.tools`` canonically by ``tool.name`` after all plugins ran."""
     tool_set = getattr(req, "func_tool", None)
@@ -192,6 +238,7 @@ def repair_request_history(event: Any, req: Any) -> ToolPairingRepair:
     canonicalize_request_tools(req)
     messages = getattr(req, "contexts", None)
     _trim_history_reasoning(messages, event, where="request")
+    _normalize_history_pc_instructions(messages, event, where="request")
     report = _repair(messages, event, where="request")
     drop_undeclared_companion_history(messages, req, event, where="request")
     return report
@@ -203,6 +250,7 @@ def repair_run_context_history(event: Any, run_context: Any) -> ToolPairingRepai
         return ToolPairingRepair()
     messages = getattr(run_context, "messages", None)
     _trim_history_reasoning(messages, event, where="run_context")
+    _normalize_history_pc_instructions(messages, event, where="run_context")
     report = _repair(messages, event, where="run_context")
     try:
         from .core_reply_tool_dispatch import active_core_runner

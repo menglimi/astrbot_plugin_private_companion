@@ -35,6 +35,15 @@ from companion_v2.model_gateway.pricing_expr import validate_tiered_expr_rule
 from companion_v2.proactive.search_settings import SearchSettingsError, SearchSettingsStore
 from companion_v2.storage.runtime import StorageOpenError
 
+from .breeze_provider import (
+    BREEZE_PROVIDER_TYPE,
+    breeze_editor_template,
+    breeze_field_keys,
+    breeze_fields_for_config,
+    breeze_label_for_config,
+    ensure_breeze_provider,
+    merge_breeze_template,
+)
 from .management_identity import dashboard_operator
 from .core_reply_configuration import CORE_MANAGED_FIELDS, project_core_reply_configuration
 from .exchange_rate import ExchangeRateService, read_astrbot_http_proxy
@@ -288,6 +297,21 @@ def _schema_fields(source, field_metadata, provider_type=""):
             "min": meta.get("min", slider.get("min")), "max": meta.get("max", slider.get("max")),
             "step": meta.get("step", slider.get("step"))})
     return fields
+
+
+def _select_tts_template(bundle, provider_type, variant=""):
+    """按 Provider 类型 + 模板变体挑「新建连接」模板。
+
+    同一类型可以有多个模板（例如 Breeze 云端 / 本地），靠 variant 区分；
+    宿主自带类型没有 variant，按空串匹配。找不到时返回 None（创建接口据此拒绝）。
+    """
+    wanted = str(variant or "").strip()
+    for item in (bundle or {}).get("templates", []) or []:
+        if not isinstance(item, dict) or str(item.get("type") or "") != provider_type:
+            continue
+        if str(item.get("variant") or "") == wanted:
+            return item
+    return None
 
 
 def _document(raw, keys, *, limit=32000):
@@ -2309,6 +2333,13 @@ class ModelWebAPI:
             }
             templates.append(template)
             by_type[provider_type] = template
+        # 宿主没有 Breeze 适配器类型时，插件自带的适配器已由 initialize() 注册；
+        # 这里把它的「新建连接」模板补进同一份 bundle（云端 API / 本地引擎两份），
+        # 类型下拉与 POST /tts/providers/create 的校验共用它，避免另起一份模板逻辑。
+        # by_type 仍指向合并模板：已存在的旧连接（含旧合并配置）照旧用超集编辑区。
+        if ensure_breeze_provider(logger) not in ("unavailable", "failed"):
+            merge_breeze_template(templates)
+            by_type[BREEZE_PROVIDER_TYPE] = breeze_editor_template()
         templates.sort(key=lambda item: (item["name"].lower(), item["type"]))
         return {"templates": templates, "by_type": by_type,
                 "image_provider_group": IMAGE_PROVIDER_GROUP}
@@ -2326,6 +2357,8 @@ class ModelWebAPI:
         manager = self._provider_manager()
         bundle = self._tts_schema_bundle()
         templates = bundle.get("by_type", {})
+        # Breeze 连接按 api_base 选云端/本地模板字段：新建时只填一套，编辑时也只
+        # 展示该套字段；旧合并配置里被赋值过的另一套参数仍会展示出来，不会藏数据。
         loaded = set()
         try:
             for provider in self.controller.context.get_all_tts_providers():
@@ -2358,10 +2391,16 @@ class ModelWebAPI:
                     merged = deepcopy(candidate if isinstance(candidate, dict) else config)
                 except Exception:
                     merged = deepcopy(config)
-            fields = deepcopy(template.get("fields", []) or [])
-            known = {field["key"] for field in fields}
+            field_source = deepcopy(template.get("fields", []) or [])
+            item_label = _single_line(template.get("name") or provider_type, 120)
+            if provider_type == BREEZE_PROVIDER_TYPE:
+                field_source = breeze_fields_for_config(merged)
+                item_label = breeze_label_for_config(merged)
+                known = {field["key"] for field in field_source} | breeze_field_keys()
+            else:
+                known = {field["key"] for field in field_source}
             fields = []
-            for field in template.get("fields", []) or []:
+            for field in field_source:
                 key = field["key"]
                 value = merged.get(key, field.get("default"))
                 entry = dict(field)
@@ -2388,8 +2427,8 @@ class ModelWebAPI:
                 values[key] = value
             provider_id = _single_line(config.get("id"), 128)
             items.append({"id": provider_id, "type": provider_type,
-                "label": _single_line(template.get("name") or provider_type, 120),
-                "name": _single_line(template.get("name") or provider_type, 120),
+                "label": item_label,
+                "name": item_label,
                 "provider": _single_line(config.get("provider"), 80),
                 "provider_source_id": _single_line(config.get("provider_source_id"), 160),
                 "enable": config.get("enable") is True, "loaded": provider_id in loaded,
@@ -2492,15 +2531,17 @@ class ModelWebAPI:
 
     async def tts_provider_create(self):
         try:
-            data = _document(await request.body(), {"type", "id"}, limit=2048)
+            data = _document_optional(await request.body(), {"type", "id"}, {"variant"}, limit=2048)
             provider_type = str(data["type"] or "").strip()[:80]
+            # 同一类型可能有多套模板（如 Breeze 云端 / 本地），用 variant 指定；宿主类型无该字段。
+            variant = str(data.get("variant") or "").strip()[:40]
             provider_id = str(data["id"] or "").strip()[:80]
             if not PROVIDER_ID_PATTERN.fullmatch(provider_id):
                 raise TaskError("tts_provider_invalid", "Provider ID only allows letters, digits, dot, underscore, colon and dash")
             async with self.controller._control_lock:
                 self._authorized()
                 manager = self._provider_manager()
-                template = self._tts_templates().get(provider_type)
+                template = _select_tts_template(self._tts_schema_bundle(), provider_type, variant)
                 if template is None:
                     raise TaskError("tts_provider_invalid", "unsupported TTS provider type")
                 if provider_id in {str(item.get("id") or "") for item in getattr(manager, "providers_config", None) or []}:

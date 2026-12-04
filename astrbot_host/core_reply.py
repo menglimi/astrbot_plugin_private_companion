@@ -1428,6 +1428,7 @@ def inject_core_reply_prompt(event: Any, req: Any) -> None:
         state["_stable_prompt_instruction"] = instruction
     req.system_prompt = system_prompt
     from .core_reply_voice import (
+        breeze_format_reminder,
         prepare_core_reply_voice,
         static_voice_provider_instruction,
         static_voice_reply_policy,
@@ -1449,4 +1450,9 @@ def inject_core_reply_prompt(event: Any, req: Any) -> None:
     notes = state.setdefault("_turn_notes", {})
     if isinstance(notes, dict):
         notes["voice"] = voice_turn_note(prepared)
+        # Breeze model-tag 回合把硬格式 reminder 贴进本轮用户尾注（不进 system prompt，
+        # 因此 sys_hash 不变）；非 Breeze / 非语音回合这里一个字都不加。
+        reminder = breeze_format_reminder(prepared)
+        if reminder:
+            notes["voice"] = "\n".join(part for part in (notes["voice"], reminder) if part)
     prepare_core_reply_voice(event)

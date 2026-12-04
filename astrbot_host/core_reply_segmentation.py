@@ -17,7 +17,9 @@ from companion_v2.conversation.segment_control import (
 )
 from companion_v2.conversation.stream_segments import TextSegmentStream
 from companion_v2.conversation.text_processing import InternalExpressionProtocolFilter
-from companion_v2.conversation.voice_reply import AuthoredSpeech, VoiceReplyPolicy, strip_voice_markup
+from companion_v2.conversation.voice_reply import (
+    AuthoredSpeech, VoiceReplyPolicy, strip_breeze_body_cues, strip_voice_markup,
+)
 from companion_v2.sources.privacy import redact_text
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA, _is_core_reply_result, is_core_reply_stream, sent_core_text
 from .core_reply_presentation import (
@@ -185,6 +187,20 @@ def split_message(message, policy, presentation=None, *, scope_kind="private", t
     return tuple(result)
 
 
+def _strip_breeze_body(chain):
+    """Breeze-only: keep Breeze bracket tags out of the visible text that is sent.
+
+    The tags are engine syntax only inside <pc_tts>; one written outside is
+    display text for this provider and must not reach the user.  The shared body
+    cue set deliberately stays Breeze-free (other engines treat [笑] as prose).
+    """
+    for index, part in enumerate(chain):
+        if isinstance(part, Plain) and type(part.text) is str:
+            cleaned = strip_breeze_body_cues(part.text)
+            if cleaned != part.text:
+                chain[index] = Plain(cleaned)
+
+
 def _will_voice_deliver(core, prepared):
     if isinstance(core, dict) and core.get("_voice_authored"):
         return True
@@ -238,6 +254,13 @@ def prepare_core_result_decoration(event, *, astrbot_config=None):
             else:
                 updated.append(part)
         chain[:] = updated
+
+    # Breeze 的 34 个中文方括号标签只在 <pc_tts> 内是引擎指令；模型把它们写到
+    # 标签外时，共享的 _BODY_CUES 有意不认（别的引擎当正文），所以只在本轮
+    # Provider 是 Breeze 时把最终外发的可见正文再清一遍。朗读侧不能剥：标签
+    # 是引擎产生非语言声音的依据，剥掉就没有声音。
+    if prepared.get("voice_provider_is_breeze"):
+        _strip_breeze_body(chain)
 
     if not chain:
         return

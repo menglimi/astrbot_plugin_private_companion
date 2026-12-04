@@ -15,9 +15,10 @@ from companion_v2.execution.models import digest, stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.system_prompts.catalog import VOICE_RULES, VOICE_RULES_FOREIGN_TRANSLATION
 from .voice_markup import (
-    VOICE_LANGUAGES, VOICE_PROTOCOL_GT, VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN,
+    BREEZE_BODY_CUES, VOICE_LANGUAGES, VOICE_PROTOCOL_GT, VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN,
     canonical_voice_tag, extract_voice_language, slice_speech, strip_coverage_cues,
-    strip_performance_controls, strip_singing_provider_cue, visible_speech,
+    strip_performance_controls, strip_singing_provider_cue, strip_turn_instructions,
+    visible_speech,
 )
 
 
@@ -178,6 +179,8 @@ def strip_voice_markup(text, *, singsing=False):
     """Remove internal voice wrappers while keeping their authored text visible."""
     if type(text) is not str:
         return text
+    # 整轮表演说明在 <pc_tts> 之外，按行剥除后才能得到与「没写说明」一致的正文。
+    text = strip_turn_instructions(text)
     body, cursor = [], 0
     for match in _voice_matches(mask_markdown_code(text)):
         body.append(_body_text(text[cursor:match.start()], singsing=singsing))
@@ -186,6 +189,20 @@ def strip_voice_markup(text, *, singsing=False):
     body.append(_body_text(text[cursor:], singsing=singsing))
     return "".join(body)
 
+
+def strip_breeze_body_cues(text):
+    """Drop Breeze-only bracket tags from the *visible* body of a Breeze turn.
+
+    The shared _BODY_CUES set deliberately does not know the 34 Breeze tags:
+    [笑] is ordinary prose for FishAudio / IndexTTS2.  A Breeze turn may still
+    write a tag outside its <pc_tts> wrapper, where it is display text, so only
+    that turn's body is cleaned with BREEZE_BODY_CUES.  Code runs stay literal,
+    exactly like the default body pass.
+    """
+    if type(text) is not str:
+        return text
+    return _map_voice_prose(
+        text, lambda run: strip_performance_controls(run, cues=BREEZE_BODY_CUES))
 
 def _matching_voice_tags(match):
     return canonical_voice_tag(match.group("open_tag")) == canonical_voice_tag(match.group("close_tag"))
@@ -296,7 +313,7 @@ class VoiceReplyPolicy:
     group_ja_provider_id: str = ""
     group_en_provider_id: str = ""
     extra_prompt: str = ""
-    # 表演指令/风格强化：关闭、按 Provider 自动识别、IndexTTS2、FishAudio。
+    # 表演指令/风格强化：关闭、按 Provider 自动识别、IndexTTS2、FishAudio、Breeze。
     direction_mode: str = "auto"
 
     def __post_init__(self):
@@ -308,7 +325,7 @@ class VoiceReplyPolicy:
                    (self.position, {"after_media", "after_text", "before_text"}),
                    (self.language, {"zh", "ja", "en"}),
                    (self.foreign_text_mode, {"original", "translation", "bilingual"}),
-                   (self.direction_mode, {"off", "auto", "indextts2", "fishaudio"}))
+                   (self.direction_mode, {"off", "auto", "indextts2", "fishaudio", "breeze"}))
         if any(value not in options for value, options in choices):
             raise ValueError("voice reply mode is unsupported")
         for value in (self.probability, self.private_probability, self.group_probability,
@@ -488,7 +505,7 @@ class _VisibleText:
         return self.length
 
 
-def _body_text(text, *, singsing=False):
+def _body_text(text, *, singsing=False, cues=None):
     """Show body text: delivery marks go, performance marks stay as written.
 
     A pause mark and a bracketed direction are delivery, so they are read out but
@@ -496,7 +513,8 @@ def _body_text(text, *, singsing=False):
     performance marks such as ``<soft>`` are left exactly as written, because
     prose may mention them and only the wrapper decides whether one is delivery.
     """
-    return _map_voice_prose(text, lambda run: _strip_stray_voice_tags(strip_performance_controls(run, singsing=singsing)))
+    return _map_voice_prose(text, lambda run: _strip_stray_voice_tags(
+        strip_performance_controls(run, singsing=singsing, cues=cues)))
 
 
 def _wording(text):
@@ -1219,6 +1237,8 @@ def separate_spoken(text, policy, *, singsing=False):
     """
     if policy is None or not policy.uses_model_tags:
         return strip_voice_markup(text, singsing=singsing), ()
+    # 分段之前先剥掉整轮说明（含独占行）：有说明与没说明的分段结果必须一致。
+    text = strip_turn_instructions(text)
     translate = policy.language != "zh" and policy.foreign_text_mode == "translation"
     bilingual = policy.language != "zh" and policy.foreign_text_mode == "bilingual"
     full_scope = policy.conversion_scope == "full"
@@ -1534,7 +1554,7 @@ def speech_chunks(text, maximum, *, max_estimated_seconds=None, _depth=0):
     """Split at spoken pauses while keeping performance directions intact."""
     explicit_lang = getattr(text, "lang", "") if isinstance(text, str) else ""
     chunks = []
-    source = text.strip()
+    source = strip_turn_instructions(text).strip()
     remaining = visible_speech(source)
     if not source:
         return ()

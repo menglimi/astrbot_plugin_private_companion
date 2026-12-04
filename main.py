@@ -35,6 +35,12 @@ from .astrbot_host.import_lifecycle import activate_plugin_imports, retire_plugi
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent)
 _CORE_PATH_INSERTED = activate_plugin_imports(_PLUGIN_ROOT, __name__)
 
+# 宿主的 Provider 管理器可能早于插件 initialize() 就按配置里已保存的
+# breezeblue_tts_api 实例化 Provider（页面访问时的 ensure 只是兜底），所以模块导入
+# 阶段就补注册一次；pytest 没有宿主包时返回 "unavailable"，无任何副作用。
+from .astrbot_host.breeze_provider import ensure_breeze_provider
+ensure_breeze_provider(logger)
+
 from .astrbot_host.multi_controller import AstrBotMultiController
 from .astrbot_host.conversation_reset import install_native_reset_marker
 from .astrbot_host.core_reply import (
@@ -2939,6 +2945,10 @@ class PrivateCompanionV2StagingPlugin(Star):
             raw_text = orig_completion or "".join(
                 part.text for part in chain_parts if type(getattr(part, "text", None)) is str
             )
+            # 兜底收割：即使 provider 包装器没装上（非语音策略或第三方改动链路），
+            # 这里也先把 <pc_instr> 收进回合缓存，再把标签从可见文本里剥掉。
+            from .astrbot_host.core_reply_voice import remember_core_voice_instructions
+            remember_core_voice_instructions(event, raw_text)
             _, trailing_meta = extract_trailing_meta(raw_text)
             state_pre = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
             if isinstance(state_pre, dict):
