@@ -232,6 +232,102 @@ TURN_COMPLETENESS_QUESTION = {
     }
 }
 
+POKE_ACTION_CHOICES = frozenset({"ignore", "poke_back_only", "reply_only", "reply_and_poke_back"})
+
+POKE_ACTION_QUESTION = {
+    "poke_action": {
+        "type": "choice",
+        "instructions": (
+            "收到一次戳一戳/拍一拍互动。结合聊天场景（私聊/群聊）、对方是否为核心对象、近期被戳次数与角色当下状态（心情/精力/忙碌），"
+            "选择最自然的动作。只允许从当前开放的选项中挑选，避免每次机械重复同一种反应。"
+        ),
+        "criteria": {
+            "ignore": "忽略：角色正忙/很累、群聊连续刷屏被戳、或此时安静不理更自然。",
+            "poke_back_only": "仅回戳：俏皮轻松地回戳对方，不额外发文字消息。",
+            "reply_only": "仅文字回复：说一句简短自然的文字回应，不再戳回去。",
+            "reply_and_poke_back": "回复并回戳：亲近活跃的互动，文字回应并同时回戳对方。",
+        },
+    }
+}
+
+POKE_CONTEXT_GATE_CHOICES = frozenset({"join", "skip"})
+
+POKE_CONTEXT_GATE_QUESTION = {
+    "poke_context_join": {
+        "type": "choice",
+        "instructions": (
+            "群聊里刚刚有人拍了拍机器人，以下是拍一拍前后短时间内的未接话群消息。"
+            "判断是否值得进入生成模型插话接住：只有当最新消息里有人点名/提到机器人、提出未答问题、"
+            "或明显期待机器人接话时选 join；若只是无关闲聊、互相起哄或话题已经结束则选 skip。"
+        ),
+        "criteria": {
+            "join": "值得接话：最新群消息与机器人有关、有未接住的提问或明显在招呼机器人。",
+            "skip": "无需接话：与机器人无关、普通闲聊刷屏或话题已收尾，保持安静。",
+        },
+    }
+}
+
+
+def poke_action_question(facts=None):
+    """Build a single-head 4-way poke_action question filtered by allowed actions."""
+    question = deepcopy(POKE_ACTION_QUESTION["poke_action"])
+    allowed = tuple(item for item in ((facts or {}).get("allowed_actions") or ()) if item in POKE_ACTION_CHOICES)
+    if allowed:
+        question["criteria"] = {key: value for key, value in question["criteria"].items() if key in allowed}
+    return {"poke_action": question}
+
+
+def render_poke_action_state(facts):
+    """Render compact companion state for fast single-head poke_action classification."""
+    scope_kind = "group" if str(facts.get("scope_kind", "")) == "group" else "private"
+    poke_context = {
+        "scope_kind": scope_kind,
+        "poker_is_core": facts.get("poker_is_core") is True,
+        "recent_poke_count": max(0, int(facts.get("recent_poke_count") or 0)),
+        "poke_response_mode": str(facts.get("poke_response_mode") or "independent")[:32],
+    }
+    allowed = [item for item in (facts.get("allowed_actions") or ()) if item in POKE_ACTION_CHOICES]
+    if allowed:
+        poke_context["allowed_actions"] = allowed
+    role_state = facts.get("role_state_summary")
+    model_facts = {
+        "message_kind": "poke_notice",
+        "scope_kind": scope_kind,
+        "user_text": str(facts.get("user_text") or "收到一次戳一戳")[:240],
+        "poke_context": poke_context,
+    }
+    if isinstance(role_state, dict) and role_state:
+        model_facts["role_state_summary"] = _clean(role_state)
+    return json.dumps({"facts": model_facts, "decision_fields": ["poke_action"]},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+def poke_context_gate_question(_facts=None):
+    """Build a fast 2-way pre-gate question before Stream B generative LLM."""
+    return deepcopy(POKE_CONTEXT_GATE_QUESTION)
+
+
+def render_poke_context_gate_state(facts):
+    """Render bounded group timeline context for Stream B pre-gate classification."""
+    recent_context = str(facts.get("recent_context", "")).strip()[:2000]
+    poke_context = {
+        "scope_kind": "group",
+        "poker_is_core": facts.get("poker_is_core") is True,
+        "recent_poke_count": max(0, int(facts.get("recent_poke_count") or 0)),
+        "poker_label": str(facts.get("poker_label") or "")[:64],
+    }
+    model_facts = {
+        "message_kind": "poke_context_gate",
+        "scope_kind": "group",
+        "user_text": recent_context,
+        "poke_context": poke_context,
+    }
+    role_state = facts.get("role_state_summary")
+    if isinstance(role_state, dict) and role_state:
+        model_facts["role_state_summary"] = _clean(role_state)
+    return json.dumps({"facts": model_facts, "decision_fields": ["poke_context_join"]},
+                      ensure_ascii=False, separators=(",", ":"))
+
 
 def turn_completeness_question(_facts=None):
     """Build one single-head turn_state question for private continuous-input debounce."""
@@ -529,5 +625,9 @@ def render_model_state(state: str) -> str:
             val = facts.get(key)
             if isinstance(val, str) and val.strip():
                 model[key] = val.strip()[:1200]
+    if document.get("decision_fields") in (["poke_action"], ["poke_context_join"]):
+        poke_context = facts.get("poke_context")
+        if isinstance(poke_context, dict) and poke_context:
+            model["poke_context"] = _clean(poke_context)
     return json.dumps({"facts": model, "decision_fields": document.get("decision_fields", [])},
                       ensure_ascii=False, separators=(",", ":"))
