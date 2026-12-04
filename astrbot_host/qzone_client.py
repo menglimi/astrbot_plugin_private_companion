@@ -67,6 +67,7 @@ _NO_CONNECTION = "没有可用的 OneBot 连接，且未配置手动 Cookie"
 _NO_WS_CONNECTION = "OneBot 反向 WebSocket 尚未连接"
 _RUNTIME_MISSING = "OneBot 未能提供可用的 QQ 空间凭据：uin={uin}，skey={skey}，p_skey={p_skey}"
 _RUNTIME_TIMEOUT = "协议端响应超时，稍后重试"
+_RUNTIME_WRONG_ACCOUNT = "协议端返回的 QQ 空间凭据与所选登录账号不一致"
 _TIMEOUT_MARKERS = ("timeout", "timed out", "time out", "超时", "deadline", "etimedout")
 
 _LOGIN_KEYS = ("user_id", "uin", "qq", "self_id")
@@ -194,13 +195,12 @@ def _ws_api_clients(bot):
 
 
 def bot_ws_ready(bot, *, self_id=None) -> bool:
-    """Whether an aiocqhttp reverse-WS client has at least one active WS connection.
-
-    Non-reverse-WS clients or minimal test doubles that do not expose
-    ``_wsr_api_clients`` are treated as ready so existing call shapes keep working.
-    """
+    """Check whether OneBot can use its HTTP API or an active reverse-WS client."""
     if bot is None:
         return False
+    http_api = getattr(getattr(bot, "_api", None), "_http_api", None)
+    if getattr(http_api, "_api_root", None):
+        return True
     clients = _ws_api_clients(bot)
     if clients is None:
         return True
@@ -220,10 +220,9 @@ def _resolve_self_id(bot, *, explicit_self_id=None) -> str:
         return ""
     clients = _ws_api_clients(bot)
     if isinstance(clients, Mapping):
-        for key, ws in clients.items():
-            candidate = str(key or "").strip()
-            if candidate and ws:
-                return candidate
+        connected_ids = [str(key) for key, ws in clients.items() if key and ws]
+        if len(connected_ids) == 1:
+            return connected_ids[0]
     for attr in ("self_id", "bot_self_id"):
         raw = getattr(bot, attr, None)
         if not callable(raw):
@@ -287,12 +286,16 @@ class QzoneHttpClient:
                 return ""
         return str(raw or "").strip()
 
-    def _has_valid_cache(self, now: float | None = None) -> bool:
-        current = self._now() if now is None else now
-        return self._credential is not None and self._credential_at + self._credential_ttl > current
+    def _has_valid_cache(self, *, self_id: str) -> bool:
+        credential = self._credential
+        return (
+            credential is not None
+            and self._credential_at + self._credential_ttl > self._now()
+            and (credential.source == SOURCE_MANUAL or not self_id.isdecimal() or credential.uin == int(self_id))
+        )
 
     def is_transport_ready(self, *, self_id=None) -> bool:
-        """Whether manual cookie is configured or the OneBot reverse-WS link is ready."""
+        """Whether a manual cookie or configured OneBot transport is available."""
         if self._manual_text():
             return True
         bot = self._connection()
@@ -311,13 +314,14 @@ class QzoneHttpClient:
         IPC stall.
         """
         async with self._lock:
-            if not refresh and self._has_valid_cache():
+            preferred_self_id = str(self_id or "").strip() or self._configured_self_id()
+            if not refresh and self._has_valid_cache(self_id=preferred_self_id):
                 return self._credential
             try:
                 return await self._acquire(
                     budget_seconds=budget_seconds,
                     action_timeout_seconds=action_timeout_seconds,
-                    self_id=self_id,
+                    self_id=preferred_self_id,
                 )
             except TaskError as error:
                 if error.code != "qzone_credential_timeout":
@@ -330,7 +334,7 @@ class QzoneHttpClient:
                 raise
 
     async def _acquire(self, *, budget_seconds=None, action_timeout_seconds=None,
-                       self_id=None) -> QzoneCredential:
+                       self_id="") -> QzoneCredential:
         manual = self._manual_text()
         if manual:
             fields = parse_cookie_text(manual)
@@ -346,13 +350,12 @@ class QzoneHttpClient:
             self._note("credential.acquire", "missing", manual=False)
             raise TaskError("qzone_credential_missing", _NO_CONNECTION)
 
-        preferred_self_id = str(self_id or "").strip() or self._configured_self_id()
-        if not bot_ws_ready(bot, self_id=preferred_self_id):
+        if not bot_ws_ready(bot, self_id=self_id):
             self._record(SOURCE_NONE, STATE_FAILED, {}, _NO_WS_CONNECTION)
             self._note("credential.acquire", "ws_not_ready", manual=False)
             raise TaskError("qzone_credential_missing", _NO_WS_CONNECTION)
 
-        resolved_self_id = _resolve_self_id(bot, explicit_self_id=preferred_self_id)
+        resolved_self_id = _resolve_self_id(bot, explicit_self_id=self_id)
         budget = (
             COOKIE_PROBE_BUDGET_SECONDS
             if budget_seconds is None
@@ -371,7 +374,7 @@ class QzoneHttpClient:
         )
         if not has_identity_and_secret(fields):
             if timed_out:
-                has_valid_cache = self._has_valid_cache()
+                has_valid_cache = self._has_valid_cache(self_id=resolved_self_id)
                 if not has_valid_cache:
                     self._record(SOURCE_RUNTIME, STATE_FAILED, fields, _RUNTIME_TIMEOUT)
                 self._note("credential.acquire", "timeout", manual=False, cached=has_valid_cache)
@@ -382,6 +385,10 @@ class QzoneHttpClient:
             self._note("credential.acquire", "missing", manual=False, uin=uin, skey=skey, p_skey=p_skey)
             raise TaskError("qzone_credential_missing", _RUNTIME_MISSING.format(
                 uin=_presence(uin), skey=_presence(skey), p_skey=_presence(p_skey)))
+        if resolved_self_id.isdecimal() and cookie_uin(fields) != int(resolved_self_id):
+            self._record(SOURCE_RUNTIME, STATE_FAILED, {}, _RUNTIME_WRONG_ACCOUNT)
+            self._note("credential.acquire", "account_mismatch", manual=False)
+            raise TaskError("qzone_credential_invalid", _RUNTIME_WRONG_ACCOUNT)
         return self._remember(fields, SOURCE_RUNTIME)
 
     def _manual_text(self):

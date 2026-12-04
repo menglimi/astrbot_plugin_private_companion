@@ -188,6 +188,26 @@ class QzoneClientProbeResilienceTests(unittest.IsolatedAsyncioTestCase):
         manual_client = QzoneHttpClient(bot_provider=lambda: _RecordingBot(ws_clients={}), manual_cookie=VALID_COOKIE)
         self.assertTrue(manual_client.is_transport_ready())
 
+    async def test_configured_http_api_remains_available_without_reverse_ws(self):
+        bot = _RecordingBot(ws_clients={}, responses={"get_cookies": {"cookies": VALID_COOKIE}})
+        bot._api = SimpleNamespace(_http_api=SimpleNamespace(_api_root="https://onebot.example/"))
+        client = QzoneHttpClient(bot_provider=lambda: bot)
+        self.assertTrue(client.is_transport_ready())
+        credential = await client.credential(refresh=True)
+        self.assertEqual(credential.uin, 100001)
+
+    async def test_explicit_account_does_not_reuse_another_runtime_credential(self):
+        bot = _RecordingBot(
+            ws_clients={"100001": object(), "100002": object()},
+            responses={"get_cookies": {"cookies": VALID_COOKIE}},
+        )
+        client = QzoneHttpClient(bot_provider=lambda: bot)
+        first = await client.credential(self_id="100001")
+        self.assertEqual(first.uin, 100001)
+        with self.assertRaises(TaskError) as caught:
+            await client.credential(self_id="100002")
+        self.assertEqual(caught.exception.code, "qzone_credential_invalid")
+
     async def test_budget_seconds_kwarg_allows_second_domain_after_first_domain_stalls(self):
         bot = _RecordingBot(
             responses={("get_cookies", COOKIE_DOMAINS[1]): {"cookies": VALID_COOKIE}},

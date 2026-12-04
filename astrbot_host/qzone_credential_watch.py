@@ -320,16 +320,21 @@ class QzoneCredentialWatch:
         read = application.qzone_settings.read
         enabled = False
         account_id = ""
+        connection = getattr(transport, "_connection", None)
+        selected_client = connection() if callable(connection) else None
         for context in QzoneLifePublisher._target_contexts(session, at):
             try:
                 if read(context, at).get("enabled") is not True:
                     continue
                 enabled = True
                 candidate_id = str(getattr(getattr(context, "scope", None), "account_id", "") or "").strip()
-                if candidate_id.isdigit() and not account_id:
-                    account_id = candidate_id
                 if self._notify_admin and self._route(session, context, transport) is not None:
-                    return True, context, (candidate_id if candidate_id.isdigit() else account_id)
+                    return True, context, candidate_id if candidate_id.isdecimal() else ""
+                if (not account_id and candidate_id.isdecimal()
+                        and (not callable(connection) or (
+                            selected_client is not None and session.bridge.client(context.scope) is selected_client
+                        ))):
+                    account_id = candidate_id
             except (AttributeError, ValueError, OSError, RuntimeError):
                 continue
         return enabled, None, account_id
