@@ -23,7 +23,7 @@ class SemanticStoreTests(unittest.TestCase):
             with store.db() as db:
                 row = db.execute("SELECT checked_at,retry_after FROM learning WHERE owner='group-a'").fetchone()
                 self.assertEqual((row["checked_at"], row["retry_after"]), (123.5, 0))
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
 
     def test_group_slang_learning_uses_v1_cadence_and_preserves_explicit_interval(self):
         with TemporaryDirectory() as temporary:
@@ -32,7 +32,7 @@ class SemanticStoreTests(unittest.TestCase):
             self.assertEqual(store.settings()["learning_interval_seconds"], 21600)
             with store.db() as db:
                 self.assertIn("retry_after", {row["name"] for row in db.execute("PRAGMA table_info(learning)")})
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
             with store.db() as db:
                 db.execute("UPDATE settings SET revision=3,payload=?,explicit='[]' WHERE id=1",
                            (json.dumps({"learning_interval_seconds": 900}),))
@@ -98,7 +98,7 @@ class SemanticStoreTests(unittest.TestCase):
             with store.db() as db:
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(reaction_collection_runs)")}
                 self.assertIn("detail", columns)
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
 
     def test_collection_filter_pagination_detail_sanitization_and_failure_reset(self):
         with TemporaryDirectory() as temporary:
