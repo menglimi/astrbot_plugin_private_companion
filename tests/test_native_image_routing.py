@@ -115,12 +115,12 @@ class NativeImageRoutingTests(unittest.TestCase):
             })
 
     def test_unadapted_platform_can_be_saved_but_cannot_claim_an_active_route(self):
-        endpoint = {**self.endpoint("primary", "image-v1"), "platform": "modelscope"}
+        endpoint = {**self.endpoint("primary", "image-v1"), "platform": "gemini"}
         current = self.api.output_configuration()
         saved = self.api.save_output_configuration(current["revision"], {
             "enabled": False, "backend": "online_api", "endpoints": [endpoint],
         })
-        self.assertEqual(saved["settings"]["endpoints"][0]["platform"], "modelscope")
+        self.assertEqual(saved["settings"]["endpoints"][0]["platform"], "gemini")
         with self.assertRaises(NativeImageError) as error:
             self.api.save_output_configuration(saved["revision"], {"enabled": True})
         self.assertEqual(error.exception.code, "native_endpoint_unconfigured")
@@ -366,7 +366,7 @@ class NativeImageRoutingTests(unittest.TestCase):
 
         for url, expected, operations in (
             ("https://dashscope.aliyuncs.com/api/v1", "bailian", ("generate",)),
-            ("https://api-inference.modelscope.cn/v1", "modelscope", ()),
+            ("https://api-inference.modelscope.cn/v1", "modelscope", ("generate",)),
             ("https://generativelanguage.googleapis.com/v1beta", "gemini", ()),
         ):
             with self.subTest(url=url):

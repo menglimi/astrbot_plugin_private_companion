@@ -48,6 +48,7 @@ class QzoneRuntimeState:
     topic_publish_count: dict = field(default_factory=dict)
     recent_publish_texts: tuple = ()
     recent_publish_media: tuple = ()
+    last_material_fingerprint: str = ""
 
     @classmethod
     def restore(cls, value):
@@ -72,7 +73,8 @@ class QzoneRuntimeState:
                    recent_publish_texts=tuple(str(item)[:400] for item in
                                                (value.get("recent_publish_texts") or ()))[:RECENT_PUBLISH_TEXTS],
                    recent_publish_media=tuple(str(item) for item in
-                                              (value.get("recent_publish_media") or ()))[-RECENT_PUBLISH_TEXTS:])
+                                              (value.get("recent_publish_media") or ()))[-RECENT_PUBLISH_TEXTS:],
+                   last_material_fingerprint=str(value.get("last_material_fingerprint") or "")[:128])
 
     def document(self):
         return asdict(self)
@@ -119,11 +121,23 @@ def clear_failure(state):
                    last_auth_failure_source="", last_auth_status="ready")
 
 
-def local_day(at):
-    return at.astimezone(LOCAL_TIMEZONE).date().isoformat()
+def _resolve_timezone(timezone_name=None):
+    """Resolve an IANA timezone name, falling back cleanly to ``LOCAL_TIMEZONE``."""
+    if isinstance(timezone_name, ZoneInfo):
+        return timezone_name
+    if isinstance(timezone_name, str) and timezone_name.strip():
+        try:
+            return ZoneInfo(timezone_name.strip())
+        except (KeyError, ValueError):
+            return LOCAL_TIMEZONE
+    return LOCAL_TIMEZONE
 
 
-def life_publish_pause_reason(settings, at):
+def local_day(at, timezone_name=None):
+    return at.astimezone(_resolve_timezone(timezone_name)).date().isoformat()
+
+
+def life_publish_pause_reason(settings, at, *, timezone_name=None):
     if not settings.get("enabled"):
         return "qzone_disabled"
     if not settings.get("publish_enabled"):
@@ -132,7 +146,7 @@ def life_publish_pause_reason(settings, at):
         return "life_publish_disabled"
     key = "life_publish_active_hours"
     start, end = parse_life_publish_active_hours(settings.get(key, DEFAULTS[key]))
-    local = at.astimezone(LOCAL_TIMEZONE)
+    local = at.astimezone(_resolve_timezone(timezone_name))
     minute = local.hour * 60 + local.minute
     if start < end:
         inside = start <= minute < end
@@ -298,9 +312,14 @@ def publish_reason(state, settings, *, text, at, day, topic=None, scene=None,
                                       at=at, day=day)
         if reason:
             return reason
-    if media_key:
-        return "这条说说和刚发过的图文重复" if media_key in state.recent_publish_media else ""
     compact = "".join(str(text or "").split())
+    if media_key:
+        if media_key in state.recent_publish_media:
+            return "这条说说和刚发过的图文重复"
+        if len(compact) >= SIMILARITY_THRESHOLD and any(
+                "".join(previous.split()) == compact for previous in state.recent_publish_texts):
+            return "这条说说和刚发过的重复"
+        return ""
     if not compact:
         return "说说正文是空的"
     for previous in state.recent_publish_texts:
@@ -311,7 +330,7 @@ def publish_reason(state, settings, *, text, at, day, topic=None, scene=None,
     return ""
 
 
-def note_publish(state, *, text, at, day, topic=None, media_key=""):
+def note_publish(state, *, text, at, day, topic=None, media_key="", material_fingerprint=None):
     recent = (tuple([*state.recent_publish_texts, str(text)[:400]])[-RECENT_PUBLISH_TEXTS:]
               if str(text or "").strip() else state.recent_publish_texts)
     count = state.publish_count + 1 if state.publish_day == day else 1
@@ -319,6 +338,8 @@ def note_publish(state, *, text, at, day, topic=None, media_key=""):
                    last_action_at={**state.last_action_at, "publish": stamp(at)})
     if media_key:
         changes["recent_publish_media"] = (*state.recent_publish_media, media_key)[-RECENT_PUBLISH_TEXTS:]
+    if material_fingerprint is not None:
+        changes["last_material_fingerprint"] = str(material_fingerprint)[:128]
     if topic is not None:
         topic_key = normalize_topic(topic).value
         topic_day = dict(state.topic_publish_day)
@@ -329,6 +350,11 @@ def note_publish(state, *, text, at, day, topic=None, media_key=""):
         changes.update(topic_last_action_at={**state.topic_last_action_at, topic_key: stamp(at)},
                        topic_publish_day=topic_day, topic_publish_count=topic_count)
     return replace(state, **changes)
+
+
+def note_material_fingerprint(state, fingerprint):
+    """Record the latest published life-material fingerprint on runtime state."""
+    return replace(state, last_material_fingerprint=str(fingerprint or "")[:128])
 
 
 class QzoneRuntimeStore:
@@ -369,4 +395,4 @@ class QzoneRuntimeStore:
 __all__ = ["COOLDOWN_STEPS", "KIND", "QzoneRuntimeState", "QzoneRuntimeStore",
            "SHORT_TEXT_SIMILARITY_CHARS", "SIMILARITY_RATIO", "SIMILARITY_THRESHOLD",
            "action_reason", "block_reason", "clear_failure", "ngram_shared", "note_action", "note_failure",
-           "note_publish", "publish_reason", "topic_reason"]
+           "note_material_fingerprint", "note_publish", "publish_reason", "topic_reason"]

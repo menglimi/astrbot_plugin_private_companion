@@ -1,0 +1,536 @@
+"""3-mode optional semantic gate for QQ Zone life publishing and comment triage.
+
+Modes (``qzone.qzone_gate_engine``):
+* ``"auto_jev"`` (default): run single-head Laya / JEV classification (~30 ms)
+  when Laya is configured and enabled; silently fall back to Tier-1 local rules
+  when Laya is disabled, warming, unavailable, or times out.
+* ``"llm"``: reuse the Task Model Router (preferring lightweight review/judge
+  routes ``role.expression.review`` -> ``proactive.judge`` ->
+  ``conversation.reply``) for bounded JSON screening and at-most-1 essay trim.
+* ``"rules_only"``: 0 ms local rules only; zero Laya calls and zero extra gate
+  or trim LLM calls.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import json
+import logging
+from typing import Any
+
+from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+from companion_v2.decision.prompt import QZONE_GATE_CHOICES
+
+from . import life_publish
+from .configuration import GATE_ENGINE_SET
+
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_GATE_ENGINE = "auto_jev"
+DEFAULT_JEV_TIMEOUT_SECONDS = 3.5
+DEFAULT_LLM_TIMEOUT_SECONDS = 15.0
+DEFAULT_TRIM_TIMEOUT_SECONDS = 20.0
+LIGHT_GATE_TASK_KINDS = (
+    "role.expression.review",
+    "proactive.judge",
+    "conversation.reply",
+)
+
+
+@dataclass(frozen=True)
+class GateResult:
+    """Normalized outcome of one optional Tier-2 semantic gate step."""
+
+    choice: str
+    tier: str  # "rules" | "jev" | "llm"
+    reason: str = ""
+    fallback: bool = False
+
+
+def normalize_gate_engine(settings_or_value) -> str:
+    """Read and validate ``qzone_gate_engine``, defaulting safely to ``auto_jev``."""
+    raw = (
+        settings_or_value.get("qzone_gate_engine")
+        if isinstance(settings_or_value, dict)
+        else settings_or_value
+    )
+    value = str(raw or "").strip().lower()
+    return value if value in GATE_ENGINE_SET else DEFAULT_GATE_ENGINE
+
+
+def parse_llm_gate_choice(raw: Any, *, allowed: frozenset[str]) -> str | None:
+    """Extract one closed-vocabulary choice from a compact JSON or single-token reply."""
+    text = str(getattr(raw, "completion_text", raw) or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    if text in allowed:
+        return text
+    candidate = None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        start = text.find("{")
+        end = text.rfind("}")
+        parsed = None
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(text[start:end + 1])
+            except ValueError:
+                parsed = None
+    if isinstance(parsed, dict):
+        for key in ("decision", "choice", "label", "result", "action", "verdict"):
+            value = parsed.get(key)
+            if isinstance(value, str) and value.strip().lower() in allowed:
+                candidate = value.strip().lower()
+                break
+    if candidate is not None:
+        return candidate
+    lowered = text.strip(" \t\r\n\"'.,:;!！。").lower()
+    return lowered if lowered in allowed else None
+
+
+def resolve_routed_light_provider(
+    controller,
+    session,
+    application,
+    context,
+    *,
+    at=None,
+    fallback_provider=None,
+):
+    """Resolve a lightweight text provider via the V2 Task Model Router."""
+    host_context = getattr(controller, "context", None)
+    getter = getattr(host_context, "get_provider_by_id", None)
+    if not callable(getter):
+        return fallback_provider
+
+    candidate_ids: list[str] = []
+    configuration = getattr(application, "configuration", None)
+    if (configuration is not None and context is not None
+            and getattr(context, "scope", None) is not None
+            and getattr(context, "role_binding", None) is not None
+            and getattr(context, "actor", None) is not None):
+        observed_at = at
+        if observed_at is None:
+            now_fn = getattr(application, "now", None) or getattr(controller, "now", None)
+            if callable(now_fn):
+                try:
+                    observed_at = now_fn()
+                except Exception:
+                    observed_at = None
+        target = ConfigTarget(
+            context.scope.installation_id,
+            ConfigLayer.WINDOW,
+            context.role_binding.role,
+            context.scope,
+            subject=context.actor.subject,
+        )
+        for kind in LIGHT_GATE_TASK_KINDS:
+            group = "model." + kind
+            try:
+                snapshot = configuration.read(
+                    context.actor, target=target, group_id=group, observed_at=observed_at,
+                )
+            except Exception:
+                continue
+            if not getattr(snapshot, "is_success", False):
+                continue
+            values = snapshot.unwrap().values
+            for suffix in (".provider", ".fallback"):
+                pid = str(values.get(group + suffix) or "").strip()
+                if pid and pid not in candidate_ids:
+                    candidate_ids.append(pid)
+
+    for pid in candidate_ids:
+        try:
+            provider = getter(pid)
+        except Exception:
+            provider = None
+        if provider is not None and callable(getattr(provider, "text_chat", None)):
+            return provider
+
+    if fallback_provider is not None and callable(getattr(fallback_provider, "text_chat", None)):
+        return fallback_provider
+
+    try:
+        from astrbot_host.persona_workshop_api import _session_provider_id
+
+        for source in (session, controller):
+            if source is None:
+                continue
+            pid = _session_provider_id(source)
+            if not pid:
+                continue
+            provider = getter(pid)
+            if provider is not None and callable(getattr(provider, "text_chat", None)):
+                return provider
+    except Exception:
+        pass
+    return fallback_provider
+
+
+def _compact_materials_summary(*, diaries=(), activities=(), schedules=(), recent_publish_texts=()) -> dict:
+    diary_items = []
+    for item in (diaries or ())[:3]:
+        if isinstance(item, dict):
+            day = str(item.get("local_date") or "").strip()[:20]
+            body = " ".join(str(item.get("body") or "").split())[:240]
+            if body:
+                diary_items.append(f"[{day}] {body}".strip() if day else body)
+        else:
+            body = " ".join(str(item or "").split())[:240]
+            if body:
+                diary_items.append(body)
+    activity_items = []
+    for item in (activities or ())[:6]:
+        if isinstance(item, dict):
+            desc = " ".join(str(item.get("description") or "").split())[:120]
+            state = str(item.get("state") or "").strip()[:24]
+            cp = " ".join(str(item.get("checkpoint") or "").split())[:80]
+            if desc:
+                entry = f"[{state}] {desc}" if state else desc
+                if cp:
+                    entry += f" ({cp})"
+                activity_items.append(entry)
+        else:
+            line = " ".join(str(item or "").split())[:140]
+            if line:
+                activity_items.append(line)
+    schedule_items = []
+    for item in (schedules or ())[:6]:
+        if isinstance(item, dict):
+            title = " ".join(str(item.get("title") or "").split())[:100]
+            state = str(item.get("state") or "").strip()[:24]
+            detail = " ".join(str(item.get("detail") or "").split())[:80]
+            if title:
+                entry = f"[{state}] {title}" if state else title
+                if detail:
+                    entry += f" ({detail})"
+                schedule_items.append(entry)
+        else:
+            line = " ".join(str(item or "").split())[:140]
+            if line:
+                schedule_items.append(line)
+    recent_items = [
+        " ".join(str(item or "").split())[:120]
+        for item in tuple(recent_publish_texts or ())[-life_publish.MAX_RECENT_POSTS:]
+        if str(item or "").strip()
+    ]
+    return {
+        "diaries": diary_items,
+        "activities": activity_items,
+        "schedules": schedule_items,
+        "recent_posts": recent_items,
+    }
+
+
+def _build_llm_gate_prompt(kind: str, facts: dict) -> tuple[str, str]:
+    payload = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+    if kind == "post_worthy":
+        system = (
+            "你是 QQ 空间发布前轻量门控器。只判断现有生活素材是否值得发一条新说说，"
+            '严格只输出一个 JSON 对象：{"decision":"post"或"skip","reason":"不超过30字"}。'
+        )
+        prompt = (
+            "规则：有具体、真实发生/正在进行且与最近说说不重复的新生活片段选 post；"
+            "素材空泛、全是未发生计划或与最近说说高度重复选 skip。\n素材：" + payload
+        )
+        return system, prompt
+    if kind == "draft_quality":
+        system = (
+            "你是 QQ 空间说说自然度复核器。判断草稿像真人随手发的自然动态还是 AI 日记小作文，"
+            '严格只输出一个 JSON 对象：{"decision":"natural_moment"或"ai_diary_essay","reason":"不超过30字"}。'
+        )
+        prompt = (
+            "规则：口语自然、不端着、不写感悟升华选 natural_moment；"
+            "像 AI 日记总结、鸡汤升华、连续套用禁用开头或明显过长选 ai_diary_essay。\n草稿与上下文：" + payload
+        )
+        return system, prompt
+    if kind == "comment_triage":
+        system = (
+            "你是 QQ 空间评论分流器。判断这条简短评论是否值得专门生成文字回复，"
+            '严格只输出一个 JSON 对象：{"decision":"reply"或"like_only"或"skip","reason":"不超过30字"}。'
+        )
+        prompt = (
+            "规则：有提问、具体分享或明确互动意图选 reply；"
+            "简短附和、夸赞、轻感叹点个赞即可选 like_only；无意义刷屏选 skip。\n评论与动态：" + payload
+        )
+        return system, prompt
+    raise ValueError(f"unsupported qzone gate kind: {kind}")
+
+
+class QzoneHybridGate:
+    """Optional Tier-2 semantic gate for QZone publish & comment flows."""
+
+    def __init__(
+        self,
+        *,
+        laya_resolver=None,
+        llm_provider_resolver=None,
+        jev_timeout_seconds: float = DEFAULT_JEV_TIMEOUT_SECONDS,
+        llm_timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS,
+        trim_timeout_seconds: float = DEFAULT_TRIM_TIMEOUT_SECONDS,
+    ):
+        self.laya_resolver = laya_resolver
+        self.llm_provider_resolver = llm_provider_resolver
+        self.jev_timeout_seconds = max(0.2, float(jev_timeout_seconds))
+        self.llm_timeout_seconds = max(1.0, float(llm_timeout_seconds))
+        self.trim_timeout_seconds = max(2.0, float(trim_timeout_seconds))
+
+    async def _classify_with_jev(self, context, kind: str, facts: dict) -> str | None:
+        if not callable(self.laya_resolver):
+            return None
+        try:
+            service = self.laya_resolver(context)
+        except Exception:
+            return None
+        if service is None or not callable(getattr(service, "classify_qzone_gate", None)):
+            return None
+        store = getattr(service, "store", None)
+        if store is not None and callable(getattr(store, "raw", None)):
+            try:
+                values = store.raw()
+                if not values.get("enabled"):
+                    return None
+            except Exception:
+                return None
+        set_trace = getattr(service, "set_trace", None)
+        if callable(set_trace):
+            try:
+                set_trace(event_ref=f"qzone-{kind}", source="qzone_gate")
+            except Exception:
+                pass
+        try:
+            result = await asyncio.wait_for(
+                service.classify_qzone_gate(kind, facts, timeout_seconds=self.jev_timeout_seconds),
+                timeout=self.jev_timeout_seconds + 0.25,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2] QZone JEV 门控降级回退 kind=%s error=%s",
+                         kind, getattr(error, "code", type(error).__name__))
+            return None
+        if not isinstance(result, dict) or result.get("status") != "ok":
+            return None
+        choice = result.get("choice")
+        allowed = QZONE_GATE_CHOICES[kind]
+        return choice if isinstance(choice, str) and choice in allowed else None
+
+    async def _classify_with_llm(self, context, kind: str, facts: dict, *, at=None,
+                                 fallback_provider=None) -> str | None:
+        provider = self._resolve_llm(context, at=at, fallback_provider=fallback_provider)
+        if provider is None:
+            return None
+        system_prompt, prompt = _build_llm_gate_prompt(kind, facts)
+        try:
+            response = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    contexts=[],
+                    max_tokens=96,
+                ),
+                timeout=self.llm_timeout_seconds,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2] QZone 轻量 LLM 门控降级回退 kind=%s error=%s",
+                         kind, type(error).__name__)
+            return None
+        return parse_llm_gate_choice(response, allowed=QZONE_GATE_CHOICES[kind])
+
+    def _resolve_llm(self, context, *, at=None, fallback_provider=None):
+        if callable(self.llm_provider_resolver):
+            try:
+                provider = self.llm_provider_resolver(context, at=at, fallback_provider=fallback_provider)
+                if provider is not None and callable(getattr(provider, "text_chat", None)):
+                    return provider
+            except TypeError:
+                try:
+                    provider = self.llm_provider_resolver(context)
+                    if provider is not None and callable(getattr(provider, "text_chat", None)):
+                        return provider
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        if fallback_provider is not None and callable(getattr(fallback_provider, "text_chat", None)):
+            return fallback_provider
+        return None
+
+    async def check_post_worthy(
+        self,
+        context,
+        settings,
+        *,
+        diaries=(),
+        activities=(),
+        schedules=(),
+        recent_publish_texts=(),
+        at=None,
+        fallback_provider=None,
+    ) -> GateResult:
+        """Optional pre-draft ``post_worthy`` gate before invoking full draft + T2I."""
+        engine = normalize_gate_engine(settings)
+        if engine == "rules_only":
+            return GateResult("post", tier="rules", reason="rules_only")
+        summary = _compact_materials_summary(
+            diaries=diaries,
+            activities=activities,
+            schedules=schedules,
+            recent_publish_texts=recent_publish_texts,
+        )
+        facts = {
+            "user_text": "；".join(
+                [*summary["diaries"][:2], *summary["activities"][:3], *summary["schedules"][:2]]
+            )[:1200] or "暂无新增日记或活动素材",
+            **summary,
+        }
+        if engine == "auto_jev":
+            choice = await self._classify_with_jev(context, "post_worthy", facts)
+            if choice is not None:
+                return GateResult(choice, tier="jev", reason="jev_classified")
+            return GateResult("post", tier="rules", reason="jev_fallback", fallback=True)
+        choice = await self._classify_with_llm(
+            context, "post_worthy", facts, at=at, fallback_provider=fallback_provider,
+        )
+        if choice is not None:
+            return GateResult(choice, tier="llm", reason="llm_classified")
+        return GateResult("post", tier="rules", reason="llm_fallback", fallback=True)
+
+    async def screen_draft(
+        self,
+        context,
+        settings,
+        *,
+        text: str,
+        recent_publish_texts=(),
+        cadence: life_publish.CadenceGuidance | None = None,
+        at=None,
+        fallback_provider=None,
+    ) -> GateResult:
+        """Optional post-draft ``natural_moment`` vs ``ai_diary_essay`` screen."""
+        engine = normalize_gate_engine(settings)
+        if engine == "rules_only":
+            return GateResult("natural_moment", tier="rules", reason="rules_only")
+        heuristic_essay, heuristic_reasons = life_publish.looks_like_ai_diary_essay(text, cadence=cadence)
+        facts = {
+            "draft_text": str(text or "")[:1000],
+            "draft_length": len("".join(str(text or "").split())),
+            "cadence_mode": cadence.mode if cadence is not None else "natural_mix",
+            "banned_openers": list(cadence.banned_openers) if cadence is not None else [],
+            "heuristic_signals": list(heuristic_reasons),
+            "heuristic_essay_hint": heuristic_essay,
+            "recent_posts": [
+                " ".join(str(item or "").split())[:100]
+                for item in tuple(recent_publish_texts or ())[-life_publish.MAX_RECENT_POSTS:]
+                if str(item or "").strip()
+            ],
+        }
+        if engine == "auto_jev":
+            choice = await self._classify_with_jev(context, "draft_quality", facts)
+            if choice is not None:
+                return GateResult(choice, tier="jev", reason="jev_classified")
+            return GateResult("natural_moment", tier="rules", reason="jev_fallback", fallback=True)
+        choice = await self._classify_with_llm(
+            context, "draft_quality", facts, at=at, fallback_provider=fallback_provider,
+        )
+        if choice is not None:
+            return GateResult(choice, tier="llm", reason="llm_classified")
+        return GateResult("natural_moment", tier="rules", reason="llm_fallback", fallback=True)
+
+    async def trim_essay_draft(
+        self,
+        context,
+        settings,
+        *,
+        text: str,
+        profile=None,
+        style: str = "",
+        cadence: life_publish.CadenceGuidance | None = None,
+        at=None,
+        fallback_provider=None,
+    ) -> str:
+        """Perform at most 1 concise rewrite when a draft is flagged as ``ai_diary_essay``."""
+        _ = settings
+        original = str(text or "").strip()
+        if not original:
+            return original
+        provider = self._resolve_llm(context, at=at, fallback_provider=fallback_provider)
+        if provider is None:
+            return original
+        request = life_publish.build_concise_trim_request(
+            original, profile=profile, style=style, cadence=cadence,
+        )
+        try:
+            response = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=request["prompt"],
+                    system_prompt=request["system"],
+                    contexts=[],
+                    max_tokens=180,
+                ),
+                timeout=self.trim_timeout_seconds,
+            )
+            trimmed = life_publish.parse_draft(getattr(response, "completion_text", response))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2] QZone 精简改写降级保留原草稿 error=%s", type(error).__name__)
+            return original
+        # Guard against a rewrite that accidentally expanded the draft into an even longer essay.
+        if len("".join(trimmed.split())) > max(len("".join(original.split())), 110):
+            return original
+        return trimmed
+
+    async def triage_comment(
+        self,
+        context,
+        settings,
+        *,
+        post_text: str = "",
+        comment_text: str,
+        author: str = "",
+        at=None,
+        fallback_provider=None,
+    ) -> GateResult:
+        """Optional Tier-2 ``comment_reply_vs_like_only`` check for ambiguous short comments."""
+        engine = normalize_gate_engine(settings)
+        if engine == "rules_only":
+            return GateResult("reply", tier="rules", reason="rules_only")
+        facts = {
+            "comment_text": str(comment_text or "")[:400],
+            "post_text": str(post_text or "")[:400],
+            "author": str(author or "")[:60],
+        }
+        if engine == "auto_jev":
+            choice = await self._classify_with_jev(context, "comment_triage", facts)
+            if choice is not None:
+                return GateResult(choice, tier="jev", reason="jev_classified")
+            return GateResult("reply", tier="rules", reason="jev_fallback", fallback=True)
+        choice = await self._classify_with_llm(
+            context, "comment_triage", facts, at=at, fallback_provider=fallback_provider,
+        )
+        if choice is not None:
+            return GateResult(choice, tier="llm", reason="llm_classified")
+        return GateResult("reply", tier="rules", reason="llm_fallback", fallback=True)
+
+
+__all__ = [
+    "DEFAULT_GATE_ENGINE",
+    "DEFAULT_JEV_TIMEOUT_SECONDS",
+    "DEFAULT_LLM_TIMEOUT_SECONDS",
+    "DEFAULT_TRIM_TIMEOUT_SECONDS",
+    "GateResult",
+    "LIGHT_GATE_TASK_KINDS",
+    "QzoneHybridGate",
+    "normalize_gate_engine",
+    "parse_llm_gate_choice",
+    "resolve_routed_light_provider",
+]

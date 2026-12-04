@@ -85,10 +85,19 @@ class NativeImageOwner:
                     raise NativeImageError("reference_binding_mismatch")
                 references = resolved
             # Prompt capture is opt-in and never contains reference image bytes.
+            from .adapter import role_scope_key
             from ..image_prompt_capture import capture_turn
-            with capture_turn(self.directory.parent, invocation.scope_key, invocation.invocation_id,
+            context_doc = invocation.envelope.get("context") if isinstance(invocation.envelope, dict) else None
+            if not isinstance(context_doc, dict) and hasattr(invocation.envelope, "get"):
+                raw_context = invocation.envelope.get("context")
+                context_doc = dict(raw_context) if hasattr(raw_context, "items") else None
+            capture_role_scope = role_scope_key(context_doc)
+            capture_scope = capture_role_scope or invocation.scope_key
+            fallback_scopes = (invocation.scope_key,) if capture_role_scope and capture_role_scope != invocation.scope_key else ()
+            with capture_turn(self.directory.parent, capture_scope, invocation.invocation_id,
                               invocation.prompt, invocation.negative_prompt, invocation.operation,
-                              dict(invocation.parameters)):
+                              dict(invocation.parameters), fallback_scopes=fallback_scopes,
+                              prompt_sources=invocation.envelope.get("image_prompt_sources")):
                 result = await self.backend.execute(invocation, tuple(references), dispatch)
             self._live()
             current = self.store.get(invocation.scope_key, operation["id"])

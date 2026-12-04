@@ -216,7 +216,7 @@ window.CompanionConfigEditors = (() => {
     {id: "switches", title: "状态与动作",
      help: "关闭总闸时下面所有项都不起作用：不再发任何空间请求，也不再为它花模型额度。",
      fields: ["enabled", "like_enabled", "comment_enabled", "publish_enabled",
-              "feed_recent_posts", "comment_recent_posts", "owner_uin"]},
+              "qzone_gate_engine", "feed_recent_posts", "comment_recent_posts", "owner_uin"]},
     {id: "throttle", title: "发布节流",
      help: "总闸与「允许在空间发说说」都打开后才生效。这几项限制的是频率与条数，不放宽任何一项能力开关。",
      fields: ["action_min_interval_minutes", "max_actions_per_tick", "daily_limits_enabled", "publish_max_daily"]},
@@ -1761,6 +1761,7 @@ window.CompanionConfigEditors = (() => {
         like_enabled: "允许给空间动态点赞",
         comment_enabled: "允许回复空间评论",
         publish_enabled: "允许在空间发说说",
+        qzone_gate_engine: "空间动态与评论智能门控",
         feed_recent_posts: "每次刷空间读取条数",
         comment_recent_posts: "回复前回看自己的说说条数",
         owner_uin: "主人 QQ 号",
@@ -1791,6 +1792,7 @@ window.CompanionConfigEditors = (() => {
         like_enabled: "关闭时点赞按钮不可用；已经点过赞的动态不受影响。",
         comment_enabled: "关闭时空间评论回复不可用，不影响私聊或群聊。回复是公开动作，未确认的结果不会自动重发。",
         publish_enabled: "关闭时不能发说说。发布同样是公开动作，还要受下面的间隔、每日上限与主题条件约束。",
+        qzone_gate_engine: "生活说说发布前/后筛查与简短评论分流的门控引擎：自动优先 Laya JEV（未配置或不可用时静默回退 0ms 本地规则）；轻量 LLM 辅助（复用任务模型路由做简短判定与至多一次防小作文收短）；仅本地规则（只做 0ms 素材变化指纹、节奏控制与低信息评论分流）。",
         feed_recent_posts: "刷空间一次最多读多少条，好友动态与我的动态都在这个范围内，1 到 30。",
         comment_recent_posts: "回复前回看自己最近几条说说，用来判断上下文，1 到 20。",
         owner_uin: "需要查看主人 QQ 空间动态时填写纯数字 QQ 号（不超过 20 位）；留空表示暂不指定。",
@@ -1815,6 +1817,20 @@ window.CompanionConfigEditors = (() => {
           [prefix + "_daily_max", "仅在「启用每日次数限制」开启时生效：这个主题每天最多发几条，0 到 10；0 表示这个主题一条都不发。与「每日说说上限」同时生效时，先撞到哪条算哪条。"],
           [prefix + "_cooldown_minutes", "这个主题两次发布之间的最短间隔，0 到 1440 分钟；0 表示不按主题单独限制间隔。"],
         ])),
+      },
+      choices: {
+        qzone_gate_engine: {
+          auto_jev: "自动优先 Laya JEV",
+          llm: "轻量 LLM 辅助",
+          rules_only: "仅本地规则",
+        },
+      },
+      searchAliases: {
+        qzone_gate_engine: [
+          "空间智能门控", "空间动态门控", "空间评论分流", "空间门控",
+          "说说防小作文", "反小作文", "素材变化门控", "评论点赞分流",
+          "Laya JEV", "auto_jev", "rules_only", "qzone_gate_engine",
+        ],
       },
       order: QZONE_SECTIONS.flatMap(section => section.fields),
       /* 段落就是这条链：先看能不能公开动作，再看一轮做多少，然后看主题怎么判定，
@@ -2026,7 +2042,7 @@ window.CompanionConfigEditors = (() => {
           sections, order:sections.flatMap(section => section.fields || [])};
       }
       if (view) {
-        for (const key of ["title", "note", "scopeNote", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft"]) {
+        for (const key of ["title", "note", "scopeNote", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "embedded", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft", "quotaNoZero", "quotaUnits"]) {
           if (Object.hasOwn(view, key)) current = {...current, [key]:view[key]};
         }
         for (const key of ["labels", "helps", "rows", "inputs", "catalogs", "listFields"]) {
@@ -2056,6 +2072,15 @@ window.CompanionConfigEditors = (() => {
       sections: current.sections || null,
       navigationLimit: current.navigationLimit ?? 8,
       presentation: current.presentation || "",
+      embedded: Boolean(current.embedded),
+      quotaNoZero: current.quotaNoZero || ["max_calls_per_turn"],
+      quotaUnits: current.quotaUnits || {
+        max_calls_per_turn: "次",
+        private_owner_max_daily: "张/天",
+        private_friend_max_daily: "张/天",
+        group_max_daily: "张/天",
+        proactive_max_daily: "张/天",
+      },
       sectionTabPrefix: current.sectionTabPrefix || "",
       initialSection: current.initialSection || null,
       /* time 控件（值仍是字符串）与跨字段校验同样要转交内核。 */
@@ -2099,6 +2124,7 @@ window.CompanionConfigEditors = (() => {
       /* 每分区各读一次：后端按 sections 过滤，避免一个分区解析失败牵连另一个。 */
       query: Object.hasOwn(current, "query") ? current.query : {sections: kind},
       savePath: current.savePath || "/configure",
+      resetWindowPath: Object.hasOwn(current, "resetWindowPath") ? current.resetWindowPath : (endpoint === SETUP_ENDPOINT ? "" : "/reset-window"),
       resetKey: current.resetKey || null,
       mount: () => {
         const root = rootProvider();
@@ -2131,6 +2157,16 @@ window.CompanionConfigEditors = (() => {
         if (!root) return;
         root.classList.add("config-editors");
         root.textContent = "";
+        if (typeof document !== "undefined" && typeof document.createElement === "function"
+            && names.some(kind => kind === "qzone" || kind === "proactive.contact")) {
+          const banner = document.createElement("aside");
+          banner.className = "laya-hub-jump-banner is-compact";
+          banner.setAttribute?.("role", "note");
+          banner.setAttribute?.("aria-label", "Laya 决策控制中心入口");
+          banner.innerHTML = '<span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span>'
+            + '<button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button>';
+          root.appendChild(banner);
+        }
         for (const kind of names) {
           const holder = document.createElement("div");
           holder.dataset.configHost = kind;

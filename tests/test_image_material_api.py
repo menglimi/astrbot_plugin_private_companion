@@ -46,6 +46,7 @@ for data_url, code in (
         raise AssertionError("invalid upload data was accepted")
 routes = {(path.removeprefix("/astrbot_plugin_private_companion/image-materials"), tuple(methods))
           for path, _handler, methods, _description in ImageMaterialsWebAPI(None).routes()}
+assert ("/references/image", ("GET",)) in routes
 assert ("/references/upload", ("POST",)) in routes
 assert ("/references/update", ("POST",)) in routes
 assert ("/references/order", ("POST",)) in routes
@@ -137,6 +138,16 @@ class MaterialRoutes(MultiFixture, unittest.IsolatedAsyncioTestCase):
             inventory = data(await call(first))
             album = data(await call(first+'/album'))
             self.assertEqual([item['asset_id'] for item in inventory['references']], original[::-1])
+            self.assertEqual(inventory['references'][0]['width'], 24)
+            self.assertEqual(inventory['references'][0]['height'], 24)
+            ref_img = data(await call(first+'/references/image', query=[('asset_id', original[0])]))
+            self.assertEqual(ref_img['asset_id'], original[0])
+            self.assertEqual(ref_img['width'], 24)
+            self.assertEqual(ref_img['height'], 24)
+            self.assertEqual(ref_img['mime_type'], 'image/png')
+            self.assertTrue(ref_img['data_url'].startswith('data:image/png;base64,'))
+            self.assertEqual((await call(first+'/references/image'))['data']['code'], 'image_material_request_invalid')
+            self.assertEqual((await call(other+'/references/image', query=[('asset_id', original[0])]))['data']['code'], 'reference_asset_missing')
             self.assertEqual(album['items'], [])
             self.assertEqual(inventory['references'][1]['usage'], usage)
             self.assertEqual(inventory['daily_outfit']['item_id'], wardrobe['item_id'])

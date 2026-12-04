@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +11,7 @@ from tempfile import TemporaryDirectory
 from .owner import checked
 from .types import BackendResult, NativeImageError, inspect_image
 
+logger = logging.getLogger(__name__)
 PLUGIN_NAME = "astrbot_plugin_nai_image"
 _NAI_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b|\bhttp_(\d{3})\b", re.IGNORECASE)
 _NAI_SECRET_RE = re.compile(
@@ -65,8 +67,11 @@ class NAIImageBackend:
             call_mode = str(status.get("call_mode", "direct"))
             declared = capability.get("operations", status.get("operations"))
             if isinstance(declared, (list, tuple)):
-                operations = [operation for operation in ("generate", "edit")
-                              if available and operation in declared]
+                declared_set = set(declared)
+                operations = [operation for operation in ("generate", "edit", "mask_edit")
+                              if available and operation in declared_set]
+                if available and "mask_edit" not in operations and "infill" in declared_set:
+                    operations.append("mask_edit")
             else:
                 # Older NAI APIs do not declare operations. Both transports can
                 # carry references; model-specific validation remains in NAI.
@@ -106,7 +111,7 @@ class NAIImageBackend:
         if invocation.parameters.keys() - {"width", "height", "aspect_ratio", "denoising_strength"}:
             raise NativeImageError("unsupported_image_parameter", unconfirmed=False)
         prepared = invocation.envelope.get("nai_prompt") or {}
-        prompt = prepared.get("positive", invocation.prompt)
+        prompt = self._sanitize_nai_prompt(prepared.get("positive", invocation.prompt))
         negative = prepared.get("negative", invocation.negative_prompt)
         negative_mode = prepared.get("negative_mode")
         if negative_mode not in ("merge", "replace"):
@@ -201,6 +206,37 @@ class NAIImageBackend:
                                                        "response_received": True,
                                                        "negative_mode": negative_mode,
                                                        **invocation.outfit_prompt_receipt(prompt, receipt_negative)})
+
+    @staticmethod
+    def _sanitize_nai_prompt(prompt):
+        """Guard NovelAI against accidental raw JSON blobs or oversized CJK instruction dumps."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            return prompt
+        try:
+            from companion_v2.references.prompt_authoring import sanitize_polluted_nai_prompt
+            sanitized, reason = sanitize_polluted_nai_prompt(prompt)
+        except Exception:
+            # Minimal zero-dependency fallback if companion_v2 helper is unavailable.
+            raw = prompt.strip()
+            has_json = bool(re.search(r'\{\s*"[^"\r\n]{1,64}"\s*:', raw))
+            cjk_count = len(re.findall(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]", raw))
+            if not has_json and not (len(raw) > 1500 and cjk_count / max(1, len(raw)) >= 0.15):
+                return prompt
+            reason = "raw_json_blob" if has_json else "oversized_cjk_or_meta_dump"
+            stripped = re.sub(r'\{[^{}]{0,4000}\}', " ", raw)
+            tags = [
+                part.strip() for part in re.split(r"[,，\n;]+", stripped)
+                if part.strip() and len(part.strip()) <= 50
+                and not re.search(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff{}\"]", part)
+            ]
+            sanitized = ", ".join(tags[:30])[:600] or "1girl, solo, casual outfit, natural lighting, clean composition, no text"
+        if reason:
+            logger.warning(
+                "[CompanionV2][nai] sanitized polluted NAI prompt reason=%s raw_chars=%d sanitized_chars=%d",
+                reason, len(prompt), len(sanitized),
+            )
+            return sanitized
+        return prompt
 
     @staticmethod
     def _sanitize_note(note):

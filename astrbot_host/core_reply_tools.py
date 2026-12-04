@@ -974,10 +974,12 @@ class CoreReplyToolSession:
                 call_id = image_call_id or native_call_id(wrapper, action, arguments)
                 if action in IMAGE_ACTIONS:
                     from .core_reply_image_prompt import (append_image_scene_context,
-                                                           prepare_image_scene_context)
-                    if not self.state.get("_image_scene_context"):
-                        await prepare_image_scene_context(self)
-                    append_image_scene_context(self, action, arguments)
+                                                           prepare_image_scene_context,
+                                                           should_attach_image_scene_context)
+                    if should_attach_image_scene_context(action, arguments):
+                        if not self.state.get("_image_scene_context"):
+                            await prepare_image_scene_context(self)
+                        append_image_scene_context(self, action, arguments)
                 if action == "qzone.post.publish":
                     from .core_reply_image_delivery import observe_generated_image_publication
                     observe_generated_image_publication(self, arguments)

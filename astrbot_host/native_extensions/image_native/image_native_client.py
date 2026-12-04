@@ -8,8 +8,8 @@ from typing import Callable
 
 import aiohttp
 
-from .comfyui_service import ComfyUIService
-from .comfyui_workflows import fill_workflow, validate_mapping
+from .comfyui_service import ComfyDownloadError, ComfyUIService
+from .comfyui_workflows import append_prompt_warnings, fill_workflow, validate_mapping
 from .image_operations import inspect_image
 from .image_preparation_task import PreparationError
 
@@ -23,6 +23,7 @@ class NativeClient:
         self.backend, self.config = backend, config
         self.comfy = ComfyUIService(config, directory) if backend == "comfyui" else None
         self.session = None
+        self._pending_comfy_warnings: list[dict] = []
 
     async def close(self):
         if self.comfy is not None:
@@ -103,6 +104,10 @@ class NativeClient:
                 values[binding["slot"]] = "/".join(v for v in (str(uploaded.get("subfolder", "")), uploaded["name"]) if v)
                 record_upload(binding["input_id"])
             check()
+        self._pending_comfy_warnings = [
+            item for item in append_prompt_warnings(plan["workflow"], mapping)
+            if not item.get("is_negative")
+        ]
         return fill_workflow(plan["workflow"], mapping, values)
 
     async def submit_comfy(self, workflow: dict, output_node: str) -> str:
@@ -116,7 +121,14 @@ class NativeClient:
                         and not any(term in lowered for term in ("image", "mask", "file"))):
                     texts.setdefault(str(node_id), {})[str(key)] = value
         texts = {node: fields for node, fields in texts.items() if fields}
-        write_submission("comfyui", {"workflow_text_inputs": texts}, boundary="prompt_workflow")
+        comfy_warnings = list(self._pending_comfy_warnings)
+        self._pending_comfy_warnings = []
+        write_submission(
+            "comfyui",
+            {"workflow_text_inputs": texts},
+            boundary="prompt_workflow",
+            warnings=comfy_warnings or None,
+        )
         result = await self.request("POST", "/prompt", json={"client_id": self.comfy.client_id, "prompt": workflow})
         task_id = result.get("prompt_id") if isinstance(result, dict) else None
         if not isinstance(task_id, str) or not 1 <= len(task_id) <= 256:
@@ -129,18 +141,23 @@ class NativeClient:
         return await self.comfy.get_result(task_id)
 
     async def download_comfy(self, url: str) -> bytes:
-        if not url.startswith(self.config["base_url"] + "/view?"):
+        base_url = (
+            self.comfy.base_url
+            if self.comfy is not None
+            else str(self.config.get("base_url") or "").strip().rstrip("/")
+        )
+        if not base_url or not url.startswith(base_url + "/view?"):
             raise PreparationError("output_unavailable")
-        session = await self._http()
-        async with session.get(url, allow_redirects=False) as response:
-            if response.status != 200:
-                raise PreparationError("output_unavailable")
-            raw = bytearray()
-            async for chunk in response.content.iter_chunked(65536):
-                raw.extend(chunk)
-                if len(raw) > 50 * 1024 * 1024:
-                    raise PreparationError("output_size_limit")
-            return bytes(raw)
+        if self.comfy is None:
+            raise PreparationError("output_unavailable")
+        try:
+            return await self.comfy._download_bytes(url)
+        except ComfyDownloadError as exc:
+            if exc.code == "output_size_limit":
+                raise PreparationError("output_size_limit") from exc
+            if exc.code == "output_redirect_blocked":
+                raise PreparationError("output_redirect_blocked") from exc
+            raise PreparationError("output_unavailable") from exc
 
     async def cancel_comfy(self, task_id: str, output_node: str) -> dict:
         self.comfy._tasks[task_id] = output_node

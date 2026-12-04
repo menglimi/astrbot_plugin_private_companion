@@ -42,6 +42,7 @@ class ImageMaterialsWebAPI:
             (PREFIX + "/album/export", self.export_album, ["POST"], "Export selected generated images as a ZIP archive"),
             (PREFIX + "/album/hide", self.hide_album, ["POST"], "Remove selected generated images from the album"),
             (PREFIX + "/album/open-folder", self.open_album_folder, ["POST"], "Open the role-scoped generated album folder"),
+            (PREFIX + "/references/image", self.reference_image, ["GET"], "Read one full-resolution reference image"),
             (PREFIX + "/references/upload", self.upload_reference, ["POST"], "Upload one role-owned reference image"),
             (PREFIX + "/references", self.register_reference, ["POST"], "Register one explicit album image reference"),
             (PREFIX + "/references/update", self.update_reference, ["POST"], "Update one role image reference"),
@@ -128,6 +129,8 @@ class ImageMaterialsWebAPI:
                     return manager.album(operator, ctx, at=observed_at, **query)
                 if action == "album_image":
                     return manager.album_image(operator, ctx, at=observed_at, **query)
+                if action == "reference_image":
+                    return manager.reference_image(operator, ctx, at=observed_at, **query)
                 if action == "export_album":
                     return manager.export_album(operator, ctx, at=observed_at, image_ids=body["image_ids"])
                 if action == "hide_album":
@@ -242,6 +245,21 @@ class ImageMaterialsWebAPI:
             return outcome_response(Outcome.failed(
                 "generated_image_missing", "the selected album image is unavailable"))
         return await self._run("album_image", query={"image_id": image_id})
+
+    async def reference_image(self):
+        from .web_api import outcome_response
+
+        query = request.query
+        query_keys = tuple(query.keys())
+        getlist = getattr(query, "getlist", None)
+        if set(query_keys) != {"asset_id"} or (callable(getlist) and any(len(getlist(key)) != 1 for key in query_keys)):
+            return outcome_response(Outcome.failed(
+                "image_material_request_invalid", "asset_id query parameter is required"))
+        asset_id = query.get("asset_id")
+        if type(asset_id) is not str or not 1 <= len(asset_id) <= 180:
+            return outcome_response(Outcome.failed(
+                "reference_asset_missing", "the selected reference image is unavailable"))
+        return await self._run("reference_image", query={"asset_id": asset_id})
 
     @staticmethod
     def _decode_upload(data_url):

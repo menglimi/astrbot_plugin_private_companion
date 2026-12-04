@@ -67,7 +67,7 @@ from .contact_models import ContactIntent, ContactJob, contact_window_input_chan
 from .generated_images import DIAGNOSTIC_PROMPT, ProactiveImages
 from .inspirations import ProactiveInspirations
 from .persona_judge import (KIND as JUDGE_KIND, PersonaJudge, JudgeVerdict, exempt_purposes, judge_output,
-                            judge_request, signature_for)
+                            judge_request, prescreen_proactive_draft, signature_for)
 from .platform_circuit import ProactivePlatformCircuit
 from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER, news_provenance
 from .planner import ProactivePlanner
@@ -2971,16 +2971,40 @@ class ProactiveContacts:
             entry["expression_rules"] = expression_review_rules
             if combined_protected:
                 entry["protected_statements"] = combined_protected
-        prompt_overrides = self.system_prompts.overrides(context)
-        completion = await self.gateway.generate(run, judge_request(entry, prompt_overrides=prompt_overrides))
-        if completion.draft is None:
-            raise ValueError("persona judgement requires a final decision")
-        try:
-            decision, score, reason, category, revision = judge_output(completion.draft.text)
-        except (TypeError, ValueError):
-            await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
-            raise
         threshold = preferences.values["proactive_persona_judge_threshold"]
+        prescreen_verdict = None
+        laya_resolver = getattr(self, "laya_decision_resolver", None)
+        if callable(laya_resolver):
+            try:
+                laya_service = laya_resolver(context)
+            except Exception:
+                laya_service = None
+            if laya_service is not None:
+                prescreen_verdict = await prescreen_proactive_draft(
+                    entry,
+                    laya_service=laya_service,
+                    threshold=threshold,
+                )
+        model_call_id = ""
+        prescreen_engine = ""
+        if prescreen_verdict is not None and prescreen_verdict.resolved:
+            decision = prescreen_verdict.triage
+            score = prescreen_verdict.score
+            reason = prescreen_verdict.reason
+            category = None
+            revision = None
+            prescreen_engine = prescreen_verdict.engine
+        else:
+            prompt_overrides = self.system_prompts.overrides(context)
+            completion = await self.gateway.generate(run, judge_request(entry, prompt_overrides=prompt_overrides))
+            if completion.draft is None:
+                raise ValueError("persona judgement requires a final decision")
+            try:
+                decision, score, reason, category, revision = judge_output(completion.draft.text)
+            except (TypeError, ValueError):
+                await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
+                raise
+            model_call_id = completion.call_id
         judge_allowed = (
             decision in ("send", "rewrite")
             and score >= threshold
@@ -3184,7 +3208,8 @@ class ProactiveContacts:
                                          "reason": reason, "allowed": judge_allowed and review_failure is None, "cached": False,
                                          "category": category, "rewritten": bool(allowed and rewrite_applied),
                                          "attempt_id": run.claim.attempt_id,
-                                         "model_call_id": completion.call_id, "failure": review_failure}
+                                         "model_call_id": model_call_id or None, "failure": review_failure,
+                                         **({"prescreen_engine": prescreen_engine} if prescreen_engine else {})}
                     document["skip_reason"] = ((post_review_skip_reason or "persona_review") if not allowed else
                                                generation["code"] if not send and generation is not None else None)
                     if run.validate().effect != "unknown":

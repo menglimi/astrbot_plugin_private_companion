@@ -56,6 +56,8 @@ from .quota_api import QuotaWebEndpoints
 from .service_balance import configured_balance_port, display_amount
 from .token_sources import read_token_sources
 from .host_token_usage import read_astrbot_token_usage
+from .laya_client import astrbot_decision_catalog
+from .stale_model_service import replace_stale_provider, scan_stale_providers
 from .voice import _read_audio
 from .fish_audio import MODEL_OPTIONS as FISH_AUDIO_MODEL_OPTIONS
 
@@ -543,6 +545,11 @@ class ModelWebAPI:
         return [
             (PREFIX + "/catalog", self.catalog, ["GET"], "Read AstrBot text provider catalog"),
             (PREFIX, self.status, ["GET"], "Read model task configuration"),
+            (PREFIX + "/status", self.status, ["GET"], "Read model task configuration (alias)"),
+            (PREFIX + "/stale-report", self.stale_report, ["GET"], "Scan stale provider references across all config layers"),
+            (PREFIX + "/replace-stale", self.replace_stale, ["POST"], "Atomically replace a stale provider ID across config layers"),
+            ("/astrbot_plugin_private_companion/models/replace-stale", self.replace_stale, ["POST"],
+             "Alias for atomic stale provider replacement"),
             (PREFIX + "/maintenance", self.maintenance, ["GET"], "Read role-level token and cache diagnostics"),
             (PREFIX + "/memory", self.memory_diagnostic, ["GET"], "Read current AstrBot process memory"),
             (PREFIX + "/balance", self.balance, ["GET"], "Read the configured upstream account balance"),
@@ -765,6 +772,7 @@ class ModelWebAPI:
                     payload = dict(result.unwrap())
                     payload["host_route"] = self._host_route(_session)
                     payload["global_defaults"] = read_global_model_defaults(self.controller)
+                    payload["tab_badges"] = await asyncio.to_thread(self._tab_badges, _session, operator)
                     result = Outcome.success(payload)
                 result = Outcome.success(project_core_reply_configuration(result.unwrap()))
             if action == "maintenance" and result.is_success:
@@ -817,8 +825,198 @@ class ModelWebAPI:
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
             return self._response(Outcome.failed("model_request_invalid", "invalid UTF-8 model request"))
 
+    @staticmethod
+    def _badge(enabled: bool, healthy: bool, status: str, label: str, error_count: int = 0) -> dict[str, Any]:
+        return {
+            "enabled": bool(enabled),
+            "healthy": bool(healthy),
+            "status": status,
+            "label": str(label),
+            "error_count": max(0, int(error_count)),
+        }
+
+    def _tab_badges(self, session, operator) -> dict[str, dict[str, Any]]:
+        """Build eager, lightweight (zero-network) health badges for Model Center tabs."""
+        # 1. Laya / decision engine
+        try:
+            laya_status = self._laya_service().status()
+            laya_settings = (
+                laya_status.get("settings")
+                if isinstance(laya_status, dict) and isinstance(laya_status.get("settings"), dict)
+                else (laya_status if isinstance(laya_status, dict) else {})
+            )
+            laya_enabled = bool(laya_settings.get("enabled"))
+            if not laya_enabled:
+                laya_badge = self._badge(False, False, "off", "未启用", 0)
+            else:
+                mode = str(laya_settings.get("mode") or "local").strip().lower()
+                if mode == "astrbot":
+                    catalog = (
+                        laya_status.get("astrbot_decision")
+                        if isinstance(laya_status, dict) and isinstance(laya_status.get("astrbot_decision"), dict)
+                        else astrbot_decision_catalog(getattr(self.controller, "context", None))
+                    )
+                    providers = catalog.get("providers") or []
+                    chosen = str(laya_settings.get("astrbot_provider_id") or "").strip()
+                    provider_ids = {str(item.get("id") or "") for item in providers if isinstance(item, dict)}
+                    ready = bool(catalog.get("supported")) and bool(providers) and (
+                        (not chosen and bool(catalog.get("default_provider_id") or providers))
+                        or (chosen in provider_ids)
+                    )
+                    if ready:
+                        laya_badge = self._badge(True, True, "ok", "AstrBot 原生", 0)
+                    else:
+                        laya_badge = self._badge(True, False, "degraded", "原生决策不可用", 1)
+                elif mode == "local":
+                    local_bad = (
+                        laya_status.get("package_installed") is False
+                        or laya_status.get("gpu_available") is False
+                    )
+                    if local_bad:
+                        laya_badge = self._badge(True, False, "degraded", "本地运行不可用", 1)
+                    else:
+                        laya_badge = self._badge(True, True, "ok", "本地决策", 0)
+                else:
+                    endpoint = str(laya_settings.get("endpoint") or "").strip()
+                    configured = bool(endpoint) and (
+                        mode != "workers_ai"
+                        or bool(laya_settings.get("api_key_set") or laya_settings.get("api_key_configured"))
+                    )
+                    if configured:
+                        laya_badge = self._badge(True, True, "ok", "已启用", 0)
+                    else:
+                        laya_badge = self._badge(True, False, "degraded", "配置不完整", 1)
+        except Exception:
+            laya_badge = self._badge(False, False, "off", "未启用", 0)
+
+        # 2. Voice / TTS
+        try:
+            voice_proj = self._voice_projection(session, operator)
+            voice_enabled = bool(voice_proj.get("effective_voice_enabled") or voice_proj.get("voice_enabled"))
+            if not voice_enabled:
+                voice_badge = self._badge(False, False, "off", "未启用", 0)
+            else:
+                loaded_tts = {
+                    str(item.get("id") or "")
+                    for item in (voice_proj.get("providers") or [])
+                    if isinstance(item, dict) and item.get("id")
+                }
+                bound_ids: list[str] = []
+                active_pid = str(voice_proj.get("active_provider_id") or "").strip()
+                if active_pid:
+                    bound_ids.append(active_pid)
+                for row in voice_proj.get("languages") or ():
+                    pid = str(row.get("bind") or "").strip() if isinstance(row, dict) else ""
+                    if pid and pid not in bound_ids:
+                        bound_ids.append(pid)
+                for ch in voice_proj.get("channels") or ():
+                    bindings = ch.get("bindings") if isinstance(ch, dict) else None
+                    if isinstance(bindings, dict):
+                        for pid in bindings.values():
+                            cleaned = str(pid or "").strip()
+                            if cleaned and cleaned not in bound_ids:
+                                bound_ids.append(cleaned)
+                missing_tts = [pid for pid in bound_ids if pid not in loaded_tts]
+                catalog_state = str(voice_proj.get("catalog_state") or "").strip().lower()
+                if missing_tts:
+                    voice_badge = self._badge(True, False, "degraded", f"{len(missing_tts)} 项绑定失效", len(missing_tts))
+                elif not loaded_tts:
+                    voice_badge = self._badge(
+                        True, False, "degraded",
+                        "语音服务异常" if catalog_state not in ("", "ready", "ok") else "无可用语音",
+                        1,
+                    )
+                else:
+                    voice_badge = self._badge(True, True, "ok", "已启用", 0)
+        except Exception:
+            voice_badge = self._badge(False, False, "off", "未启用", 0)
+
+        # 3. Image / Native drawing
+        try:
+            image_proj = self._image_projection()
+            actions = image_proj.get("actions") or []
+            enabled_rows = [row for row in actions if isinstance(row, dict) and row.get("enabled")]
+            if not enabled_rows:
+                image_badge = self._badge(False, False, "off", "未启用", 0)
+            else:
+                ready_rows = [row for row in enabled_rows if row.get("state") == "ready"]
+                problem_rows = [row for row in enabled_rows if row.get("state") not in ("ready", "unsupported")]
+                if ready_rows and not problem_rows:
+                    image_badge = self._badge(True, True, "ok", f"{len(ready_rows)} 项就绪", 0)
+                elif ready_rows:
+                    image_badge = self._badge(True, False, "degraded", f"{len(problem_rows)} 项待排查", len(problem_rows))
+                else:
+                    image_badge = self._badge(True, False, "degraded", "执行器未就绪", max(1, len(problem_rows)))
+        except Exception:
+            image_badge = self._badge(False, False, "off", "未启用", 0)
+
+        # 4. Search / DeepSeek search binding
+        try:
+            search_st = self._search_status()
+            selected_search = str(search_st.get("deepseek_provider_id") or "").strip()
+            if not selected_search:
+                search_badge = self._badge(False, False, "off", "未配置", 0)
+            elif search_st.get("provider_available", True):
+                search_badge = self._badge(True, True, "ok", "已绑定", 0)
+            else:
+                search_badge = self._badge(True, False, "degraded", "Provider 不可用", 1)
+        except Exception:
+            search_badge = self._badge(False, False, "off", "未配置", 0)
+
+        return {
+            "laya": laya_badge,
+            "voice": voice_badge,
+            "image": image_badge,
+            "search": search_badge,
+        }
+
     async def status(self):
         return await self._run("status")
+
+    async def stale_report(self):
+        try:
+            def _scan(session, _operator, _manager, _status, _at):
+                runtime = getattr(getattr(session, "application", None), "runtime", None) or self.controller.runtime
+                return scan_stale_providers(self.controller, runtime, session=session)
+
+            report = await self._run_authorized_read(_scan)
+            return self._response(Outcome.success(report))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (StorageOpenError, sqlite3.Error, OSError):
+            return self._response(Outcome.failed(
+                "model_stale_report_unavailable", "无法扫描失效模型引用"))
+
+    async def replace_stale(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"from_provider_id", "to_provider_id"},
+                optional=("scopes",),
+                limit=16384,
+            )
+            async with self.controller._control_lock:
+                session, _operator, _manager, _status = self._authorized()
+                runtime = getattr(getattr(session, "application", None), "runtime", None) or self.controller.runtime
+                observed_at = self.controller.now()
+                result = await asyncio.to_thread(
+                    replace_stale_provider,
+                    self.controller,
+                    runtime,
+                    from_provider_id=data["from_provider_id"],
+                    to_provider_id=data["to_provider_id"],
+                    scopes=data.get("scopes"),
+                    session=session,
+                    now=observed_at,
+                )
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (StorageOpenError, sqlite3.Error, OSError):
+            return self._response(Outcome.failed(
+                "model_stale_replace_failed", "替换失效模型引用时写入失败"))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
+            return self._response(Outcome.failed("model_request_invalid", "失效模型替换请求格式无效"))
 
     async def maintenance(self):
         from .http_etag import conditional_response
@@ -979,7 +1177,8 @@ class ModelWebAPI:
         scope = getattr(getattr(target, "audience", None), "scope", None) or getattr(target, "scope", None)
         return LayaDecisionService(LayaSettingsStore(root),
                                    runtime=runtime, origin_key=origin_key, scope=scope,
-                                   client_factory=LayaDecisionClient)
+                                   client_factory=LayaDecisionClient,
+                                   astrbot_context=getattr(self.controller, "context", None))
 
     def _search_settings_store(self):
         return SearchSettingsStore(Path(getattr(self.controller, "data_root", Path.cwd())))
@@ -1576,7 +1775,12 @@ class ModelWebAPI:
 
     async def laya_status(self):
         try:
-            payload = await self._run_authorized_read(lambda *_: self._laya_service().status())
+            def _load(*_args):
+                payload = self._laya_service().status()
+                payload.setdefault("astrbot_decision", astrbot_decision_catalog(getattr(self.controller, "context", None)))
+                return payload
+
+            payload = await self._run_authorized_read(_load)
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -1593,7 +1797,9 @@ class ModelWebAPI:
                 self._authorized()
                 service = self._laya_service()
                 service.save(data["revision"], data["changes"])
-                return self._response(Outcome.success(service.status()))
+                payload = service.status()
+                payload.setdefault("astrbot_decision", astrbot_decision_catalog(getattr(self.controller, "context", None)))
+                return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
         except (LayaSettingsError, ValueError, TypeError, KeyError, UnicodeError,
@@ -2512,16 +2718,28 @@ class ModelWebAPI:
         return Path(directory)
 
     @staticmethod
-    def _image_capture_scope(session):
+    def _image_capture_scopes(session):
         from companion_v2.execution.models import encode
-        from .native_extensions.image_native.adapter import scope_key
-        return scope_key(json.loads(encode(session.profile.target)))
+        from .native_extensions.image_native.adapter import role_scope_key, scope_key
+        encoded = json.loads(encode(session.profile.target))
+        primary = scope_key(encoded)
+        role_scope = role_scope_key(encoded)
+        if role_scope and role_scope != primary:
+            return role_scope, (primary,)
+        return primary, ()
+
+    @classmethod
+    def _image_capture_scope(cls, session):
+        scope, _ = cls._image_capture_scopes(session)
+        return scope
 
     async def image_prompt_captures(self):
         try:
             from .native_extensions.image_prompt_capture import listing
-            payload = await self._run_authorized_read(
-                lambda session, *_: listing(self._image_capture_root(), self._image_capture_scope(session)))
+            def _read(session, *_):
+                scope, legacy_scopes = self._image_capture_scopes(session)
+                return listing(self._image_capture_root(), scope, legacy_scopes=legacy_scopes)
+            payload = await self._run_authorized_read(_read)
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2536,7 +2754,8 @@ class ModelWebAPI:
             from .native_extensions.image_prompt_capture import settings
             async with self.controller._control_lock:
                 session, *_ = self._authorized()
-                result = settings(self._image_capture_root(), self._image_capture_scope(session), data["enabled"])
+                scope, legacy_scopes = self._image_capture_scopes(session)
+                result = settings(self._image_capture_root(), scope, data["enabled"], legacy_scopes=legacy_scopes)
             return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2549,7 +2768,8 @@ class ModelWebAPI:
             from .native_extensions.image_prompt_capture import clear
             async with self.controller._control_lock:
                 session, *_ = self._authorized()
-                result = clear(self._image_capture_root(), self._image_capture_scope(session))
+                scope, legacy_scopes = self._image_capture_scopes(session)
+                result = clear(self._image_capture_root(), scope, legacy_scopes=legacy_scopes)
             return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2560,8 +2780,10 @@ class ModelWebAPI:
         try:
             data = _document(await request.body(), {"id"}, limit=4096)
             from .native_extensions.image_prompt_capture import detail
-            payload = await self._run_authorized_read(
-                lambda session, *_: detail(self._image_capture_root(), self._image_capture_scope(session), data["id"]))
+            def _read(session, *_):
+                scope, legacy_scopes = self._image_capture_scopes(session)
+                return detail(self._image_capture_root(), scope, data["id"], legacy_scopes=legacy_scopes)
+            payload = await self._run_authorized_read(_read)
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))

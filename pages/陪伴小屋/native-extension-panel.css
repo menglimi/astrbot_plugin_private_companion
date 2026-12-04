@@ -232,7 +232,7 @@
 .mobile-gateway-card h3, .mobile-pairing-card h3, .mobile-recent-card h3, .mobile-config-heading h3 { margin: 0; color: var(--t-text-strong); font-size: var(--fs-title); line-height: 1.35; }
 .mobile-scope-pill, .mobile-pairing-chip, .mobile-config-count { display: inline-flex; align-items: center; padding: var(--sp-1) var(--sp-2); border: 1px solid var(--t-line); border-radius: var(--r-pill); background: var(--t-surface-soft); color: var(--t-text-soft); font-size: var(--fs-micro); line-height: 1.25; white-space: nowrap; }
 .mobile-pairing-chip.is-ready { border-color: color-mix(in srgb, var(--t-ok) 32%, var(--t-line)); background: var(--t-ok-quiet); color: var(--t-ok-ink); }
-.mobile-gateway-head .native-extension-status { padding: var(--sp-1) var(--sp-3); border-radius: var(--r-pill); background: var(--t-surface-soft); border-color: var(--t-line); color: var(--t-text-soft); }
+.mobile-gateway-head .native-extension-status { padding: var(--sp-1) var(--sp-3); border-radius: var(--r-md); background: var(--t-surface-soft); border-color: var(--t-line); color: var(--t-text-soft); }
 .mobile-gateway-head .native-extension-status.ready { border-color: color-mix(in srgb, var(--t-ok) 35%, var(--t-line)); background: var(--t-ok-quiet); color: var(--t-ok-ink); }
 .mobile-gateway-head .native-extension-status.pending { border-color: color-mix(in srgb, var(--t-warn) 35%, var(--t-line)); background: var(--t-warn-quiet); color: var(--t-warn-ink); }
 .mobile-gateway-head .native-extension-status.error { border-color: color-mix(in srgb, var(--t-risk) 35%, var(--t-line)); background: var(--t-risk-quiet); color: var(--t-risk-ink); }

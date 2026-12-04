@@ -3,17 +3,134 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import json
 import logging
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 from .comfyui_prompts import ModelCall, choose_dimensions, original_prompt_slots, parse_object, rewrite_prompts
-from .comfyui_workflows import WorkflowError, WorkflowStore, fill_workflow, fingerprint, infer_mapping, validate_mapping
+from .comfyui_workflows import (
+    WorkflowError,
+    WorkflowStore,
+    append_prompt_warnings,
+    fill_workflow,
+    fingerprint,
+    infer_mapping,
+    validate_mapping,
+)
 from .reference_receipt import ReferenceReceipt
+
+
+COMFYUI_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+COMFYUI_MAX_REDIRECTS = 3
+COMFYUI_MAX_OUTPUT_BYTES = 50 * 1024 * 1024
+_ALWAYS_BLOCKED_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "169.254.169.254",
+    "100.100.100.200",
+    "fd00:ec2::254",
+})
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_AWS_IMDS_V6 = ipaddress.ip_address("fd00:ec2::254")
+
+
+class ComfyDownloadError(WorkflowError):
+    """Structured download failure so callers can distinguish SSRF, size, and HTTP errors."""
+
+    def __init__(self, code: str, message: str, *, status: int = 0):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
+def _url_origin(parsed) -> tuple[str, str, int]:
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def _parse_ip(hostname: str):
+    host = (hostname or "").strip().lower().rstrip(".").strip("[]")
+    if "%" in host:
+        host = host.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _is_always_blocked_host(hostname: str) -> bool:
+    """Cloud metadata, link-local, unspecified, multicast, and reserved addresses are never allowed."""
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host or host in _ALWAYS_BLOCKED_HOSTS:
+        return True
+    addr = _parse_ip(host)
+    if addr is None:
+        return False
+    if addr == _AWS_IMDS_V6 or str(addr) in _ALWAYS_BLOCKED_HOSTS:
+        return True
+    return bool(addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved)
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    host = (hostname or "").strip().lower().rstrip(".")
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost"):
+        return True
+    addr = _parse_ip(host)
+    return bool(addr is not None and addr.is_loopback)
+
+
+def _is_lan_private_host(hostname: str) -> bool:
+    host = (hostname or "").strip().lower().rstrip(".")
+    if host.endswith(".local"):
+        return True
+    addr = _parse_ip(host)
+    if addr is None or addr.is_loopback or addr.is_link_local:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NETWORK:
+        return True
+    return bool(addr.is_private)
+
+
+def validate_comfyui_redirect(current_url: str, location: str, base_url: str) -> tuple[str, bool]:
+    """Validate one ComfyUI /view redirect hop against SSRF and downgrade rules.
+
+    Returns ``(next_url, is_cross_origin)``.  Cloud metadata and link-local
+    targets are unconditionally refused.  Private/loopback targets are refused
+    unless the administrator's configured ``base_url`` itself targets loopback
+    or LAN (and a LAN base URL still cannot pivot into host loopback).
+    """
+    loc = str(location or "").strip()
+    if not loc or "\r" in loc or "\n" in loc:
+        raise ValueError("redirect_location_invalid")
+    src = urlsplit(current_url)
+    base = urlsplit(base_url)
+    next_url = urljoin(current_url, loc)
+    dst = urlsplit(next_url)
+    if dst.scheme not in {"http", "https"} or not dst.hostname or dst.username or dst.password:
+        raise ValueError("redirect_target_invalid")
+    if src.scheme.lower() == "https" and dst.scheme.lower() != "https":
+        raise ValueError("redirect_protocol_downgrade")
+    if _is_always_blocked_host(dst.hostname):
+        raise ValueError("redirect_ssrf_blocked")
+    base_host = base.hostname or ""
+    base_is_loopback = _is_loopback_host(base_host)
+    base_is_lan = _is_lan_private_host(base_host)
+    if _is_loopback_host(dst.hostname) and not base_is_loopback:
+        raise ValueError("redirect_ssrf_blocked")
+    if _is_lan_private_host(dst.hostname) and not (base_is_loopback or base_is_lan):
+        raise ValueError("redirect_ssrf_blocked")
+    return next_url, _url_origin(dst) != _url_origin(base)
 
 
 class ComfyUIService:
@@ -31,6 +148,7 @@ class ComfyUIService:
         self.output_dir = Path(data_dir) / "generated_photos"
         self.client_id = "image-companion-" + uuid.uuid4().hex
         self._session: Any = None
+        self._anonymous_session: Any = None
         self._tasks: dict[str, str] = {}
         self._analysis_lock = asyncio.Lock()
 
@@ -38,6 +156,9 @@ class ComfyUIService:
         if self._session is not None:
             await self._session.close()
             self._session = None
+        if self._anonymous_session is not None:
+            await self._anonymous_session.close()
+            self._anonymous_session = None
 
     async def _http(self):
         import aiohttp
@@ -49,6 +170,18 @@ class ComfyUIService:
             self._session = aiohttp.ClientSession(headers=headers,
                 timeout=aiohttp.ClientTimeout(total=timeout), trust_env=False)
         return self._session
+
+    async def _anonymous_http(self):
+        """Credential-free session used after any cross-origin /view redirect."""
+        import aiohttp
+        if self._anonymous_session is None or self._anonymous_session.closed:
+            timeout = int(self.config.get("timeout_seconds", 300))
+            self._anonymous_session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=timeout),
+                trust_env=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            )
+        return self._anonymous_session
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         session = await self._http()
@@ -88,14 +221,31 @@ class ComfyUIService:
         workflow = self.store.load(workflow_id)
         mapping = self.store.mapping(workflow_id, workflow)
         slots = [{"name": name, **target} for name, target in mapping["fields"].items()]
-        return {"fingerprint": fingerprint(workflow), "slots": slots, "mapping": mapping, "node_count": len(workflow)}
+        append_items = append_prompt_warnings(workflow, mapping)
+        warnings = [item["message"] for item in append_items if not item["is_negative"]]
+        return {
+            "fingerprint": fingerprint(workflow),
+            "slots": slots,
+            "mapping": mapping,
+            "node_count": len(workflow),
+            "warnings": warnings,
+            "append_warnings": append_items,
+        }
 
     def validate_mapping(self, workflow_id: str, mapping: Mapping[str, Any], *, save: bool = False) -> dict[str, Any]:
         workflow = self.store.load(workflow_id)
         result = validate_mapping(workflow, mapping)
         if save:
             self.store.save_mapping(workflow_id, result, fingerprint(workflow))
-        return {"ok": True, "mapping": result, "fingerprint": fingerprint(workflow)}
+        append_items = append_prompt_warnings(workflow, result)
+        warnings = [item["message"] for item in append_items if not item["is_negative"]]
+        return {
+            "ok": True,
+            "mapping": result,
+            "fingerprint": fingerprint(workflow),
+            "warnings": warnings,
+            "append_warnings": append_items,
+        }
 
     async def analyze(self, workflow_id: str, call: ModelCall | None = None, *, save: bool = True) -> dict[str, Any]:
         async with self._analysis_lock:
@@ -215,18 +365,58 @@ class ComfyUIService:
         await self._request("POST", "/queue", json={"delete": [task_id]})
         return {"task_id": task_id, "status": "pending_cancelled_running_not_interrupted"}
 
-    async def download(self, url: str) -> str:
+    async def _download_bytes(self, url: str) -> bytes:
         if not url.startswith(self.base_url + "/view?"):
-            raise WorkflowError("图片地址不属于配置的 ComfyUI")
-        session = await self._http()
-        async with session.get(url, allow_redirects=False) as response:
-            if response.status != 200:
-                raise WorkflowError(f"图片下载失败（HTTP {response.status}）")
-            data = bytearray()
-            async for chunk in response.content.iter_chunked(65536):
-                data.extend(chunk)
-                if len(data) > 50 * 1024 * 1024:
-                    raise WorkflowError("输出图片超过 50 MiB")
+            raise ComfyDownloadError("output_origin_mismatch", "图片地址不属于配置的 ComfyUI")
+        current_url = url
+        stripped_auth = False
+        for hop in range(COMFYUI_MAX_REDIRECTS + 1):
+            session = await (self._anonymous_http() if stripped_auth else self._http())
+            async with session.get(current_url, allow_redirects=False) as response:
+                status = int(response.status)
+                if status in COMFYUI_REDIRECT_STATUSES:
+                    headers = getattr(response, "headers", None)
+                    location = (headers.get("Location") or headers.get("location") or "") if headers is not None else ""
+                    if not str(location).strip():
+                        raise ComfyDownloadError(
+                            "output_redirect_invalid",
+                            f"图片已生成但下载重定向缺少目标地址（HTTP {status}）",
+                            status=status,
+                        )
+                    if hop >= COMFYUI_MAX_REDIRECTS:
+                        raise ComfyDownloadError(
+                            "output_redirect_limit",
+                            f"图片已生成但下载重定向次数过多（超过 {COMFYUI_MAX_REDIRECTS} 跳）",
+                            status=status,
+                        )
+                    try:
+                        next_url, cross_origin = validate_comfyui_redirect(current_url, str(location), self.base_url)
+                    except ValueError as exc:
+                        raise ComfyDownloadError(
+                            "output_redirect_blocked",
+                            f"图片已生成但下载重定向地址被安全策略拦截（{exc}）",
+                            status=status,
+                        ) from exc
+                    if cross_origin:
+                        stripped_auth = True
+                    current_url = next_url
+                    continue
+                if status != 200:
+                    raise ComfyDownloadError(
+                        "output_http_error",
+                        f"图片已生成但下载失败（HTTP {status}）",
+                        status=status,
+                    )
+                data = bytearray()
+                async for chunk in response.content.iter_chunked(65536):
+                    data.extend(chunk)
+                    if len(data) > COMFYUI_MAX_OUTPUT_BYTES:
+                        raise ComfyDownloadError("output_size_limit", "输出图片超过 50 MiB")
+                return bytes(data)
+        raise ComfyDownloadError("output_redirect_limit", f"图片已生成但下载重定向次数过多（超过 {COMFYUI_MAX_REDIRECTS} 跳）")
+
+    async def download(self, url: str) -> str:
+        data = await self._download_bytes(url)
         if data.startswith(b"\x89PNG\r\n\x1a\n"):
             suffix = ".png"
         elif data.startswith(b"\xff\xd8\xff"):

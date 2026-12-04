@@ -58,11 +58,16 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabled_never_resolves_provider_but_backend_has_current_scene(self):
         self.settings["enrichment_enabled"] = False
+        self.weather.execute.return_value["payload"]["condition"] = "小雨"
         await self.enrich()
         self.registry.context.get_provider_by_id.assert_not_called()
         self.registry.persona_guard.assert_not_awaited()
-        self.assertIn("当前拍摄时段", self.request["image_prompt"]["positive"])
-        self.assertIn("temperature_c", self.request["nai_prompt"]["positive"])
+        self.assertIn("soft rainy atmosphere", self.request["image_prompt"]["positive"])
+        self.assertNotIn("当前拍摄时段", self.request["image_prompt"]["positive"])
+        self.assertNotIn("temperature_c", self.request["image_prompt"]["positive"])
+        self.assertEqual(self.request["nai_prompt"]["positive"], "半身穿红衣")
+        self.assertNotIn("temperature_c", self.request["nai_prompt"]["positive"])
+        self.assertNotIn("当前拍摄时段", self.request["nai_prompt"]["positive"])
 
     async def test_foreground_original_and_authorized_material_reach_model_and_backend(self):
         original = "请保持半身裁切、红色衣服和两个主体"
@@ -77,10 +82,17 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fields["role_profile"]["hair"], "黑发")
         self.assertNotIn("private_secret", fields["role_profile"])
         self.assertNotIn("health", fields)
-        for key in ("image_prompt", "nai_prompt"):
-            self.assertIn(original, self.request[key]["positive"])
-            self.assertIn("柔和灯光", self.request[key]["positive"])
-            self.assertIn(fields["scene_context"], self.request[key]["positive"])
+        self.assertIn("当前拍摄时段", fields["scene_context"])
+        self.assertIn("temperature_c", fields["scene_context"])
+        self.assertIn(original, self.request["image_prompt"]["positive"])
+        self.assertIn("柔和灯光", self.request["image_prompt"]["positive"])
+        self.assertNotIn("当前拍摄时段", self.request["image_prompt"]["positive"])
+        self.assertNotIn("temperature_c", self.request["image_prompt"]["positive"])
+        self.assertEqual(self.request["nai_prompt"]["positive"], "半身穿红衣")
+        self.assertNotIn(original, self.request["nai_prompt"]["positive"])
+        self.assertNotIn("用户原话", self.request["nai_prompt"]["positive"])
+        self.assertNotIn("柔和灯光", self.request["nai_prompt"]["positive"])
+        self.assertNotIn("可选画面细节", self.request["nai_prompt"]["positive"])
         self.assertEqual(self.request["arguments"], before)
         self.assertEqual(self.request["image_prompt"]["negative"], "bad style")
         self.assertEqual(self.request["nai_prompt"]["negative"], "bad")
@@ -140,6 +152,7 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(lease.recheck.call_count, 4)
 
     async def test_provider_error_keeps_original_and_weather_and_is_not_replayed(self):
+        self.weather.execute.return_value["payload"]["condition"] = "小雨"
         self.provider.text_chat.side_effect = RuntimeError("secret error content")
         first = deepcopy(self.request)
         await self.enrich()
@@ -148,7 +161,9 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.provider.text_chat.assert_awaited_once()
         self.assertEqual(self.request, second)
         self.assertTrue(second["image_prompt"]["positive"].startswith(first["image_prompt"]["positive"]))
-        self.assertIn("temperature_c", second["image_prompt"]["positive"])
+        self.assertIn("soft rainy atmosphere", second["image_prompt"]["positive"])
+        self.assertNotIn("temperature_c", second["image_prompt"]["positive"])
+        self.assertEqual(second["nai_prompt"]["positive"], first["nai_prompt"]["positive"])
         self.assertNotIn("secret error", str(second))
 
     async def test_timeout_is_bounded_and_failure_cached(self):
@@ -161,7 +176,9 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         await self.enrich(deepcopy(self.request))
         self.provider.text_chat.assert_awaited_once()
         self.assertNotIn("可选画面细节", self.request["image_prompt"]["positive"])
-        self.assertIn("当前拍摄时段", self.request["image_prompt"]["positive"])
+        self.assertNotEqual(self.request["image_prompt"]["positive"], "半身穿红衣 style")
+        self.assertNotIn("当前拍摄时段", self.request["image_prompt"]["positive"])
+        self.assertEqual(self.request["nai_prompt"]["positive"], "半身穿红衣")
 
     async def test_truncation_and_empty_response_preserve_prompt(self):
         for index, response in enumerate((NS(completion_text="cut", finish_reason="length"),
@@ -235,6 +252,7 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({key[1] for key in self.registry._image_enrichment_cache}, {"2", "3"})
 
     async def test_weather_expiring_during_model_discards_details(self):
+        self.weather.execute.return_value["payload"]["condition"] = "小雨"
         async def completion(**kwargs):
             self.at += timedelta(minutes=11)
             return NS(completion_text="过期天气衍生细节")
@@ -243,13 +261,73 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.provider.text_chat.assert_awaited_once()
         self.assertNotIn("过期天气衍生细节", str(self.request))
         self.assertNotIn("temperature_c", self.request["image_prompt"]["positive"])
-        self.assertIn("当前拍摄时段", self.request["image_prompt"]["positive"])
+        self.assertNotIn("soft rainy atmosphere", self.request["image_prompt"]["positive"])
+        self.assertNotEqual(self.request["image_prompt"]["positive"], "半身穿红衣 style")
+        self.assertEqual(self.request["nai_prompt"]["positive"], "半身穿红衣")
 
     async def test_expired_weather_is_never_sent_to_model_or_backend(self):
+        self.weather.execute.return_value["payload"]["condition"] = "小雨"
         self.weather.execute.return_value["payload"]["valid_until"] = (self.at - timedelta(seconds=1)).isoformat()
         await self.enrich()
         self.assertNotIn("temperature_c", self.fields()["scene_context"])
         self.assertNotIn("temperature_c", self.request["image_prompt"]["positive"])
+        self.assertNotIn("soft rainy atmosphere", self.request["image_prompt"]["positive"])
+
+    async def test_nai_prompt_format_disabled_skips_weather_io_and_keeps_tags_pure(self):
+        self.settings["enrichment_enabled"] = False
+        self.settings["prompt_format"] = "nai"
+        tags = "1girl, solo, red dress, upper body, indoor"
+        self.request["image_prompt"]["positive"] = tags
+        self.request["nai_prompt"]["positive"] = tags
+        with module.image_enrichment_context({"native_input": NS(text="给我画一张穿红裙子的半身照")}, self.context):
+            await self.enrich()
+        self.weather.execute.assert_not_awaited()
+        self.provider.text_chat.assert_not_awaited()
+        self.assertEqual(self.request["nai_prompt"]["positive"], tags)
+        self.assertEqual(self.request["image_prompt"]["positive"], tags)
+
+    async def test_nai_prompt_format_enabled_keeps_tags_pure_without_chinese_prose(self):
+        self.settings["enrichment_enabled"] = True
+        self.settings["prompt_format"] = "nai"
+        tags = "1girl, solo, red dress, upper body"
+        self.request["image_prompt"]["positive"] = tags
+        self.request["nai_prompt"]["positive"] = tags
+        with module.image_enrichment_context({"native_input": NS(text="请画一张红裙半身照")}, self.context):
+            await self.enrich()
+        self.provider.text_chat.assert_not_awaited()
+        self.assertEqual(self.request["nai_prompt"]["positive"], tags)
+        self.assertEqual(self.request["image_prompt"]["positive"], tags)
+
+    async def test_traditional_tag_format_never_injects_chinese_prose_headers(self):
+        self.settings["enrichment_enabled"] = True
+        self.settings["prompt_format"] = "traditional"
+        self.weather.execute.return_value["payload"]["condition"] = "小雨"
+        tags = "1girl, solo, red dress, upper body"
+        self.request["image_prompt"]["positive"] = tags
+        self.request["nai_prompt"]["positive"] = tags
+        with module.image_enrichment_context({"native_input": NS(text="帮我画一张穿红裙的图")}, self.context):
+            await self.enrich()
+        self.provider.text_chat.assert_not_awaited()
+        self.assertEqual(self.request["nai_prompt"]["positive"], tags)
+        self.assertTrue(self.request["image_prompt"]["positive"].startswith(tags))
+        self.assertIn("soft rainy atmosphere", self.request["image_prompt"]["positive"])
+        for forbidden in ("用户原话", "可选画面细节", "帮我画一张", "当前拍摄时段", "temperature_c"):
+            self.assertNotIn(forbidden, self.request["image_prompt"]["positive"])
+            self.assertNotIn(forbidden, self.request["nai_prompt"]["positive"])
+
+    async def test_natural_prompt_format_enriches_image_prompt_while_keeping_nai_pure(self):
+        self.settings["enrichment_enabled"] = True
+        self.settings["prompt_format"] = "natural"
+        nai_tags = "1girl, solo, red dress, upper body"
+        self.request["nai_prompt"]["positive"] = nai_tags
+        original = "请保持半身裁切并突出柔和灯光"
+        with module.image_enrichment_context({"native_input": NS(text=original)}, self.context):
+            await self.enrich()
+        self.provider.text_chat.assert_awaited_once()
+        self.assertIn("用户原话（最高优先）：\n" + original, self.request["image_prompt"]["positive"])
+        self.assertIn("从属于原请求的可选画面细节：\n柔和灯光，保持半身裁切", self.request["image_prompt"]["positive"])
+        self.assertNotIn("当前拍摄时段", self.request["image_prompt"]["positive"])
+        self.assertEqual(self.request["nai_prompt"]["positive"], nai_tags)
 
 
 if __name__ == "__main__":

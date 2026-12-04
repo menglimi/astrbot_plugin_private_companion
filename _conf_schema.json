@@ -100,6 +100,16 @@
         "description": "回复后撤销表情",
         "type": "bool",
         "default": true
+      },
+      "picker_mode": {
+        "description": "回复前表情挑选模式",
+        "hint": "auto_jev：Laya 启用且可用时按入站消息语气动态挑选表情（严肃或悲伤语境可自动跳过），不可用时无缝回落固定表情编号；static：始终使用固定配置的 QQ 表情编号。",
+        "type": "string",
+        "options": [
+          "auto_jev",
+          "static"
+        ],
+        "default": "auto_jev"
       }
     }
   },

@@ -332,6 +332,9 @@
     ["未回复温和追催", "提醒追催", "未回复追催", "温和追催", "reminder_followup_enabled"],
     ["追催间隔", "提醒追催间隔", "reminder_followup_interval_minutes"],
     ["最多追催次数", "追催次数", "提醒追催次数", "reminder_followup_max_count"],
+    ["技能", "内置技能", "部署技能", "技能成长", "自定义技能域", "skill", "skills", "agent skill", "companion-deployment"],
+    ["gemini decision", "gemini-decision-1", "gemini_decision", "laya", "决策模型", "多模态预审"],
+    ["laya", "jev", "控制中心", "决策中心", "决策控制中心", "统一配置", "laya 控制中心", "laya 决策控制中心", "一键预设"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */
@@ -1046,6 +1049,13 @@
       return { next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform", root: "#pokePolicyWorkspace", targetField: field };
     }
     if (section === "qq_pre_reply_reaction") {
+      if (field === "picker_mode") {
+        return {
+          next: "manage", tab: "decision", subtab: "laya", decisionView: "laya",
+          root: "#layaControlCenter",
+          selector: '[data-laya-hub-row="qq_pre_reply_reaction.picker_mode"], #layaControlCenter',
+        };
+      }
       return {
         next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform",
         root: "#expression-panel-expression-platform",
@@ -1179,7 +1189,7 @@
     ["calendar.plan", "日程规划", "生活与成长", "基于已有目标规划下一步", ["日程模型", "作息规划"]],
     ["role.state.maintain", "角色状态", "生活与成长", "维护角色的连续生活状态", ["状态维护模型", "心情能量"]],
     ["role.reading.consume", "阅读理解", "生活与成长", "阅读实际提供的原文", ["读书模型", "书架阅读"]],
-    ["role.growth.progress", "成长进展", "生活与成长", "根据已完成确认提出进展", ["技能成长模型"]],
+    ["role.growth.progress", "成长进展", "生活与成长", "根据已完成确认提出进展", ["技能成长模型", "技能", "skill", "skills"]],
     ["role.journal.diary", "日记", "私人书写", "保存私人书写", ["写日记模型"]],
     ["role.journal.dream", "梦境", "私人书写", "保存梦境记录", ["写梦境模型"]],
     ["role.journal.derive", "书写整理", "私人书写", "整理已有文字素材", ["素材整理"]],
@@ -1189,6 +1199,7 @@
     ["role.expression.contact_review", "主动表达复核", "学习", "主动消息发送前检查表达", ["主动表达检查"]],
     ["role.self_review", "每日复盘", "学习", "从近期执行记录提炼调整", ["自我复盘模型", "每日反思"]],
     ["content.authoring.draft", "内容起草", "内容工作", "根据用户要求与已有素材创作或续写作品", ["创作起草", "写小说模型"]],
+    ["image.prompt_authoring", "文生图文案与提示词润色", "内容工作", "将场景意图润色为文生图提示词与画面文案，与地图伴侣共用可回退模型槽位", ["生图提示词模型", "文生图润色", "提示词润色", "地图生图提示词", "image.prompt_authoring"]],
   ];
 
   function builtinSurfaceEntries() {
@@ -1295,6 +1306,29 @@
         aliases: ["核心窗口绑定", "companion_bind", "主动消息测试", "新手引导"],
         location: { next: "manage", tab: "setup", root: "#setupGuideHost" },
       },
+      /* Built-in Agent Skill (superseded dynamically when backendCatalog.builtin_skills is loaded) */
+      ...(Array.isArray(backendCatalog?.builtin_skills) && backendCatalog.builtin_skills.length ? [] : [{
+        group: "setup.guide",
+        groupTitle: "开始使用",
+        section: "builtin_skill",
+        sectionTitle: "内置部署技能（Skill）",
+        field: "builtin_skill.companion-deployment",
+        label: "内置部署技能（companion-deployment / Agent Skill）",
+        help: "插件内置中文 Agent Skill（skills/companion-deployment/SKILL.md），提供安装升级、窗口绑定、模型/语音配置与故障排查标准流程。",
+        aliases: ["skill", "skills", "技能", "内置技能", "agent skill", "companion-deployment", "部署技能", "部署指南", "SKILL.md"],
+        location: { next: "manage", tab: "setup", root: "#setupGuideHost" },
+      }]),
+      {
+        group: "learning.skills",
+        groupTitle: "学习与反思",
+        section: "skills",
+        sectionTitle: "角色技能与成长",
+        field: "role_growth_skills_overview",
+        label: "角色技能成长、技能域与自定义技能策略",
+        help: "配置角色技能成长开关、自定义技能域及排定日程时的技能参考权重，并追踪技能成长阶段。",
+        aliases: ["skill", "skills", "技能", "技能成长", "自定义技能域", "角色技能", "技能域", "role.growth.skills"],
+        location: { next: "manage", tab: "learning", subtab: "strategy", root: "#growthConfigWorkspace" },
+      },
 
       /* 3. 模型与连接 (models-page.js) — 6 tabs + 25 functional model tasks */
       ...BUILTIN_MODEL_TASKS.map(([kind, label, grp, desc, aliases]) => ({
@@ -1375,14 +1409,35 @@
         location: { next: "manage", tab: "models", modelsTab: "search", root: "#modelWorkspace" },
       },
       {
+        group: "decision.laya",
+        groupTitle: "决策",
+        section: "laya",
+        sectionTitle: "Laya 决策控制中心",
+        field: "laya_control_center",
+        label: "Laya 决策控制中心（统一管理全部模块开关与一键预设）",
+        help: "一屏查看与切换全部 10 项 Laya / JEV 模块决策引擎、一键全局预设及 6 项内置联动门控。",
+        aliases: [
+          "Laya 控制中心", "Laya 决策控制中心", "控制中心", "决策中心", "决策控制中心",
+          "统一配置", "Laya 统一配置", "JEV 控制中心", "一键预设", "laya", "jev",
+        ],
+        location: {
+          next: "manage",
+          tab: "decision",
+          subtab: "laya",
+          decisionView: "laya",
+          root: "#layaControlCenter",
+          selector: ".laya-hub-presets, #layaControlCenter",
+        },
+      },
+      {
         group: "models.tab",
         groupTitle: "模型与连接",
         section: "laya",
         sectionTitle: "Laya 决策模型",
         field: "laya_decision_model",
         label: "Laya 决策接口、本地检查点与运行日志",
-        help: "配置本地或远程 Laya 决策分类模型接入方式、地址、超时与分类开关。",
-        aliases: ["Laya", "外置决策", "决策分类模型", "SystemOne"],
+        help: "配置本地或远程 Laya / Gemini Decision 决策分类模型接入方式、地址、超时与分类开关。",
+        aliases: ["Laya", "外置决策", "决策分类模型", "SystemOne", "Gemini Decision", "gemini-decision-1"],
         location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="enabled"], #modelWorkspace' },
       },
       {
@@ -1392,8 +1447,8 @@
         sectionTitle: "Laya 决策模型",
         field: "laya_connection_mode",
         label: "Laya 接入方式、服务端点与调用超时",
-        help: "切换本地 Python 包 / 远程 HTTP / OpenAI 兼容网关 / Cloudflare Workers AI 并配置超时与代理。",
-        aliases: ["Laya 地址", "Laya 超时", "Laya 接入方式", "TypeSafe Jev", "Workers AI"],
+        help: "切换本地 Python 包 / 远程 HTTP / OpenAI 兼容网关 / Cloudflare Workers AI / Google Gemini Decision (gemini-decision-1) 并配置超时与代理。",
+        aliases: ["Laya 地址", "Laya 超时", "Laya 接入方式", "TypeSafe Jev", "Workers AI", "Google Gemini Decision", "gemini-decision-1", "gemini_decision", "/v1beta/decisions"],
         location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="mode"], [data-laya-field="timeout_seconds"]' },
       },
       {
@@ -1980,6 +2035,28 @@
             location,
           });
         }
+      }
+    }
+
+    /* 4. Built-in Agent Skills discovered from skills/<name>/SKILL.md */
+    if (Array.isArray(catalog.builtin_skills)) {
+      for (const skill of catalog.builtin_skills) {
+        if (!skill?.id) continue;
+        entries.push({
+          group: "setup.guide",
+          groupTitle: "开始使用",
+          section: "builtin_skill",
+          sectionTitle: "内置部署技能（Skill）",
+          field: `builtin_skill.${skill.id}`,
+          label: skill.label || `内置部署技能（${skill.id}）`,
+          help: skill.description || "插件内置 Agent Skill 部署与配置指南。",
+          aliases: [
+            "skill", "skills", "技能", "内置技能", "agent skill", "companion-deployment",
+            ...(Array.isArray(skill.aliases) ? skill.aliases : []),
+            skill.relative_path,
+          ].filter(Boolean),
+          location: { next: "manage", tab: "setup", root: "#setupGuideHost" },
+        });
       }
     }
 

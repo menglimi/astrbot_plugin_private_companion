@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 
 from companion_v2.execution.models import digest, encode, normalize_utc
 from companion_v2.qzone.comments import CommentEvent, comment_event
+from companion_v2.qzone.inbox import LIKE_ONLY, SKIP_LOW_INFO
 from companion_v2.qzone.policy import action_reason
 from companion_v2.qzone.references import COMMENT
 from companion_v2.qzone.service import local_day
@@ -106,13 +107,15 @@ class ScanCursor:
 
 @dataclass(frozen=True)
 class CommentCandidate:
-    """一条值得回的评论；``operation_key`` 让重试不会变成第二条回复。"""
+    """一条值得回或转轻量点赞的评论；``operation_key`` 让重试不会变成第二条回复。"""
 
     post_ref: str
     post_id: str
     event: CommentEvent
     author: str
     text: str
+    action: str = "reply"
+    triage_tier: str = "rules"
 
     @property
     def operation_key(self):
@@ -126,10 +129,15 @@ class ScanPlan:
     candidates: tuple
     skipped: tuple
     cursor: ScanCursor
+    like_only: tuple = ()
 
     @property
     def has_work(self):
         return bool(self.candidates)
+
+    @property
+    def has_like_only(self):
+        return bool(self.like_only)
 
 
 def candidate_for(*, platform, login, post_ref, uin=None, name="", content="", created="",
@@ -144,13 +152,14 @@ def candidate_for(*, platform, login, post_ref, uin=None, name="", content="", c
 class CommentScanner:
     """一个角色 × 一个空间账号的扫描器；判定交给 ``CommentInbox``，发送交给调用方。"""
 
-    def __init__(self, *, service, inbox, runtime, platform, login, now=None):
+    def __init__(self, *, service, inbox, runtime, platform, login, now=None, gate=None):
         self.service = service
         self.inbox = inbox
         self.runtime = runtime
         self.platform = platform
         self.login = str(login)
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self.gate = gate
 
     def _at(self, at):
         return normalize_utc(at or self._now(), field="scan clock")
@@ -222,12 +231,15 @@ class CommentScanner:
 
         budget = max(1, int(settings.get("max_actions_per_tick") or 1))
         limit = max(1, int(settings.get("comment_recent_posts") or 5))
+        gate_engine = str(settings.get("qzone_gate_engine") or "auto_jev").strip().lower()
         report = await self.service.scan(context, scope="own", limit=limit, detail=True)
-        candidates, skipped = [], []
+        candidates, skipped, like_only = [], [], []
         for item in report.get("items") or ():
             post_ref = str(item.get("post_ref") or "")
             if not post_ref:
                 continue
+            post_id = str(item.get("post_id") or post_ref)
+            post_text = str(item.get("text") or item.get("excerpt") or "")
             for comment in item.get("comments") or ():
                 event = comment_event(platform=self.platform, login=self.login, post_tid=post_ref,
                                       uin=comment.get("author_uin"), name=comment.get("author"),
@@ -243,14 +255,45 @@ class CommentScanner:
                                              uin=comment.get("author_uin"), name=comment.get("author"),
                                              content=comment.get("text"), created=comment.get("at"),
                                              own_uin=self.login, post_author_name=item.get("author"), at=at)
+                author_name = str(comment.get("author") or "")
+                comment_text = str(comment.get("text") or "")
                 if decision.should_reply:
+                    triage_tier = decision.triage_tier
+                    if (decision.ambiguous and self.gate is not None
+                            and gate_engine != "rules_only"
+                            and callable(getattr(self.gate, "triage_comment", None))):
+                        gate_result = await self.gate.triage_comment(
+                            context, settings,
+                            post_text=post_text, comment_text=comment_text,
+                            author=author_name, at=at,
+                        )
+                        triage_tier = gate_result.tier
+                        if gate_result.choice == LIKE_ONLY:
+                            like_only.append(CommentCandidate(
+                                post_ref=post_ref, post_id=post_id,
+                                event=decision.event, author=author_name,
+                                text=comment_text, action="like_only",
+                                triage_tier=triage_tier))
+                            skipped.append((LIKE_ONLY, event.event_id))
+                            continue
+                        if gate_result.choice == "skip":
+                            skipped.append((SKIP_LOW_INFO, event.event_id))
+                            continue
                     candidates.append(CommentCandidate(
-                        post_ref=post_ref, post_id=str(item.get("post_id") or post_ref),
-                        event=decision.event, author=str(comment.get("author") or ""),
-                        text=str(comment.get("text") or "")))
+                        post_ref=post_ref, post_id=post_id,
+                        event=decision.event, author=author_name,
+                        text=comment_text, action="reply",
+                        triage_tier=triage_tier))
+                elif decision.should_like_only:
+                    like_only.append(CommentCandidate(
+                        post_ref=post_ref, post_id=post_id,
+                        event=decision.event, author=author_name,
+                        text=comment_text, action="like_only",
+                        triage_tier=decision.triage_tier))
+                    skipped.append((LIKE_ONLY, event.event_id))
                 else:
                     skipped.append((decision.reason, event.event_id))
-        return ScanPlan(True, READY, tuple(candidates), tuple(skipped), cursor)
+        return ScanPlan(True, READY, tuple(candidates), tuple(skipped), cursor, tuple(like_only))
 
     def note_replied(self, *, owner, candidate, reply_text, at=None, interval_minutes=30):
         """回复真的发出去了：落账，然后推进游标。"""

@@ -21,7 +21,10 @@ from companion_v2.identity_policy.models import _opaque
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.model_gateway.models import MAX_TOOL_CATALOG, ToolCall, ToolExchange, ToolSpec
 from companion_v2.qzone.capability import PUBLISH_ACTION as QZONE_PUBLISH_ACTION
-from companion_v2.qzone.topic_prompt import CONVERSATION_GUIDANCE as QZONE_TOPIC_GUIDANCE
+from companion_v2.qzone.topic_prompt import (
+    CONVERSATION_GUIDANCE as QZONE_TOPIC_GUIDANCE,
+    conversation_guidance_for_runtime as qzone_conversation_guidance_for_runtime,
+)
 
 from .agenda_tools import (
     AGENDA_MEMO_ACTION,
@@ -800,7 +803,7 @@ class LocalRoleTools:
         # 依据它完成；这里不解读任何具体词句。
         if self.external is not None and any(
                 tool.action == QZONE_PUBLISH_ACTION for tool in self.external.catalog_for(context)):
-            instructions += "\n" + QZONE_TOPIC_GUIDANCE
+            instructions += "\n" + qzone_conversation_guidance_for_runtime(self.runtime, context)
             # Open questions from earlier public help posts: the answer belongs back
             # in the agenda, so the character has to know the question is still open.
             from companion_v2.qzone.agenda_link import SuggestionStore

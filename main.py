@@ -60,7 +60,10 @@ from .astrbot_host.core_reply_tools import (
 from .astrbot_host.core_reply_preparation import measure_core_preparation
 from .astrbot_host.core_reply_presence import agent_presence_begin, agent_presence_done, observe_native_reply_presence
 from .astrbot_host.core_reply_decision import prepare_core_reply_decision
-from .astrbot_host.core_reply_closing import prepare_private_closing_decision
+from .astrbot_host.core_reply_closing import (
+    prepare_private_closing_decision,
+    prepare_private_closing_decision_async,
+)
 from .astrbot_host.core_reply_cadence import prepare_core_reply_passive_cadence
 from .astrbot_host.native import warm_session_settings
 from .astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
@@ -470,6 +473,35 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception:
                 return None
         return None
+
+    def _laya_service_for_event(self, event=None):
+        """Resolve an optional LayaDecisionService for intake/pre-reply gates without raising."""
+        try:
+            if event is not None and callable(getattr(event, "get_extra", None)):
+                state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+                if isinstance(state, dict):
+                    prepared = state.get("prepared")
+                    context = prepared.get("context") if isinstance(prepared, dict) else None
+                    if context is not None:
+                        svc = self._laya_debounce_service(context)
+                        if svc is not None:
+                            return svc
+            staging = getattr(self, "staging", None)
+            data_root = getattr(staging, "data_root", None)
+            if data_root is None:
+                return None
+            from companion_v2.decision import LayaDecisionService, LayaSettingsStore
+            from .astrbot_host.laya_client import LayaDecisionClient
+            runtime = getattr(staging, "runtime", None)
+            origin_key = self._harassment_scope(event) if event is not None else None
+            return LayaDecisionService(
+                LayaSettingsStore(data_root),
+                runtime=runtime,
+                origin_key=origin_key or None,
+                client_factory=LayaDecisionClient,
+            )
+        except Exception:
+            return None
 
     def _private_debounce_manager(self):
         manager = getattr(self, "_private_debounce", None)
@@ -1330,12 +1362,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         if channel == "private":
             now = self.staging.now()
             mentions, media = self._harassment_features(event)
-            verdict = self._harassment_guard().check(
+            verdict = await self._harassment_guard().check_async(
                 self.staging.runtime, scope=self._harassment_scope(event),
                 user_id=self._harassment_user(event),
                 text=str(getattr(event, "message_str", "") or ""),
                 mentions=mentions, media=media,
-                now=now.timestamp() if hasattr(now, "timestamp") else None)
+                now=now.timestamp() if hasattr(now, "timestamp") else None,
+                laya_service=self._laya_service_for_event(event))
             if verdict.get("blocked"):
                 notice = verdict.get("notice") or ""
                 if notice:
@@ -1763,7 +1796,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         closing = {"suppress_reply": False, "action": "reply", "reason": "not_private"}
         if channel == "private":
             try:
-                closing = prepare_private_closing_decision(
+                closing = await prepare_private_closing_decision_async(
                     event, prepared, application=application, now=self.staging.now)
                 if (not closing.get("suppress_reply") and closing.get("categories")
                         and closing.get("status") == "ok"):
@@ -2047,7 +2080,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
         observe_core_waiting_llm_request(event, now=self.staging.now)
         await apply_pre_reply_reaction(event, config=getattr(self, "config", {}),
-                                       core_extra_key=CORE_REPLY_CONTEXT_EXTRA)
+                                       core_extra_key=CORE_REPLY_CONTEXT_EXTRA,
+                                       laya_service=self._laya_service_for_event(event))
         try:
             await self._route_core_video_to_image_provider(event)
         except Exception as error:

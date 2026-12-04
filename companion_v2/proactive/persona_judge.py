@@ -1,12 +1,20 @@
 """Persona review of a sealed draft, with one optional wording correction."""
 
+import asyncio
 from dataclasses import dataclass
 from datetime import timedelta
 import json
+import logging
+import math
 
 from companion_v2.conversation.foreground import (BackgroundPromptTrigger, ContributionState,
                                                   PromptMaterial, PromptRequest, SealedForegroundContext)
 from companion_v2.conversation.private_history import INSTRUCTION as DIALOGUE_INSTRUCTION
+from companion_v2.decision.prompt import (
+    PROACTIVE_JUDGE_PRESCREEN_CHOICES,
+    proactive_judge_prescreen_question,
+    render_proactive_judge_prescreen_state,
+)
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION
 from companion_v2.execution.models import digest, encode, stamp
 from companion_v2.system_prompts.background_rules import (
@@ -26,7 +34,89 @@ KIND = "proactive.judge"
 OUTPUT_FORMAT = "proactive_contact"
 DRAFT_PURPOSE = "proactive_draft"
 DECISIONS = ("send", "drop", "rewrite")
+PRESCREEN_CHOICES = ("send", "drop", "needs_rewrite")
+DEFAULT_PRESCREEN_MIN_CONFIDENCE = 0.78
+PRESCREEN_TIMEOUT_SECONDS = 1.5
 REVIEW_CATEGORIES = frozenset({"timing", "wording", "boundary", "facts", "duplicate", "dangling"})
+_logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PrescreenVerdict:
+    """Fast ~30ms Laya pre-screen result before invoking full generative proactive.judge LLM."""
+
+    resolved: bool
+    triage: str
+    score: int
+    reason: str
+    confidence: float | None = None
+    engine: str = ""
+
+
+async def prescreen_proactive_draft(
+    entry: dict,
+    *,
+    laya_service=None,
+    min_confidence: float = DEFAULT_PRESCREEN_MIN_CONFIDENCE,
+    threshold: int = 70,
+    timeout_seconds: float = PRESCREEN_TIMEOUT_SECONDS,
+) -> PrescreenVerdict:
+    """Triage a proactive draft into send / drop / needs_rewrite via Laya before calling LLM.
+
+    - High-confidence ``send`` (score >= threshold and confidence >= min_confidence)
+      resolves immediately without spending generative ``proactive.judge`` tokens.
+    - High-confidence ``drop`` (confidence >= min_confidence) short-circuits safely.
+    - ``needs_rewrite``, low-confidence results, or any Laya unavailability/error
+      silently escalate (``resolved=False``) to the full generative ``proactive.judge`` LLM.
+    """
+    classify_fn = getattr(laya_service, "classify_questions", None)
+    if not callable(classify_fn):
+        return PrescreenVerdict(False, "unavailable", 0, "laya_unavailable")
+    try:
+        state = render_proactive_judge_prescreen_state(entry)
+        questions = proactive_judge_prescreen_question()
+        result = await asyncio.wait_for(
+            classify_fn(
+                state,
+                questions,
+                logical_source="proactive_judge_prescreen",
+                timeout_seconds=timeout_seconds,
+            ),
+            timeout=max(0.2, float(timeout_seconds) + 0.2),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        _logger.debug("[CompanionV2] 主动人格自检 Laya 预筛降级 error_type=%s", type(error).__name__)
+        return PrescreenVerdict(False, "unavailable", 0, f"prescreen_error:{type(error).__name__}")
+
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        return PrescreenVerdict(False, "unavailable", 0, str((result or {}).get("reason") or "prescreen_skipped"))
+    answer = (result.get("answers") or {}).get("proactive_judge_triage")
+    if not isinstance(answer, dict):
+        return PrescreenVerdict(False, "unavailable", 0, "prescreen_answer_missing")
+    triage = str(answer.get("choice") or "").strip()
+    if triage not in PROACTIVE_JUDGE_PRESCREEN_CHOICES:
+        return PrescreenVerdict(False, "unavailable", 0, "prescreen_choice_invalid")
+    raw_conf = answer.get("answer_confidence")
+    confidence = (
+        float(raw_conf)
+        if type(raw_conf) in (int, float) and not isinstance(raw_conf, bool) and math.isfinite(raw_conf)
+        else None
+    )
+    engine = f"laya:{result.get('mode') or 'laya'}"
+    if triage == "needs_rewrite":
+        return PrescreenVerdict(False, "needs_rewrite", 0, "需要完整复核模型润色与判定", confidence=confidence, engine=engine)
+    if confidence is None or confidence < float(min_confidence):
+        return PrescreenVerdict(False, triage, round((confidence or 0.0) * 100), "预筛置信度不足，交由完整复核模型", confidence=confidence, engine=engine)
+    if triage == "send":
+        score = max(0, min(100, round(confidence * 100)))
+        if score < int(threshold):
+            return PrescreenVerdict(False, "send", score, "预筛得分低于发送阈值，交由完整复核模型", confidence=confidence, engine=engine)
+        return PrescreenVerdict(True, "send", score, "Laya 快速预筛通过：草稿自然合时宜", confidence=confidence, engine=engine)
+    # High-confidence drop
+    drop_score = max(0, min(100, round((1.0 - confidence) * 100)))
+    return PrescreenVerdict(True, "drop", drop_score, "Laya 快速预筛拦截：草稿不合时宜或重复打扰", confidence=confidence, engine=engine)
 INSTRUCTION = PROACTIVE_JUDGE_GUIDANCE + "\n" + PROACTIVE_JUDGE_FORMAT + "\n"
 EXPRESSION_REVIEW_INSTRUCTION = (
     "若本轮同时提供 expression_style_rule，一并完成表达润色复核：检查草稿是否生硬套用、"

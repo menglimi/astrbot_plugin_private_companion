@@ -181,6 +181,46 @@ def core_image_tools(session, offered):
     return offered, values
 
 
+_EXPLICIT_TIME_CUE_RE = None
+
+
+def _parse_iso_timestamp(value):
+    """Parse an aware ISO-8601 timestamp safely on Python 3.10+ (including 'Z')."""
+    if not isinstance(value, str):
+        raise ValueError("invalid_timestamp")
+    raw = value.strip()
+    if not raw:
+        raise ValueError("invalid_timestamp")
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("naive_timestamp")
+    return parsed
+
+
+def _has_explicit_time_cue(prompt):
+    import re
+    global _EXPLICIT_TIME_CUE_RE
+    if _EXPLICIT_TIME_CUE_RE is None:
+        _EXPLICIT_TIME_CUE_RE = re.compile(
+            r"\b(?:night|nighttime|midnight|evening|sunset|dusk|dawn|sunrise|morning|noon|midday|afternoon|daytime|daylight|sunlight|sunny|golden\s+hour)\b"
+            r"|夜|晚上|深夜|凌晨|黄昏|傍晚|日落|夕阳|清晨|早上|早晨|上午|中午|正午|下午|午后|白天|日间|日光|阳光|大太阳",
+            re.IGNORECASE,
+        )
+    return bool(_EXPLICIT_TIME_CUE_RE.search(prompt or ""))
+
+
+def _has_explicit_weather_cue(prompt):
+    import re
+    return bool(re.search(
+        r"\b(?:rain|rainy|raining|drizzle|downpour|snow|snowy|snowing|blizzard|fog|foggy|mist|misty|overcast|cloudy|storm|stormy|thunderstorm|sunny|clear\s+sky)\b"
+        r"|雨|雪|阴天|多云|雾|霾|晴天|晴朗|阳光|雷暴|暴风",
+        prompt or "",
+        re.IGNORECASE,
+    ))
+
+
 def scene_time_constraint(clock):
     text = ("当前拍摄时段（除非用户明确指定其他时间）：" + clock["local_datetime"] + " [" +
             clock["timezone"] + "]，" + clock["period"] + "。用户指定拍摄时间优先；回忆、虚构、异地场景按其场景设定。"
@@ -195,8 +235,8 @@ def scene_weather_constraint(weather, at):
         return ""
     try:
         if (weather.get("basis") != "external_current_observation"
-                or datetime.fromisoformat(weather["valid_until"]) <= at
-                or datetime.fromisoformat(weather["observed_at"]) > at):
+                or _parse_iso_timestamp(weather["valid_until"]) <= at
+                or _parse_iso_timestamp(weather["observed_at"]) > at):
             return ""
     except (KeyError, ValueError, TypeError):
         return ""
@@ -208,6 +248,60 @@ def scene_weather_constraint(weather, at):
             "用户指定天气优先于天气资料，指定时间优先于当前时间，指定服装优先于温度建议。"
             "未指定户外服装时按气温选择保暖程度，约10°C需合理叠穿，不用单薄夏装；室内可考虑暖气和居家服，"
             "不要因室外低温强制穿厚外套。不要为展示天气强加窗户、天空、雨具或文字标签。")
+
+
+def _positive_weather_visual_cue(weather, *, night=False):
+    if not isinstance(weather, Mapping):
+        return ""
+    condition = str(weather.get("condition") or "").strip().lower()
+    if not condition:
+        return ""
+    if any(token in condition for token in ("雷", "暴", "storm", "thunder")):
+        return "dramatic stormy atmosphere"
+    if any(token in condition for token in ("雨", "rain", "drizzle", "shower")):
+        return "soft rainy atmosphere"
+    if any(token in condition for token in ("雪", "snow", "sleet")):
+        return "soft snowy atmosphere"
+    if any(token in condition for token in ("雾", "霾", "fog", "mist", "haze")):
+        return "soft misty atmosphere"
+    if any(token in condition for token in ("阴", "云", "overcast", "cloud")):
+        return "soft overcast ambient light"
+    if any(token in condition for token in ("晴", "clear", "sun")):
+        return "" if night else "clear natural daylight"
+    return ""
+
+
+def scene_visual_hint(clock, weather=None, *, include_time=True, include_weather=True):
+    """Build concise, positive-only visual cues safe for diffusion/image models."""
+    cues = []
+    night = bool(isinstance(clock, Mapping) and clock.get("night"))
+    if include_time and isinstance(clock, Mapping):
+        period = str(clock.get("period") or "")
+        time_cues = {
+            "夜间": "nighttime, ambient evening lighting",
+            "清晨": "early morning, soft dawn light",
+            "上午": "morning natural light",
+            "中午": "midday natural light",
+            "下午": "afternoon natural light",
+            "傍晚": "late afternoon, golden hour lighting",
+        }
+        cue = time_cues.get(period) or ("nighttime, ambient evening lighting" if night else "")
+        if cue:
+            cues.append(cue)
+    if include_weather:
+        weather_cue = _positive_weather_visual_cue(weather, night=night)
+        if weather_cue:
+            cues.append(weather_cue)
+    return ", ".join(cues)
+
+
+def should_attach_image_scene_context(action, arguments):
+    """Skip scene lookup & hints for mask edits and existing-artifact edits."""
+    if action not in {"image.generate", "image.edit"} or not isinstance(arguments, dict):
+        return False
+    if action == "image.edit" and arguments.get("artifact_id"):
+        return False
+    return True
 
 
 def image_scene_context_requested(session):
@@ -252,8 +346,14 @@ async def prepare_image_scene_context(session):
     night = hour >= 20 or hour < 5
     period = ("夜间" if night else "清晨" if hour < 8 else "上午" if hour < 12
               else "中午" if hour < 14 else "下午" if hour < 18 else "傍晚")
-    clock = {"timezone": timezone_name, "local_datetime": local.isoformat(), "period": period, "night": night}
+    clock = {
+        "timezone": timezone_name,
+        "local_datetime": local.isoformat(timespec="seconds"),
+        "period": period,
+        "night": night,
+    }
     parts = [scene_time_constraint(clock)]
+    valid_weather = None
     weather_tool = getattr(getattr(app, "tools", None), "weather", None)
     if weather_tool is not None:
         try:
@@ -266,6 +366,7 @@ async def prepare_image_scene_context(session):
             payload = result.get("payload") if isinstance(result, dict) and result.get("state") == "succeeded" else None
             constraint = scene_weather_constraint(payload, at)
             if constraint:
+                valid_weather = payload
                 state["_image_scene_weather"] = payload
                 parts.append(constraint)
         except asyncio.CancelledError:
@@ -273,21 +374,43 @@ async def prepare_image_scene_context(session):
         except Exception as error:
             logger.info("[CompanionV2][image] current weather unavailable error_type=%s", type(error).__name__)
     guidance = " ".join(parts)
+    state["_image_scene_clock"] = clock
     state["_image_scene_context"] = guidance
+    state["_image_scene_visual_hint"] = scene_visual_hint(clock, valid_weather)
+    state["_image_scene_turn_note_delivered"] = False
     return guidance
 
 
 def append_image_scene_context(session, action, arguments):
-    if action not in {"image.generate", "image.edit"} or not isinstance(arguments, dict):
+    """Attach only concise, positive-only visual cues when the chat LLM had no turn note."""
+    if not should_attach_image_scene_context(action, arguments):
         return
-    if action == "image.edit" and arguments.get("artifact_id"):
+    state = getattr(session, "state", None)
+    if not isinstance(state, Mapping):
         return
-    guidance = getattr(session, "state", {}).get("_image_scene_context", "")
-    if not guidance:
+    # When the chat LLM already received the full Chinese scene guidance in its
+    # per-turn note, it already applied time/weather and any user overrides.
+    if state.get("_image_scene_turn_note_delivered"):
         return
     prompt = arguments.get("prompt")
-    if isinstance(prompt, str) and "当前拍摄时段（除非用户明确指定其他时间）：" not in prompt:
-        arguments["prompt"] = prompt.rstrip() + "\n\n" + guidance
+    if not isinstance(prompt, str) or not prompt.strip():
+        return
+    clock = state.get("_image_scene_clock")
+    weather = state.get("_image_scene_weather")
+    if isinstance(clock, Mapping) or isinstance(weather, Mapping):
+        hint = scene_visual_hint(
+            clock,
+            weather,
+            include_time=not _has_explicit_time_cue(prompt),
+            include_weather=not _has_explicit_weather_cue(prompt),
+        )
+    else:
+        hint = ""
+    if not hint:
+        return
+    cleaned = prompt.rstrip(" ,，。\n")
+    if hint.lower() not in cleaned.lower():
+        arguments["prompt"] = f"{cleaned}, {hint}"
 
 
 def _reference_date(session):
@@ -475,7 +598,10 @@ def inject_core_image_prompt(session, request, offered, values):
     # whole cached prefix on every image request, so it rides the turn suffix
     # applied after the host clears turn context.
     attachment_hint = _attachment_guidance(session) if "image.edit" in actions else ""
-    scene_hint = getattr(session, "state", {}).get("_image_scene_context", "")
+    state = getattr(session, "state", None)
+    scene_hint = state.get("_image_scene_context", "") if isinstance(state, Mapping) else ""
+    if isinstance(state, dict):
+        state["_image_scene_turn_note_delivered"] = bool(scene_hint)
     _record_turn_note(session, "\n".join(part for part in (rule_hint, attachment_hint, scene_hint) if part))
     delivery_instruction = (
         _DELIVERY_AUTO_SEND

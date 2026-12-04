@@ -158,10 +158,11 @@ test("perception-subpages.css：5 槽导航、消除 (2,2) 网格碰撞、健康
   assert.match(css, /@container\s+perception-workspace\s*\(\s*max-width:\s*960px\s*\)[\s\S]*?\.reality-config-shell\s*\{[^}]*grid-template-columns:\s*minmax\(\s*0\s*,\s*1fr\s*\)/);
 });
 
-test("output-page.css：修复 7/1 与 4/1 画幅拼写错误、容器折行与审图模型下拉宽度", () => {
+test("output-page.css：修复 7/1 与 4/1 画幅拼写错误、参考图 4/5 完整呈现、容器折行与审图模型下拉宽度", () => {
   const css = stripComments(read("pages/陪伴小屋/output-page.css"));
   assert.doesNotMatch(css, /aspect-ratio\s*:\s*(?:7|4)\s*\/\s*1\b/, "不得残留 7/1 或 4/1 压扁画幅");
-  assert.match(css, /\.image-materials-gallery-image\s*\{[^}]*aspect-ratio:\s*4\s*\/\s*3/);
+  assert.match(css, /\.image-materials-gallery-image\s*\{[^}]*aspect-ratio:\s*4\s*\/\s*5/);
+  assert.match(css, /\.image-materials-gallery-image\s+img\s*\{[^}]*object-fit:\s*contain/);
   assert.match(css, /\.output-page\s*\{[^}]*container-name:\s*output-page/);
   assert.match(css, /@container\s+output-page\s*\(\s*max-width:\s*960px\s*\)[\s\S]*?\.output-overview/);
   assert.match(css, /\.output-endpoint-grid\s*\{[^}]*repeat\(\s*auto-fit\s*,\s*minmax\(\s*min\(/);
@@ -178,9 +179,9 @@ test("contact-page.css：修复拨盘区 170px 挤压、素材工具栏溢出与
   assert.match(css, /calc\(\s*\(\s*var\(--ct-track\)\s*-\s*var\(--ct-thumb\)\s*\)\s*\/\s*2\s*\)/);
 });
 
-test("maintenance-page.css：5 列页签导航、缓存/联动容器折行与高对比语义色", () => {
+test("maintenance-page.css：6 列页签导航、缓存/联动容器折行与高对比语义色", () => {
   const css = stripComments(read("pages/陪伴小屋/maintenance-page.css"));
-  assert.match(css, /\.data-page-nav\s*\{[^}]*repeat\(\s*5\s*,\s*minmax\(\s*0\s*,\s*1fr\s*\)\)/);
+  assert.match(css, /\.data-page-nav\s*\{[^}]*repeat\(\s*6\s*,\s*minmax\(\s*0\s*,\s*1fr\s*\)\)/);
   assert.match(css, /@container\s+maint-cache\s*\(\s*max-width:\s*960px\s*\)[\s\S]*?\.maint-cache-split/);
   assert.match(css, /\.maint-memory-linkage\s+dl\s*\{[^}]*repeat\(\s*auto-fit\s*,\s*minmax\(\s*min\(\s*130px\s*,\s*100%\s*\)\s*,\s*1fr\s*\)\)/);
   assert.match(css, /\.maint-cache-donut\s+strong\s*\{[^}]*color:\s*var\(--t-ok-ink\)/);

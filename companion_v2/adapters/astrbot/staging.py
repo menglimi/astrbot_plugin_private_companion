@@ -35,6 +35,7 @@ from companion_v2.identity_policy.personas import RuntimeIdentity
 from companion_v2.conversation.content.authoring_tasks import authoring_profiles
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
 from companion_v2.model_gateway.budget import BudgetSoftPolicy
+from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile
 from companion_v2.model_gateway.models import BudgetPolicy, MAX_MODEL_OUTPUT_TOKENS, ModelTaskProfile
 from companion_v2.model_gateway.output_defaults import with_thinking_margins
 from companion_v2.role_work.journal.writing import writing_profiles
@@ -341,6 +342,7 @@ class AstrBotStagingSession:
                     expression_review_profile(profile.provider_id, max_output_tokens=profile.max_output_tokens, contact=True),
                     screen_interpretation_profile(profile.provider_id), *narration_profiles,
                     phone_profile(profile.provider_id, max_output_tokens=min(1024, profile.max_output_tokens)),
+                    image_prompt_authoring_profile(profile.provider_id, max_output_tokens=min(4096, profile.max_output_tokens)),
                     *native_video_profiles) + self.writing_profiles + (self.reading_profile,) + authoring_profiles(
                         profile.provider_id, draft_tokens=profile.max_output_tokens)
         local_providers = tuple((model.binding.provider, model.local_provider()) for model in self.models)

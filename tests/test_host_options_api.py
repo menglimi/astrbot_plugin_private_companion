@@ -512,6 +512,47 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response["message"], "host_options_invalid", changes)
         self.assertEqual(self.saved, [])
 
+    async def test_qq_pre_reply_reaction_picker_mode_read_save_and_validation(self):
+        schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8"))
+        picker_schema = schema["qq_pre_reply_reaction"]["items"]["picker_mode"]
+        self.assertEqual(picker_schema["options"], ["auto_jev", "static"])
+        self.assertEqual(picker_schema["default"], "auto_jev")
+        self.assertIn("表情", picker_schema["description"])
+
+        current = await self.snapshot()
+        self.assertEqual(current["qq_pre_reply_reaction"]["picker_mode"], "auto_jev")
+        self.assertEqual(current["apply_modes"]["qq_pre_reply_reaction"], "immediate")
+
+        saved_static = await self.call("qq_pre_reply_reaction", {
+            "edit_token": current["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {"picker_mode": "static"},
+        })
+        self.assertEqual(saved_static["status"], "ok", saved_static)
+        self.assertEqual(self.config["qq_pre_reply_reaction"]["picker_mode"], "static")
+        self.assertEqual(saved_static["data"]["qq_pre_reply_reaction"]["picker_mode"], "static")
+
+        # Legacy "fixed" alias normalizes cleanly to "static"
+        saved_alias = await self.call("qq_pre_reply_reaction", {
+            "edit_token": saved_static["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {"picker_mode": "fixed"},
+        })
+        self.assertEqual(saved_alias["status"], "ok", saved_alias)
+        self.assertEqual(self.config["qq_pre_reply_reaction"]["picker_mode"], "static")
+
+        # Stale token rejected
+        stale = await self.call("qq_pre_reply_reaction", {
+            "edit_token": current["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {"picker_mode": "auto_jev"},
+        })
+        self.assertEqual(stale["message"], "host_options_conflict")
+
+        # Invalid picker_mode rejected
+        bad = await self.call("qq_pre_reply_reaction", {
+            "edit_token": saved_alias["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {"picker_mode": "invalid_mode"},
+        })
+        self.assertEqual(bad["message"], "host_options_invalid")
+
 
 if __name__ == "__main__":
     unittest.main()
