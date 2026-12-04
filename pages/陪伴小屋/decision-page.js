@@ -4,8 +4,8 @@ window.CompanionDecisionPage = (() => {
      这组接口只挂在私聊 reply 路由族下，群聊 reply 路由族没有注册它，所以它
      只在私聊窗口出现——暴露在群聊窗口里只会是一张永远读不到数据的空页。 */
   const views = [
-    ["laya", "cpu", "Laya 控制中心"],
     ["overview", "layout-dashboard", "总览"],
+    ["laya", "cpu", "Laya 控制中心"],
     ["response", "bell", "回应判断"],
     ["tempo", "clock-3", "参与节奏"],
     ["safety", "shield", "沉默与安全"],
@@ -286,10 +286,12 @@ window.CompanionDecisionPage = (() => {
     </div>`;
   }
 
-  function renderPanels() {
+  function renderPanels(onlyViews = null) {
     if (!root) return;
+    const filterSet = Array.isArray(onlyViews) && onlyViews.length ? new Set(onlyViews) : null;
     for (const [view] of views) {
       if (view === "laya") continue;
+      if (filterSet && !filterSet.has(view)) continue;
       const panel = root.querySelector?.(`[data-decision-panel="${view}"]`);
       if (panel) panel.innerHTML = panelMarkup(view);
     }
@@ -309,6 +311,7 @@ window.CompanionDecisionPage = (() => {
       };
       current.textContent = states[activeView] || states.overview;
     }
+    window.lucide?.createIcons?.({nodes: root.querySelectorAll?.("[data-lucide]")});
   }
 
   function setView(view) {
@@ -441,9 +444,7 @@ window.CompanionDecisionPage = (() => {
     root.addEventListener?.("click", onGuardClick);
     root.addEventListener?.("input", onGuardInput);
     root.addEventListener?.("change", onGuardInput);
-    renderPanels();
     setView(activeView);
-    window.lucide?.createIcons?.({nodes: root.querySelectorAll?.("[data-lucide]")});
   }
 
 
@@ -671,7 +672,7 @@ window.CompanionDecisionPage = (() => {
     harassment.missing = false;
     /* 重试期间要回到「正在读取」，不能继续挂着上一次的失败文案。 */
     harassment.bad = false;
-    renderPanels();
+    renderPanels(["guard"]);
     try {
       const snapshot = await guardRequest("GET", "");
       if (!guardLive(ticket, endpoint)) return;
@@ -687,7 +688,7 @@ window.CompanionDecisionPage = (() => {
     } finally {
       if (!guardLive(ticket, endpoint)) return;
       harassment.loading = false;
-      renderPanels();
+      renderPanels(["guard"]);
     }
   }
 
@@ -697,7 +698,7 @@ window.CompanionDecisionPage = (() => {
     const ticket = harassmentTicket;
     harassment.busy = true;
     harassment.notice = "正在处理…";
-    renderPanels();
+    renderPanels(["guard"]);
     try {
       const snapshot = await guardRequest("POST", path, body);
       if (!guardLive(ticket, endpoint)) return;
@@ -711,7 +712,7 @@ window.CompanionDecisionPage = (() => {
     } finally {
       if (!guardLive(ticket, endpoint)) return;
       harassment.busy = false;
-      renderPanels();
+      renderPanels(["guard"]);
     }
   }
 
@@ -737,7 +738,7 @@ window.CompanionDecisionPage = (() => {
 
   function onGuardClick(event) {
     const tab = event.target?.closest?.("[data-guard-tab]");
-    if (tab) { harassment.tab = tab.dataset.guardTab; renderPanels(); return; }
+    if (tab) { harassment.tab = tab.dataset.guardTab; renderPanels(["guard"]); return; }
     if (event.target?.closest?.("[data-guard-save]")) { void saveHarassment(); return; }
     if (event.target?.closest?.("[data-guard-retry]")) { void loadHarassment(); return; }
     const unblock = event.target?.closest?.("[data-guard-unblock]");
@@ -761,7 +762,7 @@ window.CompanionDecisionPage = (() => {
     if (event.target?.closest?.("[data-guard-manual-add]")) {
       const scope = String(harassment.manual.scope || "").trim();
       const user = String(harassment.manual.user || "").trim();
-      if (!scope || !user) { harassment.notice = "手动拉黑需要填写窗口和用户 ID。"; harassment.bad = true; renderPanels(); return; }
+      if (!scope || !user) { harassment.notice = "手动拉黑需要填写窗口和用户 ID。"; harassment.bad = true; renderPanels(["guard"]); return; }
       void guardMutate("/block", {scope, user_id: user, hours: Number(harassment.manual.hours) || 0,
         note: "页面手动加入"}, "已加入黑名单。");
       return;
@@ -771,7 +772,7 @@ window.CompanionDecisionPage = (() => {
       if (!endpoint || harassment.busy) return;
       const ticket = harassmentTicket;
       harassment.busy = true;
-      renderPanels();
+      renderPanels(["guard"]);
       void guardRequest("POST", "/export", {scope: ""}).then(document => {
         if (!guardLive(ticket, endpoint)) return;
         harassment.exported = JSON.stringify(document, null, 2);
@@ -784,14 +785,14 @@ window.CompanionDecisionPage = (() => {
       }).finally(() => {
         if (!guardLive(ticket, endpoint)) return;
         harassment.busy = false;
-        renderPanels();
+        renderPanels(["guard"]);
       });
       return;
     }
     if (event.target?.closest?.("[data-guard-import]")) {
       let document;
       try { document = JSON.parse(harassment.exported || "{}"); }
-      catch { harassment.notice = "下方 JSON 无法解析。"; harassment.bad = true; renderPanels(); return; }
+      catch { harassment.notice = "下方 JSON 无法解析。"; harassment.bad = true; renderPanels(["guard"]); return; }
       void guardMutate("/import", {document}, "已导入。");
     }
   }

@@ -300,7 +300,7 @@ function navigationDestination(next,tab='',subtab=''){
     tab=manageTabs.some(item=>item[0]===tab)?tab:'host';
     subtab=tab==='learning'?(['overview','strategy','review','chain','expression','behavior','semantic','reflection'].includes(subtab)?subtab:'overview')
       :tab==='models'?(MODEL_TABS.includes(subtab)?subtab:'fn')
-      :tab==='decision'?(['laya','overview','response','tempo','safety','guard','group'].includes(subtab)?subtab:'')
+      :tab==='decision'?(['overview','laya','response','tempo','safety','guard','group'].includes(subtab)?subtab:'')
       :tab==='expression'?(['text','segment','style','cleanup','voice','components','checks','timing','platform','reaction','group'].includes(subtab)?subtab:'')
       :tab==='maintenance'?(['diagnostics','delivery','reply-diagnostics','cache','efficiency','recent','prompts','system-prompts','logs','patrol'].includes(subtab)?subtab:'')
         :tab==='data'?(['storage','tuning','backup','migration','port'].includes(subtab)?subtab:'storage')
