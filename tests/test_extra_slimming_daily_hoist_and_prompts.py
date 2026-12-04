@@ -239,7 +239,7 @@ class ExtraSlimmingAndHoistTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("changed_by", sent[0])
         self.assertNotIn("installation_id", sent[0])
 
-    def test_daily_pinned_hoist_prevents_midday_kv_cache_bust_and_rolls_over_next_day(self):
+    def test_daily_context_hoist_tracks_current_material_and_keeps_expression_per_turn(self):
         growth_version = {"text": "上午版成长记录"}
         expr_version = {"text": "上午版表达风格"}
 
@@ -299,7 +299,8 @@ class ExtraSlimmingAndHoistTests(unittest.IsolatedAsyncioTestCase):
             p1 = build_core_reply_prompt(app, ctx, NS(text="早安", event_id="e1"), at=morning)
             self.assertIsInstance(getattr(app, "_daily_pin_cache", None), DailyPinnedHoistCache)
             self.assertIn("上午版成长记录", p1.stable_instruction)
-            self.assertIn("上午版表达风格", p1.stable_instruction)
+            self.assertIn("上午版表达风格", p1.context_instruction)
+            self.assertNotIn("上午版表达风格", p1.stable_instruction)
             self.assertNotIn("上午版成长记录", p1.context_instruction)
             self.assertIn("晚上记得早点睡", p1.context_instruction)
             self.assertNotIn("internal-shell", p1.context_instruction)
@@ -314,17 +315,18 @@ class ExtraSlimmingAndHoistTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sent_block["materials"][0]["content"].get("owner"), "proactive.contact")
             self.assertIsNotNone(_confirmed_contact(sent_block["materials"][0]))
 
-            # Mid-day background DB mutation must NOT change Layer-2 stable_instruction!
+            # Changed material is rendered from the current revision within the same day.
             growth_version["text"] = "晚间突变成长记录"
             expr_version["text"] = "晚间突变表达风格"
             p2 = build_core_reply_prompt(app, ctx, NS(text="晚上好", event_id="e2"), at=evening)
-            self.assertEqual(p1.stable_instruction, p2.stable_instruction)
-            self.assertNotIn("晚间突变成长记录", p2.stable_instruction)
+            self.assertIn("晚间突变成长记录", p2.stable_instruction)
+            self.assertNotIn("上午版成长记录", p2.stable_instruction)
+            self.assertIn("晚间突变表达风格", p2.context_instruction)
 
             # Next local day cleanly picks up the new pinned snapshot.
             p3 = build_core_reply_prompt(app, ctx, NS(text="新的一天", event_id="e3"), at=next_day)
             self.assertIn("晚间突变成长记录", p3.stable_instruction)
-            self.assertIn("晚间突变表达风格", p3.stable_instruction)
+            self.assertIn("晚间突变表达风格", p3.context_instruction)
 
     def test_external_memory_skipped_when_delegated_and_opt_out_flag_set(self):
         app = NS(
