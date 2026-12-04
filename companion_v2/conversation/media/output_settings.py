@@ -17,6 +17,7 @@ CHOICES = {
     "style": {"realistic", "anime", "custom"},
     "negative_mode": {"safe_default", "merge", "replace"},
     "request_permission": {"core_only", "everyone"},
+    "image_delivery_mode": {"auto_send", "model_review"},
 }
 SUBJECT_MODES = ("character", "scene_only", "edit_preserve")
 DEFAULT_MAX_CALLS_PER_TURN = 3
@@ -108,6 +109,7 @@ DEFAULTS = {
     "proactive_enabled": False, "proactive_probability": 0.35, "proactive_max_daily": 1,
     "prompt_format": "traditional", "style": "realistic", "style_prompt": "",
     "negative_mode": "safe_default", "negative_prompt": "",
+    "image_delivery_mode": "auto_send", "inspect_generated_image": False,
     "text2img_fixed_prompt": "clean composition, environmental storytelling",
     "selfie_fixed_prompt": "stable facial features, natural selfie framing",
     "edit_fixed_prompt": "preserve unedited pixels, no unrelated redesign",
@@ -377,3 +379,45 @@ def apply_prompts(arguments, action, values, *, reference_roles=()):
     # User exclusions remain attached even when replacing the system negative text.
     result["negative_prompt"] = delimiter.join(block for block in (negative, result.get("negative_prompt", "")) if block)
     return result
+
+
+def _merge_csv_tags(*parts: str) -> str:
+    """Join comma-separated prompt tags preserving first-seen order without duplicates."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in parts:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        for chunk in raw.split(","):
+            token = " ".join(chunk.split()).strip()
+            if not token:
+                continue
+            key = token.casefold()
+            if key not in seen:
+                seen.add(key)
+                ordered.append(token)
+    return ", ".join(ordered)
+
+
+def resolve_nai_negative_prompt(arguments, action, values) -> tuple[str, str]:
+    """Resolve ``(negative_text, negative_mode)`` for the NAI plugin bridge.
+
+    Aligns the 3 companion ``negative_mode`` choices with ``the NAI backend contract``:
+    - ``safe_default``: keep NAI's own UC/negative preset and merge only the
+      model's per-call exclusions (``mode="merge"``).
+    - ``merge``: merge the role's custom ``negative_prompt`` and per-call
+      exclusions on top of NAI's UC/negative preset (``mode="merge"``).
+    - ``replace``: replace NAI's default negative with the role's custom
+      ``negative_prompt`` plus per-call exclusions (``mode="replace"``).
+    """
+    settings = DEFAULTS if values is None else values
+    mode = str(settings.get("negative_mode") or "safe_default").strip()
+    user_neg = str((arguments or {}).get("negative_prompt") or "").strip()
+    role_neg = str(settings.get("negative_prompt") or "").strip()
+    if mode == "safe_default":
+        return _merge_csv_tags(user_neg), "merge"
+    if mode == "merge":
+        return _merge_csv_tags(role_neg, user_neg), "merge"
+    if mode == "replace":
+        return _merge_csv_tags(role_neg, user_neg), "replace"
+    return _merge_csv_tags(user_neg), "merge"

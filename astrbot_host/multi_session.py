@@ -1467,6 +1467,11 @@ class MultiHostSession:
                             segmentation_settings["t2i_segmentation_mode"] = t2i_mode
                         else:
                             segmentation_settings["t2i_segmentation_mode"] = "per_segment"
+                        raw_interrupt_mode = snapshot.values.get(GROUP + ".private_interrupt_mode", "text_only")
+                        if raw_interrupt_mode in ("text_only", "off", "all"):
+                            segmentation_settings["private_interrupt_mode"] = raw_interrupt_mode
+                        else:
+                            segmentation_settings["private_interrupt_mode"] = "text_only"
                         if context.scope.kind is ScopeKind.PRIVATE:
                             try:
                                 from companion_v2.role_work.state import humanized
@@ -1531,27 +1536,39 @@ class MultiHostSession:
                 presealed_laya_cache = None
                 presealed_style_decision = None
                 try:
-                    from .core_reply_context import build_core_reply_prompt
+                    from .core_reply_context import build_core_reply_prompt_async
                     if not group_admission or group_admission.get("reason") != "repeat":
                         build_started_at = self.now()
-                        keyword_entries = ()
-                        registry = getattr(self.application, "keyword_materials", None)
-                        if registry is not None:
+                        from .external_memory import prepare_external_memory
+                        from .knowledge_sources import prepare_official_knowledge_hits
+
+                        async def _load_keywords():
+                            registry = getattr(self.application, "keyword_materials", None)
+                            if registry is None:
+                                return ()
                             try:
-                                keyword_entries = await registry.prepare(
+                                return await registry.prepare(
                                     context, getattr(captured, "text", "") or "", at=self.now())
                             except Exception as error:
                                 logger.warning("[CompanionV2] 关键词材料未注入 error_type=%s",
                                                type(error).__name__)
-                        health_material = await self._huawei_health_material(context, self.now())
-                        from .external_memory import prepare_external_memory
-                        external_memory = await prepare_external_memory(
-                            self.bridge.context, self.application, context, captured)
-                        from .knowledge_sources import prepare_official_knowledge_hits
-                        official_knowledge_hits = await prepare_official_knowledge_hits(
-                            self.application, context, getattr(captured, "text", "") or "")
+                                return ()
+
+                        (
+                            keyword_entries,
+                            health_material,
+                            external_memory,
+                            official_knowledge_hits,
+                            private_group_context,
+                        ) = await asyncio.gather(
+                            _load_keywords(),
+                            self._huawei_health_material(context, self.now()),
+                            prepare_external_memory(self.bridge.context, self.application, context, captured),
+                            prepare_official_knowledge_hits(
+                                self.application, context, getattr(captured, "text", "") or ""),
+                            self._private_group_context(context, captured),
+                        )
                         prompt_at = self.now()
-                        private_group_context = await self._private_group_context(context, captured)
                         try:
                             from .core_reply_decision import preseal_laya_for_expression_style
                             draft_prepared = {
@@ -1578,8 +1595,8 @@ class MultiHostSession:
                         # 组装提示词要遍历来源依赖并逐节点读库；放在事件循环上会
                         # 让整条消息（以及同进程的群聊）一起卡住十几秒。
                         # 这一步是纯读：放到工作线程，锁仍是同一把，顺序不变。
-                        prompt = await asyncio.to_thread(
-                            build_core_reply_prompt, self.application, context, captured, at=prompt_at,
+                        prompt = await build_core_reply_prompt_async(
+                            self.application, context, captured, at=prompt_at,
                             keyword_materials=keyword_entries,
                             health_material=health_material,
                             external_memory=external_memory,

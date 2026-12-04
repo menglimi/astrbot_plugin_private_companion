@@ -26,13 +26,25 @@ class MemoryContext:
     def __init__(self, memory):
         self.memory = memory
 
-    def delegated(self) -> bool:
+    def delegated(self, context=None) -> bool:
         """这段时期记忆表达是否已经让给别家插件。
 
         每次询问都重新判定、不缓存：别家的句柄消失后的**下一个请求**就该回到
-        V2 自己的记忆，不能靠一个持久标志记住让位状态。
+        V2 自己的记忆，不能靠一个持久标志记住让位状态。同时尊重显式配置的
+        ``memory.ownership_mode``（``self`` / ``external_passthrough`` / ``auto``）。
         """
-
+        if context is not None:
+            settings_reader = getattr(self.memory, "settings", None)
+            if settings_reader is not None and callable(getattr(settings_reader, "read", None)):
+                try:
+                    values, _ = settings_reader.read(context)
+                    mode = str(values.get("memory.ownership_mode") or "auto").strip().casefold()
+                    if mode == "self":
+                        return False
+                    if mode == "external_passthrough":
+                        return True
+                except Exception:
+                    pass
         return bool(self.memory.delegated())
 
     def ownership(self) -> dict:
@@ -64,7 +76,7 @@ class MemoryContext:
                     "session_id": "memory:" + batch_id if session_id is None else session_id,
                     "state": "ready", "references": [], "handles": [], "mutations": [],
                     "core_ids": [], "core_omitted": False, "experience_references": []}
-        if self.delegated():
+        if self.delegated(context):
             return self._delegated_snapshot(snapshot)
         try:
             query.begin(context, snapshot["session_id"], expires_at=deadline_at)

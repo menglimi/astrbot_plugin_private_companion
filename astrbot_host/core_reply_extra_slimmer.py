@@ -1,0 +1,344 @@
+"""Lossless extra-tail slimming and daily/session-pinned slow-block hoisting for core replies.
+
+All helpers in this module strictly obey two hard invariants:
+1. **Zero conversation-history truncation**: AstrBot's native message history
+   length and turn counts are NEVER modified or capped.
+2. **Zero mid-day KV-cache busting**: Slow-changing background blocks hoisted
+   into Layer-2 ``system_prompt`` are pinned strictly by ``(role_key, scope_kind, local_day)``
+   via :class:`DailyPinnedHoistCache` so mid-day DB updates never invalidate
+   a warm prompt prefix.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import datetime
+import json
+import threading
+from typing import Any
+
+from companion_v2.conversation.foreground import ContextContribution, ContributionState
+from companion_v2.execution.models import encode
+
+
+# Internal audit/envelope shell fields that consume uncached tokens without
+# contributing conversational signal. Evidence handles and timestamps stay intact.
+STRIPPED_METADATA_SHELL_KEYS = frozenset({
+    "changed_by",
+    "installation_id",
+    "cycle_sources",
+    "content_class",
+    "instruction_authority",
+    "evidence_authority",
+    "owner",
+    "purpose",
+})
+
+_VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
+_SCHEDULE_LIST_KEYS = ("schedule", "schedule_items", "items", "today_schedule")
+_MAX_INSPIRATIONS_IN_CHAT = 1
+_MAX_INSPIRATION_CHARS = 240
+
+
+def strip_metadata_shells(
+    value: Any,
+    *,
+    extra_strip_keys: frozenset[str] = frozenset(),
+    preserve_keys: frozenset[str] = frozenset(),
+) -> Any:
+    """Recursively strip internal metadata shells from JSON structures without dropping content."""
+    blocked = (STRIPPED_METADATA_SHELL_KEYS | extra_strip_keys) - preserve_keys
+    if isinstance(value, list):
+        return [
+            strip_metadata_shells(item, extra_strip_keys=extra_strip_keys, preserve_keys=preserve_keys)
+            for item in value
+        ]
+    if isinstance(value, tuple):
+        return [
+            strip_metadata_shells(item, extra_strip_keys=extra_strip_keys, preserve_keys=preserve_keys)
+            for item in value
+        ]
+    if not isinstance(value, Mapping):
+        return value
+    cleaned: dict[str, Any] = {}
+    for key, item in value.items():
+        if key in blocked:
+            continue
+        cleaned[key] = strip_metadata_shells(
+            item, extra_strip_keys=extra_strip_keys, preserve_keys=preserve_keys
+        )
+    return cleaned
+
+
+def _parse_item_time(item: Mapping[str, Any]) -> str:
+    for key in ("start_at", "start_time", "starts_at", "at", "time"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _item_summary_label(item: Mapping[str, Any]) -> str:
+    when = _parse_item_time(item)
+    if "T" in when and len(when) >= 16:
+        when = when.split("T", 1)[1][:5]
+    title = str(item.get("title") or item.get("summary") or item.get("label") or item.get("activity") or "").strip()
+    if when and title:
+        return f"{when} {title[:24]}"
+    return (title or when)[:28]
+
+
+def _schedule_item_bucket(item: Mapping[str, Any], now_iso: str) -> str:
+    status = str(item.get("status") or item.get("state") or "").strip().casefold()
+    if status in {"in_progress", "active", "ongoing", "current", "running"}:
+        return "active"
+    if status in {"completed", "done", "ended", "past", "skipped", "cancelled"}:
+        return "past"
+    start = _parse_item_time(item)
+    end = str(item.get("end_at") or item.get("end_time") or item.get("ends_at") or "").strip()
+    if start and end and now_iso:
+        if start <= now_iso <= end:
+            return "active"
+        if end < now_iso:
+            return "past"
+        return "upcoming"
+    if start and now_iso:
+        return "past" if start < now_iso else "upcoming"
+    return "upcoming"
+
+
+def window_role_state_schedule(
+    payload: Any,
+    *,
+    now: datetime | None = None,
+    prev_count: int = 1,
+    next_count: int = 2,
+) -> Any:
+    """Window large day schedules to [prev 1 + active + next 2] plus a compact 1-line summary.
+
+    Full-day schedules remain queryable on demand via ``companion_v2_calendar_query``.
+    """
+    if not isinstance(payload, Mapping):
+        return payload
+    now_iso = now.isoformat() if isinstance(now, datetime) else ""
+    out = dict(payload)
+    for key in _SCHEDULE_LIST_KEYS:
+        items = out.get(key)
+        if not isinstance(items, list) or len(items) <= prev_count + 1 + next_count:
+            continue
+        past, active, upcoming = [], [], []
+        for idx, item in enumerate(items):
+            if not isinstance(item, Mapping):
+                upcoming.append((idx, item))
+                continue
+            bucket = _schedule_item_bucket(item, now_iso)
+            if bucket == "past":
+                past.append((idx, item))
+            elif bucket == "active":
+                active.append((idx, item))
+            else:
+                upcoming.append((idx, item))
+        selected_indices = {
+            *(idx for idx, _ in past[-prev_count:]),
+            *(idx for idx, _ in active),
+            *(idx for idx, _ in upcoming[:next_count]),
+        }
+        kept = [item for idx, item in enumerate(items) if idx in selected_indices]
+        omitted = [item for idx, item in enumerate(items) if idx not in selected_indices]
+        out[key] = kept
+        if omitted:
+            briefs = [_item_summary_label(item) for item in omitted if isinstance(item, Mapping)]
+            briefs = [b for b in briefs if b]
+            out["schedule_summary"] = (
+                f"其余 {len(omitted)} 项日程（可用日历工具查全天）：" + "；".join(briefs[:8])
+            )
+    return out
+
+
+def split_person_card_static_and_dynamic(
+    material: ContextContribution | None,
+) -> tuple[ContextContribution | None, ContextContribution | None]:
+    """Split private ``person_card`` into a permanent static header and a dynamic notes block.
+
+    Keeping the static identity header permanently in ``system_prompt`` and volatile
+    counters (``msg_count``, ``last_seen``, ``active_days``, ``contexts``) permanently
+    in ``extra`` prevents the card from jumping back and forth across cache boundaries.
+    """
+    if material is None or material.state is not ContributionState.READY or not material.payload:
+        return None, None
+    try:
+        decoded = json.loads(material.payload)
+    except (TypeError, ValueError):
+        return None, material
+    if not isinstance(decoded, dict):
+        return None, material
+
+    static_doc: dict[str, Any] = {}
+    dynamic_doc: dict[str, Any] = {}
+    for key, val in decoded.items():
+        if key in STRIPPED_METADATA_SHELL_KEYS:
+            continue
+        if key in _VOLATILE_PERSON_CARD_KEYS:
+            dynamic_doc[key] = val
+        else:
+            static_doc[key] = val
+
+    static_mat = (
+        replace(material, payload=encode(static_doc))
+        if static_doc
+        else None
+    )
+    dynamic_mat = (
+        replace(
+            material,
+            contribution_id=material.contribution_id + ":dynamic",
+            payload=encode(dynamic_doc),
+        )
+        if dynamic_doc
+        else None
+    )
+    return static_mat, dynamic_mat
+
+
+def slim_group_participation_payload(compact: Any) -> Any:
+    """Strip duplicate speaker_history message bodies already present in native host history."""
+    if not isinstance(compact, Mapping):
+        return compact
+    cleaned = strip_metadata_shells(compact)
+    if not isinstance(cleaned, dict):
+        return cleaned
+    for redundant_key in ("speaker_history", "recent_messages", "recent_history", "duplicate_messages"):
+        val = cleaned.get(redundant_key)
+        if isinstance(val, list) and val:
+            cleaned.pop(redundant_key, None)
+            cleaned[f"{redundant_key}_count"] = len(val)
+    return cleaned
+
+
+_SENT_MESSAGE_PRESERVED_KEYS = frozenset({"owner"})
+
+
+def slim_sent_messages_after_last_user(
+    items: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    last_user_at: datetime | str | None = None,
+) -> list[dict[str, Any]]:
+    """Keep only sent proactive items not already superseded in native history.
+
+    Preserves ``owner`` so ``core_reply_perception._confirmed_contact`` can
+    fold confirmed proactive messages into ``private_reply_context`` and sync
+    them into AstrBot's native conversation history.
+    """
+    if not items:
+        return []
+    cutoff_iso = (
+        last_user_at.isoformat()
+        if isinstance(last_user_at, datetime)
+        else str(last_user_at or "").strip()
+    )
+    if not cutoff_iso:
+        return [
+            strip_metadata_shells(item, preserve_keys=_SENT_MESSAGE_PRESERVED_KEYS)
+            for item in items
+        ]
+    filtered = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        delivered = str(item.get("delivered_at") or item.get("sent_at") or item.get("created_at") or "").strip()
+        if not delivered or delivered >= cutoff_iso:
+            filtered.append(strip_metadata_shells(item, preserve_keys=_SENT_MESSAGE_PRESERVED_KEYS))
+    return filtered
+
+
+def slim_proactive_inspirations_material(
+    material: ContextContribution | None,
+    *,
+    max_items: int = _MAX_INSPIRATIONS_IN_CHAT,
+    max_text_chars: int = _MAX_INSPIRATION_CHARS,
+) -> ContextContribution | None:
+    """Trim proactive inspiration list for normal interactive chat turns."""
+    if material is None or material.state is not ContributionState.READY or not material.payload:
+        return material
+    try:
+        decoded = json.loads(material.payload)
+    except (TypeError, ValueError):
+        return material
+    if not isinstance(decoded, dict) or not isinstance(decoded.get("items"), list):
+        return material
+    items = decoded["items"]
+    if len(items) <= max_items and all(
+        not isinstance(it, Mapping) or len(str(it.get("text") or "")) <= max_text_chars
+        for it in items
+    ):
+        return replace(material, payload=encode(strip_metadata_shells(decoded)))
+    trimmed = []
+    for it in items[:max_items]:
+        if isinstance(it, Mapping):
+            entry = strip_metadata_shells(dict(it))
+            text = entry.get("text")
+            if isinstance(text, str) and len(text) > max_text_chars:
+                entry["text"] = text[:max_text_chars].rstrip() + "…"
+            trimmed.append(entry)
+        else:
+            trimmed.append(it)
+    slim_doc = strip_metadata_shells({**decoded, "items": trimmed, "omitted_count": max(0, len(items) - len(trimmed))})
+    return replace(material, payload=encode(slim_doc))
+
+
+class DailyPinnedHoistCache:
+    """Pin slow-changing blocks (growth/self_review/expression_style/cycle) per (role, scope_kind, local_day).
+
+    Once pinned for a local day, mid-day background updates are NOT injected into
+    Layer-2 ``system_prompt`` until the next local day (or explicit invalidation),
+    preventing mid-day 127k history KV-cache invalidations.
+    """
+
+    def __init__(self, *, max_entries: int = 128) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str, str, str], str] = {}
+        self._max_entries = max(16, int(max_entries))
+
+    def get_or_pin(
+        self,
+        *,
+        role_key: str,
+        scope_kind: str,
+        local_day: str,
+        section: str,
+        loader,
+    ) -> str:
+        cache_key = (role_key, scope_kind, local_day, section)
+        with self._lock:
+            cached = self._entries.get(cache_key)
+        if cached is not None:
+            return cached
+        rendered = str(loader() or "")
+        with self._lock:
+            if cache_key not in self._entries:
+                if len(self._entries) >= self._max_entries:
+                    oldest = next(iter(self._entries))
+                    self._entries.pop(oldest, None)
+                self._entries[cache_key] = rendered
+            return self._entries[cache_key]
+
+    def invalidate(self, *, role_key: str | None = None) -> None:
+        with self._lock:
+            if role_key is None:
+                self._entries.clear()
+                return
+            for key in [k for k in self._entries if k[0] == role_key]:
+                self._entries.pop(key, None)
+
+
+__all__ = [
+    "DailyPinnedHoistCache",
+    "STRIPPED_METADATA_SHELL_KEYS",
+    "slim_group_participation_payload",
+    "slim_proactive_inspirations_material",
+    "slim_sent_messages_after_last_user",
+    "split_person_card_static_and_dynamic",
+    "strip_metadata_shells",
+    "window_role_state_schedule",
+]

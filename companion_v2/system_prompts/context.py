@@ -12,6 +12,32 @@ from .configuration import (
 logger = logging.getLogger(__name__)
 
 
+PROMPT_STATE_INHERIT = "inherit_default"
+PROMPT_STATE_CUSTOM = "custom_text"
+PROMPT_STATE_DISABLED = "disabled"
+DISABLED_SENTINEL = "__DISABLED__"
+
+
+def resolve_prompt_state(key: str, raw_value: object) -> tuple[str, str]:
+    """Resolve one system prompt slot into tri-state ``(state, effective_text)``.
+
+    Locked format/safety entries (``can_disable=False``) NEVER disable on empty
+    or sentinel input and safely inherit their built-in default.
+    """
+    entry = ENTRY_BY_KEY[key]
+    default_text = FIELD_DEFAULTS[key]
+    if not isinstance(raw_value, str):
+        return PROMPT_STATE_INHERIT, default_text
+    cleaned = raw_value.strip()
+    if cleaned == "" or cleaned == DISABLED_SENTINEL:
+        if entry.can_disable:
+            return PROMPT_STATE_DISABLED, ""
+        return PROMPT_STATE_INHERIT, default_text
+    if cleaned == default_text.strip():
+        return PROMPT_STATE_INHERIT, default_text
+    return PROMPT_STATE_CUSTOM, cleaned
+
+
 class SystemPromptContext:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -26,16 +52,29 @@ class SystemPromptContext:
             for field in self.fields
         }
 
-    def overrides(self, context):
-        """Return replacements, including empty text for an optional block."""
+    def prompt_states(self, context) -> dict[str, tuple[str, str]]:
+        """Return ``{key: (state, effective_text)}`` across all declared prompt entries."""
         try:
             values = self.read(context)
-        except Exception as error:  # a broken override must never block a reply
-            logger.warning("[CompanionV2] 系统提示词读取降级 error_type=%s", type(error).__name__)
-            return {}
-        return {
-            key: value.strip()
-            for key, value in values.items()
-            if isinstance(value, str) and (value.strip() or ENTRY_BY_KEY[key].can_disable)
-            and value.strip() != FIELD_DEFAULTS[key]
-        }
+        except Exception as error:
+            logger.warning("[CompanionV2] 系统提示词状态读取降级 error_type=%s", type(error).__name__)
+            return {key: (PROMPT_STATE_INHERIT, default) for key, default in FIELD_DEFAULTS.items()}
+        return {key: resolve_prompt_state(key, values.get(key)) for key in ENTRY_BY_KEY}
+
+    def disabled_keys(self, context) -> frozenset[str]:
+        """Return the set of removable prompt keys explicitly disabled for this role."""
+        return frozenset(
+            key for key, (state, _text) in self.prompt_states(context).items()
+            if state == PROMPT_STATE_DISABLED
+        )
+
+    def overrides(self, context):
+        """Return replacements, including empty text for an optional disabled block."""
+        states = self.prompt_states(context)
+        result = {}
+        for key, (state, text) in states.items():
+            if state == PROMPT_STATE_CUSTOM:
+                result[key] = text
+            elif state == PROMPT_STATE_DISABLED:
+                result[key] = ""
+        return result

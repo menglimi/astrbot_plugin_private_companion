@@ -701,10 +701,29 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
     if reply_to_bot and active.get("action") in ("wait", "silent"):
         active = {key: value for key, value in active.items() if key != "action"}
     suppress_reply = (not reply_to_bot) and active.get("action") in ("wait", "silent")
+    if suppress_reply and prepared.get("channel") == "group":
+        from companion_v2.conversation.media.output_settings import is_rule_image_request
+        native = prepared.get("native_input")
+        user_text = str(
+            getattr(native, "group_message_text", None)
+            or prepared.get("text")
+            or getattr(native, "text", "")
+            or getattr(event, "message_str", "")
+            or ""
+        )
+        has_img = bool(
+            (prepared.get("group_trigger") or {}).get("has_image")
+            or getattr(native, "images", ())
+        )
+        if is_rule_image_request(user_text, has_images=has_img):
+            suppress_reply = False
+            active = {**active, "action": "reply"}
+            result = {**result, "reason": "explicit_image_request_protected"}
     admission_settled = False
     admission_settled_by = ""
     if prepared.get("channel") == "group" and not suppress_reply:
-        if result.get("status") == "ok" and active.get("action") in SETTLED_GROUP_REPLY_ACTIONS:
+        if (result.get("status") == "ok" and result.get("reason") != "explicit_image_request_protected"
+                and active.get("action") in SETTLED_GROUP_REPLY_ACTIONS):
             admission_settled = True
             admission_settled_by = (
                 "lightweight_pre_gate" if result.get("source") == "lightweight_pre_gate" else "laya"

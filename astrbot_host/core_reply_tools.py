@@ -63,6 +63,45 @@ LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "reaction.search", "slang.search")
 LEAN_GROUP_ACTIONS = frozenset(LEAN_GROUP_TOOL_ORDER)
 LEAN_PRESERVED_HOST_TOOLS = frozenset({"astr_kb_search"})
+LEAN_PRESERVED_HOST_TOOL_EXACT = frozenset({
+    "astr_kb_search",
+    "recall_long_term_memory",
+    "memorize_long_term_memory",
+    "forget_long_term_memory",
+    "search_memory",
+    "memory_search",
+    "web_search",
+    "web_fetch",
+    "fetch_url",
+    "fetch_web_page",
+})
+LEAN_PRESERVED_HOST_TOOL_PREFIXES = (
+    "memory_companion_",
+    "livingmemory_",
+    "lmem_",
+    "web_search_",
+    "web_fetch_",
+    "tavily_",
+    "bsk_search",
+    "bsk_fetch",
+)
+
+
+def is_lean_preserved_host_tool(name: object) -> bool:
+    """Preserve KB, external memory, and read-only web search/fetch host tools in lean mode."""
+    if not isinstance(name, str):
+        return False
+    cleaned = name.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.casefold()
+    if cleaned in LEAN_PRESERVED_HOST_TOOLS or lowered in LEAN_PRESERVED_HOST_TOOL_EXACT:
+        return True
+    if any(lowered.startswith(prefix) for prefix in LEAN_PRESERVED_HOST_TOOL_PREFIXES):
+        return True
+    if "fetch_web" in lowered or "web_search" in lowered:
+        return True
+    return False
 STANDARD_GROUP_ACTIONS = LEAN_GROUP_ACTIONS | frozenset((
     "group.behavior.learn", "group.behavior.feedback", "slang.learn", "turn.evidence",
     POKE_ACTION))
@@ -521,9 +560,11 @@ class CoreReplyToolSession:
             allow_camera = any(item.spec.action == "reality.camera.observe" for item in offered)
             return group_tool_manifest(offered, self.group_tool_profile, allow_camera=allow_camera)
         if not include_gated_games:
+            static_tools = bool(_field(self.prepared, "static_window_tools", False))
+            active_games = frozenset() if static_tools else active_game_kinds_for_session(self)
             offered = gate_game_tools(
                 offered,
-                active_kinds=active_game_kinds_for_session(self),
+                active_kinds=active_games,
                 wrap_offered=_OfferedTool,
             )
         if self.context.scope.kind is ScopeKind.PRIVATE:
@@ -997,6 +1038,9 @@ class CoreReplyToolSession:
             images = result.pop("_images", ())
             if images:
                 if offered.owner == "external" and action in IMAGE_ACTIONS and result.get("state") == "succeeded":
+                    auto_outcome = await self._maybe_auto_send_generated_images(action, call_id, result, images)
+                    if auto_outcome is not None:
+                        return auto_outcome
                     from .core_reply_image_delivery import offer_generated_images
                     offer_generated_images(self, native_tool_name(action), call_id, result.get("artifact_ids", ()))
                 return CallToolResult(content=[TextContent(type="text", text=encode(result)),
@@ -1024,6 +1068,100 @@ class CoreReplyToolSession:
         except (ValueError, ValidationError):
             return encode({"state": "failed", "effect": "none", "code": "invalid_tool_arguments",
                            "retry_disposition": "input_invalid"})
+
+    async def _maybe_auto_send_generated_images(self, action, call_id, result, images):
+        """Deliver generated images directly when ``image_delivery_mode == 'auto_send'``.
+
+        Every group delivery passes through ``enforce_group_image_review_gate``
+        (fail-closed) before touching the platform wire so ``auto_send`` can
+        never bypass group NSFW image review.
+        """
+        from companion_v2.conversation.media.output_settings import effective_settings
+        try:
+            prefs = effective_settings(self.application.runtime, self.context)
+        except Exception:
+            prefs = {"image_delivery_mode": "auto_send", "inspect_generated_image": False}
+        if prefs.get("image_delivery_mode", "auto_send") != "auto_send":
+            return None
+        command = self.state.get("functional_command")
+        if getattr(command, "intent", None) == "manage_native":
+            return None
+        send_fn = self.state.get("_original_send") or getattr(self.event, "send", None)
+        if not callable(send_fn):
+            return None
+
+        from astrbot.core.message.components import Image as _AstrImage
+        from astrbot.core.message.message_event_result import MessageChain
+        from .core_reply import assert_core_reply_connection
+        from .core_reply_image_review_gate import enforce_group_image_review_gate
+
+        image_pairs = []
+        chain_parts = []
+        for img in images:
+            b64 = native_image_data(img)
+            comp = _AstrImage.fromBase64(b64)
+            image_pairs.append((comp, img, b64))
+            chain_parts.append(comp)
+        chain = MessageChain(chain=chain_parts)
+
+        gate_outcome = await enforce_group_image_review_gate(
+            self.event,
+            chain,
+            source="auto_send",
+        )
+        if gate_outcome.blocked_count > 0 and gate_outcome.message is None:
+            result["delivered"] = False
+            result["delivery_mode"] = "auto_send"
+            result["blocked_by_image_review"] = True
+            result["image_review_reason"] = gate_outcome.notice
+            result["status_summary"] = (
+                f"图片已生成，但未通过群聊安全审核（{gate_outcome.notice}），已拦截群聊发送。"
+                "请勿重复调用生图工具，也不要尝试通过其他工具绕过发送。"
+            )
+            return encode(result)
+
+        outbound = gate_outcome.message
+        authorize_delivery = self.state.get("_authorize_delivery")
+        if callable(authorize_delivery):
+            await authorize_delivery()
+        assert_core_reply_connection(self.event)
+
+        if "send_attempts" in self.state:
+            self.state["send_attempts"] += 1
+        try:
+            send_result = await send_fn(outbound)
+        except BaseException:
+            if "send_unknown" in self.state:
+                self.state["send_unknown"] += 1
+            raise
+        if send_result is False:
+            if "send_failed" in self.state:
+                self.state["send_failed"] += 1
+            return None
+        if "send_returns" in self.state:
+            self.state["send_returns"] += 1
+
+        allowed_ids = {id(comp) for comp in getattr(outbound, "chain", ())}
+        delivered_count = sum(1 for comp, _, _ in image_pairs if id(comp) in allowed_ids)
+        result["delivered"] = True
+        result["delivery_mode"] = "auto_send"
+        result["delivered_image_count"] = delivered_count
+        if gate_outcome.blocked_count > 0:
+            result["blocked_image_count"] = gate_outcome.blocked_count
+            result["image_review_reason"] = gate_outcome.notice
+        result["status_summary"] = (
+            f"图片生成并已自动投递给当前会话（共 {delivered_count} 张）。"
+            "请勿重复调用生图工具，也无需再调用 send_message_to_user，直接用自然语言配文回复即可。"
+        )
+        if prefs.get("inspect_generated_image", False):
+            allowed_contents = [
+                ImageContent(type="image", data=b64, mimeType=img.descriptor.mime_type)
+                for comp, img, b64 in image_pairs
+                if id(comp) in allowed_ids
+            ]
+            if allowed_contents:
+                return CallToolResult(content=[TextContent(type="text", text=encode(result)), *allowed_contents])
+        return encode(result)
 
     def _phone_task(self, action, arguments):
         """Register one due phone task; execution happens in the background loop."""
@@ -1168,12 +1306,12 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     existing = list(getattr(getattr(req, "func_tool", None), "tools", ()))
     existing = [tool for tool in existing if not isinstance(tool, CoreReplyFunctionTool)]
     if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
-        # The lean manifest owns the group tool surface.  Host shell, file,
-        # python and search schemas are large and rarely needed for banter,
-        # while read-only knowledge base search stays preserved on a stable
-        # window-level allowlist.
+        # The lean manifest owns the group tool surface.  Host shell, file and
+        # python schemas are pruned, while KB search, external memory tools
+        # (MemoryCompanion / LivingMemory), and read-only web search/fetch stay
+        # preserved on a deterministic window-level allowlist.
         existing = [tool for tool in existing
-                    if getattr(tool, "name", "") in LEAN_PRESERVED_HOST_TOOLS]
+                    if is_lean_preserved_host_tool(getattr(tool, "name", ""))]
     names = {tool.name for tool in existing}
     appended = [CoreReplyFunctionTool(session, item) for item in offered
                 if native_tool_name(item.spec.action) not in names]
@@ -1219,7 +1357,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     elif getattr(req, "func_tool", None) is not None:
         req.func_tool = ToolSet(tools=sorted(existing, key=lambda tool: tool.name))
     mounted_tools = getattr(getattr(req, "func_tool", None), "tools", ())
-    if (any(getattr(tool, "name", "") in LEAN_PRESERVED_HOST_TOOLS for tool in mounted_tools)
+    if (any(getattr(tool, "name", "") == "astr_kb_search" for tool in mounted_tools)
             and KB_TOOL_INSTRUCTION not in (getattr(req, "system_prompt", "") or "")):
         current = getattr(req, "system_prompt", "") or ""
         req.system_prompt = (current.rstrip() + "\n\n" + KB_TOOL_INSTRUCTION).lstrip()

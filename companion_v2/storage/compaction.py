@@ -16,6 +16,7 @@ Combines:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
@@ -62,6 +63,20 @@ FULL_VACUUM_DISK_MULTIPLIER = 2.2
 FULL_VACUUM_DISK_MARGIN_BYTES = 64 * 1024 * 1024
 INCREMENTAL_VACUUM_CHUNK_PAGES = 2048
 INCREMENTAL_VACUUM_MAX_PAGES = 65536
+_NATIVE_IMAGE_MIGRATOR: Callable[[Path, int], dict[str, Any]] | None = None
+NATIVE_IMAGE_FILE_MARKER = b"\x00PCNIMG1/"
+
+
+def register_native_image_migrator(
+    migrator: Callable[[Path, int], dict[str, Any]] | None,
+    *,
+    file_marker: bytes | None = None,
+) -> None:
+    """Register the host-provided native image store migrator without reverse imports."""
+    global _NATIVE_IMAGE_MIGRATOR, NATIVE_IMAGE_FILE_MARKER
+    _NATIVE_IMAGE_MIGRATOR = migrator
+    if isinstance(file_marker, (bytes, bytearray)) and file_marker:
+        NATIVE_IMAGE_FILE_MARKER = bytes(file_marker)
 
 
 def _incremental_vacuum_on_connection(
@@ -344,13 +359,12 @@ def database_health_report(
 
     nimg_path = paths.get("native_image")
     if nimg_path is not None and nimg_path.is_file():
-        from astrbot_host.native_extensions.image_native.store import NATIVE_IMAGE_FILE_MARKER
-
+        marker = NATIVE_IMAGE_FILE_MARKER
         opportunities["inline_native_image_blobs"] = _count_inline_sidecar_blobs(
             nimg_path,
             f"SELECT COUNT(*) FROM artifacts WHERE length(data) > 0 "
-            f"AND substr(data, 1, {len(NATIVE_IMAGE_FILE_MARKER)}) <> ?",
-            NATIVE_IMAGE_FILE_MARKER,
+            f"AND substr(data, 1, {len(marker)}) <> ?",
+            marker,
         )
 
     total_sqlite_bytes = sum(item["total_bytes"] for item in databases.values())
@@ -501,6 +515,7 @@ def compact_and_slim_databases(
     dedup_native: bool = True,
     offload_media: bool = True,
     now: datetime | None = None,
+    native_image_migrator: Callable[[Path, int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run lossless database slimming, archiving, media offload, and vacuuming."""
     started = time.perf_counter()
@@ -562,9 +577,11 @@ def compact_and_slim_databases(
             media_stats["reactions_gc"] = sem_store.gc_unreferenced_reaction_files()
         nimg_path = paths.get("native_image")
         if nimg_path is not None and nimg_path.is_file():
-            from astrbot_host.native_extensions.image_native.store import migrate_native_image_store_at
-
-            media_stats["native_images"] = migrate_native_image_store_at(nimg_path.parent, batch_size=64)
+            migrator = native_image_migrator or _NATIVE_IMAGE_MIGRATOR
+            if callable(migrator):
+                media_stats["native_images"] = migrator(nimg_path.parent, batch_size=64)
+            else:
+                media_stats["native_images"] = {"skipped": True, "reason": "migrator_unregistered"}
         steps["media_offload"] = media_stats
 
     # 4. Reclaim freelist space, checkpoint WAL, and refresh SQLite query planner stats.

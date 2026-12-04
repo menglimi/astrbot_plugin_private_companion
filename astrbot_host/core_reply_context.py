@@ -5,12 +5,16 @@ This bridge only reads the domain owners' authorized background. It never
 admits a V2 reply batch, invokes a model or starts a worker.
 """
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import json
 import logging
+import threading
 import time
+from typing import Any
+from zoneinfo import ZoneInfo
 
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
 from companion_v2.conversation.awareness_context import INSTRUCTION as CROSS_WINDOW_INSTRUCTION
@@ -60,6 +64,27 @@ from .core_reply_mobile import (
 
 
 logger = logging.getLogger(__name__)
+_DAILY_PIN_CACHE_LOCK = threading.Lock()
+
+
+def _ensure_daily_pin_cache(application):
+    """Lazily initialize a per-application DailyPinnedHoistCache for production hoisting."""
+    if application is None:
+        return None
+    existing = getattr(application, "_daily_pin_cache", None)
+    if existing is not None:
+        return existing
+    with _DAILY_PIN_CACHE_LOCK:
+        existing = getattr(application, "_daily_pin_cache", None)
+        if existing is not None:
+            return existing
+        from .core_reply_extra_slimmer import DailyPinnedHoistCache
+        cache = DailyPinnedHoistCache()
+        try:
+            setattr(application, "_daily_pin_cache", cache)
+        except (AttributeError, TypeError):
+            return None
+        return cache
 GROUP_INSTRUCTION = (
     "当前是群聊，回复面向本群。当前发言者只代表本人，群公共记忆中的旧话保留各自账号和时间，"
     "不当作当前成员的新发言或全群共识。熟人卡、已归属的成员资料和近期互动可帮助延续本群的相处方式，"
@@ -414,7 +439,8 @@ def _ready(materials):
                  if item is not None and item.state is ContributionState.READY and item.payload)
 
 
-def _material_section(title, instruction, materials):
+def _material_section(title, instruction, materials, *, slim_shells=True, preserve_keys=frozenset(), transform=None):
+    from .core_reply_extra_slimmer import strip_metadata_shells
     materials = _ready(materials)
     if not materials:
         return ""
@@ -424,6 +450,10 @@ def _material_section(title, instruction, materials):
             payload = json.loads(item.payload)
         except (TypeError, ValueError):
             payload = item.payload
+        if slim_shells and isinstance(payload, (dict, list)):
+            payload = strip_metadata_shells(payload, preserve_keys=preserve_keys)
+        if callable(transform):
+            payload = transform(payload)
         visible.append({"kind": item.purpose, "content": payload})
     return _MaterialSection(title, instruction, tuple(visible))
 
@@ -666,6 +696,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     def role_state():
         from companion_v2.conversation.state_context import ConversationStateContext
+        from .core_reply_extra_slimmer import window_role_state_schedule
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
         if not materials:
@@ -676,7 +707,12 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             else ConversationStateContext.base_instruction(materials)
         )
         guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if "reply_cycle" in prompt_overrides else {}
-        return _material_section("角色当前状态", base_instruction + owner.instruction(materials, **guidance), materials)
+        return _material_section(
+            "角色当前状态",
+            base_instruction + owner.instruction(materials, **guidance),
+            materials,
+            transform=lambda p: window_role_state_schedule(p, now=at),
+        )
 
     def expression_preferences():
         from companion_v2.conversation.reply_settings import GROUP
@@ -735,9 +771,21 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         elif private_card is None:
             optional("person_card", lambda: "")
         else:
-            optional("person_card", lambda card=private_card: _material_section(
-                "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,)),
-                stable=_person_card_is_turn_invariant(private_card))
+            from .core_reply_extra_slimmer import split_person_card_static_and_dynamic
+            static_card, dynamic_card = split_person_card_static_and_dynamic(private_card)
+            if dynamic_card is None and static_card is not None:
+                optional("person_card", lambda card=static_card: _material_section(
+                    "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,)),
+                    stable=True)
+            else:
+                if static_card is not None:
+                    optional("person_card_static", lambda card=static_card: _material_section(
+                        "当前相识静态档案", system_text("memory", MEMORY_INSTRUCTION), (card,)),
+                        stable=True)
+                if dynamic_card is not None:
+                    optional("person_card", lambda card=dynamic_card: _material_section(
+                        "当前相识资料", "", (card,)),
+                        stable=False)
     if context.scope.kind is ScopeKind.GROUP and isinstance(private_group_context, str) and private_group_context.strip():
         optional("private_group_context", lambda: "\n\n【当前发言者的私聊上下文摘要】\n"
                  + PRIVATE_GROUP_CONTEXT_INSTRUCTION + "\n"
@@ -917,9 +965,14 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                                      **sent_history_options(settings, cutoff))
             with validation_batch(runtime, at):
                 items = owner.read(snapshot, context, at, action="conversation.reply", round_metadata=True)
+            from .core_reply_extra_slimmer import slim_sent_messages_after_last_user
+
             materials = []
             for item in items:
                 visible = {key: value for key, value in item.items() if not key.startswith("_")}
+                slimmed_list = slim_sent_messages_after_last_user([visible])
+                if slimmed_list:
+                    visible = slimmed_list[0]
                 image_count = item.get("_history_image_count")
                 if type(image_count) is int and image_count > 0:
                     visible["image_count"] = image_count
@@ -934,12 +987,18 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     sent_rounds.setdefault(round_key, []).append(visible)
                 materials.append(ContextContribution("core-sent-" + digest(item), "delivery.history",
                     "confirmed_background_message", ContributionState.READY, encode(visible)))
-            return _material_section("本窗口已发送的主动消息与提醒", SENT_CONTINUATION_INSTRUCTION, materials)
+            return _material_section(
+                "本窗口已发送的主动消息与提醒",
+                SENT_CONTINUATION_INSTRUCTION,
+                materials,
+                preserve_keys=frozenset({"owner"}),
+            )
 
         optional("sent_messages", sent_messages)
 
         def inspirations():
             from companion_v2.proactive.inspirations import INSTRUCTION
+            from .core_reply_extra_slimmer import slim_proactive_inspirations_material
 
             owner = getattr(messages, "proactive_inspirations", None)
             if owner is None:
@@ -952,17 +1011,29 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 context, at, **inspirations_context_options(settings, non_default_only=True))
             if material is None:
                 return ""
-            return _material_section("本窗口主动灵感清单", INSTRUCTION,
-                                     (_linked_inspiration_material(material, sent_rounds),))
+            linked = _linked_inspiration_material(material, sent_rounds)
+            slimmed = slim_proactive_inspirations_material(linked)
+            return _material_section("本窗口主动灵感清单", INSTRUCTION, (slimmed,))
 
         optional("proactive_inspirations", inspirations)
         # Private relationship_profile is explicitly human-configured and stable
         # across turns, so hoist it into the cached Layer 2 system prefix.
         profile("relationship_profile", getattr(messages, "relationship_profile_context", None), stable=True)
+        mem_ctx = getattr(messages, "memory_context", None)
+        mem_delegated = False
+        if mem_ctx is not None and callable(getattr(mem_ctx, "delegated", None)):
+            try:
+                mem_delegated = bool(mem_ctx.delegated(context))
+            except TypeError:
+                mem_delegated = bool(mem_ctx.delegated())
         optional("memory", lambda: _material_section("当前私聊记忆", system_text("memory", MEMORY_INSTRUCTION),
-            _memory_materials(getattr(messages, "memory_context", None), context, native_input, at,
+            _memory_materials(mem_ctx, context, native_input, at,
                               perception_settings()["calendar_timezone"])))
-        if external_memory is not None:
+        # Avoid double memory injection when the external memory plugin already
+        # owns foreground LLM hook injection (e.g. memory_companion / LivingMemory).
+        if external_memory is not None and not (
+            mem_delegated and getattr(external_memory, "skip_when_delegated", False)
+        ):
             from .external_memory import external_memory_section
             optional("external_memory", lambda: external_memory_section(external_memory, application, context))
         optional("legacy_memory", lambda: _material_section("迁入的历史资料",
@@ -1005,14 +1076,41 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     budget -= size
             return _material_section("角色近期阅读书目", PUBLIC_READING_INSTRUCTION, selected)
 
+        pin_cache = _ensure_daily_pin_cache(application)
+        pin_scope = context.scope.kind.value
+        pin_day = ""
+        if pin_cache is not None:
+            try:
+                tz = ZoneInfo(perception_settings().get("calendar_timezone") or "Asia/Shanghai")
+                pin_day = at.astimezone(tz).date().isoformat()
+            except Exception:
+                pin_day = at.date().isoformat()
+
+        def _pinned_or_live(section_name, title, instruction, owner, options_fn):
+            def _load_section():
+                material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
+                if pin_cache is None:
+                    return _material_section(title, instruction, material)
+                # Resolve the current permissions and evidence before reusing rendered material.
+                # The context key keeps private windows separate even when they share a role.
+                key = digest([context.key, [item.payload for item in _ready(material)]])
+                def render():
+                    section = _material_section(title, instruction, material)
+                    return section.render() if isinstance(section, _MaterialSection) else section
+                return pin_cache.get_or_pin(
+                    role_key=key, scope_kind=pin_scope, local_day=pin_day, section=section_name, loader=render,
+                )
+
+            optional(section_name, _load_section, stable=pin_cache is not None)
+
         optional("life", private_life)
         optional("public_reading", private_public_reading)
-        captured("growth", "角色成长", ROLE_GROWTH_INSTRUCTION,
-                 getattr(messages, "role_growth_context", None),
-                 options=lambda: growth_context_options(perception_settings(), non_default_only=True))
-        captured("self_review", "角色自我提醒", SELF_REVIEW_INSTRUCTION,
-                 getattr(messages, "role_self_review_context", None),
-                 options=lambda: self_review_context_options(perception_settings(), non_default_only=True))
+        _pinned_or_live("growth", "角色成长", ROLE_GROWTH_INSTRUCTION,
+                        getattr(messages, "role_growth_context", None),
+                        lambda: growth_context_options(perception_settings(), non_default_only=True))
+        _pinned_or_live("self_review", "角色自我提醒", SELF_REVIEW_INSTRUCTION,
+                        getattr(messages, "role_self_review_context", None),
+                        lambda: self_review_context_options(perception_settings(), non_default_only=True))
         captured("open_items", "当前未完成事项", OPEN_ITEMS_INSTRUCTION,
                  getattr(messages, "open_items_context", None),
                  options=lambda: open_items_context_options(perception_settings(), non_default_only=True))
@@ -1022,6 +1120,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         def group_participation():
             from companion_v2.conversation.native_participation import native_participation_turn
             from companion_v2.conversation.reply_settings import GROUP
+            from .core_reply_extra_slimmer import slim_group_participation_payload
             owner = getattr(application.tools, "group_participation", None)
             if owner is None:
                 return ""
@@ -1031,7 +1130,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             compact = turn.get("compact_facts")
             if isinstance(compact, dict):
                 return _MaterialSection("群聊参与参考", turn["instruction"],
-                    ({"kind": "group_participation_facts", "content": compact},),
+                    ({"kind": "group_participation_facts", "content": slim_group_participation_payload(compact)},),
                     instruction_only_render=True)
             return "\n\n【群聊参与参考】\n" + turn["instruction"]
 
@@ -1149,4 +1248,47 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         perception_policy=prompt_overrides.get("reply_policy"),
         native_contact_parts=tuple(native_contact_parts),
         static_contract_features=static_contract_features,
+    )
+
+
+async def build_core_reply_prompt_async(
+    application,
+    context,
+    native_input,
+    *,
+    at,
+    keyword_materials=(),
+    health_material=None,
+    external_memory=None,
+    private_group_context="",
+    group_trigger=None,
+    official_knowledge_hits=None,
+    include_official_knowledge=None,
+    prefetch_readers: Mapping[str, Any] | None = None,
+):
+    """Async entry point offloading read-only SQLite prefetch and prompt build off the event loop.
+
+    When optional ``prefetch_readers`` callables are supplied (or when warming
+    independent WAL read queries), they execute concurrently via
+    ``asyncio.gather`` + ``asyncio.to_thread`` before composing the prompt so
+    event-loop latency stays minimal.
+    """
+    if isinstance(prefetch_readers, Mapping) and prefetch_readers:
+        await asyncio.gather(
+            *(asyncio.to_thread(fn) for fn in prefetch_readers.values() if callable(fn)),
+            return_exceptions=True,
+        )
+    return await asyncio.to_thread(
+        build_core_reply_prompt,
+        application,
+        context,
+        native_input,
+        at=at,
+        keyword_materials=keyword_materials,
+        health_material=health_material,
+        external_memory=external_memory,
+        private_group_context=private_group_context,
+        group_trigger=group_trigger,
+        official_knowledge_hits=official_knowledge_hits,
+        include_official_knowledge=include_official_knowledge,
     )
