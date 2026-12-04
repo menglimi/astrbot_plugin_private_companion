@@ -8,10 +8,11 @@ from io import BytesIO
 import json
 import math
 import re
+import time
 from dataclasses import replace
 from pathlib import Path
 from urllib.request import getproxies, proxy_bypass
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import aiohttp
 
@@ -24,6 +25,14 @@ from .types import (MAX_REFERENCE_IMAGES, BackendResult, NativeImageError,
                     aspect_ratio_dimensions, fingerprint)
 
 OPENAI_COMPATIBLE_PLATFORMS = frozenset({"openai", "openrouter", "agnes", "sensenova", "doubao"})
+DOUBAO_PLATFORM = "doubao"
+DOUBAO_SIZE_LABELS = frozenset({"1K", "2K", "3K", "4K"})
+MODELSCOPE_PLATFORM = "modelscope"
+MODELSCOPE_TASK_TYPE = "image_generation"
+MODELSCOPE_DEFAULT_POLL_INTERVAL_SECONDS = 2.0
+MODELSCOPE_SUCCESS_STATUSES = frozenset({"SUCCEED", "SUCCEEDED", "SUCCESS", "COMPLETED"})
+MODELSCOPE_FAILURE_STATUSES = frozenset({"FAILED", "FAIL", "ERROR", "CANCELED", "CANCELLED"})
+MODELSCOPE_PENDING_STATUSES = frozenset({"PENDING", "RUNNING", "PROCESSING", "QUEUED", "SUBMITTED", "CREATED", ""})
 OPENAI_IMAGE_SUFFIXES = ("/images/generations", "/images/edits")
 MINIMAX_IMAGE_SUFFIX = "/image_generation"
 BAILIAN_IMAGE_SUFFIX = "/api/v1/services/aigc/multimodal-generation/generation"
@@ -306,6 +315,12 @@ def operation_url(base: str, operation: str, platform: str, *, minimax_h3: bool 
     if platform == "minimax":
         suffix = "/images/generations" if minimax_h3 else MINIMAX_IMAGE_SUFFIX
         known = (MINIMAX_IMAGE_SUFFIX, "/images/generations")
+    elif platform in {DOUBAO_PLATFORM, MODELSCOPE_PLATFORM}:
+        # Volcengine Ark Seedream accepts both text-to-image and reference-image
+        # edits on /images/generations as JSON; ModelScope submits async tasks
+        # to /images/generations as well.
+        suffix = "/images/generations"
+        known = OPENAI_IMAGE_SUFFIXES
     else:
         suffix = "/images/edits" if operation in {"edit", "mask_edit"} else "/images/generations"
         known = OPENAI_IMAGE_SUFFIXES
@@ -316,6 +331,78 @@ def operation_url(base: str, operation: str, platform: str, *, minimax_h3: bool 
     if minimax_h3 and not path:
         path = "/v1"
     return urlunsplit((parsed.scheme, parsed.netloc, path + suffix, parsed.query, ""))
+
+
+def modelscope_task_url(base: str, task_id: str) -> str:
+    """Build ModelScope's async task status URL (``<base>/tasks/<task_id>``)."""
+    parsed = urlsplit(base)
+    path = parsed.path.rstrip("/")
+    for candidate in OPENAI_IMAGE_SUFFIXES:
+        if path.endswith(candidate):
+            path = path[:-len(candidate)]
+            break
+    return urlunsplit((parsed.scheme, parsed.netloc, path + "/tasks/" + quote(str(task_id), safe=""),
+                       parsed.query, ""))
+
+
+def modelscope_image_body(
+    config,
+    prompt: str,
+    negative_prompt: str = "",
+    *,
+    requested_ratio: str | None = None,
+) -> dict:
+    """Minimal ModelScope async image-generation payload."""
+    payload = {"model": config.get("model", ""), "prompt": prompt}
+    if isinstance(negative_prompt, str) and negative_prompt.strip():
+        payload["negative_prompt"] = negative_prompt.strip()
+    if requested_ratio:
+        width, height = aspect_ratio_dimensions(
+            requested_ratio,
+            base_width=int(config.get("width", 1024) or 1024),
+            base_height=int(config.get("height", 1024) or 1024),
+        )
+        payload["size"] = f"{width}x{height}"
+    return payload
+
+
+def modelscope_image_entries(payload: object) -> list:
+    """Extract image URL / base64 entries from a ModelScope task or sync reply."""
+    if not isinstance(payload, dict):
+        return []
+    entries = []
+    for key in ("output_images", "images", "results", "data"):
+        raw = payload.get(key)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                entries.append({"url": item.strip()})
+            elif isinstance(item, dict):
+                url = item.get("url") or item.get("image")
+                b64 = item.get("b64_json")
+                if isinstance(b64, str) and b64:
+                    entries.append({"b64_json": b64})
+                elif isinstance(url, str) and url.strip():
+                    entries.append({"url": url.strip()})
+        if entries:
+            return entries
+    return entries
+
+
+def _reference_data_url(raw: bytes) -> str:
+    """Encode reference image bytes as a lowercase-MIME RFC 2397 data URL for Ark Seedream."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        mime = "image/webp"
+    elif raw.startswith((b"GIF87a", b"GIF89a")):
+        mime = "image/gif"
+    else:
+        mime = "image/png"
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
 def bailian_image_body(
@@ -435,6 +522,11 @@ def effective_platform(config):
         if (host == "dashscope.aliyuncs.com" or host.endswith(".dashscope.aliyuncs.com")) \
                 and "/compatible-mode/" not in (parsed.path or "").lower():
             return "bailian"
+        if (host == "volces.com" or host.endswith(".volces.com")
+                or host == "volcengine.com" or host.endswith(".volcengine.com")):
+            return DOUBAO_PLATFORM
+        if host == "modelscope.cn" or host.endswith(".modelscope.cn"):
+            return MODELSCOPE_PLATFORM
     return platform
 
 
@@ -640,6 +732,8 @@ class OnlineImageBackend:
             return ("generate",)
         if platform == "bailian":
             return ("generate",)
+        if platform == MODELSCOPE_PLATFORM:
+            return ("generate",)
         if platform == XAI_PLATFORM:
             return (("generate", "edit") if xai_reference_limit(config) > 0 else ("generate",))
         if platform in OPENAI_COMPATIBLE_PLATFORMS:
@@ -660,9 +754,11 @@ class OnlineImageBackend:
             raise NativeImageError("unsupported_image_operation", unconfirmed=False)
         if platform == "minimax" and invocation.operation != "generate":
             raise NativeImageError("unsupported_image_operation", unconfirmed=False)
-        if platform == "bailian" and invocation.operation != "generate":
+        if platform in {"bailian", MODELSCOPE_PLATFORM} and invocation.operation != "generate":
             raise NativeImageError("unsupported_image_operation", unconfirmed=False)
-        if platform not in OPENAI_COMPATIBLE_PLATFORMS and platform not in {"minimax", XAI_PLATFORM, "bailian"}:
+        if platform not in OPENAI_COMPATIBLE_PLATFORMS and platform not in {
+            "minimax", XAI_PLATFORM, "bailian", MODELSCOPE_PLATFORM,
+        }:
             raise NativeImageError("unsupported_image_platform", unconfirmed=False)
         minimax_h3 = platform == "minimax" and uses_minimax_h3(config)
         url = operation_url(base, invocation.operation, platform, minimax_h3=minimax_h3)
@@ -700,11 +796,22 @@ class OnlineImageBackend:
                 height=bailian_h,
             )
             kwargs = {"json": body}
+        elif platform == MODELSCOPE_PLATFORM:
+            body = modelscope_image_body(
+                config,
+                invocation.prompt,
+                invocation.negative_prompt,
+                requested_ratio=requested_ratio,
+            )
+            kwargs = {"json": body}
         else:
+            size_label = str(config.get("size_label") or "").strip().upper()
             if platform == "agnes" and config.get("size_label") in {"1K", "2K", "3K", "4K"}:
                 size = config["size_label"]
             elif requested_ratio:
                 size = openai_aspect_size(config, requested_ratio)
+            elif platform == DOUBAO_PLATFORM and size_label in DOUBAO_SIZE_LABELS:
+                size = size_label
             else:
                 size = f"{config['width']}x{config['height']}"
             # The optional request fields follow the model's protocol.  The official
@@ -717,7 +824,9 @@ class OnlineImageBackend:
             prompt_with_exclusions = _prompt_with_exclusions(invocation.prompt, invocation.negative_prompt)
             request_prompt = (_prompt_with_reference_roles(prompt_with_exclusions, references)
                               if invocation.operation == "edit" else prompt_with_exclusions)
-            body = {"model": config["model"], "prompt": request_prompt, "n": 1}
+            body = {"model": config["model"], "prompt": request_prompt}
+            if platform != DOUBAO_PLATFORM:
+                body["n"] = 1
             if platform == XAI_PLATFORM:
                 # Grok Imagine rejects OpenAI's ``size`` field.  Generation takes a
                 # native ``aspect_ratio``/``resolution`` pair; an edit keeps the
@@ -774,6 +883,11 @@ class OnlineImageBackend:
                 # xAI edits take JSON ``image``/``images`` objects (Files API
                 # ids); they are filled in after the references are uploaded.
                 kwargs = {"json": body}
+            elif platform == DOUBAO_PLATFORM:
+                # Volcengine Ark Seedream 4.0+ accepts reference images inline as
+                # JSON ``image: [data_url, ...]`` on /images/generations.
+                body["image"] = [_reference_data_url(reference.data) for reference in references]
+                kwargs = {"json": body}
             else:
                 form = aiohttp.FormData()
                 for key, value in body.items():
@@ -790,8 +904,12 @@ class OnlineImageBackend:
         custom_headers = config.get("custom_headers")
         if isinstance(custom_headers, dict):
             headers.update(custom_headers)
+        submit_headers = dict(headers)
+        if platform == MODELSCOPE_PLATFORM:
+            submit_headers["X-ModelScope-Async-Mode"] = "true"
         secrets = _secrets(config, invocation.prompt, invocation.negative_prompt)
         timeout = aiohttp.ClientTimeout(total=endpoint_timeout_seconds(config))
+        extra_receipt = {}
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
             uploaded = ()
             request_started = False
@@ -819,7 +937,7 @@ class OnlineImageBackend:
                                  parameters=parameters, reference_roles=[ref.role for ref in references],
                                  boundary="http_request_body")
                 request_started = True
-                async with session.post(url, headers=headers, allow_redirects=False, **kwargs) as response:
+                async with session.post(url, headers=submit_headers, allow_redirects=False, **kwargs) as response:
                     if response.status >= 300:
                         failure = await self._failure(response, secrets)
                         if minimax_h3 and isinstance(failure, Rejected):
@@ -849,8 +967,18 @@ class OnlineImageBackend:
                 raise NativeImageError("backend_result_unconfirmed") from exc
             if minimax_h3:
                 entries = minimax_h3_image_entries(payload, config, secrets)
+            elif platform == "bailian":
+                entries = bailian_image_entries(payload)
+            elif platform == MODELSCOPE_PLATFORM:
+                task_id = payload.get("task_id") if isinstance(payload, dict) else None
+                if isinstance(task_id, str) and task_id.strip():
+                    entries, extra_receipt = await self._poll_modelscope_task(
+                        session, base, task_id.strip(), headers, secrets, before_dispatch,
+                    )
+                else:
+                    entries = modelscope_image_entries(payload)
             else:
-                entries = bailian_image_entries(payload) if platform == "bailian" else payload.get("data", [])
+                entries = payload.get("data", []) if isinstance(payload, dict) else []
             if isinstance(entries, dict):
                 entries = [{"b64_json":item} for item in entries.get("image_base64", [])] or [
                     {"url":item} for item in entries.get("image_urls", [])]
@@ -877,10 +1005,87 @@ class OnlineImageBackend:
             if platform == "bailian":
                 saved_prompt = invocation.outfit_prompt_receipt(
                     invocation.prompt, body["input"].get("negative_prompt", ""))
+            elif platform == MODELSCOPE_PLATFORM:
+                saved_prompt = invocation.outfit_prompt_receipt(
+                    body["prompt"], body.get("negative_prompt", ""))
             else:
                 saved_prompt = invocation.outfit_prompt_receipt(body["prompt"], "")
             return BackendResult((image,), receipt={"backend":"online_api", "endpoint_id":config["id"],
-                                                   "model":config["model"], "response_received":True, **saved_prompt})
+                                                   "model":config["model"], "response_received":True,
+                                                   **extra_receipt, **saved_prompt})
+
+    async def _poll_modelscope_task(self, session, base: str, task_id: str, base_headers: dict,
+                                    secrets, before_dispatch) -> tuple[list, dict]:
+        """Poll ModelScope's async image task endpoint until completion or timeout."""
+        config = self.config
+        task_url = modelscope_task_url(base, task_id)
+        poll_headers = {**base_headers, "X-ModelScope-Task-Type": MODELSCOPE_TASK_TYPE}
+        raw_interval = config.get("poll_interval_seconds", MODELSCOPE_DEFAULT_POLL_INTERVAL_SECONDS)
+        if isinstance(raw_interval, bool) or not isinstance(raw_interval, (int, float)) or raw_interval <= 0:
+            poll_interval: int | float = MODELSCOPE_DEFAULT_POLL_INTERVAL_SECONDS
+        else:
+            poll_interval = raw_interval
+        timeout_seconds = config.get("timeout_seconds", 180)
+        budget = float(timeout_seconds) if isinstance(timeout_seconds, (int, float)) and timeout_seconds > 0 else 180.0
+        deadline = time.monotonic() + max(5.0, budget)
+        read_guard = getattr(before_dispatch, "read", before_dispatch)
+        while True:
+            await checked(read_guard)
+            try:
+                async with session.get(
+                    task_url,
+                    headers=poll_headers,
+                    allow_redirects=False,
+                    **self._request_options(task_url),
+                ) as response:
+                    if response.status >= 300:
+                        failure = await self._failure(response, secrets)
+                        raise NativeImageError(
+                            "backend_result_unconfirmed",
+                            unconfirmed=True,
+                            diagnostics=getattr(failure, "diagnostics", ()),
+                        )
+                    task_raw = await self._read(response)
+            except NativeImageError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                raise NativeImageError(
+                    "backend_result_unconfirmed",
+                    unconfirmed=True,
+                    diagnostics=(_diagnostic(config, 0, "poll_transport_error", type(exc).__name__),),
+                ) from exc
+            try:
+                task_payload = json.loads(task_raw)
+            except (ValueError, UnicodeError) as exc:
+                raise NativeImageError("backend_result_unconfirmed", unconfirmed=True) from exc
+            if not isinstance(task_payload, dict):
+                raise NativeImageError("backend_result_unconfirmed", unconfirmed=True)
+            task_status = str(task_payload.get("task_status") or task_payload.get("status") or "").strip().upper()
+            if task_status in MODELSCOPE_SUCCESS_STATUSES:
+                entries = modelscope_image_entries(task_payload)
+                if not entries:
+                    raise NativeImageError("backend_result_unconfirmed", unconfirmed=True)
+                return entries, {"task_id": task_id, "task_status": task_status}
+            if task_status in MODELSCOPE_FAILURE_STATUSES:
+                detail = _error_detail(task_raw, secrets)
+                raise NativeImageError(
+                    "backend_result_failed",
+                    unconfirmed=False,
+                    diagnostics=(_diagnostic(config, 200, "task_failed", detail, scope=SCOPE_ENDPOINT),),
+                )
+            if task_status not in MODELSCOPE_PENDING_STATUSES:
+                raise NativeImageError(
+                    "backend_result_unconfirmed",
+                    unconfirmed=True,
+                    diagnostics=(_diagnostic(config, 200, "task_status_unknown", _flatten(task_status)[:64]),),
+                )
+            if time.monotonic() >= deadline:
+                raise NativeImageError(
+                    "backend_result_unconfirmed",
+                    unconfirmed=True,
+                    diagnostics=(_diagnostic(config, 0, "task_timeout", f"task_id={task_id}"),),
+                )
+            await asyncio.sleep(poll_interval)
 
     async def _failure(self, response, secrets):
         """Classify one response into a definitive refusal or an unconfirmed one."""
