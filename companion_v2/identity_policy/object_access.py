@@ -14,6 +14,7 @@ from types import MappingProxyType
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ReferenceValidationError, ScopeKind, ScopeRef, SubjectRef, normalize_utc
 from companion_v2.storage.codec import decode_timestamp, scope_values
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.storage.runtime import StorageRuntime
 
 from .models import AuthorizationTier, ResolvedIdentity, _opaque
@@ -124,6 +125,10 @@ class ObjectAccessDecision:
     identity_policy_revision: int
 
 
+_OBJECT_META_TABLES = frozenset({"object_policy_metadata"})
+_SUBJECT_TIER_TABLES = frozenset({"subject_access_tiers"})
+
+
 class ObjectAccessPolicy:
     """Authorization is always recomputed from the current persistent records."""
 
@@ -132,12 +137,30 @@ class ObjectAccessPolicy:
         self.identity = PersistentIdentityDirectory(runtime)
         self.registry = registry or ActionRegistry()
 
-    @property
-    def revision(self) -> int:
+    def _load_revision(self) -> int:
         row = self.runtime.read_one("SELECT revision FROM object_policy_metadata WHERE singleton = 1", ())
         if row is None:
             raise ReferenceValidationError("object policy metadata is missing")
         return row["revision"]
+
+    @property
+    def revision(self) -> int:
+        return cached_read(self.runtime, ("object_policy.revision",), _OBJECT_META_TABLES, self._load_revision)
+
+    def _subject_tier(self, subject: SubjectRef) -> AuthorizationTier:
+        def _load() -> AuthorizationTier:
+            row = self.runtime.read_one(
+                "SELECT tier FROM subject_access_tiers WHERE subject_kind = ? AND subject_id = ?",
+                (subject.kind.value, subject.subject_id),
+            )
+            return AuthorizationTier(row["tier"]) if row else AuthorizationTier.STANDARD
+
+        return cached_read(
+            self.runtime,
+            ("object_policy.tier", subject.kind.value, subject.subject_id),
+            _SUBJECT_TIER_TABLES,
+            _load,
+        )
 
     def _installation(self, installation_id: str) -> None:
         if installation_id != self.runtime.installation_id:
@@ -266,13 +289,9 @@ class ObjectAccessPolicy:
             definition = self.registry.get(action)
             if definition is None:
                 return Outcome.failed("unknown_access_action", "action has no explicit authorization contract")
-            row = self.runtime.read_one(
-                "SELECT tier FROM subject_access_tiers WHERE subject_kind = ? AND subject_id = ?",
-                (actor.subject.kind.value, actor.subject.subject_id),
-            )
-            tier = AuthorizationTier(row["tier"]) if row else AuthorizationTier.STANDARD
-            from companion_v2.relationships.account_link_identity import effective
-            shared_identity = effective(self.runtime, actor.subject, scope, observed_at)
+            tier = self._subject_tier(actor.subject)
+            from companion_v2.relationships.account_link_identity import _effective_readonly
+            shared_identity = _effective_readonly(self.runtime, actor.subject, scope, observed_at)
             shared_permission = None
             if shared_identity is not None:
                 tier = AuthorizationTier(shared_identity["tier"])

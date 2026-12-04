@@ -9,17 +9,20 @@ from companion_v2.role_work.codec import activity_from_json
 from companion_v2.role_work.models import RoleActivityState as State
 from companion_v2.role_work.models import RoleSleepReceipt
 from companion_v2.role_work.state.ownership import role_owner
+from companion_v2.storage.read_cache import cached_read
 
 from .physiology import (actual_sleep_seconds, oversleep_extension, sleep_profile,
                          sleep_quality_range)
+
+
+_ROLE_ACTIVITY_TABLES = frozenset({"role_activities"})
 
 
 class RoleBodyClock:
     def __init__(self, tasks, life):
         self.tasks, self.life, self.runtime = tasks, life, tasks.runtime
 
-    def _records(self, context, *, states=None, kind=None, request_id=None, limit=200):
-        owner_key = digest(role_owner(context))
+    def _load_records(self, owner_key, *, states=None, kind=None, request_id=None, limit=200):
         state_clause = "" if not states else " AND state IN (" + ",".join("?" for _ in states) + ")"
         kind_clause = "" if kind is None else " AND json_extract(record_json, '$.work.kind') = ?"
         request_clause = "" if request_id is None else " AND json_extract(record_json, '$.work.request_id') = ?"
@@ -37,6 +40,17 @@ class RoleBodyClock:
             if activity.work:
                 records.append(activity)
         return tuple(records)
+
+    def _records(self, context, *, states=None, kind=None, request_id=None, limit=200):
+        owner_key = digest(role_owner(context))
+        state_key = tuple(state.value for state in states) if states else None
+        cache_key = ("body_clock.records", owner_key, state_key, kind, request_id, limit)
+        return cached_read(
+            self.runtime,
+            cache_key,
+            _ROLE_ACTIVITY_TABLES,
+            lambda: self._load_records(owner_key, states=states, kind=kind, request_id=request_id, limit=limit),
+        )
 
     def active(self, context, kind):
         return self._records(context, states=(State.ACTIVE,), kind=kind)

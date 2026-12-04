@@ -18,6 +18,7 @@ import json
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import digest, stamp
+from companion_v2.storage.read_cache import cached_read
 
 from .configuration import CURVE_CEILING, CURVE_FLOOR, INTENSITY_PRESETS, hour_activity_curve, intensity_preset
 
@@ -138,14 +139,54 @@ class ContactRhythm:
         if not after_reply:
             return first
         params = (context.key, stamp(first - after_reply), stamp(at))
-        legacy = self.runtime.read_one("""SELECT MAX(delivered_at) AS at FROM conversation_sent_history
-            WHERE origin_key = ? AND delivered_at > ? AND delivered_at <= ?""", params)
-        native = None
+        at_stamp = params[2]
+        lower_stamp = params[1]
+        legacy_max = cached_read(
+            self.runtime,
+            ("rhythm.legacy_max_delivered", context.key),
+            frozenset({"conversation_sent_history"}),
+            lambda: (
+                row["at"]
+                if (row := self.runtime.read_one(
+                    "SELECT MAX(delivered_at) AS at FROM conversation_sent_history WHERE origin_key = ?",
+                    (context.key,),
+                ))
+                else None
+            ),
+        )
+        if legacy_max is None or legacy_max <= lower_stamp:
+            legacy_at = None
+        elif legacy_max <= at_stamp:
+            legacy_at = legacy_max
+        else:
+            row = self.runtime.read_one("""SELECT MAX(delivered_at) AS at FROM conversation_sent_history
+                WHERE origin_key = ? AND delivered_at > ? AND delivered_at <= ?""", params)
+            legacy_at = row["at"] if row else None
+        native_at = None
         if turns_available(self.runtime):
-            native = self.runtime.read_one("""SELECT MAX(last_sent_at) AS at FROM conversation_native_turns
-                WHERE context_key = ? AND last_sent_at > ? AND last_sent_at <= ?""", params)
-        latest = max((datetime.fromisoformat(row["at"]) for row in (legacy, native)
-                      if row and row["at"]), default=first - after_reply)
+            native_max = cached_read(
+                self.runtime,
+                ("rhythm.native_max_sent", context.key),
+                frozenset({"conversation_native_turns"}),
+                lambda: (
+                    row["at"]
+                    if (row := self.runtime.read_one(
+                        "SELECT MAX(last_sent_at) AS at FROM conversation_native_turns WHERE context_key = ?",
+                        (context.key,),
+                    ))
+                    else None
+                ),
+            )
+            if native_max is None or native_max <= lower_stamp:
+                native_at = None
+            elif native_max <= at_stamp:
+                native_at = native_max
+            else:
+                row = self.runtime.read_one("""SELECT MAX(last_sent_at) AS at FROM conversation_native_turns
+                    WHERE context_key = ? AND last_sent_at > ? AND last_sent_at <= ?""", params)
+                native_at = row["at"] if row else None
+        latest = max((datetime.fromisoformat(value) for value in (legacy_at, native_at)
+                      if value), default=first - after_reply)
         if live_sent_at is not None:
             latest = max(latest, live_sent_at)
         return latest + after_reply
