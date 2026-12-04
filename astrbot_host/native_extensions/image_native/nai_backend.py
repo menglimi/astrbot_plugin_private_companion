@@ -65,8 +65,11 @@ class NAIImageBackend:
             call_mode = str(status.get("call_mode", "direct"))
             declared = capability.get("operations", status.get("operations"))
             if isinstance(declared, (list, tuple)):
-                operations = [operation for operation in ("generate", "edit")
-                              if available and operation in declared]
+                declared_set = set(declared)
+                operations = [operation for operation in ("generate", "edit", "mask_edit")
+                              if available and operation in declared_set]
+                if available and "mask_edit" not in operations and "infill" in declared_set:
+                    operations.append("mask_edit")
             else:
                 # Older NAI APIs do not declare operations. Both transports can
                 # carry references; model-specific validation remains in NAI.

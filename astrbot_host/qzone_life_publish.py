@@ -153,13 +153,15 @@ class QzoneLifePublisher:
             settings = application.qzone_settings.read(context, at)
         except Exception:  # noqa: BLE001 - an unreadable Zone config is a no-op, not a crash
             return {"reason": "qzone_settings_unavailable"}
+        role_timezone = await asyncio.to_thread(self._role_timezone, session, application, service, context)
         state = service.state(context)
-        decision = life_publish.decide(settings, state, now=at)
+        decision = life_publish.decide(settings, state, now=at, timezone_name=role_timezone)
         if not decision.due:
             return {"reason": decision.reason}
         if authorization_reason:
             return {"reason": authorization_reason}
-        if pause := await asyncio.to_thread(service.automatic_life_pause_reason, context, settings, at):
+        if pause := await asyncio.to_thread(
+                service.automatic_life_pause_reason, context, settings, at, timezone_name=role_timezone):
             return {"reason": pause}
         if blocked := life_publish.publish_preflight_reason(state, settings, at=at, day=decision.day):
             return {"reason": blocked}
@@ -176,12 +178,13 @@ class QzoneLifePublisher:
             plan = await self._draft_plan(
                 session, application, context, settings, at,
                 recent_publish_texts=state.recent_publish_texts,
+                timezone_name=role_timezone,
             )
         except Exception as error:  # noqa: BLE001 - no draft means no public post
             logger.warning("[CompanionV2] 生活说说草稿生成失败 error_type=%s", type(error).__name__)
             self._schedule_retry(service, context, attempt, at, settings)
             return {"reason": "draft_failed"}
-        if not plan or not plan.text:
+        if not plan or (not plan.text and plan.image_source == "none"):
             self._schedule_retry(service, context, attempt, at, settings)
             return {"reason": "draft_unavailable"}
         # Re-verify the exact drafted context is still active and authorized
@@ -195,19 +198,27 @@ class QzoneLifePublisher:
         if authorization_reason:
             return {"reason": authorization_reason}
         image_at = self.controller.now()
+        tz_now = await asyncio.to_thread(self._role_timezone, session, application, service, context)
         try:
             current_settings = application.qzone_settings.read(context, image_at)
-            pause = await asyncio.to_thread(service.automatic_life_pause_reason, context, current_settings, image_at)
+            pause = await asyncio.to_thread(
+                service.automatic_life_pause_reason, context, current_settings, image_at, timezone_name=tz_now)
         except (TaskError, ValueError):
             return {"reason": "qzone_settings_unavailable"}
         if pause:
             return {"reason": pause}
         current_state = await asyncio.to_thread(service.state, context)
         if blocked := life_publish.publish_preflight_reason(
-                current_state, current_settings, at=image_at, day=local_day(image_at)):
+                current_state, current_settings, at=image_at, day=local_day(image_at, timezone_name=tz_now)):
             return {"reason": blocked}
         op_key = life_publish.operation_key(owner, decision.day, at)
         images, source_refs = await self._prepare_images(application, context, plan, at=at, operation_key=op_key)
+        publish_text = plan.text
+        if not publish_text and not images:
+            publish_text = plan.fallback_text
+            if not publish_text:
+                self._schedule_retry(service, context, attempt, at, settings)
+                return {"reason": "draft_unavailable"}
         if self._closed or getattr(application, "state", "") != "running":
             return {"reason": "host_not_running"}
         if not self._is_context_active(context, self._target_contexts(session, at)):
@@ -217,9 +228,10 @@ class QzoneLifePublisher:
             return {"reason": authorization_reason}
         try:
             result = await service.publish(
-                context, text=plan.text, topic=life_publish.TOPIC.value,
+                context, text=publish_text, topic=life_publish.TOPIC.value,
                 scene=life_publish.SCENE.value, confidence=life_publish.TOPIC_CONFIDENCE, topic_confirmed=True,
-                source_refs=source_refs, images=images, operation_key=op_key, automatic_life=True)
+                source_refs=source_refs, images=images, operation_key=op_key,
+                automatic_life=True, timezone_name=tz_now)
         except Exception as error:  # noqa: BLE001 - publish reports its own codes; log and space the retry
             code = getattr(error, "code", "qzone_publish_failed")
             reason_text = str(error) if isinstance(error, TaskError) and code == "qzone_action_blocked" else ""
@@ -379,6 +391,42 @@ class QzoneLifePublisher:
         actions[life_publish.RETRY_KEY] = stamp(at + timedelta(minutes=minutes))
         service.store.write(owner_key(context), replace(current, last_action_at=actions), at=at)
 
+    @staticmethod
+    def _role_timezone(session, application, service, context):
+        """Read role IANA timezone via QzoneService or life/rest_gate, defaulting cleanly."""
+        role_tz = getattr(service, "role_timezone", None)
+        if callable(role_tz):
+            try:
+                tz_name = str(role_tz(context) or "").strip()
+                if tz_name:
+                    return tz_name
+            except Exception:  # noqa: BLE001
+                pass
+        runtime = getattr(session, "runtime", None) or getattr(application, "runtime", None)
+        if runtime is None:
+            return "Asia/Shanghai"
+        try:
+            from companion_v2.role_work.life import rest_gate
+
+            life_settings = rest_gate.read_settings(runtime, context)
+            if isinstance(life_settings, dict):
+                tz_name = str(life_settings.get("timezone") or life_settings.get("sleep_timezone") or "").strip()
+            else:
+                tz_name = str(
+                    getattr(life_settings, "sleep_timezone", "")
+                    or getattr(life_settings, "timezone", "")
+                    or ""
+                ).strip()
+            return tz_name or rest_gate.DEFAULT_TIMEZONE
+        except Exception:  # noqa: BLE001 - unreadable rest settings degrade gracefully to default tz
+            return "Asia/Shanghai"
+
+    def _slot_draw(self):
+        try:
+            return float(self.draw())
+        except Exception:
+            return 0.5
+
     # ---- drafting & images ---------------------------------------------
 
     async def _draft(self, session, context, settings, at, *, recent_publish_texts=()):
@@ -388,7 +436,8 @@ class QzoneLifePublisher:
         )
         return plan.text
 
-    async def _draft_plan(self, session, application, context, settings, at, *, recent_publish_texts=()):
+    async def _draft_plan(self, session, application, context, settings, at, *,
+                          recent_publish_texts=(), timezone_name=None):
         from companion_v2.role_work.journal.models import JournalKind
 
         controller = self.controller
@@ -403,6 +452,14 @@ class QzoneLifePublisher:
         album_candidates = self._album_candidates(session, context, at)
         life_images = getattr(application, "qzone_life_images", None)
         can_generate = bool(life_images is not None and life_images.available(context, at))
+        can_attach_image = bool(can_generate or album_candidates)
+        allow_photo_only = bool(settings.get("life_publish_allow_photo_only", False))
+        style_preset = settings.get("life_publish_style_preset", "natural_feed")
+        slot = life_publish.choose_length_slot(
+            settings,
+            self._slot_draw(),
+            can_attach_image=can_attach_image,
+        )
         request = life_publish.build_request(
             profile, diaries, now=at,
             style=settings.get("life_publish_style_prompt", ""),
@@ -411,8 +468,12 @@ class QzoneLifePublisher:
             schedules=schedules,
             album_candidates=album_candidates,
             can_generate_image=can_generate,
+            style_preset=style_preset,
+            slot=slot,
+            allow_photo_only=allow_photo_only,
+            timezone_name=timezone_name,
         )
-        max_tokens = 700 if (can_generate or album_candidates) else 400
+        max_tokens = slot.max_tokens_json if can_attach_image else slot.max_tokens_plain
         response = await asyncio.wait_for(
             provider.text_chat(prompt=request["prompt"], system_prompt=request["system"],
                                contexts=[], max_tokens=max_tokens),
@@ -421,6 +482,7 @@ class QzoneLifePublisher:
             getattr(response, "completion_text", response),
             allowed_album_ids=[item["image_id"] for item in album_candidates],
             allow_generate=can_generate,
+            allow_photo_only=allow_photo_only,
         )
 
     @staticmethod

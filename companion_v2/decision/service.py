@@ -33,6 +33,8 @@ _SAFE_FAILURE_REASONS = {
     "laya_response_invalid": "Laya 返回格式无效。",
     "laya_response_too_large": "Laya 响应超过允许大小。",
     "laya_contract_invalid": "Laya 返回了插件合同之外的分类。",
+    "laya_astrbot_provider_unavailable": "未检测到可用的 AstrBot 判断提供商，请先在 AstrBot「模型提供商 -> 判断」中新增并启用。",
+    "laya_astrbot_provider_error": "AstrBot 判断提供商调用失败。",
 }
 
 
@@ -239,13 +241,14 @@ def _apply_followup_confidence_gate(decision: LayaDecision, facts: dict, thresho
 
 
 def _ledger_mode(mode):
-    """The decision ledger predates Workers AI; that backend shares the remote row.
+    """Map newer logical backends onto an allowed CHECK value without rebuilding the table.
 
     ``laya_decision_events.mode`` carries a CHECK constraint for the three
-    original backends, so a call from the Workers AI transport would otherwise
-    lose its whole ledger row instead of being recorded.
+    original backends (``local`` | ``remote`` | ``jev``), so ``workers_ai`` and
+    ``astrbot`` share the ``remote`` column while recording ``logical_mode``
+    inside ``processing_json``.
     """
-    return "remote" if mode == "workers_ai" else mode
+    return "remote" if mode in {"workers_ai", "astrbot"} else mode
 
 
 _LEDGER_ALLOWED_SOURCES = frozenset({"conversation", "dashboard_preview", "probe", "role_intervention"})
@@ -363,7 +366,7 @@ def _public_scope_info(scope_meta: dict | None, *, request_doc=None, source=None
 
 class LayaDecisionService:
     def __init__(self, store: LayaSettingsStore, *, runtime=None, origin_key=None,
-                 scope=None, client_factory=None):
+                 scope=None, client_factory=None, astrbot_context=None):
         self.store = store
         self.runtime = runtime
         self.origin_key = str(origin_key) if origin_key else None
@@ -372,6 +375,7 @@ class LayaDecisionService:
         self.event_ref = None
         self.source = "conversation"
         self.client_factory = client_factory
+        self.astrbot_context = astrbot_context
         self._last_recorded_event_id = None
 
     def set_trace(self, event_ref=None, source="conversation"):
@@ -405,27 +409,38 @@ class LayaDecisionService:
         runtime_status = getattr(self.client_factory, "runtime_status", None)
         if status["mode"] == "local" and callable(runtime_status):
             status.update(runtime_status(local_model_path=status["local_model_path"]))
+        catalog_fn = getattr(self.client_factory, "astrbot_decision_catalog", None)
+        if callable(catalog_fn) and self.astrbot_context is not None:
+            status["astrbot_decision"] = catalog_fn(self.astrbot_context)
         return status
 
     def save(self, revision, changes) -> dict:
         return self.store.update(revision, changes)
 
     def _client(self, values: dict) -> LayaDecisionClient:
-        if values["mode"] != "local" and not values["endpoint"].strip():
+        if values["mode"] not in {"local", "astrbot"} and not values["endpoint"].strip():
             raise LayaClientError("laya_endpoint_missing",
                                   "远程、Jev 或 Workers AI 模式需要填写判断服务地址")
         if self.client_factory is None:
             raise LayaClientError("laya_client_unavailable", "Laya 执行适配器暂不可用，本轮继续普通回复流程")
-        return self.client_factory(mode=values["mode"], endpoint=values["endpoint"],
-                                   local_model_path=values["local_model_path"],
-                                   api_key=values["api_key"], proxy=values.get("proxy", ""),
-                                   timeout_seconds=values["timeout_seconds"],
-                                   request_format=values.get("request_format", "native"),
-                                   # An empty operator field must fall back to the backend's
-                                   # own pinned model, which the client resolves from
-                                   # MODE_MODELS; naming one here would override Jev and
-                                   # Workers AI with the local checkpoint's name.
-                                   model=values.get("remote_model", "").strip())
+        kwargs = {
+            "mode": values["mode"],
+            "endpoint": values["endpoint"],
+            "local_model_path": values["local_model_path"],
+            "api_key": values["api_key"],
+            "proxy": values.get("proxy", ""),
+            "timeout_seconds": values["timeout_seconds"],
+            "request_format": values.get("request_format", "native"),
+            # An empty operator field must fall back to the backend's
+            # own pinned model, which the client resolves from
+            # MODE_MODELS; naming one here would override Jev and
+            # Workers AI with the local checkpoint's name.
+            "model": values.get("remote_model", "").strip(),
+        }
+        if getattr(self.client_factory, "supports_astrbot_context", False) or values["mode"] == "astrbot":
+            kwargs["astrbot_context"] = self.astrbot_context
+            kwargs["astrbot_provider_id"] = str(values.get("astrbot_provider_id") or "").strip()
+        return self.client_factory(**kwargs)
 
     async def test(self) -> dict:
         values = self.store.raw()
@@ -664,6 +679,11 @@ class LayaDecisionService:
                     and isinstance(processing_doc.get("logical_source"), str)
                     and processing_doc["logical_source"].strip()):
                 item["source"] = processing_doc["logical_source"].strip()
+            if (isinstance(processing_doc, dict)
+                    and processing_doc.get("logical_mode") == "astrbot"):
+                item["mode"] = "astrbot"
+                if isinstance(processing_doc.get("astrbot_provider_id"), str):
+                    item["astrbot_provider_id"] = processing_doc["astrbot_provider_id"]
             obs_scope = (by_batch.get(item.get("batch_id"))
                          or by_origin.get(origin_key)
                          or (self._scope_meta if origin_key == self.origin_key else None))
@@ -830,6 +850,9 @@ class LayaDecisionService:
             trace = trace if isinstance(trace, dict) else {}
             processing = dict(trace.get("processing") or {})
             processing.update({"status": status, "reason_code": reason_code})
+            if values["mode"] == "astrbot":
+                processing["logical_mode"] = "astrbot"
+                processing["astrbot_provider_id"] = str(values.get("astrbot_provider_id") or "")[:128]
             if self.source and self.source not in _LEDGER_ALLOWED_SOURCES:
                 processing["logical_source"] = str(self.source)[:64]
             if self._scope_meta and "scope" not in processing:

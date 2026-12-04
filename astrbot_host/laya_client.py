@@ -60,6 +60,15 @@ CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 WORKERS_AI_PATH = "/ai/run"
 
 
+from .astrbot_decision_compat import (
+    ask_system_one_tolerant,
+    clear_system_one_compat_cache,
+    is_float32_softmax_validation_error,
+    is_system_one_compat_cached,
+    is_system_one_decision_provider,
+    mark_system_one_compat_cached,
+    resolve_astrbot_decision_provider,
+)
 from companion_v2.decision.client import LayaClientError
 
 
@@ -385,6 +394,7 @@ async def cancel_laya_warmup():
 async def shutdown_laya_resources():
     """Cancel warmup, release cached local routers/VRAM, and shut down the executor."""
     global _LOCAL_INFERENCE_EXECUTOR
+    clear_system_one_compat_cache()
     await cancel_laya_warmup()
     with _LOCAL_ROUTER_LOCK:
         routers = list(_LOCAL_ROUTERS.values())
@@ -586,12 +596,123 @@ class _WorkersAITransport:
         return _answers_document(envelope.get("result"))
 
 
+def _safe_api_origin(raw_url: object) -> str:
+    """Format only ``scheme://host[:port]`` (never leaks paths, query, userinfo, or keys)."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return ""
+    try:
+        parsed = urlsplit(raw_url.strip())
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme not in {"http", "https"} or not host:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port is None or (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _decision_provider_meta(inst: object) -> tuple[str, str, str]:
+    """Extract secret-free ``(id, model, api_origin)`` from an AstrBot DecisionProvider."""
+    meta = None
+    meta_fn = getattr(inst, "meta", None)
+    if callable(meta_fn):
+        try:
+            meta = meta_fn()
+        except Exception:
+            meta = None
+    cfg = getattr(inst, "provider_config", None)
+    cfg_dict = cfg if isinstance(cfg, dict) else {}
+    provider_id = str(
+        getattr(meta, "id", "") or getattr(inst, "id", "") or cfg_dict.get("id") or ""
+    ).strip()
+    model = str(
+        getattr(meta, "model", "")
+        or getattr(inst, "model_name", "")
+        or getattr(inst, "model", "")
+        or cfg_dict.get("model")
+        or ""
+    ).strip()
+    raw_base = (
+        cfg_dict.get("api_base")
+        or getattr(inst, "api_base", "")
+        or getattr(inst, "endpoint", "")
+    )
+    return provider_id[:128], model[:256], _safe_api_origin(raw_base)
+
+
+def astrbot_decision_catalog(context: object) -> dict:
+    """Inspect AstrBot 4.29.4+ native Decision Providers safely with zero secret leakage."""
+    empty = {"supported": False, "default_provider_id": "", "providers": []}
+    if context is None:
+        return empty
+    decision_service = getattr(context, "decision", None)
+    if decision_service is None or not callable(getattr(decision_service, "ask", None)):
+        return empty
+    provider_manager = getattr(context, "provider_manager", None)
+    if provider_manager is None or not hasattr(provider_manager, "decision_provider_insts"):
+        return empty
+    try:
+        insts = list(getattr(provider_manager, "decision_provider_insts", None) or ())
+    except Exception:
+        insts = []
+    default_inst = getattr(provider_manager, "curr_decision_provider_inst", None)
+    default_id = _decision_provider_meta(default_inst)[0] if default_inst is not None else ""
+    if not default_id:
+        raw_default_id = getattr(provider_manager, "curr_decision_provider_id", "")
+        if isinstance(raw_default_id, str):
+            default_id = raw_default_id.strip()[:128]
+    providers = []
+    seen = set()
+    for inst in insts:
+        pid, model, api_origin = _decision_provider_meta(inst)
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        providers.append({
+            "id": pid,
+            "model": model,
+            "api_origin": api_origin,
+            "is_default": False,
+        })
+    if not default_id and providers:
+        default_id = providers[0]["id"]
+    for item in providers:
+        item["is_default"] = bool(default_id and item["id"] == default_id)
+    return {
+        "supported": True,
+        "default_provider_id": default_id,
+        "providers": providers,
+    }
+
+
+def _redact_astrbot_error(error: BaseException) -> str:
+    text = str(error or "").replace("\r", " ").replace("\n", " ")
+    text = " ".join(text.split())
+    if not text:
+        return type(error).__name__
+    import re
+    text = re.sub(r"https?://\S+", "[URL]", text, flags=re.I)
+    text = re.sub(r"(?i)\bBearer\s+\S+", "Bearer <hidden>", text)
+    text = re.sub(r"(?i)\b(api[_-]?key|token|secret|password|authorization)\b\s*([:=])\s*\S+", r"\1\2<hidden>", text)
+    text = re.sub(r"(?<![A-Za-z0-9])(?:sk|pk|rk|ak)[_-][A-Za-z0-9._-]{6,}", "<hidden>", text)
+    return text[:400]
+
+
 class LayaDecisionClient:
     runtime_status = staticmethod(local_runtime_status)
+    astrbot_decision_catalog = staticmethod(astrbot_decision_catalog)
+    supports_astrbot_context = True
 
     def __init__(self, *, mode: str = "local", endpoint: str = "", api_key: str = "",
                  proxy: str = "", timeout_seconds: int = 20, local_model_path: str = "",
-                 request_format: str = "native", model: str = ""):
+                 request_format: str = "native", model: str = "",
+                 astrbot_context=None, astrbot_provider_id: str = ""):
         # Same enumeration as the settings store: MODE_MODELS is the single
         # source of truth. Do not write a literal set of allowed modes here --
         # a subset silently refuses backends the settings layer accepts.
@@ -601,12 +722,16 @@ class LayaDecisionClient:
             raise LayaClientError("laya_request_format_invalid", "Laya 请求格式必须是 native 或 cloudflare")
         if type(model) is not str or len(model) > 256:
             raise LayaClientError("laya_model_invalid", "Laya 远程模型名无效")
+        if type(astrbot_provider_id) is not str or len(astrbot_provider_id) > 256:
+            raise LayaClientError("laya_model_invalid", "AstrBot 判断提供商标识无效")
         self.mode = mode
         self.request_format = request_format
         self.local_model_path = local_model_path
         # Every backend keeps its own pinned default; an empty field means
         # "use it", never "use the local checkpoint's name".
         self.model = str(model or "").strip() or MODE_MODELS[mode]
+        self.astrbot_context = astrbot_context
+        self.astrbot_provider_id = astrbot_provider_id.strip()
         self.endpoint, self.transport = "", None
         if mode == "remote":
             self.endpoint, self.transport = _endpoint(endpoint), _SystemOneTransport(self.model)
@@ -620,6 +745,135 @@ class LayaDecisionClient:
         self.proxy = proxy.strip()
         self.timeout_seconds = timeout_seconds
         self.last_trace = {}
+
+    async def _astrbot_ask(self, model_state: str, questions: dict, *,
+                           timeout_seconds: float | None = None) -> dict:
+        decision_svc = getattr(self.astrbot_context, "decision", None)
+        ask = getattr(decision_svc, "ask", None)
+        if not callable(ask):
+            raise LayaClientError(
+                "laya_astrbot_provider_unavailable",
+                "当前 AstrBot 未启用原生判断服务（需 AstrBot 4.29.4+），请先检查版本或切换其他模式",
+            )
+        try:
+            from astrbot.core.provider.entities import DecisionChoiceQuestion, DecisionError
+        except Exception as error:
+            raise LayaClientError(
+                "laya_astrbot_provider_unavailable",
+                "当前 AstrBot 缺少 DecisionChoiceQuestion 接口（需 AstrBot 4.29.4+）",
+            ) from error
+        typed_questions = {}
+        for head, spec in questions.items():
+            if not isinstance(spec, dict) or spec.get("type") != "choice":
+                raise LayaClientError("laya_contract_invalid", f"不支持的判断问题类型：{head}")
+            criteria = spec.get("criteria")
+            if not isinstance(criteria, dict) or len(criteria) < 2:
+                raise LayaClientError("laya_contract_invalid", f"判断问题选项无效：{head}")
+            typed_questions[str(head)] = DecisionChoiceQuestion(
+                instructions=str(spec.get("instructions") or ""),
+                criteria={str(k): str(v) for k, v in criteria.items()},
+            )
+        effective_timeout = (float(timeout_seconds)
+                             if timeout_seconds is not None and timeout_seconds > 0
+                             else float(self.timeout_seconds))
+        target_pid = self.astrbot_provider_id or None
+        resolved_provider = resolve_astrbot_decision_provider(self.astrbot_context, target_pid)
+        if (
+            resolved_provider is not None
+            and is_system_one_compat_cached(
+                resolved_provider,
+                target_pid or "",
+                decision_service=decision_svc,
+            )
+        ):
+            if isinstance(self.last_trace.get("request"), dict):
+                self.last_trace["request"]["compat_fallback"] = "system_one_float32_softmax_cached"
+            return await ask_system_one_tolerant(
+                resolved_provider,
+                questions,
+                model_state,
+                timeout_seconds=effective_timeout,
+            )
+        try:
+            raw_answers = await asyncio.wait_for(
+                ask(typed_questions, model_state, provider_id=target_pid),
+                timeout=effective_timeout,
+            )
+        except asyncio.TimeoutError as error:
+            raise LayaClientError(
+                "laya_inference_timeout",
+                "AstrBot 判断提供商调用超时，本轮继续普通回复流程",
+            ) from error
+        except (DecisionError, ValueError) as error:
+            if (
+                resolved_provider is not None
+                and is_system_one_decision_provider(resolved_provider)
+                and is_float32_softmax_validation_error(error, resolved_provider)
+            ):
+                logger.info(
+                    "[CompanionV2] 检测到 AstrBot System-One 判断提供商因 float32 softmax 精度误差拒绝响应，"
+                    "已启用插件侧兼容容差通道（不修改 AstrBot 内核） provider=%s",
+                    target_pid or "default",
+                )
+                compat_result = await ask_system_one_tolerant(
+                    resolved_provider,
+                    questions,
+                    model_state,
+                    timeout_seconds=effective_timeout,
+                )
+                mark_system_one_compat_cached(
+                    resolved_provider,
+                    target_pid or "",
+                    decision_service=decision_svc,
+                )
+                if isinstance(self.last_trace.get("request"), dict):
+                    self.last_trace["request"]["compat_fallback"] = "system_one_float32_softmax"
+                return compat_result
+            if isinstance(error, ValueError):
+                raise LayaClientError(
+                    "laya_astrbot_provider_error",
+                    f"AstrBot 判断提供商调用失败：{_redact_astrbot_error(error)}",
+                ) from error
+            detail = _redact_astrbot_error(error)
+            lowered = detail.lower()
+            if "not configured" in lowered or "unavailable" in lowered or "not found" in lowered:
+                raise LayaClientError(
+                    "laya_astrbot_provider_unavailable",
+                    f"未找到已启用的 AstrBot 判断提供商（{self.astrbot_provider_id or '默认'}），"
+                    "请前往 AstrBot「模型提供商 -> 判断」新增并启用。",
+                ) from error
+            hint = "（上游服务可能未返回 AstrBot 校验所需的 confidence 字段）" if "confidence" in lowered else ""
+            raise LayaClientError(
+                "laya_astrbot_provider_error",
+                f"AstrBot 判断提供商返回异常：{detail}{hint}",
+            ) from error
+        except Exception as error:
+            raise LayaClientError(
+                "laya_astrbot_provider_error",
+                f"AstrBot 判断提供商调用失败：{_redact_astrbot_error(error)}",
+            ) from error
+        if not isinstance(raw_answers, dict) and not hasattr(raw_answers, "items"):
+            raise LayaClientError("laya_response_invalid", "AstrBot 判断提供商返回结果不是映射对象")
+        answers = {}
+        for head, ans in raw_answers.items():
+            if isinstance(ans, dict):
+                choice = ans.get("choice")
+                probs = ans.get("probabilities") if isinstance(ans.get("probabilities"), dict) else {}
+                prob = ans.get("probability")
+                conf = ans.get("answer_confidence")
+                if conf is None:
+                    conf = prob if prob is not None else ans.get("confidence")
+            else:
+                choice = getattr(ans, "choice", None)
+                raw_probs = getattr(ans, "probabilities", None)
+                probs = dict(raw_probs) if hasattr(raw_probs, "items") else {}
+                prob = getattr(ans, "probability", None)
+                conf = prob if prob is not None else getattr(ans, "confidence", None)
+            entry = {"type": "choice", "choice": choice, "probabilities": probs}
+            if conf is not None:
+                entry["answer_confidence"] = conf
+            answers[str(head)] = entry
+        return {"answers": answers}
 
     async def decide(self, facts: dict, *, enabled_fields=None) -> LayaDecision:
         self.last_trace = {}
@@ -659,6 +913,15 @@ class LayaDecisionClient:
                 "format": "python_object",
                 "body": _diagnostic_response_text(raw_result),
                 "value": raw_result if type(raw_result) is dict else None,
+            }
+        elif self.mode == "astrbot":
+            self.last_trace["request"]["sent"] = True
+            self.last_trace["request"]["astrbot_provider_id"] = self.astrbot_provider_id or None
+            raw_result = await self._astrbot_ask(model_state, questions)
+            self.last_trace["response"] = {
+                "format": "astrbot_decision",
+                "body": _diagnostic_response_text(raw_result),
+                "value": raw_result,
             }
         else:
             self.last_trace["request"]["sent"] = True
@@ -727,6 +990,15 @@ class LayaDecisionClient:
             self.last_trace["response"] = {"format": "python_object",
                 "body": _diagnostic_response_text(raw_result),
                 "value": raw_result if type(raw_result) is dict else None}
+        elif self.mode == "astrbot":
+            self.last_trace["request"]["sent"] = True
+            self.last_trace["request"]["astrbot_provider_id"] = self.astrbot_provider_id or None
+            raw_result = await self._astrbot_ask(model_state, questions)
+            self.last_trace["response"] = {
+                "format": "astrbot_decision",
+                "body": _diagnostic_response_text(raw_result),
+                "value": raw_result,
+            }
         else:
             self.last_trace["request"]["sent"] = True
             raw_body = await self._post(model_state, questions)
@@ -784,6 +1056,15 @@ class LayaDecisionClient:
             self.last_trace["response"] = {"format": "python_object",
                 "body": _diagnostic_response_text(raw_result),
                 "value": raw_result if type(raw_result) is dict else None}
+        elif self.mode == "astrbot":
+            self.last_trace["request"]["sent"] = True
+            self.last_trace["request"]["astrbot_provider_id"] = self.astrbot_provider_id or None
+            raw_result = await self._astrbot_ask(model_state, questions, timeout_seconds=effective_timeout)
+            self.last_trace["response"] = {
+                "format": "astrbot_decision",
+                "body": _diagnostic_response_text(raw_result),
+                "value": raw_result,
+            }
         else:
             self.last_trace["request"]["sent"] = True
             if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
@@ -840,6 +1121,8 @@ class LayaDecisionClient:
                 raw, _ = await asyncio.wait_for(_run_local_predict(state, questions, **options), timeout=self.timeout_seconds)
             except asyncio.TimeoutError as error:
                 raise LayaClientError("laya_inference_timeout", "Laya DSH 判断超时") from error
+        elif self.mode == "astrbot":
+            raw = await self._astrbot_ask(state, questions, timeout_seconds=self.timeout_seconds)
         else:
             raw = self._parse_body(await self._post(state, questions))
         answers = raw.get("answers") if isinstance(raw, dict) else None

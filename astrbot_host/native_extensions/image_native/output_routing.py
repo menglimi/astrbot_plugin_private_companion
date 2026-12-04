@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from io import BytesIO
 import json
 import math
 import re
@@ -306,7 +307,7 @@ def operation_url(base: str, operation: str, platform: str, *, minimax_h3: bool 
         suffix = "/images/generations" if minimax_h3 else MINIMAX_IMAGE_SUFFIX
         known = (MINIMAX_IMAGE_SUFFIX, "/images/generations")
     else:
-        suffix = "/images/edits" if operation == "edit" else "/images/generations"
+        suffix = "/images/edits" if operation in {"edit", "mask_edit"} else "/images/generations"
         known = OPENAI_IMAGE_SUFFIXES
     for candidate in known:
         if path.endswith(candidate):
@@ -545,6 +546,68 @@ def _prompt_with_reference_roles(prompt, references):
     )
 
 
+def _supports_openai_mask_edit(config: dict, platform: str) -> bool:
+    """Return True when an online endpoint supports OpenAI ``/v1/images/edits`` ``mask``."""
+    if platform != "openai":
+        return False
+    max_refs = config.get("max_reference_images", MAX_REFERENCE_IMAGES)
+    if type(max_refs) is not int or max_refs <= 0:
+        return False
+    explicit = config.get("supports_mask_edit")
+    if explicit is False:
+        return False
+    if explicit is True:
+        return True
+    model = str(config.get("model", "") or "").strip()
+    if image_model_family(model) == "gpt-image":
+        return True
+    base_name = model.rsplit("/", 1)[-1].casefold()
+    return base_name.startswith(("dall-e-2", "dalle-2"))
+
+
+def _openai_mask_png_bytes(source_bytes: bytes, mask_bytes: bytes) -> tuple[bytes, bytes]:
+    """Convert V2 source + grayscale mask (255=edit, 0=keep) to OpenAI RGBA PNG (alpha=0 edit, 255 keep)."""
+    try:
+        from PIL import Image, ImageChops, ImageOps
+    except ImportError as exc:
+        raise NativeImageError("native_image_dependency_missing", unconfirmed=False) from exc
+    try:
+        source_img = Image.open(BytesIO(source_bytes))
+        source_img.load()
+        source_rgba = source_img.convert("RGBA")
+    except (OSError, ValueError) as exc:
+        raise NativeImageError("mask_source_invalid", unconfirmed=False) from exc
+    try:
+        mask_img = Image.open(BytesIO(mask_bytes))
+        mask_img.load()
+        if mask_img.mode == "RGB":
+            red, green, blue = mask_img.split()
+            if ImageChops.difference(red, green).getbbox() or ImageChops.difference(red, blue).getbbox():
+                raise ValueError("RGB mask channels must agree")
+            mask_l = red
+        elif mask_img.mode == "L":
+            mask_l = mask_img
+        else:
+            mask_l = mask_img.convert("L")
+    except (OSError, ValueError) as exc:
+        raise NativeImageError("edit_mask_invalid", unconfirmed=False) from exc
+    if source_rgba.size != mask_l.size:
+        raise NativeImageError("mask_dimension_mismatch", unconfirmed=False)
+    low, high = mask_l.getextrema()
+    if low != 0 or high == 0:
+        raise NativeImageError("edit_mask_empty", unconfirmed=False)
+    # V2 mask polarity: white (255) = edit, black (0) = preserve.
+    # OpenAI /images/edits mask PNG: transparent (alpha=0) = edit, opaque (alpha=255) = preserve.
+    alpha = ImageOps.invert(mask_l)
+    mask_rgba = Image.new("RGBA", mask_l.size, (0, 0, 0, 255))
+    mask_rgba.putalpha(alpha)
+    src_buf = BytesIO()
+    source_rgba.save(src_buf, format="PNG")
+    mask_buf = BytesIO()
+    mask_rgba.save(mask_buf, format="PNG")
+    return src_buf.getvalue(), mask_buf.getvalue()
+
+
 class OnlineImageBackend:
     def __init__(self, config, network=None):
         self.config = config
@@ -580,8 +643,11 @@ class OnlineImageBackend:
         if platform == XAI_PLATFORM:
             return (("generate", "edit") if xai_reference_limit(config) > 0 else ("generate",))
         if platform in OPENAI_COMPATIBLE_PLATFORMS:
-            return (("generate", "edit") if config.get("max_reference_images", MAX_REFERENCE_IMAGES) > 0
-                    else ("generate",))
+            if config.get("max_reference_images", MAX_REFERENCE_IMAGES) > 0:
+                if _supports_openai_mask_edit(config, platform):
+                    return ("generate", "edit", "mask_edit")
+                return ("generate", "edit")
+            return ("generate",)
         return ()
 
     async def execute(self, invocation, references, before_dispatch):
@@ -590,7 +656,9 @@ class OnlineImageBackend:
         if not base or not config.get("model"):
             raise NativeImageError("native_endpoint_unconfigured", unconfirmed=False)
         platform = effective_platform(config)
-        if invocation.operation == "mask_edit" or (platform == "minimax" and invocation.operation != "generate"):
+        if invocation.operation == "mask_edit" and not _supports_openai_mask_edit(config, platform):
+            raise NativeImageError("unsupported_image_operation", unconfirmed=False)
+        if platform == "minimax" and invocation.operation != "generate":
             raise NativeImageError("unsupported_image_operation", unconfirmed=False)
         if platform == "bailian" and invocation.operation != "generate":
             raise NativeImageError("unsupported_image_operation", unconfirmed=False)
@@ -679,7 +747,19 @@ class OnlineImageBackend:
             elif accepted["quality"]:
                 body["quality"] = accepted["quality"]
             kwargs = None
-        if invocation.operation == "edit":
+        if invocation.operation == "mask_edit":
+            sources = [ref for ref in references if getattr(ref, "role", "") == "edit_source"]
+            masks = [ref for ref in references if getattr(ref, "role", "") == "edit_mask"]
+            if len(sources) != 1 or len(masks) != 1:
+                raise NativeImageError("mask_references_unavailable", unconfirmed=False)
+            source_png, mask_rgba_png = _openai_mask_png_bytes(sources[0].data, masks[0].data)
+            form = aiohttp.FormData()
+            for key, value in body.items():
+                form.add_field(key, str(value))
+            form.add_field("image", source_png, filename="image.png", content_type="image/png")
+            form.add_field("mask", mask_rgba_png, filename="mask.png", content_type="image/png")
+            kwargs = {"data": form}
+        elif invocation.operation == "edit":
             max_reference_images = (xai_reference_limit(config) if platform == XAI_PLATFORM
                                     else config.get("max_reference_images", MAX_REFERENCE_IMAGES))
             if (type(max_reference_images) is not int or max_reference_images < 1

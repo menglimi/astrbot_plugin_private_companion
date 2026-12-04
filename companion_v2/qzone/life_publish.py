@@ -25,7 +25,19 @@ import json
 
 from companion_v2.execution.models import digest, normalize_utc
 
-from .policy import action_reason, life_publish_daily_limit_reached, life_publish_pause_reason, local_day, topic_reason
+from .configuration import (
+    LIFE_PUBLISH_LENGTH_RHYTHMS,
+    LIFE_PUBLISH_STYLE_PRESETS,
+    LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS,
+)
+from .policy import (
+    _resolve_timezone,
+    action_reason,
+    life_publish_daily_limit_reached,
+    life_publish_pause_reason,
+    local_day,
+    topic_reason,
+)
 from .topics import QzoneScene, QzoneTopic
 
 
@@ -37,13 +49,35 @@ SCENE = QzoneScene.ROLE_ACTIVITY
 TOPIC_CONFIDENCE = 0.82
 MAX_TEXT_CHARS = 300
 MAX_PROFILE_CHARS = 1200
+MAX_VOICE_CHARS = 1400
 MAX_DIARY_CHARS = 800
-MAX_STYLE_CHARS = 512
+MAX_STYLE_CHARS = LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS
 MAX_RECENT_POSTS = 5
 MAX_RECENT_POST_CHARS = 120
 MAX_LIFE_ITEMS = 6
 MAX_ALBUM_CANDIDATES = 8
 MAX_IMAGE_PROMPT_CHARS = 1000
+STYLE_PRESETS = LIFE_PUBLISH_STYLE_PRESETS
+LENGTH_RHYTHMS = LIFE_PUBLISH_LENGTH_RHYTHMS
+
+
+@dataclass(frozen=True)
+class LengthSlot:
+    slot_id: str
+    min_chars: int
+    max_chars: int
+    max_sentences: int
+    max_tokens_plain: int
+    max_tokens_json: int
+
+
+LENGTH_SLOTS: dict[str, LengthSlot] = {
+    "photo_only": LengthSlot("photo_only", 0, 0, 0, 220, 420),
+    "micro": LengthSlot("micro", 4, 18, 1, 180, 380),
+    "brief": LengthSlot("brief", 16, 45, 2, 240, 450),
+    "medium": LengthSlot("medium", 35, 75, 3, 300, 520),
+    "long": LengthSlot("long", 60, 140, 5, 400, 680),
+}
 
 
 @dataclass(frozen=True)
@@ -61,6 +95,7 @@ class LifeDraft:
     album_image_id: str = ""
     image_prompt: str = ""
     include_character: bool = False
+    fallback_text: str = ""
 
 
 def _moment(value):
@@ -77,11 +112,11 @@ def _last_attempt(state):
     return max(values) if values else None
 
 
-def decide(settings, state, *, now, day=None):
+def decide(settings, state, *, now, day=None, timezone_name=None):
     """Whether this check should try one post. Pure: no clock, no network, no model."""
     at = normalize_utc(now, field="qzone life publish clock")
-    day = day or local_day(at)
-    if reason := life_publish_pause_reason(settings, at):
+    day = day or local_day(at, timezone_name=timezone_name)
+    if reason := life_publish_pause_reason(settings, at, timezone_name=timezone_name):
         return Decision(False, reason, day)
     if life_publish_daily_limit_reached(state, settings, day=day):
         return Decision(False, "daily_limit", day)
@@ -118,15 +153,64 @@ def should_attempt(settings, draw):
     return draw < probability
 
 
-def publish_preflight_reason(state, settings, *, at, day):
+def publish_preflight_reason(state, settings, *, at, day=None, timezone_name=None):
     """Return a policy code when a known publish condition blocks this attempt."""
-    if life_publish_daily_limit_reached(state, settings, day=day):
+    resolved_day = day or local_day(at, timezone_name=timezone_name)
+    if life_publish_daily_limit_reached(state, settings, day=resolved_day):
         return "daily_limit"
     code, _ = topic_reason(state, settings, topic=TOPIC, scene=SCENE,
-                           confidence=TOPIC_CONFIDENCE, topic_confirmed=True, at=at, day=day)
+                           confidence=TOPIC_CONFIDENCE, topic_confirmed=True, at=at, day=resolved_day)
     if code:
         return code
-    return "qzone_action_blocked" if action_reason(state, settings, kind="publish", at=at, day=day) else ""
+    return "qzone_action_blocked" if action_reason(state, settings, kind="publish", at=at, day=resolved_day) else ""
+
+
+def _sample_weighted(weights, draw):
+    try:
+        roll = float(draw)
+    except (TypeError, ValueError):
+        roll = 0.0
+    roll = min(0.999999, max(0.0, roll))
+    cumulative = 0.0
+    for slot_id, weight in weights:
+        cumulative += weight
+        if roll < cumulative:
+            return LENGTH_SLOTS[slot_id]
+    return LENGTH_SLOTS[weights[-1][0]]
+
+
+def choose_length_slot(settings, draw, *, can_attach_image=False) -> LengthSlot:
+    """Deterministically sample one human-like length/format slot from settings and a random draw."""
+    cfg = settings if isinstance(settings, dict) else {}
+    preset = str(cfg.get("life_publish_style_preset") or "natural_feed").strip()
+    if preset not in STYLE_PRESETS:
+        preset = "natural_feed"
+    rhythm = str(cfg.get("life_publish_length_rhythm") or "varied").strip()
+    if rhythm not in LENGTH_RHYTHMS:
+        rhythm = "varied"
+    allow_photo = bool(cfg.get("life_publish_allow_photo_only", False)) and bool(can_attach_image)
+
+    if rhythm == "short":
+        return LENGTH_SLOTS["micro"] if preset == "minimal_photo" else LENGTH_SLOTS["brief"]
+    if rhythm == "medium":
+        return LENGTH_SLOTS["medium"]
+    if rhythm == "long":
+        return LENGTH_SLOTS["long"]
+
+    # rhythm == "varied"
+    if preset == "classic_diary":
+        return LENGTH_SLOTS["long"]
+    if preset == "minimal_photo":
+        if allow_photo:
+            return _sample_weighted((("photo_only", 0.50), ("micro", 0.40), ("brief", 0.10)), draw)
+        return _sample_weighted((("micro", 0.75), ("brief", 0.25)), draw)
+    # natural_feed
+    if allow_photo:
+        return _sample_weighted(
+            (("photo_only", 0.18), ("micro", 0.37), ("brief", 0.33), ("medium", 0.12)),
+            draw,
+        )
+    return _sample_weighted((("micro", 0.42), ("brief", 0.43), ("medium", 0.15)), draw)
 
 
 def operation_key(owner, day, attempt_at):
@@ -140,18 +224,67 @@ def _clean(value, limit):
     return text[:limit]
 
 
+def _clean_multiline(value, limit):
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        raw = "\n".join(str(item or "") for item in value)
+    else:
+        raw = str(value)
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [" ".join(line.split()) for line in normalized.split("\n")]
+    kept = [line for line in lines if line]
+    if not kept:
+        return ""
+    return "\n".join(kept)[:limit].strip()
+
+
 def profile_line(profile):
     """One bounded line of stable character facts for the drafting prompt."""
     if not isinstance(profile, dict):
         return ""
     parts = []
-    for key, label in (("name", "姓名"), ("gender", "性别"), ("species", "种族"),
-                       ("personality", "性格"), ("occupation", "身份"),
-                       ("hobbies", "爱好"), ("daily_habits", "日常")):
-        value = _clean(profile.get(key), 160)
+    for key, label, limit in (
+        ("name", "姓名", 160),
+        ("gender", "性别", 160),
+        ("species", "种族", 160),
+        ("personality", "性格", 280),
+        ("occupation", "身份", 160),
+        ("hobbies", "爱好", 160),
+        ("daily_habits", "日常", 160),
+    ):
+        value = _clean(profile.get(key), limit)
         if value:
             parts.append(f"{label}：{value}")
     return _clean("；".join(parts), MAX_PROFILE_CHARS)
+
+
+def voice_block(profile):
+    """Extract voice/tone/taboo/example fields so Zone drafts sound like the actual character."""
+    if not isinstance(profile, dict):
+        return ""
+    parts = []
+    used = 0
+    for key, label, limit in (
+        ("first_person", "第一人称", 20),
+        ("speech_style", "说话风格与标点习惯", 420),
+        ("emotional_style", "情绪表达方式", 320),
+        ("signature_phrases", "常用口癖参考（勿硬塞）", 160),
+        ("taboos", "表达禁忌", 320),
+        ("voice_examples", "本人说话示例（感受语气节奏，不要照抄原句）", 360),
+    ):
+        value = _clean_multiline(profile.get(key), limit)
+        if not value:
+            continue
+        piece = f"{label}：{value}"
+        if used + len(piece) > MAX_VOICE_CHARS:
+            remain = MAX_VOICE_CHARS - used
+            if remain > 24:
+                parts.append(piece[:remain].rstrip())
+            break
+        parts.append(piece)
+        used += len(piece) + 1
+    return "\n".join(parts)
 
 
 def _recent_posts_block(recent_publish_texts):
@@ -255,20 +388,72 @@ def _album_block(album_candidates):
     return "\n".join(lines)
 
 
+def _slot_instruction(slot: LengthSlot, *, can_image: bool) -> str:
+    if slot.slot_id == "photo_only" and can_image:
+        return (
+            "本条档位【纯图留白】：优先配图且 text 留空字符串 \"\"（不写正文，让画面自己说话）；"
+            "同时在 fallback_text 写一句 5 到 18 字的极短备用文案，仅在配图失败时兜底。"
+        )
+    if slot.slot_id == "micro":
+        return "本条档位【极短一句】：只写 1 句（约 4 到 18 字）随口碎念或照片点睛注脚，点到为止。"
+    if slot.slot_id == "brief":
+        return "本条档位【日常短句】：写 1 到 2 句（约 16 到 45 字），只抓 1 个具体小切面或情绪，不要铺垫和总结。"
+    if slot.slot_id == "medium":
+        return "本条档位【偶发略长】：最多 3 句（约 35 到 75 字），自然说完一件事就收口，禁止四段式作文总结。"
+    return "本条档位【完整叙事】：写 60 到 140 字的第一人称生活动态，具体、有生活感。"
+
+
 def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
-                  activities=(), schedules=(), album_candidates=(), can_generate_image=False):
+                  activities=(), schedules=(), album_candidates=(), can_generate_image=False,
+                  style_preset="natural_feed", slot=None, allow_photo_only=False,
+                  timezone_name=None):
     """Build the life-publish drafting prompt (plain text or event-matched image+text plan)."""
     at = normalize_utc(now, field="qzone life publish clock")
-    system = ("你就是这个人，用自己的口吻写 QQ 空间说说。只写你真实经历过或正在经历的"
-              "日常、感受和观察，不编造没有发生的事，不提 AI、模型、插件或提示词，"
-              "不写系统说明，不把计划写成已经发生。")
+    preset = str(style_preset or "natural_feed").strip()
+    if preset not in STYLE_PRESETS:
+        preset = "natural_feed"
+    album_block = _album_block(album_candidates)
+    can_image = bool(can_generate_image or album_block)
+    if isinstance(slot, LengthSlot):
+        active_slot = slot
+    elif isinstance(slot, str) and slot in LENGTH_SLOTS:
+        active_slot = LENGTH_SLOTS[slot]
+    elif preset == "classic_diary":
+        active_slot = LENGTH_SLOTS["long"]
+    elif preset == "minimal_photo":
+        active_slot = LENGTH_SLOTS["micro"]
+    else:
+        active_slot = LENGTH_SLOTS["brief"]
+    if active_slot.slot_id == "photo_only" and not (can_image and allow_photo_only):
+        active_slot = LENGTH_SLOTS["micro"]
+
+    if preset == "classic_diary":
+        system = ("你就是这个人，用自己的口吻写 QQ 空间说说。只写你真实经历过或正在经历的"
+                  "日常、感受和观察，不编造没有发生的事，不提 AI、模型、插件或提示词，"
+                  "不写系统说明，不把计划写成已经发生。")
+    else:
+        system = ("你就是这个人，正在用手机随手发一条自己的 QQ 空间说说。\n"
+                  "QQ 空间是给好友列表看的随手切片，不是私密日记，也不是语文作文。\n"
+                  "只取材于你真实经历或正在进行的日常，不编造未发生的事，不提 AI、模型、插件或提示词，"
+                  "不写系统说明，不把未发生的计划写成已发生。")
+
     facts = profile_line(profile)
+    voice = voice_block(profile)
     fragments = []
     if facts:
         fragments.append("角色资料：" + facts)
+    if voice:
+        fragments.append("本人语气与表达习惯（保持角色真实口吻与标点习惯，不要照抄示例原句）：\n" + voice)
     memory = _diary_block(diary)
     if memory:
-        fragments.append("最近日记（仅作生活素材，不要照抄，也不要提到日记本身）：\n" + memory)
+        if preset == "classic_diary":
+            fragments.append("最近日记（仅作生活素材，不要照抄，也不要提到日记本身）：\n" + memory)
+        else:
+            fragments.append(
+                "最近生活线索（来自最近日记，仅作事实参考，严禁把日记缩写或改写成小作文；"
+                "只挑其中【1 个极小切面】即可，不要把多件事串在一起；"
+                "私聊里过于私密的撒娇/称呼/调试细节默认过滤，不要搬到公开空间）：\n" + memory
+            )
     activity_block = _activities_block(activities)
     if activity_block:
         fragments.append("最近生活活动（completed/active 为真实经历或正在进行；planned/paused/cancelled 未完成，不要写成已完成）：\n" + activity_block)
@@ -278,26 +463,40 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
     recent_block = _recent_posts_block(recent_publish_texts)
     if recent_block:
         fragments.append("最近已经发过的说说（请避开重复的话题、句式和用词，写点新的日常）：\n" + recent_block)
-    album_block = _album_block(album_candidates)
     if album_block:
         fragments.append("当前角色相册可用图片（只有和选定事件贴合时才选用，不要硬凑）：\n" + album_block)
-    fragments.append("现在是 " + at.astimezone().strftime("%Y-%m-%d %H:%M"))
-    extra = _clean(style, MAX_STYLE_CHARS)
-    if extra:
-        fragments.append("表达风格参考（只影响语气和用词，不改变事实）：" + extra)
-    if can_generate_image or album_block:
+    local_now = at.astimezone(_resolve_timezone(timezone_name)) if timezone_name else at.astimezone()
+    fragments.append("现在是 " + local_now.strftime("%Y-%m-%d %H:%M"))
+
+    if preset != "classic_diary":
+        fragments.append(
+            "自然社交动态写作护栏：\n"
+            "1. 禁止四段式作文结构：不要写「时间天气铺垫 → 经过 → 心理感悟 → 金句总结」。\n"
+            "2. 禁止自我解说人设：严禁写「嘴上……心里其实……」「虽然口是心非但……」「……其实也不赖」「……最像话」等替读者翻译自己心情的句子。\n"
+            "3. 图文互补不复述：如果配图，画面里已经呈现的景物或动作不要再用文字重复解说，文字只留一句情绪、吐槽或干脆留白。\n"
+            "4. 标点与呼吸感：遵循角色平时的标点习惯；允许用 1 个换行自然断开两句。"
+        )
+
+    slot_note = _slot_instruction(active_slot, can_image=can_image)
+    if can_image:
         sources = []
         if can_generate_image:
             sources.append("generate（为同一个事件生成一张同场景配图）")
         if album_block:
             sources.append("album（从上面相册挑一张与同一个事件贴合的既有图片）")
         sources.append("none（不配图，仅发纯文字）")
+        text_field_hint = (
+            "按上面篇幅档位写的空间说说正文（允许配图发纯图时可留空字符串 \"\"）"
+            if allow_photo_only
+            else "按上面篇幅档位写的空间说说正文"
+        )
         fragments.append(
             "请先从上面的日记、生活活动或日程中挑一个具体且真实发生/正在经历的时刻，"
-            "围绕这【同一个事件】写出 60 到 150 字的第一人称空间说说正文，并决定是否配图（"
-            + "、".join(sources) + "），确保文案与配图画面一致。\n"
+            "围绕这【同一个事件】决定是否配图（" + "、".join(sources) + "），确保文案与配图画面互补一致。\n"
+            + slot_note + "\n"
             "只输出一个 JSON 对象，不要 Markdown 代码块或额外解释，字段固定为：\n"
-            '{"event_summary":"不超过60字的事件概要","text":"60到150字的空间说说正文",'
+            '{"event_summary":"不超过60字的事件概要","text":"' + text_field_hint + '",'
+            '"fallback_text":"当 text 留空发纯图时，填一句5到18字的极短备用文案，以防配图失败；否则留空",'
             '"image_source":"' + ("generate|album|none" if (can_generate_image and album_block)
                                   else "generate|none" if can_generate_image else "album|none") + '",'
             '"album_image_id":"选用 album 时填上面的 image_id，否则留空",'
@@ -306,13 +505,23 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
             "注意：只有角色本人需要出现在画面里（如散步、读书、自拍）时 include_character 才填 true，纯景物或静物填 false。"
         )
     else:
-        fragments.append("写一条 60 到 150 字的空间说说，第一人称，具体、有生活感。"
-                         "只输出正文本身，不要标题、引号、Markdown、话题标签或解释。")
+        fragments.append(
+            slot_note + "\n"
+            "第一人称，具体、自然。只输出正文本身，不要标题、引号、Markdown、话题标签或解释。"
+        )
+
+    # User custom life_publish_style_prompt is placed LAST so it holds highest style priority.
+    extra = _clean_multiline(style, MAX_STYLE_CHARS)
+    if extra:
+        fragments.append(
+            "【最高风格优先级 · 用户自定义表达风格参考（优先遵循这里的口吻、句长偏好、标点习惯与表达禁忌；"
+            "不改变事实、授权与输出格式约束）】\n" + extra
+        )
     return {"system": system, "prompt": "\n\n".join(fragments)}
 
 
-def parse_draft(text):
-    """Strip fences/quotes and enforce the publish contract's char limit."""
+def parse_draft(text, *, allow_empty=False, max_chars=MAX_TEXT_CHARS):
+    """Strip fences/quotes, preserve up to 2 natural newlines, and enforce the char limit."""
     value = str(text or "").strip()
     if value.startswith("```"):
         value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
@@ -320,10 +529,16 @@ def parse_draft(text):
         if len(value) >= 2 and value.startswith(opening) and value.endswith(closing):
             value = value[1:-1].strip()
             break
-    value = "\n".join(line.strip() for line in value.splitlines() if line.strip())
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.strip() for line in normalized.split("\n") if line.strip()]
+    if len(lines) > 3:
+        lines = lines[:2] + [" ".join(lines[2:])]
+    value = "\n".join(lines).strip()
     if not value:
+        if allow_empty:
+            return ""
         raise ValueError("empty draft")
-    if len(value) > MAX_TEXT_CHARS:
+    if len(value) > max_chars:
         raise ValueError("draft exceeds the public text limit")
     return value
 
@@ -335,43 +550,61 @@ def _strip_json_fences(raw):
     return value
 
 
-def parse_plan(raw, *, allowed_album_ids=(), allow_generate=False):
-    """Parse structured image+text JSON draft, falling back cleanly to plain text."""
+def parse_plan(raw, *, allowed_album_ids=(), allow_generate=False, allow_photo_only=False):
+    """Parse structured image+text JSON draft, supporting photo-only + fallback_text cleanly."""
     stripped = _strip_json_fences(raw)
     try:
         data = json.loads(stripped)
     except (TypeError, ValueError):
         data = None
     if isinstance(data, dict) and "text" in data:
-        text = parse_draft(data.get("text"))
         event_summary = _clean(data.get("event_summary"), 200)
         image_source = str(data.get("image_source") or "none").strip().lower()
         album_image_id = str(data.get("album_image_id") or "").strip()
         image_prompt = _clean(data.get("image_prompt"), MAX_IMAGE_PROMPT_CHARS)
         include_character = data.get("include_character") is True
         allowed = {str(item).strip() for item in (allowed_album_ids or ()) if str(item).strip()}
+
+        resolved_source = "none"
+        resolved_album = ""
+        resolved_prompt = ""
         if image_source == "album" and album_image_id in allowed:
-            return LifeDraft(
-                text=text,
-                event_summary=event_summary,
-                image_source="album",
-                album_image_id=album_image_id,
-                image_prompt=image_prompt,
-                include_character=include_character,
-            )
-        if image_source in ("album", "generate") and allow_generate and image_prompt:
-            return LifeDraft(
-                text=text,
-                event_summary=event_summary,
-                image_source="generate",
-                album_image_id="",
-                image_prompt=image_prompt,
-                include_character=include_character,
-            )
-        return LifeDraft(text=text, event_summary=event_summary)
+            resolved_source = "album"
+            resolved_album = album_image_id
+            resolved_prompt = image_prompt
+        elif image_source in ("album", "generate") and allow_generate and image_prompt:
+            resolved_source = "generate"
+            resolved_prompt = image_prompt
+
+        try:
+            fallback_text = parse_draft(data.get("fallback_text"), allow_empty=True)
+        except ValueError:
+            fallback_text = ""
+
+        can_be_empty = bool(allow_photo_only and resolved_source in ("album", "generate"))
+        text = parse_draft(data.get("text"), allow_empty=True)
+        if not text:
+            if can_be_empty:
+                pass
+            elif fallback_text:
+                text = fallback_text
+            else:
+                raise ValueError("empty draft")
+
+        return LifeDraft(
+            text=text,
+            event_summary=event_summary,
+            image_source=resolved_source,
+            album_image_id=resolved_album,
+            image_prompt=resolved_prompt,
+            include_character=include_character if resolved_source != "none" else False,
+            fallback_text=fallback_text,
+        )
     return LifeDraft(text=parse_draft(raw))
 
 
-__all__ = ["ATTEMPT_KEY", "Decision", "KIND", "LifeDraft", "MAX_TEXT_CHARS", "SCENE", "TOPIC",
-           "build_request", "decide", "operation_key", "parse_draft", "parse_plan", "profile_line",
-           "should_attempt"]
+__all__ = ["ATTEMPT_KEY", "Decision", "KIND", "LENGTH_RHYTHMS", "LENGTH_SLOTS", "LengthSlot",
+           "LifeDraft", "MAX_STYLE_CHARS", "MAX_TEXT_CHARS", "SCENE", "STYLE_PRESETS", "TOPIC",
+           "TOPIC_CONFIDENCE", "build_request", "choose_length_slot", "decide", "operation_key",
+           "parse_draft", "parse_plan", "profile_line", "publish_preflight_reason", "should_attempt",
+           "voice_block"]

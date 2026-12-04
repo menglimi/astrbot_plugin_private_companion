@@ -1199,7 +1199,7 @@ class AstrBotMultiController:
             scope = getattr(getattr(context, "audience", None), "scope", None) or getattr(context, "scope", None)
             return LayaDecisionService(LayaSettingsStore(self.data_root),
                 runtime=self.session.application.runtime, origin_key=context.key,
-                scope=scope, client_factory=LayaDecisionClient)
+                scope=scope, client_factory=LayaDecisionClient, astrbot_context=self.context)
 
         self.session.application.attach_laya_decision(laya_for_context)
 
