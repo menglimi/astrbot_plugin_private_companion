@@ -57,6 +57,67 @@ window.CompanionLearningOverviewPage = (() => {
     return {items};
   }
 
+  const PRIVATE_SCOPE_ONLY_REASONS = new Set([
+    "scope_not_private",
+    "group_action_unavailable",
+    "private_task_required",
+  ]);
+  const hasAccessSettings = item => Boolean(item && typeof item === "object" && item.settings && typeof item.settings === "object");
+  const accessReasonOf = access => access?.effective?.proposals_enabled?.reason || access?.effective?.read_enabled?.reason || "";
+  const isPrivateScopeOnlyAccess = access => hasAccessSettings(access)
+    && access.effective?.proposals_enabled?.allowed !== true
+    && PRIVATE_SCOPE_ONLY_REASONS.has(accessReasonOf(access));
+  const hasReviewState = item => Boolean(item && typeof item === "object" && item.state);
+  function sourceScopeKind(source) {
+    const explicit = source?.scope_kind ?? source?.scopeKind ?? source?.target?.scope_kind ?? source?.target?.scopeKind;
+    if (explicit === "private" || explicit === "group") return explicit;
+    if (typeof source?.isPrivate === "boolean") return source.isPrivate ? "private" : "group";
+    if (typeof source?.isGroup === "boolean") return source.isGroup ? "group" : "private";
+    if (typeof source?.target?.group_id === "string" && source.target.group_id.trim()) return "group";
+    if (typeof source?.label === "string") {
+      const trimmed = source.label.trim();
+      if (/^群聊(?:\s|$|[·:：-])/.test(trimmed)) return "group";
+      if (/^(?:私聊|用户)(?:\s|$|[·:：-])/.test(trimmed)) return "private";
+    }
+    const growth = relative(source?.growthApi || source?.api);
+    const reply = relative(source?.replyApi);
+    if (!growth && reply) return "group";
+    return "private";
+  }
+  function selectReview(valid, hasPrivateSource) {
+    const privateReview = valid.filter(result => result.isPrivate).map(result => result.review).find(hasReviewState);
+    if (privateReview) return privateReview;
+    if (hasPrivateSource) return null;
+    return valid.map(result => result.review).find(hasReviewState) || null;
+  }
+  function selectAccess(valid, hasPrivateSource) {
+    const withAccess = valid.filter(result => hasAccessSettings(result.access));
+    const privateCandidates = withAccess.filter(result => result.isPrivate);
+    if (privateCandidates.length) {
+      return (
+        privateCandidates.find(result => result.access.effective?.proposals_enabled?.allowed === true)
+        || privateCandidates.find(result => result.access.effective?.read_enabled?.allowed === true
+          && !isPrivateScopeOnlyAccess(result.access))
+        || privateCandidates.find(result => !isPrivateScopeOnlyAccess(result.access))
+        || privateCandidates[0]
+      ).access;
+    }
+    if (hasPrivateSource) return null;
+    const groupAccess = withAccess.find(result => isPrivateScopeOnlyAccess(result.access)) || withAccess[0];
+    if (groupAccess) return groupAccess.access;
+    if (valid.length > 0) {
+      return {
+        settings: {},
+        effective: {
+          read_enabled: {allowed: false, reason: "scope_not_private"},
+          proposals_enabled: {allowed: false, reason: "scope_not_private"},
+        },
+        scope_only: true,
+      };
+    }
+    return null;
+  }
+
   async function read(current, options = {}) {
     const manual = options.manual === true;
     if (!root || current !== ticket || data?.writing || (manual && data?.loading)) return;
@@ -70,9 +131,11 @@ window.CompanionLearningOverviewPage = (() => {
     data = previous
       ? {...previous, loading:true, refreshing:Boolean(previous.settled || manual), writing:false, confirming:null, notice, error}
       : {loading:true, refreshing:false, refreshedAt:"", settled:false, writing:false, confirming:null, notice, error, errors:0,
-         failedSources:0, growth:[], counts:{pending:0,active:0,adopted:0,rules:null,scan:null}};
+         failedSources:0, onlyGroupSources:false, growth:[], counts:{pending:0,active:0,adopted:0,rules:null,scan:null}};
     render();
     const tasks = sources.map(async source => {
+      const scopeKind = sourceScopeKind(source);
+      const isPrivate = scopeKind === "private";
       const growth = relative(source.growthApi || source.api), reply = relative(source.replyApi);
       const requests = await Promise.allSettled([
         growth ? readPages(routeFor(source,growth), {limit:50}) : Promise.resolve({items:[]}),
@@ -92,6 +155,8 @@ window.CompanionLearningOverviewPage = (() => {
       const attempted=(growth?3:0)+(reply?3:0);
       const rejected=requests.filter(result => result.status === "rejected").length;
       return {
+        scopeKind,
+        isPrivate,
         errors: rejected + (attempted ? 0 : 1),
         failed: attempted === 0 || rejected >= attempted,
         growth: growthItems.map(item=>({...item,_scope:source.label,_source:source})),
@@ -120,6 +185,8 @@ window.CompanionLearningOverviewPage = (() => {
     ]);
     if (!root || current !== ticket || request !== readTicket) return;
     const valid = sourceResults.filter(result => result.status === "fulfilled").map(result => result.value);
+    const hasPrivateSource = sources.some(source => sourceScopeKind(source) === "private");
+    const onlyGroupSources = sources.length > 0 && !hasPrivateSource;
     data.errors = sourceResults.reduce((total, result) => total +
       (result.status === "fulfilled" ? result.value.errors : 1), 0) + semanticResult.errors;
     data.failedSources = sourceResults.reduce((total, result) => total +
@@ -136,8 +203,9 @@ window.CompanionLearningOverviewPage = (() => {
       data.counts.rules = configured?.rules ?? null;
       data.counts.scan = semanticResult.scan;
       data.learning = valid.map(result=>result.learning).find(item=>item&&typeof item==="object"&&item.state)||null;
-      data.review = valid.map(result=>result.review).find(item=>item&&typeof item==="object"&&item.state)||null;
-      data.access = valid.map(result=>result.access).find(item=>item&&typeof item==="object"&&item.settings)||null;
+      data.review = selectReview(valid, hasPrivateSource);
+      data.access = selectAccess(valid, hasPrivateSource);
+      data.onlyGroupSources = onlyGroupSources;
       data.updatedAt = new Date().toISOString();
     }
     data.settled = true;
@@ -283,26 +351,37 @@ window.CompanionLearningOverviewPage = (() => {
     proposals_disabled: "未开启成长提案",
     read_disabled: "未开启读取权限",
     relationship_required: "尚未建立对应关系",
-    scope_not_private: "仅私聊支持成长提案",
+    scope_not_private: "仅支持私聊（当前未选私聊来源）",
+    group_action_unavailable: "仅支持私聊（当前未选私聊来源）",
+    private_task_required: "仅支持私聊（当前未选私聊来源）",
     scope_mismatch: "会话范围不匹配",
     core_access_required: "需要管理员权限",
     binding_revoked: "账号授权已撤销",
   };
-  function growthLine(access) {
-    if (!access || typeof access !== "object" || !access.settings) return "";
-    const effective = access.effective || {};
-    if (effective.proposals_enabled?.allowed) return "";
-    const rawReason = effective.proposals_enabled?.reason || effective.read_enabled?.reason || "";
+  function growthStatusItem(access, options = {}) {
+    const onlyGroupSources = options.onlyGroupSources === true;
+    const hasSettings = hasAccessSettings(access);
+    if (!hasSettings && !onlyGroupSources) return null;
+    const effective = access?.effective || {};
+    if (effective.proposals_enabled?.allowed === true) return null;
+    const rawReason = accessReasonOf(access);
+    if (PRIVATE_SCOPE_ONLY_REASONS.has(rawReason) || onlyGroupSources) {
+      return {
+        text: "成长链路：仅支持私聊（当前未选私聊来源）；切换到私聊对象后可配置成长提案。",
+        tone: "is-neutral",
+        code: "",
+      };
+    }
     const reason = rawReason
       ? (GROWTH_REASONS[rawReason] || (isInternalCode(rawReason) ? "权限尚未开启" : rawReason))
       : "";
-    return reason
+    const text = reason
       ? `成长链路：成长提案权限不可用（${e(reason)}）；开启后角色才会提出技能或长期目标。`
       : "成长链路：尚未开启成长提案权限；开启后角色才会提出技能或长期目标。";
+    return {text, tone: "is-warn", code: ""};
   }
-  function growthStatusItem(access) {
-    const text = growthLine(access);
-    return text ? {text, tone: "is-warn", code: ""} : null;
+  function growthLine(access, options = {}) {
+    return growthStatusItem(access, options)?.text || "";
   }
   function renderStatusLine(item) {
     if (!item || !item.text) return "";
@@ -357,7 +436,7 @@ window.CompanionLearningOverviewPage = (() => {
     const statusItems = [
       learningStatusItem(data.learning),
       reviewStatusItem(data.review),
-      growthStatusItem(data.access),
+      growthStatusItem(data.access, {onlyGroupSources: data.onlyGroupSources}),
     ].filter(Boolean);
     const statusStack = statusItems.length
       ? `<div class="lh-status-stack">${statusItems.map(renderStatusLine).join("")}</div>` : "";
@@ -434,7 +513,7 @@ window.CompanionLearningOverviewPage = (() => {
     root?.addEventListener("click",onClick);
     const current=++ticket;
     if(sources.length)void read(current);
-    else{data={loading:false,refreshing:false,refreshedAt:"",settled:true,errors:0,failedSources:0,growth:[],counts:{pending:0,active:0,adopted:0,rules:null,scan:null}};render();}
+    else{data={loading:false,refreshing:false,refreshedAt:"",settled:true,errors:0,failedSources:0,onlyGroupSources:false,growth:[],counts:{pending:0,active:0,adopted:0,rules:null,scan:null}};render();}
   }
   function unmount() { ticket++;readTicket++; root?.removeEventListener("click",onClick); root=null; sources=[]; getSourcesFn=null; semantic=null; data=null; }
   return {mount,unmount,get state(){return data;}};
