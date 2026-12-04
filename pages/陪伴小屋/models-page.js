@@ -149,12 +149,55 @@ window.CompanionModelsPage = (() => {
   const routeBackups = (value, primary) => fallbackList(value).filter(id => id !== primary);
   const supportsFallbackChain = s => Array.isArray(s.status?.global_defaults?.fallback_provider_ids);
   const coreReply = task => task?.execution_path === "astrbot_core";
+  const nonCoreTasks = s => snapshot(s).filter(task => !coreReply(task));
   const taskFields = task => coreReply(task) ? ["prompt", "replacement_rules"] : fields;
   /* A cleared field still has a row saved on this layer, so it counts as
      "configured here" exactly like an explicit one; the editor card already
      treats it that way (its draft is not inherited). */
   const ownsField = (task, name) => !!(task.fields[name]?.explicit
     || task.fields[name]?.cleared || task.fields[name]?.replaced);
+  const isRouteFollowing = (task, draft) => {
+    if (coreReply(task)) return true;
+    if (draft) return Boolean(draft.inherited.provider && draft.inherited.fallback);
+    return !ownsField(task, "provider") && !ownsField(task, "fallback");
+  };
+  const isPrimaryFollowing = (task, draft) => {
+    if (coreReply(task)) return true;
+    return draft ? Boolean(draft.inherited.provider) : !ownsField(task, "provider");
+  };
+  function followStats(s) {
+    const list = nonCoreTasks(s);
+    let following = 0;
+    for (const task of list) {
+      if (isRouteFollowing(task, s.drafts.get(task.kind))) following++;
+    }
+    return { total: list.length, following, pinned: list.length - following };
+  }
+  function seedFollowMatrixDraft(s) {
+    const map = {};
+    for (const task of nonCoreTasks(s)) {
+      map[task.kind] = isRouteFollowing(task, s.drafts.get(task.kind));
+    }
+    return map;
+  }
+  function followMatrixChoice(s, task) {
+    if (s.followMatrixDraft && Object.hasOwn(s.followMatrixDraft, task.kind)) {
+      return Boolean(s.followMatrixDraft[task.kind]);
+    }
+    return isRouteFollowing(task, s.drafts.get(task.kind));
+  }
+  function followMatrixChanges(s) {
+    const toFollow = [], toPin = [];
+    for (const task of nonCoreTasks(s)) {
+      const draft = s.drafts.get(task.kind);
+      if (!draft || draft.pending || draft.stale) continue;
+      const currentFollowing = isRouteFollowing(task, draft);
+      const desiredFollowing = followMatrixChoice(s, task);
+      if (desiredFollowing && !currentFollowing) toFollow.push(task.kind);
+      else if (!desiredFollowing && currentFollowing) toPin.push(task.kind);
+    }
+    return { toFollow, toPin };
+  }
   const fallbackFor = task => {
     if (coreReply(task)) return "";
     const field = task.fields.fallback;
@@ -632,6 +675,76 @@ window.CompanionModelsPage = (() => {
     const alternative = next?.querySelector(`[data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
     (ordered || alternative || next?.querySelector("[data-fallback-add]"))?.focus();
   }
+  function followMatrixPanel(s, locked) {
+    if (!s.followMatrixOpen) return "";
+    const grouped = taskGroups(s)
+      .map(([group, items]) => [group, items.map(([kind]) => taskOf(s, kind)).filter(t => t && !coreReply(t))])
+      .filter(([, list]) => list.length > 0);
+    if (!grouped.length) return "";
+    const { toFollow, toPin } = followMatrixChanges(s);
+    const diffCount = toFollow.length + toPin.length;
+    const groupsHtml = grouped.map(([group, list]) => {
+      const checkedCount = list.filter(task => followMatrixChoice(s, task)).length;
+      const followable = list.filter(task => {
+        const draft = s.drafts.get(task.kind);
+        return draft && !draft.pending && !draft.stale && (!unfollowableParent(s, task) || followMatrixChoice(s, task));
+      });
+      const allChecked = list.length > 0 && checkedCount === list.length;
+      const itemsHtml = list.map(task => {
+        const draft = s.drafts.get(task.kind);
+        const info = taskName(task.kind);
+        const checked = followMatrixChoice(s, task);
+        const blocked = unfollowableParent(s, task);
+        const main = providerFor(task, draft);
+        const hasCustomExtra = draft
+          ? taskFields(task).some(name => name !== "provider" && name !== "fallback" && !draft.inherited[name])
+          : taskFields(task).some(name => name !== "provider" && name !== "fallback" && ownsField(task, name));
+        const itemDisabled = locked || !draft || draft.pending || draft.stale || (Boolean(blocked) && !checked);
+        const routeHint = blocked && !checked
+          ? "上级不可用"
+          : checked
+            ? `跟随上级${main ? ` · ${main}` : ""}`
+            : `单独固定${main ? ` · ${main}` : ""}`;
+        return `<label class="model-follow-item${checked ? " is-following" : " is-pinned"}${blocked && !checked ? " is-blocked" : ""}">
+          <input type="checkbox" data-follow-task="${esc(task.kind)}" ${checked ? "checked" : ""} ${itemDisabled ? "disabled" : ""}>
+          <span class="model-follow-copy">
+            <b>${esc(info.label)}</b>
+            <small>${esc(routeHint)}${hasCustomExtra ? " · 保留自定义参数" : ""}</small>
+          </span>
+        </label>`;
+      }).join("");
+      return `<div class="model-follow-group" data-follow-group="${esc(group)}">
+        <div class="model-follow-ghead">
+          <label class="model-follow-gall"><input type="checkbox" data-follow-group-all="${esc(group)}" ${allChecked ? "checked" : ""} ${locked || !followable.length ? "disabled" : ""}><b>${esc(group)}</b></label>
+          <span class="model-follow-gcount">${checkedCount} / ${list.length} 项跟随</span>
+        </div>
+        <div class="model-follow-grid">${itemsHtml}</div>
+      </div>`;
+    }).join("");
+    const diffSummary = diffCount
+      ? `待调整 ${diffCount} 项（${[toFollow.length ? `${toFollow.length} 项改为跟随上级` : "", toPin.length ? `${toPin.length} 项保持单独固定` : ""].filter(Boolean).join(" · ")}）`
+      : "当前勾选与已生效路由一致";
+    return `<div class="model-follow-matrix" role="region" aria-label="选择跟随任务">
+      <div class="model-follow-head">
+        <div class="model-grow">
+          <b>选择哪些任务默认跟随「陪伴通用模型」</b>
+          <p>勾选的任务主/备模型将始终随通用模型联动；取消勾选则固定为当前模型。应用仅调整主/备路由，绝不覆盖自定义提示词、超时、输出上限或替换规则。</p>
+        </div>
+        <div class="model-follow-quick">
+          <button type="button" class="button small" data-follow-matrix-all="1" ${locked ? "disabled" : ""}>全部勾选</button>
+          <button type="button" class="button small" data-follow-matrix-all="0" ${locked ? "disabled" : ""}>全部取消</button>
+        </div>
+      </div>
+      <div class="model-follow-groups">${groupsHtml}</div>
+      <div class="model-follow-foot">
+        <span class="model-follow-diff">${esc(diffSummary)}</span>
+        <div class="model-follow-foot-actions">
+          <button type="button" class="button small" data-follow-matrix-cancel ${locked ? "disabled" : ""}>收起</button>
+          <button type="button" class="button small primary" data-follow-matrix-apply ${locked || !diffCount ? "disabled" : ""}>${s.busy ? "应用中…" : "应用并保存"}</button>
+        </div>
+      </div>
+    </div>`;
+  }
   function globalDefaultsCard(s) {
     if (!s.status) return "";
     const g = globalDefaultsInfo(s);
@@ -643,6 +756,8 @@ window.CompanionModelsPage = (() => {
     const hardCollide = !chain && !!draft.provider_id && draft.fallback_provider_id === draft.provider_id;
     const softCollide = !draft.provider_id && !!effPrimary && fallbackList(draft.fallback_provider_id).includes(effPrimary);
     const locked = s.globalBusy || s.loading || s.denied;
+    const taskLocked = s.busy || s.loading || s.denied;
+    const stats = followStats(s);
     const providerOpt = (selectedId, emptyLabel) => [
       `<option value="" ${!selectedId ? "selected" : ""}>${esc(emptyLabel)}</option>`,
       ...providers.map(p => `<option value="${esc(p.id)}" ${selectedId === p.id ? "selected" : ""}>${esc(providerLabel(p))}</option>`),
@@ -669,17 +784,25 @@ window.CompanionModelsPage = (() => {
         </div>` : `<div class="model-global-actions"><button type="button" class="button small" data-go="manage" data-manage="host">账号与会话 ↗</button></div>`}
       </div>
       ${g.editable ? `<div class="model-global-grid">
-        <label class="model-fd"><span class="model-cap">全局主模型提供方 <em>留空则自动跟随 AstrBot 当前对话模型</em></span>
-          <span class="model-msel"><i style="background:${pillColor(effPrimary)}"></i><select data-global-default-field="provider_id" aria-label="全局主模型提供方" ${locked ? "disabled" : ""}>${providerOpt(draft.provider_id, g.effective_provider_id ? `自动跟随 AstrBot 当前模型（当前：${g.effective_provider_id}）` : "自动跟随 AstrBot 当前对话模型")}</select></span></label>
+        <label class="model-fd"><span class="model-cap">全局主模型提供方 <em>留空则始终跟随 AstrBot 当前对话模型</em></span>
+          <span class="model-msel"><i style="background:${pillColor(effPrimary)}"></i><select data-global-default-field="provider_id" aria-label="全局主模型提供方" ${locked ? "disabled" : ""}>${providerOpt(draft.provider_id, g.effective_provider_id ? `始终跟随上级（AstrBot 当前模型：${g.effective_provider_id}）` : "始终跟随上级（AstrBot 当前模型）")}</select></span></label>
         ${chain ? `<div class="model-fd"><label class="model-cap" for="global-fallback-add">全局备用模型 <em>按从上到下的顺序尝试</em></label>
           ${fallbackEditor({scope:"global", value:draft.fallback_provider_id, providers, primary:draft.provider_id, disabled:locked, id:"global-fallback-add"})}</div>`
-          : `<label class="model-fd"><span class="model-cap">全局备用模型提供方</span>
+          : `<label class="model-fd"><span class="model-cap">全局备用模型提供方 <em>主模型失败、超时或拒答时的兜底链路</em></span>
           <span class="model-msel"><i style="background:${pillColor(draft.fallback_provider_id)}"></i><select data-global-default-field="fallback_provider_id" aria-label="全局备用模型提供方" ${locked ? "disabled" : ""}>${providerOpt(draft.fallback_provider_id, "不使用全局备用模型")}</select></span></label>`}
       </div>` : `<div class="model-global-readonly">
         <span class="model-global-ro-item"><i>主模型</i>${providerPill(g.effective_provider_id, "跟随 AstrBot 当前模型", s.hoverProvider)}</span>
         <span class="model-rrow-arrow" aria-hidden="true">→</span>
         <span class="model-global-ro-item"><i>备用模型</i>${fallbackPills(g.effective_fallback_provider_id, g.effective_provider_id, "无全局备用", s.hoverProvider)}</span>
       </div>`}
+      ${stats.total ? `<div class="model-global-follow-bar" data-follow-summary>
+        <span class="model-global-follow-stat">已跟随通用模型 <b>${stats.following} / ${stats.total}</b> 项 · 单独固定 <b>${stats.pinned}</b> 项</span>
+        <div class="model-global-follow-actions">
+          <button type="button" class="button small" data-follow-matrix-toggle aria-expanded="${!!s.followMatrixOpen}" ${taskLocked ? "disabled" : ""}>${s.followMatrixOpen ? "收起跟随任务" : "选择跟随任务"}</button>
+          <button type="button" class="button small" data-global-follow-all ${taskLocked || stats.pinned === 0 ? "disabled" : ""} title="仅把所有单独固定路由的任务改回主/备跟随上级，保留自定义提示词与参数">一键全部主备跟随上级</button>
+        </div>
+      </div>` : ""}
+      ${followMatrixPanel(s, taskLocked)}
       ${hardCollide ? '<div class="model-alert" role="alert">全局备用模型不能与全局主模型相同，请更换备用模型或选择「不使用全局备用模型」。</div>' : ""}
       ${softCollide ? '<div class="model-alert" role="alert">所选全局备用模型与当前生效的主模型相同，建议选择其他模型作为备用。</div>' : ""}
       ${s.globalNotice ? `<div class="model-notice ${s.globalBad ? "error" : ""}" role="status">${esc(s.globalNotice)}</div>` : ""}
@@ -812,6 +935,15 @@ window.CompanionModelsPage = (() => {
       return chips;
     }
     if (draft && limitHint(s, task, draft)) chips.push('<span class="model-tag a">上限提示</span>');
+    const routeFollow = isRouteFollowing(task, draft);
+    const primaryFollow = isPrimaryFollowing(task, draft);
+    if (routeFollow) {
+      chips.push('<span class="model-tag g" data-route-follow-badge="follow">跟随上级</span>');
+    } else {
+      const routeLocked = s.busy || s.loading || s.denied || !!draft?.pending;
+      chips.push(`<span class="model-tag a" data-route-follow-badge="pinned">${primaryFollow ? "备用固定" : "固定路由"}</span>`);
+      chips.push(`<button type="button" class="model-rrow-follow" data-model-route-follow="${esc(task.kind)}" ${routeLocked ? "disabled" : ""} title="仅恢复主/备模型跟随上级，保留自定义提示词与参数">↺ 跟随上级</button>`);
+    }
     const own = draft ? taskFields(task).some(name => !draft.inherited[name]) : taskFields(task).some(name => ownsField(task, name));
     if (own) chips.push('<span class="model-tag">单独设置</span>');
     if (draft && !draft.inherited.timeout_seconds) chips.push(`<span class="model-tag n">超时 ${esc(effective(task, draft, "timeout_seconds"))}s</span>`);
@@ -1247,6 +1379,7 @@ window.CompanionModelsPage = (() => {
     return { provider: "__keep__", fallback: "__keep__" };
   };
   function assign(s, providerId) { const kinds = selected(s); if (!providerId || !kinds.length) return;
+    if (providerId === "__inherit__") { restoreRouteInherit(s, kinds, ["provider"]); return; }
     const skipped = []; let changed = 0;
     for (const kind of kinds) { const task = taskOf(s, kind), draft = s.drafts.get(kind); if (!task || !draft || draft.pending || draft.stale) continue;
       if (!providerSupportsTask(task, s.status.providers.find(p => p.id === providerId))) { skipped.push(taskName(kind).label); continue; }
@@ -1306,6 +1439,93 @@ window.CompanionModelsPage = (() => {
     for (const kind of kinds) { const task = taskOf(s, kind), draft = s.drafts.get(kind); if (!task || !draft || draft.pending) continue;
       s.drafts.set(kind, newDraft(task)); count++; }
     s.bad = false; s.notice = count ? `已放弃 ${count} 项任务的草稿。` : '没有可放弃的草稿。'; render(); }
+  function restoreRouteInherit(s, kinds, routeFields = ["provider", "fallback"], { silent = false } = {}) {
+    let count = 0;
+    const blocked = [], changedKinds = [];
+    let lastFitNotice = "";
+    const fieldsToReset = Array.isArray(routeFields) && routeFields.length ? routeFields : ["provider", "fallback"];
+    for (const kind of kinds) {
+      const task = taskOf(s, kind), draft = s.drafts.get(kind);
+      if (!task || !draft || draft.pending || draft.stale || coreReply(task)) continue;
+      const allowed = fieldsToReset.filter(name => taskFields(task).includes(name));
+      if (!allowed.length) continue;
+      if (allowed.includes("provider")) {
+        const blockedParent = unfollowableParent(s, task);
+        if (blockedParent) {
+          blocked.push(`${taskName(kind).label}（${blockedParent.inherited_value ? "上级模型不可用" : "上级主模型为空"}）`);
+          continue;
+        }
+      }
+      if (allowed.every(name => draft.inherited[name])) continue;
+      for (const name of allowed) {
+        draft.inherited[name] = true;
+        delete draft.chosen[name];
+      }
+      draft.touched = true;
+      const adjusted = fitLimit(s, task, draft);
+      if (adjusted) lastFitNotice = limitNotice(task, draft, adjusted);
+      changedKinds.push(kind);
+      count++;
+    }
+    if (!silent) {
+      const label = fieldsToReset.length === 1 && fieldsToReset[0] === "provider"
+        ? "主模型" : fieldsToReset.length === 1 && fieldsToReset[0] === "fallback" ? "备用模型" : "主/备模型";
+      s.bad = blocked.length > 0 && count === 0;
+      const baseMsg = count
+        ? `已将 ${count} 项任务的${label}改回跟随上级（保留自定义提示词与参数），保存后生效。`
+        : "没有需要恢复跟随上级的任务路由。";
+      const extra = [
+        blocked.length ? `${blocked.length} 项已跳过：${blocked.join("、")}。` : "",
+        lastFitNotice,
+      ].filter(Boolean).join(" ");
+      s.notice = extra ? `${baseMsg} ${extra}` : baseMsg;
+      render();
+    }
+    return { count, blocked, changedKinds };
+  }
+  async function applyFollowMatrix(s) {
+    if (s.busy || s.loading || s.denied) return;
+    const { toFollow, toPin } = followMatrixChanges(s);
+    if (!toFollow.length && !toPin.length) {
+      s.followMatrixOpen = false; s.followMatrixDraft = {};
+      s.bad = false; s.notice = "跟随任务配置没有变化。";
+      render(); return;
+    }
+    const followRes = restoreRouteInherit(s, toFollow, ["provider", "fallback"], { silent: true });
+    const pinnedKinds = [];
+    for (const kind of toPin) {
+      const task = taskOf(s, kind), draft = s.drafts.get(kind);
+      if (!task || !draft || draft.pending || draft.stale || coreReply(task)) continue;
+      const currentPrimary = providerFor(task, draft);
+      if (!currentPrimary) continue;
+      draft.inherited.provider = false;
+      draft.values.provider = currentPrimary;
+      draft.touched = true;
+      fitLimit(s, task, draft);
+      pinnedKinds.push(kind);
+    }
+    const saveKinds = [...followRes.changedKinds, ...pinnedKinds];
+    if (!saveKinds.length) {
+      s.bad = followRes.blocked.length > 0;
+      s.notice = followRes.blocked.length
+        ? `未调整，${followRes.blocked.length} 项已跳过：${followRes.blocked.join("、")}。`
+        : "没有可保存的跟随路由改动。";
+      render(); return;
+    }
+    await saveTasks(s, saveKinds);
+    const stillDirty = saveKinds.some(kind => {
+      const t = taskOf(s, kind), d = s.drafts.get(kind);
+      return t && d && (d.pending || dirty(t, d));
+    });
+    if (!stillDirty) {
+      s.followMatrixOpen = false;
+      s.followMatrixDraft = {};
+      if (followRes.blocked.length) {
+        s.notice = `${s.notice} ${followRes.blocked.length} 项已跳过：${followRes.blocked.join("、")}。`;
+      }
+      render();
+    }
+  }
   function restoreInherit(s, kinds) { let count = 0; const blocked = [];
     for (const kind of kinds) { const task = taskOf(s, kind), draft = s.drafts.get(kind); if (!task || !draft || draft.pending) continue;
       /* Same guard as the per-field entry points: a blank parent provider keeps
@@ -1344,6 +1564,28 @@ window.CompanionModelsPage = (() => {
       s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
       s.globalDraft[target.dataset.globalDefaultField] = target.value;
       s.globalNotice = ""; s.globalBad = false;
+      render(); return;
+    }
+    if (target.matches("[data-follow-task]")) {
+      if (event.type !== "change") return;
+      const followKind = target.dataset.followTask;
+      s.followMatrixDraft ||= seedFollowMatrixDraft(s);
+      s.followMatrixDraft[followKind] = Boolean(target.checked);
+      render(); return;
+    }
+    if (target.matches("[data-follow-group-all]")) {
+      if (event.type !== "change") return;
+      const groupName = target.dataset.followGroupAll;
+      const entry = taskGroups(s).find(([name]) => name === groupName);
+      if (!entry) return;
+      s.followMatrixDraft ||= seedFollowMatrixDraft(s);
+      const nextChecked = Boolean(target.checked);
+      for (const [itemKind] of entry[1]) {
+        const task = taskOf(s, itemKind), draft = s.drafts.get(itemKind);
+        if (!task || coreReply(task) || !draft || draft.pending || draft.stale) continue;
+        if (nextChecked && unfollowableParent(s, task)) continue;
+        s.followMatrixDraft[itemKind] = nextChecked;
+      }
       render(); return;
     }
     if (target.matches("[data-model-search]")) { s.query = target.value; render(); const next = root.querySelector("[data-model-search]");
@@ -1411,7 +1653,7 @@ window.CompanionModelsPage = (() => {
       if (selectedLayer === s.layer || selectedLayer === "window" && !windowAvailable) return;
       const pending = [...s.drafts.entries()].some(([kind, draft]) => draft.pending || taskOf(s, kind) && dirty(taskOf(s, kind), draft));
       if (pending) { s.bad = true; s.notice = "请先保存或放弃当前范围的改动，再切换配置作用域。"; render(); return; }
-      s.layer = selectedLayer; s.status = null; s.drafts.clear(); s.selection = []; s.expanded = null; s.drawer = null; refresh(); return;
+      s.layer = selectedLayer; s.status = null; s.drafts.clear(); s.selection = []; s.expanded = null; s.drawer = null; s.followMatrixOpen = false; s.followMatrixDraft = {}; refresh(); return;
     }
     const policyMode = event.target.closest("[data-model-pm]");
     if (policyMode) { s.pm = policyMode.dataset.modelPm; render(); return; }
@@ -1420,6 +1662,38 @@ window.CompanionModelsPage = (() => {
     if (s.sub === "pol") { ruleClick(s, event); return; }
     if (event.target.closest("[data-global-default-save]")) { void saveGlobalDefaults(s); return; }
     if (event.target.closest("[data-global-default-reset]")) { syncGlobalDraft(s, true); s.globalNotice = ""; s.globalBad = false; render(); return; }
+    if (event.target.closest("[data-follow-matrix-toggle]")) {
+      s.followMatrixOpen = !s.followMatrixOpen;
+      s.followMatrixDraft = s.followMatrixOpen ? seedFollowMatrixDraft(s) : {};
+      render(); return;
+    }
+    if (event.target.closest("[data-follow-matrix-cancel]")) {
+      s.followMatrixOpen = false; s.followMatrixDraft = {};
+      render(); return;
+    }
+    const followAllToggle = event.target.closest("[data-follow-matrix-all]");
+    if (followAllToggle) {
+      const nextChecked = followAllToggle.dataset.followMatrixAll === "1";
+      s.followMatrixDraft ||= seedFollowMatrixDraft(s);
+      for (const task of nonCoreTasks(s)) {
+        const draft = s.drafts.get(task.kind);
+        if (!draft || draft.pending || draft.stale) continue;
+        if (nextChecked && unfollowableParent(s, task)) continue;
+        s.followMatrixDraft[task.kind] = nextChecked;
+      }
+      render(); return;
+    }
+    if (event.target.closest("[data-follow-matrix-apply]")) { void applyFollowMatrix(s); return; }
+    if (event.target.closest("[data-global-follow-all]")) {
+      restoreRouteInherit(s, nonCoreTasks(s).map(task => task.kind));
+      return;
+    }
+    const rowFollow = event.target.closest("[data-model-route-follow]");
+    if (rowFollow) {
+      if (s.busy || s.loading || s.denied) return;
+      restoreRouteInherit(s, [rowFollow.dataset.modelRouteFollow]);
+      return;
+    }
     if (event.target.closest("[data-model-quick-toggle]")) {
       const opening = !s.quickOpen;
       s.quickOpen = opening;
@@ -1511,6 +1785,7 @@ window.CompanionModelsPage = (() => {
     if (view) { s.view = view.dataset.modelView; render(); return; }
     const action = topAction; if (!action || s.busy) return;
     if (action === "clear-selection") { s.selection = []; s.rule.report = null; if (!syncSelectionInPlace(s)) render(); return; }
+    if (action === "inherit-route") { restoreRouteInherit(s, selected(s)); return; }
     if (action === "inherit") { restoreInherit(s, selected(s)); return; }
     if (action === "discard-all") { discard(s, selected(s).length ? selected(s) : snapshot(s).map(task => task.kind)); return; }
     if (action === "save-all") { const kinds = snapshot(s).map(task => task.kind); saveTasks(s, kinds); return; }
@@ -3220,10 +3495,11 @@ window.CompanionModelsPage = (() => {
     const html = `${picked.length ? `<div class="model-selbar" role="status">
       <span class="model-sel-count">已选 <strong>${picked.length}</strong> 项任务 · 涉及 <b>${providers.size}</b> 个提供方</span>
       ${total ? `<span class="model-bar${done === total && okCount === total ? " full" : ""}"><i style="width:${Math.round(done / total * 100)}%"></i></span>` : ""}
-      <select data-model-assign aria-label="批量指派主模型提供方" ${disabled ? "disabled" : ""}><option value="">批量指派主模型…</option>${providerOpts}</select>
+      <select data-model-assign aria-label="批量指派主模型提供方" ${disabled ? "disabled" : ""}><option value="">批量指派主模型…</option><option value="__inherit__">始终跟随上级（陪伴通用模型）</option>${providerOpts}</select>
       <select data-model-assign-fallback aria-label="批量指派备用模型提供方" ${disabled ? "disabled" : ""}><option value="">批量指派备用模型…</option><option value="__inherit__">跟随上级默认</option><option value="__none__">不使用备用模型</option>${providerOpts}</select>
       <span class="model-grow"></span>
-      <button type="button" class="button small" data-model-action="inherit" ${disabled ? "disabled" : ""}>恢复跟随上级</button>
+      <button type="button" class="button small" data-model-action="inherit-route" ${disabled ? "disabled" : ""} title="仅恢复主/备模型跟随上级，保留自定义提示词与参数">主备跟随上级</button>
+      <button type="button" class="button small" data-model-action="inherit" ${disabled ? "disabled" : ""} title="将主备模型、提示词、超时与全部字段重置为跟随上级">全部恢复继承</button>
       <button type="button" class="button small primary" data-map-test ${s.rule.testing ? "disabled" : ""}>${s.rule.testing ? "测试中…" : "批量测试"}</button>
       <button type="button" class="button small" data-model-action="clear-selection" data-map-clear ${s.rule.testing ? "disabled" : ""}>取消选择</button>
     </div>` : ""}
@@ -4390,7 +4666,7 @@ window.CompanionModelsPage = (() => {
     windowAvailable=Object.hasOwn(options,"endpoint") || !product.selection || Boolean(product.selection()?.target_id);
     key = "companion-model-edit.v2:" + JSON.stringify([identity.installation_id, identity.operator_id, taskPath, windowAvailable]);
     state = states.get(key) || { status: null, drafts: new Map(), selection: [], expanded: null, layer: "role", view: "tasks", custom: null, lane: "all", providerFilter: null, query: "", sub: "cfg", av: "slot", pm: "kw", slotDraft: {}, quickOpen: false, legendOpen: false, groupCollapsed: {}, advOpen: {}, providerTests: {}, testing: new Set(),
-      globalDraft: null, globalBusy: false, globalNotice: "", globalBad: false, globalRestartRequired: false,
+      globalDraft: null, globalBusy: false, globalNotice: "", globalBad: false, globalRestartRequired: false, followMatrixOpen: false, followMatrixDraft: {},
       drawer: null, expOpen: {}, pol: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00" },
       tab: "fn",
       voice: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: false, bad: false, notice: "", ui: { lang: "ja" },
@@ -4406,7 +4682,7 @@ window.CompanionModelsPage = (() => {
       loading: false, busy: false, bad: false, denied: false, notice: "" };
     state.layer ||= "role"; if(!windowAvailable)state.layer="role"; state.providerTests ||= {}; state.testing ||= new Set();
     state.quickOpen = Boolean(state.quickOpen); state.legendOpen = Boolean(state.legendOpen); state.groupCollapsed ||= {}; state.advOpen ||= {};
-    state.globalDraft ??= null; state.globalBusy = false; state.globalNotice ||= ""; state.globalBad = Boolean(state.globalBad); state.globalRestartRequired = Boolean(state.globalRestartRequired);
+    state.globalDraft ??= null; state.globalBusy = false; state.globalNotice ||= ""; state.globalBad = Boolean(state.globalBad); state.globalRestartRequired = Boolean(state.globalRestartRequired); state.followMatrixOpen = Boolean(state.followMatrixOpen); state.followMatrixDraft ||= {};
     /* 展开状态按对象保存：刷新、切任务、切页回来都保持上次展开的分组，
        不再每次回到“全收起”或“全展开”。 */
     state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) }; state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { type: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";

@@ -64,7 +64,8 @@ from .tools import CompositeAstrBotToolPort
 from .native import HostAccount, HostPersona, NativePrivateBridge, check_version, persona_instruction, route_id
 from companion_v2.model_gateway.pricing import tariff_resolver_for
 from .provider import AstrBotTextProvider, REPLY_TASK_CAPABILITIES, UsageTariff, provider_fingerprint
-from .provider_catalog import TextProviderSettings, assemble_providers, attach_native_video, loaded_routing
+from .provider_catalog import (TextProviderSettings, apply_global_fallback_profiles,
+                               assemble_providers, attach_native_video, loaded_routing)
 from .staging_config import DELIVERY_CAPABILITY, DELIVERY_GRANT_ID
 from .staging_delivery import delivery_grants, require_delivery_access
 
@@ -341,6 +342,8 @@ class AstrBotStagingSession:
                     phone_profile(profile.provider_id, max_output_tokens=min(1024, profile.max_output_tokens)),
                     *native_video_profiles) + self.writing_profiles + (self.reading_profile,) + authoring_profiles(
                         profile.provider_id, draft_tokens=profile.max_output_tokens)
+        local_providers = tuple((model.binding.provider, model.local_provider()) for model in self.models)
+        profiles = apply_global_fallback_profiles(profiles, fallback_provider_id, local_providers)
         # The host budget is a reply budget; structural tasks register a larger default.
         profiles = with_thinking_margins(profiles)
         registry_fields = configuration_fields(profiles)

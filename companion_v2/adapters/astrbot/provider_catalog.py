@@ -20,7 +20,8 @@ import json
 from logging import getLogger
 
 from companion_v2.execution.models import ProviderBinding, TaskError
-from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS
+from companion_v2.model_gateway.fallbacks import fallback_ids
+from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS, provider_supports_task
 from .provider import AstrBotTextProvider, UsageTariff, provider_fingerprint
 
 logger = getLogger(__name__)
@@ -168,6 +169,30 @@ def loaded_routing(fallback_provider_id, replacement_rules, provider_ids):
         logger.warning("Ignoring saved model routes for AstrBot providers that are not currently loaded")
     encoded = replacement_rules if len(active) == len(rules) else json.dumps(active, ensure_ascii=False, separators=(",", ":"))
     return fallback, encoded
+
+
+def apply_global_fallback_profiles(profiles, fallback_provider_id, local_providers):
+    """Apply capability-checked global default fallbacks to every task profile without one."""
+    backups = fallback_ids(fallback_provider_id)
+    if not backups:
+        return profiles
+    providers_by_id = dict(local_providers)
+    updated = []
+    for profile in profiles:
+        if profile.default_fallback:
+            updated.append(profile)
+            continue
+        eligible = [
+            provider_id for provider_id in backups
+            if provider_id != profile.default_provider
+            and provider_id in providers_by_id
+            and provider_supports_task(profile.kind, profile.capabilities, providers_by_id[provider_id])
+        ]
+        if eligible:
+            updated.append(replace(profile, default_fallback="\n".join(eligible)))
+        else:
+            updated.append(profile)
+    return tuple(updated)
 
 
 def assemble_providers(context, *, bridge, native_types, primary_id, additional=(), defaults=None,
