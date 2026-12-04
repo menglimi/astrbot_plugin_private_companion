@@ -202,6 +202,7 @@
     wecom: "企业微信",
     wecom_ai_bot: "企业微信 AI 机器人",
     weixin_official_account: "微信公众号",
+    douyin: "抖音",
     lark: "飞书机器人",
     discord: "Discord",
     slack: "Slack",

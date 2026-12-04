@@ -86,7 +86,7 @@
   const personFilter = person => isPrivateUser(person) ? "stable"
     : person?.group_member ? "temporary" : person ? "discovered" : null;
   const accountPlatform = item => ({
-    telegram:"Telegram", wechat_native:"微信", weixin_oc:"微信",
+    telegram:"Telegram", wechat_native:"微信", weixin_oc:"微信", douyin:"抖音",
     default:"QQ", qq:"QQ", aiocqhttp:"QQ", onebot:"QQ", qq_official:"QQ", qq_official_webhook:"QQ",
   })[item.platform_name || item.platform_id || item.platform] || "账号";
   const peerLabel = item => {
