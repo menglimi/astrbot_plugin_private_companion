@@ -17,6 +17,7 @@ from .media import manifest_hash, payload_hash
 
 
 VERSION = "delivery.history.v1"
+_NATIVE_HISTORY_SYNC_OWNERS = frozenset({"proactive.contact", "agenda.reminder"})
 DEFAULT_ITEMS = 8
 MAX_ITEMS = 64
 MAX_REFERENCES = MAX_ITEMS * 64
@@ -140,7 +141,9 @@ class BackgroundHistory:
                     root["_history_round"] = "delivery:" + digest([request.owner, request.logical_key])
                     root["_history_part"] = {"sequence": request.sequence + 1,
                                              "part_count": request.part_count}
-                    if request.owner == "proactive.contact":
+                    if body.image_manifests:
+                        root["_history_image_count"] = len(body.image_manifests)
+                    if request.owner in _NATIVE_HISTORY_SYNC_OWNERS:
                         router = getattr(self.delivery, "private_account_router", None)
                         actual = router.actual_context(identifier) if router is not None else None
                         if actual is None or actual.key == context.key:
