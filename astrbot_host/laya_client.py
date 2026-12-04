@@ -194,7 +194,7 @@ def _local_router(local_model_path=""):
         return cached
 
 
-def _local_predict(state: str, questions: dict, *, local_model_path=""):
+def _local_predict(state: str, questions: dict, *, local_model_path="", raw_state: bool = False):
     router_started = perf_counter()
     router, lock = _local_router(local_model_path)
     router_setup_ms = round((perf_counter() - router_started) * 1000)
@@ -218,7 +218,11 @@ def _local_predict(state: str, questions: dict, *, local_model_path=""):
                 # retry is interrupted before any CPU inference can begin.
                 warnings.filterwarnings("error", message=r"Warning: GPU memory exceeded during inference\..*",
                                        category=RuntimeWarning)
-                result = router.predict(render_model_state(state), questions, model=DEFAULT_MODEL)
+                result = router.predict(
+                    state if raw_state else render_model_state(state),
+                    questions,
+                    model=DEFAULT_MODEL,
+                )
             prediction_ms = round((perf_counter() - prediction_started) * 1000)
             fallback_after = getattr(agent, "cpu_fallback_count", None)
             device_after = str(getattr(agent, "device", "unknown"))
@@ -246,7 +250,7 @@ def _local_predict(state: str, questions: dict, *, local_model_path=""):
         raise LayaClientError("laya_inference_failed", f"Laya 本地推理失败：{type(error).__name__}: {error}") from error
 
 
-async def _run_local_predict(state: str, questions: dict, *, local_model_path=""):
+async def _run_local_predict(state: str, questions: dict, *, local_model_path="", raw_state: bool = False):
     loop = asyncio.get_running_loop()
     queued_at = perf_counter()
     profile = {}
@@ -256,6 +260,8 @@ async def _run_local_predict(state: str, questions: dict, *, local_model_path=""
         _LOCAL_PREDICTION_TRACE.value = {}
         try:
             options = {"local_model_path": local_model_path} if local_model_path.strip() else {}
+            if raw_state:
+                options["raw_state"] = True
             return _local_predict(state, questions, **options)
         finally:
             profile.update(getattr(_LOCAL_PREDICTION_TRACE, "value", {}))
@@ -1108,6 +1114,72 @@ class LayaDecisionClient:
             accept_boolean=True,
         )
         return choice == "join"
+
+    async def classify_choice(self, head: str, question: dict, state: str, *,
+                              allowed_choices, timeout_seconds: float | None = None) -> str:
+        """Classify one bounded single-head choice question with float32-safe validation."""
+        from companion_v2.proactive.cadence import validate_choice_answer_float32_safe
+
+        if type(head) is not str or not head.strip() or not isinstance(question, dict):
+            raise LayaClientError("laya_facts_invalid", "choice classification requires a head and question")
+        allowed = tuple(str(item) for item in (allowed_choices or ()) if isinstance(item, str) and item)
+        if not allowed:
+            raise LayaClientError("laya_facts_invalid", "choice classification requires allowed choices")
+        effective_timeout = float(self.timeout_seconds)
+        if timeout_seconds is not None and type(timeout_seconds) in (int, float) and timeout_seconds > 0:
+            effective_timeout = min(effective_timeout, float(timeout_seconds))
+        self.last_trace = {}
+        questions = {head: question}
+        model_state = str(state or "")[:8000]
+        self.last_trace = {
+            "request": {"model": self.model, "state": model_state, "questions": questions, "sent": False},
+            "response": None,
+            "processing": {"stages": [{"name": "request_preparation", "status": "ok"}]},
+        }
+        raw_result, local_runtime = None, None
+        if self.mode == "local":
+            _require_cuda()
+            if local_runtime_status(local_model_path=self.local_model_path)["local_runtime_state"] == "warming":
+                raise LayaClientError("laya_initializing", "Laya 本地模型正在预热")
+            try:
+                self.last_trace["request"]["sent"] = True
+                options = {"local_model_path": self.local_model_path} if self.local_model_path.strip() else {}
+                raw_result, local_runtime = await asyncio.wait_for(
+                    _run_local_predict(model_state, questions, raw_state=True, **options), timeout=effective_timeout)
+            except asyncio.TimeoutError as error:
+                raise LayaClientError("laya_inference_timeout", "Laya 本地语义分类超时") from error
+            self.last_trace["response"] = {"format": "python_object",
+                "body": _diagnostic_response_text(raw_result),
+                "value": raw_result if type(raw_result) is dict else None}
+        else:
+            self.last_trace["request"]["sent"] = True
+            if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
+                raw_body = await self._post(model_state, questions, timeout_seconds=effective_timeout)
+            else:
+                try:
+                    raw_body = await asyncio.wait_for(
+                        self._post(model_state, questions), timeout=effective_timeout)
+                except asyncio.TimeoutError as error:
+                    raise LayaClientError("laya_inference_timeout", "Laya 语义分类超时") from error
+            self.last_trace["response"] = {"format": "json", "body": raw_body}
+            raw_result = self._parse_body(raw_body)
+            self.last_trace["response"]["value"] = raw_result
+        if type(raw_result) is not dict:
+            raise LayaClientError("laya_response_invalid", "Laya choice result is not an object")
+        answers = raw_result.get("answers")
+        answer = answers.get(head) if isinstance(answers, dict) else None
+        choice = validate_choice_answer_float32_safe(answer, allowed)
+        if choice is None:
+            raise LayaClientError("laya_contract_invalid", f"Laya returned an unsupported {head} category")
+        if self.mode == "local":
+            _LOCAL_READY.add(_source_key(self.local_model_path))
+        self.last_trace["processing"] = {"stages": [
+            {"name": "inference", "status": "ok"},
+            {"name": "contract_conversion", "status": "ok"}],
+            head: choice}
+        if local_runtime is not None:
+            self.last_trace["processing"]["local_runtime"] = local_runtime
+        return choice
 
     async def classify_dsh_task(self, summary: dict) -> dict:
         """Classify bounded DSH evidence using the existing decision backend."""

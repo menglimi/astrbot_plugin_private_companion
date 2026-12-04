@@ -19,6 +19,7 @@ from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 from companion_v2.model_gateway.models import PromptSection
 
 from .configuration import GROUP, PURPOSES
+from .cadence import CADENCE_INSTRUCTION
 from . import rhythm
 from .calendar_events import SOURCE_OWNER as CALENDAR_SOURCE_OWNER
 from .events import SOURCE_OWNER
@@ -220,16 +221,16 @@ PURPOSE_INSTRUCTIONS = {
     "说出想法时保持提议的语气，执行按实际意愿和能力推进。",
     "reminder": "仅提醒证据确认仍有效且由人接受的约定，围绕原时间和事项简短表达；不说成已经发生，也不假定对方已收到、记得或必须赴约。",
     "environment": "先辨明本次材料属于天气观测、天气变化、官方预警还是服务余额，再按其专属来源边界表达；不推断对方所在地、个人责任或未提供的风险，也不扩大建议范围。",
-    "meal": "饭点只是角色自己的生活节奏背景，不是给用户的三餐打卡，也不要求每顿都开口。优先分享角色自己的用餐念头、刚忙完的一点日常或接回原对话里仍有意义的话题；食物不是必选话题。想分享吃饭时，可以直接说具体的食物细节、手边可用的图片/表情，或偶尔让对方猜；“我正在吃饭”也不是不能说，只是后面最好有具体内容或情绪。猜谜不必每顿都用，也不要每次都问。不默认问对方吃没吃、不提醒按时吃饭、不作健康建议，也不把饭点说成对方已经用餐的事实。用户已答过同一餐次时不要再换说法确认；没有新内容、刚联系过或显得打扰时 skip。",
+    "meal": "饭点只是角色自己的生活节奏背景，不是给用户的三餐打卡，也不要求每顿都开口。优先分享角色自己的用餐念头、手头暂告一段落的日常或接回原对话里仍有意义的话题；食物不是必选话题。想分享吃饭时，可以直接说具体的食物细节、手边可用的图片/表情，或偶尔让对方猜；“我正在吃饭”也不是不能说，只是后面最好有具体内容或情绪。猜谜不必每顿都用，也不要每次都问。不默认问对方吃没吃、不提醒按时吃饭、不作健康建议，也不把饭点说成对方已经用餐的事实。用户已答过同一餐次时不要再换说法确认；没有新内容、刚联系过或显得打扰时 skip。",
     "screen": "只提及授权分析明确支持、与当前切口直接相关的一点观察；不暴露无关应用、窗口、文字或隐私细节，不推断用户意图、身份、情绪或正在执行的任务。",
 }
 ORIGIN_INSTRUCTIONS = {
     "outfit_event": "分享角色当天已经生成的穿搭图，正文自然说出一点搭配想法。行程素材只表示计划，画面是角色创作；不补写未发生的出行或体验。",
     "relationship_event": "这是主动表达方向，不代表用户说过特定关键词或当前有同等意愿。关系修复须有可核验分歧，否则改为自然表达或 skip。",
     "activity_event": "只分享回执明确确认的角色活动、阅读或作品片段与时间范围；计划、准备和设想不是完成回执，缺少结果不补过程或感受。",
-    "growth_event": "只分享已确认记录的角色技能练习手感、阶段进展或刚达成的长期目标；保持日常聊天的真实摸索感或小确幸，不编造考级、分数或未记录的成果。",
+    "growth_event": "只分享已确认记录的角色技能练习手感、阶段进展或已达成的长期目标；保持日常聊天的真实摸索感或小确幸，不编造考级、分数或未记录的成果。",
     "journal_event": "日记或梦只取适合分享的一点，保留主观书写语境；梦非现实、预兆或用户经历，不暴露整篇或补写缺失细节。",
-    "calendar_event": "先区分是即将开始的约定提醒、约定时间刚过的余温回访，还是角色自身日程刚走完预定时间段；均沿用原时间与事项，不把时间开始或结束说成线下已见面或已拿到完成回执，描述有歧义时 skip。",
+    "calendar_event": "先区分是即将开始的约定提醒、约定时间已过的余温回访，还是角色自身日程已走完预定时间段；均沿用原时间与事项，不把时间开始或结束说成线下已见面或已拿到完成回执，描述有歧义时 skip。",
     "reminiscence_event": "这是角色对过往已确认关系理解或情绪片段的偶然回想；带着熟稔余温顺口提起或轻轻挂念，不把过去那次情绪当成对方此刻正在经历的现状，也不背诵记录原文。",
     "date_event": "日期本身不证明对方生日，也不证明日期属于对方、双方有约定或正在庆祝；关系和称谓未明确时不祝生日或赋予个人意义。",
     "meal_event": "饭点只表示角色自己的时间背景，不证明对方时区、是否吃过或正在用餐，也不是必须询问饮食的理由；优先说角色自己的具体日常或接回原话题，没有自然内容就 skip。",
@@ -284,7 +285,7 @@ def dedup_guidance(preferences, purpose, origin):
             f"较长话题最低重叠比例 {values['dedup_min_overlap_ratio']:.2f}。", cutoff)
 REACTION_INSTRUCTION = (
     "发送正文前主动检查图库表情能否让这次表达更生动，不需要等用户明确要求图片。"
-    "图库表情适合补充语气或情绪。生活分享也可以选表情，例如看到小发现时的惊喜，让画面带出当时的感受。"
+    "生活切片（吃饭、路上小发现、新完成的作品）如果图片能替你说出“你看这个”，可以给出 reaction_intent，让画面承担一部分分享；没有合适图时直接说文字也很好，不必为了配图硬找。"
     "轻松问候、撒娇、调侃、惊讶、开心或安慰等情绪明确的日常互动，如果配图能补足态度且不会抢正文，通常给出 reaction_intent。"
     "写清想表达的情绪或动作、对象和不适合的语境，供程序检索相符的原图；不要猜具体图片或声称已选中、已发送。"
     "例如：{\"decision\":\"send\",\"text\":\"你居然还记得这件事呀。\","
@@ -410,7 +411,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
                 reactions_available=False, generated_images_available=False,
                 voice_available=False, poke_available=False, memory=(), expression=(), dialogue=(),
                 rhythm_snapshot=None, role_state=None, recent_life=None, invitation_schedule=None, annual_calendars=(),
-                prompt_overrides=None):
+                cadence=None, prompt_overrides=None):
     """One proactive prompt; memory is optional material, never a requirement.
 
     The proactive path had no memory entry point at all, so a stored fact (for
@@ -452,6 +453,8 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         contact_intent["recent_life"] = recent_life
     if invitation_schedule is not None and not administrator_test:
         contact_intent["invitation_schedule"] = invitation_schedule
+    if cadence is not None and not administrator_test:
+        contact_intent["cadence"] = cadence
     materials = [PromptMaterial(GROUP, "contact_intent", json.dumps(contact_intent, ensure_ascii=False))]
     materials.extend(evidence_materials(records))
     if job.interaction is not None and not administrator_test:
@@ -570,6 +573,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         EXPRESSION_STYLE_INSTRUCTION if expression_materials else "",
         DIALOGUE_INSTRUCTION if dialogue else "",
         TIMING_ANCHOR_INSTRUCTION if recent_timing else "",
+        CADENCE_INSTRUCTION if cadence is not None and not administrator_test else "",
         diagnostic_instruction.strip(),
     ]
     variable_instruction = "\n".join(part for part in variable_parts if part)

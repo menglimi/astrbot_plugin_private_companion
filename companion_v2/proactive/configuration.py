@@ -12,6 +12,8 @@ from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, FieldRegistry, ValueKind
 from companion_v2.foundation.refs import ScopeKind, normalize_utc
 
+from .cadence import (DEFAULT_CADENCE_ENGINE, DEFAULT_EXPRESSION_STYLE,
+                      normalize_cadence_engine, normalize_expression_style)
 from .news_sources import NewsSource, SOURCE_KINDS, news_uid, news_url
 from .prompt_templates import PROMPT_DEFAULTS, checked_template
 from .rhythm_configuration import (
@@ -185,6 +187,10 @@ class ContactField(FieldDefinition):
                 return intensity_preset(value)
             if self.field_id.endswith(".generation_mode") and value not in ("single", "two_stage"):
                 raise ValueError("generation mode must be single or two_stage")
+            if self.field_id.endswith(".proactive_expression_style"):
+                return normalize_expression_style(value)
+            if self.field_id.endswith(".proactive_cadence_engine"):
+                return normalize_cadence_engine(value)
             if self.field_id.endswith(".proactive_hour_activity_curve"):
                 return curve_text(value)
             if self.field_id.endswith(tuple(".greeting_" + name + "_window" for name in ANCHOR_WINDOW_NAMES)):
@@ -230,6 +236,8 @@ class ContactField(FieldDefinition):
 def configuration_fields():
     defaults = {"enabled": False, "pause_until": "", "note": "", "style_prompt": "",
                 "generation_mode": "single", "quiet_enabled": False,
+                "proactive_expression_style": DEFAULT_EXPRESSION_STYLE,
+                "proactive_cadence_engine": DEFAULT_CADENCE_ENGINE,
                 "quiet_start": "23:00", "quiet_end": "07:00", "quiet_timezone": "Asia/Shanghai",
                 "meal_checkin_enabled": False, "meal_lunch_time": "12:00", "meal_dinner_time": "18:00",
                 "date_checkin_enabled": False, "date_checkin_time": "09:00", "important_dates": "[]",
@@ -369,7 +377,7 @@ def configuration_fields():
             ("generation_history_limit", 8, 0, 64),
             ("history_max_chars", 8192, 0, 8192),
             ("planning_history_material_limit", 3, 0, 24),
-            ("writing_history_material_limit", 2, 0, 24),
+            ("writing_history_material_limit", 5, 0, 24),
             ("official_alert_poll_minutes", 5, 1, 1440),
             ("weather_sample_minutes", 60, 10, 1440))) + (ContactField(
         GROUP + ".unanswered_max_interval_multiplier", GROUP, GROUP, ValueKind.WEIGHT, 2.2,

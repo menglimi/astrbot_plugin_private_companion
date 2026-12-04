@@ -300,6 +300,7 @@ class CompanionApplication:
         # resolved per conversation context so one shared application can serve
         # multiple targets and roles without sharing credentials.
         self.laya_decision_resolver = None
+        self.decision_provider_resolver = None
         self.image_review = None
         # Reserve a child slot for each concurrently running parent when tools are installed.
         self.worker_limit = limits.foreground_slots // 2 if external is not None else limits.foreground_slots
@@ -718,6 +719,14 @@ class CompanionApplication:
             raise ValueError("Laya decision resolver must be callable or None")
         self.laya_decision_resolver = resolver
         self.messages.laya_decision_resolver = resolver
+        self.proactive.laya_decision_resolver = resolver
+
+    def attach_decision_provider(self, resolver):
+        """Attach an optional host SystemOne/JEV decision provider resolver (zero hard dependency)."""
+        if resolver is not None and not callable(resolver):
+            raise ValueError("decision provider resolver must be callable or None")
+        self.decision_provider_resolver = resolver
+        self.proactive.decision_provider_resolver = resolver
 
     async def start(self, *, expected_task_generation, expected_model_generation):
         async with self._closing:

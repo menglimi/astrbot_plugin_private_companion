@@ -10,6 +10,7 @@ from companion_v2.system_prompts.background_rules import (
 from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 
+from .cadence import CADENCE_INSTRUCTION
 from .configuration import GROUP
 from . import rhythm
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
@@ -126,12 +127,26 @@ def plan_output(text):
     return data
 
 
+def _material_has_cadence(materials):
+    for item in materials:
+        if item.purpose != "contact_intent":
+            continue
+        try:
+            parsed = json.loads(item.payload)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("cadence") is not None:
+            return True
+    return False
+
+
 def write_request_for(base, job, records, preferences, *, reactions_available, voice_available,
                       poke_available, extra_instruction, variable_extra_instruction="",
                       generated_images_available=False, prompt_overrides=None):
     overrides = prompt_overrides or {}
     brief = PromptMaterial(GROUP, "contact_brief", json.dumps(job.plan, ensure_ascii=False))
-    materials = (*_compact_materials(base, history_count=preferences.values.get("writing_history_material_limit", 2)), brief)
+    materials = (*_compact_materials(base, history_count=preferences.values.get("writing_history_material_limit", 5)), brief)
+    has_cadence = _material_has_cadence(materials)
     news = job.intent.purpose == "news" or "news_event" in (job.automatic_origin or {})
     greeting_event = (job.automatic_origin or {}).get("greeting_event")
     greeting = job.intent.purpose == "greeting" or greeting_event
@@ -169,6 +184,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
          "，参考长度约 " + str(preferences.values["voice_action_max_chars"]) + " 字。") if voice_available else "",
         WRITE_POKE_INSTRUCTION if poke_available else "",
         EXPRESSION_STYLE_INSTRUCTION if any(item.purpose == "learned_style" for item in materials) else "",
+        CADENCE_INSTRUCTION if has_cadence else "",
         variable_extra_instruction,
         _diagnostic_guidance(job, writing=True),
         "官方预警正文还须输出 coverage=covered 与从预警原文摘录的 coverage_quote。" if official_alert else "",

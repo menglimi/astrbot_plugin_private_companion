@@ -85,8 +85,8 @@ SYNTHETIC_DIAGNOSTIC_EVENTS = {
     "invitation": "角色的当日日程明确写着今天没有课，傍晚有一段空闲，正想出门透透气。用自己的口吻问对方想不想一起散步，给对方留选择的空间。",
     "reminder": "双方先前已接受一项一起听歌的约定，约定即将开始；角色主动提醒这一件事，不声称对方已经赴约或必须参加。",
     "meal": "角色自己的饭点到了，但这只是角色生活里的一个时间背景；角色可以分享自己此刻的一点具体日常或接回原对话，也可能决定不打扰。不推断对方是否用餐，不要求报平安，不把饭点写成每日打卡。",
-    "life": "角色刚把书桌上散落的纸页整理好，留出一块干净的小角落，想把这点生活变化和自己的感受分享给对方；不增加其他经历。",
-    "creation": "角色刚写下一句短句：给普通的一天留一盏小灯。想把这一句和自己的创作想法分享给对方；不杜撰书名或阅读进度。",
+    "life": "角色把书桌上散落的纸页整理好，留出一块干净的小角落，想把这点生活变化和自己的感受自然分享给对方；不增加其他经历。",
+    "creation": "角色记下一句短句：给普通的一天留一盏小灯。想把这一句和自己的创作想法自然分享给对方；不杜撰书名或阅读进度。",
     "news": "一则创作工具资讯介绍了把简单手绘变成小动画的功能；角色对这个亮点好奇，想分享自己的想法，不增加产品名、发布机构或未经提供的细节。",
     "environment": "角色配置地点的天气情境是晴、21℃；角色想分享一点自己的感受，不推断对方所在地、未来天气或出行需求。",
     "screen": "本轮屏幕情境仅包含一张普通拼图，颜色从浅蓝逐渐变深；角色对这个明确观察有一点想法想分享，不推断对方意图、任务或情绪。",
@@ -973,7 +973,7 @@ class ContactSchedule:
                 return None
             thought = Thought("conversation-burst-" + digest([burst.origin_contact_id, burst.index]),
                 opportunity, ThoughtKind.CONVERSATION,
-                f"这是同一阵念头里的第{burst.index + 1}条短消息，顺着刚才没说完的余韵自然补充一个具体细节或换个轻巧角度，不要重复上一条，说完即止。",
+                f"这是同一阵念头里的第{burst.index + 1}条短消息，顺着上一句没说完的余韵自然补充一个具体细节或换个轻巧角度，不要重复上一条，说完即止。",
                 EvidenceSnapshot(context.scope, at, (event.source,)), 1.0)
             return (context, opportunity, (ContactIntent("chat", thought),), batch["role_instruction"],
                     {**origin, "burst_event": burst.document()})
