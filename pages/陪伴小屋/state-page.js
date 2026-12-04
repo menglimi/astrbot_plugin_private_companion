@@ -679,7 +679,7 @@ window.CompanionStatePage = (() => {
         if(phaseMatch){
           window.CompanionStateMaintenance?.selectCycleView?.("expression");
           window.CompanionStateMaintenance?.selectPhase?.(phaseMatch[1]);
-        }else if(field==="cycle_expression_prompt"){
+        }else if(field==="cycle_expression_prompt"||field==="reply_cycle_hint_mode"){
           window.CompanionStateMaintenance?.selectCycleView?.("expression");
         }else{
           window.CompanionStateMaintenance?.selectCycleView?.("plan");

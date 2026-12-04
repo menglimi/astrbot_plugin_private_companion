@@ -1236,35 +1236,98 @@ window.CompanionMaintenancePage = (() => {
     return Math.max(1, Math.round(cjk * 1.15 + other / 3.8));
   }
 
+  const PREVIEW_SLOT_LABELS = {
+    task_prompt: "任务与人格前缀",
+    system: "System 规则",
+    user_context: "本轮 User 上下文",
+    round_guidance: "主动本轮指导",
+  };
+  const PREVIEW_SLOT_ORDER = ["task_prompt", "system", "user_context", "round_guidance"];
+
   function resolvePreviewBlocks(section, scene) {
     const blocks = Array.isArray(scene?.blocks) ? scene.blocks : [];
-    return blocks.map(block => {
+    const purposeOptions = Array.isArray(scene?.purpose_guidance_options) ? scene.purpose_guidance_options : [];
+    const selectedPurposeKey = state.systemPromptProactivePurpose || scene?.proactive_purpose || "chat";
+    const selectedPurpose = purposeOptions.find(opt => opt.key === selectedPurposeKey) || purposeOptions[0] || null;
+    return blocks.map(rawBlock => {
+      let block = rawBlock;
+      if (selectedPurpose && rawBlock.dynamic_kind === "proactive_purpose_guidance") {
+        block = {
+          ...rawBlock,
+          purpose: selectedPurpose.key,
+          purpose_label: selectedPurpose.label,
+          guidance_mode: selectedPurpose.mode,
+          label: "本轮目的表达指导（round_guidance） · " + selectedPurpose.label,
+          state: selectedPurpose.state,
+          active: selectedPurpose.active,
+          feature_active: selectedPurpose.feature_active,
+          text: selectedPurpose.text,
+          trigger_condition: selectedPurpose.trigger_condition,
+          inactive_reason: selectedPurpose.inactive_reason,
+          source_field: selectedPurpose.source_field,
+          edit_target: selectedPurpose.edit_target,
+          jump_target: selectedPurpose.jump_target,
+        };
+      } else if (selectedPurpose && rawBlock.dynamic_kind === "proactive_rhythm_guidance") {
+        block = {
+          ...rawBlock,
+          purpose: selectedPurpose.key,
+          purpose_label: selectedPurpose.label,
+          guidance_mode: selectedPurpose.mode,
+          state: selectedPurpose.rhythm_state,
+          active: true,
+          feature_active: true,
+          text: selectedPurpose.rhythm_text,
+          trigger_condition: selectedPurpose.rhythm_trigger_condition,
+          inactive_reason: "",
+          source_field: selectedPurpose.source_field,
+          edit_target: selectedPurpose.edit_target,
+          jump_target: selectedPurpose.jump_target,
+        };
+      }
       const field = block.key ? section.fields?.[block.key] : null;
       if (block.key && !field) return null;
       const editing = Boolean(block.key && block.key === state.systemPromptKey);
       const value = field ? (editing ? state.systemPromptDraft : section.settings?.[block.key]) : "";
       const text = field ? systemPromptPreviewText(block.key, field, value) : String(block.fixed || block.placeholder || block.text || "");
       const featureActive = block.feature_active !== false;
-      const disabled = Boolean(field && !text);
-      const active = field ? (featureActive && !disabled) : (block.fixed ? featureActive : true);
-      const isPlaceholder = !field && !block.fixed;
+      const isRuntimeGuidance = block.kind === "runtime_guidance";
+      const isPlaceholder = block.kind === "placeholder" || (!field && !block.fixed && !isRuntimeGuidance);
+      const disabled = field
+        ? !text
+        : (block.state === "disabled" || (isRuntimeGuidance && !text));
+      const active = field
+        ? (featureActive && !disabled)
+        : block.fixed
+          ? featureActive
+          : isRuntimeGuidance
+            ? (block.active !== false && featureActive && Boolean(text))
+            : (block.active !== false && featureActive);
       const defaultText = field ? String(field.default || "").trim() : "";
       const stateKind = field
         ? (editing && systemPromptDirty() ? "editing" : disabled ? "disabled" : text === defaultText ? "default" : "custom")
-        : block.fixed ? "fixed" : "placeholder";
+        : block.fixed
+          ? "fixed"
+          : (block.state || (isPlaceholder ? "placeholder" : "default"));
       const sourceLabel = !active && !disabled
         ? "条件未触发"
         : stateKind === "editing" ? "编辑中的替换文本"
           : stateKind === "disabled" ? "已停用"
             : stateKind === "default" ? "内置默认"
-              : stateKind === "custom" ? "角色替换"
-                : stateKind === "fixed" ? "程序协议" : "材料占位";
+              : stateKind === "custom" ? (field ? "角色替换" : "自定义配置")
+                : stateKind === "fixed" ? "程序协议" : "动态上下文";
+      const slot = block.injection_slot || (field || block.fixed ? "system" : "user_context");
+      const slotLabel = block.injection_slot_label || PREVIEW_SLOT_LABELS[slot] || slot;
+      const triggerCondition = block.trigger_condition || block.condition || "";
+      const sourceField = block.source_field || block.edit_target || (block.key ? "system.prompts." + block.key : "");
+      const jumpTarget = block.jump_target || (field ? {kind: "system_prompt", key: block.key, field: sourceField, label: sourceField} : null);
       const chars = active ? text.length : 0;
       const tokens = active && !isPlaceholder ? estimatePromptTokens(text) : 0;
       return {
-        block, field, editing, text, active, featureActive, disabled, isPlaceholder,
-        stateKind, sourceLabel, chars, rawChars: text.length, tokens,
-        inactiveReason: !active ? (disabled ? "此段已停用" : (block.inactive_reason || "当前角色设置未触发此段")) : "",
+        block, field, editing, text, active, featureActive, disabled, isPlaceholder, isRuntimeGuidance,
+        stateKind, sourceLabel, slot, slotLabel, triggerCondition, sourceField, jumpTarget,
+        chars, rawChars: text.length, tokens,
+        inactiveReason: !active ? (block.inactive_reason || (disabled ? "此段已停用" : "当前角色设置未触发此段")) : "",
       };
     }).filter(Boolean);
   }
@@ -1278,46 +1341,103 @@ window.CompanionMaintenancePage = (() => {
     const totalTokens = resolved.reduce((sum, item) => sum + (item.active && !item.isPlaceholder ? item.tokens : 0), 0);
     const customizedCount = resolved.filter(item => item.stateKind === "custom" || item.stateKind === "editing").length;
     const inactiveCount = resolved.filter(item => !item.active).length;
-    const visible = state.systemPromptActiveOnly ? resolved.filter(item => item.active) : resolved;
+    const slotCounts = {};
+    for (const item of resolved) {
+      if (item.active) slotCounts[item.slot] = (slotCounts[item.slot] || 0) + 1;
+    }
+    const presentSlots = PREVIEW_SLOT_ORDER.filter(slot => resolved.some(item => item.slot === slot));
+    const activeSlotFilter = presentSlots.includes(state.systemPromptSlotFilter) ? state.systemPromptSlotFilter : "all";
+    const visible = resolved.filter(item =>
+      (!state.systemPromptActiveOnly || item.active)
+      && (activeSlotFilter === "all" || item.slot === activeSlotFilter)
+    );
+    const purposeOptions = Array.isArray(current.purpose_guidance_options) ? current.purpose_guidance_options : [];
+    const selectedPurposeKey = state.systemPromptProactivePurpose || current.proactive_purpose || "chat";
+    const purposeSelector = purposeOptions.length
+      ? '<label class="maint-prompt-field maint-system-preview-purpose"><span><strong>预览联系目的</strong><small>切换契机核对本轮指导与节奏提示</small></span>' +
+        '<select data-system-preview-purpose>' + purposeOptions.map(opt => {
+          const modeTag = opt.mode === "off" ? " · 已关引导" : opt.mode === "custom" ? " · 自定义" : "";
+          return '<option value="' + escapeHtml(opt.key) + '"' + (opt.key === selectedPurposeKey ? ' selected' : '') + '>' +
+            escapeHtml(opt.label + " (" + opt.key + ")" + modeTag) + '</option>';
+        }).join('') + '</select></label>'
+      : '';
+    const slotFilters = presentSlots.length > 1
+      ? '<div class="maint-system-preview-slots" role="group" aria-label="按注入位置筛选">' +
+        '<button type="button" class="maint-system-preview-slot-btn' + (activeSlotFilter === "all" ? ' is-active' : '') +
+        '" data-system-preview-slot-filter="all" aria-pressed="' + (activeSlotFilter === "all") + '">全部槽位 <b>' +
+        number(resolved.filter(item => item.active).length) + '</b></button>' +
+        presentSlots.map(slot => '<button type="button" class="maint-system-preview-slot-btn' +
+          (activeSlotFilter === slot ? ' is-active' : '') + '" data-slot="' + escapeHtml(slot) +
+          '" data-system-preview-slot-filter="' + escapeHtml(slot) + '" aria-pressed="' + (activeSlotFilter === slot) + '">' +
+          escapeHtml(PREVIEW_SLOT_LABELS[slot] || slot) + ' <b>' + number(slotCounts[slot] || 0) + '</b></button>').join('') +
+        '</div>'
+      : '';
     const rows = visible.length ? visible.map(item => {
-      const {block, field, editing, text, active, isPlaceholder, stateKind, sourceLabel, rawChars, tokens, inactiveReason} = item;
-      const editTarget = block.edit_target || (block.key ? "system.prompts." + block.key : "");
+      const {block, field, editing, text, active, isPlaceholder, stateKind, sourceLabel,
+             slot, slotLabel, triggerCondition, sourceField, jumpTarget, rawChars, tokens, inactiveReason} = item;
+      const editTarget = sourceField || block.edit_target || (block.key ? "system.prompts." + block.key : "");
+      const isSettingJump = Boolean(!field && jumpTarget && jumpTarget.kind === "setting" && jumpTarget.group && jumpTarget.field);
+      const settingJumpAttrs = isSettingJump
+        ? ' data-preview-setting-jump data-jump-group="' + escapeHtml(jumpTarget.group) +
+          '" data-jump-section="' + escapeHtml(jumpTarget.section || "") +
+          '" data-jump-field="' + escapeHtml(jumpTarget.field) + '"'
+        : '';
       const heading = field
         ? '<button type="button" class="maint-text-action" data-system-prompt="' + escapeHtml(block.key) +
           '" data-system-preview-jump="' + escapeHtml(block.key) + '" title="点击跳转到 ' + escapeHtml(editTarget) + ' 编辑">' +
           escapeHtml(block.label) + '</button>'
-        : '<strong>' + escapeHtml(block.label) + '</strong>';
-      const conditionText = inactiveReason || block.condition || "";
+        : isSettingJump
+          ? '<button type="button" class="maint-text-action"' + settingJumpAttrs +
+            ' title="点击前往 ' + escapeHtml(editTarget) + ' 调整设置">' + escapeHtml(block.label) + '</button>'
+          : '<strong>' + escapeHtml(block.label) + '</strong>';
+      const conditionText = inactiveReason || triggerCondition || block.condition || "";
       const metrics = isPlaceholder
-        ? '<span class="maint-system-preview-metric">动态占位</span>'
+        ? '<span class="maint-system-preview-metric">动态上下文</span>'
         : '<span class="maint-system-preview-metric"><b' + (editing ? ' data-system-preview-count' : '') + '>' +
           number(rawChars) + ' 字</b>' + (active ? ' · 约 <b' + (editing ? ' data-system-preview-tokens' : '') + '>' +
           number(tokens) + ' Token</b>' : '') + '</span>';
       const jumpHint = field
         ? '<button type="button" class="maint-system-preview-edit" data-system-prompt="' + escapeHtml(block.key) +
           '" data-system-preview-jump="' + escapeHtml(block.key) + '">去编辑 <code>' + escapeHtml(editTarget) + '</code></button>'
+        : isSettingJump
+          ? '<button type="button" class="maint-system-preview-edit"' + settingJumpAttrs +
+            '>去设置 <code>' + escapeHtml(editTarget) + '</code></button>'
+          : '';
+      const slotBadge = '<span class="maint-system-preview-slot" data-slot="' + escapeHtml(slot) + '">' + escapeHtml(slotLabel) + '</span>';
+      const triggerMeta = conditionText || sourceField
+        ? '<span class="maint-system-preview-trigger">' +
+          (conditionText ? '<small>' + escapeHtml(conditionText) + '</small>' : '') +
+          (sourceField ? '<code class="maint-system-preview-source-code">' + escapeHtml(sourceField) + '</code>' : '') +
+          '</span>'
         : '';
       return '<details class="maint-prompt-default maint-system-preview-block' + (active ? '' : ' is-inactive') + '"' +
-        (editing ? ' open' : '') + ' data-preview-state="' + escapeHtml(active ? stateKind : 'inactive') + '"><summary>' +
-        '<span class="maint-system-preview-head">' + heading +
+        (editing ? ' open' : '') + ' data-preview-slot="' + escapeHtml(slot) +
+        '" data-preview-state="' + escapeHtml(active ? stateKind : 'inactive') + '"><summary>' +
+        '<span class="maint-system-preview-head">' + slotBadge + heading +
         '<span class="maint-system-preview-pill" data-state="' + escapeHtml(active ? stateKind : 'inactive') + '"' +
         (editing ? ' data-system-preview-source' : '') + '>' + escapeHtml(sourceLabel) + '</span>' + metrics + '</span>' +
-        (conditionText ? '<small>' + escapeHtml(conditionText) + '</small>' : '') + '</summary>' +
-        '<div class="maint-prompt-subhead"><span>' + escapeHtml(sourceLabel) + (inactiveReason ? ' · ' + escapeHtml(inactiveReason) : '') +
+        triggerMeta + '</summary>' +
+        '<div class="maint-prompt-subhead"><span>' + escapeHtml(slotLabel) + ' · ' + escapeHtml(sourceLabel) +
+        (inactiveReason ? ' · ' + escapeHtml(inactiveReason) : '') +
         '</span>' + jumpHint + '</div><pre' + (editing ? ' data-system-preview-draft' : '') + '>' +
-        escapeHtml(text || "此段已停用") + '</pre></details>';
-    }).join('') : '<div class="maint-prompt-list-state">当前场景没有生效段落。</div>';
+        escapeHtml(text || inactiveReason || "此段已停用") + '</pre></details>';
+    }).join('') : '<div class="maint-prompt-list-state">当前筛选下没有匹配的预览段落。</div>';
     return '<section class="maint-prompt-preview maint-system-preview" aria-label="按场景预览">' +
-      '<label class="maint-prompt-field"><span><strong>按场景预览（角色实况）</strong><small>按当前角色生效配置计算字数与 Token，点击段落名直接跳回编辑框</small></span>' +
+      '<div class="maint-system-preview-controls">' +
+      '<label class="maint-prompt-field"><span><strong>按场景预览（角色实况）</strong><small>标注注入位置、触发条件与来源设置，点击段落直接跳往对应配置</small></span>' +
       '<select data-system-prompt-scene>' + scenes.map(scene => '<option value="' + escapeHtml(scene.key) + '"' +
         (scene === current ? ' selected' : '') + '>' + escapeHtml(scene.label) + '</option>').join('') + '</select></label>' +
+      purposeSelector + '</div>' +
+      slotFilters +
       '<div class="maint-system-preview-bar"><div class="maint-system-preview-stats">' +
       '<span>生效 <strong data-system-preview-total-chars>' + number(totalChars) + '</strong> 字</span>' +
       '<span>约 <strong data-system-preview-total-tokens>' + number(totalTokens) + '</strong> Token</span>' +
       '<span>已修改 <strong>' + number(customizedCount) + '</strong> 段</span>' +
       '<span>未生效 <strong>' + number(inactiveCount) + '</strong> 段</span></div>' +
+      '<div class="maint-system-preview-bar-actions">' +
+      '<button type="button" class="maint-text-action" data-system-prompt-reload>刷新实况</button>' +
       '<label class="maint-system-preview-filter"><input type="checkbox" data-system-preview-active-only' +
-      (state.systemPromptActiveOnly ? ' checked' : '') + '><span>仅看生效段落</span></label></div>' +
+      (state.systemPromptActiveOnly ? ' checked' : '') + '><span>仅看生效段落</span></label></div></div>' +
       rows + '</section>';
   }
 
@@ -5088,6 +5208,22 @@ window.CompanionMaintenancePage = (() => {
       void loadLogs();
       return;
     }
+    const settingJump = target.closest("[data-preview-setting-jump]");
+    if (settingJump && state) {
+      const group = settingJump.dataset.jumpGroup || "";
+      const section = settingJump.dataset.jumpSection || "";
+      const field = settingJump.dataset.jumpField || "";
+      if (group && field && typeof window.CompanionSettingJump === "function") {
+        window.CompanionSettingJump({group, section, field});
+      }
+      return;
+    }
+    const slotFilter = target.closest("[data-system-preview-slot-filter]");
+    if (slotFilter && state) {
+      state.systemPromptSlotFilter = slotFilter.dataset.systemPreviewSlotFilter || "all";
+      render();
+      return;
+    }
     const systemPromptItem = target.closest("[data-system-prompt]");
     if (systemPromptItem && state) {
       if (state.systemPromptSaving) return;
@@ -5305,8 +5441,15 @@ window.CompanionMaintenancePage = (() => {
     if (!state) return;
     if (target.matches("[data-system-prompt-scene]")) {
       state.systemPromptScene = target.value;
+      state.systemPromptSlotFilter = "all";
       render();
       root?.querySelector?.("[data-system-prompt-scene]")?.focus();
+      return;
+    }
+    if (target.matches("[data-system-preview-purpose]")) {
+      state.systemPromptProactivePurpose = target.value || "chat";
+      render();
+      root?.querySelector?.("[data-system-preview-purpose]")?.focus();
       return;
     }
     if (target.matches("[data-system-preview-active-only]")) {
@@ -5534,7 +5677,9 @@ window.CompanionMaintenancePage = (() => {
       promptSaving: false, promptReloading: false, promptStale: false, promptMessage: "", promptMessageKind: "",
       promptOperationKey: "", promptOperationKind: "",
       systemPrompts: null, systemPromptsLoading: false, systemPromptsError: "",
-      systemPromptKey: "voice_rules", systemPromptScene: "reply", systemPromptActiveOnly: false, systemPromptDraft: "", systemPromptInitial: "", systemPromptToken: "",
+      systemPromptKey: "voice_rules", systemPromptScene: "reply", systemPromptActiveOnly: false,
+      systemPromptSlotFilter: "all", systemPromptProactivePurpose: "chat",
+      systemPromptDraft: "", systemPromptInitial: "", systemPromptToken: "",
       systemPromptMessage: "", systemPromptMessageKind: "", systemPromptSaving: false,
       systemPromptOperationKey: "", systemPromptOperationKind: "",
       logs: null, logsLoaded: false, logsLoading: false, logsError: "", logLevel: "", logQuery: ""};

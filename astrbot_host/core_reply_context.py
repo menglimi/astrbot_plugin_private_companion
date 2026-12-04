@@ -187,21 +187,37 @@ def _window_static_contract_features(application, context, settings, at) -> dict
     }
     role_state_owner = getattr(messages, "role_state_context", None)
     if role_state_owner is None:
-        features.update(role_state=False, mood=False, cycle=False, schedule=False)
+        features.update(role_state=False, role_state_feeling_only=False, state_band=False,
+                        mood=False, cycle=False, schedule=False)
     else:
         state_service = getattr(role_state_owner, "service", None)
         if state_service is not None and callable(getattr(state_service, "settings", None)):
             try:
                 state_values, _ = state_service.settings(context)
                 state_on = bool(state_values.get("enabled", False))
-                features["role_state"] = state_on
-                features["mood"] = bool(state_on and state_values.get("mood_enabled", False))
-                features["cycle"] = bool(state_on and state_values.get("cycle_enabled", False))
+                zero_intensity = state_values.get("humanized_state_intensity") == 0
+                feeling_only = (
+                    state_values.get("reply_state_injection_mode", "full") == "feeling_only"
+                    or zero_intensity
+                )
+                features["role_state"] = bool(state_on and not feeling_only)
+                features["role_state_feeling_only"] = bool(state_on and feeling_only)
+                features["state_band"] = bool(state_on and not zero_intensity)
+                features["mood"] = bool(state_on and not feeling_only and state_values.get("mood_enabled", False))
+                cycle_hint_mode = state_values.get("reply_cycle_hint_mode", "default")
+                features["cycle"] = bool(
+                    state_on
+                    and not feeling_only
+                    and state_values.get("cycle_enabled", False)
+                    and cycle_hint_mode != "off"
+                )
                 features["schedule"] = bool(state_on and state_values.get("calendar_enabled", True))
             except Exception:
-                features.update(role_state=True, mood=True, cycle=True, schedule=True)
+                features.update(role_state=True, role_state_feeling_only=False, state_band=True,
+                                mood=True, cycle=True, schedule=True)
         else:
-            features.update(role_state=True, mood=True, cycle=True, schedule=True)
+            features.update(role_state=True, role_state_feeling_only=False, state_band=True,
+                            mood=True, cycle=True, schedule=True)
 
     expr_owner = getattr(messages, "expression_style_context", None)
     if expr_owner is None:
@@ -551,13 +567,18 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         optional(name, load)
 
     def role_state():
+        from companion_v2.conversation.state_context import ConversationStateContext
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
         if not materials:
             return ""
+        base_instruction = (
+            owner.base_instruction(materials)
+            if callable(getattr(owner, "base_instruction", None))
+            else ConversationStateContext.base_instruction(materials)
+        )
         guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if "reply_cycle" in prompt_overrides else {}
-        return _material_section("角色当前状态", STATE_INSTRUCTION + owner.instruction(materials, **guidance),
-                                 materials)
+        return _material_section("角色当前状态", base_instruction + owner.instruction(materials, **guidance), materials)
 
     def expression_preferences():
         from companion_v2.conversation.reply_settings import GROUP

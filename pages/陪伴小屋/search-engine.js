@@ -322,7 +322,10 @@
     ["频控与主题策略", "空间频控", "主题策略", "发帖频控"],
     ["主动检视", "素材与主动检视", "外部素材", "主动素材池"],
     ["事实治理", "事实更正", "钉选事实", "遗忘事实"],
-    ["系统提示词", "提示词预览", "核心回复策略", "上下文预算", "reply_policy", "proactive_judge"],
+    ["系统提示词", "提示词预览", "核心回复策略", "上下文预算", "注入位置", "触发条件", "reply_policy", "proactive_judge"],
+    ["仅带当前感受", "状态注入模式", "私聊状态注入", "主动状态注入", "feeling_only", "reply_state_injection_mode", "proactive_state_injection_mode"],
+    ["普通聊天阶段表达建议", "聊天阶段建议", "周期阶段建议", "仅用角色阶段偏好", "关闭额外阶段建议", "reply_cycle_hint_mode", "phase_preference"],
+    ["本轮指导", "本轮指导模式", "自定义本轮指导", "关闭内置表达引导", "round_guidance", "guidance_mode", "guidance_prompt"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */

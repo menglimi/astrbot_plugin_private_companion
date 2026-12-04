@@ -16,7 +16,7 @@ from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
 from .prompt_templates import effective_template
 from .prompts import (DIAGNOSTIC_PRESENTATION_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION, INSOMNIA_GREETING_INSTRUCTION,
                       ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
-                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION)
+                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, resolve_purpose_guidance)
 
 
 HISTORY_PURPOSES = frozenset({"recent_private_dialogue", "dedup_candidate",
@@ -84,9 +84,12 @@ def _compact_materials(base, *, history_count):
     return (*other, *selected)
 
 
-def plan_request_for(base, job, records, *, prompt_overrides=None, history_count=3):
+def plan_request_for(base, job, records, *, preferences=None, prompt_overrides=None, history_count=3):
     overrides = prompt_overrides or {}
     official_alert = any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
+    _guidance_mode, purpose_instruction, _ = resolve_purpose_guidance(
+        getattr(preferences, "values", None), job.intent.purpose,
+    )
     stable_instruction = "\n".join(filter(None, (
         overrides.get("contact_plan", CONTACT_PLAN_GUIDANCE).strip(),
         CONTACT_EVIDENCE,
@@ -95,7 +98,7 @@ def plan_request_for(base, job, records, *, prompt_overrides=None, history_count
         "本轮具体的联系目的、来源边界与场景补充位于用户消息的 round_guidance 中，请一并遵循。",
     )))
     variable_instruction = "\n".join(part for part in (
-        PURPOSE_INSTRUCTIONS[job.intent.purpose],
+        purpose_instruction,
         _source_guidance(job, records),
         ALERT_SCOPE_INSTRUCTION if official_alert else "",
         _diagnostic_guidance(job, writing=False),
@@ -152,8 +155,11 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         extra_instruction,
         "本轮具体的联系目的、来源边界、可用互动能力与场景补充位于用户消息的 round_guidance 中，请一并严格遵循。",
     ) if part)
+    _guidance_mode, purpose_instruction, _ = resolve_purpose_guidance(
+        preferences.values, job.intent.purpose,
+    )
     variable_instruction = "\n".join(part for part in (
-        PURPOSE_INSTRUCTIONS[job.intent.purpose],
+        purpose_instruction,
         _source_guidance(job, records),
         effective_template(preferences.values, "news_sharing_prompt") if news else "",
         news_length,

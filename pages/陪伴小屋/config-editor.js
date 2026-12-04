@@ -55,7 +55,10 @@ window.CompanionConfigEditors = (() => {
   /* 一段里的顺序是「一个契机的三个控件挨在一起」，不是按控件类型分组：
      调「饭点话题」的人不该在三个段落之间来回找。 */
   const purposeFields = bucket => CONTACT_PURPOSES.filter(([group]) => group === bucket)
-    .flatMap(([, name]) => [name + ".enabled", name + ".weight", name + ".pause_until"]);
+    .flatMap(([, name]) => [
+      name + ".enabled", name + ".weight", name + ".pause_until",
+      name + ".guidance_mode", name + ".guidance_prompt",
+    ]);
   const purposeLabels = (suffix, text) => Object.fromEntries(CONTACT_PURPOSES
     .map(([, name, label]) => [name + "." + suffix, label + " · " + text]));
   const CONTACT_PAUSE_FIELDS = ["pause_until",
@@ -1440,6 +1443,8 @@ window.CompanionConfigEditors = (() => {
         ...purposeLabels("enabled", "允许这类联系"),
         ...purposeLabels("weight", "相对权重"),
         ...purposeLabels("pause_until", "暂缓至（ISO 时间）"),
+        ...purposeLabels("guidance_mode", "本轮指导模式"),
+        ...purposeLabels("guidance_prompt", "自定义本轮指导"),
         enable_daily_greetings: "启用每日问候",
         greeting_morning_window: "早间问候窗口",
         greeting_noon_window: "午间问候窗口",
@@ -1576,6 +1581,8 @@ window.CompanionConfigEditors = (() => {
         ...Object.fromEntries(CONTACT_PURPOSES.flatMap(([, name, label]) => [
           [name + ".enabled", `控制「${label}」这一类契机是否参与主动联系候选生成与调度；关闭后不再主动发起此类联系，个人偏好仍可在私聊用户页单独调整。`],
           [name + ".pause_until", "留空取消该契机的全局暂停；个人暂停仍生效。时间需带时区。"],
+          [name + ".guidance_mode", `控制「${label}」在主动联系 round_guidance 中的内置表达/提问引导：沿用内置默认、自定义或关闭；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。`],
+          [name + ".guidance_prompt", `当「${label}」本轮指导模式设为自定义时生效（最多 2000 字）；仅用于引导该契机的表达方向，不覆盖事实与安全边界。`],
         ])),
         enable_daily_greetings: "关闭时三个问候窗口都不再开口。",
         greeting_morning_window: "本地时间 HH:MM-HH:MM，必须当天内结束，不能跨午夜。",
@@ -1679,6 +1686,10 @@ window.CompanionConfigEditors = (() => {
         official_alert_min_severity: {"": "不限制（全部转发）", minor: "蓝色 · 一般",
                                       moderate: "黄色 · 较重", severe: "橙色 · 严重",
                                       extreme: "红色 · 特别严重"},
+        ...Object.fromEntries(CONTACT_PURPOSES.map(([, name]) => [
+          name + ".guidance_mode",
+          {default: "沿用内置默认", custom: "自定义本轮指导", off: "关闭内置表达/提问引导"},
+        ])),
       },
       /* 旧版强度档位使用 manual / standard / active / group / online 等写法；
          它们仍是后端接受的别名，但选项只列规范档位。读回时归一后再校验。 */
@@ -1870,6 +1881,14 @@ window.CompanionConfigEditors = (() => {
       return "proactive_contact_source_invalid";
     if ((kind==="rss" || kind==="json") && !/^https:\/\/\S+$/i.test(String(values.news_source_url||"")))
       return "proactive_contact_source_invalid";
+    for (const [, name] of CONTACT_PURPOSES) {
+      const mode = values[name + ".guidance_mode"];
+      if (typeof mode === "string" && !["default", "custom", "off"].includes(mode))
+        return "proactive_contact_configuration_invalid";
+      const prompt = values[name + ".guidance_prompt"];
+      if (typeof prompt === "string" && (prompt.length > 2000 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(prompt)))
+        return "proactive_contact_configuration_invalid";
+    }
     return null;
   }
 

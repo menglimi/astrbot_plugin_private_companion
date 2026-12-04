@@ -32,6 +32,8 @@ LAYERS = (ConfigLayer.INSTALLATION, ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP, 
 WINDOW_QUOTA_FIELDS = frozenset({"max_contacts_24h"})
 DEDUP_POLICIES = frozenset({"semantic", "event_anchor", "event_revision", "conversation_anchor",
                            "daily_slot", "content_fingerprint", "life_event"})
+PURPOSE_GUIDANCE_MODES = frozenset({"default", "custom", "off"})
+MAX_PURPOSE_GUIDANCE_CHARS = 2000
 # T38: the V1 hourly activity curve, one weight per local hour. A wrong length
 # falls back to this curve, a single unusable value falls back to 1.0 for that
 # hour, and every weight stays inside the same bounds V1 clamped to.
@@ -217,6 +219,15 @@ class ContactField(FieldDefinition):
             if self.field_id.endswith(".web_exploration_interests"):
                 if len(value) > 512 or any(ord(character) < 32 and character not in "\t\n\r" for character in value):
                     raise ValueError("web exploration interests are too long or contain control characters")
+            if self.field_id.endswith(".guidance_mode"):
+                if value not in PURPOSE_GUIDANCE_MODES:
+                    raise ValueError("purpose guidance mode must be default, custom or off")
+            if self.field_id.endswith(".guidance_prompt"):
+                value = value.replace("\r\n", "\n").replace("\r", "\n")
+                if len(value) > MAX_PURPOSE_GUIDANCE_CHARS or any(
+                        ord(character) < 32 and character not in "\t\n\r" for character in value):
+                    raise ValueError("purpose guidance prompt is too long or contains control characters")
+                return value
             prompt_field = self.field_id.removeprefix(GROUP + ".")
             if prompt_field in PROMPT_DEFAULTS:
                 value = checked_template(prompt_field, value)
@@ -284,7 +295,13 @@ def configuration_fields():
                 "proactive_persona_judge_exempt_purposes": ""}
     defaults.update(PROMPT_DEFAULTS)
     for purpose in PURPOSES:
-        defaults.update({purpose + ".enabled": True, purpose + ".weight": 1.0, purpose + ".pause_until": ""})
+        defaults.update({
+            purpose + ".enabled": True,
+            purpose + ".weight": 1.0,
+            purpose + ".pause_until": "",
+            purpose + ".guidance_mode": "default",
+            purpose + ".guidance_prompt": "",
+        })
     fields = tuple(ContactField(GROUP + "." + name, GROUP, GROUP,
         ValueKind.BOOLEAN if type(value) is bool else ValueKind.WEIGHT if type(value) is float else ValueKind.TEXT,
         value, layers=LAYERS, apply_mode=ApplyMode.IMMEDIATE, owner_id=GROUP) for name, value in defaults.items())

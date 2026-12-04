@@ -33,6 +33,7 @@ window.CompanionStateEditor = (() => {
     cycle_configuration_invalid:"请核对周期模式、时区、阶段时长与各阶段的精力偏移和表达引导。",
     planning_prompt_invalid:"规划偏好最多 4096 个字，请核对后保存。",
     planning_density_invalid:"请选择有效的日程密度（简约留白 / 均衡日常 / 充实全天）。",
+    state_cycle_hint_mode_invalid:"请选择有效的普通聊天阶段表达建议模式（保留默认 / 仅用角色阶段偏好 / 关闭额外阶段建议）。",
     invalid_contact_preference:"请核对免打扰时段、时区、暂停时间和联系偏好。",
     contact_configuration_invalid:"请核对当前对象的联系设置，刷新后再保存。",
     invalid_configuration_value:"请核对设置的类型与范围。",invalid_weight:"联系权重必须大于 0。",invalid_precision:"联系权重最多保留 6 位小数。",
@@ -156,9 +157,18 @@ window.CompanionStateEditor = (() => {
           if(notify){category=categoryOf(kind);say("当前角色编辑令牌尚未就绪，请先刷新状态或重新选择窗口后再试。",true);emit();}
           return false;
         }
+        const defaultFor=key=>key==="presence_priority"?"custom_first"
+          :key==="planning_density"?"sparse"
+          :(key==="reply_state_injection_mode"||key==="proactive_state_injection_mode")?"full"
+          :key==="reply_cycle_hint_mode"?"default"
+          :undefined;
+        const readSetting=key=>{
+          const val=status.settings?.[key];
+          return val===undefined?defaultFor(key):val;
+        };
         if(kind!=="settings") {
           const fields=maintenance?.fields(kind)||[];
-          const invalidKeys=fields.filter(key=>!maintenance.validField(key,key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings?.[key]));
+          const invalidKeys=fields.filter(key=>!maintenance.validField(key,readSetting(key)));
           if(!fields.length||invalidKeys.length) {
             if(notify) {
               category=categoryOf(kind);
@@ -169,7 +179,7 @@ window.CompanionStateEditor = (() => {
             return false;
           }
         }
-        const base=Object.fromEntries(editableFields(kind).map(key=>[key,key==="presence_priority"?(status.settings?.[key]??"custom_first"):key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings[key]]));
+        const base=Object.fromEntries(editableFields(kind).map(key=>[key,readSetting(key)]));
         draft={kind,base,token,windowToken:status.edit_token,roleToken:status.role_edit_token,
           values:{...base},implicit:!notify,currentPhase:status.state?.cycle_timeline?.phase,
           ...(kind==="weather"?{weatherLocationParts:maintenance.weatherLocationParts(base.planning_weather_location)}:{}),stale:false};

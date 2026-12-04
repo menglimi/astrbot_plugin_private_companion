@@ -44,6 +44,7 @@ from companion_v2.conversation.phone_context import PHONE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.private_reply_context import INSTRUCTION as PRIVATE_REPLY_INSTRUCTION
 from companion_v2.conversation.relationship_context import RELATIONSHIP_INSTRUCTION
 from companion_v2.conversation.self_review_context import SELF_REVIEW_INSTRUCTION
+from companion_v2.conversation.state_context import FEELING_ONLY_STATE_INSTRUCTION
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.foundation.refs import ScopeKind
@@ -116,6 +117,7 @@ _COMMON_HOISTED_RULES = (
     ALMANAC_INSTRUCTION,
     PERSONAL_DATE_INSTRUCTION,
     STATE_INSTRUCTION,
+    FEELING_ONLY_STATE_INSTRUCTION,
     MOOD_REPLY_INSTRUCTION,
     CYCLE_INSTRUCTION,
     CYCLE_VARIATION,
@@ -157,10 +159,11 @@ _COMMON_RULE_ENTRIES = (
     ("almanac", ALMANAC_INSTRUCTION),
     ("personal_date", PERSONAL_DATE_INSTRUCTION),
     ("role_state", STATE_INSTRUCTION),
+    ("role_state_feeling_only", FEELING_ONLY_STATE_INSTRUCTION),
     ("mood", MOOD_REPLY_INSTRUCTION),
     ("cycle", CYCLE_INSTRUCTION),
     ("cycle", CYCLE_VARIATION),
-    ("role_state", STATE_BAND_INSTRUCTION),
+    ("state_band", STATE_BAND_INSTRUCTION),
     ("schedule", ORCHESTRATED_SCHEDULE_RULES),
     ("schedule", CONTINUOUS_SCHEDULE_RULES),
     ("expression_style", EXPRESSION_STYLE_INSTRUCTION),
@@ -191,7 +194,9 @@ _GROUP_RULE_ENTRIES = (
     ("private_group_context", PRIVATE_GROUP_CONTEXT_INSTRUCTION),
     ("group_core", STATIC_GROUP_PARTICIPATION_RULES),
 )
-_COMMON_STATIC_CONTRACT = "\n".join((_STATIC_CONTRACT_HEADER, *(rule for _, rule in _COMMON_RULE_ENTRIES)))
+_COMMON_STATIC_CONTRACT = "\n".join(
+    (_STATIC_CONTRACT_HEADER, *(rule for flag, rule in _COMMON_RULE_ENTRIES if flag != "role_state_feeling_only"))
+)
 _PRIVATE_STATIC_CONTRACT = "\n".join((_COMMON_STATIC_CONTRACT, *(rule for _, rule in _PRIVATE_RULE_ENTRIES)))
 _GROUP_STATIC_CONTRACT = "\n".join((_COMMON_STATIC_CONTRACT, *(rule for _, rule in _GROUP_RULE_ENTRIES)))
 
@@ -220,7 +225,13 @@ def build_static_contract(scope_kind, features=None):
     selected = []
     hoisted = []
     for flag, rule in entries:
-        if not features.get(flag, True):
+        if flag == "role_state_feeling_only":
+            enabled = bool(features.get(flag, False))
+        elif flag == "state_band":
+            enabled = bool(features.get(flag, features.get("role_state", True)))
+        else:
+            enabled = bool(features.get(flag, True))
+        if not enabled:
             continue
         selected.append(rule)
         if rule != STATIC_GROUP_PARTICIPATION_RULES:

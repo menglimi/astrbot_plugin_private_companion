@@ -1005,6 +1005,72 @@
 .ct-chip.is-risk{background:var(--t-risk-quiet);color:var(--t-risk-ink)}
 .ct-chip.is-paused{background:var(--t-warn-quiet);color:var(--t-warn-ink)}
 
+.ct-purpose-guidance{
+  grid-column:1 / -1;
+  margin-top:var(--sp-1);
+  padding-top:var(--sp-1);
+  border-top:1px dashed var(--t-line);
+}
+.ct-purpose-guidance-summary{
+  display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);
+  list-style:none;cursor:pointer;
+  color:var(--t-text-faint);font-size:var(--fs-micro);
+  transition:color var(--dur-fast) ease;
+}
+.ct-purpose-guidance-summary::-webkit-details-marker{display:none}
+.ct-purpose-guidance-summary:hover{color:var(--t-text-soft)}
+.ct-purpose-guidance-pill{
+  display:inline-flex;align-items:center;
+  padding:0 var(--sp-2);min-height:20px;border-radius:var(--r-pill);
+  border:1px solid var(--t-line);background:var(--t-surface-soft);
+  color:var(--t-text-faint);font-size:var(--fs-micro);white-space:nowrap;
+}
+.ct-purpose-guidance-pill.is-custom{
+  border-color:color-mix(in srgb,var(--t-accent) 30%,var(--t-line));
+  background:var(--t-accent-quiet);color:var(--t-accent-ink);font-weight:600;
+}
+.ct-purpose-guidance-pill.is-off{
+  border-color:color-mix(in srgb,var(--t-warn) 35%,var(--t-line));
+  background:var(--t-warn-quiet);color:var(--t-warn-ink);font-weight:600;
+}
+.ct-purpose-guidance-body{
+  display:grid;gap:var(--sp-2);
+  margin-top:var(--sp-2);padding:var(--sp-2);
+  border:1px solid var(--t-line);border-radius:var(--r-xs);
+  background:var(--t-surface-soft);
+}
+.ct-purpose-guidance-control{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--sp-2);
+  color:var(--t-text-soft);font-size:var(--fs-micro);
+}
+.ct-purpose-guidance-control select{
+  min-height:30px;padding:0 var(--sp-2);
+  border:1px solid var(--t-line-firm);border-radius:var(--r-xs);
+  background:var(--t-surface-raised);color:var(--t-text-strong);
+  font:inherit;font-size:var(--fs-micro);
+}
+.ct-purpose-guidance-control select:focus,
+.ct-purpose-guidance-prompt textarea:focus{
+  border-color:var(--t-accent);outline:2px solid var(--t-focus);outline-offset:1px;
+}
+.ct-purpose-guidance-hint{
+  margin:0;color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.5;
+}
+.ct-purpose-guidance-prompt{
+  display:grid;gap:var(--sp-1);
+}
+.ct-purpose-guidance-prompt > span{
+  display:flex;align-items:baseline;justify-content:space-between;gap:var(--sp-2);
+  color:var(--t-text-soft);font-size:var(--fs-micro);
+}
+.ct-purpose-guidance-prompt > span small{color:var(--t-text-faint);font-size:var(--fs-micro)}
+.ct-purpose-guidance-prompt textarea{
+  width:100%;min-height:64px;resize:vertical;padding:var(--sp-2);
+  border:1px solid var(--t-line-firm);border-radius:var(--r-xs);
+  background:var(--t-surface-raised);color:var(--t-text-strong);
+  font:inherit;font-size:var(--fs-micro);line-height:1.55;
+}
+
 /* ===== 开口闸门 =====
    后端判定的顺序，一圈一圈往外。逐条入场（--i 是序号），
    让「哪一道先关」这个顺序看得见。 */
