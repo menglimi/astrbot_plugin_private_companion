@@ -27,6 +27,8 @@ class CoreReplyObservations:
         self._intervention_latest = {}
         self._intervention_locks = {}
         self._intervention_tasks = set()
+        self._latest_state_delta = {}
+        self._deferred_inputs = {}
         self._closed = False
 
     def _schedule(self, work, *, context_key=None, before=None):
@@ -64,6 +66,18 @@ class CoreReplyObservations:
     def input(self, context, native_input, *, turn_id, expression_signal_ids=()):
         from companion_v2.conversation.native_turns import begin_inflight_turn
         begin_inflight_turn(self.session.runtime, context.key, turn_id)
+        if len(self._deferred_inputs) >= 512:
+            oldest = next(iter(self._deferred_inputs), None)
+            if oldest is not None:
+                self._deferred_inputs.pop(oldest, None)
+        self._deferred_inputs[turn_id] = {
+            "context": context,
+            "event_id": native_input.event_id,
+            "text": native_input.text,
+            "at": native_input.at,
+            "feedback_done": False,
+            "stale_done": False,
+        }
         intervention_ticket = None
         if context.scope.kind is ScopeKind.PRIVATE and native_input.text.strip():
             intervention_ticket = object()
@@ -75,13 +89,6 @@ class CoreReplyObservations:
         def record():
             self.session.authorize(context)
             reference = self.owner.capture_input(context, native_input, turn_id=turn_id)
-            if context.scope.kind is ScopeKind.PRIVATE and native_input.text.strip():
-                mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
-                if callable(mark_stale):
-                    try:
-                        mark_stale(context, text=native_input.text, source="dialogue", at=native_input.at)
-                    except Exception as error:
-                        logger.debug("[CompanionV2] 私聊输入状态刷新标记跳过 error_type=%s", type(error).__name__)
             if expression_signal_ids:
                 from companion_v2.execution.models import digest, stamp
                 from companion_v2.expression.feedback import stage_injection
@@ -192,6 +199,10 @@ class CoreReplyObservations:
             domains.discard("state")
         if not state_settings.get("calendar_enabled"):
             domains.discard("calendar")
+        saved_delta = self._latest_state_delta.get(context.key)
+        current_epoch = getattr(app.state_maintenance, "_input_epochs", {}).get(context.key, 0)
+        if saved_delta is not None and saved_delta[0] == current_epoch and saved_delta[1] is False:
+            domains.discard("state")
         if not domains:
             return
         resting = await asyncio.to_thread(self._resting, context, at)
@@ -300,20 +311,145 @@ class CoreReplyObservations:
                             type(outcome).__name__)
         app.notify()
 
+    def _apply_deferred_feedback_sync(self, prepared, *, trailing_meta=None):
+        """Consume deferred style and sticker feedback post-LLM or on suppressed turns."""
+        if not isinstance(prepared, dict):
+            return
+        context = prepared.get("context")
+        if context is None:
+            return
+        turn_id = prepared.get("turn_id")
+        entry = self._deferred_inputs.get(turn_id) if turn_id is not None else None
+        if prepared.get("_user_feedback_finalized") or (entry is not None and entry.get("feedback_done")):
+            return
+        prepared["_user_feedback_finalized"] = True
+        if entry is not None:
+            entry["feedback_done"] = True
+        native_input = prepared.get("native_input")
+        user_text = (
+            entry["text"] if entry is not None
+            else getattr(native_input, "text", None) if native_input is not None
+            else prepared.get("text", "")
+        ) or ""
+        user_at = (
+            entry["at"] if entry is not None
+            else getattr(native_input, "at", None) if native_input is not None
+            else self.session.now()
+        )
+        event_id = str(
+            (entry["event_id"] if entry is not None else None)
+            or prepared.get("event_id")
+            or turn_id
+            or ""
+        )
+        meta_source = trailing_meta if trailing_meta is not None else prepared.get("trailing_meta")
+        if meta_source is not None and not isinstance(meta_source, dict):
+            meta_present = bool(getattr(meta_source, "present", False))
+            user_feedback = getattr(meta_source, "user_feedback", None)
+        elif isinstance(meta_source, dict):
+            meta_present = True
+            user_feedback = meta_source.get("user_feedback")
+        else:
+            meta_present = False
+            user_feedback = None
+        authoritative = {"evaluated": True, "user_feedback": user_feedback} if meta_present else None
+        has_signal_input = bool(isinstance(user_text, str) and user_text.strip()) or user_feedback is not None
+        if not has_signal_input:
+            return
+        app = self.session.application
+        expression = getattr(getattr(app, "messages", None), "expression_style_context", None)
+        if expression is not None:
+            try:
+                with self.session.runtime.transaction() as connection:
+                    expression.consume_feedback(
+                        connection,
+                        context=context,
+                        text=user_text,
+                        received_at=user_at,
+                        authoritative_feedback=authoritative,
+                    )
+            except Exception as error:
+                logger.warning("[CompanionV2] 核心表达延迟反馈处理降级 error_type=%s", type(error).__name__)
+        semantic = getattr(app, "semantics", None) or getattr(getattr(app, "tools", None), "semantic", None)
+        prefs = getattr(semantic, "reaction_preferences", None)
+        if prefs is not None:
+            try:
+                observe_fb = getattr(prefs, "observe_native_feedback", None)
+                if callable(observe_fb):
+                    observe_fb(
+                        context,
+                        event_id=event_id,
+                        text=user_text,
+                        at=user_at,
+                        authoritative_feedback=authoritative,
+                    )
+                elif user_feedback is not None and callable(getattr(prefs, "apply_authoritative_feedback", None)):
+                    prefs.apply_authoritative_feedback(
+                        context,
+                        event_key=event_id,
+                        user_feedback=user_feedback,
+                        at=user_at,
+                    )
+            except Exception as error:
+                logger.warning("[CompanionV2] 表情偏好延迟反馈处理降级 error_type=%s", type(error).__name__)
+
+    def finalize_feedback(self, prepared, *, trailing_meta=None):
+        """Schedule post-LLM deferred feedback strictly in per-context observation order."""
+        if not isinstance(prepared, dict):
+            return None
+        context = prepared.get("context")
+        if context is None or prepared.get("_user_feedback_scheduled"):
+            return None
+        prepared["_user_feedback_scheduled"] = True
+
+        def record():
+            self._apply_deferred_feedback_sync(prepared, trailing_meta=trailing_meta)
+            return True
+
+        return self._schedule(record, context_key=context.key, before=prepared.get("native_source_future"))
+
     def output(self, prepared, text, *, state="output_observed"):
         context, at = prepared["context"], self.session.now()
+        trailing_meta = prepared.get("trailing_meta")
+        state_delta = trailing_meta.get("state_delta") if isinstance(trailing_meta, dict) else None
+        if isinstance(state_delta, dict) and type(state_delta.get("needs_maintain")) is bool:
+            epochs = getattr(getattr(self.session.application, "state_maintenance", None), "_input_epochs", None)
+            epoch = epochs.get(context.key, 0) if isinstance(epochs, dict) else 0
+            self._latest_state_delta[context.key] = (epoch, state_delta["needs_maintain"])
+        should_finalize_feedback = not prepared.get("_user_feedback_scheduled")
+        if should_finalize_feedback:
+            prepared["_user_feedback_scheduled"] = True
 
         def record():
             self.session.authorize(context)
+            if should_finalize_feedback:
+                self._apply_deferred_feedback_sync(prepared)
             reference = self.owner.capture_output(context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
                                                   text=text, at=at, state=state)
-            if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE and isinstance(text, str) and text.strip():
-                mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
-                if callable(mark_stale):
-                    try:
-                        mark_stale(context, text=text, source="dialogue", at=at)
-                    except Exception as error:
-                        logger.debug("[CompanionV2] 私聊回复状态刷新标记跳过 error_type=%s", type(error).__name__)
+            if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE:
+                entry = self._deferred_inputs.get(prepared.get("turn_id"))
+                if entry is not None:
+                    entry["stale_done"] = True
+                native_input = prepared.get("native_input")
+                user_text = (
+                    entry["text"] if entry is not None
+                    else getattr(native_input, "text", None) if native_input is not None
+                    else prepared.get("text", "")
+                ) or ""
+                combined_text = "\n".join(
+                    part for part in (user_text, text)
+                    if isinstance(part, str) and part.strip()
+                )
+                if combined_text or isinstance(state_delta, dict):
+                    mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
+                    if callable(mark_stale):
+                        try:
+                            try:
+                                mark_stale(context, text=combined_text, source="dialogue", at=at, state_delta=state_delta)
+                            except TypeError:
+                                mark_stale(context, text=combined_text, source="dialogue", at=at)
+                        except Exception as error:
+                            logger.debug("[CompanionV2] 私聊回复状态刷新标记跳过 error_type=%s", type(error).__name__)
             return reference
 
         pending = self._schedule(record, context_key=context.key, before=prepared.get("native_source_future"))
@@ -336,6 +472,27 @@ class CoreReplyObservations:
         def record():
             try:
                 self.session.authorize(context)
+                if state in ("completed", "failed", "absorbed"):
+                    entry = self._deferred_inputs.pop(prepared.get("turn_id"), None)
+                    if entry is not None and not entry.get("feedback_done") and not prepared.get("_user_feedback_scheduled"):
+                        prepared["_user_feedback_scheduled"] = True
+                        self._apply_deferred_feedback_sync(prepared)
+                    if (state == "completed" and entry is not None and not entry.get("stale_done")
+                            and context.scope.kind is ScopeKind.PRIVATE):
+                        trailing_meta = prepared.get("trailing_meta")
+                        state_delta = trailing_meta.get("state_delta") if isinstance(trailing_meta, dict) else None
+                        user_text = entry.get("text", "")
+                        if (isinstance(user_text, str) and user_text.strip()) or isinstance(state_delta, dict):
+                            mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
+                            if callable(mark_stale):
+                                try:
+                                    try:
+                                        mark_stale(context, text=user_text, source="dialogue", at=entry["at"],
+                                                   state_delta=state_delta)
+                                    except TypeError:
+                                        mark_stale(context, text=user_text, source="dialogue", at=entry["at"])
+                                except Exception as error:
+                                    logger.debug("[CompanionV2] 静默轮次状态刷新标记跳过 error_type=%s", type(error).__name__)
                 from companion_v2.conversation.native_turns import NativeConversationTurns
                 NativeConversationTurns(self.session.runtime).mark(prepared, state, at=at)
             finally:

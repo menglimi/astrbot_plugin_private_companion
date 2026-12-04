@@ -182,6 +182,11 @@ TOPIC_CONTINUITY_INSTRUCTION = CONTACT_CONTINUITY
 INSTRUCTION = CONTACT_GUIDANCE + CONTACT_FORMAT
 SKIP_REASONS = frozenset({"insufficient_context", "no_natural_opening", "purpose_mismatch",
                           "repetitive", "respect_user_boundary", "other"})
+PROACTIVE_IMAGE_SUBJECT_MODES = ("character", "scene_only")
+_PROACTIVE_VISUAL_SCENE_FALLBACK_RE = re.compile(
+    r"(?:晚霞|日落|夕阳|云朵|星空|月色|下雨|初雪|窗外|街景|海边|咖啡|早餐|午餐|晚餐|甜点|穿搭|自拍|猫|狗|花)",
+    re.IGNORECASE,
+)
 RHYTHM_INSTRUCTION = (
     "contact_intent.rhythm 是本窗口真实送达节奏的摘要，不含未发送草稿；它只是判断是否值得打扰的软线索，不是新的限额或固定间隔。"
     "每日上限是保护边界，不是要完成的目标，也不必平均摊满；有自然内容时可以在合适的窗口开口。"
@@ -291,7 +296,7 @@ REACTION_INSTRUCTION = (
 
 VOICE_INSTRUCTION = (
     "本轮出现此提示表示主动语音已启用且冷却允许。写完正文后主动判断声音能否增强陪伴语气，不需要等用户明确要求语音。"
-    "轻松问候、简短关心或安慰、玩笑、撒娇、邀请和带情绪的日常分享，如果用声音更自然且不会打扰，倾向在 send JSON 中增加 voice_intent:true；"
+    "轻松问候、简短关心或安慰、玩笑、撒娇、邀请和带情绪的日常分享，如果用声音更自然且不会打扰，倾向在 send JSON 中增加 voice_intent:true（可同时附带 voice_worthy:true；明确不适合语音时可标 voice_worthy:false）；"
     "不要因为示例通常只写文字或用户没有点名语音就省略。"
     "中文语音会直接朗读 text，不需要再写 voice_text（写了也不会被使用）；只有本轮配音使用外语时，才同时提供 voice_text。"
     "准备发语音时，text 本身必须能直接口播：用自然口语和完整句子，标点清楚；不要写 Markdown、编号、列表、链接、表情符号、括号动作、停顿标签或舞台说明，这些会被念出来或打断语流。"
@@ -640,9 +645,43 @@ def _recent_timing(dialogue, history, last_reply, now):
     }
 
 
+def extract_proactive_media_hints(data):
+    """Extract optional structured media-worthiness hints from proactive contact JSON."""
+    if not isinstance(data, dict):
+        return {"visual_scene_worthy": None, "image_subject_mode": None, "voice_worthy": None}
+    visual = data.get("visual_scene_worthy") if type(data.get("visual_scene_worthy")) is bool else None
+    mode = data.get("image_subject_mode")
+    subject_mode = mode if type(mode) is str and mode in PROACTIVE_IMAGE_SUBJECT_MODES else None
+    voice = data.get("voice_worthy") if type(data.get("voice_worthy")) is bool else None
+    return {
+        "visual_scene_worthy": visual,
+        "image_subject_mode": subject_mode,
+        "voice_worthy": voice,
+    }
+
+
+def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_scene_worthy=None):
+    """Decide whether a proactive message merits an accompanying generated image.
+
+    Structured ``visual_scene_worthy`` authored in the proactive writer JSON is
+    strictly authoritative; heuristic scene regexes only run as a fallback when
+    the structured boolean is omitted.
+    """
+    if type(visual_scene_worthy) is bool:
+        return visual_scene_worthy
+    if isinstance(image_prompt, str) and image_prompt.strip():
+        return True
+    if isinstance(body, str) and body.strip():
+        return bool(_PROACTIVE_VISUAL_SCENE_FALLBACK_RE.search(body))
+    return False
+
+
 def contact_output(text, *, official_alert=None, require_confidence=False):
     data = json.loads(text)
-    allowed = {"decision", "text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent"}
+    allowed = {
+        "decision", "text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
+        "visual_scene_worthy", "image_subject_mode", "voice_worthy",
+    }
     allowed.update(("decision_confidence", "skip_reason"))
     if official_alert is not None:
         allowed.update({"coverage", "coverage_quote"})
@@ -655,15 +694,22 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
             or len(data["text"]) > 65536
             or ("skip_reason" in data and (data["decision"] != "skip"
                 or type(data["skip_reason"]) is not str or data["skip_reason"] not in SKIP_REASONS))
-            or any(type(data[name]) is not bool for name in ("voice_intent", "poke_intent") if name in data)
-            or ("voice_text" in data and (data.get("voice_intent") is not True
+            or any(type(data[name]) is not bool
+                   for name in ("voice_intent", "poke_intent", "visual_scene_worthy", "voice_worthy")
+                   if name in data)
+            or ("image_subject_mode" in data and (
+                type(data["image_subject_mode"]) is not str
+                or data["image_subject_mode"] not in PROACTIVE_IMAGE_SUBJECT_MODES))
+            or ("voice_text" in data and (data.get("voice_intent") is not True and data.get("voice_worthy") is not True
                 or type(data["voice_text"]) is not str or not data["voice_text"].strip()
                 or len(data["voice_text"]) > 2000))
             or ("reaction_intent" in data and
                 (not isinstance(data["reaction_intent"], str) or len(data["reaction_intent"]) > 2000))):
         raise ValueError("contact output must use its explicit decision and bounded text contract")
     if data["decision"] == "skip":
-        if data["text"] or data.get("reaction_intent") or "voice_intent" in data or "voice_text" in data or "poke_intent" in data:
+        if (data["text"] or data.get("reaction_intent") or "voice_intent" in data or "voice_text" in data
+                or "poke_intent" in data or "visual_scene_worthy" in data
+                or "image_subject_mode" in data or "voice_worthy" in data):
             raise ValueError("skipped contact must not contain a delivery body")
         return None, None
     if not data["text"].strip():

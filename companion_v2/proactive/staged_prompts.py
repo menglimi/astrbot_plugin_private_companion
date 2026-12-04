@@ -163,7 +163,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         ALERT_SCOPE_INSTRUCTION if official_alert else "",
         WRITE_REACTION_INSTRUCTION if reactions_available else "",
         overrides.get("contact_image", GENERATED_IMAGE_INSTRUCTION) if generated_images_available else "",
-        ("声音更适合这句话时可增加 voice_intent:true；中文直接朗读 text，只有外语配音才增加 voice_text，"
+        ("声音更适合这句话时可增加 voice_intent:true（可附 voice_worthy:true/false）；中文直接朗读 text，只有外语配音才增加 voice_text，"
          "不补充新问题或事实；正文始终完整保留。语音使用" +
          {"zh": "中文", "ja": "日语", "en": "英语"}.get(getattr(job.voice_policy, "language", "zh"), "中文") +
          "，参考长度约 " + str(preferences.values["voice_action_max_chars"]) + " 字。") if voice_available else "",
@@ -181,6 +181,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
 def write_output(text, confidence):
     data = json.loads(text)
     allowed = {"text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
+               "visual_scene_worthy", "image_subject_mode", "voice_worthy",
                "coverage", "coverage_quote"}
     if (type(data) is not dict or set(data) - allowed or type(data.get("text")) is not str
             or not data["text"].strip()):

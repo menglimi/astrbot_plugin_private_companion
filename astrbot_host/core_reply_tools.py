@@ -371,8 +371,17 @@ class CoreReplyToolSession:
         semantic = getattr(application.tools, "semantic", None)
         original = _field(self.prepared, "native_input")
         if semantic is not None and original is not None:
-            semantic.reaction_preferences.prepare_native(self.context, self.turn_id,
-                event_id=original.event_id, text=original.text, at=original.at)
+            try:
+                semantic.reaction_preferences.prepare_native(
+                    self.context, self.turn_id,
+                    event_id=original.event_id, text=original.text, at=original.at,
+                    defer_feedback=True,
+                )
+            except TypeError:
+                semantic.reaction_preferences.prepare_native(
+                    self.context, self.turn_id,
+                    event_id=original.event_id, text=original.text, at=original.at,
+                )
 
     def _legacy_agenda_allowed(self, action: str) -> bool:
         if self.context.scope.kind is not ScopeKind.PRIVATE:

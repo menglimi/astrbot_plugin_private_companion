@@ -2798,36 +2798,127 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception:
                 pass
 
+    def _finalize_trailing_user_feedback(self, prepared_meta, trailing_meta):
+        """Finalize deferred style/sticker feedback post-LLM.
+
+        When ``trailing_meta.present`` is True, Main LLM's ``user_feedback``
+        (including explicit absence/null) is strictly authoritative and regex
+        fallbacks do NOT fire. When ``trailing_meta.present`` is False, the
+        deferred regex fallback runs cleanly post-LLM.
+        """
+        if not isinstance(prepared_meta, dict):
+            return
+        session = getattr(self.staging, "session", None)
+        observer = getattr(session, "core_reply_observations", None)
+        finalize = getattr(observer, "finalize_feedback", None)
+        if callable(finalize):
+            try:
+                finalize(prepared_meta, trailing_meta=trailing_meta)
+                return
+            except Exception:
+                pass
+        user_feedback = getattr(trailing_meta, "user_feedback", None)
+        if isinstance(user_feedback, dict):
+            self._apply_trailing_user_feedback(prepared_meta, user_feedback)
+
+    def _apply_trailing_user_feedback(self, prepared_meta, user_feedback):
+        """Route authoritative trailing ``<pc_meta>`` ``user_feedback`` to style/sticker owners."""
+        if not isinstance(prepared_meta, dict) or not isinstance(user_feedback, dict):
+            return
+        context = prepared_meta.get("context")
+        if context is None:
+            return
+        target = user_feedback.get("target")
+        session = getattr(self.staging, "session", None)
+        application = getattr(session, "application", None)
+        observer = getattr(session, "core_reply_observations", None)
+        at = self.staging.now()
+
+        def _apply():
+            if target == "style":
+                messages = getattr(application, "messages", None)
+                expression = getattr(messages, "expression_style_context", None)
+                runtime = getattr(self.staging, "runtime", None)
+                if expression is None or runtime is None:
+                    return
+                from companion_v2.execution.models import digest
+                from companion_v2.expression.feedback import apply_authoritative_user_feedback
+                with runtime.transaction() as connection:
+                    apply_authoritative_user_feedback(
+                        connection,
+                        owner_key=digest(expression.catalog.role_owner(context)),
+                        scope_key=digest(context.scope),
+                        channel=context.scope.kind.value,
+                        user_feedback=user_feedback,
+                        received_at=at,
+                    )
+            elif target == "sticker":
+                semantic = getattr(application, "semantics", None) or getattr(
+                    getattr(application, "tools", None), "semantic", None
+                )
+                prefs = getattr(semantic, "reaction_preferences", None)
+                if prefs is None:
+                    return
+                prefs.apply_authoritative_feedback(
+                    context,
+                    event_key=str(prepared_meta.get("event_id") or prepared_meta.get("turn_id") or ""),
+                    user_feedback=user_feedback,
+                    at=at,
+                )
+
+        submit = getattr(observer, "submit", None)
+        if callable(submit):
+            try:
+                submit(_apply)
+                return
+            except Exception:
+                pass
+        try:
+            _apply()
+        except Exception:
+            pass
+
     @filter.on_llm_response()
     async def observe_companion_model_session(self, event: AstrMessageEvent, response):
         from .astrbot_host.dsh.provenance import is_internal
         if is_internal(event):
             return
         raw_text = ""
-        closing_tagged = False
-        boundary_flag = None
+        trailing_meta = None
         if (response is not None and getattr(response, "role", None) == "assistant"
                 and not getattr(response, "is_chunk", False)):
             from companion_v2.conversation.text_processing import (
-                extract_boundary_flag, has_closing_tag,
                 strip_boundary_flag_protocol, strip_closing_protocol,
+                strip_trailing_meta_protocol,
             )
+            from companion_v2.conversation.trailing_meta import extract_trailing_meta
             orig_completion = getattr(response, "completion_text", "") or ""
             chain_parts = getattr(getattr(response, "result_chain", None), "chain", ()) or ()
             raw_text = orig_completion or "".join(
                 part.text for part in chain_parts if type(getattr(part, "text", None)) is str
             )
-            closing_tagged = has_closing_tag(raw_text)
-            _, boundary_flag = extract_boundary_flag(raw_text)
+            _, trailing_meta = extract_trailing_meta(raw_text)
+            state_pre = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            if isinstance(state_pre, dict):
+                state_pre["_trailing_meta"] = trailing_meta
+                prepared_pre = state_pre.get("prepared")
+                if isinstance(prepared_pre, dict) and trailing_meta.present:
+                    prepared_pre["trailing_meta"] = trailing_meta.to_dict()
+                    if trailing_meta.room_hint is not None:
+                        prepared_pre["room_hint"] = dict(trailing_meta.room_hint)
             # Strip invisible tags before reaction/voice/history observers run so
             # extract_reply_intent cannot swallow them before capture and no tag
             # ever leaks into voice capture, native history, or observer.output.
-            stripped_text = strip_boundary_flag_protocol(strip_closing_protocol(orig_completion))
+            stripped_text = strip_boundary_flag_protocol(
+                strip_closing_protocol(strip_trailing_meta_protocol(orig_completion))
+            )
             if stripped_text != orig_completion:
                 response.completion_text = stripped_text
             for part in chain_parts:
                 if type(getattr(part, "text", None)) is str:
-                    cleaned_part = strip_boundary_flag_protocol(strip_closing_protocol(part.text))
+                    cleaned_part = strip_boundary_flag_protocol(
+                        strip_closing_protocol(strip_trailing_meta_protocol(part.text))
+                    )
                     if cleaned_part != part.text:
                         part.text = cleaned_part
         from .astrbot_host.core_reply_reaction_delivery import observe_core_reaction_response
@@ -2845,28 +2936,47 @@ class PrivateCompanionV2StagingPlugin(Star):
                         part.text, _ = clean_reply_text(part.text)
             state_meta = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
             prepared_meta = state_meta.get("prepared") if isinstance(state_meta, dict) else None
-            if (isinstance(prepared_meta, dict) and prepared_meta.get("channel") == "private"
+            if (isinstance(prepared_meta, dict) and trailing_meta is not None
                     and not getattr(response, "tools_call_name", ())):
-                if closing_tagged:
+                if prepared_meta.get("channel") == "private":
+                    if trailing_meta.closing is True:
+                        try:
+                            from .astrbot_host.core_reply_closing import record_assistant_closing
+                            closing_source = (cleaned + "<pc_closing/>") if removed else raw_text
+                            record_assistant_closing(
+                                self.staging.runtime, prepared_meta.get("context"),
+                                reply_text=closing_source, at=self.staging.now(),
+                                explicit_closing=True,
+                            )
+                        except Exception:
+                            pass
+                    if trailing_meta.boundary in ("push", "harassment"):
+                        try:
+                            now = self.staging.now()
+                            self._harassment_guard().record_model_tag(
+                                self.staging.runtime,
+                                scope=self._harassment_scope(event),
+                                user_id=self._harassment_user(event),
+                                reason=trailing_meta.boundary_reason,
+                                level=trailing_meta.boundary,
+                                now=now.timestamp() if hasattr(now, "timestamp") else None,
+                            )
+                        except Exception:
+                            pass
+                self._finalize_trailing_user_feedback(prepared_meta, trailing_meta)
+                if trailing_meta.room_hint is not None:
                     try:
-                        from .astrbot_host.core_reply_closing import record_assistant_closing
-                        closing_source = (cleaned + "<pc_closing/>") if removed else raw_text
-                        record_assistant_closing(
-                            self.staging.runtime, prepared_meta.get("context"),
-                            reply_text=closing_source, at=self.staging.now(),
-                        )
-                    except Exception:
-                        pass
-                if boundary_flag is not None:
-                    try:
-                        now = self.staging.now()
-                        self._harassment_guard().record_model_tag(
-                            self.staging.runtime,
-                            scope=self._harassment_scope(event),
-                            user_id=self._harassment_user(event),
-                            reason=boundary_flag.get("reason", ""),
-                            now=now.timestamp() if hasattr(now, "timestamp") else None,
-                        )
+                        from .astrbot_host.external_ownership import dispatch_room_hint
+                        runtime = getattr(self.staging, "runtime", None)
+                        installation_id = getattr(runtime, "installation_id", "")
+                        if installation_id:
+                            dispatch_room_hint(
+                                installation_id,
+                                prepared_meta.get("context"),
+                                trailing_meta.room_hint,
+                                turn_id=str(prepared_meta.get("turn_id") or ""),
+                                at=self.staging.now(),
+                            )
                     except Exception:
                         pass
         from .astrbot_host.core_reply_voice import clean_core_voice_response_text, observe_core_voice_response
