@@ -12,6 +12,7 @@ from .media_methods import TogetherMediaMethods
 from .speech_methods import TogetherSpeechMethods
 from .activity_methods import TogetherActivityMethods
 from .model_methods import TogetherModelMethods
+from .scene_chat_bridge import register_scene_chat
 
 class TogetherRuntime(NativeService, TogetherSettingsMethods, TogetherRoomsMethods, TogetherMediaMethods, TogetherSpeechMethods, TogetherActivityMethods, TogetherModelMethods):
 
@@ -92,6 +93,7 @@ class TogetherRuntime(NativeService, TogetherSettingsMethods, TogetherRoomsMetho
         self.token_bridge = TogetherCompanionTokenBridge(self)
         self.extension_api = TogetherCompanionExtensionAPI(self)
         self._native_provider = None
+        self._detach_scene_chat = None
         self.media_resolver = BilibiliMediaResolver(self.data_dir)
         self.novel_library = NovelLibrary(self.data_dir / 'novel_library', max_upload_mb=self.novel_max_upload_mb)
         self._native_novel_libraries: dict[str, NovelLibrary] = {}
@@ -126,6 +128,9 @@ class TogetherRuntime(NativeService, TogetherSettingsMethods, TogetherRoomsMetho
         return deduped
 
     async def terminate(self) -> None:
+        if self._detach_scene_chat is not None:
+            self._detach_scene_chat()
+            self._detach_scene_chat = None
         native = self._native_provider
         self._native_provider = None
         if native is not None:
@@ -158,3 +163,5 @@ class TogetherRuntime(NativeService, TogetherSettingsMethods, TogetherRoomsMetho
     async def initialize(self):
         if self.server_enabled:
             await self._start_room_server()
+        if self._detach_scene_chat is None:
+            self._detach_scene_chat = register_scene_chat(self)
