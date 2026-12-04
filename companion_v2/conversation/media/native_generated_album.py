@@ -191,7 +191,7 @@ def _origin_key_meta(owner, context, *, include_groups=False, origin_kind=None, 
                 f"""SELECT DISTINCT t.origin_key, t.record_json
                    FROM runtime_metadata m
                    JOIN execution_tasks t ON t.task_id = json_extract(m.value, '$.task_id')
-                   WHERE m.key >= '{PREFIX}' AND m.key < '{PREFIX_END}'
+                   WHERE m.key >= '{PREFIX}' AND m.key < '{PREFIX_END}' AND json_valid(m.value)
                      AND json_extract(m.value, '$.action') IN (?,?,?)
                      AND json_extract(m.value, '$.state') = 'succeeded'
                      AND t.state = 'succeeded'""",
@@ -237,7 +237,7 @@ def _selection(owner, context, *, origin_keys=None, include_groups=False, origin
         if origin_keys is None else tuple(origin_keys)
     )
     return (f"""FROM runtime_metadata m JOIN execution_tasks t ON t.task_id = json_extract(m.value, '$.task_id')
-        WHERE m.key >= '{PREFIX}' AND m.key < '{PREFIX_END}' AND json_extract(m.value, '$.origin_key') IN
+        WHERE m.key >= '{PREFIX}' AND m.key < '{PREFIX_END}' AND json_valid(m.value) AND json_extract(m.value, '$.origin_key') IN
             (SELECT value FROM json_each(?))
         AND json_extract(m.value, '$.action') IN (?,?,?)""",
             (encode(keys), *sorted(IMAGE_ACTIONS)))

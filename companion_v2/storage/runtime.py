@@ -605,7 +605,7 @@ class StorageRuntime:
             "json_extract(value, '$.origin_key'), "
             "json_extract(value, '$.state'), "
             "json_extract(value, '$.task_id')) "
-            "WHERE key >= 'astrbot.core-tool.' AND key < 'astrbot.core-tool/'",
+            "WHERE key >= 'astrbot.core-tool.' AND key < 'astrbot.core-tool/' AND json_valid(value)",
         ),
     )
 

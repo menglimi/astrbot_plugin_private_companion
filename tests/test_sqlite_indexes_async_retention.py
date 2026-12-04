@@ -73,12 +73,17 @@ class SqliteIndexQueryPlanTests(unittest.TestCase):
         self.assertNotIn("USE TEMP B-TREE", plan)
 
     def test_runtime_metadata_album_join_uses_partial_expression_index(self):
+        with self.runtime.transaction() as connection:
+            connection.execute(
+                "INSERT INTO runtime_metadata(key, value) VALUES (?, ?)",
+                (PREFIX + "legacy", "legacy non-JSON metadata"),
+            )
         plan = _explain(
             self.runtime.database_path,
             f"""SELECT json_extract(m.value, '$.invocation_id')
                 FROM runtime_metadata m
                 JOIN execution_tasks t ON t.task_id = json_extract(m.value, '$.task_id')
-                WHERE m.key >= '{PREFIX}' AND m.key < '{PREFIX_END}'
+                WHERE m.key >= '{PREFIX}' AND m.key < '{PREFIX_END}' AND json_valid(m.value)
                   AND json_extract(m.value, '$.action') IN ('image.generate','image.edit','image.mask_edit')
                   AND json_extract(m.value, '$.origin_key') IN ('orig-1')
                   AND json_extract(m.value, '$.state') = 'succeeded'""",
