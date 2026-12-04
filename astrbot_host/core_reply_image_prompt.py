@@ -45,9 +45,8 @@ _PURPOSES = {
 }
 _DELIVERY = (
     "生成工具返回的图片由 AstrBot 缓存供查看，生成成功与已经发给对方是两个步骤。"
-    "图片符合请求时，把工具结果实际提供的缓存原路径交给 send_message_to_user，"
-    "使用 messages=[{\"type\":\"image\",\"path\":\"工具返回的原路径\"}] 投递当前会话，session 留空；图片投递只包含图片。"
-    "不要把 plain.text 或语音放进图片投递；需要说的话由本轮正常回复发送一次。图片投递成功后自然收住，避免重复发送同一张图。"
+    "图片符合请求时，使用 send_message_to_user 投递工具返回的缓存原路径（session 留空，messages 仅含图片项），"
+    "需要说的话在最终文本回复中自然说明即可；图片投递成功后自然收住，不要重复发送同一张图。"
     "收到 ok=true 或 state=succeeded 的生图/改图回执即表示该张图已生成完成，禁止重复调用生图工具再画一遍；"
     "若返回 image_turn_limit_reached 表示本轮生图次数已达上限，请直接结束生图并基于已有结果回复。"
     "根据工具结果说明实际进展：没有成功结果时不声称已生成或送达；unknown 时（如接口超时）不会自动补推延迟结果，"
@@ -56,6 +55,14 @@ _DELIVERY = (
     "reference_image_limit 表示已保存参考素材超出原生图像输入上限；两者都不是服务商日额度错误。"
     "没有明确的服务商额度回执时，不要声称今天的生图额度已用完。"
     "短文字可以表达角色语气，但发起图片请求后的核心动作仍是完成图片生成与投递。"
+)
+_DELIVERY_AUTO_SEND = (
+    "生图或改图工具成功后，程序会自动把成图安全投递给当前会话（群聊自动过安全审核），"
+    "回执中 delivered=true 表示图片已发出，请直接用自然语言配文回应，不要再重复调用生图工具或 send_message_to_user；"
+    "若回执显示 blocked_by_image_review=true 表示该图未通过群聊安全审核已被拦截，请如实说明且不要尝试通过其他工具重发。"
+    "若返回 image_turn_limit_reached 表示本轮生图次数已达上限，请直接基于已有结果回复。"
+    "unknown 表示结果未确认且不会自动补推，请如实告知用户并询问是否重试。"
+    "host_image_limit 与 reference_image_limit 属于本地/参考图输入上限，不是服务商日额度用完。"
 )
 
 
@@ -470,9 +477,14 @@ def inject_core_image_prompt(session, request, offered, values):
     attachment_hint = _attachment_guidance(session) if "image.edit" in actions else ""
     scene_hint = getattr(session, "state", {}).get("_image_scene_context", "")
     _record_turn_note(session, "\n".join(part for part in (rule_hint, attachment_hint, scene_hint) if part))
+    delivery_instruction = (
+        _DELIVERY_AUTO_SEND
+        if values.get("image_delivery_mode", "auto_send") == "auto_send"
+        else _DELIVERY
+    )
     instruction = "\n".join(part for part in (
         prompt_instruction(values),
-        "本轮图片工具：\n" + descriptions, _DELIVERY) if part)
+        "本轮图片工具：\n" + descriptions, delivery_instruction) if part)
     if any(item.spec.action == "qzone.post.publish" for item in offered):
         instruction += (
             "\n如果是为 QQ 空间说说配图，请把生图/改图工具返回的 artifact_id（imgart_*）"

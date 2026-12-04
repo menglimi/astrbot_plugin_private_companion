@@ -263,7 +263,26 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
         if detail:
             result["reason_detail"] = detail
     active, instruction = decision_advice(result)
-    result = {**result, "applied_decision": active, "suppress_reply": active.get("action") in ("wait", "silent")}
+    suppress_reply = active.get("action") in ("wait", "silent")
+    if suppress_reply and prepared.get("channel") == "group":
+        from companion_v2.conversation.media.output_settings import is_rule_image_request
+        native = prepared.get("native_input")
+        user_text = str(
+            getattr(native, "group_message_text", None)
+            or prepared.get("text")
+            or getattr(native, "text", "")
+            or getattr(event, "message_str", "")
+            or ""
+        )
+        has_img = bool(
+            (prepared.get("group_trigger") or {}).get("has_image")
+            or getattr(native, "images", ())
+        )
+        if is_rule_image_request(user_text, has_images=has_img):
+            suppress_reply = False
+            active = {**active, "action": "reply"}
+            result = {**result, "reason": "explicit_image_request_protected"}
+    result = {**result, "applied_decision": active, "suppress_reply": suppress_reply}
     record_application = getattr(service, "record_application", None)
     if callable(record_application):
         record_application({"applied_decision": active, "suppress_reply": result["suppress_reply"]})

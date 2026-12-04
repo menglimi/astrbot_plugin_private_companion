@@ -550,7 +550,8 @@ async def _send_part(event, state, part, args=(), kwargs=None):
                         await asyncio.wait_for(signal.wait(), timeout=gap)
                     except TimeoutError:
                         pass
-        if private_reply_interrupted(core):
+        from .core_reply import _message_has_media
+        if private_reply_interrupted(core, has_media=_message_has_media(part)):
             state["stopped"] = True
             return None
         attempts = core["send_attempts"]

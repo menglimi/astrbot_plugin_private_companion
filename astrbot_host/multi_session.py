@@ -1467,6 +1467,11 @@ class MultiHostSession:
                             segmentation_settings["t2i_segmentation_mode"] = t2i_mode
                         else:
                             segmentation_settings["t2i_segmentation_mode"] = "per_segment"
+                        raw_interrupt_mode = snapshot.values.get(GROUP + ".private_interrupt_mode", "text_only")
+                        if raw_interrupt_mode in ("text_only", "off", "all"):
+                            segmentation_settings["private_interrupt_mode"] = raw_interrupt_mode
+                        else:
+                            segmentation_settings["private_interrupt_mode"] = "text_only"
                         if context.scope.kind is ScopeKind.PRIVATE:
                             try:
                                 from companion_v2.role_work.state import humanized

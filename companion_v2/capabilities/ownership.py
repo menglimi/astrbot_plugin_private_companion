@@ -58,12 +58,20 @@ REASON_HANDLE_DISABLED = "owner_handle_disabled"
 REASON_HANDLE_UNREADABLE = "owner_handle_unreadable"
 """取句柄函数抛异常，或句柄自报已经停了：声明当下不可用。"""
 
+REASON_THIRD_PARTY_UNMANAGED = "third_party_unmanaged"
+"""检测到未接入 v1 桥接协议的第三方记忆插件（如 LivingMemory）或显式直管让位模式。"""
+
+REASON_OWNERSHIP_SELF = "ownership_mode_self"
+"""配置显式指定由 V2 内置记忆接管（ownership_mode=self）。"""
+
 REASONS = (
     REASON_EXTERNAL_ACTIVE,
     REASON_MODULE_ABSENT,
     REASON_DECLARATION_ABSENT,
     REASON_HANDLE_DISABLED,
     REASON_HANDLE_UNREADABLE,
+    REASON_THIRD_PARTY_UNMANAGED,
+    REASON_OWNERSHIP_SELF,
 )
 
 
