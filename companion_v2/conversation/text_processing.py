@@ -62,48 +62,6 @@ _REACTION_EXPRESSION_TAG = re.compile(
 _REACTION_EXPRESSION_BARE_TAG = re.compile(
     rf"(?is){_PROTOCOL_LT}\s*/?\s*{REACTION_EXPRESSION_TAG_NAME}\b(?![^>]*>)"
 )
-_REACTION_EXPRESSION_OPEN_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*{REACTION_EXPRESSION_TAG_NAME}\b[^>]*?{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
-)
-_REACTION_EXPRESSION_CLOSE_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*/\s*{REACTION_EXPRESSION_TAG_NAME}\s*{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
-)
-_TRAILING_META_OPEN_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*{TRAILING_META_TAG_NAME}\b[^>]*?{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
-)
-_TRAILING_META_CLOSE_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*/\s*{TRAILING_META_TAG_NAME}\s*{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
-)
-_CLOSING_OPEN_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*{CLOSING_TAG_NAME}\b[^>]*?{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
-)
-_CLOSING_CLOSE_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*/\s*{CLOSING_TAG_NAME}\s*{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
-)
-_BOUNDARY_FLAG_OPEN_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*{BOUNDARY_FLAG_TAG_NAME}\b[^>]*?{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
-)
-_BOUNDARY_FLAG_CLOSE_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*/\s*{BOUNDARY_FLAG_TAG_NAME}\s*{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
-)
-_STREAM_SELF_CLOSE_TAIL = re.compile(rf"/\s*{_PROTOCOL_GT}\Z", re.IGNORECASE)
-_STREAM_PROTOCOL_PARTIAL_PREFIX = re.compile(
-    rf"^\s*{_PROTOCOL_LT}\s*/?\s*p", re.IGNORECASE,
-)
-_STREAM_PROTOCOL_SPECS = (
-    ("pc_reaction_expression", _REACTION_EXPRESSION_OPEN_PROTOCOL, _REACTION_EXPRESSION_CLOSE_PROTOCOL, False),
-    ("pc_meta", _TRAILING_META_OPEN_PROTOCOL, _TRAILING_META_CLOSE_PROTOCOL, False),
-    ("pc_closing", _CLOSING_OPEN_PROTOCOL, _CLOSING_CLOSE_PROTOCOL, True),
-    ("pc_boundary_flag", _BOUNDARY_FLAG_OPEN_PROTOCOL, _BOUNDARY_FLAG_CLOSE_PROTOCOL, False),
-)
 # A provider that cannot parse a tool call returns it as completion text.
 # DeepSeek's DSML envelope is the shape observed in a group turn:
 #   <｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="..."><｜｜DSML｜｜ parameter
