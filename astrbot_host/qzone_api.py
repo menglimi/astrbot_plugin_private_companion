@@ -193,9 +193,35 @@ class QzoneWebAPI:
     async def refresh(self):
         async def refresh_credentials(access, service, at, operator):
             # Authorization already succeeded inside ``_run`` before any credential refresh.
-            await service.transport.credential(refresh=True)
+            credential_fn = service.transport.credential
+            kwargs = {"refresh": True}
+            account_id = str(getattr(getattr(access.context, "scope", None), "account_id", "") or "").strip()
+            if account_id.isdigit() and self._accepts_kwarg(credential_fn, "self_id"):
+                kwargs["self_id"] = account_id
+            await credential_fn(**kwargs)
+            self._sync_credential_watch(service.transport)
             return await asyncio.to_thread(access.status, operator, at)
         return await self._run(refresh_credentials, pass_operator=True)
+
+    @staticmethod
+    def _accepts_kwarg(func, name: str) -> bool:
+        try:
+            params = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            return False
+        if name in params:
+            return True
+        return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+    def _sync_credential_watch(self, transport) -> None:
+        watch = (
+            getattr(self.controller, "_qzone_credential_watch", None)
+            or getattr(getattr(self.controller, "controller", None), "_qzone_credential_watch", None)
+        )
+        note_success = getattr(watch, "note_manual_refresh_success", None)
+        if callable(note_success):
+            stamp = getattr(transport, "last_success_monotonic", None)
+            note_success(at_monotonic=stamp if isinstance(stamp, (int, float)) and stamp > 0 else None)
 
     async def resolve_suggestion(self):
         """Close one pending agenda suggestion.
