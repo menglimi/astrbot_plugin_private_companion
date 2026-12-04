@@ -951,13 +951,14 @@ class TogetherActivityMethods:
             if not isinstance(data, dict):
                 continue
             utterance = _single_line(data.get('utterance'), 500)
+            spoken_utterance = _single_line(data.get('spoken_utterance'), 600)
             speak_value = data.get('speak', False)
             speak = speak_value.strip().lower() in {'true', '1', 'yes', 'speak', '开口', '是'} if isinstance(speak_value, str) else bool(speak_value)
             action = 'hangup' if str(data.get('action') or '').strip().lower() == 'hangup' else 'continue'
             if not speak or not utterance:
-                return {'speak': False, 'utterance': '', 'action': 'continue'}
-            return {'speak': True, 'utterance': utterance, 'action': action}
-        return {'speak': False, 'utterance': '', 'action': 'continue'}
+                return {'speak': False, 'utterance': '', 'spoken_utterance': '', 'action': 'continue'}
+            return {'speak': True, 'utterance': utterance, 'spoken_utterance': spoken_utterance, 'action': action}
+        return {'speak': False, 'utterance': '', 'spoken_utterance': '', 'action': 'continue'}
 
     def _extract_call_action(self, room: RoomSession, value: Any) -> tuple[str, str]:
         text = self._clean_model_text(value)
@@ -1017,18 +1018,28 @@ class TogetherActivityMethods:
                 await send({'type': 'bot_text', 'text': visible_text, 'source': display_source})
             return False
         voice_policy = await asyncio.to_thread(self._companion_voice_policy, room)
-        provider = self._room_tts_provider(room, spoken_text=spoken, policy=voice_policy)
+        target_lang = self._effective_room_tts_language(room, policy=voice_policy)
+        translated_speech = False
+        if room.mode == 'call' and target_lang in {'zh', 'ja', 'en', 'ko'}:
+            detected_lang = self._detect_tts_script_language(spoken)
+            if detected_lang != target_lang:
+                converted = await self._translate_spoken_for_tts(room, spoken, target_lang=target_lang, policy=voice_policy)
+                if converted and converted != spoken:
+                    spoken = converted
+                    translated_speech = True
+        provider = self._room_tts_provider(room, spoken_text=spoken, policy=voice_policy, target_language=target_lang)
         # Native V2 Together owns provider selection and browser fallback.
         # Speech is kept inside this extension; no external voice facade is
         # consulted on the reply path.
-        voice_config = self._room_voice_config(room, spoken_text=spoken, policy=voice_policy)
+        voice_config = self._room_voice_config(room, spoken_text=spoken, policy=voice_policy, target_language=target_lang)
         browser_language = self._companion_tts_browser_language(voice_config)
         timeout_seconds = room.native_v2.tts_timeout_seconds if room.native_v2 is not None else _clamp_int(getattr(self, 'tts_timeout_seconds', 60), 60, 15, 180)
         if provider is None:
             await send(with_action({'type': 'tts_fallback', 'text': spoken, 'language': browser_language, 'display_text': visible_text, 'source': display_source}))
             return bool(action)
         synthesis_started_at = time.perf_counter()
-        logger.info('[TogetherCompanion] TTS 开始: room=%s mode=%s provider=%s language=%s text_source=%s spoken_chars=%s visible_chars=%s timeout=%ss', room.room_id[:10], room.mode, self._provider_label(provider), browser_language, 'llm_direct' if direct_model_speech else 'plain_reply', len(spoken), len(visible_text), timeout_seconds)
+        text_source = 'llm_direct' if direct_model_speech else 'translated' if translated_speech else 'plain_reply'
+        logger.info('[TogetherCompanion] TTS 开始: room=%s mode=%s provider=%s language=%s target=%s text_source=%s spoken_chars=%s visible_chars=%s timeout=%ss', room.room_id[:10], room.mode, self._provider_label(provider), browser_language, target_lang or 'auto', text_source, len(spoken), len(visible_text), timeout_seconds)
         await send({'type': 'status', 'state': 'speaking', 'text': '正在说话'})
         try:
             audio_path = await asyncio.wait_for(provider.get_audio(spoken), timeout=timeout_seconds)

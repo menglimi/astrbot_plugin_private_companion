@@ -115,12 +115,13 @@ class TogetherSettingsMethods:
         return {'status': 'ok', 'data': {'values': self._page_setting_values(), 'persisted': persisted, 'message': '配置已保存并立即生效' if persisted else '配置已应用到当前运行实例'}}
 
     def _page_setting_values(self) -> dict[str, Any]:
-        defaults = {'conversation.chat_provider_id': '', 'conversation.vision_provider_id': '', 'conversation.history_turns': 12, 'conversation.enable_memory_context': True, 'conversation.call_proactive_enabled': True, 'conversation.model_hangup_enabled': True, 'conversation.call_idle_seconds': 120, 'conversation.sync_astrbot_conversation': True, 'conversation.record_visible_turns': False, 'conversation.record_shared_experiences': True, 'conversation.system_prompt': '', 'speech.stt_mode': 'auto', 'speech.stt_provider_id': '', 'speech.stt_correction_enabled': True, 'speech.browser_language': 'zh-CN', 'speech.tts_provider_id': '', 'speech.browser_tts_fallback': True, 'speech.direct_multilingual_tts': True, 'speech.tts_timeout_seconds': 60, 'speech.tts_volume_percent': 100, 'speech.realtime_duplex_enabled': False, 'watch.prepare_knowledge': True, 'watch.auto_comment': True, 'watch.comment_interval_seconds': 60, 'watch.scene_min_interval_seconds': 18, 'watch.memory_refresh_seconds': 240, 'watch.duck_video_volume': True, 'watch.duck_volume_percent': 28, 'library.enabled': True, 'library.max_upload_mb': 40, 'library.import_admin_only': True, 'novel.retrieval_top_k': 8, 'novel.spoiler_policy': 'strict', 'novel.answer_with_sources': True, 'novel.auto_save_progress': True}
-        return {key: self._cfg(key, default) for key, default in defaults.items()}
+        defaults = {'conversation.chat_provider_id': '', 'conversation.vision_provider_id': '', 'conversation.history_turns': 12, 'conversation.enable_memory_context': True, 'conversation.call_proactive_enabled': True, 'conversation.model_hangup_enabled': True, 'conversation.call_idle_seconds': 120, 'conversation.sync_astrbot_conversation': True, 'conversation.record_visible_turns': False, 'conversation.record_shared_experiences': True, 'conversation.system_prompt': '', 'speech.stt_mode': 'auto', 'speech.stt_provider_id': '', 'speech.deepseek_asr_api_key': '', 'speech.deepseek_asr_api_base': '', 'speech.stt_correction_enabled': True, 'speech.browser_language': 'zh-CN', 'speech.call_tts_language': CALL_TTS_LANGUAGE_FOLLOW, 'speech.tts_provider_id': '', 'speech.browser_tts_fallback': True, 'speech.direct_multilingual_tts': True, 'speech.tts_timeout_seconds': 60, 'speech.tts_volume_percent': 100, 'speech.realtime_duplex_enabled': False, 'watch.prepare_knowledge': True, 'watch.auto_comment': True, 'watch.comment_interval_seconds': 60, 'watch.scene_min_interval_seconds': 18, 'watch.memory_refresh_seconds': 240, 'watch.duck_video_volume': True, 'watch.duck_volume_percent': 28, 'library.enabled': True, 'library.max_upload_mb': 40, 'library.import_admin_only': True, 'novel.retrieval_top_k': 8, 'novel.spoiler_policy': 'strict', 'novel.answer_with_sources': True, 'novel.auto_save_progress': True}
+        return {key: self._cfg(key, default) for key, default in defaults.items()
+                if key != 'speech.deepseek_asr_api_key'}
 
     def _validate_page_settings(self, values: dict[str, Any]) -> dict[str, Any]:
         updates: dict[str, Any] = {}
-        string_limits = {'conversation.chat_provider_id': 160, 'conversation.vision_provider_id': 160, 'speech.stt_provider_id': 160, 'speech.tts_provider_id': 160, 'speech.browser_language': 20}
+        string_limits = {'conversation.chat_provider_id': 160, 'conversation.vision_provider_id': 160, 'speech.stt_provider_id': 160, 'speech.deepseek_asr_api_key': 300, 'speech.deepseek_asr_api_base': 240, 'speech.tts_provider_id': 160, 'speech.browser_language': 20}
         boolean_keys = {'conversation.enable_memory_context', 'conversation.call_proactive_enabled', 'conversation.model_hangup_enabled', 'conversation.sync_astrbot_conversation', 'conversation.record_visible_turns', 'conversation.record_shared_experiences', 'speech.stt_correction_enabled', 'speech.browser_tts_fallback', 'speech.direct_multilingual_tts', 'speech.realtime_duplex_enabled', 'watch.prepare_knowledge', 'watch.auto_comment', 'watch.duck_video_volume', 'library.enabled', 'library.import_admin_only', 'novel.answer_with_sources', 'novel.auto_save_progress'}
         integer_ranges = {'conversation.history_turns': (2, 60), 'conversation.call_idle_seconds': (60, 900), 'speech.tts_timeout_seconds': (15, 180), 'speech.tts_volume_percent': (0, 100), 'watch.comment_interval_seconds': (20, 600), 'watch.scene_min_interval_seconds': (8, 120), 'watch.memory_refresh_seconds': (90, 900), 'watch.duck_volume_percent': (5, 80), 'library.max_upload_mb': (1, 200), 'novel.retrieval_top_k': (3, 20)}
         for key, limit in string_limits.items():
@@ -139,6 +140,8 @@ class TogetherSettingsMethods:
                 updates[key] = _clamp_int(values.get(key), current_value, minimum, maximum)
         if 'speech.stt_mode' in values:
             updates['speech.stt_mode'] = self._normalize_stt_mode(values.get('speech.stt_mode'))
+        if 'speech.call_tts_language' in values:
+            updates['speech.call_tts_language'] = self._normalize_call_tts_language(values.get('speech.call_tts_language'))
         if 'novel.spoiler_policy' in values:
             spoiler_policy = str(values.get('novel.spoiler_policy') or 'strict').strip().lower()
             updates['novel.spoiler_policy'] = spoiler_policy if spoiler_policy in {'strict', 'ask_first', 'allow'} else 'strict'
@@ -172,8 +175,12 @@ class TogetherSettingsMethods:
         self.record_visible_turns = self._cfg_bool('conversation.record_visible_turns', False)
         self.stt_mode = self._normalize_stt_mode(self._cfg_str('speech.stt_mode', 'auto'))
         self.stt_provider_id = self._cfg_str('speech.stt_provider_id', '')
+        self.deepseek_asr_api_key = self._cfg_str('speech.deepseek_asr_api_key', '')
+        self.deepseek_asr_api_base = self._cfg_str('speech.deepseek_asr_api_base', '')
+        self._deepseek_asr_provider_cache = None
         self.stt_correction_enabled = self._cfg_bool('speech.stt_correction_enabled', True)
         self.browser_language = self._cfg_str('speech.browser_language', 'zh-CN') or 'zh-CN'
+        self.call_tts_language = self._normalize_call_tts_language(self._cfg_str('speech.call_tts_language', CALL_TTS_LANGUAGE_FOLLOW))
         self.tts_provider_id = self._cfg_str('speech.tts_provider_id', '')
         self.browser_tts_fallback = self._cfg_bool('speech.browser_tts_fallback', True)
         self.direct_multilingual_tts = self._cfg_bool('speech.direct_multilingual_tts', True)
@@ -254,6 +261,11 @@ class TogetherSettingsMethods:
                     continue
                 seen[kind].add(provider_id)
                 result[kind].append({'id': provider_id, 'label': label})
+        if 'deepseek_asr' not in seen['stt']:
+            ds_provider = self._get_deepseek_asr_provider() if hasattr(self, '_get_deepseek_asr_provider') else None
+            if ds_provider is not None:
+                seen['stt'].add('deepseek_asr')
+                result['stt'].append({'id': 'deepseek_asr', 'label': 'DeepSeek ASR（复用 DeepSeek API）'})
         for items in result.values():
             items.sort(key=lambda item: (item['label'].lower(), item['id'].lower()))
         return result

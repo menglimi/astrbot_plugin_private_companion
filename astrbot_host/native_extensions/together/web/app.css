@@ -159,11 +159,15 @@ button { color: inherit; }
   align-items: center;
   justify-content: center;
   gap: 7px;
+  min-width: 0;
   padding: 0 18px;
   border: 0;
   border-radius: 999px;
   background: transparent;
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
   transition: color 160ms ease, background 160ms ease, box-shadow 160ms ease;
 }
@@ -819,12 +823,11 @@ body.call-connected .call-status-dot {
 .work-icon svg { width: 20px; height: 20px; }
 .work-subtitle { margin: 20px 0 0; color: var(--muted); font-size: 12px; font-weight: 700; }
 
-.work-context-list { min-height: 0; margin: 0; padding: 0 24px; overflow-y: auto; }
-.work-context-list > div { display: grid; grid-template-columns: 86px minmax(0, 1fr); gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--line); }
-.work-context-list > div:last-child { border-bottom: 0; }
-.work-context-list dt { color: var(--muted); font-size: 12px; }
-.work-context-list dd { margin: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.55; }
-.work-context-list .work-goal-row { background: color-mix(in srgb, var(--green-soft) 42%, transparent); }
+.work-context-list { min-height: 0; margin: 0; padding: 10px 16px 14px; display: flex; flex-direction: column; gap: 6px; overflow-y: auto; }
+.work-context-list > div { display: grid; grid-template-columns: 82px minmax(0, 1fr); align-items: baseline; gap: 12px; padding: 10px 14px; border-radius: 12px; background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
+.work-context-list dt { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.work-context-list dd { margin: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.5; }
+.work-context-list .work-goal-row { background: color-mix(in srgb, var(--green-soft) 70%, transparent); border: 1px solid color-mix(in srgb, var(--green) 16%, transparent); }
 .work-context-list .work-goal-row dd { font-weight: 600; }
 
 .work-presence { display: grid; grid-template-columns: 44px minmax(0, 1fr) 58px 42px; align-items: center; gap: 12px; padding: 16px 20px; border-top: 1px solid var(--line); background: var(--surface-2); }
@@ -1568,7 +1571,31 @@ body.call-camera-on .call-identity { animation: none; opacity: 0; transform: tra
     padding: 8px 12px;
     border-radius: 18px;
   }
-  .mode-tabs { grid-row: 2; grid-column: 1 / -1; width: 100%; }
+  .mode-tabs,
+  .mode-tabs.has-work,
+  .mode-tabs.has-novel,
+  .mode-tabs.has-work.has-novel {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    width: 100%;
+    height: 42px;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    overflow: hidden;
+  }
+  .mode-tabs button {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 36px;
+    padding: 0 6px;
+    gap: 4px;
+    font-size: 12.5px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .mode-tabs svg { width: 14px; height: 14px; flex: 0 0 auto; }
   .top-actions { grid-column: 2; grid-row: 1; }
   .settings-panel {
     top: 118px;
@@ -1670,13 +1697,13 @@ body.call-camera-on .call-identity { animation: none; opacity: 0; transform: tra
   .invite-link-row { grid-template-columns: 1fr; }
   .invite-link-row .text-button { justify-content: center; }
   .work-view { padding: 10px; gap: 10px; }
-  .work-heading { padding: 17px 16px 14px; }
-  .work-context-list { padding: 0 16px; }
-  .work-context-list > div { grid-template-columns: 72px minmax(0, 1fr); gap: 10px; padding: 13px 0; }
-  .work-presence { grid-template-columns: 38px minmax(0, 1fr) 50px 38px; gap: 8px; padding: 12px; }
+  .work-heading { padding: 15px 16px 12px; }
+  .work-context-list { padding: 8px 12px 12px; gap: 6px; }
+  .work-context-list > div { grid-template-columns: 74px minmax(0, 1fr); gap: 10px; padding: 9px 12px; }
+  .work-presence { grid-template-columns: 38px minmax(0, 1fr) 46px 38px; gap: 8px; padding: 12px 14px; }
   .work-presence img { width: 38px; height: 38px; }
   .work-presence .round-control,
-  .work-presence .round-control.primary { width: 48px; height: 48px; }
+  .work-presence .round-control.primary { width: 44px; height: 44px; }
 }
 
 @media (max-width: 360px) {
