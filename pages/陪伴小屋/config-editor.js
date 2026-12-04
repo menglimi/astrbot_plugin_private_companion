@@ -1982,7 +1982,7 @@ window.CompanionConfigEditors = (() => {
           sections, order:sections.flatMap(section => section.fields || [])};
       }
       if (view) {
-        for (const key of ["title", "note", "scopeNote", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft"]) {
+        for (const key of ["title", "note", "scopeNote", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "embedded", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft", "quotaNoZero", "quotaUnits"]) {
           if (Object.hasOwn(view, key)) current = {...current, [key]:view[key]};
         }
         for (const key of ["labels", "helps", "rows", "inputs", "catalogs", "listFields"]) {
@@ -2012,6 +2012,15 @@ window.CompanionConfigEditors = (() => {
       sections: current.sections || null,
       navigationLimit: current.navigationLimit ?? 8,
       presentation: current.presentation || "",
+      embedded: Boolean(current.embedded),
+      quotaNoZero: current.quotaNoZero || ["max_calls_per_turn"],
+      quotaUnits: current.quotaUnits || {
+        max_calls_per_turn: "次",
+        private_owner_max_daily: "张/天",
+        private_friend_max_daily: "张/天",
+        group_max_daily: "张/天",
+        proactive_max_daily: "张/天",
+      },
       sectionTabPrefix: current.sectionTabPrefix || "",
       initialSection: current.initialSection || null,
       /* time 控件（值仍是字符串）与跨字段校验同样要转交内核。 */
@@ -2055,6 +2064,7 @@ window.CompanionConfigEditors = (() => {
       /* 每分区各读一次：后端按 sections 过滤，避免一个分区解析失败牵连另一个。 */
       query: Object.hasOwn(current, "query") ? current.query : {sections: kind},
       savePath: current.savePath || "/configure",
+      resetWindowPath: Object.hasOwn(current, "resetWindowPath") ? current.resetWindowPath : (endpoint === SETUP_ENDPOINT ? "" : "/reset-window"),
       resetKey: current.resetKey || null,
       mount: () => {
         const root = rootProvider();

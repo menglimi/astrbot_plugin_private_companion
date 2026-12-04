@@ -49,11 +49,12 @@ test("02 模型能力采用方案 A 全宽流畅大卡与顶部快捷跳转胶�
   assert.match(modelsPage, /data-perception-section="detail-injection"/);
 });
 
-test("日期与历法头部操作栏将「刷新」与「保存设置」对齐同排，产出页宽屏预览粘性跟随", () => {
+test("日期与历法头部操作栏将「刷新」与「保存设置」对齐同排，产出页采用全宽顶锚定页签与 88px 横向概览条", () => {
   const nativeJs = readPage("perception-native-page.js");
   assert.match(nativeJs, /class="perception-settings-heading-actions"[\s\S]*?refreshButton\("刷新"\)[\s\S]*?保存设置/);
   const outputCss = stripComments(readPage("output-page.css"));
-  assert.match(outputCss, /@container output-page \(min-width:961px\)\{[\s\S]*?\.output-showcase\{position:sticky;top:var\(--sp-3\)\}/);
+  assert.match(outputCss, /\.output-hero-strip\{[^}]*min-height:88px/);
+  assert.match(outputCss, /\.output-floating-dock-inner\{/);
 });
 
 test("和风天气凭据已配置时默认收起为紧凑状态条，点击修改或未配置时自动展开", async () => {

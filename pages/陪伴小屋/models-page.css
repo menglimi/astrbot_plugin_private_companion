@@ -42,6 +42,7 @@
 .model-tabs button.on .ic{opacity:1}
 .model-tabs .c{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 var(--sp-1);font-family:var(--numeric-font);font-size:var(--fs-micro);font-variant-numeric:tabular-nums;line-height:1;color:var(--m-ink3);background:var(--m-card2);border-radius:var(--r-pill);margin-left:2px;white-space:nowrap;flex-shrink:0}
 .model-tabs .c-dot{width:7px;height:7px;border-radius:var(--r-pill);background:var(--t-ok);box-shadow:0 0 0 2px var(--t-ok-quiet);flex:0 0 auto}
+.model-tabs .c-dot.is-warn{background:var(--t-warn);box-shadow:0 0 0 2px var(--t-warn-quiet)}
 .model-tabs button.on .c{background:color-mix(in srgb,var(--t-accent) 16%,var(--m-card));color:var(--t-tab-active-fg)}
 .model-subtabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2);border:0;margin:var(--sp-2) 0 var(--sp-3);padding:0}
 .model-subtabs button{display:grid;grid-template-columns:34px minmax(0,1fr);align-items:center;gap:var(--sp-2);min-width:0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-md);background:var(--m-card);color:var(--m-ink2);font:inherit;text-align:left;cursor:pointer;transition:background-color .16s ease,border-color .16s ease,box-shadow .16s ease}
@@ -1019,4 +1020,64 @@
   .model-img-savebar>div{width:100%}
   .model-img-savebar>div button{flex:1}
   .model-image>.model-img-status .model-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+
+/* 统一三层继承指示胶囊、失效模型健康巡检横幅与批量清理选项 */
+.model-layer-pill{
+  display:inline-flex;align-items:center;gap:var(--sp-1);
+  padding:var(--sp-1) var(--sp-3);
+  border:1px solid var(--t-line);border-radius:var(--r-pill);
+  background:var(--t-surface-soft);color:var(--t-text-soft);
+  font-size:var(--fs-micro);font-weight:600;white-space:nowrap;
+}
+.model-layer-pill.is-window{
+  border-color:color-mix(in srgb,var(--t-accent) 42%,var(--t-line));
+  background:var(--t-accent-quiet);color:var(--t-accent-ink);
+}
+
+.model-stale-banner{
+  display:flex;flex-direction:column;gap:var(--sp-3);
+  padding:var(--sp-4);margin-bottom:var(--sp-3);
+  border:1px solid var(--t-line);border-radius:var(--r-lg);
+  background:var(--t-surface-raised);
+}
+.model-stale-banner.is-warn{
+  border-color:color-mix(in srgb,var(--t-warn) 48%,var(--t-line));
+  background:color-mix(in srgb,var(--t-warn) 7%,var(--t-surface-raised));
+}
+.model-stale-banner.is-ok{
+  border-color:color-mix(in srgb,var(--t-accent) 36%,var(--t-line));
+  background:var(--t-accent-quiet);
+}
+.model-stale-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-3);flex-wrap:wrap}
+.model-stale-head h4{margin:var(--sp-1) 0 0;font-size:var(--fs-lead);color:var(--t-text)}
+.model-stale-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-2)}
+.model-stale-row{
+  display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface-raised);font-size:var(--fs-micro);
+}
+.model-stale-locs{flex:1 1 200px;min-width:0;color:var(--t-text-soft)}
+.model-stale-row em{font-style:normal;font-weight:600;color:var(--t-risk);font-variant-numeric:tabular-nums}
+.model-stale-replace-bar{
+  display:flex;align-items:flex-end;gap:var(--sp-2);flex-wrap:wrap;
+  padding-top:var(--sp-2);border-top:1px solid var(--t-line);
+}
+.model-stale-field{display:flex;flex-direction:column;gap:var(--sp-1);flex:1 1 200px;min-width:0}
+.model-stale-field span{font-size:var(--fs-micro);color:var(--t-text-faint);font-weight:600}
+.model-stale-field select{
+  width:100%;padding:var(--sp-2) var(--sp-3);
+  border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface-raised);color:var(--t-text);font-size:var(--fs-tiny);
+}
+.model-stale-advisories{
+  padding:var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface-soft);font-size:var(--fs-micro);color:var(--t-text-soft);
+}
+.model-stale-advisories strong{display:block;margin-bottom:var(--sp-1);color:var(--t-text)}
+.model-stale-advisories ul{margin:0;padding-left:var(--sp-4);display:flex;flex-direction:column;gap:var(--sp-1)}
+.model-sel-opt{
+  display:inline-flex;align-items:center;gap:var(--sp-1);
+  font-size:var(--fs-micro);color:var(--t-text-soft);white-space:nowrap;cursor:pointer;
 }

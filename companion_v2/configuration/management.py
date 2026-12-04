@@ -18,6 +18,7 @@ from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 
 from .contract import contract_of, definitions_of, layers_of, provenance_of
+from .layer_service import shadowed_window_report_for_group
 
 from ..conversation.media.quota import (GROUP as QUOTA_GROUP, OWNER as QUOTA_OWNER,
     configuration_fields as quota_fields)
@@ -207,6 +208,21 @@ class GroupEditor:
                                                            observed_at=self.app.now()))
             definitions = self._definitions()
             modes = {field.apply_mode for field in definitions.values()}
+            shadowed_fields, shadowed_windows = (
+                shadowed_window_report_for_group(
+                    self.app.configuration, target, self.group, current_scope=self.context.scope
+                )
+                if target.layer is ConfigLayer.ROLE else ([], [])
+            )
+            prefix = self.group + "."
+            window_overrides = (
+                sorted(
+                    key.removeprefix(prefix)
+                    for key, eff in snapshot.fields.items()
+                    if key.startswith(prefix) and eff.source is not None and eff.source.layer is ConfigLayer.WINDOW
+                )
+                if target.layer is ConfigLayer.WINDOW else []
+            )
             return {"settings": self._settings(snapshot), "edit_token": snapshot.edit_token,
                     "revision": snapshot.revision, "configuration_token": snapshot.resolution_token,
                     "group_id": self.group,
@@ -214,6 +230,9 @@ class GroupEditor:
                     "apply_mode": "next_task" if ApplyMode.NEXT_TASK in modes else "immediate",
                     # Layer provenance: which node of the chain each value came from.
                     "layers": self._layers(), "provenance": self._provenance(snapshot),
+                    "shadowed_window_fields": shadowed_fields,
+                    "shadowed_windows": shadowed_windows,
+                    "window_override_fields": window_overrides,
                     "fields": self._field_contract()}
 
     @outcome
@@ -264,6 +283,76 @@ class GroupEditor:
             result["edit_token"] = ""
         self.app.notify()
         return result
+
+    def _window_target_for_reset(self):
+        """Return the concrete window ``ConfigTarget`` for resetting overrides."""
+        if ConfigLayer.WINDOW not in self.layers:
+            raise TaskError(self._code("scope_not_supported"), "该设置分区不支持会话级覆盖")
+        scope = getattr(self.context, "scope", None)
+        role_binding = getattr(self.context, "role_binding", None)
+        if scope is None or role_binding is None or getattr(scope, "native_scope_id", "*") == "*":
+            raise TaskError(self._code("scope_invalid"), "请先选择一个具体的私聊或群聊会话")
+        return ConfigTarget(scope.installation_id, ConfigLayer.WINDOW, role_binding.role, scope)
+
+    @outcome
+    def reset_window_overrides(self, operator, data):
+        """Clear explicit window-layer overrides for this group so fields inherit from role/global."""
+        if (type(data) is not dict or "operation_key" not in data
+                or set(data) - {"operation_key", "fields", "edit_token"}):
+            raise TaskError(self._code("configuration_invalid"), "provide a valid window reset request")
+        key = data["operation_key"]
+        if type(key) is not str or not key.strip() or len(key) > 128:
+            raise TaskError(self._code("configuration_invalid"), "provide a stable operation key")
+        expected_token = data.get("edit_token")
+        if expected_token is not None and (type(expected_token) is not str or len(expected_token) != 64):
+            raise TaskError(self._code("configuration_invalid"), "provide a valid edit token")
+        requested_fields = data.get("fields")
+        if requested_fields is not None:
+            if (type(requested_fields) is not list or not requested_fields
+                    or any(type(name) is not str for name in requested_fields)
+                    or len(set(requested_fields)) != len(requested_fields)
+                    or set(requested_fields) - self.short_names):
+                raise TaskError(self._code("configuration_invalid"), "provide valid fields to reset")
+        prefix = self.group + "."
+        with self.runtime.transaction():
+            self._authorize(operator, "configuration.write")
+            require(self.app.tasks.check_generation())
+            window_target = self._window_target_for_reset()
+            now = self.app.now()
+            window_snapshot = require(self.app.configuration.read(
+                operator, target=window_target, group_id=self.group, observed_at=now))
+            op_id = (self.operation_prefix or f"{self.group}-window-reset:") + digest(
+                [operator.subject, window_target.key, key])
+            explicit_window = sorted(
+                fid.removeprefix(prefix)
+                for fid, eff in window_snapshot.fields.items()
+                if fid.startswith(prefix) and eff.source is not None and eff.source.layer is ConfigLayer.WINDOW
+            )
+            to_reset = explicit_window if requested_fields is None else [
+                name for name in requested_fields if name in explicit_window
+            ]
+            if not to_reset:
+                return {"operation_id": op_id, "replayed": False, "reset_fields": []}
+            try:
+                receipt = require(self.app.configuration.patch(
+                    operator,
+                    target=window_target,
+                    group_id=self.group,
+                    operation=OperationRef(op_id, self.owner, window_target.authorization_scope,
+                                           VersionRef(op_id, 1), op_id),
+                    expected_edit_token=expected_token or window_snapshot.edit_token,
+                    changes={},
+                    reset_to_inherit=tuple(prefix + name for name in to_reset),
+                    observed_at=now,
+                ))
+            except ConfigurationError as error:
+                raise TaskError(error.code, str(error)) from error
+        self.app.notify()
+        return {
+            "operation_id": op_id,
+            "replayed": receipt.replayed,
+            "reset_fields": [k.removeprefix(prefix) for k in receipt.changed_fields],
+        }
 
 
 class ImageOutputManagement(GroupEditor):

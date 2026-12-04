@@ -393,16 +393,16 @@
 .wb-order-index{color:var(--t-text-faint);font-size:var(--fs-micro);text-align:center;font-variant-numeric:tabular-nums}
 .wb-order-tools{display:grid;grid-template-columns:minmax(130px,1fr) auto auto;gap:var(--sp-1);align-items:center}
 
-/* 字段右侧的恢复继承操作允许换行。 */
+/* 字段右侧的恢复继承操作始终保持清晰可见（含触屏设备），悬浮与聚焦时提亮。 */
 .wb-field-side{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1);flex:none;padding-top:2px}
 .wb-reset{
   display:inline-flex;align-items:center;gap:var(--sp-1);
-  padding:var(--sp-1) var(--sp-2);border:1px solid color-mix(in srgb,var(--t-accent) 24%,var(--t-line));
+  padding:var(--sp-1) var(--sp-2);border:1px solid color-mix(in srgb,var(--t-accent) 28%,var(--t-line));
   border-radius:var(--r-pill);font-size:var(--fs-micro);
   color:var(--t-accent-ink);background:var(--t-surface-raised);
-  opacity:0;transition:opacity var(--dur) ease,background var(--dur-fast) ease,border-color var(--dur-fast) ease;
+  opacity:.82;transition:opacity var(--dur) ease,background var(--dur-fast) ease,border-color var(--dur-fast) ease;
 }
-.wb-reset:hover{background:var(--t-accent-quiet);border-color:color-mix(in srgb,var(--t-accent) 45%,var(--t-line))}
+.wb-reset:hover,.wb-reset:focus-visible{opacity:1;background:var(--t-accent-quiet);border-color:color-mix(in srgb,var(--t-accent) 48%,var(--t-line))}
 .wb-field:hover .wb-reset,.wb-field:focus-within .wb-reset{opacity:1}
 .wb-reset svg{width:11px;height:11px}
 
@@ -436,10 +436,25 @@
   border-color:color-mix(in srgb,var(--t-accent) 45%,var(--t-line-firm));
   box-shadow:var(--t-shadow-lift);
 }
-/* 外层已自带卡片壳的专题嵌入区（如预算卡）：去重内层分组卡、动作条外框并保留胶囊图例内边距。 */
-.models-budget-section .wb-card:not(.wb-journal):not(.wb-policy) .wb-group{padding:0;border:0;border-radius:0;background:transparent;box-shadow:none}
-.models-budget-section .wb-card .wb-actions,.models-budget-section .wb-card .wb-actions.is-dirty{position:static;bottom:auto;padding:var(--sp-3) 0 0;border:0;border-top:1px solid var(--t-line);border-radius:0;background:transparent;box-shadow:none}
+/* 外层已自带卡片壳的专题嵌入区（如预算卡、产出页）：通过 .wb-card--embedded 统一定权去重，彻底消除盒中套盒与孤儿标题。 */
+.models-budget-section .wb-card:not(.wb-journal):not(.wb-policy) .wb-group,
+.wb-card.wb-card--embedded:not(.wb-journal):not(.wb-policy) .wb-group{padding:0;border:0;border-radius:0;background:transparent;box-shadow:none}
+.wb-card.wb-card--embedded .wb-group-header{display:none}
+.models-budget-section .wb-card .wb-actions,.models-budget-section .wb-card .wb-actions.is-dirty,
+.wb-card.wb-card--embedded .wb-actions,.wb-card.wb-card--embedded .wb-actions.is-dirty{position:static;bottom:auto;padding:var(--sp-3) 0 0;border:0;border-top:1px solid var(--t-line);border-radius:0;background:transparent;box-shadow:none}
 .models-budget-section .wb-card .wb-rail-legend{padding:var(--sp-1) var(--sp-3);margin:0 0 var(--sp-2)}
+/* 额度/上限语义芯片（∞ 不限 / 禁止 / 自定义）与审核折叠提示 */
+.wb-quota-control{position:relative;display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:var(--sp-2);min-width:0;max-width:100%}
+.wb-quota-chips{display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px;max-width:100%;padding:2px;border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-sunken)}
+.wb-quota-chip{appearance:none;border:1px solid transparent;border-radius:var(--r-xs);padding:var(--sp-1) var(--sp-2);background:transparent;color:var(--t-text-soft);font:inherit;font-size:var(--fs-micro);font-weight:500;line-height:1.3;white-space:nowrap;cursor:pointer;transition:background var(--dur-fast) ease,color var(--dur-fast) ease,border-color var(--dur-fast) ease,box-shadow var(--dur-fast) ease}
+.wb-quota-chip:hover:not(:disabled):not(.is-active){color:var(--t-text-strong);background:var(--t-surface-soft)}
+.wb-quota-chip.is-active{border-color:color-mix(in srgb,var(--t-accent) 45%,var(--t-line));background:var(--t-surface-raised);color:var(--t-accent-ink);font-weight:600;box-shadow:var(--t-shadow)}
+.wb-quota-chip:disabled{opacity:.55;cursor:default}
+.wb-quota-input.is-preset{position:absolute;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;margin:0;padding:0;border:0}
+.wb-quota-input.is-custom{display:inline-flex;align-items:center;gap:var(--sp-1)}
+.wb-control .wb-quota-input.is-custom input[type=number]{width:5.5rem;min-width:4.5rem;min-height:30px;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line-firm);border-radius:var(--r-xs);background:var(--t-surface-raised);text-align:right;font-variant-numeric:tabular-nums}
+.wb-card[data-review-collapsed="true"] .wb-field:not([data-wb-row="enable_group_nsfw_private_fallback"]){display:none}
+.wb-review-collapsed-hint{margin:var(--sp-2) 0 0;padding:var(--sp-2) var(--sp-3);border:1px dashed var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft);color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.6}
 /* 面板右下角还有那间小屋子（见 shell.css 的画中画）：动作条把文字让开，
    按钮始终在左边，不会被它压住。 */
 @media (min-width:761px){

@@ -1127,10 +1127,27 @@ window.CompanionWorkbench = (() => {
       ? ` title="允许范围：${e(exactRange)}"` : "";
     const bounds = item.hasBounds
       ? `<span class="wb-range"${rangeTitle}>${e(minShown)} – ${e(maxShown)}${percent ? "%" : ""}</span>` : "";
-    const unit = percent ? " %" : "";
+    const unit = percent ? "%" : (item.unit || "");
+    if (item.kind === "int" && item.minimum === -1 && !item.choices && item.quotaChips !== false) {
+      const numericVal = Number(value);
+      const isUnlimited = numericVal === -1;
+      const allowZero = item.quotaAllowZero !== false;
+      const isDisabledVal = allowZero && numericVal === 0;
+      const isCustom = !isUnlimited && !isDisabledVal;
+      return `<div class="wb-quota-control" data-wb-quota-control="${e(item.name)}">`
+        + `<div class="wb-quota-chips" role="group" aria-label="${e(item.label || item.name)}快捷预设">`
+        + `<button type="button" class="wb-quota-chip${isUnlimited ? " is-active" : ""}" data-wb-quota-preset="-1" data-wb-quota-field="${e(item.name)}" aria-pressed="${isUnlimited}"${dis}>∞ 不限</button>`
+        + (allowZero ? `<button type="button" class="wb-quota-chip${isDisabledVal ? " is-active" : ""}" data-wb-quota-preset="0" data-wb-quota-field="${e(item.name)}" aria-pressed="${isDisabledVal}"${dis}>禁止</button>` : "")
+        + `<button type="button" class="wb-quota-chip${isCustom ? " is-active" : ""}" data-wb-quota-preset="custom" data-wb-quota-field="${e(item.name)}" aria-pressed="${isCustom}"${dis}>自定义</button>`
+        + `</div>`
+        + `<span class="wb-number wb-quota-input${isCustom ? " is-custom" : " is-preset"}">`
+        + `<input type="number" data-wb-field="${e(item.name)}" min="${e(minRaw)}" max="${e(maxRaw)}" step="${e(step)}" value="${shown}"${isCustom ? "" : ' tabindex="-1" aria-hidden="true"'} aria-label="${e(item.label || item.name)}自定义数值"${dis}>`
+        + (unit && isCustom ? `<span class="wb-unit">${e(unit)}</span>` : "")
+        + `${isCustom ? bounds : ""}</span></div>`;
+    }
     return `<span class="wb-number"><input type="number" data-wb-field="${e(item.name)}"`
       + ` min="${e(minRaw)}" max="${e(maxRaw)}"`
-      + ` step="${e(step)}" value="${shown}"${dis}>${unit ? `<span class="wb-unit">${unit.trim()}</span>` : ""}${bounds}</span>`;
+      + ` step="${e(step)}" value="${shown}"${dis}>${unit ? `<span class="wb-unit">${e(unit)}</span>` : ""}${bounds}</span>`;
   }
 
   function isWideFieldItem(item) {
@@ -1421,7 +1438,10 @@ window.CompanionWorkbench = (() => {
       + `${titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`}${container.note ? `<p>${e(container.note)}</p>` : ""}</div>`
       + `${policyMeta}</header>`;
     const actionsDirty = s.dirty() || s.stale || Object.keys(s.conflicts).length > 0 || s.busy;
-    return `<section class="wb-card${journal ? " wb-journal" : policy ? " wb-policy" : ""}" data-wb-card="${e(container.group)}">`
+    const reviewCollapsed = container.group === "image_review" && s.draft?.enable_group_nsfw_private_fallback === false;
+    const reviewHint = reviewCollapsed
+      ? `<p class="wb-review-collapsed-hint" role="status">已关闭：群聊生成图片将直接发送，不经视觉模型审核。</p>` : "";
+    return `<section class="wb-card${container.embedded ? " wb-card--embedded" : ""}${journal ? " wb-journal" : policy ? " wb-policy" : ""}" data-wb-card="${e(container.group)}"${reviewCollapsed ? ' data-review-collapsed="true"' : ""}>`
       + heading + `<div class="wb-card-body">`
        + (s.pending ? `<div class="wb-pending"><p>${e(pendingText)}</p>`
            + `<div class="wb-pending-actions">`
@@ -1430,7 +1450,7 @@ window.CompanionWorkbench = (() => {
            + ` title="不再核对这次请求，读取服务端当前值；草稿会保留">放弃核对并重新读取</button>`
            + `</div></div>` : "")
       + layerBannerMarkup(s, container)
-      + legend + body
+      + legend + body + reviewHint
       + `<div class="wb-actions${actionsDirty ? " is-dirty" : ""}">`
       + `<span class="wb-save-context"><button type="button" class="wb-save${s.busy ? " is-busy" : ""}${s.savedState || ""}"`
       + ` data-wb-action="save"${s.locked() || Object.keys(s.conflicts).length ? " disabled" : ""}>`
@@ -1467,7 +1487,8 @@ window.CompanionWorkbench = (() => {
       group, title, note = "", labels = {}, helps = {}, choices = {}, sections = null,
       catalogs = {}, fieldNotes = {}, rows = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
       visibility = {}, listFields = {}, chipOptions = {}, navigationLimit = 8,
-      presentation = "", sectionTabPrefix = "", initialSection = null,
+      presentation = "", embedded = false, sectionTabPrefix = "", initialSection = null,
+      quotaNoZero = [], quotaUnits = {},
       mount: mountPoint, endpoint, order = null, pollMs = 0, query = null,
       prefetch = null, unavailable = "", statusRestriction = null,
       audit = null, onStatus = null, scopeKey: scopeKeyOverride = null,
@@ -1643,6 +1664,8 @@ window.CompanionWorkbench = (() => {
         if (listFields[name]) fields[name].listPolicy = {...listFields[name]};
         /* 词条快选的候选与模式（single/multi）：候选只是往 data-wb-field 里填值。 */
         if (chipOptions[name]) fields[name].chipOptions = {...chipOptions[name]};
+        if (Array.isArray(quotaNoZero) && quotaNoZero.includes(name)) fields[name].quotaAllowZero = false;
+        if (quotaUnits && quotaUnits[name]) fields[name].unit = quotaUnits[name];
       }
       /* 段落：spec.sections 声明 [{id, title, help, fields}]。
          没声明时退化成一段，标题留空——单段不强加小标题。
@@ -1669,7 +1692,7 @@ window.CompanionWorkbench = (() => {
         group, title, note, order: names, fields, layers, groups, scopeNote,
         navigationLimit: state.navigationLimit,
         scopeObject: typeof scopeObject === "function" ? scopeObject() : scopeObject || scopeObjectForEndpoint(endpoint),
-        presentation, sectionTabPrefix,
+        presentation, embedded: Boolean(embedded), sectionTabPrefix,
         writeLayer: status.scope || layers[layers.length - 1],
         /* 只有声明了 resetKey 的分区才提供「全部恢复继承」：
            没有这条协议的分区点了会写出错误请求。 */
@@ -2244,6 +2267,30 @@ window.CompanionWorkbench = (() => {
       }
       const toggle = el.closest(".wb-switch")?.querySelector(".wb-switch-state");
       if (toggle) toggle.textContent = raw ? "已开启" : "已关闭";
+      if (group === "image_review" && name === "enable_group_nsfw_private_fallback") {
+        paint();
+        return;
+      }
+      if (item.kind === "int" && item.minimum === -1 && !item.choices && item.quotaChips !== false && row) {
+        const ctrl = row.querySelector("[data-wb-quota-control]");
+        if (ctrl) {
+          const n = Number(raw);
+          const isUnl = n === -1;
+          const isDis = item.quotaAllowZero !== false && n === 0;
+          const isCust = !isUnl && !isDis;
+          ctrl.querySelectorAll("[data-wb-quota-preset]").forEach(btn => {
+            const mode = btn.dataset.wbQuotaPreset;
+            const active = (mode === "-1" && isUnl) || (mode === "0" && isDis) || (mode === "custom" && isCust);
+            btn.classList.toggle("is-active", active);
+            btn.setAttribute("aria-pressed", String(active));
+          });
+          const numWrap = ctrl.querySelector(".wb-quota-input");
+          if (numWrap) {
+            numWrap.classList.toggle("is-custom", isCust);
+            numWrap.classList.toggle("is-preset", !isCust);
+          }
+        }
+      }
       if (row && typeof item.note === "function") {
         const noteSlot = row.querySelector?.("[data-wb-field-note]");
         if (noteSlot) {
@@ -2308,6 +2355,32 @@ window.CompanionWorkbench = (() => {
       }
       const chipOption = event.target.closest("[data-wb-chip]");
       if (chipOption) { applyChipOption(chipOption.dataset.wbChip, chipOption.dataset.wbChipValue); return; }
+      const quotaPreset = event.target.closest("[data-wb-quota-preset]");
+      if (quotaPreset && state.draft && !locked()) {
+        const fieldName = quotaPreset.dataset.wbQuotaField;
+        const preset = quotaPreset.dataset.wbQuotaPreset;
+        const item = state.container?.fields?.[fieldName];
+        if (item) {
+          let nextVal;
+          if (preset === "-1") nextVal = -1;
+          else if (preset === "0") nextVal = 0;
+          else {
+            const currentVal = Number(state.draft[fieldName]);
+            const fallbackDefault = fieldName === "max_calls_per_turn" ? 3 : 10;
+            nextVal = currentVal > 0 ? currentVal : Math.min(item.maximum ?? fallbackDefault, Math.max(1, fallbackDefault));
+          }
+          state.draft[fieldName] = nextVal;
+          resets_ = resets_.filter(f => f !== fieldName);
+          state.bad = false; state.ok = false; state.savedState = "";
+          paint();
+          if (preset === "custom") {
+            const inp = mountPoint()?.querySelector?.(`[data-wb-field="${fieldName}"]`);
+            inp?.focus?.();
+            inp?.select?.();
+          }
+        }
+        return;
+      }
       const tagAdd = event.target.closest("[data-wb-tag-add]");
       if (tagAdd) {
         const input = tagAdd.closest(".wb-tag-form")?.querySelector("[data-wb-tag-input]");
@@ -3339,6 +3412,7 @@ window.CompanionWorkbench = (() => {
       try {
         const body = {
           operation_key: crypto.randomUUID(),
+          ...(requestSection ? {section: requestSection} : {}),
           ...(targetFields ? {fields: targetFields.map(wireName)} : {}),
           ...(saveLayer ? {layer: saveLayer} : {}),
         };

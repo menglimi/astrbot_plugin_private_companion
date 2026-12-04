@@ -76,6 +76,18 @@ window.CompanionImageMaterialsPage = (() => {
   const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   }[char]));
+  function formatBytes(value) {
+    const bytes = Number(value);
+    if (!Number.isFinite(bytes) || bytes <= 0) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 2 : 1)} MB`;
+  }
+  function formatMimeLabel(mime) {
+    const value = String(mime || "").toLowerCase();
+    return ({"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP", "image/gif": "GIF"})[value]
+      || (value ? value.replace(/^image\//, "").toUpperCase() : "图片");
+  }
   const makeError = code => Object.assign(new Error(ERRORS[code] || "请求没有完成，请刷新后重试。"), {code});
   const product = () => window.CompanionProduct;
   const live = ticket => state.root?.isConnected && ticket === state.ticket
@@ -342,12 +354,18 @@ window.CompanionImageMaterialsPage = (() => {
     const filtered = records.filter(matchesReference);
     const cards = filtered.map((item, visibleIndex) => {
       const roles = (item.roles || []).map(value => ROLE_LABEL[value] || value).join("、") || "未声明用途";
+      const label = item.label || "未命名参考图";
       const image = item.thumbnail
-        ? `<img src="${esc(item.thumbnail)}" alt="${esc(item.label || "参考图")}" loading="lazy">`
+        ? `<img src="${esc(item.thumbnail)}" alt="${esc(label)}" loading="lazy"><span class="image-materials-outfit-zoom" aria-hidden="true">${icon("zoom-in")}<span>查看原图</span></span>`
         : `<div class="image-materials-gallery-placeholder" role="img" aria-label="没有可用预览">预览不可用</div>`;
+      const metaSpecs = [
+        formatMimeLabel(item.mime_type),
+        item.width && item.height ? `${item.width} × ${item.height}` : "",
+        formatBytes(item.size_bytes),
+      ].filter(Boolean).join(" · ") || "图片";
       return `<article class="image-materials-gallery-card${state.editAssetId === item.asset_id ? " is-selected" : ""}" data-im-reference-card="${esc(item.asset_id)}">
-        <div class="image-materials-gallery-image">${image}</div>
-        <div class="image-materials-gallery-copy"><strong>${esc(item.label || "未命名参考图")}</strong><span>${esc(roles)}</span><small>${esc(item.mime_type || "图片")} · ${esc(item.size_bytes || 0)} B</small></div>
+        <button type="button" class="image-materials-gallery-image" data-im-open-ref="${esc(item.asset_id)}" aria-label="放大查看 ${esc(label)}" title="${item.thumbnail ? "点击放大查看高清原图" : "预览不可用"}"${item.thumbnail ? "" : " disabled"}>${image}</button>
+        <div class="image-materials-gallery-copy"><strong>${esc(label)}</strong><span>${esc(roles)}</span><small>${esc(metaSpecs)}</small></div>
         <div class="image-materials-gallery-actions"><div class="image-materials-gallery-order"><button type="button" class="output-icon-button" data-im-move-ref="up" data-im-asset="${esc(item.asset_id)}" aria-label="上移${esc(item.label || "参考图")}" title="上移" ${state.action || visibleIndex <= 0 ? "disabled" : ""}>${icon("arrow-up")}</button><button type="button" class="output-icon-button" data-im-move-ref="down" data-im-asset="${esc(item.asset_id)}" aria-label="下移${esc(item.label || "参考图")}" title="下移" ${state.action || visibleIndex >= filtered.length - 1 ? "disabled" : ""}>${icon("arrow-down")}</button></div><button type="button" class="button small" data-im-edit-ref="${esc(item.asset_id)}" ${writesLocked() ? "disabled" : ""}>使用方式</button><button type="button" class="button small danger" data-im-withdraw-ref="${esc(item.asset_id)}" data-im-revision="${esc(item.revision || 1)}" ${writesLocked() ? "disabled" : ""}>撤回</button></div>
       </article>`;
     }).join("");
@@ -424,6 +442,42 @@ window.CompanionImageMaterialsPage = (() => {
         ${photo.activities?.length ? `<div><dt>当日安排</dt><dd>${esc(photo.activities.join("、"))}</dd></div>` : ""}
       </dl></div>` : ""}
       <p role="status" class="image-materials-outfit-status" ${status ? "" : "hidden"}>${esc(status)}</p>`;
+  }
+
+  function openReferenceLightbox(assetId) {
+    const visible = orderedReferences().filter(matchesReference).filter(item => Boolean(item.thumbnail));
+    if (!visible.length) return;
+    let endpoint = "";
+    try { endpoint = apiPath("/references/image"); } catch {}
+    const items = visible.map(item => ({
+      _kind: "reference",
+      image_id: `ref:${item.asset_id}`,
+      asset_id: item.asset_id,
+      _queryId: item.asset_id,
+      _imageEndpoint: endpoint,
+      _imageQueryParam: "asset_id",
+      label: item.label || "未命名参考图",
+      filename: item.label ? `${item.label}.${(formatMimeLabel(item.mime_type) || "png").toLowerCase().replace("jpeg", "jpg")}` : "",
+      mime_type: item.mime_type || "",
+      width: item.width ?? null,
+      height: item.height ?? null,
+      size_bytes: item.size_bytes ?? null,
+      roles: Array.isArray(item.roles) ? item.roles : [],
+      usage: usage(item),
+      created_at: item.created_at || "",
+      thumbnail: item.thumbnail,
+      _onEdit: writesLocked() ? null : id => {
+        beginReferenceEdit(id);
+        const editor = state.root?.querySelector?.(".image-materials-reference-edit");
+        editor?.scrollIntoView?.({behavior: "smooth", block: "nearest"});
+      },
+    }));
+    const startIndex = Math.max(0, items.findIndex(item => item.asset_id === assetId));
+    if (window.CompanionOutputPage?.openLightboxList) {
+      window.CompanionOutputPage.openLightboxList(items, startIndex);
+    } else {
+      window.CompanionOutputPage?.openLightbox?.(items[startIndex]);
+    }
   }
 
   function openOutfitLightbox() {
@@ -875,8 +929,9 @@ window.CompanionImageMaterialsPage = (() => {
     if (target.matches("[data-im-wardrobe-asset]")) { state.wardrobeAssetId = target.value; render(); }
   }
   function click(event) {
-    const target = event.target.closest("[data-im-open-outfit],[data-im-refresh],[data-im-load-more],[data-im-select],[data-im-register],[data-im-upload],[data-im-save-gallery],[data-im-move-ref],[data-im-edit-ref],[data-im-quick-roles],[data-im-save-ref],[data-im-cancel-edit],[data-im-withdraw-ref],[data-im-wardrobe-submit],[data-im-withdraw-wardrobe],[data-im-daily],[data-im-toggle-upload],[data-im-toggle-wardrobe],[data-im-toggle-withdrawn-wardrobe],[data-im-generate-outfit]");
+    const target = event.target.closest("[data-im-open-ref],[data-im-open-outfit],[data-im-refresh],[data-im-load-more],[data-im-select],[data-im-register],[data-im-upload],[data-im-save-gallery],[data-im-move-ref],[data-im-edit-ref],[data-im-quick-roles],[data-im-save-ref],[data-im-cancel-edit],[data-im-withdraw-ref],[data-im-wardrobe-submit],[data-im-withdraw-wardrobe],[data-im-daily],[data-im-toggle-upload],[data-im-toggle-wardrobe],[data-im-toggle-withdrawn-wardrobe],[data-im-generate-outfit]");
     if (!target || !state.root?.contains(target) || target.disabled) return;
+    if (target.matches("[data-im-open-ref]")) { openReferenceLightbox(target.dataset.imOpenRef); return; }
     if (target.matches("[data-im-open-outfit]")) { openOutfitLightbox(); return; }
     if (state.action) return;
     if (target.matches("[data-im-toggle-upload]")) { state.uploadOpen = !state.uploadOpen; render(); return; }

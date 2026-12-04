@@ -1071,3 +1071,124 @@ test("Album origin filter chips query backend origin_kind & group origin_scope_i
 
   s.page.unmount();
 });
+
+test("Unified lightbox supports reference gallery lists, prev/next navigation, /references/image fetch, and edit callback", async () => {
+  const edited = [];
+  const s = fixture(null, {
+    request(method, endpoint, body) {
+      if (endpoint === "image-materials/album") return {items: [], next_cursor: null, total: 0};
+      if (endpoint === "image-materials/references/image") {
+        return {
+          asset_id: body.asset_id,
+          label: body.asset_id === "ref-1" ? "居家立绘" : "雪夜大衣",
+          filename: `${body.asset_id}.png`,
+          mime_type: "image/png",
+          width: 1024,
+          height: 1536,
+          size_bytes: 230400,
+          roles: ["identity", "outfit"],
+          usage: {base_identity: true, outfit_category: "home", scenes: ["客厅"], times: ["夜晚"]},
+          data_url: "data:image/png;base64,AAAA",
+        };
+      }
+      throw new Error(`unexpected ${method} ${endpoint}`);
+    },
+  });
+  const settle = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  s.page.mount(s.root);
+  await settle();
+
+  const opened = s.page.openLightboxList([
+    {
+      _kind: "reference",
+      asset_id: "ref-1",
+      _queryId: "ref-1",
+      _imageEndpoint: "image-materials/references/image",
+      _imageQueryParam: "asset_id",
+      label: "居家立绘",
+      mime_type: "image/png",
+      width: 1024,
+      height: 1536,
+      size_bytes: 230400,
+      roles: ["identity", "outfit"],
+      usage: {base_identity: true, outfit_category: "home", scenes: ["客厅"], times: ["夜晚"]},
+      thumbnail: "data:image/jpeg;base64,T1==",
+      _onEdit: id => edited.push(id),
+    },
+    {
+      _kind: "reference",
+      asset_id: "ref-2",
+      _queryId: "ref-2",
+      _imageEndpoint: "image-materials/references/image",
+      _imageQueryParam: "asset_id",
+      label: "雪夜大衣",
+      mime_type: "image/png",
+      width: 1024,
+      height: 1536,
+      size_bytes: 204800,
+      roles: ["outfit"],
+      thumbnail: "data:image/jpeg;base64,T2==",
+      _onEdit: id => edited.push(id),
+    },
+  ], 0);
+  assert.equal(opened, true);
+  await settle();
+
+  const lb = s.single.get("#outputAlbumLightbox");
+  assert.equal(lb.hidden, false);
+  assert.match(lb.innerHTML, /居家立绘/);
+  assert.match(lb.innerHTML, /1 \/ 2/);
+  assert.match(lb.innerHTML, /基础身份/);
+  assert.match(lb.innerHTML, /高清原图/);
+  assert.match(lb.innerHTML, /配置使用方式/);
+
+  s.clickAction("album-next");
+  await settle();
+  assert.match(lb.innerHTML, /雪夜大衣/);
+  assert.match(lb.innerHTML, /2 \/ 2/);
+
+  s.clickAction("album-edit-ref");
+  assert.deepEqual(edited, ["ref-2"]);
+  assert.equal(lb.hidden, true);
+
+  s.page.unmount();
+});
+
+test("Output page redesign: top-anchored 5-tab bar, 88px hero strip, embedded workbench, quota chips, and centered floating save dock", () => {
+  const appJs = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/app.js"), "utf8");
+  const outputCss = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/output-page.css"), "utf8");
+  const workbenchCss = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/workbench.css"), "utf8");
+  const workbenchJs = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/workbench-page.js"), "utf8");
+
+  // 5-tab bar sits above .output-overview (full-width, zero layout jump)
+  const fnBody = appJs.slice(appJs.indexOf("function renderOutputOriginal()"), appJs.indexOf("function mountOutputPreviewImage()"));
+  assert.ok(fnBody.indexOf('class="output-config-tabs"') < fnBody.indexOf('class="output-overview"'),
+    "output-config-tabs must be top-anchored above .output-overview");
+  assert.match(fnBody, /output-hero-strip/);
+  assert.match(fnBody, /data-output-preview-open/);
+  assert.match(fnBody, /id="outputVisualSaveDock"/);
+
+  // .wb-card--embedded beats (0,4,0) specificity and hides orphan group header
+  assert.match(workbenchCss, /\.wb-card\.wb-card--embedded:not\(\.wb-journal\):not\(\.wb-policy\)\s+\.wb-group\{/);
+  assert.match(workbenchCss, /\.wb-card\.wb-card--embedded\s+\.wb-group-header\{display:none\}/);
+  assert.match(outputCss, /\.output-page\s+#imageOutputWorkspace\s+\[data-wb-row="max_calls_per_turn"\]\.is-span-full\{grid-column:span 1\}/);
+  assert.match(outputCss, /\.output-floating-dock\{/);
+  assert.match(outputCss, /#output-panel-visual\s+\.wb-actions\{display:none\}/);
+
+  // Quota chips (∞ 不限 / 禁止 / 自定义) & image_review collapse
+  assert.match(workbenchJs, /data-wb-quota-preset="-1"/);
+  assert.match(workbenchJs, /∞ 不限/);
+  assert.doesNotMatch(workbenchJs, /wb-quota-badge/, "must not render duplicate preset pill below quota chips");
+  assert.match(workbenchJs, /data-review-collapsed="true"/);
+
+  // Quota control stacks cleanly without colliding into label; stacked help sits on row 3; local editors pair API Key + timeout cleanly
+  assert.match(outputCss, /\.wb-field:has\(\.wb-quota-control\)\s+\.wb-field-main\{grid-template-columns:minmax\(0,1fr\)/);
+  assert.match(outputCss, /\.wb-field:has\(\.wb-quota-control\)\s+\.wb-field-main>\.wb-help\{grid-column:1;grid-row:3\}/);
+  assert.match(outputCss, /\.wb-field:has\(\.wb-number\):not\(:has\(\.wb-quota-control\)\)/);
+  assert.match(outputCss, /\.output-local-editor\s+\.output-local-grid\{grid-template-columns:/);
+  assert.match(source, /http:\/\/127\.0\.0\.1:8188/);
+  assert.match(source, /http:\/\/127\.0\.0\.1:7860/);
+});
