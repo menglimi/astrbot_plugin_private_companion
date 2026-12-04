@@ -1231,7 +1231,7 @@ def inject_core_turn_notes(event, req):
     if not isinstance(notes, dict):
         return
     from .native_extensions.request_context import set_turn_context
-    for name in ("voice", "reactions", "image"):
+    for name in ("voice", "reactions", "image", "passive_cadence"):
         set_turn_context(req, name, str(notes.get(name) or ""))
 
 

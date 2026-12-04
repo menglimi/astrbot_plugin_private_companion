@@ -323,6 +323,7 @@
     ["主动检视", "素材与主动检视", "外部素材", "主动素材池"],
     ["事实治理", "事实更正", "钉选事实", "遗忘事实"],
     ["系统提示词", "提示词预览", "核心回复策略", "上下文预算", "reply_policy", "proactive_judge"],
+    ["日常对话防单调节奏引擎", "防单调", "防单调节奏", "节奏守卫", "防追问", "反问句连击", "防刚开头", "客服腔", "长文漂移", "laya jev", "passive_cadence", "passive_cadence_engine", "passive_cadence_enabled"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */
