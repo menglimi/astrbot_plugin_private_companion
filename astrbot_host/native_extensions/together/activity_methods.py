@@ -961,7 +961,7 @@ class TogetherActivityMethods:
         return {'speak': False, 'utterance': '', 'spoken_utterance': '', 'action': 'continue'}
 
     def _extract_call_action(self, room: RoomSession, value: Any) -> tuple[str, str]:
-        text = self._clean_model_text(value)
+        text = self._clean_model_text(value, preserve_voice=room.mode == 'call')
         marker = re.search('\\s*<together-call\\s+action="hangup"\\s+token="([A-Za-z0-9_-]{16,64})"\\s*/>\\s*$', text, flags=re.IGNORECASE)
         supplied_token = marker.group(1) if marker is not None else ''
         visible_source = text[:marker.start()] if marker is not None else text
@@ -971,8 +971,8 @@ class TogetherActivityMethods:
         valid = bool(marker is not None and visible and getattr(self, 'model_hangup_enabled', True) and room.call_active and secrets.compare_digest(supplied_token, room.call_action_token))
         return (visible, 'hangup' if valid else '')
 
-    def _extract_work_state(self, value: Any) -> tuple[str, dict[str, Any]]:
-        text = self._clean_model_text(value)
+    def _extract_work_state(self, value: Any, *, preserve_voice: bool=False) -> tuple[str, dict[str, Any]]:
+        text = self._clean_model_text(value, preserve_voice=preserve_voice)
         marker = re.search('<together-work-state\\b[^>]*>\\s*(\\{.*?\\})\\s*</together-work-state\\s*>', text, flags=re.IGNORECASE | re.DOTALL)
         state: dict[str, Any] = {}
         if marker is not None:
@@ -1019,14 +1019,9 @@ class TogetherActivityMethods:
             return False
         voice_policy = await asyncio.to_thread(self._companion_voice_policy, room)
         target_lang = self._effective_room_tts_language(room, policy=voice_policy)
-        translated_speech = False
-        if room.mode == 'call' and target_lang in {'zh', 'ja', 'en', 'ko'}:
-            detected_lang = self._detect_tts_script_language(spoken)
-            if detected_lang != target_lang:
-                converted = await self._translate_spoken_for_tts(room, spoken, target_lang=target_lang, policy=voice_policy)
-                if converted and converted != spoken:
-                    spoken = converted
-                    translated_speech = True
+        source_speech = spoken
+        spoken = await self._prepare_call_spoken_text(room, spoken, target_lang=target_lang, policy=voice_policy)
+        translated_speech = spoken != source_speech
         provider = self._room_tts_provider(room, spoken_text=spoken, policy=voice_policy, target_language=target_lang)
         # Native V2 Together owns provider selection and browser fallback.
         # Speech is kept inside this extension; no external voice facade is

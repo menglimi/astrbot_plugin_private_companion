@@ -54,10 +54,13 @@
     audioQueue: [],
     currentAudio: null,
     currentAudioUrl: "",
+    currentAudioItem: null,
+    lastPlayedStreamTurnId: "",
     ttsVolume: 1,
     browserUtterance: null,
     draftNode: null,
     cancellableUtterances: new Map(),
+    streamTurnMessages: new Map(),
     objectVideoUrl: "",
     videoSourceLabel: "",
     videoQualityLabel: "",
@@ -598,6 +601,12 @@
         clearDraft();
         clearCancellableUtterances();
         const visibleBotText = sanitizeBotDisplayText(message.text);
+        if (message.replace_stream_bubble && message.stream_turn_id) {
+          const text = renderStreamTurnMessage(message.stream_turn_id, visibleBotText, "", true);
+          showFullscreenSpeech(text);
+          scheduleCallIdleTimer();
+          break;
+        }
         addMessage(
           "bot",
           visibleBotText,
@@ -606,11 +615,14 @@
         showFullscreenSpeech(visibleBotText);
         scheduleCallIdleTimer();
         break;
+      case "after_playback_action":
+        queueStreamPlaybackAction(message);
+        break;
       case "audio":
         clearDraft();
         clearCancellableUtterances();
         if (state.mode === "call" && !state.callTtsEnabled) {
-          if (message.display_text || message.text) addMessage("bot", message.display_text || message.text);
+          revealSpeechMessage(message);
           break;
         }
         if (isDuplicateWatchSpeech(message)) break;
@@ -1205,6 +1217,7 @@
       ? sanitizeBotDisplayText(text)
       : String(text || "").trim();
     if (!content) return;
+    const spans = [];
     const cancellableItems = [];
     transcriptNodes().forEach((container) => {
       const item = document.createElement("div");
@@ -1217,6 +1230,7 @@
       const span = document.createElement("span");
       span.textContent = content;
       item.appendChild(span);
+      spans.push(span);
       if (utteranceId) {
         item.classList.add("cancellable-utterance");
         const cancel = document.createElement("button");
@@ -1237,6 +1251,7 @@
       state.cancellableUtterances.set(utteranceId, cancellableItems);
       icons();
     }
+    return spans;
   }
 
   function removeCancellableUtterance(utteranceId) {
@@ -2309,12 +2324,56 @@
     };
   }
 
+  function renderStreamTurnMessage(turnId, text, label, complete = false) {
+    const key = String(turnId);
+    const content = sanitizeBotDisplayText(text);
+    if (!content) return "";
+    const entry = state.streamTurnMessages.get(key);
+    if (entry) {
+      if (entry.complete && !complete) return entry.text;
+      entry.text = complete ? content : entry.text + " " + content;
+      entry.complete = complete;
+      entry.spans.forEach((span) => {
+        span.textContent = entry.text;
+        const container = span.parentElement?.parentElement;
+        if (container) container.scrollTop = container.scrollHeight;
+      });
+      return entry.text;
+    }
+    state.streamTurnMessages.set(key, { text: content, spans: addMessage("bot", content, label), complete });
+    if (state.streamTurnMessages.size > 16) {
+      state.streamTurnMessages.delete(state.streamTurnMessages.keys().next().value);
+    }
+    return content;
+  }
+
+  function queueStreamPlaybackAction(message) {
+    const turnId = String(message.stream_turn_id || "");
+    if (!turnId || message.action !== "hangup") return;
+    // The last chunk of this turn may still be queued or playing.
+    const pending = state.audioQueue.filter((item) => item.stream_turn_id === turnId).pop();
+    const playing = state.currentAudioItem?.stream_turn_id === turnId ? state.currentAudioItem : null;
+    const item = pending || playing;
+    if (item) {
+      item.after_playback_action = message.action;
+    } else if (!state.currentAudio && state.lastPlayedStreamTurnId === turnId) {
+      state.lastPlayedStreamTurnId = "";
+      runAfterPlaybackAction(message.action);
+    }
+  }
+
   function revealSpeechMessage(message) {
     if (!message || message.revealed) return;
     message.revealed = true;
     const visible = sanitizeBotDisplayText(message.display_text || message.text);
     if (!visible) return;
-    addMessage("bot", visible, message.source === "watch_comment" ? "观影" : "");
+    const label = message.source === "watch_comment" ? "观影" : "";
+    if (message.stream_turn_id) {
+      const merged = renderStreamTurnMessage(message.stream_turn_id, visible, label);
+      showFullscreenSpeech(merged || visible);
+      return;
+    }
+    addMessage("bot", visible, label);
     showFullscreenSpeech(visible);
   }
 
@@ -2352,6 +2411,7 @@
       text: message.text,
       display_text: message.display_text,
       source: message.source,
+      stream_turn_id: message.stream_turn_id ? String(message.stream_turn_id) : "",
       after_playback_action: message.after_playback_action,
       revealed: false,
     });
@@ -2367,6 +2427,7 @@
     }
     pauseRecognitionForBot();
     const item = state.audioQueue.shift();
+    state.lastPlayedStreamTurnId = "";
     try {
       const binary = atob(item.data || "");
       const bytes = new Uint8Array(binary.length);
@@ -2375,6 +2436,7 @@
       const audio = new Audio(url);
       audio.volume = state.ttsVolume;
       state.currentAudio = audio;
+      state.currentAudioItem = item;
       state.currentAudioUrl = url;
       const finish = () => finishCurrentAudio(audio, url, item, true);
       const fail = () => {
@@ -2404,6 +2466,8 @@
     if (state.currentAudio !== audio) return;
     state.currentAudioUrl = "";
     state.currentAudio = null;
+    state.currentAudioItem = null;
+    state.lastPlayedStreamTurnId = playbackCompleted ? (item?.stream_turn_id || "") : "";
     if (!(playbackCompleted && runAfterPlaybackAction(item?.after_playback_action))) playNextAudio();
   }
 
@@ -2442,6 +2506,8 @@
 
   function stopAudio(preserveFullscreenSpeech = false) {
     state.audioQueue.length = 0;
+    state.currentAudioItem = null;
+    state.lastPlayedStreamTurnId = "";
     const audio = state.currentAudio;
     const audioUrl = state.currentAudioUrl;
     state.currentAudio = null;

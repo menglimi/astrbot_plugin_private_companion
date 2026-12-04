@@ -465,6 +465,14 @@ class TogetherSpeechMethods:
             prompt += f'\nspoken_utterance 请同时遵循以下发音与语气规范：\n{extra}'
         return prompt
 
+    async def _prepare_call_spoken_text(
+        self, room: RoomSession, text: str, *, target_lang: str, policy: Any,
+    ) -> str:
+        if (room.mode == 'call' and target_lang
+                and self._detect_tts_script_language(text) != target_lang):
+            return await self._translate_spoken_for_tts(room, text, target_lang=target_lang, policy=policy) or text
+        return text
+
     async def _translate_spoken_for_tts(self, room: RoomSession, text: str, *, target_lang: str, policy: Any=None) -> str:
         """Convert plain spoken text into the target TTS language when the model did not emit it directly."""
         source = str(text or '').strip()

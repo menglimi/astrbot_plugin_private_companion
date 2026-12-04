@@ -521,6 +521,10 @@ class TogetherRoomsMethods:
                 room.update_call_camera('')
             if was_active and (not room.call_active):
                 room.call_last_proactive_at = 0.0
+                if room.mode == 'call':
+                    self._cancel_active_tts_pipeline(room)
+                    room.cancel_generation()
+                    await self.send_room_payload(room, {'type': 'stop_audio', 'interrupted': True})
                 await self._stop_live_mouth_sync(room)
             return
         if message_type == 'call_frame':
@@ -608,6 +612,7 @@ class TogetherRoomsMethods:
                 return
             changed = room.mode != next_mode
             if changed:
+                self._cancel_active_tts_pipeline(room)
                 room.cancel_generation()
                 if next_mode != 'call':
                     room.update_call_camera('')
@@ -682,7 +687,8 @@ class TogetherRoomsMethods:
                     self._schedule_shared_experience_record(room, delay_seconds=2.0)
             return
         if message_type == 'interrupt':
-            interrupted = room.cancel_generation()
+            pipeline_interrupted = self._cancel_active_tts_pipeline(room)
+            interrupted = room.cancel_generation() or pipeline_interrupted
             room.active_utterance_id = ''
             await self.send_room_payload(room, {'type': 'stop_audio', 'interrupted': interrupted})
             await self._stop_live_mouth_sync(room)
@@ -692,6 +698,7 @@ class TogetherRoomsMethods:
             excluded = bool(utterance_id and utterance_id == room.active_utterance_id)
             if excluded:
                 room.active_utterance_id = ''
+                self._cancel_active_tts_pipeline(room)
                 room.cancel_generation()
                 room.watch_events = [item for item in room.watch_events if str((item.get('metadata') or {}).get('utterance_id') or '') != utterance_id]
                 await self._stop_live_mouth_sync(room)
@@ -810,7 +817,8 @@ class TogetherRoomsMethods:
     def _start_room_task(self, room: RoomSession, operation: Any, *, replace: bool=True) -> None:
         previous = room.generation_task if replace else None
         if replace:
-            if room.cancel_generation():
+            pipeline_cancelled = self._cancel_active_tts_pipeline(room)
+            if room.cancel_generation() or pipeline_cancelled:
                 logger.info('[TogetherCompanion] 新房间任务替换了上一条未完成任务: room=%s mode=%s', room.room_id[:10], room.mode)
         if not (isinstance(previous, asyncio.Task) and (not previous.done())):
             self._spawn_task(room, operation, attr='generation_task', label='房间任务失败', warn=True)
