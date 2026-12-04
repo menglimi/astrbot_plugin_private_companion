@@ -426,7 +426,8 @@ def host_capabilities(provider_config):
 def _wire_parse_state(response, wire, draft, calls):
     if calls:
         return "tools"
-    if wire.output_format == "proactive_contact" and draft is not None and draft.text != response.completion_text:
+    if (wire.output_format in ("proactive_contact", "calendar_planning", "role_state")
+            and draft is not None and draft.text != response.completion_text):
         return "salvaged"
     return "validated"
 
@@ -836,6 +837,7 @@ class AstrBotTextProvider:
         verified_refusal = False
         transcript = None
         response = None
+        response_format_downgraded = False
         diagnostics = ResponseDiagnostics()
         try:
             wire = build_wire(envelope, model_name=envelope.model_override or self.model)
@@ -849,6 +851,7 @@ class AstrBotTextProvider:
             native = copy(self.native)
             native.provider_config = deepcopy(self.config)
             if self.kind == "compat":
+                response_format_downgraded = envelope.original.response_format != "text"
                 # Providers that expose only AstrBot's public text_chat surface
                 # (for example plugin-provided MiMo/relay classes) still work
                 # for one-shot tasks.  V2 cannot own their tool loop, so the
@@ -871,16 +874,19 @@ class AstrBotTextProvider:
                 if wire.output_format == "memory_reflection":
                     return ProviderResponse("generated", captured_output=capture(response),
                         usage=usage, receipt_ref=receipt,
-                        diagnostics=replace(diagnostics, parse_state="captured"))
+                        diagnostics=replace(diagnostics, parse_state="captured"),
+                        response_format_downgraded=response_format_downgraded)
                 if verified_refusal:
                     return ProviderResponse("generated",
                         captured_output=CapturedModelOutput("", "refusal"), usage=usage,
-                        receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="refusal"))
+                        receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="refusal"),
+                        response_format_downgraded=response_format_downgraded)
                 draft, calls = decode_response(response, wire)
                 return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage,
                     receipt_ref=receipt, diagnostics=replace(diagnostics,
                         parse_state=_wire_parse_state(response, wire, draft, calls),
-                        visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None))
+                        visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
+                    response_format_downgraded=response_format_downgraded)
             if self.kind in ("openai", "openai_responses"):
                 native.client = self.client.with_options(max_retries=0)
                 if native.client.max_retries != 0:
@@ -1005,6 +1011,10 @@ class AstrBotTextProvider:
                     # tools are attached to this turn.
                     gemini_json_mime = "application/json"
                     payload["response_mime_type"] = gemini_json_mime
+                    if envelope.original.response_format == "json_schema":
+                        response_format_downgraded = True
+                elif structured is not None and structured_tool is None:
+                    response_format_downgraded = True
             if gemini_json_mime is not None:
                 prepare_config = getattr(native, "_prepare_query_config", None)
                 if callable(prepare_config):
@@ -1066,11 +1076,13 @@ class AstrBotTextProvider:
                     logger.info("[CompanionV2] 模型协议不接受 response_format，降级重试 provider=%s error_type=%s",
                                 self.provider_id, type(error).__name__)
                     payload.pop("response_format", None)
+                    response_format_downgraded = True
                     response = await dispatch_once()
                 elif "response_mime_type" in payload and self._response_format_unsupported(error):
                     logger.info("[CompanionV2] 模型协议不接受 response_mime_type，降级重试 provider=%s error_type=%s",
                                 self.provider_id, type(error).__name__)
                     payload.pop("response_mime_type", None)
+                    response_format_downgraded = True
                     response = await dispatch_once()
                 else:
                     raise
@@ -1118,20 +1130,23 @@ class AstrBotTextProvider:
                         json.dumps(arguments[0], ensure_ascii=False, separators=(",", ":")), wire)
                     return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage,
                         receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="validated",
-                            visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None))
+                            visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
+                        response_format_downgraded=response_format_downgraded)
                 if not names and isinstance(response.completion_text, str):
                     draft, calls = decode_text_response(response.completion_text, wire)
                     return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage,
                         receipt_ref=receipt, diagnostics=replace(diagnostics,
                             parse_state=_wire_parse_state(response, wire, draft, calls),
-                            visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None))
+                            visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
+                        response_format_downgraded=response_format_downgraded)
             draft, calls = decode_response(response, wire)
             logger.debug("[CompanionV2][开发者追踪] 模型正文处理 provider=%s stage=decoded body=%r claims=%r tool_calls=%r",
                          self.provider_id, draft.text if draft is not None else None,
                          draft.claims if draft is not None else None, calls)
             return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage, receipt_ref=receipt,
                  diagnostics=replace(diagnostics, parse_state=_wire_parse_state(response, wire, draft, calls),
-                                    visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None))
+                                    visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
+                 response_format_downgraded=response_format_downgraded)
         except Exception as error:
             logger.debug("[CompanionV2][开发者追踪] 模型回复处理失败 provider=%s stage=%s error_type=%s",
                          self.provider_id, failure.value, type(error).__name__, exc_info=True)
@@ -1201,4 +1216,5 @@ class AstrBotTextProvider:
                 diagnostics.raw.chars if diagnostics.raw is not None else "unavailable",
                 diagnostics.parsed.chars if diagnostics.parsed is not None else "unavailable")
             return ProviderResponse("unknown", usage=self._usage(raw), receipt_ref=self._receipt(raw, receipt),
-                                    failure=final_failure, diagnostics=diagnostics)
+                                    failure=final_failure, diagnostics=diagnostics,
+                                    response_format_downgraded=response_format_downgraded)

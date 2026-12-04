@@ -448,8 +448,11 @@ class ProviderResponse:
     failure: ModelFailure | None = None
     captured_output: CapturedModelOutput | None = None
     diagnostics: ResponseDiagnostics | None = None
+    response_format_downgraded: bool = False
 
     def __post_init__(self):
+        if type(self.response_format_downgraded) is not bool:
+            raise ValueError("response_format_downgraded must be an explicit boolean")
         if self.diagnostics is not None and not isinstance(self.diagnostics, ResponseDiagnostics):
             raise ValueError("provider diagnostics must contain only trusted response metadata")
         if self.status not in ("generated", "not_started", "unknown"):
@@ -546,3 +549,4 @@ class ModelCompletion:
     usage_known: bool
     tool_calls: tuple[ToolCall, ...] = ()
     captured_output: CapturedModelOutput | None = None
+    response_format_downgraded: bool = False
