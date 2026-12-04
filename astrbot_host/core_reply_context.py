@@ -1265,6 +1265,7 @@ async def build_core_reply_prompt_async(
     group_trigger=None,
     official_knowledge_hits=None,
     include_official_knowledge=None,
+    laya_decision=None,
     prefetch_readers: Mapping[str, Any] | None = None,
 ):
     """Async entry point offloading read-only SQLite prefetch and prompt build off the event loop.
@@ -1292,4 +1293,5 @@ async def build_core_reply_prompt_async(
         group_trigger=group_trigger,
         official_knowledge_hits=official_knowledge_hits,
         include_official_knowledge=include_official_knowledge,
+        laya_decision=laya_decision,
     )
