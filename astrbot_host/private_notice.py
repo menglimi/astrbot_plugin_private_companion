@@ -17,10 +17,52 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
+import logging
 
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.refs import ScopeKind
+
+
+logger = logging.getLogger(__name__)
+_TIMEOUT_MARKERS = ("timeout", "timed out", "time out", "超时", "deadline", "etimedout")
+
+
+def _is_timeout_like_error(error: Exception) -> bool:
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    name = type(error).__name__.lower()
+    if "timeout" in name or "timing" in name:
+        return True
+    text = str(error or "").lower()
+    if any(marker in text for marker in _TIMEOUT_MARKERS):
+        return True
+    result = getattr(error, "result", None)
+    if isinstance(result, Mapping):
+        joined = " ".join(
+            str(result.get(key) or "") for key in ("message", "wording", "msg", "error", "status")
+        ).lower()
+        if any(marker in joined for marker in _TIMEOUT_MARKERS):
+            return True
+    return False
+
+
+def _failed_notice_receipt(action: str, error: Exception) -> dict:
+    error_type = type(error).__name__
+    delivery_unknown = _is_timeout_like_error(error)
+    logger.warning(
+        "V2 notice %s failed: error_type=%s delivery_unknown=%s",
+        action,
+        error_type,
+        delivery_unknown,
+    )
+    return {
+        "state": "failed",
+        "reason": "platform_call_failed",
+        "error_type": error_type,
+        "delivery_unknown": delivery_unknown,
+    }
 
 
 async def send_text_notice(controller, route, *, text, transport=None):
@@ -35,8 +77,8 @@ async def send_text_notice(controller, route, *, text, transport=None):
     try:
         result = await api.call_action(action, self_id=route.login, **target,
                                        message=[{"type": "text", "data": {"text": str(text)}}])
-    except Exception:  # noqa: BLE001 - 平台调用失败只记状态，不重放
-        return {"state": "failed", "reason": "platform_call_failed"}
+    except Exception as error:  # noqa: BLE001 - 平台调用失败只记状态，不重放
+        return _failed_notice_receipt(action, error)
     identifier = result.get("message_id") if isinstance(result, Mapping) else None
     return {"state": "delivered", "message_id": identifier,
             "receipt": digest(["text-notice.v1", route.platform_id, route.login, route.peer, str(text)])}
@@ -65,8 +107,8 @@ async def send_group_notice(controller, route, *, text, mention_id="", transport
         try:
             result = await api.call_action("send_group_msg", self_id=route.login,
                                            group_id=int(peer), message=message)
-        except Exception:  # noqa: BLE001 - platform call failure is not replayed
-            return {"state": "failed", "reason": "platform_call_failed"}
+        except Exception as error:  # noqa: BLE001 - platform call failure is not replayed
+            return _failed_notice_receipt("send_group_msg", error)
         identifier = result.get("message_id") if isinstance(result, Mapping) else None
         return {"state": "delivered", "message_id": identifier,
                 "receipt": digest(["group-notice.v1", route.platform_id, route.login, peer,
@@ -88,8 +130,8 @@ async def send_group_notice(controller, route, *, text, mention_id="", transport
         chain.append(Plain(str(text)))
         session = MessageSession(route.platform_id, MessageType.GROUP_MESSAGE, peer)
         await platform.send_by_session(session, MessageChain(chain))
-    except Exception:  # noqa: BLE001 - send outcome is unknown, never replayed here
-        return {"state": "failed", "reason": "platform_call_failed"}
+    except Exception as error:  # noqa: BLE001 - send outcome is unknown, never replayed here
+        return _failed_notice_receipt("send_group_session", error)
     return {"state": "delivered", "message_id": "session:" + digest(
         ["group-session-notice.v1", route.platform_id, route.login, peer, mention, str(text)]),
         "receipt": digest(["group-session-notice.v1", route.platform_id, route.login,
@@ -116,8 +158,8 @@ async def send_private_notice(controller, event, *, text, route, transport=None)
             result = await api.call_action("send_private_msg", self_id=route.login,
                                           message=[{"type": "text", "data": {"text": str(text)}}],
                                           **target)
-        except Exception:  # noqa: BLE001 - platform call failure is not replayed
-            return {"state": "failed", "reason": "platform_call_failed"}
+        except Exception as error:  # noqa: BLE001 - platform call failure is not replayed
+            return _failed_notice_receipt("send_private_msg", error)
         identifier = result.get("message_id") if isinstance(result, Mapping) else None
         return {"state": "delivered", "message_id": identifier,
                 "receipt": digest(["private-notice.v1", route.platform_id, route.login, peer, str(text)])}
@@ -140,8 +182,8 @@ async def send_private_notice(controller, event, *, text, route, transport=None)
             platform = lease.platform
         await platform.send_by_session(MessageSession(route.platform_id, MessageType.FRIEND_MESSAGE, peer),
                                        MessageChain([Plain(str(text))]))
-    except Exception:  # noqa: BLE001 - send outcome is unknown, never replayed here
-        return {"state": "failed", "reason": "platform_call_failed"}
+    except Exception as error:  # noqa: BLE001 - send outcome is unknown, never replayed here
+        return _failed_notice_receipt("send_private_session", error)
     receipt = digest(["private-session-notice.v1", route.platform_id, route.login, peer, str(text)])
     return {"state": "delivered", "message_id": "session:" + receipt, "receipt": receipt}
 

@@ -258,7 +258,10 @@ class QzoneService:
         try:
             return await self.transport.credential()
         except TaskError as error:
-            recoverable = P.missing_credential_reason(str(error)) or error.code == "qzone_credential_missing"
+            recoverable = (
+                P.missing_credential_reason(str(error))
+                or error.code in ("qzone_credential_missing", "qzone_credential_timeout")
+            )
             self._update_state(
                 context,
                 lambda current: note_failure(current, reason=str(error), source="credential", at=at,

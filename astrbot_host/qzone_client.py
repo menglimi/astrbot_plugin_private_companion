@@ -24,6 +24,7 @@ state masks the account id.
 """
 
 import asyncio
+from collections.abc import Mapping
 import inspect
 import logging
 import re
@@ -42,11 +43,13 @@ from companion_v2.qzone.transport import TransportOutcome
 
 COOKIE_ACTION_TIMEOUT_SECONDS = 8.0
 LOGIN_INFO_TIMEOUT_SECONDS = 5.0
-# 页面拉状态是 15 秒超时（product-page.js 的 bridge_timeout）。探测按「2 个 action × 8 个
-# domain × 2 种参数形状」逐个试，每次最多 8 秒——客户端一旦在 get_cookies 上挂住，整轮能拖到
-# 几分钟，页面早在 15 秒就报了「读取超时」，凭据状态于是永远停在「尚未检查」。这里给整轮探测
-# 一个总预算：到点就带着已经拿到的字段返回，让页面拿到「没有可用凭据」这个明确结论。
+# 页面拉状态是 15 秒超时（product-page.js 的 bridge_timeout）。探测按「2 个 action ×
+# (8 个 domain + 1 次无参)」逐个试，每次最多 8 秒——客户端一旦在 get_cookies 上挂住，
+# 整轮仍可能超出页面等待上限。这里给手动探测保留 10 秒总预算，后台看守则可传入更宽裕的
+# 25 秒总预算（单次动作 10 秒），避免重连或短暂 IPC 抖动时误判掉线。
 COOKIE_PROBE_BUDGET_SECONDS = 10.0
+BACKGROUND_ACTION_TIMEOUT_SECONDS = 10.0
+BACKGROUND_PROBE_BUDGET_SECONDS = 25.0
 QZONETOKEN_TIMEOUT_SECONDS = 12.0
 QZONETOKEN_TTL_SECONDS = 1800.0
 MAX_TOKEN_ENTRIES = 8
@@ -61,7 +64,11 @@ STATE_MANUAL_FAILED = "manual_failed"
 
 _MANUAL_INVALID = "手动 QZONE_COOKIE 不可用：需包含 uin/p_uin 与 p_skey 或 skey"
 _NO_CONNECTION = "没有可用的 OneBot 连接，且未配置手动 Cookie"
+_NO_WS_CONNECTION = "OneBot 反向 WebSocket 尚未连接"
 _RUNTIME_MISSING = "OneBot 未能提供可用的 QQ 空间凭据：uin={uin}，skey={skey}，p_skey={p_skey}"
+_RUNTIME_TIMEOUT = "协议端响应超时，稍后重试"
+_RUNTIME_WRONG_ACCOUNT = "协议端返回的 QQ 空间凭据与所选登录账号不一致"
+_TIMEOUT_MARKERS = ("timeout", "timed out", "time out", "超时", "deadline", "etimedout")
 
 _LOGIN_KEYS = ("user_id", "uin", "qq", "self_id")
 _RESULT_WRAPPERS = ("data", "result", "retdata", "payload", "response")
@@ -160,6 +167,71 @@ def _cookie_candidates(result, depth=0):
             yield from _cookie_candidates(value, depth + 1)
 
 
+def _is_timeout_error(error) -> bool:
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    name = type(error).__name__.lower()
+    if "timeout" in name or "timing" in name:
+        return True
+    text = str(error or "").lower()
+    if any(marker in text for marker in _TIMEOUT_MARKERS):
+        return True
+    result = getattr(error, "result", None)
+    if isinstance(result, Mapping):
+        joined = " ".join(
+            str(result.get(key) or "") for key in ("message", "wording", "msg", "error", "status")
+        ).lower()
+        if any(marker in joined for marker in _TIMEOUT_MARKERS):
+            return True
+    return False
+
+
+def _ws_api_clients(bot):
+    clients = getattr(bot, "_wsr_api_clients", None)
+    if clients is not None:
+        return clients
+    wsr_api = getattr(getattr(bot, "_api", None), "_wsr_api", None)
+    return getattr(wsr_api, "_api_clients", None) if wsr_api is not None else None
+
+
+def bot_ws_ready(bot, *, self_id=None) -> bool:
+    """Check whether OneBot can use its HTTP API or an active reverse-WS client."""
+    if bot is None:
+        return False
+    http_api = getattr(getattr(bot, "_api", None), "_http_api", None)
+    if getattr(http_api, "_api_root", None):
+        return True
+    clients = _ws_api_clients(bot)
+    if clients is None:
+        return True
+    if not isinstance(clients, Mapping):
+        return bool(clients)
+    target = str(self_id or "").strip()
+    if target:
+        return bool(clients.get(target))
+    return any(bool(ws) for ws in clients.values())
+
+
+def _resolve_self_id(bot, *, explicit_self_id=None) -> str:
+    explicit = str(explicit_self_id or "").strip()
+    if explicit:
+        return explicit
+    if bot is None:
+        return ""
+    clients = _ws_api_clients(bot)
+    if isinstance(clients, Mapping):
+        connected_ids = [str(key) for key, ws in clients.items() if key and ws]
+        if len(connected_ids) == 1:
+            return connected_ids[0]
+    for attr in ("self_id", "bot_self_id"):
+        raw = getattr(bot, attr, None)
+        if not callable(raw):
+            candidate = str(raw or "").strip()
+            if candidate:
+                return candidate
+    return ""
+
+
 def _bot_invokers(bot, action, params):
     """The documented calling shapes of one OneBot action, in priority order.
 
@@ -182,40 +254,87 @@ class QzoneHttpClient:
     """The host implementation of ``companion_v2.qzone.transport.QzoneTransport``."""
 
     def __init__(self, *, bot_provider=None, manual_cookie=None, logger=None,
-                 credential_ttl_seconds=300, request_timeout_seconds=20.0):
+                 credential_ttl_seconds=300, request_timeout_seconds=20.0,
+                 self_id=None, clock=None):
         self._bot_provider = bot_provider
         self._manual_cookie = manual_cookie
         self._logger = logging.getLogger(__name__) if logger is None else logger
         self._credential_ttl = _seconds(credential_ttl_seconds, 300.0)
         self._request_timeout = _seconds(request_timeout_seconds, 20.0)
+        self._self_id = self_id
+        self._clock = clock
         self._credential = None
         self._credential_at = 0.0
+        self._last_success_monotonic = 0.0
         self._tokens = {}
         self._lock = asyncio.Lock()
         self._state = {"source": SOURCE_NONE, "state": STATE_UNKNOWN, "uin_masked": "", "reason": ""}
 
+    def _now(self) -> float:
+        return float(self._clock()) if callable(self._clock) else time.monotonic()
+
+    @property
+    def last_success_monotonic(self) -> float:
+        return self._last_success_monotonic
+
+    def _configured_self_id(self) -> str:
+        raw = self._self_id
+        if callable(raw):
+            try:
+                raw = raw()
+            except Exception:
+                return ""
+        return str(raw or "").strip()
+
+    def _has_valid_cache(self, *, self_id: str) -> bool:
+        credential = self._credential
+        return (
+            credential is not None
+            and self._credential_at + self._credential_ttl > self._now()
+            and (credential.source == SOURCE_MANUAL or not self_id.isdecimal() or credential.uin == int(self_id))
+        )
+
+    def is_transport_ready(self, *, self_id=None) -> bool:
+        """Whether a manual cookie or configured OneBot transport is available."""
+        if self._manual_text():
+            return True
+        bot = self._connection()
+        return bot_ws_ready(bot, self_id=self_id or self._configured_self_id())
+
     # -- credential ------------------------------------------------------------------
 
-    async def credential(self, *, refresh=False) -> QzoneCredential:
+    async def credential(self, *, refresh=False, budget_seconds=None,
+                         action_timeout_seconds=None, self_id=None) -> QzoneCredential:
         """The current session: cached while fresh, re-acquired otherwise.
 
         One refresh runs at a time, so a burst of concurrent calls cannot turn into
-        a burst of OneBot requests. A failed acquisition drops the previous
-        snapshot: a session the host just refused to refresh must not come back
-        through the next cache hit.
+        a burst of OneBot requests. A non-timeout acquisition failure drops the
+        previous snapshot, while a transient timeout preserves any still-valid
+        cached credential so active requests do not get knocked offline by a brief
+        IPC stall.
         """
         async with self._lock:
-            if (not refresh and self._credential is not None
-                    and self._credential_at + self._credential_ttl > time.monotonic()):
+            preferred_self_id = str(self_id or "").strip() or self._configured_self_id()
+            if not refresh and self._has_valid_cache(self_id=preferred_self_id):
                 return self._credential
             try:
-                return await self._acquire()
+                return await self._acquire(
+                    budget_seconds=budget_seconds,
+                    action_timeout_seconds=action_timeout_seconds,
+                    self_id=preferred_self_id,
+                )
+            except TaskError as error:
+                if error.code != "qzone_credential_timeout":
+                    self._credential = None
+                    self._credential_at = 0.0
+                raise
             except BaseException:
                 self._credential = None
                 self._credential_at = 0.0
                 raise
 
-    async def _acquire(self) -> QzoneCredential:
+    async def _acquire(self, *, budget_seconds=None, action_timeout_seconds=None,
+                       self_id="") -> QzoneCredential:
         manual = self._manual_text()
         if manual:
             fields = parse_cookie_text(manual)
@@ -231,14 +350,45 @@ class QzoneHttpClient:
             self._note("credential.acquire", "missing", manual=False)
             raise TaskError("qzone_credential_missing", _NO_CONNECTION)
 
-        fields = await self._runtime_cookies(bot)
+        if not bot_ws_ready(bot, self_id=self_id):
+            self._record(SOURCE_NONE, STATE_FAILED, {}, _NO_WS_CONNECTION)
+            self._note("credential.acquire", "ws_not_ready", manual=False)
+            raise TaskError("qzone_credential_missing", _NO_WS_CONNECTION)
+
+        resolved_self_id = _resolve_self_id(bot, explicit_self_id=self_id)
+        budget = (
+            COOKIE_PROBE_BUDGET_SECONDS
+            if budget_seconds is None
+            else _seconds(budget_seconds, COOKIE_PROBE_BUDGET_SECONDS)
+        )
+        per_action = (
+            COOKIE_ACTION_TIMEOUT_SECONDS
+            if action_timeout_seconds is None
+            else _seconds(action_timeout_seconds, COOKIE_ACTION_TIMEOUT_SECONDS)
+        )
+        fields, timed_out = await self._runtime_cookies(
+            bot,
+            budget_seconds=budget,
+            action_timeout_seconds=per_action,
+            self_id=resolved_self_id,
+        )
         if not has_identity_and_secret(fields):
+            if timed_out:
+                has_valid_cache = self._has_valid_cache(self_id=resolved_self_id)
+                if not has_valid_cache:
+                    self._record(SOURCE_RUNTIME, STATE_FAILED, fields, _RUNTIME_TIMEOUT)
+                self._note("credential.acquire", "timeout", manual=False, cached=has_valid_cache)
+                raise TaskError("qzone_credential_timeout", _RUNTIME_TIMEOUT)
             uin, skey = bool(cookie_uin(fields)), bool(fields.get("skey") or fields.get("skey2"))
             p_skey = bool(fields.get("p_skey") or fields.get("pskey"))
             self._record(SOURCE_RUNTIME, STATE_FAILED, fields, "OneBot 未返回可用的身份或会话密钥")
             self._note("credential.acquire", "missing", manual=False, uin=uin, skey=skey, p_skey=p_skey)
             raise TaskError("qzone_credential_missing", _RUNTIME_MISSING.format(
                 uin=_presence(uin), skey=_presence(skey), p_skey=_presence(p_skey)))
+        if resolved_self_id.isdecimal() and cookie_uin(fields) != int(resolved_self_id):
+            self._record(SOURCE_RUNTIME, STATE_FAILED, {}, _RUNTIME_WRONG_ACCOUNT)
+            self._note("credential.acquire", "account_mismatch", manual=False)
+            raise TaskError("qzone_credential_invalid", _RUNTIME_WRONG_ACCOUNT)
         return self._remember(fields, SOURCE_RUNTIME)
 
     def _manual_text(self):
@@ -261,65 +411,107 @@ class QzoneHttpClient:
         except Exception:
             return None
 
-    async def _runtime_cookies(self, bot):
+    async def _runtime_cookies(self, bot, *, budget_seconds=None,
+                               action_timeout_seconds=None, self_id=""):
         """Merge whatever the connected OneBot is willing to reveal about its session.
 
-        Every documented action/domain/parameter shape is tried once, and the
-        search stops the moment the merge carries both an identity and a secret.
-        A shape mismatch or a refusal only moves the search on; none of it is
-        re-raised, because one unsupported action says nothing about the next.
-
-        The whole probe shares one budget (``COOKIE_PROBE_BUDGET_SECONDS``): a
-        client that never answers must not keep the page waiting past its own
-        timeout, so the last attempt only gets the time that is left.
+        For each action, tries ``{"domain": domain}`` across ``COOKIE_DOMAINS``
+        and then the parameter-less ``{}`` fallback ONCE per action (avoiding
+        redundant empty probes). Stops the moment both identity and secret are
+        present, and distinguishes timeout/budget exhaustion from an empty reply.
         """
+        budget = (
+            COOKIE_PROBE_BUDGET_SECONDS
+            if budget_seconds is None
+            else _seconds(budget_seconds, COOKIE_PROBE_BUDGET_SECONDS)
+        )
+        per_action = (
+            COOKIE_ACTION_TIMEOUT_SECONDS
+            if action_timeout_seconds is None
+            else _seconds(action_timeout_seconds, COOKIE_ACTION_TIMEOUT_SECONDS)
+        )
         fields = {}
-        deadline = time.monotonic() + COOKIE_PROBE_BUDGET_SECONDS
+        saw_timeout = False
+        budget_exhausted = False
+        deadline = self._now() + budget
         for action in COOKIE_ACTIONS:
-            for domain in COOKIE_DOMAINS:
-                for params in ({"domain": domain}, {}):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.05:
-                        self._note("credential.acquire", "budget", manual=False)
-                        return fields
-                    result = await self._bot_action(bot, action, params,
-                                                    timeout=min(COOKIE_ACTION_TIMEOUT_SECONDS, remaining))
-                    if result is not None:
-                        for candidate in _cookie_candidates(result):
-                            fields.update(parse_cookie_text(candidate))
-                    if has_identity_and_secret(fields):
-                        return fields
-        if not cookie_uin(fields):
-            remaining = deadline - time.monotonic()
+            param_variants = [*({"domain": domain} for domain in COOKIE_DOMAINS), {}]
+            for base_params in param_variants:
+                remaining = deadline - self._now()
+                if remaining <= 0.05:
+                    budget_exhausted = True
+                    self._note("credential.acquire", "budget", manual=False)
+                    break
+                result, timed_out = await self._call_bot_action(
+                    bot,
+                    action,
+                    base_params,
+                    timeout=min(per_action, remaining),
+                    self_id=self_id,
+                )
+                if timed_out:
+                    saw_timeout = True
+                if result is not None:
+                    for candidate in _cookie_candidates(result):
+                        fields.update(parse_cookie_text(candidate))
+                if has_identity_and_secret(fields):
+                    return fields, False
+            if budget_exhausted:
+                break
+        if not cookie_uin(fields) and not budget_exhausted:
+            remaining = deadline - self._now()
             if remaining > 0.05:
-                result = await self._bot_action(bot, "get_login_info", {},
-                                                timeout=min(LOGIN_INFO_TIMEOUT_SECONDS, remaining))
+                result, timed_out = await self._call_bot_action(
+                    bot,
+                    "get_login_info",
+                    {},
+                    timeout=min(LOGIN_INFO_TIMEOUT_SECONDS, remaining),
+                    self_id=self_id,
+                )
+                if timed_out:
+                    saw_timeout = True
                 uin = _login_uin(result)
                 if uin:
                     fields["uin"] = fields["p_uin"] = f"o{uin}"
-        return fields
+        if has_identity_and_secret(fields):
+            return fields, False
+        return fields, (saw_timeout or budget_exhausted)
 
     @staticmethod
-    async def _bot_action(bot, action, params, *, timeout):
-        """Call one OneBot action through the first shape whose signature fits."""
-        for invoke in _bot_invokers(bot, action, params):
-            try:
-                result = invoke()
-                if not inspect.isawaitable(result):
-                    return result
-                return await asyncio.wait_for(result, timeout=timeout)
-            except TypeError:
-                continue
-            except Exception:
-                # A timeout or a refusal from OneBot itself: no answer here, and
-                # nothing to raise over -- the caller keeps searching.
-                return None
-        return None
+    async def _call_bot_action(bot, action, params, *, timeout, self_id=""):
+        """Call one OneBot action and return ``(result, timed_out)``."""
+        attempts = [{**params, "self_id": self_id}, dict(params)] if self_id else [dict(params)]
+        for attempt_params in attempts:
+            invoked = False
+            for invoke in _bot_invokers(bot, action, attempt_params):
+                invoked = True
+                try:
+                    result = invoke()
+                    if not inspect.isawaitable(result):
+                        return result, False
+                    return await asyncio.wait_for(result, timeout=timeout), False
+                except TypeError:
+                    continue
+                except Exception as error:
+                    # A timeout or a refusal from OneBot itself: record whether it
+                    # timed out so the caller can distinguish IPC stalls from empty replies.
+                    return None, _is_timeout_error(error)
+            if not invoked:
+                return None, False
+        return None, False
+
+    @classmethod
+    async def _bot_action(cls, bot, action, params, *, timeout):
+        """Backward-compatible wrapper returning only the action payload."""
+        result, _timed_out = await cls._call_bot_action(bot, action, params, timeout=timeout)
+        return result
 
     def _remember(self, fields, source):
         credential = credential_from_cookies(fields, source=source)
+        now = self._now()
         self._credential = credential
-        self._credential_at = time.monotonic()
+        self._credential_at = now
+        self._last_success_monotonic = now
         self._state = {"source": source, "state": STATE_READY,
                        "uin_masked": _mask_uin(credential.uin), "reason": ""}
         self._note("credential.acquire", "ok", manual=(source == SOURCE_MANUAL))
@@ -443,4 +635,11 @@ class QzoneHttpClient:
         self._logger.info("V2 qzone %s: status=%s%s", label, status, details)
 
 
-__all__ = ["QzoneHttpClient"]
+__all__ = [
+    "BACKGROUND_ACTION_TIMEOUT_SECONDS",
+    "BACKGROUND_PROBE_BUDGET_SECONDS",
+    "COOKIE_ACTION_TIMEOUT_SECONDS",
+    "COOKIE_PROBE_BUDGET_SECONDS",
+    "QzoneHttpClient",
+    "bot_ws_ready",
+]

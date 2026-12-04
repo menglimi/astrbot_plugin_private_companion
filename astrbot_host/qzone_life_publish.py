@@ -44,7 +44,7 @@ _UNKNOWN_DELIVERY_CODES = frozenset({
     "qzone_delivery_unknown", "qzone_operation_unresolved",
 })
 _SHORT_RETRY_PUBLISH_CODES = frozenset({
-    "qzone_operation_failed", "qzone_credential_missing", "qzone_publish_failed",
+    "qzone_operation_failed", "qzone_credential_missing", "qzone_credential_timeout", "qzone_publish_failed",
 })
 _DUPLICATE_PUBLISH_REASONS = frozenset({"这条说说和刚发过的重复", "这条说说和刚发过的太像"})
 _REASON_PRIORITY = {
