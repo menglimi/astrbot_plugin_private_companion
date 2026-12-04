@@ -104,7 +104,7 @@ def is_optional_singing_message(message):
 async def native_wire_message(event, message):
     """The SDK's Image conversion drops sub_type; keep it for owned QQ stickers."""
     getter = getattr(event, "get_platform_name", None)
-    if callable(getter) and getter() in ("wechat_native", "telegram"):
+    if callable(getter) and getter() in ("wechat_native", "telegram", "douyin"):
         telegram = getter() == "telegram"
         chain = getattr(message, "chain", ())
         if any(isinstance(part, Face) or telegram and type(part) is Record for part in chain):

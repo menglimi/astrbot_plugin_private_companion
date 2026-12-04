@@ -150,6 +150,8 @@ test("platformLabel maps WeChat and common platform adapters without falling bac
   assert.equal(platformLabel("wecom"), "企业微信");
   assert.equal(platformLabel("wecom_ai_bot"), "企业微信 AI 机器人");
   assert.equal(platformLabel("weixin_official_account"), "微信公众号");
+  assert.equal(platformLabel("douyin"), "抖音");
+  assert.equal(platformLabel("DOUYIN"), "抖音");
   assert.equal(platformLabel("telegram"), "Telegram");
   assert.equal(platformLabel("aiocqhttp"), "QQ · OneBot");
   assert.equal(platformLabel("qq_official"), "QQ 官方机器人");
