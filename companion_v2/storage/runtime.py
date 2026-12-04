@@ -590,6 +590,23 @@ class StorageRuntime:
             "CREATE INDEX IF NOT EXISTS idx_core_reply_role_watermark "
             "ON astrbot_core_reply_observations(role_key, received_at, revision, observed_at)",
         ),
+        (
+            "operations",
+            "idx_operations_owner_created",
+            "CREATE INDEX IF NOT EXISTS idx_operations_owner_created "
+            "ON operations(owner, created_at DESC)",
+        ),
+        (
+            "runtime_metadata",
+            "idx_runtime_metadata_core_tool_task",
+            "CREATE INDEX IF NOT EXISTS idx_runtime_metadata_core_tool_task "
+            "ON runtime_metadata("
+            "json_extract(value, '$.action'), "
+            "json_extract(value, '$.origin_key'), "
+            "json_extract(value, '$.state'), "
+            "json_extract(value, '$.task_id')) "
+            "WHERE key >= 'astrbot.core-tool.' AND key < 'astrbot.core-tool/'",
+        ),
     )
 
     _STARTUP_WAL_TRUNCATE_MIN_BYTES = 8 * 1024 * 1024
@@ -1469,6 +1486,21 @@ class StorageRuntime:
                 diagnostic["slow_child"] = True
             self._report_slow_operation("read_all", started, lock_acquired, finished,
                                         statement=statement)
+
+    async def read_one_async(self, statement: str, parameters: tuple[object, ...] = ()) -> sqlite3.Row | None:
+        """Run ``read_one`` on a worker thread so large SQLite scans never freeze the event loop."""
+        import asyncio
+        return await asyncio.to_thread(self.read_one, statement, parameters)
+
+    async def read_all_async(self, statement: str, parameters: tuple[object, ...] = ()) -> tuple[sqlite3.Row, ...]:
+        """Run ``read_all`` on a worker thread so large SQLite scans never freeze the event loop."""
+        import asyncio
+        return await asyncio.to_thread(self.read_all, statement, parameters)
+
+    async def run_read_async(self, func, *args, **kwargs):
+        """Offload a synchronous read-only DB routine onto a worker thread."""
+        import asyncio
+        return await asyncio.to_thread(func, *args, **kwargs)
 
     def _read_connection(self, stack: ExitStack) -> sqlite3.Connection:
         if self._write_owner_thread_id == get_ident():
