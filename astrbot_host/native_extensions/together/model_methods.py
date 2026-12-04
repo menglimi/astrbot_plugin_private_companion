@@ -445,12 +445,14 @@ class TogetherModelMethods:
         comment = _single_line(decision.get('utterance'), 500)
         if not comment:
             return
+        spoken_utterance = _single_line(decision.get('spoken_utterance'), 600)
+        synth_input = f'<pc_tts>{spoken_utterance}</pc_tts>{comment}' if spoken_utterance else comment
         room.append_turn('assistant', comment, history_turns=self.history_turns)
         await self._sync_short_term_realtime_continuity(room)
         if room.native_v2 is None:
             await self._push_live_subtitle(comment, source='together_companion')
         after_playback_action = 'hangup' if decision.get('action') == 'hangup' and self.model_hangup_enabled else ''
-        playback_action_queued = await self._synthesize_and_send(room, comment, display_text=comment, display_source='call_proactive', after_playback_action=after_playback_action)
+        playback_action_queued = await self._synthesize_and_send(room, synth_input, display_text=comment, display_source='call_proactive', after_playback_action=after_playback_action)
         if room.call_active and (not playback_action_queued):
             room.call_last_user_activity = time.monotonic()
             room.call_idle_check_count = 0
@@ -730,7 +732,7 @@ class TogetherModelMethods:
             parts.append('涉及小说事实时，在句末用“（第 N 章）”标出最相关的出处。' if self.novel_answer_with_sources else '除非用户询问出处，否则不必主动标注章节号。')
         elif room.mode == 'call':
             parts.append(CALL_CONNECTED_CONTEXT_PROMPT if room.call_active else CALL_ROOM_CONTEXT_PROMPT)
-        direct_speech_prompt = '' if call_proactive else self._call_direct_speech_prompt(room)
+        direct_speech_prompt = self._call_proactive_language_prompt(room) if call_proactive else self._call_direct_speech_prompt(room)
         if direct_speech_prompt:
             parts.append(direct_speech_prompt)
         if room.call_active and getattr(self, 'model_hangup_enabled', True) and (not watch_comment) and (not call_proactive):
@@ -875,6 +877,12 @@ class TogetherModelMethods:
     async def _transcribe_and_reply(self, room: RoomSession, audio_bytes: bytes, mime_type: str, *, image_data_url: str='', utterance_id: str='', speaker_label: str='') -> None:
         provider = self._room_stt_provider(room)
         if provider is None:
+            logger.warning(
+                '[TogetherCompanion] 音频转写被拒：未找到可用 STT Provider room=%s mode=%s configured_stt=%s',
+                room.room_id[:10],
+                room.mode,
+                _single_line(getattr(self, 'stt_provider_id', ''), 80) or '(session-default)',
+            )
             await self.send_room_error(room, self._stt_unavailable_message(), code='stt_unavailable')
             return
         await self.send_room_payload(room, {'type': 'status', 'state': 'transcribing', 'text': '正在听清'})
