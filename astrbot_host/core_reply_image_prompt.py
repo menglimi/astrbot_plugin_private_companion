@@ -330,6 +330,39 @@ def should_attach_image_scene_context(action, arguments):
     return True
 
 
+def is_effective_image_request(text, *, command=None, has_images=False, turn_intent_bundle=None):
+    """Decide whether a turn is an active image request with bundle precedence.
+
+    Priority:
+    1. Explicit ``/`` slash image commands (e.g. ``/陪伴画图 ...``) always win.
+    2. Authoritative Laya ``bundle.media_request == "text_only"`` suppresses
+       non-slash ``functional_command`` image intents and rule regexes.
+    3. Non-slash ``functional_command`` image intents (``image_generate`` /
+       ``image_edit``) when not overridden by ``text_only``.
+    4. ``is_rule_image_request(...)`` (which itself prioritizes active bundle
+       ``media_request`` before regex fallback).
+    """
+    from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+
+    command_is_image = getattr(command, "intent", None) in {"image_generate", "image_edit"}
+    explicit_slash = command_is_image and (
+        bool(getattr(command, "is_slash", False))
+        or (isinstance(text, str) and text.lstrip().startswith("/"))
+    )
+    if explicit_slash:
+        return True
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if (bundle is not None and bundle.is_laya_bundle
+            and bundle.has_head("media_request") and bundle.media_request == "text_only"):
+        return False
+    if command_is_image:
+        return True
+    image_kwargs = {"has_images": bool(has_images)}
+    if bundle is not None:
+        image_kwargs["turn_intent_bundle"] = bundle
+    return is_rule_image_request(text, **image_kwargs)
+
+
 def image_scene_context_requested(session):
     """Prefetch weather only for a clear, currently permitted image request."""
     state = getattr(session, "state", None)
@@ -338,9 +371,13 @@ def image_scene_context_requested(session):
     if not isinstance(state, dict) or original is None:
         return False
     command = state.get("functional_command")
-    if (getattr(command, "intent", None) in {"image_generate", "image_edit"}
-            or is_rule_image_request(getattr(original, "text", ""),
-                                     has_images=bool(getattr(original, "images", ())))):
+    bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, Mapping) else None
+    if is_effective_image_request(
+        getattr(original, "text", ""),
+        command=command,
+        has_images=bool(getattr(original, "images", ())),
+        turn_intent_bundle=bundle,
+    ):
         try:
             values = effective_settings(session.application.runtime, session.context)
             return image_request_denial(session.application.runtime, session.context, values) is None
@@ -609,12 +646,16 @@ def inject_core_image_prompt(session, request, offered, values):
     if values["trigger_mode"] == "rules":
         state = getattr(session, "state", None)
         command = state.get("functional_command") if isinstance(state, Mapping) else None
-        command_intent = getattr(command, "intent", None)
         prepared = getattr(session, "prepared", None)
         original = prepared.get("native_input") if isinstance(prepared, Mapping) else None
         text = getattr(original, "text", "")
-        matched = command_intent in {"image_generate", "image_edit"} or is_rule_image_request(
-            text, has_images=bool(getattr(original, "images", ())))
+        bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, Mapping) else None
+        matched = is_effective_image_request(
+            text,
+            command=command,
+            has_images=bool(getattr(original, "images", ())),
+            turn_intent_bundle=bundle,
+        )
         if matched:
             rule_hint = (
                 "本轮用户文本已命中图片请求规则。若这句话确实是在要新图、自拍或改图，"

@@ -2507,13 +2507,15 @@ window.CompanionModelsPage = (() => {
     endpoint: data.endpoint || "", local_model_path: data.local_model_path || "",
     api_key: "", proxy: data.proxy || "", timeout_seconds: Number(data.timeout_seconds) || 20,
     followup_confidence_threshold: Math.max(0, Math.min(100, Number(data.followup_confidence_threshold) || 0)),
+    turn_intent_bundle_enabled: data.turn_intent_bundle_enabled === true,
     decision_fields: Object.fromEntries(LAYA_DECISION_FIELDS.map(([key]) => [key, data.decision_fields?.[key] !== false]))});
   const layaProxyValue = l => String(l.draft?.proxy ?? "").trim();
   const layaChanges = l => { const changes = {};
-    ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold"].forEach(key => {
+    ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold", "turn_intent_bundle_enabled"].forEach(key => {
       const current = key === "request_format" ? l.data[key] || "native"
         : key === "remote_model" || key === "local_model_path" || key === "astrbot_provider_id" ? l.data[key] || ""
         : key === "followup_confidence_threshold" ? Math.max(0, Math.min(100, Number(l.data[key]) || 0))
+        : key === "turn_intent_bundle_enabled" ? l.data[key] === true
         : l.data[key];
       if (l.draft[key] !== current) changes[key] = l.draft[key]; });
     if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== (l.data.decision_fields?.[key] !== false)))
@@ -3067,7 +3069,7 @@ window.CompanionModelsPage = (() => {
           <header class="model-laya-section-head">
             <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理与连续接话门槛</span></div>
           </header>
-          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number")}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}</div>
+          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number")}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}</div>
         </section>
         <section class="model-laya-section model-laya-decisions${enabledNow ? "" : " is-muted"}" aria-label="决策分类配置">
           <header class="model-laya-section-head">
@@ -5284,7 +5286,8 @@ window.CompanionModelsPage = (() => {
     if (s.image && imageConfigDirty(s.image)) changed.push(...imageChangedFields(s.image));
     if (s.laya && layaDirty(s.laya)) {
       const labels = {enabled:'启用决策', mode:'运行方式', endpoint:'服务地址', local_model_path:'本地模型路径',
-        remote_model:'判断模型名', api_key:'API Key', proxy:'代理地址', timeout_seconds:'请求超时', followup_confidence_threshold:'连续接话置信阈值'};
+        remote_model:'判断模型名', api_key:'API Key', proxy:'代理地址', timeout_seconds:'请求超时',
+        followup_confidence_threshold:'连续接话置信阈值', turn_intent_bundle_enabled:'单次意图汇总路由'};
       for (const name of Object.keys(layaChanges(s.laya))) {
         if (name === 'decision_fields') changed.push(...LAYA_DECISION_FIELDS.filter(([key]) =>
           s.laya.draft.decision_fields[key] !== (s.laya.data.decision_fields?.[key] !== false)).map(([, label]) => `Laya · ${label}`));

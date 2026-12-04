@@ -884,7 +884,7 @@ class LayaDecisionService:
         state: str,
         questions: dict,
         *,
-        logical_source: str = "laya_gate",
+        logical_source: str | None = None,
         timeout_seconds: float | None = None,
         images=None,
     ) -> dict:
@@ -895,7 +895,7 @@ class LayaDecisionService:
         started = perf_counter()
         client = None
         previous_source = self.source
-        self.source = str(logical_source or "laya_gate")
+        self.source = str(logical_source or self.source or "laya_gate")
         try:
             client = self._client(values)
             classify = getattr(client, "classify_questions", None)
@@ -903,7 +903,29 @@ class LayaDecisionService:
                 return {"status": "skipped", "reason": "laya_custom_questions_unsupported"}
             if images and not getattr(client, "supports_multimodal_images", False):
                 return {"status": "skipped", "reason": "laya_multimodal_unsupported"}
-            raw = await classify(state, questions, timeout_seconds=timeout_seconds, images=images)
+            options = {"timeout_seconds": timeout_seconds}
+            if images is not None:
+                options["images"] = images
+            if self.source == "turn_intent_bundle":
+                options["allow_partial"] = True
+            raw = await classify(state, questions, **options)
+            elapsed_ms = round((perf_counter() - started) * 1000)
+            answers = raw.get("answers") if isinstance(raw, dict) and isinstance(raw.get("answers"), dict) else {}
+            summary = {
+                head: (ans.get("choice") if isinstance(ans, dict) and "choice" in ans
+                       else ans.get("score") if isinstance(ans, dict) and "score" in ans
+                       else ans.get("value") if isinstance(ans, dict) else None)
+                for head, ans in answers.items()
+            }
+            self._record(values, "ok", elapsed_ms, decision=summary, trace=_intervention_trace(client))
+            return {
+                "status": "ok",
+                "answers": answers,
+                "summary": summary,
+                "mode": values["mode"],
+                "model": values["remote_model"] or MODE_MODELS[values["mode"]],
+                "elapsed_ms": elapsed_ms,
+            }
         except LayaClientError as error:
             elapsed_ms = round((perf_counter() - started) * 1000)
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_multimodal_unsupported"}:
@@ -925,23 +947,6 @@ class LayaDecisionService:
             raise
         finally:
             self.source = previous_source
-        elapsed_ms = round((perf_counter() - started) * 1000)
-        answers = raw.get("answers") if isinstance(raw, dict) and isinstance(raw.get("answers"), dict) else {}
-        summary = {
-            head: (ans.get("choice") if isinstance(ans, dict) and "choice" in ans
-                   else ans.get("score") if isinstance(ans, dict) and "score" in ans
-                   else ans.get("value") if isinstance(ans, dict) else None)
-            for head, ans in answers.items()
-        }
-        self._record(values, "ok", elapsed_ms, decision=summary, trace=_intervention_trace(client))
-        return {
-            "status": "ok",
-            "answers": answers,
-            "summary": summary,
-            "mode": values["mode"],
-            "model": values["remote_model"] or MODE_MODELS[values["mode"]],
-            "elapsed_ms": elapsed_ms,
-        }
 
     def _observations_available(self) -> bool:
         try:

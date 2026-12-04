@@ -6,6 +6,7 @@ import re
 from datetime import datetime
 
 from companion_v2.conversation.messages import source_from_document
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.expression.feedback import _PLAYFUL_BANTER
 
@@ -120,15 +121,28 @@ class ReactionPreferences:
                        (batch_id, owner, actor, int(requested)))
 
     def prepare_native(self, context, turn_id, *, event_id, text, at,
-                       authoritative_feedback=None, defer_feedback=False):
+                       authoritative_feedback=None, defer_feedback=False, turn_intent_bundle=None):
         self.service.check(context)
         owner, actor = self.service.owner(context), self.actor(context)
-        if not defer_feedback or authoritative_feedback is not None:
-            self._observe(owner, actor, "native:" + digest([context.key, event_id]), text, at.timestamp(),
-                          authoritative_feedback=authoritative_feedback)
-        opt_out_now = matches(OPT_OUT, text) and not _PLAYFUL_BANTER.search(text or "")
-        requested = matches(REQUEST, text) and not matches(OPT_OUT, text)
-        turn_flag = 1 if requested else (-1 if (defer_feedback and authoritative_feedback is None and opt_out_now) else 0)
+        bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+        event_key = "native:" + digest([context.key, event_id])
+        if bundle is not None and bundle.is_laya_bundle and (
+                bundle.has_head("sticker_pref_signal") or bundle.has_head("media_request")):
+            sticker_signal = bundle.sticker_pref_signal if bundle.has_head("sticker_pref_signal") else None
+            media_request = bundle.media_request if bundle.has_head("media_request") else None
+            out, enabled = sticker_signal == "opt_out", sticker_signal == "opt_in"
+            requested = not out and (sticker_signal == "explicit_request" or media_request == "sticker")
+            if not defer_feedback or authoritative_feedback is not None or out or enabled:
+                self._observe(owner, actor, event_key, text, at.timestamp(),
+                              authoritative_feedback=authoritative_feedback, bundle_override=(out, enabled))
+            turn_flag = -1 if out else int(requested)
+        else:
+            if not defer_feedback or authoritative_feedback is not None:
+                self._observe(owner, actor, event_key, text, at.timestamp(),
+                              authoritative_feedback=authoritative_feedback)
+            opt_out_now = matches(OPT_OUT, text) and not _PLAYFUL_BANTER.search(text or "")
+            requested = matches(REQUEST, text) and not matches(OPT_OUT, text)
+            turn_flag = 1 if requested else (-1 if (defer_feedback and authoritative_feedback is None and opt_out_now) else 0)
         with self.store.db() as db:
             db.execute("INSERT OR REPLACE INTO reaction_turns VALUES (?,?,?,?)",
                        (turn_id, owner, actor, turn_flag))
@@ -192,7 +206,7 @@ class ReactionPreferences:
             self._assign_feedback(db, owner, actor, key, received_at, signal)
         return True
 
-    def _observe(self, owner, actor, event_key, text, received_at, *, authoritative_feedback=None):
+    def _observe(self, owner, actor, event_key, text, received_at, *, authoritative_feedback=None, bundle_override=None):
         is_authoritative, auth_signal = self._authoritative_sticker_signal(authoritative_feedback)
         if is_authoritative:
             signal = auth_signal
@@ -202,6 +216,9 @@ class ReactionPreferences:
             # remains non-destructive unless contradicted by negative feedback.
             out = bool(auth_signal == "negative" and matches(OPT_OUT, text))
             enabled = bool(auth_signal != "negative" and matches(OPT_IN, text))
+        elif bundle_override is not None:
+            out, enabled = bool(bundle_override[0]), bool(bundle_override[1])
+            signal = "negative" if out else ""
         else:
             out, enabled = matches(OPT_OUT, text), matches(OPT_IN, text)
             signal = "negative" if out or matches(NEGATIVE, text) else "positive" if matches(POSITIVE, text) else ""

@@ -21,6 +21,7 @@ class FunctionalCommand:
     surface: str
     intent: str
     argument: str = ""
+    is_slash: bool = False
 
 
 _ALIASES = {
@@ -179,12 +180,13 @@ def parse_functional_command(text: object, *, channel: str) -> FunctionalCommand
     stripped = text.strip()
     if not stripped:
         return None
+    is_slash = stripped.startswith("/")
     parts = stripped.split(maxsplit=1)
     head = parts[0].lstrip("/").casefold()
     if channel == "private" and head == "hdsi":
         action = parts[1].strip() if len(parts) > 1 else ""
         if action.casefold() in {item.casefold() for item in _HDSI_ACTIONS}:
-            return FunctionalCommand(channel, "manage_hdsi", action)
+            return FunctionalCommand(channel, "manage_hdsi", action, is_slash=is_slash)
         return None
     roots = {item.casefold() for item in _ROOTS[channel]}
     tail = parts[1].strip() if len(parts) > 1 else ""
@@ -207,7 +209,7 @@ def parse_functional_command(text: object, *, channel: str) -> FunctionalCommand
             # The two original image entry points were top-level command names.
             if channel == "private" and head in {"陪伴画图", "陪伴合照", "陪伴图任务"}:
                 intent = {"陪伴画图": "image_generate", "陪伴合照": "image_edit", "陪伴图任务": "image_tasks"}[head]
-                return FunctionalCommand(channel, intent, parts[1].strip() if len(parts) > 1 else "")
+                return FunctionalCommand(channel, intent, parts[1].strip() if len(parts) > 1 else "", is_slash=is_slash)
             return None
     else:
         intent, argument = _match_alias(tail, _ALIASES[channel])
@@ -217,7 +219,7 @@ def parse_functional_command(text: object, *, channel: str) -> FunctionalCommand
             intent = "diagnostics_confirm"
         elif action_head in {"答疑取消", "取消答疑建议"}:
             intent = "diagnostics_cancel"
-    return FunctionalCommand(channel, intent, argument) if intent else None
+    return FunctionalCommand(channel, intent, argument, is_slash=is_slash) if intent else None
 
 
 def _base_instruction(
@@ -714,6 +716,12 @@ def inject_functional_command_instruction(event, request, *, channel: str, own_m
         command = None
     else:
         command = parse_functional_command(message_text(event), channel=channel)
+    if command is not None and command.intent in {"image_generate", "image_edit"} and not command.is_slash:
+        from .turn_intent_router import get_event_turn_intent_bundle
+        bundle = get_event_turn_intent_bundle(event)
+        if (bundle is not None and bundle.is_laya_bundle
+                and bundle.has_head("media_request") and bundle.media_request == "text_only"):
+            command = None
     _store_core_functional_command(event, command)
     if command is not None:
         logger.info("[CompanionV2] 功能指令识别 surface=%s intent=%s", command.surface, command.intent)
@@ -759,6 +767,12 @@ def classify_functional_command(event, *, channel: str, own_module: str | None =
         command = None
     else:
         command = parse_functional_command(message_text(event), channel=channel)
+    if command is not None and command.intent in {"image_generate", "image_edit"} and not command.is_slash:
+        from .turn_intent_router import get_event_turn_intent_bundle
+        bundle = get_event_turn_intent_bundle(event)
+        if (bundle is not None and bundle.is_laya_bundle
+                and bundle.has_head("media_request") and bundle.media_request == "text_only"):
+            command = None
     _store_core_functional_command(event, command)
     return command
 

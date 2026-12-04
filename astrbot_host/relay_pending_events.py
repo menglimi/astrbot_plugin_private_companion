@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.foundation.refs import ScopeKind
 
 from .private_notice import prepare_relay_transport, send_group_notice, send_private_notice
 from .relay_pending import (claim_expired, claim_group, claim_private_receipts, finish,
                             mark_waiting_permission, requeue)
 from .telegram_forward import telegram_forward_origin
+from .turn_intent_router import get_event_turn_intent_bundle
 
 
 def _text(value, limit=800):
@@ -136,15 +138,37 @@ async def _ask_permission(controller, event, target, task):
     return result.get("state") == "delivered"
 
 
-async def process_private_receipts(controller, event, target):
+def resolve_relay_permission_intent(text: str, *, turn_intent_bundle=None) -> tuple[bool, bool]:
+    """Return mutually-exclusive ``(confirmed, rejected)`` for a pending relay prompt.
+
+    When a Laya ``TurnIntentBundle`` evaluated ``host_tool_hint``, trust
+    ``relay_confirm`` / ``relay_reject`` authoritatively (preventing
+    concessive rejections like "可以啊但不要转告他" from matching both).
+    Offline fallback also enforces mutual exclusion with rejection precedence.
+    """
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("host_tool_hint"):
+        if bundle.host_tool_hint == "relay_confirm":
+            return True, False
+        if bundle.host_tool_hint == "relay_reject":
+            return False, True
+        return False, False
+    rejected = any(token in text for token in ("不要", "不用", "不行", "不可以", "拒绝", "别转", "算了"))
+    if rejected:
+        return False, True
+    confirmed = any(token in text for token in ("可以", "同意", "好", "行", "转告", "带回去", "转发"))
+    return confirmed, False
+
+
+async def process_private_receipts(controller, event, target, *, turn_intent_bundle=None):
     """Handle a target member's reply and optionally ask before reporting it."""
     if telegram_forward_origin(event) is not None:
         # Someone else's words neither answer the question nor grant permission.
         return
     target_user_id = str(target.participant_id)
     text = _text(getattr(event, "message_str", ""), 800)
-    confirmed = any(token in text for token in ("可以", "同意", "好", "行", "转告", "带回去", "转发"))
-    rejected = any(token in text for token in ("不要", "不用", "不行", "不可以", "拒绝", "别转", "算了"))
+    bundle = turn_intent_bundle if turn_intent_bundle is not None else get_event_turn_intent_bundle(event)
+    confirmed, rejected = resolve_relay_permission_intent(text, turn_intent_bundle=bundle)
 
     permission_tasks = await asyncio.to_thread(claim_private_receipts, controller.runtime,
                                                target_user_id, permission=True)
@@ -231,4 +255,4 @@ async def process_private_receipts(controller, event, target):
                 pass
 
 
-__all__ = ["process_group_presence", "process_private_receipts"]
+__all__ = ["process_group_presence", "process_private_receipts", "resolve_relay_permission_intent"]

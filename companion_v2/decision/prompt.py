@@ -643,7 +643,12 @@ def build_state(facts: dict[str, Any], enabled_fields=None) -> str:
 
 def render_model_state(state: str) -> str:
     """Keep the trained facts envelope, with current text before bounded context."""
-    document = json.loads(state)
+    try:
+        document = json.loads(state)
+    except (TypeError, ValueError):
+        return str(state)
+    if not isinstance(document, dict) or not isinstance(document.get("facts"), dict):
+        return str(state)
     facts = document["facts"]
     text = str(document.get("current_message", facts.get("user_text", "")))
     model = {"message_kind": facts.get("message_kind", "text"),
@@ -724,6 +729,9 @@ def render_model_state(state: str) -> str:
     role_state = facts.get("role_state_summary")
     if isinstance(role_state, dict) and role_state:
         model["role_state_summary"] = role_state
+    bundle_context = facts.get("bundle_context")
+    if isinstance(bundle_context, dict) and bundle_context:
+        model["bundle_context"] = _clean(bundle_context)
     intervention = facts.get("intervention_material")
     if isinstance(intervention, dict):
         model["role_intervention_material"] = intervention

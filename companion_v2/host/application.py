@@ -864,7 +864,7 @@ class CompanionApplication:
         self.notify()
         return batch_id
 
-    def busy_deferral(self, context, event):
+    def busy_deferral(self, context, event, *, turn_intent_bundle=None):
         """How long this private window delays its own passive reply.
 
         The delay is judged from the role's accepted schedule and is written into
@@ -877,11 +877,12 @@ class CompanionApplication:
         try:
             record = self.messages._read_source(event.source, context, event.capability, self.now())
             text = record.payload if record.content_hash == event.input_hash else ""
-            return busy_gate.deferral(self.runtime, context, text=text, now=self.now())
+            return busy_gate.deferral(self.runtime, context, text=text, now=self.now(),
+                                      turn_intent_bundle=turn_intent_bundle)
         except (TaskError, ValueError, KeyError, TypeError):
             return 0.0
 
-    def rest_deferral(self, context, event):
+    def rest_deferral(self, context, event, *, turn_intent_bundle=None):
         """How long this private window holds a reply while the role is resting.
 
         The rest gate decides inside its own sleep window whether to answer now;
@@ -897,7 +898,8 @@ class CompanionApplication:
             return rest_gate.deferral(self.runtime, context, text=text, now=self.now(),
                                       event_key=event.scoped_key, source=event.source,
                                       capability=event.capability,
-                                      body_clock=self.role_state.body_clock)
+                                      body_clock=self.role_state.body_clock,
+                                      turn_intent_bundle=turn_intent_bundle)
         except (TaskError, ValueError, KeyError, TypeError):
             return 0.0
 

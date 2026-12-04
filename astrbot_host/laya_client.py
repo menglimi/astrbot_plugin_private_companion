@@ -2065,6 +2065,7 @@ class LayaDecisionClient:
         *,
         timeout_seconds: float | None = None,
         images=None,
+        allow_partial=False,
     ) -> dict:
         """Evaluate arbitrary bounded choice/noul/score heads across any Laya backend."""
         if not isinstance(questions, dict) or not questions:
@@ -2075,6 +2076,8 @@ class LayaDecisionClient:
         if timeout_seconds is not None and type(timeout_seconds) in (int, float) and timeout_seconds > 0:
             effective_timeout = min(effective_timeout, float(timeout_seconds))
         state_text = str(model_state or "")
+        if not state_text.strip() or len(state_text) > 24000:
+            raise LayaClientError("laya_facts_invalid", "判断材料为空或超过预算")
         self.last_trace = {
             "request": {
                 "model": self.model,
@@ -2088,8 +2091,9 @@ class LayaDecisionClient:
         }
         raw_result, local_runtime = None, None
         if self.mode == "local":
-            _require_cuda()
-            if local_runtime_status(local_model_path=self.local_model_path)["local_runtime_state"] == "warming":
+            await asyncio.to_thread(_require_cuda)
+            warmup = _LOCAL_WARMUP_TASKS.get(_source_key(self.local_model_path))
+            if warmup is not None and not warmup.done():
                 raise LayaClientError("laya_initializing", "Laya 本地模型正在预热")
             try:
                 self.last_trace["request"]["sent"] = True
@@ -2131,6 +2135,8 @@ class LayaDecisionClient:
         for head, spec in questions.items():
             head_key = str(head)
             if head_key not in raw_answers:
+                if allow_partial:
+                    continue
                 raise LayaClientError("laya_response_invalid", f"Laya 响应缺少问题答案：{head_key}")
             ans = raw_answers[head_key]
             qtype = str(spec.get("type") or "choice").strip().lower() if isinstance(spec, dict) else "choice"
