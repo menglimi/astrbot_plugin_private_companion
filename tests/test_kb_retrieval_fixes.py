@@ -134,7 +134,7 @@ class BareMentionAndDoubleInjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(admitted)
         self.assertEqual(event.message_str, "")
         self.assertEqual(event.message_obj.message_str, "")
-        self.assertIs(event.get_extra("enable_streaming"), False)
+        self.assertIsNone(event.get_extra("enable_streaming"))
 
         req = event.get_extra("provider_request")
         self.assertIsInstance(req, ProviderRequest)
@@ -161,11 +161,11 @@ class BareMentionAndDoubleInjectionTests(unittest.IsolatedAsyncioTestCase):
         event.unified_msg_origin = "onebot:GroupMessage:group-2"
         event.get_platform_id = lambda: "onebot"
 
-        # No conversation_manager -> returns False, disables streaming, does NOT attach conversation=None request.
+        # No conversation_manager -> returns False, leaves upstream streaming untouched, does NOT attach conversation=None request.
         admitted = await prepare_bare_mention_request(event, native_context=None)
         self.assertFalse(admitted)
         self.assertIsNone(event.get_extra("provider_request"))
-        self.assertIs(event.get_extra("enable_streaming"), False)
+        self.assertIsNone(event.get_extra("enable_streaming"))
         self.assertEqual(event.message_str, "")
 
     def test_bare_mention_restore_handles_configured_prompt_prefix_template(self):

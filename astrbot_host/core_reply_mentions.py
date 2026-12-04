@@ -54,8 +54,6 @@ async def prepare_bare_mention_request(event, *, native_context=None):
     """
     setter = getattr(event, "set_extra", None)
     getter = getattr(event, "get_extra", None)
-    if callable(setter):
-        setter("enable_streaming", False)
     if not callable(setter):
         return False
     if callable(getter) and getter("provider_request") is not None:
