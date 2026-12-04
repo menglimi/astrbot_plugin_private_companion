@@ -471,20 +471,37 @@ def decode_text_response(raw_text, wire):
     """Decode a completed text response from a native non-OpenAI provider."""
     if not isinstance(raw_text, str) or len(raw_text) > 131072:
         raise ValueError("final result exceeds the wire limit")
-    extracted = extract_unique_json_object(raw_text)
-    json_text = extracted.json_text
-    value = extracted.value
-    if extracted.parse_state == "salvaged":
-        logger.warning(
-            "[CompanionV2] 模型响应包含对象外文本，已安全提取唯一 JSON 对象 "
-            "parse_state=salvaged output_format=%s raw_chars=%d json_chars=%d prose_chars=%d",
-            wire.output_format,
-            len(raw_text),
-            len(json_text),
-            extracted.prose_chars,
+    try:
+        extracted = extract_unique_json_object(raw_text)
+    except json.JSONDecodeError:
+        if wire.output_format not in {"calendar_planning", "role_state"} or len(raw_text) > 65536:
+            raise
+        from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
+
+        sap = parse_json_dict_tolerant(
+            raw_text,
+            allow_truncation_repair=wire.output_format == "role_state",
+            reject_duplicate_keys=True,
+            reject_nonfinite=True,
         )
+        if not sap.ok or type(sap.value) is not dict or not sap.raw_span:
+            raise
+        remaining = raw_text.replace(sap.raw_span, "", 1)
+        if any(marker in remaining for marker in "{}[]"):
+            raise
+        value = sap.value
+        json_text = encode(value)
+    else:
+        json_text = extracted.json_text
+        value = extracted.value
+        if extracted.parse_state == "salvaged":
+            logger.warning(
+                "[CompanionV2] 模型响应包含对象外文本，已安全提取唯一 JSON 对象 "
+                "parse_state=salvaged output_format=%s raw_chars=%d json_chars=%d prose_chars=%d",
+                wire.output_format, len(raw_text), len(json_text), extracted.prose_chars,
+            )
     if wire.output_format != "conversation":
-        if not isinstance(value, dict) or len(raw_text) > 65536:
+        if not isinstance(value, dict) or max(len(raw_text), len(json_text)) > 65536:
             raise ValueError("private writing requires a bounded structured result")
         # Always return the clean extracted json_text so downstream json.loads()
         # works for every non-conversation format (proactive_contact, role_state,

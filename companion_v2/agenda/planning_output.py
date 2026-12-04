@@ -4,6 +4,10 @@ from datetime import datetime, timedelta
 import json
 
 from companion_v2.execution.models import TaskError, encode
+from companion_v2.execution.sap_json_repair import (
+    parse_json_value_tolerant,
+    repair_json_text,
+)
 from .calendar import event_data
 from .models import Schedule
 from .planning_config import (
@@ -79,7 +83,95 @@ INTERVENTION_INSTRUCTION = (
 )
 
 
-def decode(text):
+_DEFAULT_PLANNING_SCHEMA_HINT = {
+    "type": ["object", "array"],
+    "items": {
+        "type": "object",
+        "properties": {
+            "minutes": {"type": "integer"},
+        },
+    },
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "start": {"type": "string"},
+                    "minutes": {"type": "integer"},
+                },
+            },
+        },
+        "detail": {"type": "string"},
+        "changes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "revision": {"type": "integer"},
+                    "sequence": {"type": "integer"},
+                    "minutes": {"type": "integer"},
+                },
+            },
+        },
+        "outfit_prompt": {"type": "string"},
+        "exploration_queries": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+
+def planning_schema_hint(mode: str, *, include_outfit: bool = False) -> dict:
+    """Return a lightweight JSON Schema hint for SAP candidate selection and coercion."""
+    if mode == "refine":
+        return {
+            "type": "object",
+            "required": ["detail"],
+            "additionalProperties": False,
+            "properties": {"detail": {"type": "string", "minLength": 1, "maxLength": 4096}},
+        }
+    if mode == "intervention":
+        return {
+            "type": "object",
+            "required": ["changes"],
+            "additionalProperties": False,
+            "properties": {
+                "changes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": {"type": "string"},
+                            "id": {"type": "string"},
+                            "revision": {"type": "integer"},
+                            "sequence": {"type": "integer"},
+                            "start": {"type": "string"},
+                            "minutes": {"type": "integer"},
+                            "title": {"type": "string"},
+                            "detail": {"type": "string"},
+                        },
+                    },
+                },
+            },
+        }
+    properties = {
+        "items": _DEFAULT_PLANNING_SCHEMA_HINT["properties"]["items"],
+        "exploration_queries": _DEFAULT_PLANNING_SCHEMA_HINT["properties"]["exploration_queries"],
+    }
+    if include_outfit:
+        properties["outfit_prompt"] = {"type": "string"}
+    return {
+        "type": "object",
+        "required": ["items"],
+        "properties": properties,
+    }
+
+
+def decode(text, *, schema_hint=None):
+    if not isinstance(text, str) or not text.strip():
+        raise TaskError("planning_output_invalid", "planning output is not a complete JSON value")
     value = text.strip()
     if value.startswith("```") and value.endswith("```"):
         if "\n" not in value:
@@ -88,21 +180,23 @@ def decode(text):
     try:
         result = json.loads(value)
     except (ValueError, TypeError) as error:
-        raise TaskError("planning_output_invalid", "planning output is not a complete JSON value") from error
+        sap = parse_json_value_tolerant(
+            text,
+            schema_hint=_DEFAULT_PLANNING_SCHEMA_HINT if schema_hint is None else schema_hint,
+            allow_truncation_repair=False,
+            reject_duplicate_keys=False,
+            reject_nonfinite=True,
+        )
+        if not sap.ok or type(sap.value) not in (dict, list):
+            raise TaskError("planning_output_invalid", "planning output is not a complete JSON value") from error
+        if (schema_hint is None and type(sap.value) is dict
+                and not ("items" in sap.value or "changes" in sap.value or set(sap.value) == {"detail"})):
+            raise TaskError("planning_output_invalid", "planning output is not a complete JSON value") from error
+        result = sap.value
     return {"items": result} if type(result) is list else result
 
 
-def _decode_complete_items(text):
-    """Salvage complete items from a response cut off by the output token limit.
-
-    A model that hits ``finish_reason=length`` may still have emitted one or more
-    complete objects inside ``items``.  The trailing object is incomplete, so it
-    is discarded rather than guessed at.  Only daily/horizon plans use this path;
-    refine and intervention are all-or-nothing contracts.
-    """
-    value = text.strip()
-    if value.startswith("```"):
-        value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+def _salvage_items_array(value):
     marker = value.find('"items"')
     start = value.find("[", marker if marker >= 0 else 0)
     if start < 0:
@@ -122,6 +216,30 @@ def _decode_complete_items(text):
             break
         items.append(item)
     return {"items": items} if items else None
+
+
+def _decode_complete_items(text):
+    """Salvage complete items from a response cut off by the output token limit.
+
+    A model that hits ``finish_reason=length`` may still have emitted one or more
+    complete objects inside ``items``.  The trailing object is incomplete, so it
+    is discarded rather than guessed at.  Only daily/horizon plans use this path;
+    refine and intervention are all-or-nothing contracts.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    value = text.strip()
+    if value.startswith("```"):
+        value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    salvaged = _salvage_items_array(value)
+    if salvaged is not None:
+        return salvaged
+    brace = min((pos for pos in (value.find("{"), value.find("[")) if pos >= 0), default=-1)
+    tail = value[brace:] if brace >= 0 else value
+    repaired, _, _ = repair_json_text(tail, allow_truncation_repair=False)
+    if repaired:
+        return _salvage_items_array(repaired)
+    return None
 
 
 def _normalize_presence(raw) -> str:

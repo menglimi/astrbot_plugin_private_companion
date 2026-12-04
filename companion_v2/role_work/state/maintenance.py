@@ -21,8 +21,16 @@ from companion_v2.conversation.reset import boundary as reset_boundary
 from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDefinition,
     TaskError, TaskRegistration, TaskResult, TaskSpec, digest, encode, require, stamp)
 from companion_v2.execution.runner import ExactTaskRunner
+from companion_v2.execution.sap_json_repair import (
+    parse_json_dict_tolerant,
+    validate_against_schema_hint,
+)
 from companion_v2.execution.service import outcome
 from companion_v2.model_gateway.models import ModelTaskProfile
+from companion_v2.model_gateway.service import (
+    BackgroundValidationError,
+    MAX_BACKGROUND_VALIDATION_RETRIES,
+)
 from companion_v2.model_gateway.task_failure_summary import read_task_failure_summary
 from companion_v2.identity_policy.private_domain import as_source_ref
 from companion_v2.identity_policy.interventions import (REST_WAKE_INTERVENTION,
@@ -1582,6 +1590,48 @@ class StateMaintenance:
             return error
         return None
 
+    _STATE_OUTPUT_SCHEMA_HINT = {
+        "type": "object",
+        "required": [
+            "energy", "hunger", "health", "sleep", "busy",
+            "mood", "location", "cycle", "presence", "conditions",
+        ],
+        "properties": {
+            "energy": {"type": ["integer", "null"], "minimum": 0, "maximum": 100},
+            "hunger": {"type": ["string", "null"]},
+            "health": {"type": ["string", "null"]},
+            "sleep": {"type": ["string", "null"]},
+            "busy": {"type": ["string", "null"]},
+            "location": {"type": ["string", "null"]},
+            "presence": {"type": ["string", "null"]},
+            "online_mode": {"type": ["string", "null"]},
+            "conditions": {"type": "array"},
+            "review_after_minutes": {"type": ["integer", "null"]},
+        },
+    }
+
+    @classmethod
+    def parse_state_output(cls, raw_text: str) -> dict:
+        """Decode role-state model output with strict JSON first, falling back to SAP repair."""
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise ValueError("role state output is empty")
+        try:
+            direct = json.loads(raw_text)
+        except (TypeError, ValueError):
+            direct = None
+        if type(direct) is dict:
+            return direct
+        sap = parse_json_dict_tolerant(
+            raw_text,
+            schema_hint=cls._STATE_OUTPUT_SCHEMA_HINT,
+            allow_truncation_repair=True,
+            reject_duplicate_keys=False,
+            reject_nonfinite=True,
+        )
+        if sap.ok and type(sap.value) is dict:
+            return sap.value
+        raise ValueError(sap.error or "role state output is not a JSON object")
+
     async def generate(self, run):
         job = self.pending[run.task.task_id]
         context = job["context"]
@@ -1681,29 +1731,83 @@ class StateMaintenance:
                      run.task.task_id, request.instruction, request.role_instruction,
                      tuple(material.payload for material in request.context.materials))
         self._dispatched.add(run.task.task_id)
-        result = await self.gateway.generate(run, request)
-        logger.debug("[CompanionV2][开发者追踪] 状态维护模型正文 task=%s body=%r",
-                     run.task.task_id, result.draft.text if result.draft is not None else None)
-        try:
-            calendar_items, calendar_rejected = (), ()
-            if combined_cal is not None:
+        calendar_items, calendar_rejected = (), ()
+        mood_error = None
+        if combined_cal is not None:
+            result = await self.gateway.generate(run, request)
+            logger.debug("[CompanionV2][开发者追踪] 状态维护模型正文 task=%s body=%r",
+                         run.task.task_id, result.draft.text if result.draft is not None else None)
+            try:
                 if result.draft is None:
                     raise TaskError("combined_intervention_output_invalid",
                                     "combined intervention needs a complete response")
                 data, calendar_items, calendar_rejected = parse_combined_intervention_output(
                     result.draft.text, calendar_job=combined_cal)
-            else:
-                data = json.loads(result.draft.text)
-            after_minutes = review_appointment.minutes(data.pop("review_after_minutes", None)) if isinstance(data, dict) else None
+                after_minutes = review_appointment.minutes(data.pop("review_after_minutes", None)) if isinstance(data, dict) else None
+                logger.debug("[CompanionV2][开发者追踪] 状态维护正文解析 task=%s data=%r",
+                             run.task.task_id, data)
+            except BaseException as error:
+                if isinstance(error, TaskError) and error.code == "role_mood_contract":
+                    logger.warning("[CompanionV2] 状态维护情绪字段校验失败 task=%s detail=%s",
+                                   run.task.task_id, str(error))
+                logger.debug("[CompanionV2][开发者追踪] 状态维护处理失败 task=%s error_type=%s",
+                             run.task.task_id, type(error).__name__, exc_info=True)
+                if run.task.task_id not in self.committed:
+                    self.gateway.ledger.discard(result.call_id)
+                raise
+        else:
+            from .service import validate_state
+
+            def _validate_state_attempt(attempt_completion):
+                logger.debug("[CompanionV2][开发者追踪] 状态维护模型正文 task=%s body=%r",
+                             run.task.task_id,
+                             attempt_completion.draft.text if attempt_completion.draft is not None else None)
+                if attempt_completion.draft is None:
+                    err = ValueError("role state output draft is empty")
+                    raise BackgroundValidationError(err, "empty model draft", parsed_json=False)
+                try:
+                    raw_data = self.parse_state_output(attempt_completion.draft.text)
+                except (TypeError, ValueError) as error:
+                    raise BackgroundValidationError(error, str(error), parsed_json=False) from error
+                candidate = dict(raw_data)
+                try:
+                    attempt_after = review_appointment.minutes(candidate.pop("review_after_minutes", None))
+                except (TypeError, ValueError, TaskError) as error:
+                    raise BackgroundValidationError(error, str(error), parsed_json=True) from error
+                self._sanitize_status_levels(candidate)
+                attempt_mood_error = self._retain_previous_mood(job, candidate)
+                try:
+                    validate_state(candidate, job["at"])
+                except (TaskError, ValueError) as error:
+                    details = [str(error)]
+                    schema_errors = validate_against_schema_hint(candidate, self._STATE_OUTPUT_SCHEMA_HINT)
+                    if schema_errors:
+                        details.extend(schema_errors[:3])
+                    raise BackgroundValidationError(error, "; ".join(details), parsed_json=True) from error
+                return candidate, attempt_after, attempt_mood_error
+
+            def _before_state_retry():
+                run.validate()
+                if self.foreground_busy(context):
+                    raise TaskError("state_foreground_active", "defer state changes while an original reply is using them")
+
+            result, (data, after_minutes, mood_error) = await self.gateway.generate_with_validation_retry(
+                run,
+                request,
+                _validate_state_attempt,
+                max_validation_retries=MAX_BACKGROUND_VALIDATION_RETRIES,
+                before_retry=_before_state_retry,
+            )
             logger.debug("[CompanionV2][开发者追踪] 状态维护正文解析 task=%s data=%r",
                          run.task.task_id, data)
-            mood_error = None
+        try:
             with self.runtime.transaction() as connection:
                 run.validate()
                 if self.foreground_busy(context):
                     raise TaskError("state_foreground_active", "defer state changes while an original reply is using them")
-                self._sanitize_status_levels(data)
-                mood_error = self._retain_previous_mood(job, data)
+                if combined_cal is not None:
+                    self._sanitize_status_levels(data)
+                    mood_error = self._retain_previous_mood(job, data)
                 run.begin_effect()
                 receipt = self.service.write(context, data=data, expected_revision=job["revision"],
                     operation_key=run.task.task_id, sources=job["sources"], projected_inputs=True,
