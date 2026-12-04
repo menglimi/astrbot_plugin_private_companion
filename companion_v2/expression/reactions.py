@@ -13,6 +13,7 @@ from companion_v2.conversation.foreground import PromptMaterial
 from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor, PromptImage, fits_budget
 from companion_v2.conversation.media.animation import CapturedAnimation, PromptAnimation, AnimationDescriptor
 from companion_v2.conversation.media.codec import image_descriptor
+from companion_v2.conversation.multimodal_gate import evaluate_sticker_gate, resolve_gate_engine
 from companion_v2.delivery.media import VERSION as IMAGE_VERSION, image_manifest, manifest_hash
 from companion_v2.execution.models import TaskError, digest, encode, require
 from companion_v2.foundation.refs import SourceRef, VersionRef
@@ -262,11 +263,40 @@ class ReactionLibrary:
             self._image(context, batch_id, call_id, item, publish=True)
         return payload
 
-    async def search_native(self, context, turn_id, call_id, intent, *, review_reply=False):
+    async def search_native(
+        self,
+        context,
+        turn_id,
+        call_id,
+        intent,
+        *,
+        review_reply=False,
+        gate_checked=False,
+        user_text="",
+        reply_text="",
+        laya_decision=None,
+        gate_engine=None,
+        explicit_request=False,
+        laya_service=None,
+        llm_caller=None,
+    ):
         if not self.service.reaction_available(context, turn_id):
             raise TaskError("reaction_unavailable", "reaction search is unavailable for this turn")
-        accepted, result = await self._select(context, intent, self.service.validate_item, self.service.check,
-                                              review_reply=review_reply)
+        accepted, result = await self._select(
+            context,
+            intent,
+            self.service.validate_item,
+            self.service.check,
+            review_reply=review_reply,
+            gate_checked=gate_checked,
+            user_text=user_text,
+            reply_text=reply_text,
+            laya_decision=laya_decision,
+            gate_engine=gate_engine,
+            explicit_request=explicit_request,
+            laya_service=laya_service,
+            llm_caller=llm_caller,
+        )
         if not self.service.reaction_available(context, turn_id):
             raise TaskError("reaction_unavailable", "reaction search is unavailable for this turn")
         payload = {"kind": "reaction", "items": accepted,
@@ -328,15 +358,77 @@ class ReactionLibrary:
         self.service.reaction_preferences.reconcile_delivery(scope_owner, actor, at)
         return True
 
-    async def select_for_contact(self, context, intent):
+    async def select_for_contact(
+        self,
+        context,
+        intent,
+        *,
+        reply_text="",
+        diagnostic=False,
+        gate_checked=False,
+        gate_engine=None,
+        laya_service=None,
+        llm_caller=None,
+    ):
         action = "proactive.contact"
         validate = lambda item, current: self.service.validate_item(item, current, action=action)
         check = lambda current: self.service.check(current, action=action)
-        accepted, _ = await self._select(context, intent, validate, check)
+        accepted, _ = await self._select(
+            context,
+            intent,
+            validate,
+            check,
+            reply_text=reply_text,
+            diagnostic=diagnostic,
+            gate_checked=gate_checked,
+            gate_engine=gate_engine,
+            laya_service=laya_service,
+            llm_caller=llm_caller,
+        )
         return accepted[0] if accepted else None
 
-    async def _select(self, context, intent, validate, check, *, review_reply=False):
+    async def _select(
+        self,
+        context,
+        intent,
+        validate,
+        check,
+        *,
+        review_reply=False,
+        gate_checked=False,
+        user_text="",
+        reply_text="",
+        laya_decision=None,
+        gate_engine=None,
+        explicit_request=False,
+        diagnostic=False,
+        laya_service=None,
+        llm_caller=None,
+    ):
         check(context)
+        if not gate_checked:
+            app = getattr(self.service, "app", None)
+            runtime = getattr(app, "runtime", None)
+            engine = resolve_gate_engine(runtime, context, override=gate_engine)
+            gate = await evaluate_sticker_gate(
+                user_text=user_text,
+                reply_text=reply_text,
+                intent_text=intent,
+                laya_decision=laya_decision,
+                engine=engine,
+                application=app,
+                context=context,
+                laya_service=laya_service,
+                llm_caller=llm_caller,
+                explicit_request=explicit_request,
+                diagnostic=diagnostic,
+            )
+            if not gate.allow:
+                logger.info(
+                    "[CompanionV2][media] stage=gate media=reaction state=suppressed reason=%s tier=%s engine=%s",
+                    gate.reason, gate.tier, gate.engine,
+                )
+                return [], {"items": [], "gate": gate.to_dict()}
         owner = self.service.ensure_reaction_catalog(context)
         settings, configuration_revision = self.service.reaction_settings(context)
         # Vector upkeep is scheduled from the retrieval path (V1 did the same at

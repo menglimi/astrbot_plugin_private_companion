@@ -22,7 +22,8 @@ const DEFAULTS = {
   rule_regex: '.*?[。？！~…\\n]+|.+$',
   threshold: 500, min_segment_chars: 5, max_segments: 5, prompt: '', streaming: false, streaming_mode: 'buffered',
   part_gap_mode: 'fixed', part_gap_ms: 0, part_gap_min_ms: 1500, part_gap_max_ms: 3500,
-  part_gap_log_base: 1.8, t2i_segmentation_mode: 'per_segment', image_position: 'after_text', voice_enabled: false,
+  part_gap_log_base: 1.8, t2i_segmentation_mode: 'per_segment', multimodal_gate_engine: 'auto_jev',
+  image_position: 'after_text', voice_enabled: false,
   group_wakeup_enabled: true, group_wakeup_direct_words: '[]',
   group_wakeup_context_words: '[]', group_wakeup_interest_keywords: '[]',
   group_wakeup_question_enabled: false, group_wakeup_bot_name: '',
@@ -133,7 +134,7 @@ const FIELDS = Object.fromEntries(Object.entries(DEFAULTS).map(([name, value]) =
     'private_closing_guard_prompt_enabled', 'recall_silence_enabled',
     'private_debounce_enabled', 'private_debounce_semantic_enabled',
     'private_debounce_semantic_mode', 'private_debounce_min_ms', 'private_debounce_max_ms',
-    'private_debounce_total_ms',
+    'private_debounce_total_ms', 'multimodal_gate_engine',
     ...Object.keys(DEFAULTS).filter(name => name.startsWith('group_wakeup_') && !GROUP_SCOPE_FIELDS.has(name)),
   ]);
   const entry = {kind, default: value, apply_mode: 'immediate',
@@ -1677,5 +1678,36 @@ test('passive cadence engine renders in expression style section with 3 modes, r
   assert.equal(engineEntry.label, '日常对话防单调节奏引擎');
   assert.ok(engineEntry.aliases.includes('自动优先 Laya JEV'));
   assert.ok(enabledEntry.aliases.includes('防单调'));
+});
+
+test('multimodal_gate_engine exposes 3 choices in voice section, saves cleanly, and is indexed by search', async () => {
+  const h = harness();
+  h.page.mount(h.root, {view: 'expression', expressionModule: 'expression-voice'});
+  await drains();
+  h.requests[0].resolve(status({multimodal_gate_engine: 'auto_jev'}));
+  await drains();
+  const field = live(h).state.container.fields.multimodal_gate_engine;
+  assert.ok(field, 'multimodal_gate_engine field must be mounted in expression-voice');
+  assert.equal(field.label, '语音/表情包/配图智能触发门控');
+  assert.deepEqual(plain(field.choices), {
+    auto_jev: '自动优先 Laya JEV',
+    llm: '轻量 LLM 辅助',
+    rules_only: '仅本地规则',
+  });
+  live(h).state.draft.multimodal_gate_engine = 'llm';
+  const saving = live(h).save(false);
+  await drains();
+  assert.deepEqual(plain(h.requests[1].body.changes), {multimodal_gate_engine: 'llm'});
+  h.requests[1].resolve({
+    result: {operation_id: 'multimodal-gate-save', replayed: false},
+    status: status({multimodal_gate_engine: 'llm'}, 'e'.repeat(64)),
+  });
+  await saving;
+  await drains();
+  const searchEntry = h.page.searchEntries().find(item => item.field === 'multimodal_gate_engine');
+  assert.ok(searchEntry, 'multimodal_gate_engine must appear in CompanionReplyPage.searchEntries()');
+  assert.equal(searchEntry.label, '语音/表情包/配图智能触发门控');
+  assert.equal(searchEntry.section, 'voice');
+  assert.ok(searchEntry.aliases.includes('多模态门控'));
   h.page.unmount();
 });

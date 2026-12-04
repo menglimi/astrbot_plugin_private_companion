@@ -426,7 +426,9 @@ window.CompanionConfigEditors = (() => {
         "edit_fixed_prompt","edit_negative_prompt","scene_presets_json"],
       sections:[{id:"triggers",title:"对话生图",fields:["trigger_mode","allow_user_requests",
         "group_enabled","request_permission","max_calls_per_turn"]},
-        {id:"proactive",title:"主动生图",fields:["proactive_enabled","proactive_probability","proactive_max_daily"]},
+        {id:"proactive",title:"主动生图",
+          help:"主动生图共享「表达 → 语音朗读 → 语音/表情包/配图智能触发门控」：缺乏视觉画面感的抽象想法会在扣减每日额度前自动跳过。",
+          fields:["proactive_enabled","proactive_probability","proactive_max_daily"]},
         {id:"enrichment",title:"独立画面补全",fields:["enrichment_enabled","enrichment_provider_id","enrichment_timeout_seconds","enrichment_max_tokens"]},
         {id:"style",title:"风格与策略",fields:["prompt_format","style","style_prompt","negative_mode","negative_prompt"]},
         {id:"prompts",title:"各类画面提示词",fields:["apply_fixed_prompt_only_for_character",
@@ -436,7 +438,7 @@ window.CompanionConfigEditors = (() => {
     },
     reaction: {
       title: "表情检索",
-      note: "表情回复会先从素材库按文字与向量检索候选，再按下面设置决定复核与发送；这里只改检索口径，不动素材本身。",
+      note: "表情回复会先经「表达 → 语音朗读 → 语音/表情包/配图智能触发门控」过滤代码、报错与严肃语境，再从素材库按文字与向量检索候选并按下面设置决定复核与发送；这里只改检索口径，不动素材本身。",
       scopeNote: "插件安装全局",
       labels: {
         low_latency_enabled: "低延迟模式",
