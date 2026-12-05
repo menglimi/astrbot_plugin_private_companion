@@ -136,8 +136,10 @@ class QzoneLifePublisher:
         if service is None:
             return {"reason": "qzone_unavailable"}
         at = now or controller.now()
-        contexts = self._target_contexts(session, at)
-        candidates = self._select_contexts_by_owner(service, contexts)
+        # Context resolution reads role bindings/metadata; keep it off the event
+        # loop so a busy storage pool cannot stall every other task.
+        contexts = await asyncio.to_thread(self._target_contexts, session, at)
+        candidates = await asyncio.to_thread(self._select_contexts_by_owner, service, contexts)
         if not candidates:
             return {"reason": "qzone_unavailable"}
         results = []
@@ -155,16 +157,18 @@ class QzoneLifePublisher:
         # before drafting so revocations or persona switches that occur while a
         # previous role awaits model drafting never send stale materials to LLM.
         owner = owner_key(context)
-        live_for_owner = [item for item in self._target_contexts(session, at) if owner_key(item) == owner]
+        live_contexts = await asyncio.to_thread(self._target_contexts, session, at)
+        live_for_owner = [item for item in live_contexts if owner_key(item) == owner]
         if not live_for_owner:
             return {"reason": "qzone_unavailable"}
-        context, authorization_reason = self._select_contexts_by_owner(service, live_for_owner)[0]
+        selected = await asyncio.to_thread(self._select_contexts_by_owner, service, live_for_owner)
+        context, authorization_reason = selected[0]
         try:
-            settings = application.qzone_settings.read(context, at)
+            settings = await asyncio.to_thread(application.qzone_settings.read, context, at)
         except Exception:  # noqa: BLE001 - an unreadable Zone config is a no-op, not a crash
             return {"reason": "qzone_settings_unavailable"}
         role_timezone = await asyncio.to_thread(self._role_timezone, session, application, service, context)
-        state = service.state(context)
+        state = await asyncio.to_thread(service.state, context)
         decision = life_publish.decide(settings, state, now=at, timezone_name=role_timezone)
         if not decision.due:
             return {"reason": decision.reason}
@@ -209,7 +213,7 @@ class QzoneLifePublisher:
         attempt_actions = {**state.last_action_at, life_publish.ATTEMPT_KEY: stamp(at)}
         attempt_actions.pop(life_publish.RETRY_KEY, None)
         attempt = replace(state, last_action_at=attempt_actions)
-        service.store.write(owner, attempt, at=at)
+        await asyncio.to_thread(service.store.write, owner, attempt, at=at)
         profile = await asyncio.to_thread(self._profile, session, context)
         try:
             plan = await self._draft_plan(
@@ -221,10 +225,10 @@ class QzoneLifePublisher:
             )
         except Exception as error:  # noqa: BLE001 - no draft means no public post
             logger.warning("[CompanionV2] 生活说说草稿生成失败 error_type=%s", type(error).__name__)
-            self._schedule_retry(service, context, attempt, at, settings)
+            await asyncio.to_thread(self._schedule_retry, service, context, attempt, at, settings)
             return {"reason": "draft_failed"}
         if not plan or (not plan.text and plan.image_source == "none"):
-            self._schedule_retry(service, context, attempt, at, settings)
+            await asyncio.to_thread(self._schedule_retry, service, context, attempt, at, settings)
             return {"reason": "draft_unavailable"}
         # Re-verify the exact drafted context is still active and authorized
         # right before post-draft screening, image resolution, or publishing so
@@ -232,9 +236,11 @@ class QzoneLifePublisher:
         # calls or act with stale consent.
         if self._closed or getattr(application, "state", "") != "running":
             return {"reason": "host_not_running"}
-        if not self._is_context_active(context, self._target_contexts(session, at)):
+        live_contexts = await asyncio.to_thread(self._target_contexts, session, at)
+        if not self._is_context_active(context, live_contexts):
             return {"reason": "qzone_unavailable"}
-        authorization_reason = self._publish_authorization_reason(service, context)
+        authorization_reason = await asyncio.to_thread(
+            self._publish_authorization_reason, service, context)
         if authorization_reason:
             return {"reason": authorization_reason}
         # Tier-2 optional post-draft natural_moment vs ai_diary_essay screen
@@ -259,15 +265,18 @@ class QzoneLifePublisher:
             if draft_screen.tier != "rules":
                 if self._closed or getattr(application, "state", "") != "running":
                     return {"reason": "host_not_running"}
-                if not self._is_context_active(context, self._target_contexts(session, at)):
+                live_contexts = await asyncio.to_thread(self._target_contexts, session, at)
+                if not self._is_context_active(context, live_contexts):
                     return {"reason": "qzone_unavailable"}
-                authorization_reason = self._publish_authorization_reason(service, context)
+                authorization_reason = await asyncio.to_thread(
+                    self._publish_authorization_reason, service, context)
                 if authorization_reason:
                     return {"reason": authorization_reason}
         image_at = self.controller.now()
         tz_now = await asyncio.to_thread(self._role_timezone, session, application, service, context)
         try:
-            current_settings = application.qzone_settings.read(context, image_at)
+            current_settings = await asyncio.to_thread(
+                application.qzone_settings.read, context, image_at)
             pause = await asyncio.to_thread(
                 service.automatic_life_pause_reason, context, current_settings, image_at, timezone_name=tz_now)
         except (TaskError, ValueError):
@@ -284,13 +293,15 @@ class QzoneLifePublisher:
         if not publish_text and not images:
             publish_text = plan.fallback_text
             if not publish_text:
-                self._schedule_retry(service, context, attempt, at, settings)
+                await asyncio.to_thread(self._schedule_retry, service, context, attempt, at, settings)
                 return {"reason": "draft_unavailable"}
         if self._closed or getattr(application, "state", "") != "running":
             return {"reason": "host_not_running"}
-        if not self._is_context_active(context, self._target_contexts(session, at)):
+        live_contexts = await asyncio.to_thread(self._target_contexts, session, at)
+        if not self._is_context_active(context, live_contexts):
             return {"reason": "qzone_unavailable"}
-        authorization_reason = self._publish_authorization_reason(service, context)
+        authorization_reason = await asyncio.to_thread(
+            self._publish_authorization_reason, service, context)
         if authorization_reason:
             return {"reason": authorization_reason}
         try:
@@ -308,7 +319,8 @@ class QzoneLifePublisher:
             else:
                 logger.warning("[CompanionV2] 生活说说发布未完成 code=%s error_type=%s",
                                code, type(error).__name__)
-            self._schedule_retry(
+            await asyncio.to_thread(
+                self._schedule_retry,
                 service, context, attempt, at, settings,
                 unknown=code in _UNKNOWN_DELIVERY_CODES,
                 defer_interval=code not in _SHORT_RETRY_PUBLISH_CODES,
@@ -318,8 +330,9 @@ class QzoneLifePublisher:
             return {"reason": result["reason"]}
         if material_fp:
             try:
-                latest_state = service.state(context)
-                service.store.write(
+                latest_state = await asyncio.to_thread(service.state, context)
+                await asyncio.to_thread(
+                    service.store.write,
                     owner, note_material_fingerprint(latest_state, material_fp), at=at,
                 )
             except Exception:  # noqa: BLE001 - post already succeeded; never fail delivery receipt

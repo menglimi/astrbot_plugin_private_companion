@@ -626,7 +626,9 @@ class AstrBotStagingController:
                 if not self._same_binding(probe.configuration, pinned):
                     self._check_contract(probe.configuration, pinned)
                 async with self._control_lock:
-                    self._ensure_assembly(probe.configuration)
+                    # Opening the store includes WAL recovery and schema
+                    # migrations; never run it on the event loop.
+                    await asyncio.to_thread(self._ensure_assembly, probe.configuration)
                     await self._load_session()
                 self.last_failure = None
                 return Outcome.success(
@@ -663,7 +665,7 @@ class AstrBotStagingController:
                 if pinned is None:
                     self._write_intent(configuration)
                     pinned = configuration
-                self._ensure_assembly(configuration)
+                await asyncio.to_thread(self._ensure_assembly, configuration)
                 bootstrap = self.bootstrap
             assert bootstrap is not None
             initialized = await bootstrap.initialize()
@@ -718,7 +720,7 @@ class AstrBotStagingController:
                 async with self._control_lock:
                     if self._terminated:
                         raise HostControlError("staging_host_terminated", "the staging host is stopping or has terminated")
-                    self._ensure_assembly(probe.configuration)
+                    await asyncio.to_thread(self._ensure_assembly, probe.configuration)
                     session = self.session
                 local_review = bool(review_only)
                 if session is not None and session.review_only != local_review:
@@ -846,7 +848,7 @@ class AstrBotStagingController:
         async with self._control_lock:
             if self._terminated:
                 raise HostControlError("staging_host_terminated", "the staging host is stopping or has terminated")
-            self._ensure_assembly(pinned)
+            await asyncio.to_thread(self._ensure_assembly, pinned)
             if self.session is None or self.session.application.state == "stopped":
                 await self._load_session()
             if self.session.application.state != "new" or self._accepting:
@@ -1283,7 +1285,8 @@ class AstrBotStagingController:
                     if not stopped:
                         # Release SQLite even after an incomplete drain so a later staged restore can replace it.
                         logger.warning("[CompanionV2] staging 停机未达 stopped，仍关闭存储 runtime 释放文件句柄")
-                    self.runtime.close()
+                    # Draining readers can take seconds; keep the event loop responsive.
+                    await asyncio.to_thread(self.runtime.close)
                     self.runtime = None
         finally:
             from .exchange_rate import close_exchange_rate_services

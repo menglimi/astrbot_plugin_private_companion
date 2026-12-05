@@ -10,6 +10,7 @@
     dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开本页面。",
     staging_not_initialized: "角色数据尚未就绪，请在「账号与会话」保存角色映射；已保存可重新读取状态。",
     staging_host_terminated: "插件已经停止，请重新打开管理页面。",
+    storage_busy: "本地存储正在处理其他任务，请稍后重试。",
     core_access_required: "当前账号没有本体管理权限。", binding_revoked: "当前管理身份已被撤销。",
     relationship_view_stale: "管理范围或权限已经变化，请刷新记录后再操作。",
     relationship_target_changed: "角色或关系对象已经变化，请重新加载当前管理范围。",

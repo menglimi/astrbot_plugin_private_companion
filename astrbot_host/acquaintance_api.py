@@ -7,7 +7,7 @@ import asyncio
 import logging
 from copy import deepcopy
 from datetime import datetime, timezone
-from time import perf_counter
+from time import monotonic, perf_counter
 
 from astrbot.api.web import request
 
@@ -57,7 +57,25 @@ STRANGER_BLOCK_PATH = PREFIX + "/stranger-block"
 STRANGER_UNBLOCK_PATH = PREFIX + "/stranger-unblock"
 MAX_AUTHORIZATION_BODY = 8192
 MAX_STRANGER_ROWS = 100
+# Native group discovery walks AstrBot's platform directories and can exceed
+# the page timeout on a large database. Serve the last discovery immediately,
+# refresh it in the background, and never block longer than this budget.
+NATIVE_GROUPS_CACHE_SECONDS = 60.0
+NATIVE_GROUPS_BUDGET_SECONDS = 3.0
+# OneBot name lookups are optional presentation. Cap the whole enrichment so
+# a directory with many strangers cannot hold the request open.
+NAME_ENRICH_BUDGET_SECONDS = 3.0
 logger = logging.getLogger(__name__)
+
+
+def _log_native_groups_refresh(task):
+    """Consume a background refresh exception so asyncio never warns about it."""
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.debug("[CompanionV2] 相识目录原生群聊后台刷新失败 error_type=%s",
+                     type(error).__name__)
 
 
 def _group_route_key(group):
@@ -413,6 +431,61 @@ def _group_target_access(controller, settings):
 class AcquaintanceWebAPI:
     def __init__(self, controller):
         self.controller = controller
+        self._native_groups_cache = None
+        self._native_groups_task = None
+        self._native_groups_budget_paid = False
+
+    async def _native_group_sessions(self, topology):
+        """Native group rows with a short budget and stale-while-revalidate.
+
+        ``inventory`` may wait on AstrBot's own conversation database for the
+        native lookup budget (20 s per stage). The acquaintance page must not
+        inherit that latency, so a refresh runs in the background while the
+        page reads a cached or locally observed directory.
+        """
+        cached = self._native_groups_cache
+        task = self._native_groups_task
+        if task is None or task.done():
+            if cached is not None and cached[0] > monotonic():
+                return cached[1]
+            task = asyncio.create_task(
+                topology.inventory(scope_kind="group"),
+                name="companion-v2-acquaintance-native-groups",
+            )
+            self._native_groups_task = task
+            self._native_groups_budget_paid = False
+            task.add_done_callback(_log_native_groups_refresh)
+        if not task.done() and not self._native_groups_budget_paid:
+            # Only the first request of one refresh cycle pays the budget; later
+            # polls read the cached or local directory immediately.
+            self._native_groups_budget_paid = True
+            await asyncio.wait({task}, timeout=NATIVE_GROUPS_BUDGET_SECONDS)
+        if task.done() and not task.cancelled():
+            error = task.exception()
+            if error is None:
+                rows = task.result()
+                self._native_groups_cache = (monotonic() + NATIVE_GROUPS_CACHE_SECONDS, rows)
+                return rows
+            # A real failure keeps the explicit receipt the page already
+            # translates; only a still-running slow scan falls back silently.
+            detail = " ".join(str(error).split())
+            reason = "AstrBot 原生群聊目录读取失败"
+            reason += (f"（{type(error).__name__}: {detail[:512]}）" if detail
+                       else f"（{type(error).__name__}）")
+            raise TaskError("acquaintance_native_directory_unavailable", reason) from error
+        if cached is not None:
+            return cached[1]
+        # First paint while the native scan is still running: show the locally
+        # observed groups instead of waiting for AstrBot's large database.
+        local = getattr(topology, "local_report", None)
+        if callable(local):
+            try:
+                report = await asyncio.to_thread(local, scope_kind="group")
+                return report.get("targets", ()) if isinstance(report, dict) else ()
+            except Exception as error:  # noqa: BLE001 - local fallback is best effort
+                logger.warning("[CompanionV2] 相识目录本地群聊快照读取失败 error_type=%s",
+                               type(error).__name__)
+        return ()
 
     def routes(self):
         from .account_link_api import AccountLinkWebAPI
@@ -634,15 +707,7 @@ class AcquaintanceWebAPI:
             stored_names = (await asyncio.to_thread(topology.stored_group_names)
                             if topology is not None and stored_only else {})
             if topology is not None and not stored_only:
-                try:
-                    _include_native_groups(groups, await topology.inventory(scope_kind="group"))
-                except Exception as error:
-                    logger.exception("AstrBot native group directory read failed")
-                    detail = " ".join(str(error).split())
-                    reason = "AstrBot 原生群聊目录读取失败"
-                    reason += (f"（{type(error).__name__}: {detail[:512]}）" if detail
-                               else f"（{type(error).__name__}）")
-                    raise TaskError("acquaintance_native_directory_unavailable", reason) from error
+                _include_native_groups(groups, await self._native_group_sessions(topology))
             if not default_op:
                 await self._operator()
             async with controller._control_lock:
@@ -693,8 +758,16 @@ class AcquaintanceWebAPI:
             names = display_names(controller)
             name_options = {"cached_only": True} if stored_only else {}
             group_access["accounts"] = names.with_platform_family(group_access["accounts"], "platform_id", **name_options)
-            persons, groups = await asyncio.gather(names.persons(result["persons"], **name_options),
-                                                  names.targets(groups, **name_options))
+            try:
+                persons, groups = await asyncio.wait_for(
+                    asyncio.gather(names.persons(result["persons"], **name_options),
+                                   names.targets(groups, **name_options)),
+                    timeout=NAME_ENRICH_BUDGET_SECONDS)
+            except TimeoutError:
+                # Names are presentation only; never let one slow OneBot lookup
+                # turn the whole directory into a page timeout.
+                logger.warning("[CompanionV2] 相识目录名称补全超时，先返回基础目录")
+                persons, groups = result["persons"], groups
             await self._resolve_operator(username)
             async with controller._control_lock:
                 if controller._terminated:

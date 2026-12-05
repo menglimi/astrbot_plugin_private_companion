@@ -55,6 +55,9 @@ MODEL_PROBE_TIMEOUT_SECONDS = 15.0
 TARGETS_CACHE_SECONDS = 60.0
 TARGETS_REQUEST_BUDGET_SECONDS = 4.0
 TARGETS_PARTIAL_CACHE_SECONDS = 5.0
+# The legacy upgrade plan walks the AstrBot data tree. Cache it so the setup
+# page never repeats that filesystem scan on every read.
+UPGRADE_PLAN_CACHE_SECONDS = 60.0
 VISION_SETUP_TASKS = (
     "conversation.image_narration",
     "conversation.context_image_caption",
@@ -388,6 +391,8 @@ class SetupWebAPI:
         self._targets_partial_at = 0.0
         self._targets_refresh = None
         self._targets_budget_paid = False
+        self._upgrade_plan_cache = None
+        self._upgrade_plan_lock = asyncio.Lock()
 
     def cancel_background_tasks(self) -> None:
         for task in (self._test_task, self._targets_refresh):
@@ -624,17 +629,7 @@ class SetupWebAPI:
             username = self._admin()
             await self._test_progress(username)
             document = await asyncio.to_thread(self._status_document, username=username)
-            from .upgrade_setup import UpgradeSetup
-            try:
-                document["upgrade"], _ = await UpgradeSetup(self.controller).plan()
-            except (TaskError, ValueError, OSError, UnicodeError) as error:
-                # 升级计划读不出来不该把整页设置进度一起弄没：页面还能显示绑定、
-                # 模型和步骤，只把这一块标成不可用，并把原因留在日志里。
-                logger.warning("[CompanionV2] 升级计划读取失败 error_type=%s code=%s",
-                               type(error).__name__, getattr(error, "code", ""))
-                document["upgrade"] = {"present": False, "configured": False, "can_prepare": False,
-                                       "unavailable": True,
-                                       "reason": getattr(error, "code", None) or type(error).__name__}
+            document["upgrade"] = await self._upgrade_plan()
             names = display_names(self.controller)
             if document["binding"].get("participant_id"):
                 document["binding"] = (await names.targets([document["binding"]]))[0]
@@ -706,7 +701,10 @@ class SetupWebAPI:
             if body["confirmed"] is not True or type(body["plan_token"]) is not str:
                 raise ValueError("review confirmation is required")
             from .upgrade_setup import UpgradeSetup
-            return self._response(Outcome.success(await UpgradeSetup(self.controller).prepare(body["plan_token"])))
+            result = await UpgradeSetup(self.controller).prepare(body["plan_token"])
+            # The reviewed mapping changed the destination configuration.
+            self._upgrade_plan_cache = None
+            return self._response(Outcome.success(result))
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
         except (ValueError, OSError, UnicodeError):
@@ -890,6 +888,29 @@ class SetupWebAPI:
         targets = await names.targets(targets, cached_only=cached_only)
         return {"accounts": accounts, "personas": choices, "targets": targets,
                 "directory": {"complete": directory["complete"], "issues": directory["issues"]}}
+
+    async def _upgrade_plan(self):
+        """Cached, single-flight legacy upgrade plan for the setup page."""
+        from .upgrade_setup import UpgradeSetup
+        cached = self._upgrade_plan_cache
+        if cached is not None and cached[0] > _time.monotonic():
+            return deepcopy(cached[1])
+        async with self._upgrade_plan_lock:
+            cached = self._upgrade_plan_cache
+            if cached is not None and cached[0] > _time.monotonic():
+                return deepcopy(cached[1])
+            try:
+                document, _candidate = await UpgradeSetup(self.controller).plan()
+            except (TaskError, ValueError, OSError, UnicodeError) as error:
+                # 升级计划读不出来不该把整页设置进度一起弄没：页面还能显示绑定、
+                # 模型和步骤，只把这一块标成不可用，并把原因留在日志里。
+                logger.warning("[CompanionV2] 升级计划读取失败 error_type=%s code=%s",
+                               type(error).__name__, getattr(error, "code", ""))
+                document = {"present": False, "configured": False, "can_prepare": False,
+                            "unavailable": True,
+                            "reason": getattr(error, "code", None) or type(error).__name__}
+            self._upgrade_plan_cache = (_time.monotonic() + UPGRADE_PLAN_CACHE_SECONDS, document)
+            return deepcopy(document)
 
     async def confirm_binding(self):
         try:

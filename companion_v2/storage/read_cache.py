@@ -67,7 +67,7 @@ class RevisionReadCache:
             return None
         if runtime._write_owner_thread_id == get_ident():
             return None
-        snapshot = getattr(runtime._read_snapshot_diagnostics, "current", None)
+        snapshot = runtime.current_read_snapshot()
         if not runtime._lock.acquire(blocking=False):
             return None
         try:
