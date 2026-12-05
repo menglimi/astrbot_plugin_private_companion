@@ -19,7 +19,14 @@ from companion_v2.conversation.stream_segments import TextSegmentStream
 from companion_v2.conversation.text_processing import InternalExpressionProtocolFilter
 from companion_v2.conversation.voice_reply import AuthoredSpeech, VoiceReplyPolicy, strip_voice_markup
 from companion_v2.sources.privacy import redact_text
-from .core_reply import CORE_REPLY_CONTEXT_EXTRA, _is_core_reply_result, is_core_reply_stream, sent_core_text
+from .core_reply import (
+    CORE_REPLY_CONTEXT_EXTRA,
+    _is_core_reply_result,
+    is_core_delivery_guard_active,
+    is_core_reply_stream,
+    managed_core_delivery,
+    sent_core_text,
+)
 from .core_reply_presentation import (
     core_reply_presentation, has_reply_body, mark_presented, note_removed_text, present_text_parts,
     strip_internal_expression_message, strip_plaintext_tool_calls,
@@ -393,8 +400,9 @@ def prepare_core_reply_segmentation(event):
              "send": event.send, "stopped": False, "sent": 0}
 
     async def send_parts(message, *args, **kwargs):
-        if not core.get("delivery_guard_active") or getattr(message, "type", None) in {
-                "tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
+        if (not is_core_delivery_guard_active(event, core)
+                or getattr(message, "type", None) in {
+                    "tool_call", "tool_result", "agent_stats", "reasoning", "break"}):
             return await state["send"](message, *args, **kwargs)
         if state["stopped"] or core.get("silent_suppressed"):
             state["stopped"] = True
@@ -560,7 +568,8 @@ async def _send_part(event, state, part, args=(), kwargs=None):
             return None
         attempts = core["send_attempts"]
         sent_before = state["sent"]
-        result = await state["send"](part, *args, **(kwargs or {}))
+        with managed_core_delivery(event):
+            result = await state["send"](part, *args, **(kwargs or {}))
     except BaseException:
         # RespondStage catches send failures per component. A later component
         # must not continue after authorization denial or an unknown send.
@@ -713,150 +722,167 @@ async def send_managed_core_stream(event, generator):
              if isinstance(core, dict) else None)
     prepared = core.get("prepared") if isinstance(core, dict) else {}
     prepared = prepared if isinstance(prepared, Mapping) else {}
-    # Core streaming can bypass decorators; arm the outer splitter now so its
-    # inner tracking/authorization wrappers observe each actual native send.
-    activate_core_reply_segmentation(event)
-
-    if core_stream_requires_buffering(event) or state is None:
-        buffered = None
-        async for chunk in generator:
-            if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
-                continue
-            if isinstance(chunk, str):
-                chunk = MessageChain(chain=[Plain(chunk)])
-            if not isinstance(chunk, MessageChain):
-                continue
+    previous_guard = core.get("delivery_guard_active") if isinstance(core, dict) else False
+    if isinstance(core, dict):
+        # Keep delivery_guard_active False while pulling the lazy generator so
+        # tool calls running inside the agent loop route through external_tool_send.
+        core["delivery_guard_active"] = False
+    try:
+        if core_stream_requires_buffering(event) or state is None:
+            buffered = None
+            async for chunk in generator:
+                if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
+                    continue
+                if isinstance(chunk, str):
+                    chunk = MessageChain(chain=[Plain(chunk)])
+                if not isinstance(chunk, MessageChain):
+                    continue
+                if buffered is None:
+                    derive = getattr(chunk, "derive", None)
+                    buffered = derive(list(chunk.chain)) if callable(derive) else MessageChain(chain=list(chunk.chain))
+                else:
+                    buffered.chain.extend(chunk.chain)
+            if buffered is None or not buffered.chain:
+                return None
+            squash = getattr(buffered, "squash_plain", None)
+            if callable(squash):
+                squash()
+            capture_core_reaction_intent(event, buffered)
+            buffered = strip_internal_expression_message(buffered)
             if buffered is None:
-                derive = getattr(chunk, "derive", None)
-                buffered = derive(list(chunk.chain)) if callable(derive) else MessageChain(chain=list(chunk.chain))
-            else:
-                buffered.chain.extend(chunk.chain)
-        if buffered is None or not buffered.chain:
-            return None
-        squash = getattr(buffered, "squash_plain", None)
-        if callable(squash):
-            squash()
-        capture_core_reaction_intent(event, buffered)
-        buffered = strip_internal_expression_message(buffered)
-        if buffered is None:
-            return None
-        buffered = capture_core_voice_message(event, buffered)
+                return None
+            buffered = capture_core_voice_message(event, buffered)
+            voice_policy = prepared.get("voice_reply_policy")
+            if not isinstance(voice_policy, VoiceReplyPolicy):
+                buffered = _strip_stray_voice_markup_chain(buffered)
+            if buffered is None or not has_reply_body(getattr(buffered, "chain", ())):
+                return None
+            # Core streaming can bypass decorators; arm segmentation and the
+            # delivery guard strictly around sending the buffered final reply.
+            activate_core_reply_segmentation(event)
+            if isinstance(core, dict):
+                core["_buffered_stream_delivering"] = True
+                core["delivery_guard_active"] = True
+            try:
+                with managed_core_delivery(event):
+                    return await event.send(buffered)
+            finally:
+                if isinstance(core, dict):
+                    core.pop("_buffered_stream_delivering", None)
+                    core["delivery_guard_active"] = False
+
+        state["sent"] = 0
+        policy = state["policy"]
         voice_policy = prepared.get("voice_reply_policy")
-        if not isinstance(voice_policy, VoiceReplyPolicy):
-            buffered = _strip_stray_voice_markup_chain(buffered)
-        if buffered is None or not has_reply_body(getattr(buffered, "chain", ())):
-            return None
-        core["_buffered_stream_delivering"] = True
-        try:
-            return await event.send(buffered)
-        finally:
-            core.pop("_buffered_stream_delivering", None)
+        has_active_voice = isinstance(voice_policy, VoiceReplyPolicy)
+        text_stream = TextSegmentStream(policy)
+        text_sequence = 0
+        sent_any_text = False
 
-    policy = state["policy"]
-    voice_policy = prepared.get("voice_reply_policy")
-    has_active_voice = isinstance(voice_policy, VoiceReplyPolicy)
-    text_stream = TextSegmentStream(policy)
-    text_sequence = 0
-    sent_any_text = False
+        def _on_control_block(canonical, _attrs, _body, raw):
+            if canonical == "pc_reaction_expression":
+                capture_core_reaction_intent(event, raw)
 
-    def _on_control_block(canonical, _attrs, _body, raw):
-        if canonical == "pc_reaction_expression":
-            capture_core_reaction_intent(event, raw)
+        protocol = InternalExpressionProtocolFilter(on_block=_on_control_block)
 
-    protocol = InternalExpressionProtocolFilter(on_block=_on_control_block)
+        def _sync_incremental_voice():
+            if not has_active_voice:
+                return
+            spans = protocol.voice_spans()
+            if not spans:
+                return
+            authored_spans = tuple(
+                (offset, AuthoredSpeech(spoken, lang=lang) if lang else spoken)
+                for offset, spoken, lang, _singing in spans
+            )
+            existing = core.get("_voice_authored")
+            if isinstance(existing, dict) and existing.get("_incremental_stream"):
+                existing["visible"] = protocol.visible_text
+                existing["spans"] = authored_spans
+                existing["singing"] = protocol.voice_singing
+            else:
+                core["_voice_authored"] = {
+                    "_incremental_stream": True,
+                    "visible": protocol.visible_text,
+                    "spans": authored_spans,
+                    "cursor": 0,
+                    "used": set(),
+                    "singing": protocol.voice_singing,
+                }
 
-    def _sync_incremental_voice():
-        if not has_active_voice:
-            return
-        spans = protocol.voice_spans()
-        if not spans:
-            return
-        authored_spans = tuple(
-            (offset, AuthoredSpeech(spoken, lang=lang) if lang else spoken)
-            for offset, spoken, lang, _singing in spans
-        )
-        existing = core.get("_voice_authored")
-        if isinstance(existing, dict) and existing.get("_incremental_stream"):
-            existing["visible"] = protocol.visible_text
-            existing["spans"] = authored_spans
-            existing["singing"] = protocol.voice_singing
-        else:
-            core["_voice_authored"] = {
-                "_incremental_stream": True,
-                "visible": protocol.visible_text,
-                "spans": authored_spans,
-                "cursor": 0,
-                "used": set(),
-                "singing": protocol.voice_singing,
-            }
+        async def publish(parts, *, final=False):
+            nonlocal text_sequence, sent_any_text
+            if not parts:
+                return
+            _sync_incremental_voice()
+            total_parts = len(parts)
+            with managed_core_delivery(event):
+                for idx, body in enumerate(parts):
+                    if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core):
+                        state["stopped"] = True
+                        break
+                    chain = MessageChain(chain=[Plain(body)])
+                    setattr(chain, MARKED, True)
+                    is_last_bubble = final and idx == total_parts - 1
+                    core["voice_segment_index"] = text_sequence
+                    core["voice_segment_count"] = (text_sequence + 1) if is_last_bubble else (text_sequence + 2)
+                    core["outbound_first_text_segment"] = 0
+                    sent_before = state["sent"]
+                    try:
+                        await _send_part(event, state, chain)
+                    finally:
+                        core.pop("voice_segment_index", None)
+                        core.pop("voice_segment_count", None)
+                        core.pop("outbound_first_text_segment", None)
+                    if state["sent"] > sent_before:
+                        text_sequence += 1
+                        sent_any_text = True
 
-    async def publish(parts, *, final=False):
-        nonlocal text_sequence, sent_any_text
-        if not parts:
-            return
-        _sync_incremental_voice()
-        total_parts = len(parts)
-        for idx, body in enumerate(parts):
+        async for chunk in generator:
             if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core):
                 state["stopped"] = True
                 break
-            chain = MessageChain(chain=[Plain(body)])
-            setattr(chain, MARKED, True)
-            is_last_bubble = final and idx == total_parts - 1
-            core["voice_segment_index"] = text_sequence
-            core["voice_segment_count"] = (text_sequence + 1) if is_last_bubble else (text_sequence + 2)
-            core["outbound_first_text_segment"] = 0
-            sent_before = state["sent"]
-            try:
-                await _send_part(event, state, chain)
-            finally:
-                core.pop("voice_segment_index", None)
-                core.pop("voice_segment_count", None)
-                core.pop("outbound_first_text_segment", None)
-            if state["sent"] > sent_before:
-                text_sequence += 1
-                sent_any_text = True
-
-    async for chunk in generator:
-        if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core):
-            state["stopped"] = True
-            break
-        if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
-            continue
-        components = [Plain(chunk)] if isinstance(chunk, str) else getattr(chunk, "chain", ())
-        for component in components:
-            if isinstance(component, Plain):
-                visible = protocol.feed(component.text)
-                if visible:
-                    await publish(text_stream.feed(visible), final=False)
-            else:
-                trailing = protocol.finish()
-                if trailing:
-                    await publish(text_stream.feed(trailing), final=False)
-                await publish(text_stream.finish(), final=False)
-                text_stream = TextSegmentStream(policy)
-                await _send_part(event, state, MessageChain(chain=[component]))
-    if not (state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core)):
-        trailing = protocol.finish()
-        if trailing:
-            await publish(text_stream.feed(trailing), final=False)
-        final_parts = text_stream.finish()
-        if final_parts:
-            await publish(final_parts, final=True)
-        # If the last text bubble already flushed before a trailing reaction tag
-        # arrived (or fallback reply-context lookup applies), deliver the sticker now.
-        if sent_any_text:
-            reaction = core.get("_reaction_reply")
-            if (isinstance(reaction, dict) and reaction.get("enabled")
-                    and not reaction.get("attempted")):
-                if not reaction.get("intent") and reaction.get("reason") != "model_declined":
-                    capture_core_reaction_intent(event, protocol.visible_text)
-                if reaction.get("intent"):
-                    reaction["deferred_after_text"] = True
-                    deliver_deferred = core.get("_deliver_deferred_reaction")
-                    if callable(deliver_deferred):
-                        await deliver_deferred()
-    return None
+            if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
+                continue
+            components = [Plain(chunk)] if isinstance(chunk, str) else getattr(chunk, "chain", ())
+            for component in components:
+                if isinstance(component, Plain):
+                    visible = protocol.feed(component.text)
+                    if visible:
+                        await publish(text_stream.feed(visible), final=False)
+                else:
+                    trailing = protocol.finish()
+                    if trailing:
+                        await publish(text_stream.feed(trailing), final=False)
+                    await publish(text_stream.finish(), final=False)
+                    text_stream = TextSegmentStream(policy)
+                    with managed_core_delivery(event):
+                        await _send_part(event, state, MessageChain(chain=[component]))
+        if not (state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core)):
+            trailing = protocol.finish()
+            if trailing:
+                await publish(text_stream.feed(trailing), final=False)
+            final_parts = text_stream.finish()
+            if final_parts:
+                await publish(final_parts, final=True)
+            # If the last text bubble already flushed before a trailing reaction tag
+            # arrived (or fallback reply-context lookup applies), deliver the sticker now.
+            if sent_any_text:
+                reaction = core.get("_reaction_reply")
+                if (isinstance(reaction, dict) and reaction.get("enabled")
+                        and not reaction.get("attempted")):
+                    if not reaction.get("intent") and reaction.get("reason") != "model_declined":
+                        capture_core_reaction_intent(event, protocol.visible_text)
+                    if reaction.get("intent"):
+                        reaction["deferred_after_text"] = True
+                        deliver_deferred = core.get("_deliver_deferred_reaction")
+                        if callable(deliver_deferred):
+                            with managed_core_delivery(event):
+                                await deliver_deferred()
+        return None
+    finally:
+        if isinstance(core, dict):
+            core["delivery_guard_active"] = bool(previous_guard)
 
 
 async def send_group_stream(event, generator):

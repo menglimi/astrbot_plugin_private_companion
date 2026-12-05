@@ -248,3 +248,70 @@ class ReplySegmentationTests(unittest.TestCase):
         instruction = replace(self.policy, prompt="").instruction
         self.assertIn("一次完整回应放在一个气泡里", instruction)
         self.assertIn("不按每个句号逐条发送", instruction)
+
+    def test_structured_metadata_cards_stay_atomic_across_rule_modes(self):
+        from companion_v2.conversation.segmentation import DEFAULT_SPLIT_WORDS
+
+        song_card = "\n".join((
+            "……第 1 首",
+            "🎵 歌名：夜曲！",
+            "👤 歌手：周杰伦",
+            "💿 专辑：十一月的萧邦？",
+            "⏱ 时长：03:46",
+            "✨ 音质：标准音质~",
+        ))
+        ascii_card = "\n".join((
+            "Title: Nocturne!",
+            "Artist: Jay Chou",
+            "Album: November's Chopin?",
+            "Duration: 03:46",
+        ))
+        emoji_card = "\n".join((
+            "🎵 正在播放第 1 首",
+            "🎶 夜曲 - 周杰伦",
+            "💿 专辑：十一月的萧邦",
+            "⏱ 时长：03:46",
+            "✨ 音质：标准音质",
+        ))
+        policies = (
+            SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="words",
+                               split_words=json.dumps([*DEFAULT_SPLIT_WORDS, "\n"], ensure_ascii=False),
+                               min_segment_chars=1, max_segments=8),
+            SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="words",
+                               min_segment_chars=1, max_segments=8),
+            SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="regex",
+                               min_segment_chars=1, max_segments=8),
+            SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="sentences",
+                               min_segment_chars=1, max_segments=8),
+        )
+        for policy in policies:
+            for card in (song_card, ascii_card, emoji_card):
+                with self.subTest(mode=policy.rule_mode, card=card.splitlines()[0]):
+                    parts = policy.parts(card)
+                    self.assertEqual(parts, (card,))
+
+    def test_structured_card_allows_surrounding_prose_to_split_while_keeping_card_intact(self):
+        card = "\n".join((
+            "🎵 歌名：晴天！",
+            "👤 歌手：周杰伦",
+            "💿 专辑：叶惠美",
+            "✨ 音质：极高音质",
+        ))
+        source = f"给你找到这首歌啦！\n{card}"
+        policy = SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="words",
+                                    min_segment_chars=2, max_segments=6)
+        parts = policy.parts(source)
+        self.assertEqual("".join(parts), source)
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(parts[0].strip(), "给你找到这首歌啦！")
+        self.assertEqual(parts[1].strip(), card)
+
+    def test_ordinary_chat_with_emojis_urls_or_two_colons_still_splits(self):
+        policy = SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="words",
+                                    min_segment_chars=2, max_segments=6)
+        emoji_chat = "😊 今天好开心！\n🎉 考完试啦！\n🍰 去吃蛋糕吧！"
+        self.assertEqual(len(policy.parts(emoji_chat)), 3)
+        two_colons = "提示：先休息一下。\n注意：记得多喝水！"
+        self.assertEqual(len(policy.parts(two_colons)), 2)
+        url_and_time = "打开 https://example.com 看看。\n时间是 12:30 哦！\n记得 13:45 出发！"
+        self.assertEqual(len(policy.parts(url_and_time)), 3)

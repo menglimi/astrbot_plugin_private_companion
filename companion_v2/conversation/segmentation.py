@@ -148,6 +148,137 @@ _FILE_SUFFIX = re.compile(
     r"pptx?|psd|py|rar|raw|rmvb|rtf|svg|tar|tgz|tiff?|toml|ts|txt|"
     r"wav|webm|webp|wmv|wma|xlsx?|xml|xz|ya?ml|zip)(?![\w])"
 )
+_STRUCTURED_CARD_MAX_LINE_CHARS = 96
+_STRUCTURED_CARD_MAX_HEADER_CHARS = 60
+_STRUCTURED_CARD_MIN_LINES = 3
+_STRUCTURED_CARD_SENTENCE_END = frozenset("。！？!?")
+_STRUCTURED_CARD_KV_LINE = regex.compile(
+    r"^[ \t]*"
+    r"(?:[\p{Extended_Pictographic}\p{So}\p{Sk}\u200d\ufe0e\ufe0f\u20e3•·▪▸►◆◇★☆\-*+\[\]【】()（）]+[ \t]*)*"
+    r"(?P<key>[\p{L}\p{N}][\p{L}\p{N}_\-\/\. \t]{0,15}?)"
+    r"[ \t]*[\]】)）]?[ \t]*"
+    r"(?P<sep>[:：])"
+    r"(?P<value>.+)$"
+)
+_STRUCTURED_CARD_EMOJI_META_LINE = regex.compile(
+    r"^[ \t]*[\p{Extended_Pictographic}][\ufe0e\ufe0f\u200d\p{Extended_Pictographic}\p{Emoji_Modifier}]*[ \t]*\S"
+)
+
+
+def _merge_ranges(ranges):
+    merged = []
+    for start, end in sorted(ranges):
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged)
+
+
+def _is_structured_card_kv_line(body):
+    stripped = body.strip()
+    if not stripped or len(stripped) > _STRUCTURED_CARD_MAX_LINE_CHARS:
+        return False
+    match = _STRUCTURED_CARD_KV_LINE.match(stripped)
+    if match is None:
+        return False
+    raw_key = match.group("key")
+    key = raw_key.strip()
+    sep = match.group("sep")
+    raw_value = match.group("value")
+    value = raw_value.strip()
+    if not key or not value:
+        return False
+    if not regex.search(r"\p{L}", key):
+        return False
+    cjk_count = sum("\u3400" <= char <= "\u9fff" for char in key)
+    if len(key) + cjk_count > 18:
+        return False
+    if sep == ":":
+        # Reject URLs ("https://...") and inline clock/ratio numbers ("12:30").
+        if raw_value.startswith("//"):
+            return False
+        if raw_key and raw_key[-1].isdigit() and raw_value[:1].isdigit():
+            return False
+    return True
+
+
+def _is_structured_card_emoji_meta_line(body):
+    stripped = body.strip()
+    if (not stripped or len(stripped) > _STRUCTURED_CARD_MAX_HEADER_CHARS
+            or stripped[-1] in _STRUCTURED_CARD_SENTENCE_END):
+        return False
+    return _STRUCTURED_CARD_EMOJI_META_LINE.match(stripped) is not None
+
+
+def _is_structured_card_header_line(body):
+    stripped = body.strip()
+    if not stripped or len(stripped) > _STRUCTURED_CARD_MAX_HEADER_CHARS:
+        return False
+    return stripped[-1] not in _STRUCTURED_CARD_SENTENCE_END
+
+
+def _structured_card_ranges(text):
+    """Detect structured key-value / metadata cards so rules keep them atomic."""
+    if "\n" not in text and "\r" not in text:
+        return ()
+    lines = []
+    offset = 0
+    for raw_line in text.splitlines(keepends=True):
+        body = raw_line.rstrip("\r\n")
+        lines.append((offset, offset + len(body), body))
+        offset += len(raw_line)
+    if len(lines) < _STRUCTURED_CARD_MIN_LINES:
+        return ()
+
+    kinds = []
+    for _start, _body_end, body in lines:
+        if not body.strip():
+            kinds.append("blank")
+        elif _is_structured_card_kv_line(body):
+            kinds.append("kv")
+        elif _is_structured_card_emoji_meta_line(body):
+            kinds.append("emoji")
+        else:
+            kinds.append("other")
+
+    ranges = []
+    index = 0
+    total = len(lines)
+    while index < total:
+        if kinds[index] not in ("kv", "emoji"):
+            index += 1
+            continue
+        end = index
+        kv_count = 0
+        emoji_count = 0
+        while end < total and kinds[end] in ("kv", "emoji"):
+            if kinds[end] == "kv":
+                kv_count += 1
+            else:
+                emoji_count += 1
+            end += 1
+        run_len = end - index
+        is_card = (
+            run_len >= _STRUCTURED_CARD_MIN_LINES
+            and (kv_count >= _STRUCTURED_CARD_MIN_LINES
+                 or (kv_count >= 2 and run_len >= _STRUCTURED_CARD_MIN_LINES)
+                 or emoji_count >= _STRUCTURED_CARD_MIN_LINES)
+        )
+        if is_card:
+            card_start_idx = index
+            if (card_start_idx > 0
+                    and kinds[card_start_idx - 1] == "other"
+                    and _is_structured_card_header_line(lines[card_start_idx - 1][2])):
+                card_start_idx -= 1
+            card_start = lines[card_start_idx][0]
+            card_end = lines[end - 1][1]
+            if card_end > card_start:
+                ranges.append((card_start, card_end))
+        index = end
+    return tuple(ranges)
 
 
 def _width_words(words):
@@ -393,7 +524,11 @@ class SegmentationPolicy:
         return merged
 
     def rule_boundaries(self, text):
-        protected = tuple(sorted((*literal_ranges(text), *(match.span() for match in _FILE_SUFFIX.finditer(text)))))
+        protected = _merge_ranges((
+            *literal_ranges(text),
+            *_structured_card_ranges(text),
+            *(match.span() for match in _FILE_SUFFIX.finditer(text)),
+        ))
         if self.rule_mode == "words":
             words = tuple(json.loads(self.split_words))
             if self.match_width_variants:

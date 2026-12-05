@@ -325,7 +325,8 @@ class ActiveRecallAbortRegistryTests(unittest.IsolatedAsyncioTestCase):
         scope = _make_scope()
         event = _FakeEvent(message_id=-998877)
         stopped_via_registry = []
-        active_event_registry.register_agent_stop_callback(event, lambda: stopped_via_registry.append(True))
+        stop_cb = lambda: stopped_via_registry.append(True)
+        active_event_registry.register_agent_stop_callback(event, stop_cb)
         event.set_extra("cancel_agent", lambda: (_ for _ in ()).throw(RuntimeError("hook boom")))
         prepared = {"channel": "group", "event_id": "-998877", "context": NS(scope=scope)}
 
@@ -340,7 +341,10 @@ class ActiveRecallAbortRegistryTests(unittest.IsolatedAsyncioTestCase):
             if callable(signal_for):
                 self.assertTrue(signal_for(event).is_set())
         finally:
-            active_event_registry.unregister_agent_stop_callback(event)
+            try:
+                active_event_registry.unregister_agent_stop_callback(event, stop_cb)
+            except TypeError:
+                active_event_registry.unregister_agent_stop_callback(event)
             restore_core_reply_event(event)
 
     async def test_recall_does_not_abort_unrelated_scope_or_message_and_respects_silence_flag(self):

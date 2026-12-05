@@ -361,8 +361,10 @@ def observe_external_tool_send_returned(event, message, *, message_meta=None) ->
     state = _capture_state(event)
     if state is None:
         return False
+    from .core_reply import is_core_delivery_guard_active
+
     core, application, context = _resolve_application_and_context(event)
-    if core is None or core.get("delivery_guard_active"):
+    if core is None or is_core_delivery_guard_active(event, core):
         return False
     _prune_active(state, time.monotonic())
     active = state["active"]

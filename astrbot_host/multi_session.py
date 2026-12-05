@@ -1385,6 +1385,21 @@ class MultiHostSession:
             settings = None
         await prepare_private_media(event, context.scope, settings)
 
+    def _is_recall_silenced(self, context, event_id, sender_id) -> bool:
+        recalls = getattr(getattr(self.application, "messages", None), "recalls", None)
+        if recalls is None or context is None or not event_id or not sender_id:
+            return False
+        if not recalls.recalled(context.scope, str(event_id), str(sender_id)):
+            return False
+        silence = True
+        if self.application.reply_settings is not None:
+            try:
+                silence = self.application.reply_settings.capture(
+                    context, self.now())["settings"].get("recall_silence_enabled", True)
+            except Exception:
+                silence = True
+        return bool(silence)
+
     async def prepare_core_reply(self, event, target, *, group_admission=None, plan=None):
         """Prepare only V2 identity and prompt data for AstrBot's normal reply pipeline."""
         async with self._intake[target.target_id]:
@@ -1413,6 +1428,8 @@ class MultiHostSession:
                     context = self._select_core_reply_context(target, captured)
                 self.bridge.connections.assert_current(connection_lease)
                 self._validate_core_group_admission(group_admission, context, captured)
+                if self._is_recall_silenced(context, captured.event_id, captured.principal.native_account_id):
+                    raise TaskError("message_withdrawn", "the trigger message was withdrawn before admission")
                 if context.scope.kind is ScopeKind.PRIVATE:
                     await self._prepare_telegram_media(event, context)
                     self.bridge.connections.assert_current(connection_lease)
@@ -1815,6 +1832,8 @@ class MultiHostSession:
                         pre_active, _ = _decision_advice(pre_result)
                         if pre_active.get("action") in ("wait", "silent"):
                             stage_expression_signal_ids = ()
+                if self._is_recall_silenced(context, captured.event_id, captured.principal.native_account_id):
+                    raise TaskError("message_withdrawn", "the trigger message was withdrawn before admission")
                 source_future = None
                 from .dsh.provenance import is_internal
                 from .dsh.commands import is_direct_command
@@ -1973,8 +1992,28 @@ class MultiHostSession:
                 original = prepared.get("context")
                 if not isinstance(original, TaskContext) or current.key != original.key:
                     raise TaskError("core_reply_context_changed", "identity, route or role changed after admission")
-                if self.application.messages.recalls.recalled(
-                        current.scope, captured.event_id, captured.principal.native_account_id):
+                turn_event_ids = []
+                surviving_ids = prepared.get("surviving_event_ids")
+                if isinstance(surviving_ids, (list, tuple)):
+                    for item in surviving_ids:
+                        if isinstance(item, str) and item.strip() and item.strip() not in turn_event_ids:
+                            turn_event_ids.append(item.strip())
+                else:
+                    if captured.event_id:
+                        turn_event_ids.append(captured.event_id)
+                    merged_ids = prepared.get("merged_event_ids")
+                    if isinstance(merged_ids, (list, tuple)):
+                        for item in merged_ids:
+                            if isinstance(item, str) and item.strip() and item.strip() not in turn_event_ids:
+                                turn_event_ids.append(item.strip())
+                sender_id = captured.principal.native_account_id
+                recalls = self.application.messages.recalls
+                live_event_ids = [
+                    eid for eid in turn_event_ids
+                    if not recalls.recalled(current.scope, eid, sender_id)
+                ]
+                if not live_event_ids and (turn_event_ids or recalls.recalled(
+                        current.scope, captured.event_id, sender_id)):
                     silence = True
                     if self.application.reply_settings is not None:
                         try:
