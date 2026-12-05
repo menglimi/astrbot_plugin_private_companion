@@ -1688,7 +1688,8 @@ class CompanionApplication:
             if not handles and not self._workers and not self.background.pending:
                 self.state = "stopped"
                 if self.owns_runtime:
-                    self.runtime.close()
+                    # Draining readers can take seconds; never do it on the loop.
+                    await asyncio.to_thread(self.runtime.close)
                     self._storage_closed = True
                 # An externally owned runtime keeps both stores for stopped views.
             return ShutdownReport(self.state, handles, self._storage_closed)

@@ -90,12 +90,12 @@ class AdaptivePoolAndPragmaTests(unittest.TestCase):
     def test_memory_adaptive_pragmas_cover_low_mid_high_and_ultra_hosts(self):
         cases = (
             # (mem_bytes, cpu_count, tier, pool_size, writer_cache, reader_cache, mmap_size, journal_limit)
-            (1 * 1024**3, 2, "low", 2, -8192, -8192, 0, 16 * 1024 * 1024),
-            (2 * 1024**3, 2, "low", 2, -8192, -8192, 0, 16 * 1024 * 1024),
-            (4 * 1024**3, 2, "medium", 3, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
-            (4 * 1024**3, 4, "medium", 4, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
-            (8 * 1024**3, 8, "high", 4, -65536, -65536, 256 * 1024 * 1024, 64 * 1024 * 1024),
-            (32 * 1024**3, 16, "ultra", 8, -131072, -65536, 1024 * 1024 * 1024, 64 * 1024 * 1024),
+            (1 * 1024**3, 2, "low", 4, -8192, -8192, 0, 16 * 1024 * 1024),
+            (2 * 1024**3, 2, "low", 4, -8192, -8192, 0, 16 * 1024 * 1024),
+            (4 * 1024**3, 2, "medium", 6, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
+            (4 * 1024**3, 4, "medium", 6, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
+            (8 * 1024**3, 8, "high", 8, -65536, -65536, 256 * 1024 * 1024, 64 * 1024 * 1024),
+            (32 * 1024**3, 16, "ultra", 16, -131072, -65536, 1024 * 1024 * 1024, 64 * 1024 * 1024),
         )
         for mem_bytes, cpus, tier, pool_size, writer_cache, reader_cache, mmap_size, j_limit in cases:
             with self.subTest(tier=tier, cpus=cpus), TemporaryDirectory(prefix=f"pr02-ram-{tier}-") as tmp:

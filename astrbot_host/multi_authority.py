@@ -15,6 +15,7 @@ from companion_v2.identity_policy.grants import PERSON_PERMISSION_GRANT_PREFIX
 from companion_v2.relationships.private_access import (DEFAULT_FOR_CAPABILITY, REVOCABLE_ABSENCE_CODES,
                                                         REVOCABLE_CAPABILITIES)
 from companion_v2.storage.codec import scope_values
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.adapters.astrbot.native import native_user_subject_id
 from .group_settings import GroupTarget
 from .identity_derivation import derive_role_id, role_display_name
@@ -29,6 +30,7 @@ PHONE_ROLE_ALIASES = "astrbot.multi.phone_role_aliases.v1"
 VERIFIED_RUNTIME = "astrbot.multi.verified_runtime.v1"
 HOST_ID = "astrbot-native"
 DELIVERY = "message.delivery"
+_AUTHORITY_METADATA_TABLES = frozenset({"runtime_metadata"})
 
 
 class MultiAuthority:
@@ -38,6 +40,10 @@ class MultiAuthority:
         self.private_session_lookup = private_session_lookup
         self.identities, self.personas = PersistentIdentityDirectory(runtime), PersonaDirectory(runtime)
         self.core_target_id = None
+        # Page handlers re-resolve the same target context on every request.
+        # Entries carry the metadata write epoch so any committed mutation
+        # invalidates them; bounded below to keep a large directory flat.
+        self._context_cache = {}
         # 私聊权限默认值的读取器；由会话在应用装配好之后挂上。没挂上时保持旧行为
         # （配置能力表里有的就签发），不让"没挂"变成"新用户全都没权限"。
         self.private_access = None
@@ -86,8 +92,16 @@ class MultiAuthority:
                 valid_from=self.now(), expected_revision=self.identities.revision)
 
     def read(self, key):
-        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
-        return json.loads(row["value"]) if row else None
+        def load():
+            row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
+            return json.loads(row["value"]) if row else None
+
+        # Page and background paths resolve the same routes on every call. The
+        # revision cache keys this on runtime_metadata's write epoch, so a real
+        # mapping/context write invalidates it immediately and no stale route is
+        # ever served after a mutation.
+        return cached_read(self.runtime, ("multi_authority.read", key),
+                           _AUTHORITY_METADATA_TABLES, load)
 
     def write(self, key, value):
         with self.runtime.transaction() as connection:
@@ -504,6 +518,21 @@ class MultiAuthority:
     def context(self, target_id, role_id):
         target = self.target(target_id)
         role_id = self.settings.canonical_role_id(role_id)
+        cache_key = (target.target_id, role_id, getattr(self.settings, "fingerprint", ""))
+        epoch = getattr(self.runtime, "write_epoch", 0)
+        cached = self._context_cache.get(cache_key)
+        if cached is not None and cached[0] == epoch:
+            return cached[1]
+        context = self._context_uncached(target, role_id)
+        # Never cache a context resolved inside an uncommitted write; its rows
+        # may still change when the outer transaction commits.
+        if getattr(self.runtime, "_write_depth", 0) == 0:
+            if len(self._context_cache) >= 2048:
+                self._context_cache.clear()
+            self._context_cache[cache_key] = (epoch, context)
+        return context
+
+    def _context_uncached(self, target, role_id):
         if isinstance(target, GroupTarget):
             raise TaskError("host_group_context_requires_event", "a group context requires its actual authenticated speaker")
         stored = self.read(self.context_key(target, role_id))

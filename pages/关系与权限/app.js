@@ -7,6 +7,7 @@
     dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开本页面。",
     staging_not_initialized: "角色数据尚未就绪，请在「账号与会话」保存角色映射；已保存可重新读取状态。",
     staging_host_terminated: "插件已经停止，请重新打开管理页面。",
+    storage_busy: "本地存储正在处理其他任务，请稍后重试。",
     core_access_required: "当前管理账号没有相识目录查看权限。",
     acquaintance_request_invalid: "目录请求不合法，请刷新页面重试。",
     account_config_running: "请先停止 V2，再修改群聊接入状态。",

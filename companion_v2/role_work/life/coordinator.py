@@ -101,7 +101,8 @@ class RoleLifeCoordinator:
     def _in_read_snapshot(self):
         configuration = getattr(self.app, "configuration", None)
         for store in (getattr(self.app, "runtime", None), getattr(configuration, "store", None)):
-            diagnostic = getattr(getattr(store, "_read_snapshot_diagnostics", None), "current", None)
+            current = getattr(store, "current_read_snapshot", None)
+            diagnostic = current() if callable(current) else None
             if diagnostic is not None and not diagnostic.get("writer_owned"):
                 return True
         return False
