@@ -46,6 +46,7 @@ from .qzone_api import QzoneWebAPI, PREFIX as QZONE_PREFIX
 from .host_options_api import HostOptionsWebAPI
 from .storage_api import StorageWebAPI
 from .tuning_api import TuningWebAPI
+from .soul_api import SoulWebAPI, PREFIX as SOUL_PREFIX
 from .works_api import WorksWebAPI
 from .display_names import display_names
 from .identity_derivation import role_display_name
@@ -221,6 +222,8 @@ class MultiHostWebAPI:
                           PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/relationships"),
              "growth_api": (None if isinstance(target, GroupTarget) else
                           PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/growth"),
+             "soul_api": (None if isinstance(target, GroupTarget) else
+                          PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/soul"),
              # V1 迁移写的是角色设置，所以它和别的域路由一样按角色挂：
              # 页面先选目标与角色，再对着那个角色的路径侦察、试算、执行。
              **role_legacy_paths(target.target_id, role,
@@ -370,6 +373,7 @@ class MultiHostWebAPI:
         routes += HostOptionsWebAPI(self.controller).routes()
         routes += StorageWebAPI(self.controller).routes()
         routes += TuningWebAPI(self.controller).routes()
+        routes += SoulWebAPI(self.controller).routes()
         routes += ConfigPortWebAPI(self.controller).routes()
         routes += WorksWebAPI(self.controller).routes()
         # Installation-owned groups stay on one route, away from selected chats.
@@ -442,6 +446,8 @@ class MultiHostWebAPI:
                               for path, handler, methods, description in GrowthWebAPI(view).routes())
                 routes.extend((role["persona_api"] + path.removeprefix(PERSONA_PREFIX), handler, methods, description)
                               for path, handler, methods, description in PersonaWorkshopWebAPI(view).routes())
+                routes.extend((role["soul_api"] + path.removeprefix(SOUL_PREFIX), handler, methods, description)
+                              for path, handler, methods, description in SoulWebAPI(role_view).routes())
                 if role.get("legacy_api") is not None:
                     routes.extend((role["legacy_api"] + path.removeprefix(LEGACY_PREFIX), handler, methods, description)
                                   for path, handler, methods, description in LegacyMigrationWebAPI(view).routes())

@@ -21,6 +21,7 @@ from companion_v2.agenda.background import AgendaBackground, AgendaDispatchPolic
 from companion_v2.agenda.service import AgendaService
 from companion_v2.agenda.calendar import CalendarService
 from companion_v2.agenda.planning import CalendarPlanning
+from companion_v2.role_work.soul_profile import PersonaSoulProfileStore
 from companion_v2.role_work.state.configuration import (
     StateConfigurationOwner, configuration_fields as state_configuration_fields, migrate_presence_to_role,
 )
@@ -379,6 +380,8 @@ class CompanionApplication:
         self.qzone = (QzoneService(runtime, self.qzone_settings, qzone_transport, now=self.now)
                       if qzone_transport is not None else None)
         self.proactive = ProactiveContacts(self.configuration, memory_push=memory_push)
+        self.soul_profiles = PersonaSoulProfileStore(runtime)
+        self.proactive.soul_profiles = self.soul_profiles
         self.memory_push = memory_push
         self.role_life = PersistentRoleLifeLedger(runtime, now=self.now)
         self.role_growth = PersistentRoleGrowthLedger(runtime, now=self.now)

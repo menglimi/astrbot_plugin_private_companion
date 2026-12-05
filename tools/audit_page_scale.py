@@ -83,7 +83,9 @@ MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page
             # 2026-11-30：左上角自定义品牌图标与裁剪预览弹窗全部使用尺度与主题语义令牌。
             "brand-icon.css",
             # Laya 决策控制中心全部使用尺度与主题语义令牌。
-            "laya-control-center.css")
+            "laya-control-center.css",
+            # 灵魂预设与角色灵魂画像面板全部使用尺度与主题语义令牌。
+            "soul-panel.css")
 # 仍在使用自有尺度的页面：只统计，不判定（逐步迁移）。
 # 2026-10-02：`shell.css` 迁入后这里是空的——`pages/陪伴小屋/*.css` 全部走尺度令牌。
 #

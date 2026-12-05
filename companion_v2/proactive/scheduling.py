@@ -784,7 +784,22 @@ class ContactSchedule:
         burst = self.rhythm.burst_slot(context, preferences, at, interaction=interaction,
                                        last_contact=last_contact)
         base_interval = timedelta(seconds=self.rhythm.base_interval_seconds(preferences))
-        interval = timedelta(seconds=self.rhythm.interval_seconds(preferences, unanswered=unanswered))
+        interval_sec = self.rhythm.interval_seconds(preferences, unanswered=unanswered)
+        if unanswered > 0 and callable(getattr(self.contacts, "soul_profile_for", None)):
+            from zoneinfo import ZoneInfo
+
+            soul_profile = self.contacts.soul_profile_for(context, batch["role_instruction"])
+            tz_name = preferences.values.get("quiet_timezone", "UTC")
+            try:
+                local_hour = at.astimezone(ZoneInfo(tz_name)).hour
+            except Exception:
+                local_hour = at.hour
+            cadence_mult = (
+                soul_profile.unanswered_cadence_multiplier()
+                * soul_profile.night_cadence_multiplier(local_hour)
+            )
+            interval_sec = max(60, round(interval_sec * cadence_mult))
+        interval = timedelta(seconds=interval_sec)
         opened = first + ((at - first) // interval) * interval
         # All discretionary openings share the stable conversation slot. News
         # polling can mint a fresh opportunity on every tick; using that timestamp
