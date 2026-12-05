@@ -176,6 +176,13 @@ def _active_reply_keys(event: Any, prepared: Any) -> tuple[tuple[str, str], ...]
             normalized = _normalize_platform_message_id(candidate)
             if normalized and normalized not in message_ids:
                 message_ids.append(normalized)
+        for key_name in ("surviving_event_ids", "merged_event_ids"):
+            extra_ids = prepared.get(key_name)
+            if isinstance(extra_ids, (list, tuple)):
+                for candidate in extra_ids:
+                    normalized = _normalize_platform_message_id(candidate)
+                    if normalized and normalized not in message_ids:
+                        message_ids.append(normalized)
     message_obj = getattr(event, "message_obj", None)
     raw = getattr(message_obj, "raw_message", None)
     raw_mid = raw.get("message_id") if isinstance(raw, Mapping) else getattr(raw, "message_id", None)
@@ -333,10 +340,18 @@ def _invoke_event_runner_abort(event: Any) -> bool:
         except Exception:
             pass
         callbacks = getattr(active_event_registry, "_agent_stop_callbacks", None)
-        callback = callbacks.get(event) if isinstance(callbacks, Mapping) else None
-        if callable(callback):
-            callback()
+        registered = callbacks.get(event) if isinstance(callbacks, Mapping) else None
+        if callable(registered):
+            registered()
             invoked = True
+        elif registered is not None:
+            for callback in tuple(registered):
+                if callable(callback):
+                    try:
+                        callback()
+                        invoked = True
+                    except Exception:
+                        pass
     except Exception:
         pass
 
@@ -417,9 +432,22 @@ def abort_active_core_reply(
         state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
         if not _should_silence_recalled_turn(state, application=application, now=now):
             continue
+        survivor_check = state.get("has_surviving_followups") if isinstance(state, dict) else None
+        if callable(survivor_check):
+            try:
+                if survivor_check(event, normalized_mid):
+                    continue
+            except Exception:
+                pass
         if isinstance(state, dict):
             state["recall_aborted"] = True
             state["silent_suppressed"] = True
+        on_recall_abort = state.get("on_recall_abort") if isinstance(state, dict) else None
+        if callable(on_recall_abort):
+            try:
+                on_recall_abort(event)
+            except Exception:
+                pass
         setter = getattr(event, "set_extra", None)
         if callable(setter):
             try:
@@ -703,6 +731,8 @@ def prepare_core_reply_event(
     on_sent: OnSent | None = None,
     on_delivery: OnDelivery | None = None,
     on_reply_end: Callable[[], Any] | None = None,
+    on_recall_abort: Callable[[Any], Any] | None = None,
+    has_surviving_followups: Callable[[Any, str], bool] | None = None,
     prepare_send: PrepareSend | None = None,
     media_submit: Callable | None = None,
     owner: Any = None,
@@ -1222,6 +1252,8 @@ def prepare_core_reply_event(
         on_sent=on_sent,
         on_delivery=on_delivery,
         on_reply_end=on_reply_end,
+        on_recall_abort=on_recall_abort,
+        has_surviving_followups=has_surviving_followups,
         prepare_send=prepare_send,
         media_submit=media_submit,
         owner=owner,
@@ -1277,6 +1309,8 @@ def adopt_core_reply_event(
     on_sent: OnSent | None = None,
     on_delivery: OnDelivery | None = None,
     on_reply_end: Callable[[], Any] | None = None,
+    on_recall_abort: Callable[[Any], Any] | None = None,
+    has_surviving_followups: Callable[[Any, str], bool] | None = None,
     prepare_send: PrepareSend | None = None,
     media_submit: Callable | None = None,
     application: Any = None,
@@ -1328,6 +1362,12 @@ def adopt_core_reply_event(
         on_sent=on_sent,
         on_delivery=on_delivery,
         on_reply_end=on_reply_end,
+        on_recall_abort=on_recall_abort if on_recall_abort is not None else state.get("on_recall_abort"),
+        has_surviving_followups=(
+            has_surviving_followups
+            if has_surviving_followups is not None
+            else state.get("has_surviving_followups")
+        ),
         prepare_send=prepare_send,
         media_submit=media_submit,
         application=application if application is not None else state.get("application"),

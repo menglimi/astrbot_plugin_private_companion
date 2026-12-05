@@ -107,6 +107,17 @@ class PrivateReplyFollowUps:
             return None
         if active.event is event or active.request_started:
             return None
+        is_stopped = getattr(active.event, "is_stopped", None)
+        if callable(is_stopped) and is_stopped():
+            self._release(key, active, "owner_stopped")
+            return None
+        getter = getattr(active.event, "get_extra", None)
+        owner_state = getter("_companion_v2_core_reply_context") if callable(getter) else None
+        if isinstance(owner_state, dict) and (
+                owner_state.get("recall_aborted") or owner_state.get("silent_suppressed")):
+            reason = "owner_recalled" if owner_state.get("recall_aborted") else "owner_suppressed"
+            self._release(key, active, reason)
+            return None
         waited = self._clock() - active.created
         if waited > self._request_deadline_seconds:
             # The first provider request never arrived (an unconfigured model,
@@ -163,18 +174,25 @@ class PrivateReplyFollowUps:
                 removed = True
         return removed
 
-    def finish_event(self, event):
+    def finish_event(self, event, *, reason=None):
         """Release only the merge window owned by this exact event object."""
         removed = False
         for key, active in tuple(self._active.items()):
             if active.event is event:
-                self._active.pop(key, None)
+                if reason:
+                    self._release(key, active, reason)
+                else:
+                    self._active.pop(key, None)
                 removed = True
         return removed
 
     def active_for(self, key):
         self._prune()
         return self._active.get(key)
+
+    def active_for_event(self, event):
+        self._prune()
+        return next((item for item in self._active.values() if item.event is event), None)
 
     def close(self):
         self._active.clear()
