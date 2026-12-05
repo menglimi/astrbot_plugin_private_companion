@@ -521,7 +521,7 @@ def _asks_recalled_messages(text, *, turn_intent_bundle=None):
     from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("host_tool_hint"):
+    if bundle is not None and bundle.is_laya_bundle and bundle.evaluated_host_tool("recall_query"):
         return bundle.host_tool_hint == "recall_query"
     compact = re.sub(r"\s+", "", str(text or "")).lower()
     if not compact or not any(token in compact for token in ("撤回", "撤了", "撤掉", "收回", "防撤回")):

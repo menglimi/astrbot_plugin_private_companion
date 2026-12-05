@@ -499,7 +499,7 @@ class CoreReplyToolSession:
                 offered.append(_OfferedTool(PHONE_TASK_SPEC, "phone"))
                 offered.append(_OfferedTool(PHONE_SCREEN_SPEC, "phone"))
             memory = getattr(tools, "memory", None)
-            if memory is not None and not tools._memory_is_external():
+            if memory is not None and not tools._memory_is_external(context):
                 offered.extend(_OfferedTool(spec, "memory") for spec in memory.catalog_for(context))
             calendar = getattr(tools, "calendar", None)
             if calendar is not None:
@@ -536,7 +536,8 @@ class CoreReplyToolSession:
                 if behavior is not None and _field(self.prepared, "native_input") is not None:
                     offered.extend(_OfferedTool(spec, "behavior") for spec in behavior.catalog_for(context))
             group = getattr(tools, "group_memory", None)
-            if group is not None:
+            group_is_external = getattr(tools, "_group_memory_is_external", None)
+            if group is not None and not (callable(group_is_external) and group_is_external(context)):
                 offered.extend(_OfferedTool(spec, "group") for spec in group.catalog_for(context))
         acquaintance = getattr(tools, "acquaintance", None)
         if acquaintance is not None:
@@ -747,7 +748,7 @@ class CoreReplyToolSession:
             result["input_handle"] = "group-input-native"
         else:
             memory = getattr(self.application.tools, "memory", None)
-            if memory is not None and not self.application.tools._memory_is_external():
+            if memory is not None and not self.application.tools._memory_is_external(self.context):
                 query = memory.memory.query
                 query.begin(self.context, "memory:" + self.turn_id)
                 captured = memory.memory.writer.access.capture(self.context, reference)
