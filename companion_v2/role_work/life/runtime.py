@@ -389,7 +389,7 @@ class RoleLifeRuntime:
         await self.preflight()
         zone = self.settings["timezone"]
         day = local_date or self.app.now().astimezone(ZoneInfo(zone)).date().isoformat()
-        event = self.event("diary-" + day, "生活执行端请求保存本日私人日记；这不是用户聊天内容。")
+        event = self.event("diary-" + day, "夜深安静下来了，想写下今天的私人日记。")
         result = await self.app.journal_triggers.daily(self.context, event, local_date=day, timezone=zone,
             role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
         if result.is_success and result.unwrap().state == "written":
@@ -401,7 +401,7 @@ class RoleLifeRuntime:
         await self.preflight()
         zone = self.settings["timezone"]
         event = self.event("sleep-completed-" + activity.activity_id,
-            "生活执行端确认本段睡眠已结束，没有执行其他醒后动作。", at=activity.updated_at)
+            "刚睡醒，趁着梦里的光影与余温还没散，记下刚才的梦或醒来一瞬的感受。", at=activity.updated_at)
         result = await self.app.journal_triggers.sleep_completed(self.context, event,
             started_at=activity.started_at, completed_at=activity.updated_at, timezone=zone,
             role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)

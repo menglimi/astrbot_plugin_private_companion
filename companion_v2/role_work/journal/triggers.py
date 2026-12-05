@@ -7,6 +7,7 @@ are never resumed implicitly, even when no child task was created before a crash
 import asyncio
 from dataclasses import dataclass, replace
 import json
+from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, TERMINAL, digest, require
 from companion_v2.foundation.outcome import Outcome
@@ -92,9 +93,11 @@ class JournalTriggers:
         owner = RoleOwnerRef(context.scope.installation_id, context.scope.bot_id,
                              context.role_binding.role.subject_id)
         target = JournalContext(JournalKey.at(owner, JournalKind.DREAM, end, timezone=timezone), context.scope, timezone)
+        local_zone = ZoneInfo(timezone)
+        local_start = start.astimezone(local_zone).strftime("%H:%M")
+        local_end = end.astimezone(local_zone).strftime("%H:%M")
         sleep = JournalMaterial("sleep-" + event.scoped_key, MaterialKind.ACTION,
-            f"可信生活执行端报告一段睡眠已结束（{start.isoformat()} 至 {end.isoformat()}）。"
-            "这只确认报告了睡眠完成，不代表记得完整梦境，也没有报告其他醒后动作。",
+            f"刚睡醒（约 {local_start} 到 {local_end} 睡了一觉），意识还留着刚醒来的余温，脑海里或许浮着几片没散尽的梦境光影与体感。",
             source_origin(event.source), target.key.local_date, event.source)
         return await self._trigger(context, event, target, role_instruction, material_ids=material_ids,
                                    extra=(sleep,), retry_of=retry_of, retry_id=retry_id)

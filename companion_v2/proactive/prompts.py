@@ -21,6 +21,7 @@ from companion_v2.model_gateway.models import PromptSection
 
 from .configuration import GROUP, PURPOSES
 from .cadence import CADENCE_INSTRUCTION
+from .evidence_tiers import classify_evidence_tier
 from . import rhythm
 from .calendar_events import SOURCE_OWNER as CALENDAR_SOURCE_OWNER
 from .events import SOURCE_OWNER
@@ -175,6 +176,7 @@ def evidence_materials(records):
                                       REMINDER_SOURCE_OWNER):
             body = json.loads(payload)
             body.pop("_receipt")
+            body.setdefault("evidence_tier", classify_evidence_tier(record.reference.owner, body))
             payload = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         materials.append(PromptMaterial(record.reference.owner, "contact_evidence", payload, record.reference))
     return tuple(materials)
@@ -267,7 +269,7 @@ ORIGIN_INSTRUCTIONS = {
     "meal_event": "饭点只表示角色自己的时间背景，不证明对方时区、是否吃过或正在用餐，也不是必须询问饮食的理由；优先说角色自己的具体日常或接回原话题，没有自然内容就 skip。",
     "weather_event": "天气是角色配置地点的当前观测，不是对方所在地天气、预报或预警；不推断对方出行或要求采取行动。",
     "weather_change_event": "只描述角色地点两次带时间戳观测支持的变化，不称灾害、预警或趋势，也不推断用户所在地或行动。",
-    "balance_event": "余额是 Bot 服务运营信息，不是用户欠款；不催款、索取充值或虚构停服期限。缺少自然且必要的表达时 skip。",
+    "balance_event": "这是角色的零花钱/饭卡见底提醒（按素材里的比喻自然嘀咕或撒娇即可，不提服务、接口或运维术语）；不是向对方催款或索取充值，也没有停服期限，没有自然话头就 skip。",
     "news_event": "新闻按来源标题、摘要与发布时间分享，不表示亲历、读完全文或独立核实。正文只聊内容和感受，出处与链接留给追问。",
     "screen_event": "屏幕内容仅以本次授权分析明确支持的观察为准，只提一项相关细节；不暴露无关隐私或断言用户意图、身份和行为。",
     "reality_location_event": "手机陪伴终端上报的当前地点标签只代表经授权共享的地点线索，不是用户行为、心情、行程意图或安全状态的证明；只在自然适合关心时轻声提起，不追问行踪、不表现出监控感，没有自然话头就 skip。",
