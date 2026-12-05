@@ -2,6 +2,7 @@
 import asyncio
 import io
 from pathlib import Path
+import random
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -96,6 +97,32 @@ class LocalUpscaleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(inspect_image(result[0])["width"], 32)
             self.assertEqual(metadata["images"][0]["status"], "applied")
             self.assertNotIn(temporary, str(metadata))
+
+    async def test_ncnn_intermediate_uses_artifact_limit_and_final_image_uses_message_limit(self):
+        width, height = 64, 32
+        pixels = random.Random(1102).randbytes(width * height * 3)
+        output = io.BytesIO()
+        Image.frombytes("RGB", (width, height), pixels).save(output, "PNG")
+        intermediate = output.getvalue()
+        original = png()
+        self.assertGreater(len(intermediate), 2400)
+
+        async def spawn(*args, **kwargs):
+            Path(args[args.index("-o") + 1]).write_bytes(intermediate)
+            return SimpleNamespace(wait=AsyncMock(return_value=0), returncode=0)
+
+        with TemporaryDirectory() as temporary, patch.object(up.asyncio, "create_subprocess_exec", side_effect=spawn):
+            config = self.ncnn_config(Path(temporary))
+            with patch.object(up, "MAX_IMAGE_BYTES", 2400):
+                result, metadata = await up.postprocess((original,), "generate", config)
+            info = inspect_image(result[0])
+            self.assertEqual((info["width"], info["height"]), (32, 16))
+            self.assertLessEqual(len(result[0]), 2400)
+            self.assertEqual(metadata["images"][0]["status"], "applied")
+            with patch.object(up, "MAX_IMAGE_BYTES", len(original)):
+                result, metadata = await up.postprocess((original,), "generate", config)
+            self.assertEqual(result, (original,))
+            self.assertEqual(metadata["images"][0]["status"], "output_budget")
 
     async def test_missing_resources_and_failed_gpu_preserve_original(self):
         raw = png()

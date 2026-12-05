@@ -9,6 +9,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import ANY, AsyncMock, Mock, patch
+from urllib.parse import urlencode
+
+from astrbot.api.web import PluginRequest, bind_request_context
+from starlette.requests import Request
 
 from tests.test_astrbot_staging_host import WebContext, host_config
 from tests.native_adapter_support import FakeEvent, FakeProvider, FakeReverseApi, completion
@@ -668,7 +672,22 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.native.provider.client.state.calls, [])
 
     async def test_wizard_settings_save_before_workers_start_and_survive_reload(self):
-        from tests.test_configuration_api import call as config_request
+        async def config_request(*, body=None, query=()):
+            path = "/astrbot_plugin_private_companion/setup/config"
+            is_write = body is not None
+            if is_write:
+                path += "/configure"
+            request = Request({
+                "type": "http", "method": "POST" if is_write else "GET", "path": path,
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": urlencode(query).encode("utf-8"),
+            }, receive=AsyncMock(return_value={
+                "type": "http.request", "more_body": False,
+                "body": json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            }))
+            handler = self.api.config_configure if is_write else self.api.config_status
+            with bind_request_context(PluginRequest(request, username="administrator")):
+                return await handler()
 
         await self.enter_model_step()
         self.assertEqual((await self.call("model", {"provider_id": "native-model"}))["status"], "ok")
@@ -677,15 +696,22 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
             "life": ("sleep_enabled", True),
             "group_participation": ("enable_group_interjection", True),
         }
-        before = await config_request(self.api.settings.status, username="administrator",
-                                      query={"sections": ",".join(cases)})
+        query = {"sections": ",".join(cases)}
+        before = await config_request(query=query)
         self.assertEqual(before["status"], "ok", before)
+        for rejected_query in (
+            {**query, "target_id": "different-window"},
+            [("sections", "proactive.contact"), ("sections", "life")],
+        ):
+            denied = await config_request(query=rejected_query)
+            self.assertEqual(denied["data"]["code"], "configuration_request_invalid")
         for section, (field, value) in cases.items():
             with self.subTest(section=section):
                 token = before["data"]["sections"][section]["edit_token"]
-                result = await config_request(self.api.settings.configure, username="administrator",
-                    body={"section": section, "operation_key": "setup-" + section,
-                          "edit_token": token, "changes": {field: value}})
+                result = await config_request(body={
+                    "section": section, "operation_key": "setup-" + section,
+                    "edit_token": token, "changes": {field: value},
+                })
                 self.assertEqual(result["status"], "ok", result)
         profiles = (await self.call("profile"))["data"]
         profile = await self.call("save_profile", {"target": "role_profile",
@@ -696,8 +722,7 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.message_calls(), [])
         self.assertEqual(self.native.provider.client.state.calls, [])
         self.assertTrue((await self.controller.load_existing()).is_success)
-        reread = await config_request(self.api.settings.status, username="administrator",
-                                      query={"sections": ",".join(cases)})
+        reread = await config_request(query=query)
         self.assertEqual(reread["status"], "ok", reread)
         for section, (field, value) in cases.items():
             self.assertEqual(reread["data"]["sections"][section]["settings"][field], value)

@@ -6,6 +6,7 @@ cases pin both lookups, and pin that a runner belonging to another turn or
 another event is never returned.
 """
 
+import asyncio
 import sys
 import types
 import unittest
@@ -203,6 +204,34 @@ class RealRunnerInstallTests(unittest.TestCase):
             self.assertIsNone(observe_core_tool_dispatch_begin(event, run_context))
             self.assertIsNone(install_core_reply_turn(event, run_context))
 
+    def test_final_provider_error_releases_the_first_running_step(self):
+        from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+        from astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
+
+        async def run():
+            event = _Event(UMO)
+            run_context = _RunContext(event)
+            runner = self._runner()
+            runner.run_context = run_context
+            run_context.context._output_turn = _Turn(runner)
+            event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {}})
+            errors = []
+
+            async def after_fallback():
+                yield NS(role="err", is_chunk=True)
+                yield NS(role="err", is_chunk=False)
+                yield NS(role="err", is_chunk=False)
+
+            runner._iter_llm_responses_with_fallback = after_fallback
+            with patch.dict(sys.modules, {FOLLOW_UP: types.ModuleType(FOLLOW_UP)}):
+                observe_core_tool_dispatch_begin(event, run_context, on_failure=lambda: errors.append("failed"))
+            replies = [response async for response in runner._iter_llm_responses_with_fallback()]
+            self.assertEqual(len(replies), 3)
+            self.assertEqual(errors, ["failed"])
+            restore_core_tool_dispatch(event, run_context)
+            self.assertIs(runner._iter_llm_responses_with_fallback, after_fallback)
+
+        asyncio.run(run())
 
 if __name__ == "__main__":
     unittest.main()

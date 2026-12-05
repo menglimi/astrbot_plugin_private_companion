@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,8 +17,9 @@ from PIL import Image
 from companion_v2.conversation.media.models import (
     MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_TURN_BYTES, MAX_TURN_IMAGES,
 )
-from .types import NativeImageError, inspect_image
+from .types import MAX_ARTIFACT_BYTES, NativeImageError, inspect_image
 
+logger = logging.getLogger(__name__)
 MODELS = ("realesrgan-x4plus", "realesrgan-x4plus-anime")
 DEFAULTS = {"mode": "off", "target_long_edge": 2048, "timeout_seconds": 60,
             "executable": "", "models_dir": "", "model": MODELS[0]}
@@ -62,6 +64,16 @@ def _ncnn_resources(config):
             and all((models / (config["model"] + suffix)).is_file() for suffix in (".param", ".bin")))
 
 
+def _read_ncnn_output(path):
+    if not path.is_file():
+        return None, "output_invalid"
+    with path.open("rb") as stream:
+        candidate = stream.read(MAX_ARTIFACT_BYTES + 1)
+    if len(candidate) > MAX_ARTIFACT_BYTES:
+        return None, "output_budget"
+    return candidate, "applied"
+
+
 async def _run_ncnn(raw, size, config):
     if not await asyncio.to_thread(_ncnn_resources, config):
         return None, "resources_missing"
@@ -103,10 +115,11 @@ async def _run_ncnn(raw, size, config):
             return None, "timeout"
         if process.returncode != 0:
             return None, "process_failed"
-        # Bound reads before decoding even a malformed CLI output.
-        if not target.is_file() or target.stat().st_size > MAX_IMAGE_BYTES:
-            return None, "output_budget"
-        candidate = await asyncio.to_thread(target.read_bytes)
+        # The x4 PNG is an intermediate artifact. Apply the message byte budget
+        # after resizing it to the requested dimensions.
+        candidate, status = await asyncio.to_thread(_read_ncnn_output, target)
+        if candidate is None:
+            return None, status
         info = await asyncio.to_thread(inspect_image, candidate)
         if info["frame_count"] != 1 or info["width"] * info["height"] > MAX_IMAGE_PIXELS:
             return None, "output_budget"
@@ -176,4 +189,10 @@ async def postprocess(images: tuple[bytes, ...], operation: str, value=None):
         except Exception:
             # Do not expose paths, subprocess output, image contents or exception text.
             record["status"] = "processing_failed"
+    failures = {item["status"] for item in records if item["status"] in {
+        "output_budget", "output_invalid", "resources_missing", "process_failed", "timeout", "processing_failed",
+    }}
+    if failures:
+        logger.warning("[CompanionV2] 本地放大保留原图 mode=%s reasons=%s",
+                       config["mode"], ",".join(sorted(failures)))
     return tuple(outputs), {"version": 1, "images": records}

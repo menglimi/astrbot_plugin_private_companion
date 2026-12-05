@@ -358,8 +358,9 @@ class ConfigurationWebAPI:
             if type(username) is not str or not username.strip() or username.startswith("api_key:"):
                 raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
             query = request.query
-            if (set(query.keys()) - {"sections", "target_id", "role_id"}
-                    or any(len(query.getlist(key)) != 1 for key in query.keys())):
+            query_keys = set(query.keys())
+            if (query_keys - {"sections", "target_id", "role_id"}
+                    or any(len(query.getlist(key)) != 1 for key in query_keys)):
                 raise TaskError("configuration_request_invalid", "unexpected configuration query")
             data = None
             if action == "configure":
@@ -387,7 +388,7 @@ class ConfigurationWebAPI:
             if controller._terminated:
                 raise TaskError("staging_host_terminated", "plugin is stopped")
             if self.setup_context is not None:
-                if {"target_id", "role_id"} & (set(query) | set(data or {})):
+                if {"target_id", "role_id"} & (query_keys | set(data or {})):
                     raise TaskError("configuration_request_invalid", "setup uses the confirmed administrator window")
                 session, context, _instruction = await self.setup_context()
             else:

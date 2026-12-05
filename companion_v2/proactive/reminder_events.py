@@ -543,7 +543,7 @@ class ReminderVoiceEvents:
         if effective_max <= 0 or row["followup_sent_count"] >= effective_max:
             self._set_terminal_state(occurrence_id, "completed", at=at, allowed_states=("active",))
             return None
-        if foreground_busy(self.runtime, context):
+        if foreground_busy(self.runtime, context, at=at):
             return None
 
         instruction, base_origin, extra_sources = self._resolve_persona_origin(schedule, context, at)

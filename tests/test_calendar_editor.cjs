@@ -54,6 +54,7 @@ for (const [action, label, extra] of [
   ["create", "创建计划", {data}],
   ["revise", "修改日程", {data, sources:[]}],
   ["cancel", "取消日程", {}],
+  ["accept", "接受约定", {}],
   ["remind", "安排提醒", {sequence:0}],
   ["exception", "调整本次安排", {data:{sequence:0, start:null}}],
 ]) {
@@ -80,6 +81,32 @@ for (const [action, label, extra] of [
     assert.deepEqual(JSON.parse(JSON.stringify(calls[0].body)), command);
     assert.equal(cached.has(storageKey), false);
     assert.equal(refreshes, 1, "日程保存后应重新读取日程");
-    assert.match(editor.markup(), /日程已保存/);
+    assert.match(editor.markup(), action === "accept" ? /已接受约定/ : /日程已保存/);
   });
 }
+
+test("explicit commitment confirmation posts its id, revision and view token", async () => {
+  const window = {}, calls = [];
+  vm.runInNewContext(source, {window, structuredClone, Intl, Date, JSON,
+    crypto:{randomUUID:()=>"accept-attempt"},
+    sessionStorage:{getItem:()=>null, setItem(){}, removeItem(){}}});
+  const editor = window.CompanionCalendarEditor.create({changed() {}, failed() {},
+    refresh:async()=>null, api:async(method, route, body)=>{
+      calls.push({method, route, body});
+      return {operation_id:"accepted"};
+    }});
+  const item = {...data, kind:"commitment", id:"movie-plan", revision:2,
+    title:"一起看电影", state:"proposed", view_token:"original-view"};
+  editor.setScope(scope);
+  editor.setStatus({create_token:"create", calendar:{items:[item]}});
+  assert.match(editor.markup({items:[{item,index:0}]}), /待接受的约定/);
+  editor.open("accept", 0);
+  assert.match(editor.markup(), /确认接受/);
+  assert.deepEqual(calls, []);
+  editor.submit({target:{id:"state-calendar-form"}, preventDefault(){}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{
+    method:"POST", route:"state/command", body:{action:"calendar.accept",
+      id:"movie-plan", expected_revision:2, view_token:"original-view", operation_key:"accept-attempt"},
+  }]);
+});

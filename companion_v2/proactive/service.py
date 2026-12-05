@@ -1648,7 +1648,8 @@ class ProactiveContacts:
             return None
         reminder_marker = reminder_voice_marker(job.automatic_origin)
         from companion_v2.conversation.native_turns import foreground_busy
-        if (reminder_marker is None or reminder_marker["kind"] != "reminder_due") and foreground_busy(self.runtime, job.context):
+        if ((reminder_marker is None or reminder_marker["kind"] != "reminder_due")
+                and foreground_busy(self.runtime, job.context, at=at)):
             return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
         deadline = job.deadline_at or job.intent.thought.opportunity.expires_at
         if deadline <= at:
@@ -3377,7 +3378,7 @@ class ProactiveContacts:
         administrator_test = data.get("administrator_test") is True
         if not administrator_test and not initial_reminder:
             from companion_v2.conversation.native_turns import foreground_busy
-            if foreground_busy(self.runtime, request.context):
+            if foreground_busy(self.runtime, request.context, at=at):
                 raise TaskError("contact_conversation_changed", "a foreground reply is currently in flight")
         preferences = self._policy(request.context, data["purpose"], at,
                                    token=data["preference_token"], contact_id=row["contact_id"],

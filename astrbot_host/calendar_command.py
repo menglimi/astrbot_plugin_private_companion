@@ -1,4 +1,4 @@
-"""Strict chat vocabulary for explicit calendar generation requests."""
+"""Recognize explicit private calendar commands."""
 
 from dataclasses import dataclass
 
@@ -27,6 +27,12 @@ class CalendarCommand:
     refresh: bool
 
 
+@dataclass(frozen=True)
+class CalendarConfirmation:
+    identifier: str
+    revision: int
+
+
 def parse_calendar_command(text):
     if type(text) is not str:
         return None
@@ -35,6 +41,11 @@ def parse_calendar_command(text):
         words[0] = words[0][1:]
     if words[:1] == ["陪伴"]:
         words = words[1:]
+    if len(words) == 3 and words[0] == "接受约定":
+        identifier, revision = words[1:]
+        if (len(identifier) <= 512 and revision.isascii() and revision.isdecimal()
+                and len(revision) <= 15 and int(revision) > 0):
+            return CalendarConfirmation(identifier, int(revision))
     if len(words) != 1:
         return None
     request = _COMMANDS.get(words[0])
@@ -53,16 +64,22 @@ async def receive_calendar_command(controller, event, session, *, target=None):
         return Outcome.failed(error.code, str(error))
     if route is None:
         return Outcome.failed("host_calendar_command_route", "calendar command needs its configured private route")
+    args = (event,) if target is None else (event, target)
     try:
-        if target is None:
-            report = await session.plan_calendar(event, mode=command.mode, refresh=command.refresh)
+        if isinstance(command, CalendarConfirmation):
+            await session.accept_calendar_commitment(
+                *args, identifier=command.identifier, expected_revision=command.revision)
+            text = "已接受约定。"
         else:
-            report = await session.plan_calendar(event, target, mode=command.mode, refresh=command.refresh)
-        text = calendar_result_text(report)
+            report = await session.plan_calendar(*args, mode=command.mode, refresh=command.refresh)
+            text = calendar_result_text(report)
     except TaskError as error:
-        text = calendar_error_text(error.code)
+        if isinstance(command, CalendarConfirmation):
+            text = "无法接受这版约定，请在当前私聊对应的日程页查看最新状态。"
+        else:
+            text = calendar_error_text(error.code)
     except (ValueError, TypeError, KeyError, AttributeError):
-        text = "日程生成暂时无法完成，请检查陪伴小屋中的日程配置后重试。"
+        text = "日程操作暂时无法完成，请检查陪伴小屋中的日程配置后重试。"
     receipt = await send_private_notice(controller, event, text=text, route=route)
     if receipt.get("state") != "delivered":
         return Outcome.failed("calendar_command_reply_not_sent",

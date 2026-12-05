@@ -2805,7 +2805,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         # the point where withheld text goes back before the tool runs. Neither
         # install raises; a host that cannot host the gate keeps today's delivery,
         # and the send-side net still applies.
-        observe_core_tool_dispatch_begin(event, run_context)
+        observe_core_tool_dispatch_begin(event, run_context, on_failure=lambda: self._observe_core_failure(event))
         install_core_reply_turn(event, run_context)
         # Outside the turn gate on purpose: a turn V2 declined has no gate, and it
         # is the turn where the model can still ask for a tool this request never
@@ -2852,7 +2852,10 @@ class PrivateCompanionV2StagingPlugin(Star):
             from .astrbot_host.qq_pre_reply_reaction import clear_pre_reply_reaction
             await clear_pre_reply_reaction(event, reason="recall_aborted")
             unregister_active_core_reply(event)
-        self._observe_core_phase(prepared, "completed" if getattr(response, "role", None) == "assistant" else "failed")
+        if getattr(response, "role", None) == "assistant":
+            self._observe_core_phase(prepared, "completed")
+        else:
+            self._observe_core_failure(event)
         # Empty/error results can end the runner without a final send hook.
         # A subsequent native delivery reopens the observation phase itself.
         finish_core_reply_tracking(event, log_completion=False)
@@ -2968,11 +2971,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         await close_core_reply_turn(event)
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         if isinstance(state, dict):
+            getter = getattr(event, "get_result", None)
+            result = getter() if callable(getter) else None
+            runner_error = getattr(getattr(result, "result_content_type", None), "name", None) == "AGENT_RUNNER_ERROR"
+            if runner_error:
+                self._observe_core_failure(event)
             if not state.get("delivery_guard_active"):
-                getter = getattr(event, "get_result", None)
-                result = getter() if callable(getter) else None
-                if getattr(getattr(result, "result_content_type", None), "name", None) == "AGENT_RUNNER_ERROR":
-                    self._observe_core_phase(state.get("prepared"), "failed")
+                if runner_error:
                     restore_core_tool_dispatch(event)
                     finish_core_reply_tracking(event)
                     finish_core_reply_telemetry(event, delivery=state)
@@ -3085,6 +3090,16 @@ class PrivateCompanionV2StagingPlugin(Star):
                 phase(prepared, state)
             except Exception:
                 pass
+
+    def _observe_core_failure(self, event):
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepared = state.get("prepared") if isinstance(state, dict) else None
+        if not isinstance(prepared, dict) or state.get("_generation_failure_observed"):
+            return
+        state["_generation_failure_observed"] = True
+        self._observe_core_phase(prepared, "failed")
+        logger.info("[CompanionV2] AstrBot 核心回复阶段结束 event_ref=%s generation_state=failed",
+                    prepared.get("event_ref", "unknown"))
 
     def _finalize_trailing_user_feedback(self, prepared_meta, trailing_meta):
         """Finalize deferred style/sticker feedback post-LLM.

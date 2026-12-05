@@ -714,7 +714,7 @@ class MultiHostProactivePassiveSyncTests(MultiFixture, unittest.IsolatedAsyncioT
         )
         with patch(
             "companion_v2.conversation.perception_settings.private_reply_context_options",
-            return_value={"before_turns": 0, "after_turns": 0},
+            return_value={"before_turns": 0, "after_turns": 2},
         ):
             await inject_core_reply_perception_context(event, request, application=self.app)
         self.assertEqual(len(request.contexts), 3)

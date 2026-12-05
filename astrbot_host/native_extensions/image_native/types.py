@@ -16,6 +16,7 @@ from PIL import Image, ImageChops
 # ``companion_v2.conversation.media.models.MAX_REFERENCE_IMAGES`` and both are
 # asserted equal by the protocol tests.
 MAX_REFERENCE_IMAGES = 16
+MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
 ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9")
 
 
@@ -105,7 +106,7 @@ def require_text(value: str, label: str) -> str:
 
 
 def inspect_image(raw: bytes) -> dict:
-    if not isinstance(raw, bytes) or not 0 < len(raw) <= 50 * 1024 * 1024:
+    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_ARTIFACT_BYTES:
         raise NativeImageError("image_size_limit")
     try:
         with Image.open(io.BytesIO(raw)) as image:

@@ -336,6 +336,18 @@ class CalendarTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((current["state"], current["accepted_by"]), ("proposed", []))
         with self.assertRaises(TaskError):
             self.event_command(app, context, revision=1, action="cancel")
+        with self.assertRaises(TaskError) as stale:
+            app.calendar.accept_private_commitment(context, identifier="event", expected_revision=1, event_id="stale")
+        self.assertEqual(stale.exception.code, "record_revision_conflict")
+        self.assertEqual(app.calendar.read(context, "event"), current)
+
+        confirmation = dict(identifier="event", expected_revision=current["revision"], event_id="confirmation")
+        accepted = app.calendar.accept_private_commitment(context, **confirmation)
+        replay = app.calendar.accept_private_commitment(context, **confirmation)
+        self.assertEqual(replay, {**accepted, "replayed": True})
+        record = app.calendar.read(context, "event")
+        self.assertEqual((record["state"], record["revision"]), ("accepted", current["revision"] + 1))
+        self.assertEqual(record["accepted_by"], [json.loads(encode(context.actor.subject))])
 
     async def test_recurrence_month_end_and_moved_or_skipped_occurrence(self):
         schedule = Schedule(datetime(2026, 1, 31, 4, tzinfo=timezone.utc), "Asia/Shanghai", Frequency.MONTHLY, count=4)

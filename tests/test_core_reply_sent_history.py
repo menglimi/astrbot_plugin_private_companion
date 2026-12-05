@@ -1,11 +1,14 @@
 """Native replies continue receipt-backed contacts in the original private window."""
 
+from datetime import timedelta
 import json
 from types import SimpleNamespace as NS
 import unittest
 
 from astrbot_host.core_reply_context import _linked_inspiration_material, build_core_reply_prompt
+from astrbot_host.core_reply_perception import _catchup_confirmed_contacts
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
+from companion_v2.conversation.perception_settings import DEFAULTS
 from companion_v2.execution.models import digest, encode
 from tests.contact_schedule_support import ContactScheduleFixture
 from tests.test_role_tool_loop import answered
@@ -63,7 +66,7 @@ class CoreReplySentHistoryTests(ContactScheduleFixture, unittest.IsolatedAsyncio
         self.assertIn("sent_messages", prompt.sections)
         self.assertIn("要不要一起下一局五子棋？", prompt.context_instruction)
         self.assertIn("最近仍未结束的话头或具体邀请", prompt.context_instruction)
-        self.assertIn("游戏、一起活动或通话工具", prompt.context_instruction)
+        self.assertIn("开局、建房、拨号或安排提醒要有明确意愿", prompt.context_instruction)
         self.assertIn("主动消息不是对某条更早用户消息的回复", prompt.context_instruction)
         self.assertIn("不要把上一条尚未被逐字回应的用户消息补答进来", prompt.context_instruction)
         self.assertNotIn("五子棋", prompt.stable_instruction)
@@ -74,10 +77,19 @@ class CoreReplySentHistoryTests(ContactScheduleFixture, unittest.IsolatedAsyncio
         self.assertNotIn("sent_messages", self.prompt(app, received_at=before_delivery).sections)
         other = self.other_window_context("unrelated-private-window")
         self.assertNotIn("五子棋", self.prompt(app, context=other).context_instruction)
+        self.clock.advance(timedelta(milliseconds=125))
+        at = self.clock.now()
+        prepared = {}
+        restored, eligible = _catchup_confirmed_contacts(
+            app, self.contact_context(), NS(at=at), prepared, (), DEFAULTS, at)
+        self.assertEqual([item["text"] for item in restored], ["要不要一起下一局五子棋？"])
+        self.assertEqual(eligible, {(restored[0]["ref"], restored[0]["part"]["sequence"])})
 
         app.proactive.sources.revoke(source, expected_governance_revision=1,
                                      observed_at=self.clock.now()).unwrap()
         self.assertNotIn("sent_messages", self.prompt(app).sections)
+        self.assertEqual(_catchup_confirmed_contacts(
+            app, self.contact_context(), NS(at=at), {}, (), DEFAULTS, at), ((), set()))
 
     async def test_confirmed_diagnostic_invitation_is_available_without_turning_scenario_into_real_history(self):
         app = await self.enabled()
@@ -94,7 +106,7 @@ class CoreReplySentHistoryTests(ContactScheduleFixture, unittest.IsolatedAsyncio
         prompt = self.prompt(app)
         self.assertIn("想听听你的声音，要不要打个语音电话？", prompt.context_instruction)
         self.assertIn("情境不证明现实经历或约定", prompt.context_instruction)
-        self.assertIn("工具成功前", prompt.context_instruction)
+        self.assertIn("按实际能力、授权和工具结果回应", prompt.context_instruction)
         self.assertEqual(len(self.contact_calls()), 1)
 
 

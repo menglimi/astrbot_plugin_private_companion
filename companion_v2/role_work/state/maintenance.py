@@ -136,6 +136,32 @@ def _calendar_transition_crossed(calendar, *, since, now):
     return False
 
 
+def _schedule_at(calendar, at, timezone_name):
+    try:
+        zone = ZoneInfo(timezone_name or "Asia/Shanghai")
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        zone = at.tzinfo
+    current, upcoming = [], []
+    for item in calendar.get("items", ()):
+        if item["kind"] not in ("role_plan", "commitment") or item["state"] != "accepted":
+            continue
+        start = datetime.fromisoformat(item["start"])
+        end = datetime.fromisoformat(item["end"])
+        if end <= at:
+            continue
+        period = {"title": item["title"],
+                  "start": start.astimezone(zone).isoformat(timespec="minutes"),
+                  "end": end.astimezone(zone).isoformat(timespec="minutes")}
+        if start <= at:
+            current.append(period)
+        else:
+            upcoming.append((start, period))
+    next_start = min((start for start, _ in upcoming), default=None)
+    return {"now_local": at.astimezone(zone).isoformat(timespec="minutes"),
+            "partial": calendar.get("partial", False) or calendar.get("state") == "unavailable",
+            "current": current, "next": [period for start, period in upcoming if start == next_start]}
+
+
 def _interest_level(received, characters, at):
     """Structural interest only: how much traffic arrived, never what it says."""
     if not received:
@@ -633,7 +659,7 @@ class StateMaintenance:
 
     def foreground_busy(self, context):
         from companion_v2.conversation.native_turns import foreground_busy
-        if foreground_busy(self.runtime, context):
+        if foreground_busy(self.runtime, context, at=self.tasks.now()):
             return True
         return self.runtime.read_one("""SELECT 1 FROM conversation_flows f JOIN conversation_batches b USING(batch_id)
             WHERE f.state IN ('collecting','generating','delivering')
@@ -1690,6 +1716,7 @@ class StateMaintenance:
             "review_due": review_appointment.is_due(job["review_appointment"], job["at"]),
             "previous_simulation": previous, "settings": _maintenance_settings(job["settings"]),
             "cycle_timeline": job["cycle_timeline"], "calendar_plans": job["calendar"],
+            "now_schedule": _schedule_at(job["calendar"], job["at"], job["settings"].get("planning_timezone")),
             "mood_settlement": {
                 "axes_initialized": bool(mood_round["axes"]),
                 "gate": mood_round["gate"],
