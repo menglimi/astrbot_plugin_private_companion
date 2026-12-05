@@ -40,18 +40,17 @@ def active_core_runner(event, run_context):
     runner = getattr(getattr(getattr(ctx, "_output_turn", None), "session", None), "_runner", None)
     if _matches(runner):
         return runner
-    if runner is None:
-        rt = getattr(ctx, "_runtime", None)
-        umo = getattr(event, "unified_msg_origin", None)
-        active_turn = getattr(rt, "active_turn", None)
-        if callable(active_turn) and umo is not None:
-            try:
-                turn = active_turn(umo)
-            except Exception:
-                turn = None
-            runner = getattr(getattr(turn, "session", None), "_runner", None)
-            if _matches(runner):
-                return runner
+    rt = getattr(ctx, "_runtime", None)
+    umo = getattr(event, "unified_msg_origin", None)
+    active_turn = getattr(rt, "active_turn", None)
+    if callable(active_turn) and umo is not None:
+        try:
+            turn = active_turn(umo)
+        except Exception:
+            return None
+        runner = getattr(getattr(turn, "session", None), "_runner", None)
+        if _matches(runner):
+            return runner
     return None
 
 

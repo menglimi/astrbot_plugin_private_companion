@@ -70,6 +70,16 @@ class ActiveCoreRunnerTests(unittest.TestCase):
         with patch.dict(sys.modules, {FOLLOW_UP: types.ModuleType(FOLLOW_UP)}):
             self.assertIs(active_core_runner(self.event, run_context), self.runner)
 
+    def test_active_turn_is_used_when_the_output_runner_belongs_to_another_turn(self):
+        run_context = _run_context(
+            self.event,
+            output_turn=NS(session=NS(_runner=self.runner)),
+            runtime=NS(active_turn=lambda umo: NS(session=NS(_runner=current))),
+        )
+        current = NS(run_context=run_context)
+        with patch.dict(sys.modules, {FOLLOW_UP: types.ModuleType(FOLLOW_UP)}):
+            self.assertIs(active_core_runner(self.event, run_context), current)
+
     def test_runner_of_another_turn_is_rejected(self):
         foreign_context = _run_context(self.event)
         foreign = NS(run_context=foreign_context)
