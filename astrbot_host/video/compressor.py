@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from companion_v2.execution.models import TaskError
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 from .decoder import _ffmpeg_binary
 
 
@@ -113,6 +114,7 @@ def _run_subprocess(
     else:
         kwargs["start_new_session"] = True
     process = subprocess.Popen(args, **kwargs)
+    attach_process_to_host_job(process)
     try:
         stdout, stderr = process.communicate(timeout=max(0.05, float(timeout)))
         return process.returncode or 0, stdout or b"", stderr or b""

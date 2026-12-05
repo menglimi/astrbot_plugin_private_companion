@@ -16,6 +16,7 @@ from companion_v2.conversation.media.models import CapturedImage, ImageDescripto
 from companion_v2.conversation.media.video.models import (
     CapturedVideo, VideoDescriptor, VideoFrameDescriptor, MAX_VIDEO_BYTES, MAX_FRAME_SIDE, selected_indices,
 )
+from companion_v2.runtime.windows_job_object import run_subprocess_in_host_job
 from .container import inspect_container, invalid
 
 
@@ -47,7 +48,7 @@ def _decode_with_ffmpeg(movie, selected, directory):
     output = Path(directory) / "sample_%02d.png"
     expression = "+".join(f"eq(n\\,{index})" for index in selected)
     try:
-        result = subprocess.run(
+        result = run_subprocess_in_host_job(
             [binary, "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2",
              "-i", str(Path(directory) / "original.mp4"), "-vf", "select=" + expression,
              "-vsync", "0", "-frames:v", str(len(selected)), str(output)],

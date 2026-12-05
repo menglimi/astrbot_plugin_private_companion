@@ -15,6 +15,7 @@ from pathlib import Path
 
 import aiohttp
 from astrbot.api import logger
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 
 QUICK_TUNNEL_PATTERN = re.compile(
     r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE
@@ -340,6 +341,7 @@ class QuickTunnel:
                     stderr=asyncio.subprocess.STDOUT,
                     creationflags=creationflags,
                 )
+                attach_process_to_host_job(self._process)
             except OSError as exc:
                 raise RuntimeError(f"无法启动 cloudflared：{exc}") from exc
             logger.info("[GameCompanion] 正在启动 cloudflared: path=%s local=%s", binary, self.local_url)
