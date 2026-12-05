@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import is_dataclass
 from inspect import isawaitable
 import json
@@ -29,6 +31,45 @@ _QQ_PACE_PLATFORMS = frozenset({"aiocqhttp", "qq_official", "qq_official_webhook
 # Inter-part pause around QQ Record sends (across both single-send splits and
 # separate RespondStage event.send() calls) to avoid 0ms anti-flood rejections.
 QQ_RECORD_PART_PACE_SECONDS = 0.65
+_IN_MANAGED_CORE_DELIVERY: ContextVar[Any] = ContextVar(
+    "_companion_v2_in_managed_core_delivery", default=None
+)
+
+
+@contextmanager
+def managed_core_delivery(event: Any):
+    """Mark the current async task context as actively delivering *event*'s core reply."""
+    token = _IN_MANAGED_CORE_DELIVERY.set(event)
+    try:
+        yield
+    finally:
+        _IN_MANAGED_CORE_DELIVERY.reset(token)
+
+
+def is_managed_core_delivery_active(event: Any) -> bool:
+    """Return True when the current async task is delivering a managed core stream part."""
+    return event is not None and _IN_MANAGED_CORE_DELIVERY.get() is event
+
+
+def is_core_delivery_guard_active(event: Any, state: Mapping[str, Any] | None = None) -> bool:
+    """Return True only when *event* is delivering its final/managed core reply.
+
+    External tool sends invoked while a tool batch is active (or while a lazy
+    agent stream is still running tools) must bypass core reply segmentation,
+    voice synthesis, presentation and tracking, taking the ``external_tool_send``
+    path instead.
+    """
+    from .core_reply_tool_dispatch import is_core_tool_batch_active
+
+    if is_core_tool_batch_active(event):
+        return False
+    if is_managed_core_delivery_active(event):
+        return True
+    if state is None:
+        getter = getattr(event, "get_extra", None)
+        extra = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+        state = extra if isinstance(extra, Mapping) else None
+    return bool(isinstance(state, Mapping) and state.get("delivery_guard_active"))
 
 
 def _is_silent_send_denial(error: BaseException) -> bool:
@@ -821,7 +862,7 @@ def prepare_core_reply_event(
                 message = strip_internal_expression_message(message)
                 if message is None:
                     return None
-            if not state.get("delivery_guard_active"):
+            if not is_core_delivery_guard_active(event, state):
                 external_meta = getattr(message, "_companion_generated_image_meta", None)
                 from .core_reply_presentation import strip_internal_expression_message
                 message = strip_internal_expression_message(message)
@@ -1004,7 +1045,10 @@ def prepare_core_reply_event(
         async def guarded_streaming(*args: Any, **kwargs: Any) -> Any:
             # AstrBot skips result decorators for an active stream with no chain.
             # Its own streaming result therefore activates the send check here.
-            if not state.get("delivery_guard_active") and not is_core_reply_stream(event):
+            from .core_reply_tool_dispatch import is_core_tool_batch_active
+
+            if (is_core_tool_batch_active(event)
+                    or (not state.get("delivery_guard_active") and not is_core_reply_stream(event))):
                 ext_args = list(args)
                 ext_kwargs = dict(kwargs)
                 ext_stream = ext_args[0] if ext_args else ext_kwargs.get("generator")
@@ -1037,7 +1081,6 @@ def prepare_core_reply_event(
                 restore_core_reply_event(event)
                 return None
             state["_presence_stream_active"] = True
-            state["delivery_guard_active"] = True
             attempts_before = state["send_attempts"]
             returned_before = state["send_returns"]
             unknown_before = state["send_unknown"]
@@ -1052,6 +1095,11 @@ def prepare_core_reply_event(
                 strip_internal_expression_stream,
             )
             managed_core_stream = hasattr(stream, "__aiter__") and uses_managed_core_stream(event)
+            # Do not flip delivery_guard_active before iterating a managed core
+            # stream's lazy generator: tool calls inside the generator invoke
+            # event.send() on the same event and must take external_tool_send.
+            if not managed_core_stream:
+                state["delivery_guard_active"] = True
             presentation = core_reply_presentation(event)
             platform_getter = getattr(event, "get_platform_name", None)
             platform = (platform_getter() if callable(platform_getter)

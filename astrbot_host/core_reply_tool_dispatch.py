@@ -13,6 +13,13 @@ CORE_TOOL_DISPATCH_EXTRA = "_companion_v2_core_tool_dispatch"
 logger = logging.getLogger(__name__)
 
 
+def is_core_tool_batch_active(event) -> bool:
+    """Return True while the native runner is executing a tool-call batch on *event*."""
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_TOOL_DISPATCH_EXTRA) if callable(getter) else None
+    return isinstance(state, dict) and bool(state.get("batch_active"))
+
+
 def active_core_runner(event, run_context):
     try:
         from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
