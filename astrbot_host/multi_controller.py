@@ -1456,6 +1456,9 @@ class AstrBotMultiController:
                 self._account_connections = None
                 self._connection_accounts = ()
                 self.refresh_settings()
+                setup_api = getattr(self, "_setup_api", None)
+                if setup_api is not None:
+                    setup_api.invalidate_targets()
                 self._accepting = False
                 self.last_failure = None
                 registered = bool(self.web_api._registered_routes)

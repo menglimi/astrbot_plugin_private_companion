@@ -736,9 +736,11 @@ class SetupWebAPI:
         now = _time.monotonic()
         cached = self._targets_cache
         if cached is not None:
-            if now - self._targets_cache_at < TARGETS_CACHE_SECONDS:
+            cache_seconds = (TARGETS_CACHE_SECONDS if cached["directory"]["complete"]
+                             else TARGETS_PARTIAL_CACHE_SECONDS)
+            if now - self._targets_cache_at < cache_seconds:
                 return deepcopy(cached)
-            # Stale-while-revalidate: paint the last complete directory now and
+            # Stale-while-revalidate: paint the last directory now and
             # let the slow native scan finish in the background.
             self._ensure_targets_refresh()
             return deepcopy(cached)
@@ -768,7 +770,7 @@ class SetupWebAPI:
         self._targets_refresh = task
         return task
 
-    def _invalidate_targets(self):
+    def invalidate_targets(self):
         if self._targets_refresh is not None and not self._targets_refresh.done():
             self._targets_refresh.cancel()
         self._targets_refresh = self._targets_cache = self._targets_partial = None
@@ -905,7 +907,7 @@ class SetupWebAPI:
                 return self._binding()
 
             binding = await asyncio.to_thread(confirm_sync)
-            self._invalidate_targets()
+            self.invalidate_targets()
             return self._response(Outcome.success({"binding": binding, "confirmed": True}))
         except TaskError as error:
             return self._error(error.code, str(error))
@@ -935,7 +937,7 @@ class SetupWebAPI:
                 return result.get("binding") or self._binding(), self._status_document(username=username)
 
             binding, status = await asyncio.to_thread(select_sync)
-            self._invalidate_targets()
+            self.invalidate_targets()
             return self._response(Outcome.success({"binding": binding, "confirmed": True, "status": status}))
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
@@ -974,7 +976,7 @@ class SetupWebAPI:
                 return self._binding()
 
             binding = await asyncio.to_thread(reset_sync)
-            self._invalidate_targets()
+            self.invalidate_targets()
             return self._response(Outcome.success({"binding": binding, "reset": True}))
         except TaskError as error:
             return self._error(error.code, str(error))

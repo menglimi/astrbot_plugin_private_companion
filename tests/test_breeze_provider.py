@@ -88,9 +88,7 @@ def test_merge_accepts_dict_shape_and_rejects_unknown_shapes():
 
 
 def test_ensure_returns_unavailable_without_astrbot(monkeypatch):
-    for name in list(sys.modules):
-        if name == "astrbot" or name.startswith("astrbot."):
-            monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setitem(sys.modules, "astrbot.core.provider.entities", None)
     assert ensure_breeze_provider() == "unavailable"
 
 
