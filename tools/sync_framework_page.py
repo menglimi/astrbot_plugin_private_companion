@@ -95,8 +95,13 @@ def publish(*, check=False, preview=None):
                 (source_root / filename).read_text(encoding="utf-8-sig") for filename in extras) + "\n" + js
         css = (source_root / "style.css").read_text(encoding="utf-8-sig")
         html = re.sub(r'<script[^>]*src="[^"]+"[^>]*></script>', "", html)
+        html = re.sub(
+            r'<link[^>]*rel="stylesheet"[^>]*href="\.\./陪伴小屋/(?:tokens|workspace-theme)\.css(?:\?[^"]*)?"[^>]*>\s*',
+            "",
+            html,
+        )
         html = html.replace('<link rel="stylesheet" href="style.css">',
-                            "<style>" + workspace_scale + "\n" + css + "\n" + palette + "\n" + workspace_theme + "</style>")
+                            "<style>" + workspace_scale + "\n" + palette + "\n" + css + "\n" + workspace_theme + "</style>")
         html = html.replace("</body>", "<script>" + (bridge + "\n" + js).replace("</script", "<\\/script") + "</script></body>")
         bundles[name] = html
         for filename in ("index.html", "app.js", "style.css", *extras):
@@ -107,6 +112,8 @@ def publish(*, check=False, preview=None):
                     '<script src="/api/plugin/page/bridge-sdk.js" defer></script>',
                     '<script src="../../embedded-bridge.js" defer></script>')
                 html = html.replace('../陪伴小屋/assets/lucide.min.js', '../../assets/lucide.min.js')
+                html = html.replace('../陪伴小屋/tokens.css', '../../tokens.css')
+                html = html.replace('../陪伴小屋/workspace-theme.css', '../../workspace-theme.css')
                 payload = html.encode("utf-8")
             destination = SOURCE / "workspaces" / name / filename
             projected[destination.relative_to(SOURCE).as_posix()] = emit(destination, payload)

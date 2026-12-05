@@ -154,9 +154,15 @@
   const accountApi = "accounts";
   const TOPOLOGY_SESSION_PAGE_SIZE = 5;
   const TOPOLOGY_PIN_STORAGE_KEY = "astrbot_plugin_private_companion.topology.pinned_sessions";
-  /* One stable colour per AstrBot account keeps two account chains legible. */
+  /* One theme-derived colour per AstrBot account keeps two account chains legible across all 6 themes. */
   const TOPOLOGY_ACCOUNT_COLORS = Object.freeze([
-    "#5964d8", "#2f9488", "#c8792f", "#a45bb7", "#c05462", "#3d84c7", "#7b9438",
+    "var(--accent)",
+    "var(--green)",
+    "var(--amber)",
+    "var(--danger)",
+    "color-mix(in srgb, var(--accent) 68%, var(--green))",
+    "color-mix(in srgb, var(--amber) 68%, var(--danger))",
+    "color-mix(in srgb, var(--accent) 62%, var(--amber))",
   ]);
   let topologyPinnedSessions = readPinnedTopologySessions();
 

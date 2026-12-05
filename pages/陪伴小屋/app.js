@@ -1280,6 +1280,33 @@ function guarded(label,run){
   try{ run(); }
   catch(failure){ console.warn('[陪伴小屋] 工作区挂载失败：'+label,failure); }
 }
+/* 原生按需懒加载挂载包装：模块已就绪时零开销直挂；尚未拉取时通过
+   CompanionPanelKit.assets 按需加载脚本组，加载完毕校验节点仍连接后再挂载。 */
+const LAZY_TAB_GROUPS = {models:'models',maintenance:'maintenance',data:'data',output:'image-materials'};
+function ensureLazyMount(group, globalName, host, label, mountFn) {
+  if (!host) return;
+  if (window[globalName]?.mount) { mountFn(); return; }
+  const loader = window.CompanionPanelKit?.assets;
+  if (!loader || typeof loader.ensureLazyGroup !== 'function') return;
+  if (!host.dataset.lazyLoading) {
+    host.dataset.lazyLoading = group;
+    if (!host.innerHTML || !host.innerHTML.trim()) {
+      host.innerHTML = `<p class="muted" role="status" aria-live="polite">正在按需加载${escapeHTML(label)}模块…</p>`;
+    }
+  }
+  void loader.ensureLazyGroup(group).then(() => {
+    delete host.dataset.lazyLoading;
+    if (host.isConnected && window[globalName]?.mount) mountFn();
+  }).catch(() => {
+    delete host.dataset.lazyLoading;
+    if (!host.isConnected) return;
+    host.innerHTML = `<div class="empty-state" role="alert"><p>${escapeHTML(label)}模块加载未完成，请检查控制台连接后重试。</p><button type="button" class="button small" data-lazy-retry="${escapeHTML(group)}">重试加载</button></div>`;
+  });
+}
+function preloadLazyForManageTab(tab) {
+  const group = LAZY_TAB_GROUPS[tab];
+  if (group) window.CompanionPanelKit?.assets?.preloadLazyGroup?.(group);
+}
 function mountPanelWorkspaces(){
   /* 自带版式的整页模块：容器在就挂，不在就卸。
      这两页此前只挂在老的 manage 路由（下面 render() 里那两行），而外壳重排后
@@ -1333,11 +1360,15 @@ function mountPanelWorkspaces(){
     :window.CompanionMemorySettingsSection?.unmount());
   const maintenanceHost=$('#maintenanceWorkspace');
   guarded('治理与维护',()=>maintenanceHost
-    ?window.CompanionMaintenancePage?.mount(maintenanceHost,{activeView:maintenancePane,onViewChange:onMaintenanceViewChange})
+    ?(window.CompanionMaintenancePage?.mount
+      ?window.CompanionMaintenancePage?.mount(maintenanceHost,{activeView:maintenancePane,onViewChange:onMaintenanceViewChange})
+      :ensureLazyMount('maintenance','CompanionMaintenancePage',maintenanceHost,'治理与维护',()=>window.CompanionMaintenancePage?.mount(maintenanceHost,{activeView:maintenancePane,onViewChange:onMaintenanceViewChange})))
     :window.CompanionMaintenancePage?.unmount());
   const diagnosticsHost=$('#replyDiagnosticsWorkspace');
   guarded('本会话回复诊断',()=>diagnosticsHost
-    ?window.CompanionReplyDiagnostics?.mount(diagnosticsHost)
+    ?(window.CompanionReplyDiagnostics?.mount
+      ?window.CompanionReplyDiagnostics?.mount(diagnosticsHost)
+      :ensureLazyMount('maintenance','CompanionReplyDiagnostics',diagnosticsHost,'本会话回复诊断',()=>window.CompanionReplyDiagnostics?.mount(diagnosticsHost)))
     :window.CompanionReplyDiagnostics?.unmount());
   if(!$('#setupGuideHost')&&!$('#legacyMigrationWorkspace'))guarded('首次配置引导卸载',()=>unmountSetupGuide());
   const roleStateHost=$('#roleStateWorkspace');
@@ -1393,13 +1424,21 @@ function mountPanelWorkspaces(){
   /* 备份与还原。它只在「资料与维护」与「治理与维护」两页出现，
      两道 renderData() 各自会插入挂载点，这里按容器是否存在探测，
      不存在就不挂——与上面几行同一个做法。 */
-  if($('#backupWorkspace'))guarded('备份与还原',()=>window.CompanionBackupPage?.mount($('#backupWorkspace')));
+  if($('#backupWorkspace'))guarded('备份与还原',()=>window.CompanionBackupPage?.mount
+    ?window.CompanionBackupPage?.mount($('#backupWorkspace'))
+    :ensureLazyMount('data','CompanionBackupPage',$('#backupWorkspace'),'备份与还原',()=>window.CompanionBackupPage?.mount($('#backupWorkspace'))));
   else guarded('备份与还原卸载',()=>window.CompanionBackupPage?.unmount?.());
-  if($('#storageWorkspace'))guarded('插件存储管理',()=>window.CompanionStoragePage?.mount($('#storageWorkspace')));
+  if($('#storageWorkspace'))guarded('插件存储管理',()=>window.CompanionStoragePage?.mount
+    ?window.CompanionStoragePage?.mount($('#storageWorkspace'))
+    :ensureLazyMount('data','CompanionStoragePage',$('#storageWorkspace'),'插件存储管理',()=>window.CompanionStoragePage?.mount($('#storageWorkspace'))));
   else guarded('插件存储管理卸载',()=>window.CompanionStoragePage?.unmount?.());
-  if($('#tuningWorkspace'))guarded('性能调优',()=>window.CompanionTuningPage?.mount($('#tuningWorkspace')));
+  if($('#tuningWorkspace'))guarded('性能调优',()=>window.CompanionTuningPage?.mount
+    ?window.CompanionTuningPage?.mount($('#tuningWorkspace'))
+    :ensureLazyMount('data','CompanionTuningPage',$('#tuningWorkspace'),'性能调优',()=>window.CompanionTuningPage?.mount($('#tuningWorkspace'))));
   else guarded('性能调优卸载',()=>window.CompanionTuningPage?.unmount?.());
-  if($('#configPortWorkspace'))guarded('配置导入导出',()=>window.CompanionConfigPortPage?.mount($('#configPortWorkspace')));
+  if($('#configPortWorkspace'))guarded('配置导入导出',()=>window.CompanionConfigPortPage?.mount
+    ?window.CompanionConfigPortPage?.mount($('#configPortWorkspace'))
+    :ensureLazyMount('data','CompanionConfigPortPage',$('#configPortWorkspace'),'配置导入导出',()=>window.CompanionConfigPortPage?.mount($('#configPortWorkspace'))));
   else guarded('配置导入导出卸载',()=>window.CompanionConfigPortPage?.unmount?.());
   if($('#layersWorkspace'))guarded('设置层管理',()=>window.CompanionLayersPage?.mount($('#layersWorkspace')));
   else guarded('设置层管理卸载',()=>window.CompanionLayersPage?.unmount?.());
@@ -1408,10 +1447,15 @@ function mountPanelWorkspaces(){
   guarded('产出后端',()=>$('.output-page')?window.CompanionOutputPage?.mount($('.output-page')):window.CompanionOutputPage?.unmount());
   const imageMaterialsHost=$('#imageMaterialsWorkspace');
   guarded('参考素材与衣柜',()=>imageMaterialsHost
-    ?window.CompanionImageMaterialsPage?.mount(imageMaterialsHost)
+    ?(window.CompanionImageMaterialsPage?.mount
+      ?window.CompanionImageMaterialsPage?.mount(imageMaterialsHost)
+      :ensureLazyMount('image-materials','CompanionImageMaterialsPage',imageMaterialsHost,'参考素材与衣柜',()=>window.CompanionImageMaterialsPage?.mount(imageMaterialsHost)))
     :window.CompanionImageMaterialsPage?.unmount());
-  if($('#modelWorkspace'))guarded('模型与连接',()=>window.CompanionModelsPage?.mount($('#modelWorkspace'),
-    route==='manage'&&manageTab==='models'?{initialTab:modelsPane,onTabChange:onModelsTabChange}:{}));
+  if($('#modelWorkspace'))guarded('模型与连接',()=>{
+    const opts=route==='manage'&&manageTab==='models'?{initialTab:modelsPane,onTabChange:onModelsTabChange}:{};
+    if(window.CompanionModelsPage?.mount)window.CompanionModelsPage?.mount($('#modelWorkspace'),opts);
+    else ensureLazyMount('models','CompanionModelsPage',$('#modelWorkspace'),'模型与连接',()=>window.CompanionModelsPage?.mount($('#modelWorkspace'),opts));
+  });
   else guarded('模型与连接卸载',()=>window.CompanionModelsPage?.unmount?.());
   const mobileConnectionHost=$('#mobileConnectionWorkspace');
   if(mobileConnectionHost)guarded('手机端连接',()=>
@@ -7463,21 +7507,35 @@ async function openSearchSetting(result){
       }
       return;
     }
-    if(location.modelsTab)window.CompanionModelsPage?.selectTab?.(location.modelsTab,{notify:false});
-    if(location.modelsSub)window.CompanionModelsPage?.selectSub?.(location.modelsSub);
-    if(location.quotaFocus){
-      const handled=window.CompanionModelsPage?.focusQuota?.(location.quotaFocus,location.quotaField||'');
-      if(!handled&&location.selector){
-        waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:location.selector,highlight:true},jump);
+    const applyModelJump=()=>{
+      if(jump!==tokenTaskSettingsJump)return;
+      if(location.modelsTab)window.CompanionModelsPage?.selectTab?.(location.modelsTab,{notify:false});
+      if(location.modelsSub)window.CompanionModelsPage?.selectSub?.(location.modelsSub);
+      if(location.quotaFocus){
+        const handled=window.CompanionModelsPage?.focusQuota?.(location.quotaFocus,location.quotaField||'');
+        if(!handled&&location.selector){
+          waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:location.selector,highlight:true},jump);
+        }
+        return;
       }
-      return;
-    }
-    if(location.modelsTask){
-      if(window.CompanionModelsPage?.focusTask?.(location.modelsTask))return;
-      const safeTask=globalThis.CSS?.escape?.(location.modelsTask)||String(location.modelsTask).replace(/["\\]/g,'\\$&');
-      const taskSel=`[data-fncard="${safeTask}"], [data-model-open="${safeTask}"], [data-model-kind="${safeTask}"], [data-task-kind="${safeTask}"], [data-model-task="${safeTask}"]`;
-      waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:taskSel,highlight:true},jump);
-      return;
+      if(location.modelsTask){
+        if(window.CompanionModelsPage?.focusTask?.(location.modelsTask))return;
+        const safeTask=globalThis.CSS?.escape?.(location.modelsTask)||String(location.modelsTask).replace(/["\\]/g,'\\$&');
+        const taskSel=`[data-fncard="${safeTask}"], [data-model-open="${safeTask}"], [data-model-kind="${safeTask}"], [data-task-kind="${safeTask}"], [data-model-task="${safeTask}"]`;
+        waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:taskSel,highlight:true},jump);
+      }
+    };
+    if(location.modelsTab||location.modelsSub||location.quotaFocus||location.modelsTask){
+      if(!window.CompanionModelsPage&&window.CompanionPanelKit?.assets?.ensureLazyGroup){
+        void window.CompanionPanelKit.assets.ensureLazyGroup('models').then(()=>{
+          if(jump!==tokenTaskSettingsJump)return;
+          mountPanelWorkspaces();
+          requestAnimationFrame(applyModelJump);
+        }).catch(()=>{});
+        return;
+      }
+      applyModelJump();
+      if(location.quotaFocus||location.modelsTask)return;
     }
     if(location.outputTab)activateOutputTab(location.outputTab,{scroll:false});
     if(location.understandingTab)window.CompanionUnderstandingPage?.select?.(location.understandingTab);
@@ -7529,8 +7587,16 @@ async function openSearchSetting(result){
       const details=$('.phone-advanced');
       if(details)details.open=true;
     }
-    if(location.tuningField&&typeof window.CompanionTuningPage?.focusField==='function'){
-      window.CompanionTuningPage.focusField(location.tuningField);
+    if(location.tuningField){
+      if(typeof window.CompanionTuningPage?.focusField==='function'){
+        window.CompanionTuningPage.focusField(location.tuningField);
+      }else if(!window.CompanionTuningPage&&window.CompanionPanelKit?.assets?.ensureLazyGroup){
+        void window.CompanionPanelKit.assets.ensureLazyGroup('data').then(()=>{
+          if(jump!==tokenTaskSettingsJump)return;
+          mountPanelWorkspaces();
+          requestAnimationFrame(()=>window.CompanionTuningPage?.focusField?.(location.tuningField));
+        }).catch(()=>{});
+      }
     }
     if(location.selector){
       waitAndFocusTarget({
@@ -7788,6 +7854,12 @@ document.addEventListener('click',event=>{
       });
       return;
     }
+  }
+  if(el.dataset.lazyRetry){
+    const group=el.dataset.lazyRetry;
+    el.disabled=true;
+    void window.CompanionPanelKit?.assets?.ensureLazyGroup?.(group).then(()=>mountPanelWorkspaces()).catch(()=>{el.disabled=false;});
+    return;
   }
   if(el.hasAttribute('data-profile-avatar-remove')){
     event.preventDefault();setProfileAvatar('');toast('头像已移除，保存角色档案后生效');return;
@@ -8284,6 +8356,12 @@ window.addEventListener('companion:state-route',()=>{if(route==='life'&&lifeTab=
 /* 切标签页回来时重启帧循环——但只有在首页才重启。
    无条件写 setActive(!document.hidden) 会在小屋已退到缩略态时
    把它重新唤醒，等于白付一场渲染。 */
+const onLazyNavHint=event=>{
+  const trigger=event.target?.closest?.('[data-manage]');
+  if(trigger?.dataset?.manage)preloadLazyForManageTab(trigger.dataset.manage);
+};
+document.addEventListener('pointerenter',onLazyNavHint,true);
+document.addEventListener('focusin',onLazyNavHint,true);
 document.addEventListener('visibilitychange',()=>{
   const away=Boolean(window.CompanionShell?.section);
   voxelController?.setActive?.(!document.hidden&&!away);
