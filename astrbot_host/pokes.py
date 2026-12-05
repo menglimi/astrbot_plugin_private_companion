@@ -11,7 +11,7 @@ from companion_v2.adapters.astrbot.native import NativeConversationInput, accoun
 from companion_v2.capabilities.privacy import is_core
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.conversation.group_observation import parse_moment
-from companion_v2.conversation.pokes import POKE_ACTIONS, PokeDecision
+from companion_v2.conversation.pokes import POKE_ACTIONS, PokeDecision, SuperPokeRateLimiter
 from companion_v2.conversation.quotes.models import message_number
 from companion_v2.conversation.reset import boundary as reset_boundary
 from companion_v2.execution.models import TaskError, digest, require, stamp
@@ -819,10 +819,24 @@ async def _gate_context_stream(controller, context, *, route, recent_lines: str,
     return True, "fallback"
 
 
-async def _execute_poke_back(controller, event, captured, route, *, times: int) -> tuple[bool | str, int]:
+def _super_poke_limiter(application) -> SuperPokeRateLimiter:
+    limiter = getattr(application, "_super_poke_rate_limiter", None)
+    if not isinstance(limiter, SuperPokeRateLimiter):
+        limiter = SuperPokeRateLimiter()
+        try:
+            setattr(application, "_super_poke_rate_limiter", limiter)
+        except Exception:
+            pass
+    return limiter
+
+
+async def _execute_poke_back(controller, event, captured, route, *, times: int,
+                             interval_seconds: float = 0.0) -> tuple[bool | str, int]:
     """Execute bounded native poke-back actions without replaying unknown outcomes."""
     back_count = 0
-    for _ in range(times):
+    for idx in range(times):
+        if idx > 0 and interval_seconds > 0:
+            await asyncio.sleep(interval_seconds)
         try:
             api = await _dispatch_guard(controller, event, captured)
         except (TaskError, ValueError, TypeError, AttributeError, KeyError):
@@ -869,6 +883,27 @@ async def receive_poke(controller, event):
                 event_key=key, at=now, poker_label=poker_label,
                 recent_poke_count=recent_poke_count,
             )
+            policy = controller.poke_policy
+            scope_rate_key = f"{route.platform_id}:{route.login}:{route.kind.value}:{route.peer}"
+            # Respect hard probability rails and ignore decisions (e.g. Laya ignore
+            # or trigger_probability == 0) before rolling the super-poke upgrade.
+            super_poke_eligible = (
+                (decision.should_reply or decision.should_poke_back)
+                and policy.trigger_probability > 0.0
+                and policy.should_super_poke(key)
+            )
+            super_poke_triggered = (
+                super_poke_eligible
+                and _super_poke_limiter(application).allow(
+                    scope_rate_key,
+                    route.sender,
+                    at=now,
+                    cooldown_seconds=policy.super_poke_cooldown_seconds,
+                    record=True,
+                )
+            )
+            if super_poke_triggered:
+                decision = PokeDecision.from_action("reply_and_poke_back", source="super_poke_easter_egg")
             if not decision.should_reply and not decision.should_poke_back:
                 return Outcome.success({
                     "state": "skipped",
@@ -879,7 +914,7 @@ async def receive_poke(controller, event):
                 })
             if not decision.should_reply and decision.should_poke_back:
                 poke_back_status, back_count = await _execute_poke_back(
-                    controller, event, captured, route, times=controller.poke_policy.back_times,
+                    controller, event, captured, route, times=policy.back_times,
                 )
                 return Outcome.success({
                     "state": "delivered" if (poke_back_status is True or back_count > 0) else "unknown",
@@ -891,12 +926,13 @@ async def receive_poke(controller, event):
                     "decision_source": decision.source,
                 })
 
-            reply = controller.poke_policy.pick_reply(key)
-            response_kind = "preset"
-            if controller.poke_policy.use_model_reply(key):
+            reply = policy.pick_super_poke_reply(key) if super_poke_triggered else policy.pick_reply(key)
+            response_kind = "super_poke_preset" if super_poke_triggered else "preset"
+            if policy.use_model_reply(key):
                 try:
                     generated = await application.poke_reply_model.reply(
-                        context, instruction, key, poker_label=poker_label)
+                        context, instruction, key, poker_label=poker_label,
+                        super_poke=super_poke_triggered)
                     if generated:
                         reply, response_kind = generated, "model"
                 except (TaskError, ValueError, TypeError, AttributeError, KeyError) as error:
@@ -912,7 +948,8 @@ async def receive_poke(controller, event):
                 return Outcome.success({"state": "unknown", "replayed": False, "poke_back": False,
                                         "response_kind": response_kind,
                                         "poke_action": decision.action,
-                                        "decision_source": decision.source})
+                                        "decision_source": decision.source,
+                                        **({"super_poke": True} if super_poke_triggered else {})})
             identifier = result.get("message_id") if isinstance(result, Mapping) else None
             try:
                 message_id = message_number(identifier, error_code="host_poke_ack_invalid")
@@ -920,7 +957,8 @@ async def receive_poke(controller, event):
                 return Outcome.success({"state": "unknown", "replayed": False, "poke_back": False,
                                         "response_kind": response_kind,
                                         "poke_action": decision.action,
-                                        "decision_source": decision.source})
+                                        "decision_source": decision.source,
+                                        **({"super_poke": True} if super_poke_triggered else {})})
             if route.kind is ScopeKind.GROUP:
                 _record_poke_reply(controller.session.runtime, context,
                                    text=reply, sent_at=controller.now(), source="poke_a")
@@ -929,14 +967,17 @@ async def receive_poke(controller, event):
                                         "message_id": message_id, "response_kind": response_kind,
                                         "poke_action": decision.action,
                                         "decision_source": decision.source})
+            poke_back_times = policy.super_poke_times if super_poke_triggered else policy.back_times
             poke_back_status, back_count = await _execute_poke_back(
-                controller, event, captured, route, times=controller.poke_policy.back_times,
+                controller, event, captured, route, times=poke_back_times,
+                interval_seconds=0.05 if super_poke_triggered else 0.0,
             )
             return Outcome.success({"state": "delivered", "replayed": False,
                                     "poke_back": poke_back_status, "poke_back_count": back_count,
                                     "message_id": message_id, "response_kind": response_kind,
                                     "poke_action": decision.action,
-                                    "decision_source": decision.source})
+                                    "decision_source": decision.source,
+                                    **({"super_poke": True} if super_poke_triggered else {})})
         except TaskError as error:
             return Outcome.failed(error.code, str(error))
         except (ValueError, TypeError, AttributeError, KeyError, StopIteration):

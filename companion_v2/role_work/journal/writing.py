@@ -378,10 +378,19 @@ class RoleJournalWriter:
         self._target_current(job)
         entries, parent = self._inputs(job, self.tasks.now())
         dream = style = None
+        sampled_fragments = ()
         inline_derivatives = False
         if not isinstance(job, _SelectionJob):
             settings = dream_settings(self.runtime, job.context)
             if job.target.key.kind is JournalKind.DREAM:
+                from companion_v2.role_work.life.dream_fragments import DreamFragmentPool, dream_owner_key
+
+                sampled_fragments = DreamFragmentPool(self.runtime).sample_for_dream(
+                    dream_owner_key(job.context),
+                    at=self.tasks.now(),
+                    limit=4,
+                    seed=job.target.key.local_date,
+                )
                 dream = dream_instruction(settings)
             style_line = str(settings.get("diary_style_prompt") or "").strip()
             if style_line:
@@ -389,7 +398,8 @@ class RoleJournalWriter:
                          + style_line[:1000])
             inline_derivatives = parent is None and bool(settings.get("derive_enabled", True))
         request = (selection_request(job) if isinstance(job, _SelectionJob)
-                   else request_for(job, entries, parent=parent, dream=dream, style=style,
+                   else request_for(job, entries, parent=parent, dream=dream,
+                                    dream_fragments=sampled_fragments, style=style,
                                     prompt_overrides=self.system_prompts.overrides(job.context),
                                     inline_derivatives=inline_derivatives))
         completion = None
@@ -439,10 +449,48 @@ class RoleJournalWriter:
         # 正文和模型回执都保持落库完整，由后续 DERIVE_KIND 异步补提兜底。
         if parent is None and inline_derivatives and raw_inline_derivatives is not None:
             self._try_save_inline_derivatives(job, receipt, raw_inline_derivatives)
+        if parent is None and job.target.key.kind is JournalKind.DIARY:
+            self._record_diary_dream_fragment(job, material, receipt)
         # 推送放在事务与这个 except 之外：日记已经提交，旁路推送既不能回滚它，也不
         # 该借 ``BaseException`` 分支丢掉这次模型调用的回执。
         await self._push_completed(job, material, receipt)
         return result
+
+    def _record_diary_dream_fragment(self, job, material, receipt):
+        """Seed the dream fragment pool with a grounded daily diary impression."""
+        if not isinstance(material, JournalDraft):
+            return
+        try:
+            from companion_v2.role_work.life.dream_fragments import (
+                DreamFragmentPool,
+                dream_owner_key,
+                extract_fragment_snippet,
+                read_role_mood_valence,
+            )
+
+            snippet = extract_fragment_snippet(material.summary or material.body)
+            if not snippet:
+                return
+            valence = read_role_mood_valence(self.runtime, job.context)
+            weight = round(min(2.0, 1.1 + abs(valence) * 0.45), 4)
+            observed_at = receipt.head.updated_at or self.tasks.now()
+            DreamFragmentPool(self.runtime).add_fragment(
+                dream_owner_key(job.context),
+                text=snippet,
+                source_kind="diary",
+                at=observed_at,
+                base_weight=weight,
+                valence=valence,
+                fragment_id=f"diary-{job.target.key.local_date}-r{receipt.head.revision}",
+            )
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception as error:  # noqa: BLE001 - diary is already committed
+            logger.warning(
+                "[CompanionV2] 写入日记梦境碎片失败 date=%s error_type=%s",
+                job.target.key.local_date,
+                type(error).__name__,
+            )
 
     def _try_save_inline_derivatives(self, job, receipt, raw_derivatives):
         """Persist valid inline derivatives with strict provenance; failure leaves the body intact."""

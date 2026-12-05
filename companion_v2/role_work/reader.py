@@ -138,21 +138,51 @@ class RoleReader:
             reflection = data["reflection"]
             if set(data) != {"reflection"} or not isinstance(reflection, str) or not reflection.strip() or len(reflection) > 8192:
                 raise ValueError("reading requires a bounded reflection")
+            completed_at = self.tasks.now()
             with self.runtime.transaction():
                 run.validate()
                 run.begin_effect()
                 operation = "reading-complete-" + digest(run.task.task_id)
                 saved = require(self.completion.record_completion(job.context, activity_id=job.activity.activity_id,
                     source=work.source, content_hash=work.content_hash, start_offset=work.start_offset,
-                    end_offset=work.end_offset, completed_at=self.tasks.now(),
+                    end_offset=work.end_offset, completed_at=completed_at,
                     expected_revision=job.activity.revision, operation_id=operation, reflection=reflection))
                 self._completed[run.task.task_id] = saved
                 run.record_operation(operation)
+            self._record_reading_dream_fragment(job, reflection, completed_at)
             return TaskResult("succeeded", effect="committed", result_ref=digest(saved),
                               receipt_ref=operation, operation_id=operation)
         except BaseException:
             self.gateway.ledger.discard(result.call_id)
             raise
+
+    def _record_reading_dream_fragment(self, job, reflection: str, completed_at: datetime) -> None:
+        """Seed the dream fragment pool with a real post-reading impression."""
+        try:
+            from companion_v2.role_work.life.dream_fragments import (
+                DreamFragmentPool,
+                dream_owner_key,
+                extract_fragment_snippet,
+                read_role_mood_valence,
+            )
+
+            snippet = extract_fragment_snippet(reflection)
+            if not snippet:
+                return
+            valence = read_role_mood_valence(self.runtime, job.context)
+            DreamFragmentPool(self.runtime).add_fragment(
+                dream_owner_key(job.context),
+                text=snippet,
+                source_kind="reading",
+                at=completed_at,
+                base_weight=1.0,
+                valence=valence,
+                fragment_id="reading-" + digest([job.activity.activity_id, job.activity.revision])[:24],
+            )
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception:  # noqa: BLE001 - reading commit must never fail on side-channel pool seed
+            pass
 
     @property
     def active_handles(self):

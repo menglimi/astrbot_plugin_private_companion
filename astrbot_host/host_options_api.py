@@ -34,7 +34,9 @@ VOICE_FIELDS = frozenset((*VOICE_SWITCHES, "probability", "private_probability",
 POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_probability", "back_times",
                          "model_reply_enabled", "model_reply_probability",
                          "context_reply_enabled", "context_delay_seconds",
-                         "poke_response_mode", "poke_decision_engine"))
+                         "poke_response_mode", "poke_decision_engine",
+                         "super_poke_enabled", "super_poke_probability",
+                         "super_poke_times", "super_poke_cooldown_seconds"))
 FORWARD_FIELDS = frozenset(("max_forwards", "max_nodes", "max_depth", "parse_nested"))
 QQ_REACTION_FIELDS = frozenset(("enabled", "emoji_id", "scope", "clear_after_reply", "picker_mode"))
 QQ_REACTION_SCOPES = frozenset(("all", "companion"))
@@ -133,7 +135,11 @@ class HostOptionsWebAPI:
                 "context_reply_enabled": poke_policy.context_reply_enabled,
                 "context_delay_seconds": poke_policy.context_delay_seconds,
                 "poke_response_mode": poke_policy.poke_response_mode,
-                "poke_decision_engine": poke_policy.poke_decision_engine}
+                "poke_decision_engine": poke_policy.poke_decision_engine,
+                "super_poke_enabled": poke_policy.super_poke_enabled,
+                "super_poke_probability": poke_policy.super_poke_probability,
+                "super_poke_times": poke_policy.super_poke_times,
+                "super_poke_cooldown_seconds": poke_policy.super_poke_cooldown_seconds}
         forward_intake = asdict(forward_policy)
         raw_qq_reaction = self._config_group(config, "qq_pre_reply_reaction")
         parsed_qq_reaction = read_qq_pre_reply_reaction_settings({"qq_pre_reply_reaction": raw_qq_reaction})

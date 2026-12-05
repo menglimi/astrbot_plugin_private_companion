@@ -345,7 +345,7 @@ def _cycle_round_context(timeline, *, enabled, default_guidance):
     return hint if default_guidance else None, hint is None
 
 
-def _round_user_instruction(job, mood_round):
+def _round_user_instruction(job, mood_round, *, post_wake_effect=None):
     """Per-round dynamic notes placed in the user message so the system prefix stays KV-cacheable."""
     parts = []
     if job["settings"]["mood_enabled"]:
@@ -367,6 +367,8 @@ def _round_user_instruction(job, mood_round):
         parts.append("本轮没有可用的角色技能资料：只依据其他材料安排活动，不要凭空假定角色擅长什么。")
     elif job["skills_partial"]:
         parts.append("本轮技能资料有条目上限，未列出的技能同样可能存在，不代表角色不会。")
+    if post_wake_effect is not None and getattr(post_wake_effect, "summary", ""):
+        parts.append("醒后梦境余温参考：" + post_wake_effect.summary)
     if job.get("intervention"):
         parts.append(STATE_INTERVENTION_INSTRUCTION.strip())
     return "\n".join(part for part in parts if part)
@@ -1743,7 +1745,8 @@ class StateMaintenance:
             + _static_skills_instruction()
             + combined_extra_instruction
         )
-        round_guidance = _round_user_instruction(job, mood_round)
+        pending_post_wake = self._pending_post_wake_effect(context, job["at"])
+        round_guidance = _round_user_instruction(job, mood_round, post_wake_effect=pending_post_wake)
         request = PromptRequest(BackgroundPromptTrigger(job["request_id"], context.actor.principal, context.scope, job["at"]),
             job["instruction"], SealedForegroundContext(materials, (), ()),
             static_instruction,
@@ -1831,6 +1834,10 @@ class StateMaintenance:
                     self._sanitize_status_levels(data)
                     mood_error = self._retain_previous_mood(job, data)
                 run.begin_effect()
+                if pending_post_wake is not None:
+                    data = self._apply_post_wake_energy_in_txn(
+                        connection, context, data, pending_post_wake, at=job["at"],
+                    )
                 receipt = self.service.write(context, data=data, expected_revision=job["revision"],
                     operation_key=run.task.task_id, sources=job["sources"], projected_inputs=True,
                     mood_interest=(mood_round["interest"] if mood_round["gate"] == "open" and mood_error is None
@@ -1869,6 +1876,7 @@ class StateMaintenance:
                 dirty_at = self._trailing_refresh_dirty.pop(role_schedule_key(context), None)
                 if dirty_at is not None and dirty_at > job["at"]:
                     self._schedule_trailing_refresh(context, dirty_at)
+            self._record_chat_dream_fragment(job, data)
             return TaskResult("succeeded", effect="committed", result_ref=digest(receipt),
                 receipt_ref=receipt["operation_id"], operation_id=receipt["operation_id"])
         except BaseException as error:
@@ -1880,6 +1888,89 @@ class StateMaintenance:
             if run.task.task_id not in self.committed:
                 self.gateway.ledger.discard(result.call_id)
             raise
+
+    def _pending_post_wake_effect(self, context, at):
+        """Peek an unconsumed bounded post-wake dream energy shift for this role."""
+        try:
+            from companion_v2.role_work.life.dream_fragments import DreamFragmentPool, dream_owner_key
+
+            return DreamFragmentPool(self.runtime).pending_post_wake_effect(
+                dream_owner_key(context), at=at,
+            )
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception:
+            return None
+
+    def _apply_post_wake_energy_in_txn(self, connection, context, data, pending_effect, *, at):
+        """Atomically consume the post-wake dream energy delta once inside the state commit."""
+        try:
+            from companion_v2.role_work.life.dream_fragments import (
+                DreamFragmentPool,
+                apply_post_wake_energy_delta,
+                dream_owner_key,
+            )
+
+            consumed = DreamFragmentPool(self.runtime).consume_post_wake_effect(
+                dream_owner_key(context),
+                at=at,
+                computed_at=pending_effect.computed_at,
+                connection=connection,
+            )
+            if consumed is None or not isinstance(data, dict):
+                return data
+            current_energy = data.get("energy")
+            if type(current_energy) is int and not isinstance(current_energy, bool):
+                return {**data, "energy": apply_post_wake_energy_delta(current_energy, consumed.energy_delta)}
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception:
+            return data
+        return data
+
+    def _record_chat_dream_fragment(self, job, data):
+        """Seed the dream pool from real private dialogue and four-axis mood shifts."""
+        try:
+            from companion_v2.role_work.life.dream_fragments import (
+                DreamFragmentPool,
+                dream_owner_key,
+                extract_fragment_snippet,
+                mood_to_valence,
+            )
+
+            context = job["context"]
+            if context.scope.kind is not ScopeKind.PRIVATE:
+                return
+            valence = mood_to_valence(data.get("mood") if isinstance(data, dict) else None)
+            dialogue = job.get("intervention_dialogue") or job.get("recent_dialogue") or ()
+            snippet = ""
+            if isinstance(dialogue, (list, tuple)):
+                for turn in reversed(dialogue):
+                    if isinstance(turn, dict) and str(turn.get("text") or "").strip():
+                        snippet = extract_fragment_snippet(str(turn.get("text") or ""))
+                        if snippet:
+                            break
+            if not snippet and isinstance(data, dict) and abs(valence) >= 0.2:
+                mood_val = data.get("mood")
+                desc = mood_val.get("description") if isinstance(mood_val, dict) else mood_val
+                if isinstance(desc, str):
+                    snippet = extract_fragment_snippet(desc)
+            if not snippet:
+                return
+            weight = round(min(2.0, 0.95 + abs(valence) * 0.65), 4)
+            DreamFragmentPool(self.runtime).add_fragment(
+                dream_owner_key(context),
+                text=snippet,
+                source_kind="chat",
+                at=job["at"],
+                base_weight=weight,
+                valence=valence,
+                fragment_id="chat-" + digest([job["request_id"], snippet.casefold()])[:24],
+            )
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception:
+            pass
 
     def collect_reaped_workers(self):
         """Reap completed background workers on the owning event loop."""
