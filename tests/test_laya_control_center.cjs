@@ -532,3 +532,29 @@ test("all 6 scattered subpages include lightweight jump banners and new assets s
   assert.match(hubCss, /\.laya-hub-status-chip\{[^}]*border-radius:var\(--r-md\)/, "multi-line-capable status chip must use card radius var(--r-md)");
   assert.doesNotMatch(hubJs, /icon:\s*["']sparkles["']|✨/, "laya-control-center.js must use crisp geometric icons instead of AI sparkles");
 });
+
+test("index.html wires laya-control-center.js inside companion-full-assets before decision-page.js and page-build.json stays synced", () => {
+  const indexHtml = readPage("index.html");
+  const manifest = JSON.parse(readPage("page-build.json"));
+
+  const templateMatch = indexHtml.match(/<template\s+id="companion-full-assets">([\s\S]*?)<\/template>/);
+  assert.ok(templateMatch, "index.html must contain <template id=\"companion-full-assets\">");
+  const fullAssets = templateMatch[1];
+
+  const layaMatch = fullAssets.match(/<script\s+defer\s+src="laya-control-center\.js\?v=([0-9a-f]{12})"><\/script>/);
+  assert.ok(layaMatch, "companion-full-assets must include deferred laya-control-center.js with 12-char version hash");
+
+  const decisionIndex = fullAssets.indexOf('src="decision-page.js');
+  const modelsIndex = fullAssets.indexOf('src="models-page.js');
+  const layaIndex = fullAssets.indexOf('src="laya-control-center.js');
+  assert.ok(decisionIndex > layaIndex, "laya-control-center.js must load before decision-page.js");
+  assert.ok(modelsIndex > layaIndex, "laya-control-center.js must load before models-page.js");
+
+  assert.ok(manifest.files["laya-control-center.js"], "page-build.json must track laya-control-center.js");
+  assert.ok(manifest.files["laya-control-center.css"], "page-build.json must track laya-control-center.css");
+  assert.equal(
+    layaMatch[1],
+    manifest.files["laya-control-center.js"].slice(0, 12),
+    "index.html version query must match synced page-build.json digest"
+  );
+});

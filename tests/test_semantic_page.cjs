@@ -18,7 +18,7 @@ function catalog(kind, name) {
   };
 }
 
-function harness(group = false) {
+function harness(group = false, extraGlobals = {}) {
   const requests = [];
   let nextTimerId = 1;
   const timers = new Map();
@@ -62,6 +62,7 @@ function harness(group = false) {
   vm.runInNewContext(source, {
     window, AbortController, FormData: FormDataStub, FileReader: FileReaderStub,
     setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
+    ...extraGlobals,
   });
   function root() {
     const handlers = {};
@@ -1787,4 +1788,119 @@ test('dedup in-place collapse CSS respects reduced motion and theme tokens', () 
   assert.match(styles, /:root\[data-motion="off"\]\s+\.semantic-dedup-group/);
   assert.match(styles, /\.semantic-filter-dot\{[^}]*var\(--t-warn\)/);
   assert.match(styles, /\.semantic-dedup-done\{/);
+});
+
+test('rapid double-merge during 180ms collapse animation guards concurrent merges and commits sequential merges without drop', async () => {
+  const {page, requests, root, timers, flushTimers} = harness(false, {
+    document: {
+      documentElement: {dataset: {motion: 'full'}},
+      body: {classList: {contains: () => false}},
+    },
+  });
+  const node = root();
+  const token1 = '1'.repeat(64);
+  const token2 = '2'.repeat(64);
+  const token3 = '3'.repeat(64);
+  const cards = {
+    'g1-keep': {classes: new Set(), classList: {add(c) { this.classes.add(c); }}},
+    'g2-keep': {classes: new Set(), classList: {add(c) { this.classes.add(c); }}},
+  };
+  cards['g1-keep'].classList.classes = cards['g1-keep'].classes;
+  cards['g2-keep'].classList.classes = cards['g2-keep'].classes;
+  node.querySelector = selector => {
+    const match = selector.match(/^\[data-semantic-dedup-group-card="([^"]+)"\]$/);
+    return match ? (cards[match[1]] || null) : null;
+  };
+
+  page.mount(node, {view: 'expression'});
+  const items = [
+    {id: 'g1-keep', kind: 'reaction', revision: 1, enabled: true, payload: {name: '甲主图'}},
+    {id: 'g1-dup', kind: 'reaction', revision: 1, enabled: true, payload: {name: '甲副本'}},
+    {id: 'g2-keep', kind: 'reaction', revision: 1, enabled: true, payload: {name: '乙主图'}},
+    {id: 'g2-dup', kind: 'reaction', revision: 1, enabled: true, payload: {name: '乙副本'}},
+    {id: 's-left', kind: 'reaction', revision: 1, enabled: true, payload: {name: '相似左'}},
+    {id: 's-right', kind: 'reaction', revision: 1, enabled: true, payload: {name: '相似右'}},
+  ];
+  requests[0].resolve({
+    ...settingsCatalog(),
+    catalog: {reaction: {total: 6, enabled: 6, disabled: 0, dedup_edit_token: token1}},
+    items,
+  });
+  await flush();
+
+  node.click('[data-semantic]', {semantic: 'scan-duplicates'});
+  requests[1].resolve({
+    edit_token: token1,
+    total_scanned: 6,
+    awaiting_duplicates: [],
+    library_duplicate_groups: [
+      {
+        group_id: 'g1-keep',
+        keep: {id: 'g1-keep', revision: 1, enabled: true, title: '甲主图'},
+        remove: [{id: 'g1-dup', revision: 1, enabled: true, title: '甲副本', similarity: 0.99}],
+      },
+      {
+        group_id: 'g2-keep',
+        keep: {id: 'g2-keep', revision: 1, enabled: true, title: '乙主图'},
+        remove: [{id: 'g2-dup', revision: 1, enabled: true, title: '乙副本', similarity: 0.99}],
+      },
+    ],
+    similar_pairs: [
+      {
+        left: {id: 's-left', revision: 1, enabled: true, title: '相似左'},
+        right: {id: 's-right', revision: 1, enabled: true, title: '相似右'},
+        kind: 'caption_variant',
+        label: '疑似相似',
+        similarity: 0.9,
+      },
+    ],
+    tombstone_stats: {total: 0},
+  });
+  await flush();
+
+  // Click group 1 -> starts 180ms collapse animation.
+  await node.click('[data-semantic-merge-group]', {semanticMergeGroup: 'g1-keep'});
+  assert.ok(cards['g1-keep'].classes.has('is-merging-out'));
+  assert.equal(timers.size, 1, 'only group 1 collapse timer is scheduled');
+
+  // Rapidly click group 2 and a soft pair before group 1 finishes collapsing -> both must be guarded.
+  await node.click('[data-semantic-merge-group]', {semanticMergeGroup: 'g2-keep'});
+  await node.click('[data-semantic-soft-merge]', {semanticSoftMerge: 's-left::s-right'});
+  assert.equal(cards['g2-keep'].classes.has('is-merging-out'), false, 'group 2 must not collapse concurrently');
+  assert.equal(timers.size, 1, 'no second collapse or soft-merge timer should be scheduled');
+  assert.equal(requests.length, 2, 'no backend POST yet during collapse');
+
+  // Complete group 1 collapse -> group 1 enters pendingSoftMerge, group 2 stays intact.
+  flushTimers();
+  assert.match(node.innerHTML, /semantic-undo-toast/);
+  assert.match(node.innerHTML, /data-semantic-merge-group="g2-keep"/, 'group 2 must still be available');
+  assert.doesNotMatch(node.innerHTML, /data-semantic-merge-group="g1-keep"/);
+
+  // Now click group 2 -> commits group 1 to backend first, then starts collapsing group 2!
+  const clickG2 = node.click('[data-semantic-merge-group]', {semanticMergeGroup: 'g2-keep'});
+  assert.equal(requests.length, 3, 'group 1 must be committed via POST before staging group 2');
+  assert.equal(requests[2].values.action, 'cleanup_reaction_duplicates');
+  assert.deepEqual(Array.from(requests[2].values.merge_pairs, p => p.remove_id), ['g1-dup']);
+  requests[2].resolve({
+    removed_awaiting_ids: [], removed_awaiting_count: 0,
+    merged_pairs: [{keep_id: 'g1-keep', remove_id: 'g1-dup', keep_revision: 2}],
+    merged_count: 1, skipped: [], edit_token: token2,
+  });
+  await clickG2;
+  await flush();
+  assert.ok(cards['g2-keep'].classes.has('is-merging-out'), 'group 2 begins collapsing after group 1 commits');
+
+  // Finish group 2 collapse + commit timer -> group 2 commits with updated token2!
+  flushTimers();
+  flushTimers();
+  assert.equal(requests.length, 4, 'group 2 must also commit via POST');
+  assert.equal(requests[3].values.edit_token, token2);
+  assert.deepEqual(Array.from(requests[3].values.merge_pairs, p => p.remove_id), ['g2-dup']);
+  requests[3].resolve({
+    removed_awaiting_ids: [], removed_awaiting_count: 0,
+    merged_pairs: [{keep_id: 'g2-keep', remove_id: 'g2-dup', keep_revision: 2}],
+    merged_count: 1, skipped: [], edit_token: token3,
+  });
+  await flush();
+  page.unmount();
 });
