@@ -3981,3 +3981,132 @@ test('stale model banner parses by_provider/items & remaining_stale arrays and r
   await flush();
   hg.page.unmount();
 });
+
+test('batch assign and quick-group applySlot preserve valid multi-fallback providers and only strip stale or colliding entries', async () => {
+  const mkMultiStatus = () => {
+    const data = status();
+    data.tasks = [
+      editable('conversation.poke_reply', 'primary'),
+      editable('memory.reflect', 'primary'),
+      editable('calendar.plan', 'primary'),
+    ];
+    data.tasks[0].fields.fallback = {
+      value: 'secondary\ntertiary', inherited_value: '', source: 'window', inherited_source: 'default', explicit: true,
+    };
+    data.tasks[1].fields.fallback = {
+      value: 'secondary\ntertiary', inherited_value: '', source: 'window', inherited_source: 'default', explicit: true,
+    };
+    data.tasks[2].fields.fallback = {
+      value: 'ghost-removed\ntertiary', inherited_value: '', source: 'window', inherited_source: 'default', explicit: true,
+    };
+    data.providers = [
+      { id: 'primary', model: 'm1', capabilities: ['text'], max_output_tokens: 8192 },
+      { id: 'secondary', model: 'm2', capabilities: ['text'], max_output_tokens: 8192 },
+      { id: 'tertiary', model: 'm3', capabilities: ['text'], max_output_tokens: 8192 },
+      { id: 'quaternary', model: 'm4', capabilities: ['text'], max_output_tokens: 8192 },
+    ];
+    return data;
+  };
+
+  // 1. Multi-select assign() with clearStaleFallback ON (default)
+  const h1 = harness();
+  const node1 = h1.root();
+  h1.page.mount(node1);
+  try {
+    h1.requests[0].resolve(mkMultiStatus());
+    await flush();
+    node1.click('[data-model-sub]', { modelSub: 'cfg' });
+    node1.click('[data-model-pick]', { modelPick: 'conversation.poke_reply' });
+    node1.click('[data-model-pick]', { modelPick: 'calendar.plan' });
+    // Assign quaternary: poke_reply has valid ["secondary", "tertiary"] -> untouched;
+    // calendar.plan has ["ghost-removed", "tertiary"] -> strips ghost-removed, keeps "tertiary".
+    node1.change('[data-model-assign]', { value: 'quaternary', matches: () => true });
+
+    node1.click('[data-model-action]', { modelAction: 'save-one', modelKind: 'conversation.poke_reply' });
+    const pokePost = h1.requests.at(-1);
+    assert.equal(pokePost.method, 'POST');
+    assert.equal(pokePost.values.kind, 'conversation.poke_reply');
+    assert.equal(pokePost.values.changes.provider, 'quaternary');
+    assert.equal(Object.hasOwn(pokePost.values.changes, 'fallback'), false, 'valid multi-fallback must not be wiped');
+    pokePost.resolve({ replayed: false, task: editable('conversation.poke_reply', 'quaternary') });
+    await flush();
+
+    node1.click('[data-model-action]', { modelAction: 'save-one', modelKind: 'calendar.plan' });
+    const calPost = h1.requests.at(-1);
+    assert.equal(calPost.method, 'POST');
+    assert.equal(calPost.values.kind, 'calendar.plan');
+    assert.equal(calPost.values.changes.provider, 'quaternary');
+    assert.equal(calPost.values.changes.fallback, 'tertiary', 'stale entry removed while valid fallback preserved');
+    calPost.resolve({ replayed: false, task: editable('calendar.plan', 'quaternary') });
+    await flush();
+
+    // Now select memory.reflect (fallback "secondary\ntertiary") and assign "secondary" -> strips colliding "secondary", keeps "tertiary"
+    node1.click('[data-model-pick]', { modelPick: 'conversation.poke_reply' });
+    node1.click('[data-model-pick]', { modelPick: 'calendar.plan' });
+    node1.click('[data-model-pick]', { modelPick: 'memory.reflect' });
+    node1.change('[data-model-assign]', { value: 'secondary', matches: () => true });
+    node1.click('[data-model-action]', { modelAction: 'save-one', modelKind: 'memory.reflect' });
+    const memPost = h1.requests.at(-1);
+    assert.equal(memPost.method, 'POST');
+    assert.equal(memPost.values.kind, 'memory.reflect');
+    assert.equal(memPost.values.changes.provider, 'secondary');
+    assert.equal(memPost.values.changes.fallback, 'tertiary', 'colliding entry stripped while second fallback preserved');
+    memPost.resolve({ replayed: false, task: editable('memory.reflect', 'secondary') });
+    await flush();
+  } finally {
+    h1.page.unmount();
+  }
+
+  // 2. Quick-group applySlot() with fallback="__keep__" and clearStaleFallback ON (default)
+  const h2 = harness();
+  const node2 = h2.root();
+  const slotData = mkMultiStatus();
+  slotData.tasks = [
+    editable('conversation.poke_reply', 'primary'),
+    editable('conversation.image_narration', 'primary', ['text', 'image']),
+  ];
+  slotData.tasks[0].fields.fallback = {
+    value: 'secondary\ntertiary', inherited_value: '', source: 'window', inherited_source: 'default', explicit: true,
+  };
+  slotData.tasks[1].fields.fallback = {
+    value: 'ghost-removed\ntertiary', inherited_value: '', source: 'window', inherited_source: 'default', explicit: true,
+  };
+  slotData.providers = [
+    { id: 'primary', model: 'm1', capabilities: ['text', 'image'], max_output_tokens: 8192 },
+    { id: 'secondary', model: 'm2', capabilities: ['text', 'image'], max_output_tokens: 8192 },
+    { id: 'tertiary', model: 'm3', capabilities: ['text', 'image'], max_output_tokens: 8192 },
+    { id: 'quaternary', model: 'm4', capabilities: ['text', 'image'], max_output_tokens: 8192 },
+  ];
+  h2.page.mount(node2);
+  try {
+    h2.requests[0].resolve(slotData);
+    await flush();
+    node2.click('[data-model-quick-toggle]');
+    node2.change('[data-model-slot]', { modelSlot: '对话', value: 'quaternary' });
+    node2.change('[data-model-slot-fallback]', { modelSlotFallback: '对话', value: '__keep__' });
+    node2.click('[data-model-slot-apply]', { modelSlotApply: '对话' });
+
+    const slotPosts = new Map();
+    for (let i = 0; i < 2; i++) {
+      const req = h2.requests.at(-1);
+      assert.equal(req.method, 'POST');
+      slotPosts.set(req.values.kind, req.values.changes);
+      req.resolve({ replayed: false, task: editable(req.values.kind, 'quaternary', ['text', 'image']) });
+      await flush();
+    }
+    assert.equal(slotPosts.get('conversation.poke_reply').provider, 'quaternary');
+    assert.equal(
+      Object.hasOwn(slotPosts.get('conversation.poke_reply'), 'fallback'),
+      false,
+      'applySlot must keep valid multi-fallback intact'
+    );
+    assert.equal(slotPosts.get('conversation.image_narration').provider, 'quaternary');
+    assert.equal(
+      slotPosts.get('conversation.image_narration').fallback,
+      'tertiary',
+      'applySlot must strip only stale fallback entry and keep valid fallback'
+    );
+  } finally {
+    h2.page.unmount();
+  }
+});

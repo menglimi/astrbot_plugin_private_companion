@@ -370,13 +370,16 @@ class LocalRoleTools:
                 elif self.semantic is not None and action in self.semantic.actions:
                     reason = self.semantic.catalog_filter_reason(context, action)
                 elif action in self.group_memory.actions:
-                    try:
-                        self.group_memory.memory.access.check(context)
-                        if action in self.group_memory.mutations:
-                            self.group_memory.memory.access.check(context, "group.memory.write")
-                        reason = "owner_action_unavailable"
-                    except TaskError as error:
-                        reason = error.code
+                    if self._group_memory_is_external(context):
+                        reason = "memory_delegated_to_external_provider"
+                    else:
+                        try:
+                            self.group_memory.memory.access.check(context)
+                            if action in self.group_memory.mutations:
+                                self.group_memory.memory.access.check(context, "group.memory.write")
+                            reason = "owner_action_unavailable"
+                        except TaskError as error:
+                            reason = error.code
                 elif action in self.acquaintance.actions:
                     reason = "acquaintance_unavailable_or_not_authorized"
                 elif self.external is not None and action in self.external.actions:
@@ -392,7 +395,7 @@ class LocalRoleTools:
                     reason = access.failure.code
             elif self.external is not None and action in self.external.actions:
                 reason = external_filter_reasons.get(action, "extension_unavailable_or_not_authorized")
-            elif self._memory_is_external() and action in getattr(self.memory, "actions", ()):
+            elif self._memory_is_external(context) and action in getattr(self.memory, "actions", ()):
                 reason = "memory_delegated_to_external_provider"
             withheld.append({"action": action, "reason": reason})
         return tuple(withheld[:128])
@@ -406,7 +409,7 @@ class LocalRoleTools:
             filters = self.catalog_diagnostics(context, offered, external_filter_reasons)
         return offered, filters
 
-    def _memory_is_external(self) -> bool:
+    def _memory_is_external(self, context=None) -> bool:
         """这段时期 ``memory.*`` 是否已经交给别家插件对外提供。
 
         判定不可用时返回 ``False``（= 自己来）：宁可两边都给工具（看得见、能修），
@@ -414,11 +417,17 @@ class LocalRoleTools:
         """
 
         memory_context = self.messages.memory_context
-        # 问的是与注入侧同一句话（``MemoryContext.delegated()``），所以两处不可能
+        # 问的是与注入侧同一句话（``MemoryContext.delegated(context)``），所以两处不可能
         # 出现「一边让位、另一边还在给工具」的分裂：让位期间模型一套记忆工具都
         # 拿不到，也就没有第二个库可写。判定不可用时倒向「自己来」（宁可两边都给，
         # 也不要两边都不给而没人说明）。
-        return self.memory is not None and memory_context is not None and memory_context.delegated()
+        return self.memory is not None and memory_context is not None and memory_context.delegated(context)
+
+    def _group_memory_is_external(self, context=None) -> bool:
+        """这段时期群聊记忆工具是否随 ``memory.delegate_group_memory`` 一并让位。"""
+        memory_context = self.messages.memory_context
+        group_delegated = getattr(memory_context, "group_delegated", None)
+        return bool(callable(group_delegated) and group_delegated(context))
 
     def _catalog_for(self, context, batch_id=None, external_filter_reasons=None):
         semantic = self.semantic.catalog_for(context, batch_id) if self.semantic is not None else ()
@@ -447,14 +456,15 @@ class LocalRoleTools:
                     allowed_external_actions = GROUP_EXTERNAL_ACTIONS - GROUP_IMAGE_ACTIONS
                     if external_filter_reasons is not None:
                         external_filter_reasons.update({action: denial[0] for action in image_actions})
+            group_memory_tools = () if self._group_memory_is_external(context) else self.group_memory.catalog_for(context)
             return semantic + self.acquaintance.catalog_for(context) + self.group_participation.catalog_for(context) \
-                + self.group_memory.catalog_for(context) + self.web.catalog_for(context) + tuple(
+                + group_memory_tools + self.web.catalog_for(context) + tuple(
                 tool for tool in external if tool.action in allowed_external_actions)
         # 唯一决定「模型这一轮看到哪些工具」的地方，所以记忆让位的门也设在这里：
         # 让位时 ``memory.*`` 既不进 filtered、也不进 catalog_for 的结果，模型那边
         # 一套记忆工具都没有。只让位注入而留着工具，模型就会把新记忆写进第二个库，
         # 那正是这次要消掉的重复实现。
-        memory = self.memory if not self._memory_is_external() else None
+        memory = self.memory if not self._memory_is_external(context) else None
         # 归属判定用的是「没有让位时的」记忆动作集合，而不是上面那个可能已被置空的
         # ``memory``：base 是按 ``action not in filtered`` 过滤的，如果让位时 filtered
         # 里没有记忆动作，构造期加进 self.catalog 的那几个就会从 base 漏给模型。
@@ -777,7 +787,7 @@ class LocalRoleTools:
             instructions += "\n" + ACQUAINTANCE_INSTRUCTION
         # 与工具目录同一道门：让位期连记忆用法说明都不进提示词，否则模型会照着
         # 说明去找一套并不存在的 ``memory.*`` 工具。
-        memory = self.memory if not self._memory_is_external() else None
+        memory = self.memory if not self._memory_is_external(context) else None
         if memory is not None and memory.catalog_for(context):
             instructions += memory.instruction
         if self.growth is not None and self.growth.catalog_for(context):
@@ -822,9 +832,11 @@ class LocalRoleTools:
                 return self.group_participation.execute(context, run.task.spec.request_ref, call.call_id, call.action, arguments)
             if call.action in self.acquaintance.actions:
                 return self.acquaintance.execute(context, run.task.spec.request_ref, call.call_id, call.action, arguments)
+            if self._group_memory_is_external(context):
+                raise TaskError("memory_access_denied", "group memory is currently provided by another plugin")
             return self.group_memory.execute(context, run.task.spec.request_ref, call.call_id, call.action, arguments)
         if self.memory is not None and call.action in self.memory.actions:
-            if self._memory_is_external():
+            if self._memory_is_external(context):
                 # 目录里已经没有这些工具了；能走到这里说明调用方拿的是旧目录或伪造的
                 # 动作。拒绝而不是照做：照做就会把记忆写进第二个库。
                 raise TaskError("memory_access_denied", "memory is currently provided by another plugin")

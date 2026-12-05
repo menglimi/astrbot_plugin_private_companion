@@ -373,6 +373,42 @@ class ExtraSlimmingAndHoistTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(elapsed, 0.22, f"Expected concurrent prefetch (<0.22s), took {elapsed:.3f}s")
         self.assertTrue(prompt.sections)
 
+    async def test_build_core_reply_prompt_async_forwards_laya_decision_and_matches_sync_signature(self):
+        import inspect
+        from unittest.mock import patch
+
+        sync_params = set(inspect.signature(build_core_reply_prompt).parameters)
+        async_params = set(inspect.signature(build_core_reply_prompt_async).parameters)
+        self.assertTrue(
+            sync_params.issubset(async_params),
+            f"build_core_reply_prompt_async missing parameters: {sorted(sync_params - async_params)}",
+        )
+
+        app = NS(
+            messages=_stub_messages(),
+            perception_settings=NS(capture=lambda *_a: {"settings": _stub_settings()}),
+            router=NS(profiles={}),
+        )
+        laya_decision = {"reply_intent": "comfort", "reply_style": "gentle"}
+        captured_kwargs = {}
+        real_sync = build_core_reply_prompt
+
+        def _spy(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return real_sync(*args, **kwargs)
+
+        with patch("astrbot_host.core_reply_context.build_core_reply_prompt", side_effect=_spy):
+            prompt = await build_core_reply_prompt_async(
+                app,
+                _private_context(),
+                NS(text="有点累", event_id="e-laya"),
+                at=AT,
+                laya_decision=laya_decision,
+            )
+
+        self.assertIs(captured_kwargs.get("laya_decision"), laya_decision)
+        self.assertTrue(prompt.sections)
+
 
 class ExpressionReviewCircuitBreakerTests(unittest.IsolatedAsyncioTestCase):
     async def test_three_consecutive_failures_trip_circuit_and_avoid_pending_leak(self):

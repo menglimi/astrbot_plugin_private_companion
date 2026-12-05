@@ -147,7 +147,8 @@ def resolve_relay_permission_intent(text: str, *, turn_intent_bundle=None) -> tu
     Offline fallback also enforces mutual exclusion with rejection precedence.
     """
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("host_tool_hint"):
+    if (bundle is not None and bundle.is_laya_bundle
+            and (bundle.evaluated_host_tool("relay_confirm") or bundle.evaluated_host_tool("relay_reject"))):
         if bundle.host_tool_hint == "relay_confirm":
             return True, False
         if bundle.host_tool_hint == "relay_reject":

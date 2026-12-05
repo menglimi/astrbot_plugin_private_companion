@@ -522,10 +522,13 @@ class QzoneLifePublisher:
         if self._injected_gate is not None:
             return self._injected_gate
         laya_resolver = getattr(application, "laya_decision_resolver", None)
+        from .persona_workshop_api import _session_provider_id
+
         return QzoneHybridGate(
             laya_resolver=laya_resolver,
             llm_provider_resolver=lambda ctx, *, at=None, fallback_provider=None: resolve_routed_light_provider(
                 self.controller, session, application, ctx, at=at, fallback_provider=fallback_provider,
+                session_provider_id_resolver=_session_provider_id,
             ),
         )
 

@@ -483,6 +483,56 @@ class PrivateCoreReplyAdmissionTests(MultiFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(self.app.runtime.read_all("SELECT batch_id FROM conversation_batches", ()), ())
         self.assertEqual(self.native.provider.client.state.calls, [])
 
+    async def test_prepare_core_reply_rejects_already_recalled_message_before_admission(self):
+        from companion_v2.conversation.recalls import MessageRecall
+        from companion_v2.foundation.refs import ScopeKind
+
+        event = self.event(identifier="-100101", text="你能看到我的具体位置吗？\n我目前在一什么方式出行？")
+        target = self.controller.target_for_event(event)
+        prepared_ctx = (await self.controller.prepare_core_reply_context(event, target)).unwrap()
+        scope = prepared_ctx.context.scope
+        recall = MessageRecall(
+            scope.installation_id, scope.platform, scope.bot_id, scope.account_id,
+            ScopeKind.PRIVATE, scope.native_scope_id, "-100101", scope.native_scope_id,
+        )
+        self.app.platform_recall(recall).unwrap()
+
+        result = await self.controller.prepare_core_reply(event, target, plan=prepared_ctx)
+
+        self.assertFalse(result.is_success)
+        self.assertEqual(result.failure.code, "message_withdrawn")
+
+    async def test_authorize_core_reply_allows_turn_when_recalled_first_has_surviving_followup(self):
+        from companion_v2.conversation.recalls import MessageRecall
+        from companion_v2.foundation.refs import ScopeKind
+
+        event = self.event(identifier="-100101", text="你能看到我的具体位置吗？\n我目前在一什么方式出行？")
+        target = self.controller.target_for_event(event)
+        prepared = (await self.controller.prepare_core_reply(event, target)).unwrap()
+        scope = prepared["context"].scope
+
+        # First message is recalled, but corrected follow-up "-100102" survives.
+        recall_first = MessageRecall(
+            scope.installation_id, scope.platform, scope.bot_id, scope.account_id,
+            ScopeKind.PRIVATE, scope.native_scope_id, "-100101", scope.native_scope_id,
+        )
+        self.app.platform_recall(recall_first).unwrap()
+        prepared["surviving_event_ids"] = ("-100102",)
+
+        allowed = await self.controller.authorize_core_reply(event, target, prepared)
+        self.assertTrue(allowed.is_success, allowed.failure)
+
+        # Once the surviving follow-up is also recalled, authorization denies with message_withdrawn.
+        recall_second = MessageRecall(
+            scope.installation_id, scope.platform, scope.bot_id, scope.account_id,
+            ScopeKind.PRIVATE, scope.native_scope_id, "-100102", scope.native_scope_id,
+        )
+        self.app.platform_recall(recall_second).unwrap()
+
+        denied = await self.controller.authorize_core_reply(event, target, prepared)
+        self.assertFalse(denied.is_success)
+        self.assertEqual(denied.failure.code, "message_withdrawn")
+
 
 class GroupCoreReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

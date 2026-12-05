@@ -1697,9 +1697,10 @@ window.CompanionModelsPage = (() => {
         draft.inherited.provider = false; draft.values.provider = providerId; taskChanged = true;
       }
       if (clearStale) {
-        const curFb = rowFallback(task, draft);
-        if (curFb && (!loaded.has(curFb) || curFb === providerId)) {
-          draft.inherited.fallback = false; draft.values.fallback = "";
+        const curFbList = fallbackList(rowFallback(task, draft));
+        const nextFbList = curFbList.filter(id => loaded.has(id) && id !== providerId);
+        if (nextFbList.length !== curFbList.length) {
+          draft.inherited.fallback = false; draft.values.fallback = fallbackText(nextFbList);
           if (task.fields.fallback?.cleared || task.fields.fallback?.replaced) draft.chosen.fallback = true;
           clearedStale.push(taskName(kind).label);
           taskChanged = true;
@@ -2233,6 +2234,8 @@ window.CompanionModelsPage = (() => {
     finally { v.catalogLoading = false; if (current(ticket, s)) render(); } }
 
   const ttsSelected = v => (v.catalog && v.catalog.items || []).find(item => item.id === v.editorId) || null;
+  // 同一 Provider 类型可以有多个模板（Breeze 云端 / 本地），用 type+variant 作为下拉值。
+  const ttsTemplateKey = template => `${template.type}::${template.variant || ""}`;
   function ttsValues(v, item) { if (!v.editorValues[item.id]) { const values = {};
       for (const field of item.fields) values[field.key] = field.secret ? "" : (field.value === null || field.value === undefined ? "" : field.value);
       values.enable = item.enable; v.editorValues[item.id] = values; }
@@ -2287,7 +2290,7 @@ window.CompanionModelsPage = (() => {
     if (item) v.editorId = item.id;
      const creating = v.creating;
      const templates = v.catalog.templates || [];
-     const createType = v.createDraft.type || (templates[0] && templates[0].type) || "";
+     const createKey = v.createDraft.key || (templates[0] ? ttsTemplateKey(templates[0]) : "");
      const fields = item && item.fields ? [...item.fields].sort((left, right) => ttsFieldRank(left) - ttsFieldRank(right)) : [];
      const values = item ? ttsValues(v, item) : null;
      const fieldGroups = [["connection", "连接与凭据"], ["voice", "模型与音色"], ["advanced", "高级参数"]];
@@ -2300,10 +2303,10 @@ window.CompanionModelsPage = (() => {
         <button type="button" class="button small" data-tts-create-toggle ${v.ttsBusy ? "disabled" : ""}>${creating ? "收起新建" : "+ 新建语音服务"}</button></div>
       ${creating ? `<div class="model-vcreate">
           <label class="model-fd"><span class="model-cap">提供商类型</span>
-            <select data-tts-type>${templates.map(template => `<option value="${esc(template.type)}" ${template.type === createType ? "selected" : ""}>${esc(template.label)}</option>`).join("")}</select></label>
+            <select data-tts-type>${templates.map(template => `<option value="${esc(ttsTemplateKey(template))}" ${ttsTemplateKey(template) === createKey ? "selected" : ""}>${esc(template.label)}</option>`).join("")}</select></label>
           <label class="model-fd"><span class="model-cap">服务标识 <em>字母、数字、点、下划线、冒号、短横线</em></span>
             <input data-tts-id value="${esc(v.createDraft.id)}" placeholder="例如 fishaudio-ja"></label>
-          <div class="model-editor-actions"><button type="button" class="button small primary" data-tts-create ${v.ttsBusy || !createType ? "disabled" : ""}>创建（默认停用）</button></div>
+          <div class="model-editor-actions"><button type="button" class="button small primary" data-tts-create ${v.ttsBusy || !createKey ? "disabled" : ""}>创建（默认停用）</button></div>
         </div>` : ""}
       ${items.length ? `<label class="model-fd"><span class="model-cap">编辑对象</span>
           <select data-tts-pick>${items.map(option => `<option value="${esc(option.id)}" ${option.id === (item && item.id) ? "selected" : ""}>${esc(option.id)} · ${esc(option.label)}${option.enable ? " · 已启用" : " · 停用"}${option.loaded ? "" : " · 未加载"}</option>`).join("")}</select></label>` : '<p class="model-empty">还没有可管理的语音服务。</p>'}
@@ -2321,14 +2324,18 @@ window.CompanionModelsPage = (() => {
     </div>`; }
 
   async function ttsCreate(s) { const v = s.voice; if (v.ttsBusy) return;
-    const providerType = v.createDraft.type || (v.catalog && v.catalog.templates && v.catalog.templates[0] && v.catalog.templates[0].type) || "";
+    const templates = v.catalog && v.catalog.templates || [];
+    const template = templates.find(item => ttsTemplateKey(item) === v.createDraft.key) || templates[0] || null;
+    const providerType = template ? template.type : "";
     const providerId = String(v.createDraft.id || "").trim();
-    if (!providerType || !providerId) { v.bad = true; v.notice = "先选择类型并填写服务标识。"; render(); return; }
+    if (!providerType || !providerId) { v.bad = true; v.notice = "先选择模板并填写服务标识。"; render(); return; }
     const ticket = version; v.ttsBusy = true; v.notice = "正在创建语音服务…"; render();
-    try { const data = await api("POST", path + "/tts/providers/create", {type: providerType, id: providerId}, 30000);
+    try { const body = {type: providerType, id: providerId};
+      if (template && template.variant) body.variant = template.variant;
+      const data = await api("POST", path + "/tts/providers/create", body, 30000);
       if (!current(ticket, s)) return;
       v.catalog = data; v.editorValues = {}; v.editorId = providerId; v.creating = false;
-      v.createDraft = { type: "", id: "" }; v.bad = false; v.notice = "语音服务已创建（默认停用），填写连接并启用。"; }
+      v.createDraft = { key: "", id: "" }; v.bad = false; v.notice = "语音服务已创建（默认停用），填写连接并启用。"; }
     catch (err) { if (!current(ticket, s)) return; v.bad = true; v.notice = fail(err, "语音服务创建未完成。"); }
     finally { v.ttsBusy = false; if (current(ticket, s)) render(); } }
 
@@ -2463,7 +2470,7 @@ window.CompanionModelsPage = (() => {
       if (event.type === "change") render(); return; }
     if (t.matches("[data-tts-enable]")) { const item = ttsSelected(v); if (!item || v.ttsBusy) return;
       ttsValues(v, item).enable = t.checked; if (event.type === "change") render(); return; }
-    if (t.matches("[data-tts-type]")) { v.createDraft.type = t.value; render(); return; }
+    if (t.matches("[data-tts-type]")) { v.createDraft.key = t.value; render(); return; }
     if (t.matches("[data-tts-id]")) { v.createDraft.id = t.value; return; }
     if (t.matches("[data-tts-pick]")) { v.editorId = t.value; if (event.type === "change") render(); return; } }
   function voiceClick(s, event) { const v = s.voice, t = event.target;
@@ -4122,9 +4129,10 @@ window.CompanionModelsPage = (() => {
         } else {
           draft.inherited.provider = false; draft.values.provider = pChoice; touched = true;
           if (fChoice === "__keep__" && clearStale) {
-            const curFb = rowFallback(task, draft);
-            if (curFb && (!loaded.has(curFb) || curFb === pChoice)) {
-              draft.inherited.fallback = false; draft.values.fallback = "";
+            const curFbList = fallbackList(rowFallback(task, draft));
+            const nextFbList = curFbList.filter(id => loaded.has(id) && id !== pChoice);
+            if (nextFbList.length !== curFbList.length) {
+              draft.inherited.fallback = false; draft.values.fallback = fallbackText(nextFbList);
               if (task.fields.fallback?.cleared || task.fields.fallback?.replaced) draft.chosen.fallback = true;
               clearedStale.push(taskName(kind).label);
             }
@@ -5179,7 +5187,7 @@ window.CompanionModelsPage = (() => {
       drawer: null, expOpen: {}, pol: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00" },
       tab: "fn",
       voice: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: false, bad: false, notice: "", ui: { lang: "ja" },
-        editorOpen: false, catalog: null, catalogLoading: false, editorId: null, editorValues: {}, creating: false, ttsBusy: false, ttsTesting: false, ttsTestResults: {}, createDraft: { type: "", id: "" } },
+        editorOpen: false, catalog: null, catalogLoading: false, editorId: null, editorValues: {}, creating: false, ttsBusy: false, ttsTesting: false, ttsTestResults: {}, createDraft: { key: "", id: "" } },
       image: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: null, endpointTesting: null, endpointTests: {}, endpointTestKeys: {}, bad: false, notice: "",
         view: "generate", config: null, configBase: null, configDraft: null, configText: null, configTextBase: null,
         configLoading: false, configSaving: false, configBad: false, configNotice: "",
@@ -5195,7 +5203,7 @@ window.CompanionModelsPage = (() => {
     state.globalDraft ??= null; state.globalBusy = false; state.globalNotice ||= ""; state.globalBad = Boolean(state.globalBad); state.globalRestartRequired = Boolean(state.globalRestartRequired); state.followMatrixOpen = Boolean(state.followMatrixOpen); state.followMatrixDraft ||= {};
     /* 展开状态按对象保存：刷新、切任务、切页回来都保持上次展开的分组，
        不再每次回到“全收起”或“全展开”。 */
-    state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) }; state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { type: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
+    state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) }; state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
     const requestedTab = typeof options.initialTab === "string" && MODEL_TABS.has(options.initialTab) ? options.initialTab : "";
     state.peak.workdaysOnly ??= true;
     if (requestedTab) {

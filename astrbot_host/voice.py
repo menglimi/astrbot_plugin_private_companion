@@ -17,13 +17,15 @@ from dataclasses import replace
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_temp_path
 
 from companion_v2.conversation.voice_markup import (
-    SINGING_PROVIDER_CUE, prepare_s3_pro_speech, strip_singing_provider_cue,
+    MAX_PC_INSTRUCTION_CHARS, SINGING_PROVIDER_CUE, contains_pc_instruction, extract_pc_instructions,
+    prepare_s3_pro_speech, strip_singing_provider_cue, strip_turn_instructions,
 )
 from companion_v2.conversation.voice_reply import (
     VoiceReplyPolicy, requested_voice_language, with_voice_override,
 )
 from companion_v2.foundation.refs import ScopeKind
 
+from .breeze_audio import is_breeze
 from .fish_audio import S3ProHTTPError, s3_pro_model, supports_singsing, synthesize_s3_pro
 
 
@@ -209,7 +211,8 @@ def tts_provider_catalog(context):
         if type(model) is str and model.strip() and len(model.strip()) <= 160:
             item["model"] = model.strip()
         for key in ("fishaudio-tts-character", "character", "voice", "voice_name", "azure_tts_voice",
-                    "dashscope_tts_voice", "gemini_tts_voice_name", "elevenlabs-tts-voice-id"):
+                    "dashscope_tts_voice", "gemini_tts_voice_name", "elevenlabs-tts-voice-id",
+                    "breezeblue-tts-voice-id"):
             value = config.get(key)
             if type(value) is str and value.strip() and len(value) <= 160:
                 item["voice"] = value.strip()
@@ -218,15 +221,64 @@ def tts_provider_catalog(context):
     return {"state": "ready", "providers": [entries[key] for key in sorted(entries)]}
 
 
-def _provider_with_overrides(provider, model="", voice=""):
-    """Clone one loaded provider with per-turn model/voice fields when possible."""
-    if not model and not voice:
+def _clone_cache(provider):
+    """取（或挂载）原型上的逐轮覆盖克隆缓存，terminate 时据此关闭克隆体会话。"""
+    cache = getattr(provider, "_tts_override_clones", None)
+    if isinstance(cache, dict):
+        return cache
+    cache = {}
+    setattr(provider, "_tts_override_clones", cache)
+    return cache
+
+
+_MAX_TTS_OVERRIDE_CLONES = 4
+
+
+def _close_override_clone(clone):
+    """关闭一个逐轮覆盖克隆体懒创建的 HTTP 会话（尽力而为，失败不影响合成）。"""
+    client = getattr(clone, "client", None)
+    try:
+        setattr(clone, "client", None)
+    except Exception:
+        pass
+    close = getattr(client, "close", None)
+    if not callable(close):
+        return
+    try:
+        pending = close()
+    except Exception:
+        return
+    if inspect.isawaitable(pending):
+        try:
+            asyncio.get_running_loop().create_task(pending)
+        except RuntimeError:
+            pass
+
+
+def _provider_with_overrides(provider, model="", voice="", instructions=""):
+    """Clone one loaded provider with per-turn model/voice/instruction fields.
+
+    ``instructions`` is Breeze-only: the provider reads that field once at
+    construction and again on every request, so a per-turn note rides the cloned
+    provider's config instead of editing the shared instance. The static
+    「表演指令」field is gone from the UI, so the per-turn note is the only writer
+    of that key (stripped, capped at 1000 chars).
+
+    克隆体各自持有懒创建的 aiohttp 会话，因此这里做三件事防止连接泄漏：覆盖与原型
+    完全一致时不克隆；需要克隆时按 (model, voice, note) 缓存复用；缓存只保留最近
+    ``_MAX_TTS_OVERRIDE_CLONES`` 个克隆体，被挤出的立即关闭会话，余下的登记在原型
+    ``_tts_override_clones`` 上，原型 ``terminate()`` 时一并关闭。表演说明每轮都不同，
+    缓存键必然每轮翻新，没有上限就会一直长下去。
+    """
+    note = str(instructions or "").strip()[:MAX_PC_INSTRUCTION_CHARS]
+    if not model and not voice and not note:
         return provider
     config = getattr(provider, "provider_config", None)
     settings = getattr(provider, "provider_settings", None)
     if not isinstance(config, dict):
         return provider
     candidate = dict(config)
+    breeze = bool(note) and is_breeze(candidate.get("type"))
     if model:
         candidate["model"] = model
     if voice:
@@ -240,14 +292,51 @@ def _provider_with_overrides(provider, model="", voice=""):
                 candidate[fish_key] = voice
         elif keys:
             candidate[keys[0]] = voice
-        else:
+        elif not breeze:
             return provider
+    if breeze:
+        # The field is one string per request: this turn's <pc_instr> note is its
+        # whole content (any legacy static value in the config is ignored).
+        candidate["breezeblue-tts-instructions"] = note
+    if not (model or voice or breeze):
+        return provider
+    if candidate == config:
+        # 覆盖值与原配置一致，无需克隆（克隆体只会白白占一个 HTTP 会话）。
+        return provider
+    clones = _clone_cache(provider)
+    key = (model, voice, note)
+    cached = clones.get(key)
+    if cached is not None:
+        return cached
     try:
-        return type(provider)(candidate, dict(settings) if isinstance(settings, dict) else {})
+        clone = type(provider)(candidate, dict(settings) if isinstance(settings, dict) else {})
     except Exception:
         logger.warning("[CompanionV2] TTS per-turn provider override unavailable type=%s",
                        type(provider).__name__)
         return provider
+    clones[key] = clone
+    while len(clones) > _MAX_TTS_OVERRIDE_CLONES:
+        _close_override_clone(clones.pop(next(iter(clones))))
+    return clone
+
+
+def _replay_note_for_payload(text, instructions=""):
+    """Return an (instructions, spoken_text) pair for one replay.
+
+    One turn can be synthesized segment by segment while its pc_instr note
+    lives in a single segment.  When the caller already lifted the whole
+    turn's note, that note wins and is broadcast to every segment; otherwise
+    this segment's own note is used.  Either way the tags are never spoken and
+    the note is capped by the one shared limit.
+    """
+    if isinstance(instructions, str) and instructions.strip():
+        note = instructions.strip()[:MAX_PC_INSTRUCTION_CHARS]
+    else:
+        note = "\n".join(extract_pc_instructions(text))[:MAX_PC_INSTRUCTION_CHARS]
+    if contains_pc_instruction(text):
+        # 说明独占的那一行一起消失：送引擎的文本与「没写说明」逐字节一致。
+        text = strip_turn_instructions(text)
+    return note, text
 
 
 def _voice_alias_compact(value):
@@ -351,6 +440,14 @@ def _is_mp3(audio):
     return (len(audio) >= 3 and audio[:3] == b"ID3") or (
         len(audio) >= 2 and audio[0] == 0xFF and (audio[1] & 0xE0) == 0xE0
     )
+
+
+def _provider_type(provider):
+    """Read a provider's type without assuming the kernel class layout."""
+    config = getattr(provider, "provider_config", None)
+    if isinstance(config, dict) and config.get("type"):
+        return config.get("type")
+    return getattr(provider, "provider_type", "")
 
 
 def _audio_format_label(audio):
@@ -462,6 +559,11 @@ def _prepare_audio_bytes(audio, *, max_bytes=None, compress_threshold=None):
     audio = _finalize_streamed_wav(audio)
     fmt = _audio_format_label(audio)
     duration = _wav_duration_seconds(audio) if fmt == "wav" else None
+    if fmt == "unknown":
+        # 宿主只认 wav/mp3/ogg/flac；未知格式不查时长、不压缩，发出去可能不可播。
+        logger.warning(
+            "[CompanionV2] 语音输出格式无法识别，按未知格式原样发送 actual_bytes=%d",
+            len(audio))
     if fmt == "wav" and len(audio) > compress_threshold:
         raw_bytes = len(audio)
         smallest = None
@@ -512,7 +614,7 @@ def _prepare_audio_bytes(audio, *, max_bytes=None, compress_threshold=None):
     return audio
 
 
-_ONE_SHOT_TTS_TEMP_PREFIXES = ("fishaudio_tts_api_",)
+_ONE_SHOT_TTS_TEMP_PREFIXES = ("fishaudio_tts_api_", "breeze_tts_")
 
 
 def _is_one_shot_tts_temp_file(path: Path, temp_root: Path) -> bool:
@@ -643,7 +745,8 @@ class NativeVoiceReply:
         return await asyncio.wait_for(synthesize(), timeout=timeout_seconds)
 
     async def render(self, task_context, text, *, provider_id="", timeout_seconds=120,
-                     model_override="", voice_override="", singing=False, singing_umo="", singing_config_umo=None):
+                     model_override="", voice_override="", singing=False, singing_umo="", singing_config_umo=None,
+                     instructions=None):
         scope = task_context.scope
         kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
         umo = singing_umo if singing and singing_umo else f"{scope.platform}:{kind}:{scope.session_id}"
@@ -666,8 +769,14 @@ class NativeVoiceReply:
                 return None
             if singing and not supports_singsing(provider):
                 return None
-            if provider is not None and (model_override or voice_override):
-                provider = _provider_with_overrides(provider, model_override, voice_override)
+            instructions, text = _replay_note_for_payload(text, instructions)
+            # Breeze 的 34 个中文方括号标签必须内联在送引擎的朗读文本里：官方语义下
+            # 删掉标签就没有对应的非语言声音（docs/BREEZE_SUPPORT.md §1.3），所以
+            # 朗读侧不剥。可见正文侧才按引擎清洗，见 core_reply_segmentation 的
+            # Breeze 后处理（那里是本轮可见正文最终外发的唯一收敛点）。
+            if provider is not None:
+                provider = _provider_with_overrides(provider, model_override, voice_override,
+                                                    instructions=instructions)
             if singing:
                 text = strip_singing_provider_cue(text).strip()
                 if not text or not supports_singsing(provider):

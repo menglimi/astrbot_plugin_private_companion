@@ -48,7 +48,7 @@ window.CompanionReplyPage = (() => {
     voice_position: {before_text: "文字前", after_text: "文字后", after_media: "所有组件后"},
     voice_language: {zh: "中文", ja: "日语", en: "英语"},
     voice_foreign_text_mode: {original: "原文", translation: "中文译文", bilingual: "双语"},
-    voice_direction_mode: {off: "关闭", auto: "自动识别", indextts2: "IndexTTS2", fishaudio: "FishAudio"},
+    voice_direction_mode: {off: "关闭", auto: "自动识别", indextts2: "IndexTTS2", fishaudio: "FishAudio", breeze: "Breeze"},
     video_understanding_oversize_action: {
       compress: "自动压缩后再发送",
       truncate: "截断至最大时长并压缩",

@@ -345,10 +345,13 @@ class QzoneWebAPI:
         session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
         app = application if application is not None else getattr(session, "application", None)
         laya_resolver = getattr(app, "laya_decision_resolver", None)
+        from .persona_workshop_api import _session_provider_id
+
         gate = QzoneHybridGate(
             laya_resolver=laya_resolver,
             llm_provider_resolver=lambda ctx, *, at=None, fallback_provider=None: resolve_routed_light_provider(
                 self.controller, session, app, ctx, at=at, fallback_provider=fallback_provider,
+                session_provider_id_resolver=_session_provider_id,
             ),
         )
         scanner = CommentScanner(service=service, inbox=CommentInbox(target_runtime, now=self.controller.now),

@@ -181,6 +181,27 @@ class CoreReplyObservationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(working["native_source_future"].done())
         self.assertEqual((await working["native_source_future"]).owner, INPUT_OWNER)
 
+    async def test_background_failure_logs_sanitized_error_detail(self):
+        observer = self.controller.session.core_reply_observations
+        raw_message = "schema mismatch\npassword=synthetic-secret " + ("x" * 200)
+
+        def fail():
+            raise ValueError(raw_message)
+
+        with self.assertLogs("astrbot_host.core_reply_observations", level="WARNING") as captured:
+            result = await observer.submit(fail)
+
+        self.assertIsNone(result)
+        self.assertEqual(len(captured.output), 1)
+        logged = captured.output[0]
+        self.assertIn("error_type=ValueError", logged)
+        self.assertIn("code=unavailable", logged)
+        self.assertIn("detail=schema mismatch ", logged)
+        detail_value = logged.split("detail=", 1)[1]
+        self.assertNotIn("\n", detail_value)
+        self.assertNotIn("synthetic-secret", detail_value)
+        self.assertLessEqual(len(detail_value), 120)
+
 
 if __name__ == "__main__":
     unittest.main()

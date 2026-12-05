@@ -130,6 +130,19 @@ class MemorySchedule:
                 logger.warning("Memory schedule configuration row failed error_type=%s", type(error).__name__)
                 self.results["configuration"] = {"state": "failed", "code": "memory_schedule_configuration"}
 
+    def _paused_for_delegation(self, context, values=None) -> bool:
+        memory = getattr(self.reflection, "memory", None)
+        mem_ctx = getattr(memory, "context", None)
+        if values is not None:
+            if not bool(values.get("memory.pause_background_reflection_when_delegated", False)):
+                return False
+            delegated_fn = getattr(mem_ctx, "delegated", None)
+            if callable(delegated_fn):
+                return bool(delegated_fn(context))
+            return bool(getattr(memory, "delegated", lambda: False)())
+        pause_fn = getattr(mem_ctx, "pause_background_reflection", None)
+        return bool(callable(pause_fn) and pause_fn(context))
+
     def _sync_configuration(self, context, role_instruction):
         settings = self.reflection.memory.settings
         if settings is None:
@@ -138,7 +151,11 @@ class MemorySchedule:
         validate_schedule(values)
         key = "memory-daily-" + owner_key(context)
         row = self.runtime.read_one("SELECT * FROM memory_schedules WHERE schedule_id = ?", (key,))
-        enabled = values["memory.enabled"] and values["memory.reflection_enabled"]
+        enabled = (
+            values["memory.enabled"]
+            and values["memory.reflection_enabled"]
+            and not self._paused_for_delegation(context, values)
+        )
         if row is None and not enabled:
             return
         if row and not enabled:
@@ -234,6 +251,8 @@ class MemorySchedule:
         context = TaskContext.restore(json.loads(row["context_json"]))
         try:
             self.reflection.memory.writer.access.check(context, "memory.reflect")
+            if self._paused_for_delegation(context):
+                return {"state": "skipped", "code": "memory_reflection_paused_when_delegated"}
             settings = json.loads(row["settings_json"])
             batch_id = row["pending_batch"]
             if batch_id is None:

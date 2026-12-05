@@ -99,8 +99,25 @@ class PrivateReplyFollowUpTests(unittest.TestCase):
         manager.start("target", second, "event-2", ((second, "第二轮", second.created_at),))
         self.assertFalse(manager.finish_event(first))
         self.assertIs(manager.active_for("target").event, second)
-        self.assertTrue(manager.finish_event(second))
+        self.assertTrue(manager.finish_event(second, reason="recall_aborted"))
         self.assertIsNone(manager.active_for("target"))
+        self.assertIsNone(manager.active_for_event(second))
+
+    def test_fold_rejects_stopped_and_recalled_owner_and_releases_stale_window(self):
+        for case in ("stopped", "recall_aborted", "silent_suppressed"):
+            with self.subTest(case=case):
+                manager = PrivateReplyFollowUps()
+                owner = event("第一条错别字")
+                owner.is_stopped = lambda c=case: c == "stopped"
+                extra = {}
+                if case in ("recall_aborted", "silent_suppressed"):
+                    extra["_companion_v2_core_reply_context"] = {case: True}
+                owner.get_extra = lambda key, default=None, e=extra: e.get(key, default)
+                manager.start("target", owner, "event-1", ((owner, "第一条错别字", owner.created_at),))
+                self.assertIsNotNone(manager.active_for_event(owner))
+                followup = event("修正后的第二条", 1)
+                self.assertIsNone(manager.fold("target", followup, "修正后的第二条"))
+                self.assertIsNone(manager.active_for("target"))
 
 
 if __name__ == "__main__":

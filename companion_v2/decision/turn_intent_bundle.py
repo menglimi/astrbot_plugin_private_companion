@@ -333,6 +333,7 @@ class TurnIntentBundle:
     source: str = "fallback"
     scope_kind: str = "private"
     evaluated_heads: tuple[str, ...] = ()
+    host_tool_options: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.source not in BUNDLE_SOURCES:
@@ -349,6 +350,8 @@ class TurnIntentBundle:
                 raise ValueError(f"invalid {head}: {val!r}")
         if any(head not in HEAD_CHOICES for head in self.evaluated_heads):
             raise ValueError("evaluated_heads contains unknown head name")
+        if any(opt not in HEAD_CHOICES["host_tool_hint"] for opt in self.host_tool_options):
+            raise ValueError("host_tool_options contains unknown host tool option")
 
     @property
     def is_laya_bundle(self) -> bool:
@@ -357,6 +360,14 @@ class TurnIntentBundle:
     def has_head(self, head: str) -> bool:
         """True only when this bundle came from Laya AND explicitly evaluated ``head``."""
         return self.source == "laya_bundle" and head in self.evaluated_heads
+
+    def evaluated_host_tool(self, option: str) -> bool:
+        """True only when Laya evaluated ``host_tool_hint`` with ``option`` offered."""
+        if not self.has_head("host_tool_hint"):
+            return False
+        if self.host_tool_options:
+            return option in self.host_tool_options
+        return True
 
     def memory_bridge_payload(self) -> dict[str, str]:
         """Compact, bridge-safe payload shared with external memory providers."""
@@ -383,6 +394,8 @@ class TurnIntentBundle:
             value = getattr(self, head)
             if value is not None:
                 doc[head] = value
+        if self.host_tool_options:
+            doc["host_tool_options"] = list(self.host_tool_options)
         return doc
 
     @classmethod
@@ -588,6 +601,15 @@ def parse_turn_intent_bundle(
     if not evaluated:
         return TurnIntentBundle.fallback(scope_kind=scope)
 
+    host_tool_options: tuple[str, ...] = ()
+    if "host_tool_hint" in evaluated and asked_questions is not None:
+        criteria = (asked_questions.get("host_tool_hint") or {}).get("criteria")
+        if isinstance(criteria, Mapping):
+            host_tool_options = tuple(
+                str(opt) for opt in criteria.keys()
+                if str(opt) in HEAD_CHOICES["host_tool_hint"]
+            )
+
     return TurnIntentBundle(
         turn_posture=parsed.get("turn_posture", "casual"),
         media_request=parsed.get("media_request", "none"),
@@ -604,6 +626,7 @@ def parse_turn_intent_bundle(
         source="laya_bundle",
         scope_kind=scope,
         evaluated_heads=tuple(evaluated),
+        host_tool_options=host_tool_options,
     )
 
 
@@ -635,6 +658,12 @@ def coerce_turn_intent_bundle(value: Any) -> TurnIntentBundle | None:
             evaluated.append(head)
     if not evaluated:
         return TurnIntentBundle.fallback(scope_kind=scope)
+    raw_host_opts = value.get("host_tool_options")
+    host_tool_options = (
+        tuple(str(opt) for opt in raw_host_opts if str(opt) in HEAD_CHOICES["host_tool_hint"])
+        if isinstance(raw_host_opts, (list, tuple, set, frozenset))
+        else ()
+    )
     return TurnIntentBundle(
         turn_posture=parsed.get("turn_posture", "casual"),
         media_request=parsed.get("media_request", "none"),
@@ -651,6 +680,7 @@ def coerce_turn_intent_bundle(value: Any) -> TurnIntentBundle | None:
         source="laya_bundle",
         scope_kind=scope,
         evaluated_heads=tuple(evaluated),
+        host_tool_options=host_tool_options,
     )
 
 

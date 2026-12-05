@@ -35,6 +35,12 @@ from .astrbot_host.import_lifecycle import activate_plugin_imports, retire_plugi
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent)
 _CORE_PATH_INSERTED = activate_plugin_imports(_PLUGIN_ROOT, __name__)
 
+# 宿主的 Provider 管理器可能早于插件 initialize() 就按配置里已保存的
+# breezeblue_tts_api 实例化 Provider（页面访问时的 ensure 只是兜底），所以模块导入
+# 阶段就补注册一次；pytest 没有宿主包时返回 "unavailable"，无任何副作用。
+from .astrbot_host.breeze_provider import ensure_breeze_provider
+ensure_breeze_provider(logger)
+
 from .astrbot_host.multi_controller import AstrBotMultiController
 from .astrbot_host.conversation_reset import install_native_reset_marker
 from .astrbot_host.core_reply import (
@@ -46,6 +52,7 @@ from .astrbot_host.core_reply import (
     inject_core_reply_prompt,
     is_core_sendable_message,
     prepare_core_reply_event,
+    register_active_core_reply,
     repair_tool_call_history,
     restore_core_reply_event,
     restore_core_reply_prepared,
@@ -73,6 +80,7 @@ from .astrbot_host.core_reply_tool_guard import (
 )
 from .astrbot_host.core_reply_mentions import prepare_bare_mention_request
 from .astrbot_host.core_reply_forwards import (
+    PARSED_FORWARDS_EXTRA,
     apply_debounced_private_merge,
     await_event_forwards_parsed,
     claim_core_reply_forward_injection,
@@ -87,10 +95,12 @@ from .astrbot_host.core_reply_forwards import (
     get_parsed_forwards,
     inject_core_reply_forwards,
     merge_followup_forwards,
+    merge_parsed_forward_payloads,
     parse_event_forwards,
     prepare_forward_only_request,
     private_debounce_input,
     resolve_forward_intake_policy,
+    set_parsed_forwards,
 )
 from .astrbot_host.core_reply_native_send import inject_core_reply_send_tool
 from .astrbot_host.core_reply_perception import (
@@ -499,6 +509,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 runtime=runtime,
                 origin_key=origin_key or None,
                 client_factory=LayaDecisionClient,
+                astrbot_context=getattr(self, "context", None),
             )
         except Exception:
             return None
@@ -548,6 +559,18 @@ class PrivateCompanionV2StagingPlugin(Star):
             manager = PrivateReplyFollowUps()
             self._private_followup = manager
         return manager
+
+    def _finish_private_followup_event(self, event, *, reason=None):
+        followups = self._private_reply_followups()
+        finisher = getattr(followups, "finish_event", None)
+        if not callable(finisher):
+            return False
+        if reason is not None:
+            try:
+                return bool(finisher(event, reason=reason))
+            except TypeError:
+                return bool(finisher(event))
+        return bool(finisher(event))
 
     def _core_reply_followup_guard(self):
         guard = getattr(self, "_core_followup_guard", None)
@@ -687,19 +710,110 @@ class PrivateCompanionV2StagingPlugin(Star):
         if outcome.get("reason") == "closed":
             suppress_default_reply(event)
 
+    @staticmethod
+    def _event_platform_message_id(event, *, fallback=None):
+        message_obj = getattr(event, "message_obj", None)
+        raw = getattr(message_obj, "raw_message", None)
+        raw_mid = raw.get("message_id") if isinstance(raw, Mapping) else getattr(raw, "message_id", None)
+        for candidate in (getattr(message_obj, "message_id", None), raw_mid, fallback):
+            if candidate is None or isinstance(candidate, bool):
+                continue
+            if isinstance(candidate, int):
+                if candidate != 0:
+                    return str(candidate)
+            elif isinstance(candidate, str):
+                stripped = candidate.strip()
+                if stripped:
+                    return stripped
+        return None
+
+    def _is_event_id_recalled_silenced(self, prepared, event_id) -> bool:
+        if not event_id or not isinstance(prepared, Mapping):
+            return False
+        application = getattr(getattr(self.staging, "session", None), "application", None)
+        recalls = getattr(getattr(application, "messages", None), "recalls", None)
+        if recalls is None:
+            return False
+        context = prepared.get("context")
+        scope = getattr(context, "scope", None)
+        if scope is None:
+            return False
+        sender_id = (
+            getattr(getattr(prepared.get("native_input"), "principal", None), "native_account_id", None)
+            or getattr(getattr(getattr(context, "actor", None), "principal", None), "native_account_id", None)
+            or (getattr(scope, "native_scope_id", None)
+                if getattr(getattr(scope, "kind", None), "value", None) == "private" else None)
+        )
+        if not sender_id:
+            return False
+        try:
+            if not recalls.recalled(scope, str(event_id), str(sender_id)):
+                return False
+        except Exception:
+            return False
+        silence = True
+        reply_settings = getattr(application, "reply_settings", None)
+        if reply_settings is not None:
+            try:
+                now_fn = getattr(self.staging, "now", None)
+                observed_at = now_fn() if callable(now_fn) else application.tasks.now()
+                silence = reply_settings.capture(context, observed_at)["settings"].get(
+                    "recall_silence_enabled", True)
+            except Exception:
+                silence = True
+        return bool(silence)
+
+    def _is_prepared_recalled_silenced(self, event, prepared, *, entries=None) -> bool:
+        if not isinstance(prepared, Mapping):
+            return False
+        candidate_ids = []
+        if entries:
+            for item in entries:
+                entry_event = item[0] if isinstance(item, (tuple, list)) and item else None
+                fallback = prepared.get("event_id") if entry_event is event else None
+                eid = self._event_platform_message_id(entry_event, fallback=fallback)
+                if eid and eid not in candidate_ids:
+                    candidate_ids.append(eid)
+        if not candidate_ids:
+            eid = self._event_platform_message_id(
+                event,
+                fallback=(prepared.get("event_id")
+                          or getattr(prepared.get("native_input"), "event_id", None)),
+            )
+            if eid:
+                candidate_ids.append(eid)
+        if not candidate_ids:
+            return False
+        return all(self._is_event_id_recalled_silenced(prepared, eid) for eid in candidate_ids)
+
     def _fold_private_follow_up(self, event, target, event_ref, text, *, allow_empty=False):
         """Join a post-debounce message to the first model request when possible."""
         target_key = getattr(target, "target_id", None)
         if not isinstance(target_key, str) or not target_key:
             return False
-        active_window = self._private_reply_followups().active_for(target_key)
+        followups = self._private_reply_followups()
+        active_window = followups.active_for(target_key)
         if active_window is None:
+            return False
+        owner_event = active_window.event
+        is_stopped = getattr(owner_event, "is_stopped", None)
+        owner_getter = getattr(owner_event, "get_extra", None)
+        owner_state = owner_getter(CORE_REPLY_CONTEXT_EXTRA) if callable(owner_getter) else None
+        if (callable(is_stopped) and is_stopped()) or (
+                isinstance(owner_state, dict) and (
+                    owner_state.get("recall_aborted") or owner_state.get("silent_suppressed"))):
+            self._finish_private_followup_event(owner_event, reason="owner_aborted")
+            return False
+        owner_prepared = owner_state.get("prepared") if isinstance(owner_state, dict) else None
+        if self._is_prepared_recalled_silenced(
+                owner_event, owner_prepared, entries=active_window.entries):
+            self._finish_private_followup_event(owner_event, reason="owner_recalled")
             return False
         guard = getattr(self, "_core_followup_guard", None)
         if guard is not None and guard.has_pending_media_barrier(
-                event, owner_event=active_window.event):
+                event, owner_event=owner_event):
             return False
-        active = self._private_reply_followups().fold(
+        active = followups.fold(
             target_key, event, text, allow_empty=allow_empty)
         if active is None:
             return False
@@ -717,6 +831,84 @@ class PrivateCompanionV2StagingPlugin(Star):
         if resolved is None:
             return
         pending, entries = resolved
+        already_applied = isinstance(prepared_state, dict) and bool(prepared_state.get("_followups_applied"))
+        if already_applied and not pending:
+            return
+        prepared = prepared_state.get("prepared") if isinstance(prepared_state, dict) else None
+        recalled_entries = []
+        surviving_entries = []
+        for item in entries:
+            entry_event = item[0]
+            fallback = (
+                prepared.get("event_id")
+                if entry_event is event and isinstance(prepared, Mapping)
+                else None
+            )
+            entry_id = self._event_platform_message_id(entry_event, fallback=fallback)
+            if entry_id and self._is_event_id_recalled_silenced(prepared, entry_id):
+                recalled_entries.append((item, entry_id))
+            else:
+                surviving_entries.append((item, entry_id))
+        if isinstance(prepared_state, dict):
+            prepared_state["_followups_applied"] = True
+        if recalled_entries:
+            owner_recalled = any(item[0] is event for item, _ in recalled_entries)
+            setter = getattr(event, "set_extra", None)
+            if not surviving_entries:
+                if owner_recalled and callable(setter):
+                    setter(PARSED_FORWARDS_EXTRA, None)
+                if isinstance(prepared, dict):
+                    prepared["surviving_event_ids"] = ()
+                    prepared["recalled_event_ids"] = tuple(eid for _, eid in recalled_entries if eid)
+                return
+            surviving_items = tuple(item for item, _ in surviving_entries)
+            surviving_ids = tuple(eid for _, eid in surviving_entries if eid)
+            if owner_recalled and callable(setter):
+                setter(PARSED_FORWARDS_EXTRA, None)
+            forward_policy = resolve_forward_intake_policy(self.staging)
+            surviving_payloads = [
+                parsed for item in surviving_items
+                if item and (parsed := get_parsed_forwards(item[0])) is not None
+            ]
+            merged_forwards = (
+                merge_parsed_forward_payloads(surviving_payloads, policy=forward_policy)
+                if surviving_payloads else None
+            )
+            if merged_forwards is not None:
+                set_parsed_forwards(event, merged_forwards)
+                claim_core_reply_forward_injection(event)
+            elif callable(setter):
+                setter(PARSED_FORWARDS_EXTRA, None)
+            surviving_text = "\n".join(
+                str(item[1]).strip() for item in surviving_items if str(item[1]).strip())
+            request.prompt = surviving_text or (" " if merged_forwards is not None else "")
+            if hasattr(request, "retrieval_query"):
+                request.retrieval_query = surviving_text
+            if isinstance(prepared, dict):
+                if merged_forwards is not None:
+                    adaptation_enabled = prepared.get("forward_adaptation_enabled", True) is not False
+                    prepared["text"] = combine_text_and_forward_summary(
+                        surviving_text, merged_forwards, adaptation_enabled=adaptation_enabled)
+                else:
+                    prepared["text"] = surviving_text
+                prepared["debounced_inputs"] = merged_input_sequence(surviving_items)
+                prepared["debounced_message_count"] = len(surviving_items)
+                prepared["surviving_event_ids"] = surviving_ids
+                prepared["recalled_event_ids"] = tuple(eid for _, eid in recalled_entries if eid)
+                register_active_core_reply(event, prepared)
+            logger.info(
+                "[CompanionV2] 首轮模型请求前已剔除撤回消息，保留有效后续输入 "
+                "event_ref=%s recalled=%d surviving=%d message=%s",
+                (prepared or {}).get("event_ref") if isinstance(prepared, dict) else None,
+                len(recalled_entries), len(surviving_items),
+                (surviving_text or "[合并转发聊天记录]")[:120])
+            return
+        if isinstance(prepared, dict) and len(surviving_entries) > 1:
+            merged_ids = tuple(eid for _, eid in surviving_entries if eid)
+            if merged_ids:
+                prepared["merged_event_ids"] = merged_ids
+                if pending:
+                    register_active_core_reply(event, prepared)
         if not pending:
             return
         existing_forwards = get_parsed_forwards(event)
@@ -738,7 +930,6 @@ class PrivateCompanionV2StagingPlugin(Star):
                     request.retrieval_query = current_query.rstrip() + "\n" + extra_text
                 else:
                     request.retrieval_query = request.prompt
-        prepared = prepared_state.get("prepared") if isinstance(prepared_state, dict) else None
         if isinstance(prepared, dict):
             base = str(prepared.get("text") or "").rstrip()
             if forwards_updated:
@@ -1178,6 +1369,7 @@ class PrivateCompanionV2StagingPlugin(Star):
 
         def note_core_send_denied(current, error):
             reason = getattr(error, "code", type(error).__name__)
+            self._finish_private_followup_event(event, reason=reason or "send_denied")
             self._record_no_reply(event, "core_reply_send_denied", origin_key=origin_key,
                                   channel=channel, event_ref=event_ref, stage="delivery",
                                   turn=event_ref, code=reason)
@@ -1211,6 +1403,37 @@ class PrivateCompanionV2StagingPlugin(Star):
             application = getattr(getattr(self.staging, "session", None), "application", None)
             observe_native_reply_presence(application, prepared, "finished")
 
+        def release_followups_on_recall(aborted_event):
+            self._finish_private_followup_event(aborted_event, reason="recall_aborted")
+
+        def has_surviving_followups(active_event, recalled_message_id):
+            current_state = active_event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            current_prepared = current_state.get("prepared") if isinstance(current_state, dict) else prepared
+            if not isinstance(current_prepared, Mapping):
+                return False
+            followups = self._private_reply_followups()
+            active_lookup = getattr(followups, "active_for_event", None)
+            active_window = active_lookup(active_event) if callable(active_lookup) else None
+            if active_window is not None and not active_window.request_started and len(active_window.entries) > 1:
+                for item in active_window.entries:
+                    eid = self._event_platform_message_id(
+                        item[0],
+                        fallback=(current_prepared.get("event_id") if item[0] is active_event else None),
+                    )
+                    if not eid or eid == recalled_message_id:
+                        continue
+                    if not self._is_event_id_recalled_silenced(current_prepared, eid):
+                        return True
+                return False
+            surviving_ids = current_prepared.get("surviving_event_ids")
+            if isinstance(surviving_ids, (list, tuple)):
+                for eid in surviving_ids:
+                    if not isinstance(eid, str) or not eid.strip() or eid.strip() == recalled_message_id:
+                        continue
+                    if not self._is_event_id_recalled_silenced(current_prepared, eid.strip()):
+                        return True
+            return False
+
         async def prepare_core_voice(current, message, authorize, segment_index, segment_count):
             from .astrbot_host.core_reply_voice import prepare_core_reply_voice_message
             from .astrbot_host.core_reply_reaction_delivery import prepare_core_reaction_message
@@ -1239,6 +1462,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             "on_sent": observe_core_send,
             "on_delivery": observe_core_delivery,
             "on_reply_end": finish_core_reply_end,
+            "on_recall_abort": release_followups_on_recall,
+            "has_surviving_followups": has_surviving_followups,
             "prepare_send": prepare_core_voice,
             "media_submit": getattr(observer, "submit", None),
             "application": application,
@@ -1924,8 +2149,6 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._cleanup_captured_core_followup(
                 event, prepared, event_ref=event_ref, channel=channel, reason=cleanup_reason)
             return
-        event.is_wake = True
-        event.is_at_or_wake_command = True
         if application is not None:
             try:
                 from .astrbot_host.core_reply_media import repair_quoted_bot_generated_images
@@ -1933,6 +2156,26 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception as error:
                 logger.debug("[CompanionV2] 引用自发图本地补齐跳过 event_ref=%s error_type=%s",
                              event_ref, type(error).__name__)
+        core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        is_stopped = getattr(event, "is_stopped", None)
+        if ((callable(is_stopped) and is_stopped())
+                or (isinstance(core_state, dict) and (
+                    core_state.get("recall_aborted") or core_state.get("silent_suppressed")))
+                or self._is_prepared_recalled_silenced(event, prepared, entries=debounced_entries)):
+            suppress_recalled_turn_history(event)
+            self._finish_private_followup_event(event, reason="recall_before_handoff")
+            finish_core_reply_tracking(event, log_completion=False)
+            self._observe_core_phase(prepared, "completed")
+            self._record_no_reply(
+                event, "message_withdrawn", origin_key=origin_key,
+                channel=channel, event_ref=event_ref, stage="admission",
+                turn=prepared.get("turn_id") or event_ref, code="message_withdrawn",
+            )
+            restore_core_reply_event(event)
+            logger.info("[CompanionV2] 交接前检测到撤回，跳过核心管线与后续合并窗口 event_ref=%s", event_ref)
+            return
+        event.is_wake = True
+        event.is_at_or_wake_command = True
         if (channel == "private" and not guard_outcome.get("had_active_turn")
                 and event_will_enter_astrbot_llm(event)
                 and (plain_text is not None or bool(str(prepared.get("text") or "").strip()))):
@@ -2123,6 +2366,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.warning("[CompanionV2] 修复缺少工具结果的历史轮次 batches=%s", removed)
         prepared = state.get("prepared")
         if state.get("recall_aborted"):
+            self._finish_private_followup_event(event, reason="recall_aborted")
             suppress_recalled_turn_history(event, req=req)
             unregister_active_core_reply(event)
             return
@@ -2139,6 +2383,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             event_ref = prepared.get("event_ref") if isinstance(prepared, dict) else None
             origin_key = prepared.get("origin_key") if isinstance(prepared, dict) else None
             channel = prepared.get("channel") if isinstance(prepared, dict) else None
+            self._finish_private_followup_event(
+                event, reason=code or "authorization_denied")
             self._record_no_reply(event, "core_reply_authorization_changed", origin_key=origin_key,
                                   channel=channel, event_ref=event_ref, stage="model_request",
                                   turn=event_ref, code=code or "authorization_denied")
@@ -2939,6 +3185,10 @@ class PrivateCompanionV2StagingPlugin(Star):
             raw_text = orig_completion or "".join(
                 part.text for part in chain_parts if type(getattr(part, "text", None)) is str
             )
+            # 兜底收割：即使 provider 包装器没装上（非语音策略或第三方改动链路），
+            # 这里也先把 <pc_instr> 收进回合缓存，再把标签从可见文本里剥掉。
+            from .astrbot_host.core_reply_voice import remember_core_voice_instructions
+            remember_core_voice_instructions(event, raw_text)
             _, trailing_meta = extract_trailing_meta(raw_text)
             state_pre = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
             if isinstance(state_pre, dict):

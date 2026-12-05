@@ -1,13 +1,15 @@
 from dataclasses import asdict, replace
 import json
 import unittest
+from unittest.mock import patch
 
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.conversation.reply_preparation import prepare_reply
 from companion_v2.conversation.reply_settings import validate
 from companion_v2.conversation.segmentation import SegmentationPolicy, LLM_SEGMENT_MARKER as MARKER
+import companion_v2.conversation.text_processing as text_processing
 from companion_v2.conversation.text_processing import (
-    InternalExpressionProtocolFilter, ReplyTextPolicy, TEXT_DEFAULTS,
+    InternalExpressionProtocolFilter, REGEX_SECONDS, ReplyTextPolicy, TEXT_DEFAULTS,
     strip_internal_expression_protocol,
 )
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
@@ -301,14 +303,30 @@ class ReplyTextProcessingTests(unittest.TestCase):
         self.assertEqual(presentation.clean_parts(("甲。乙.丙",)), ("甲乙丙",))
 
     def test_regex_cleanup_zero_width_and_execution_budget(self):
+        self.assertGreaterEqual(REGEX_SECONDS, 0.5)
         presentation = policy(content_cleanup_enabled=True, content_cleanup_mode="regex",
                               content_cleanup_rule=r"[。!]+")
         self.assertEqual(presentation.clean_parts(("甲。乙!!（丙!）",)), ("甲乙（丙!）",))
         self.assertEqual(replace(presentation, content_cleanup_scope="trailing").clean_parts(("甲。乙!!",)), ("甲。乙",))
         self.assertEqual(replace(presentation, content_cleanup_rule=r"(?=$)",
                                 content_cleanup_scope="trailing").clean_parts(("甲。",)), ("甲。",))
-        with self.assertRaises(ValueError):
-            replace(presentation, content_cleanup_rule=r"(a|aa)+$").clean_parts(("a" * 2000 + "!",))
+        slow_input = "a" * 2000 + "!"
+        with patch.object(text_processing, "REGEX_SECONDS", 0.02):
+            with self.assertLogs("companion_v2.conversation.text_processing", level="WARNING") as all_logs:
+                cleaned_all = replace(
+                    presentation, content_cleanup_rule=r"(a|aa)+$", content_cleanup_scope="all"
+                ).clean_parts((slow_input, "a" * 2000 + "!"))
+            self.assertEqual(cleaned_all, (slow_input, slow_input))
+            self.assertEqual(len(all_logs.output), 1)
+            self.assertIn("skipping cleanup", all_logs.output[0])
+
+            with self.assertLogs("companion_v2.conversation.text_processing", level="WARNING") as scoped_logs:
+                cleaned_trailing = replace(
+                    presentation, content_cleanup_rule=r"(a|aa)+$", content_cleanup_scope="trailing"
+                ).clean_parts((slow_input,))
+            self.assertEqual(cleaned_trailing, (slow_input,))
+            self.assertEqual(len(scoped_logs.output), 1)
+            self.assertIn("skipping cleanup", scoped_logs.output[0])
 
     def test_empty_parts_are_removed_without_moving_authored_speech_to_another_part(self):
         presentation = policy(content_cleanup_enabled=True, content_cleanup_scope="leading",

@@ -6,7 +6,7 @@ from datetime import timedelta
 import json
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from tests.multi_host_support import MultiFixture
 from astrbot_host.mobile_together import MobileTogetherBridge
@@ -15,6 +15,7 @@ from astrbot_host.native_extensions.together.model_methods import TogetherModelM
 from astrbot_host.native_extensions.together.native_context import existing_host_conversation, resolve_room_context
 from astrbot_host.native_extensions.together.native_transcripts import received_input
 from astrbot_host.native_extensions.together.rooms_methods import TogetherRoomsMethods
+from astrbot_host.native_extensions.together.scene_chat_bridge import register_scene_chat
 from astrbot_host.native_extensions.together.settings_methods import TogetherSettingsMethods
 from astrbot_host.native_extensions.together.speech_methods import TogetherSpeechMethods
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
@@ -110,7 +111,7 @@ class NativeTogetherContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIsNotNone(await resolve_room_context(self.runtime, self.room))
         self.assertEqual(self.native.provider.client.state.calls, [])
 
-    async def test_memory_toggle_keeps_role_relationship_and_custom_prompt(self):
+    async def test_memory_toggle_keeps_persona_relationship_and_custom_prompt(self):
         reads = []
 
         def memory(owner, context, native_input, at, timezone_name):
@@ -120,10 +121,8 @@ class NativeTogetherContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase)
             return (ContextContribution("room-memory", "memory", "room_memory", ContributionState.READY,
                                         '{"summary":"一起聊过天文书"}'),)
 
-        role = NS(capture=lambda *args: {}, instruction=lambda *args: "角色档案仍然生效")
         relationship = NS(capture=lambda *args: {}, instruction=lambda *args: "相处称呼仍然生效")
         with patch("astrbot_host.core_reply_context._memory_materials", side_effect=memory), \
-                patch.object(self.app.messages, "role_profile_context", role), \
                 patch.object(self.app.messages, "relationship_profile_context", relationship):
             enabled = await self.runtime._build_system_prompt(self.room, query="那本天文书")
             self.runtime.enable_memory_context = False
@@ -131,7 +130,7 @@ class NativeTogetherContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIn("一起聊过天文书", enabled)
         self.assertNotIn("一起聊过天文书", disabled)
         self.assertEqual(reads, [self.context.key])
-        self.assertIn("角色档案仍然生效", disabled)
+        self.assertIn(self.persona["prompt"], disabled)
         self.assertIn("相处称呼仍然生效", disabled)
         self.assertIn(self.runtime.custom_system_prompt, disabled)
         self.assertEqual(self.native.provider.client.state.calls, [])
@@ -232,6 +231,93 @@ class NativeTogetherContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIsNone(manager)
         self.assertEqual(identifier, "")
         self.assertEqual(len(pairs), 1)
+
+    def register_map_whisper(self):
+        registrar = Mock()
+        star = NS(root_dir_name="astrbot_plugin_map_companion", activated=True,
+                  star_cls=NS(register_scene_chat_handler=registrar))
+        self.native.get_all_stars = lambda: (star,)
+        registry = self.controller.native_extensions
+        original_api = registry.api
+        token = "synthetic-paired-mobile-session"
+        sessions = {token: "200"}
+        reality = NS(companion_v2_mobile_session_user=lambda credential: {
+            "schema": "companion.mobile-session.v1", "user_id": sessions.get(credential, ""),
+        })
+        api_patch = patch.object(registry, "api", side_effect=lambda name:
+                                 reality if name == "reality" else original_api(name))
+        api_patch.start()
+        self.addCleanup(api_patch.stop)
+        self.runtime.chat_provider_id = "native-model"
+        self.runtime.sync_astrbot_conversation = True
+        self.runtime._tracked_text_chat = AsyncMock(return_value=NS(completion_text="<pc_tts>我在听。</pc_tts>"))
+        self.native.conversation_manager.add_message_pair = AsyncMock()
+        detach = register_scene_chat(self.runtime)
+        self.assertIsNotNone(detach)
+        self.addCleanup(detach)
+        callback = registrar.call_args.args[0]
+        return callback, token, sessions, detach, registrar
+
+    async def test_map_whisper_uses_paired_private_window_history_and_persona(self):
+        callback, token, _, detach, registrar = self.register_map_whisper()
+        history = [{"role": "user", "content": "我们刚才在聊那本书。"}]
+        self.native.conversation_manager.get_conversation = AsyncMock(
+            return_value=NS(persona_id="original", history=history))
+        self.assertIsNone(await callback({"text": "晚上好", "user_id": "200"}, {}))
+        self.assertIsNone(await callback({"text": "晚上好", "target_user_id": "201"}, {}, session_token=token))
+        self.runtime._tracked_text_chat.assert_not_awaited()
+
+        result = await callback(
+            {"text": "那本书后面讲了什么？"}, scene_snapshot={"world": {"name": "书房"}}, session_token=token,
+        )
+        self.assertEqual(result, {"reply": "我在听。"})
+        self.runtime._tracked_text_chat.assert_awaited_once()
+        model_call = self.runtime._tracked_text_chat.await_args
+        self.assertIs(model_call.args[0], self.native.provider)
+        self.assertEqual(model_call.kwargs["contexts"], history)
+        self.assertIn(self.persona["prompt"], model_call.kwargs["system_prompt"])
+        self.assertIn("书房", model_call.kwargs["system_prompt"])
+        self.native.conversation_manager.add_message_pair.assert_awaited_once_with(
+            "conversation-a", {"role": "user", "content": "【室内轻语】\n那本书后面讲了什么？"},
+            {"role": "assistant", "content": "【室内轻语】\n我在听。"},
+        )
+        detach()
+        registrar.assert_called_with(None)
+        self.assertIsNone(await callback({"text": "晚上好"}, {}, session_token=token))
+        self.runtime._tracked_text_chat.assert_awaited_once()
+
+    async def test_map_whisper_drops_reply_after_pairing_revocation_or_window_switch(self):
+        callback, token, sessions, _, _ = self.register_map_whisper()
+        for change in ("revoke_pairing", "switch_window"):
+            with self.subTest(change=change):
+                async def complete(*args, **kwargs):
+                    if change == "revoke_pairing":
+                        sessions.pop(token)
+                    else:
+                        self.native.conversations["qq-main"] = "replacement-window"
+                    return NS(completion_text="这条旧请求的回复不能返回。")
+
+                sessions[token] = "200"
+                self.native.conversations["qq-main"] = "conversation-a"
+                self.runtime._tracked_text_chat.reset_mock(side_effect=True)
+                self.runtime._tracked_text_chat.side_effect = complete
+                result = await callback({"text": "还在吗？"}, {}, session_token=token)
+                self.assertIsNone(result)
+                self.runtime._tracked_text_chat.assert_awaited_once()
+                self.native.conversation_manager.add_message_pair.assert_not_awaited()
+
+    async def test_map_whisper_pins_window_before_loading_private_persona(self):
+        callback, token, _, _, _ = self.register_map_whisper()
+        resolve_binding = self.runtime._resolve_native_v2_binding
+
+        async def switch_window(user_id):
+            self.native.conversations["qq-main"] = "replacement-window"
+            return await resolve_binding(user_id)
+
+        self.runtime._resolve_native_v2_binding = switch_window
+        self.assertIsNone(await callback({"text": "还在吗？"}, {}, session_token=token))
+        self.runtime._tracked_text_chat.assert_not_awaited()
+        self.native.conversation_manager.add_message_pair.assert_not_awaited()
 
     def test_live_api_requires_active_service_and_settings_keep_paragraphs(self):
         registry = self.controller.native_extensions
