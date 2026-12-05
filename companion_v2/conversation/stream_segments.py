@@ -3,13 +3,54 @@
 from dataclasses import replace
 import json
 
+import regex
+
+from .markdown_stream_state import (
+    DEFAULT_MAX_FENCE_HOLDBACK_CHARS,
+    DEFAULT_MAX_INLINE_HOLDBACK_CHARS,
+    DEFAULT_MAX_TABLE_HOLDBACK_CHARS,
+    has_unclosed_inline_or_table,
+    holdback_exceeded,
+)
 from .segment_control import LLM_SEGMENT_MARKER, control_token_ranges, controlled_parts
 
 
 class TextSegmentStream:
-    def __init__(self, policy):
+    def __init__(
+        self,
+        policy,
+        *,
+        max_inline_holdback_chars: int = DEFAULT_MAX_INLINE_HOLDBACK_CHARS,
+        max_table_holdback_chars: int = DEFAULT_MAX_TABLE_HOLDBACK_CHARS,
+        max_fence_holdback_chars: int = DEFAULT_MAX_FENCE_HOLDBACK_CHARS,
+    ):
         self.policy, self.source, self.consumed, self.published = policy, "", 0, 0
         self._after_marker = False
+        self._max_inline_holdback_chars = max(0, int(max_inline_holdback_chars))
+        self._max_table_holdback_chars = max(0, int(max_table_holdback_chars))
+        self._max_fence_holdback_chars = max(0, int(max_fence_holdback_chars))
+
+    def _holdback_degraded_boundaries(self, text):
+        """Fallback boundaries used ONLY when malformed unclosed Markdown exceeds holdback cap."""
+        policy = self.policy
+        if policy.rule_mode == "words":
+            from .segmentation import _coalesce_punctuation_boundaries, _width_words, _word_boundaries
+            words = tuple(json.loads(policy.split_words))
+            if policy.match_width_variants:
+                words = _width_words(words)
+            raw = _word_boundaries(text, words, control_token_ranges(text))
+            return _coalesce_punctuation_boundaries(text, tuple(end for end in raw if end > 0))
+        pattern = (
+            policy.rule_regex if policy.rule_mode == "regex" else
+            r"(?:\r?\n[ \t]*){2,}" if policy.rule_mode == "paragraphs" else
+            r"[。！？!?；;]+[”’）】]*|(?:\r?\n[ \t]*){2,}"
+        )
+        try:
+            ends = tuple(match.end() for match in regex.finditer(pattern, text, timeout=0.05) if match.end() > 0)
+        except TimeoutError:
+            return ()
+        from .segmentation import _coalesce_punctuation_boundaries
+        return _coalesce_punctuation_boundaries(text, ends)
 
     def feed(self, text):
         if text and self._after_marker:
@@ -77,7 +118,15 @@ class TextSegmentStream:
                         first_marker_start = tok_start
                         candidates.append((tok_end, True))
         if len(self.source) <= policy.threshold:
-            for end in policy.rule_boundaries(text):
+            rule_ends = policy.rule_boundaries(text)
+            if not rule_ends and holdback_exceeded(
+                text,
+                max_inline_holdback=self._max_inline_holdback_chars,
+                max_table_holdback=self._max_table_holdback_chars,
+                max_fence_holdback=self._max_fence_holdback_chars,
+            ):
+                rule_ends = self._holdback_degraded_boundaries(text)
+            for end in rule_ends:
                 if sum(not char.isspace() for char in text[:end]) < policy.min_segment_chars:
                     continue
                 # If an explicit LLM split marker sits right after this punctuation
@@ -91,6 +140,14 @@ class TextSegmentStream:
             if not explicit and (end >= len(text) or not text[end:].strip()):
                 continue
             if not explicit and sum(not char.isspace() for char in text[end:]) < policy.min_segment_chars:
+                continue
+            if not explicit and has_unclosed_inline_or_table(
+                text,
+                end,
+                max_inline_holdback=self._max_inline_holdback_chars,
+                max_table_holdback=self._max_table_holdback_chars,
+                max_fence_holdback=self._max_fence_holdback_chars,
+            ):
                 continue
             if not explicit and policy.rule_mode == "words":
                 words = json.loads(policy.split_words)

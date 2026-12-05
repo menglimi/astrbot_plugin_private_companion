@@ -315,12 +315,13 @@ def _compact_group_participation_hint(prepared, *, pre_settled_contract=False):
         if settled_action:
             hint["settled_action"] = settled_action
     elif pre_settled_contract:
-        # Rare pre-gate failure fallback: static system prompt stayed invariant,
-        # while group.participation.choose was preserved for this turn only.
+        # Rare pre-gate failure fallback: static system prompt and tools_hash
+        # stayed invariant (group.participation.choose stays omitted), so guide
+        # the model cleanly via per-turn context without referencing unmounted tools.
         hint["choose_skip_fallback"] = True
         hint["instruction"] = (
-            "本轮前置准入判断暂不可用，若不适合参与可调用 group.participation.choose(mode=skip)，"
-            "决定接话时直接写出回复。"
+            "本轮前置准入判断暂不可用，请结合群聊上下文克制判断是否接话，"
+            "确有必要时简短自然回应，避免抢答或无故拉长话题。"
         )
     if reason in ("active_follow_up", "reply_follow_up"):
         continuation = admission.get("continuation") or {}

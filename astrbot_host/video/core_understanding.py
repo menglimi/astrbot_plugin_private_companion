@@ -86,11 +86,10 @@ def select_native_video_routes(application, native_context, context, event, now)
     except Exception:
         config = {}
     config = config if isinstance(config, Mapping) else {}
+    from ..astrbot_compat import fallback_chat_provider_ids
     provider_settings = config.get("provider_settings", {})
-    agent_settings = config.get("agent_runner", {}).get("config", {})
-    model_settings = agent_settings.get("model", {})
     selected = event.get_extra("selected_provider") if event is not None else None
-    fallback_ids = model_settings.get("fallback_provider_ids", ())
+    _, fallback_ids = fallback_chat_provider_ids(config)
     ids = (
         selected,
         provider_settings.get("default_image_caption_provider_id"),

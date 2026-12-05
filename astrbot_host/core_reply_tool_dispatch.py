@@ -28,13 +28,12 @@ def active_core_runner(event, run_context):
             and getattr(getattr(run_context, "context", None), "event", None) is event
         )
 
-    try:
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-        runner = _ACTIVE_AGENT_RUNNERS.get(event.unified_msg_origin)
+    from .astrbot_compat import active_host_runners
+    registry = active_host_runners()
+    if registry is not None:
+        runner = registry.get(event.unified_msg_origin)
         if _matches(runner):
             return runner
-    except (ImportError, AttributeError):
-        pass
 
     ctx = getattr(run_context, "context", None)
     runner = getattr(getattr(getattr(ctx, "_output_turn", None), "session", None), "_runner", None)

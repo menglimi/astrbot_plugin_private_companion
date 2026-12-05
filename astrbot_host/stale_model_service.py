@@ -553,16 +553,13 @@ def _scan_astrbot_advisories(controller: Any, live_set: set[str]) -> list[dict[s
         if isinstance(caption_pid, str):
             _add("provider_settings.default_image_caption_provider_id", caption_pid)
 
-    agent_runner = cfg.get("agent_runner")
-    if isinstance(agent_runner, dict):
-        runner_cfg = agent_runner.get("config")
-        model_cfg = runner_cfg.get("model") if isinstance(runner_cfg, dict) else None
-        fb = model_cfg.get("fallback_provider_ids") if isinstance(model_cfg, dict) else None
-        if fb is None and isinstance(agent_runner.get("fallback_provider_ids"), (list, str)):
-            fb = agent_runner.get("fallback_provider_ids")
-            fb_path = "agent_runner.fallback_provider_ids"
-        else:
-            fb_path = "agent_runner.config.model.fallback_provider_ids"
+    from .astrbot_compat import default_chat_provider_id, fallback_chat_provider_ids, host_agent_section
+    agent_key, _agent_section = host_agent_section(cfg)
+    if agent_key:
+        primary_pid = default_chat_provider_id(cfg)
+        if isinstance(primary_pid, str) and primary_pid:
+            _add(f"{agent_key}.config.model.provider_id", primary_pid)
+        fb_path, fb = fallback_chat_provider_ids(cfg)
         if isinstance(fb, list):
             for item in fb:
                 if isinstance(item, str):

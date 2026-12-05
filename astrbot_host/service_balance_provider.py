@@ -14,12 +14,8 @@ def _catalog(context):
     # Prefer the current default configuration, not the last active chat session.
     getter = getattr(context, "get_config", None)
     config = getter() if callable(getter) else {}
-    runner = config.get("agent_runner", {})
-    default = (runner.get("config", {}).get("model", {}).get("provider_id", "")
-               if runner.get("runner_type") == "local" else "")
-    if not runner:
-        default = config.get("provider_settings", {}).get("default_provider_id", "")
-        default = default or getattr(manager, "default_chat_provider_id", "")
+    from .astrbot_compat import default_chat_provider_id
+    default = default_chat_provider_id(config, provider_manager=manager)
     entries = [s for s in sources if isinstance(s, dict)
                and s.get("provider_type", "chat_completion") == "chat_completion"]
     # Older AstrBot installations store a complete connection on the model itself.

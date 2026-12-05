@@ -34,6 +34,30 @@ class _ActiveReply:
     expired: bool = False
 
 
+def _entry_has_media_or_forward(event) -> bool:
+    if event is None:
+        return False
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            if getter("_companion_v2_parsed_forwards") is not None:
+                return True
+            urls = getter("image_urls")
+            if isinstance(urls, (list, tuple)) and any(isinstance(u, str) and u.strip() for u in urls):
+                return True
+        except Exception:
+            pass
+    message = getattr(getattr(event, "message_obj", None), "message", None)
+    if isinstance(message, (list, tuple)):
+        for part in message:
+            kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+            if kind in ("Image", "Reply", "Forward", "Nodes", "Node"):
+                return True
+            if type(part).__name__ in ("Image", "Reply", "Forward", "Nodes", "Node"):
+                return True
+    return False
+
+
 class PrivateReplyFollowUps:
     """Small in-memory guard for one plugin process.
 
@@ -90,7 +114,8 @@ class PrivateReplyFollowUps:
         if not isinstance(key, str) or not key or not entries:
             return None
         normalized = tuple((entry[0], str(entry[1]), entry[2] if len(entry) > 2 else None)
-                           for entry in entries if len(entry) >= 2 and str(entry[1]).strip())
+                           for entry in entries
+                           if len(entry) >= 2 and (str(entry[1]).strip() or _entry_has_media_or_forward(entry[0])))
         if not normalized:
             return None
         active = _ActiveReply(key=key, event=event, event_ref=str(event_ref or ""),
@@ -139,7 +164,7 @@ class PrivateReplyFollowUps:
             self._active.pop(key, None)
             return None
         body = str(text or "").strip()
-        if not body and not allow_empty:
+        if not body and not allow_empty and not _entry_has_media_or_forward(event):
             return None
         active.entries.append((event, body, getattr(event, "created_at", None)))
         return active

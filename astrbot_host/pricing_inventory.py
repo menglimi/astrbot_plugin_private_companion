@@ -521,23 +521,52 @@ def collect_usage_consumption(
 
 
 async def read_provider_stat_runtime_models(controller: Any) -> dict[str, list[str]]:
-    """Best-effort async enrichment of observed ``provider_model`` names from AstrBot ProviderStat."""
+    """Best-effort async enrichment of observed ``provider_model`` names from AstrBot usage tables."""
     context = getattr(controller, "context", None)
     getter = getattr(context, "get_db", None) if context is not None else None
     if not callable(getter):
         return {}
     try:
-        from sqlalchemy import select
-        from astrbot.core.db.po import ProviderStat
+        from sqlalchemy import select, text
+        from .astrbot_compat import host_usage_models
+
+        provider_stat, chat_request_stat = host_usage_models()
+        if provider_stat is None and chat_request_stat is None:
+            return {}
 
         result: dict[str, list[str]] = {}
+        rows: list[tuple[Any, Any]] = []
         async with getter().get_db() as db_session:
-            stmt = (
-                select(ProviderStat.provider_id, ProviderStat.provider_model)
-                .where(ProviderStat.agent_type == "internal")
-                .group_by(ProviderStat.provider_id, ProviderStat.provider_model)
-            )
-            rows = (await db_session.execute(stmt)).all()
+            try:
+                table_rows = (await db_session.execute(
+                    text(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' "
+                        "AND name IN ('provider_stats', 'chat_request_stats')"
+                    )
+                )).scalars().all()
+                existing_tables = set(table_rows)
+            except Exception:
+                existing_tables = None
+
+            if chat_request_stat is not None and (
+                existing_tables is None or "chat_request_stats" in existing_tables
+            ):
+                stmt_req = (
+                    select(chat_request_stat.provider_id, chat_request_stat.provider_model)
+                    .group_by(chat_request_stat.provider_id, chat_request_stat.provider_model)
+                )
+                rows.extend((await db_session.execute(stmt_req)).all())
+
+            if provider_stat is not None and (
+                existing_tables is None or "provider_stats" in existing_tables
+            ):
+                stmt_legacy = (
+                    select(provider_stat.provider_id, provider_stat.provider_model)
+                    .where(provider_stat.agent_type == "internal")
+                    .group_by(provider_stat.provider_id, provider_stat.provider_model)
+                )
+                rows.extend((await db_session.execute(stmt_legacy)).all())
+
         for pid, model in rows:
             clean_pid = str(pid or "").strip()
             clean_model = str(model or "").strip()
