@@ -273,7 +273,8 @@ class CompanionApplication:
                  runtime_identity=None, presence_port=None, segmentation=SegmentationPolicy(), voice_policy=None,
                  weather_port=None, weather_alert_port=None, balance_port=None, news_port=None,
                  solar_term_port=None, budget_soft=None, capability_owners=(),
-                 qzone_transport=None, default_provider_resolver=None, provider_lookup=None,
+                 qzone_transport=None, default_provider_resolver=None, default_fallback_resolver=None,
+                 reasoning_policy_resolver=None, provider_lookup=None,
                  live_provider_ids=None, catalog_signature=None,
                  knowledge=None, memory_owner=DEFAULT_MEMORY_OWNER, memory_push=DEFAULT_MEMORY_PUSH,
                  external_memory_reader=None, wake_port=None,
@@ -525,6 +526,8 @@ class CompanionApplication:
         self.messages.reply_pokes = sender.supports_poke
         self.router = ModelRouter(self.configuration, profiles, providers,
                                   default_provider_resolver=default_provider_resolver,
+                                  default_fallback_resolver=default_fallback_resolver,
+                                  reasoning_policy_resolver=reasoning_policy_resolver,
                                   provider_lookup=provider_lookup,
                                   live_provider_ids=live_provider_ids,
                                   catalog_signature=catalog_signature)

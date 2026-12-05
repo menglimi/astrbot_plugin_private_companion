@@ -40,11 +40,17 @@ DREAM_KIND = "role.journal.dream"
 DERIVE_KIND = "role.journal.derive"
 SELECT_KIND = "role.journal.select"
 WRITING_KINDS = frozenset({DIARY_KIND, DREAM_KIND, DERIVE_KIND, SELECT_KIND})
+JOURNAL_BUDGET_SECONDS = 180
+JOURNAL_MARGIN_SECONDS = 30
+JOURNAL_PROVIDER_TIMEOUT_SECONDS = JOURNAL_BUDGET_SECONDS - JOURNAL_MARGIN_SECONDS
 
 
-def writing_profiles(provider, *, max_output_tokens=2048):
+def writing_profiles(provider, *, max_output_tokens=2048,
+                     timeout_seconds=JOURNAL_PROVIDER_TIMEOUT_SECONDS):
     return tuple(ModelTaskProfile(kind, Lane.BACKGROUND, provider,
-        "保持原人格，按本次私人书写任务及素材语义生成。", max_output_tokens=max_output_tokens)
+        "保持原人格，按本次私人书写任务及素材语义生成。",
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy="off" if kind == SELECT_KIND else "inherit")
         for kind in (DIARY_KIND, DREAM_KIND, DERIVE_KIND, SELECT_KIND))
 
 
@@ -128,9 +134,9 @@ class RoleJournalWriter:
         binding = ProviderBinding("role.journal", "local", "1", "journal-writer-1")
         self.registrations = tuple(TaskRegistration(TaskDefinition(kind, "role.journal", "role.journal.write",
             Lane.BACKGROUND, side_effect=SideEffect.LOCAL, binding=binding, max_attempts=1,
-            timeout_seconds=180, concurrency=2), self.validate) for kind in (DIARY_KIND, DREAM_KIND, DERIVE_KIND)) + (
+            timeout_seconds=JOURNAL_BUDGET_SECONDS, concurrency=2), self.validate) for kind in (DIARY_KIND, DREAM_KIND, DERIVE_KIND)) + (
             TaskRegistration(TaskDefinition(SELECT_KIND, "role.journal", "role.journal.write", Lane.BACKGROUND,
-                timeout_seconds=180, max_attempts=1, concurrency=2), self.validate),)
+                timeout_seconds=JOURNAL_BUDGET_SECONDS, max_attempts=1, concurrency=2), self.validate),)
 
     def attach(self, gateway, *, require_running=None, waiting=None):
         if self.gateway is not None or gateway.runtime is not self.runtime:
@@ -280,7 +286,8 @@ class RoleJournalWriter:
             self._check_job(job)
             self._target_current(job)
             now = self.tasks.now()
-            spec = TaskSpec(task_id, job.context, kind, request_hash, request_id, now, now + timedelta(seconds=180))
+            spec = TaskSpec(task_id, job.context, kind, request_hash, request_id, now,
+                            now + timedelta(seconds=JOURNAL_BUDGET_SECONDS))
             self._pending[task_id] = job
             invocation = asyncio.current_task()
             self._invocations.add(invocation)

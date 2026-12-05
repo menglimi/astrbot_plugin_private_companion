@@ -25,6 +25,9 @@ KIND = "role.growth.progress"
 OWNER = "role.growth.progress"
 CURSOR_PREFIX = "role.growth.progress.cursor.v1:"
 BATCH_LIMIT = 10
+GROWTH_BUDGET_SECONDS = 180
+GROWTH_MARGIN_SECONDS = 30
+GROWTH_PROVIDER_TIMEOUT_SECONDS = GROWTH_BUDGET_SECONDS - GROWTH_MARGIN_SECONDS
 TERMINAL_UNAVAILABLE = frozenset({"source_revoked", "source_expired",
     "source_dependency_unavailable", "source_dependency_expired",
     "journal_unavailable", "journal_dependency_changed", "memory_evidence_forgotten"})
@@ -41,10 +44,13 @@ BATCH_PROMPT = (
 )
 
 
-def growth_progress_profile(provider, *, max_output_tokens=768):
+def growth_progress_profile(provider, *, max_output_tokens=768,
+                            timeout_seconds=GROWTH_PROVIDER_TIMEOUT_SECONDS,
+                            reasoning_policy="off"):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
         "依据已完成回执，为已确认目标提出待审阅的成长进展。",
-        max_output_tokens=max_output_tokens)
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 def receipt_fingerprint(experience):
@@ -128,7 +134,7 @@ class GrowthProgressService:
         self.closed = False
         self.registrations = (TaskRegistration(TaskDefinition(KIND, OWNER, "role.growth.read", Lane.BACKGROUND,
             side_effect=SideEffect.LOCAL, binding=ProviderBinding(OWNER, "local", "1", "progress-1"),
-            timeout_seconds=180, max_attempts=1, concurrency=1), self.validate),)
+            timeout_seconds=GROWTH_BUDGET_SECONDS, max_attempts=1, concurrency=1), self.validate),)
 
     def attach(self, app):
         self.app, self.tasks, self.gateway = app, app.tasks, app.gateway
@@ -244,7 +250,7 @@ class GrowthProgressService:
             self.pending[identifier] = job
             try:
                 require(self.tasks.submit(TaskSpec(identifier, context, KIND, digest(job), identifier,
-                    job["at"], job["at"] + timedelta(minutes=3))))
+                    job["at"], job["at"] + timedelta(seconds=GROWTH_BUDGET_SECONDS))))
             except BaseException:
                 self.pending.pop(identifier, None)
                 raise
@@ -333,7 +339,7 @@ class GrowthProgressService:
             self.pending[batch_id] = batch_job
             try:
                 require(self.tasks.submit(TaskSpec(batch_id, context, KIND, digest(batch_job), batch_id,
-                    batch_job["at"], batch_job["at"] + timedelta(minutes=3))))
+                    batch_job["at"], batch_job["at"] + timedelta(seconds=GROWTH_BUDGET_SECONDS))))
             except BaseException:
                 self.pending.pop(batch_id, None)
                 raise

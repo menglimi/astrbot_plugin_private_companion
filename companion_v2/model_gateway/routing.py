@@ -14,7 +14,8 @@ from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.execution.runner import TaskRun
 
 from .fallbacks import fallback_ids
-from .models import LocalProvider, MAX_MODEL_OUTPUT_TOKENS, ModelEnvelope, ModelTaskProfile, provider_supports_task
+from .models import (LocalProvider, MAX_MODEL_OUTPUT_TOKENS, ModelEnvelope, ModelTaskProfile,
+                     REASONING_POLICIES, provider_supports_task)
 from .refusal import parse_refusal_terms
 from .replacement_rules import checked_rules, match_route, output_capabilities, validate_targets
 
@@ -61,9 +62,12 @@ class ResolvedModelPlan:
 class ModelRouter:
     def __init__(self, configuration: ConfigurationService, profiles: tuple[ModelTaskProfile, ...],
                  providers: tuple[LocalProvider, ...], *, default_provider_resolver=None,
+                 default_fallback_resolver=None, reasoning_policy_resolver=None,
                  provider_lookup=None, live_provider_ids=None, catalog_signature=None):
         self.configuration = configuration
         self.default_provider_resolver = default_provider_resolver
+        self.default_fallback_resolver = default_fallback_resolver
+        self.reasoning_policy_resolver = reasoning_policy_resolver
         self.provider_lookup = provider_lookup
         self.live_provider_ids = live_provider_ids
         self.catalog_signature = catalog_signature
@@ -186,6 +190,57 @@ class ModelRouter:
             return blank_is_stale
         return not any(self.provider_for(pid) is not None for pid in ids)
 
+    def _effective_reasoning_policy(self, context, profile) -> str:
+        policy = profile.reasoning_policy
+        if self.reasoning_policy_resolver is not None:
+            try:
+                resolved = self.reasoning_policy_resolver(context, profile)
+            except Exception:
+                resolved = None
+            if isinstance(resolved, str) and resolved in REASONING_POLICIES:
+                policy = resolved
+        return policy
+
+    @staticmethod
+    def _can_inherit_host_fallback(profile, routed_snapshot, values, primary) -> bool:
+        fallback_field = routed_snapshot.fields[profile.group + ".fallback"]
+        if fallback_field.source is not None:
+            return False
+        if profile.default_fallback:
+            return False
+        return not any(item != primary for item in fallback_ids(values["fallback"]))
+
+    def _inherited_host_fallbacks(self, context, profile, primary, *, request=None, min_output_tokens=None):
+        if self.default_fallback_resolver is None or not primary:
+            return ()
+        try:
+            raw = self.default_fallback_resolver(context, profile)
+        except Exception:
+            return ()
+        candidates = fallback_ids(raw) if raw else ()
+        if not candidates:
+            return ()
+        selected = []
+        seen = {primary}
+        for pid in candidates:
+            if pid in seen:
+                continue
+            seen.add(pid)
+            provider = self.provider_for(pid)
+            if provider is None or not self._serves(profile, provider):
+                continue
+            if request is not None:
+                if request.native_video_input and "video" not in provider.capabilities:
+                    continue
+                if (request.images or request.videos and not request.native_video_input) and "image" not in provider.capabilities:
+                    continue
+                if request.audios and "audio" not in provider.capabilities:
+                    continue
+            if min_output_tokens is not None and provider.maximum_output_tokens < min_output_tokens:
+                continue
+            selected.append(provider)
+        return tuple(selected)
+
     def resolve_effective_route(self, context, kind, *, at=None) -> dict[str, str]:
         """Resolve effective provider/fallback for ``kind`` with INSTALLATION self-heal and live checks."""
         profile = self.profiles.get(kind)
@@ -206,6 +261,12 @@ class ModelRouter:
         primary = str(effective.fields[profile.group + ".provider"].value or "").strip()
         fallback_raw = str(effective.fields[profile.group + ".fallback"].value or "").strip()
         live_fallbacks = [pid for pid in fallback_ids(fallback_raw) if self.provider_for(pid) is not None]
+        if primary and self.provider_for(primary) is not None:
+            values = {name.rsplit(".", 1)[1]: item.value for name, item in effective.fields.items()}
+            if self._can_inherit_host_fallback(profile, effective, values, primary):
+                inherited = self._inherited_host_fallbacks(context, profile, primary)
+                if inherited:
+                    live_fallbacks = [provider.binding.provider for provider in inherited]
         return {
             "provider": primary if (primary and self.provider_for(primary) is not None) else "",
             "fallback": "\n".join(live_fallbacks),
@@ -424,6 +485,12 @@ class ModelRouter:
         ceiling, basis = self._output_ceiling(profile, snapshot, values, self.providers)
         if basis == "explicit":
             self._validate_route_targets(profile, values, max_output_tokens=ceiling)
+        if len(providers) == 1 and self._can_inherit_host_fallback(profile, snapshot, values, providers[0].binding.provider):
+            inherited = self._inherited_host_fallbacks(
+                context, profile, providers[0].binding.provider, request=request, min_output_tokens=ceiling,
+            )
+            if inherited:
+                providers = providers + inherited
         if any(not self._serves(profile, provider)
                or ceiling > provider.maximum_output_tokens for provider in providers):
             raise TaskError("model_capability_mismatch", "selected provider cannot fulfill this task profile")
@@ -460,6 +527,7 @@ class ModelRouter:
                 and values["provider"] in fallback_ids(values["fallback"])):
             raise TaskError("model_fallback_duplicate", "fallback must select a different provider")
         evaluated_at = run.supervisor.now()
+        used_host_fallback = False
         try:
             if provider_id is None:
                 self._validate_route_targets(profile, values)
@@ -467,6 +535,15 @@ class ModelRouter:
                 ceiling, basis = self._output_ceiling(profile, routed_snapshot, values, self.providers)
                 if basis == "explicit":
                     self._validate_route_targets(profile, values, max_output_tokens=ceiling)
+                if (len(selected) == 1
+                        and self._can_inherit_host_fallback(profile, routed_snapshot, values, selected[0].binding.provider)):
+                    inherited = self._inherited_host_fallbacks(
+                        context, profile, selected[0].binding.provider,
+                        request=request, min_output_tokens=ceiling,
+                    )
+                    if inherited:
+                        selected = selected + inherited
+                        used_host_fallback = True
             else:
                 if self.provider_for(provider_id) is None:
                     raise TaskError("model_provider_unavailable", "the selected review provider has no local adapter")
@@ -505,10 +582,12 @@ class ModelRouter:
                                          "adopted_basis": basis,
                                          "provider_id": provider.binding.provider,
                                          "provider_max_output_tokens": provider.maximum_output_tokens})
+        effective_reasoning_policy = self._effective_reasoning_policy(context, profile)
         audit = {
             "profile": {"kind": profile.kind, "version": profile.version, "lane": profile.lane.value},
             "configuration_token": snapshot.resolution_token,
             "fields": {key: {"source": item.source.document() if item.source else
+                             "host_fallback" if used_host_fallback and key == profile.group + ".fallback" else
                              "host_conversation" if provider_default is not None and item.value and
                              (key == profile.group + ".provider" or
                               key == profile.group + ".fallback" and not profile.default_fallback)
@@ -526,6 +605,7 @@ class ModelRouter:
             "max_output_tokens": values["max_output_tokens"],
             "max_output_tokens_basis": basis,
             "timeout_seconds": values["timeout_seconds"],
+            "reasoning_policy": effective_reasoning_policy,
             "replacement_scope": values["replacement_scope"],
             "transport": selected[0].transport,
             "provider_transports": {p.binding.provider: p.transport for p in selected},
@@ -538,7 +618,8 @@ class ModelRouter:
         }
         return ResolvedModelPlan(ModelEnvelope(request, values["prompt"], values["max_output_tokens"],
                                               snapshot.resolution_token, model_override=match.model if match else "",
-                                              refusal_terms=parse_refusal_terms(values["refusal_terms"])),
+                                              refusal_terms=parse_refusal_terms(values["refusal_terms"]),
+                                              reasoning_policy=effective_reasoning_policy),
                                  snapshot, tuple(selected), self.generation, audit)
 
     def validate_plan(self, plan: ResolvedModelPlan):

@@ -86,7 +86,13 @@ from .live_provider_catalog import (
     get_live_provider,
     live_provider_ids_if_available,
 )
-from .model_settings import PROVIDER_OUTPUT_FLOOR, conversation_provider_resolver, live_global_auto_provider
+from .model_settings import (
+    PROVIDER_OUTPUT_FLOOR,
+    background_reasoning_policy_resolver,
+    conversation_provider_resolver,
+    host_fallback_provider_resolver,
+    live_global_auto_provider,
+)
 from .group_settings import GroupTarget
 from .group_admission import group_trigger_facts, mentioned_account_ids
 from .voice import NativeVoiceReply, singsing_config_origin, singsing_route_available
@@ -665,6 +671,12 @@ class MultiHostSession:
             budget_soft=common.budget_soft,
             default_provider_resolver=conversation_provider_resolver(
                 native_context, global_auto_provider=auto_provider),
+            default_fallback_resolver=host_fallback_provider_resolver(native_context),
+            reasoning_policy_resolver=(
+                background_reasoning_policy_resolver(config_reader)
+                if config_reader is not None
+                else None
+            ),
             provider_lookup=self._load_model_provider,
             live_provider_ids=self._live_provider_ids,
             catalog_signature=self._catalog_signature,

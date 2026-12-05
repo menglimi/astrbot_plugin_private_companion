@@ -479,7 +479,12 @@ class AstrBotStagingController:
             bundled_extensions=bundled_extensions, bundled_issues=bundled_issues,
             managed_extensions=MANAGED_EXTENSIONS)
         weather_port, weather_alert_port = configured_weather_ports(self.config)
-        from .model_settings import conversation_provider_resolver, live_global_auto_provider
+        from .model_settings import (
+            background_reasoning_policy_resolver,
+            conversation_provider_resolver,
+            host_fallback_provider_resolver,
+            live_global_auto_provider,
+        )
         from .relay_tools import RelayToolPort
         search_settings = SearchSettingsStore(self.data_root)
         search_provider_resolver = search_settings.selected_provider_id
@@ -503,6 +508,9 @@ class AstrBotStagingController:
                                      native_tool_port=self.native_extensions,
                                      default_provider_resolver=conversation_provider_resolver(
                                          self.context, global_auto_provider=auto_provider),
+                                     default_fallback_resolver=host_fallback_provider_resolver(self.context),
+                                     reasoning_policy_resolver=background_reasoning_policy_resolver(
+                                         lambda: self.config),
                                      weather_port=weather_port,
                                      weather_alert_port=weather_alert_port,
                                      balance_port=configured_balance_port(

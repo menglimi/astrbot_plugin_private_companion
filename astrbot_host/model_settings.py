@@ -8,7 +8,7 @@ from companion_v2.execution.models import encode
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.fallbacks import fallback_ids
-from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS, provider_supports_task
+from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS, REASONING_POLICIES, provider_supports_task
 from companion_v2.model_gateway.replacement_rules import checked_rules
 
 
@@ -111,6 +111,92 @@ def live_global_auto_provider(native_context, *, config_reader, native_types=Non
             if not set(required_caps).issubset(caps):
                 return None
         return candidate_id
+    return resolve
+
+
+def read_astrbot_fallback_provider_ids(native_context, *, umo: str | None = None) -> tuple[str, ...]:
+    """Read AstrBot's configured fallback_provider_ids across stock <= 4.29 and 4.30+."""
+    if native_context is None:
+        return ()
+    getter = getattr(native_context, "get_config", None)
+    if not callable(getter):
+        return ()
+    try:
+        cfg = getter(umo=umo) if umo is not None else getter()
+    except TypeError:
+        try:
+            cfg = getter()
+        except Exception:
+            return ()
+    except Exception:
+        return ()
+    if not isinstance(cfg, Mapping):
+        return ()
+
+    candidates = []
+    # 1. AstrBot 4.30+: agent.config.model.fallback_provider_ids (nested or flat dotted key)
+    agent = cfg.get("agent")
+    if isinstance(agent, Mapping):
+        agent_cfg = agent.get("config")
+        agent_model = agent_cfg.get("model") if isinstance(agent_cfg, Mapping) else None
+        if isinstance(agent_model, Mapping) and agent_model.get("fallback_provider_ids") is not None:
+            candidates.append(agent_model.get("fallback_provider_ids"))
+    if cfg.get("agent.config.model.fallback_provider_ids") is not None:
+        candidates.append(cfg.get("agent.config.model.fallback_provider_ids"))
+
+    # 2. AstrBot <= 4.29: agent_runner.config.model.fallback_provider_ids or agent_runner.fallback_provider_ids
+    runner = cfg.get("agent_runner")
+    if isinstance(runner, Mapping):
+        runner_cfg = runner.get("config")
+        runner_model = runner_cfg.get("model") if isinstance(runner_cfg, Mapping) else None
+        if isinstance(runner_model, Mapping) and runner_model.get("fallback_provider_ids") is not None:
+            candidates.append(runner_model.get("fallback_provider_ids"))
+        if runner.get("fallback_provider_ids") is not None:
+            candidates.append(runner.get("fallback_provider_ids"))
+
+    # 3. Older AstrBot <= 4.28: provider_settings.fallback_chat_models
+    provider_settings = cfg.get("provider_settings")
+    if isinstance(provider_settings, Mapping) and provider_settings.get("fallback_chat_models") is not None:
+        candidates.append(provider_settings.get("fallback_chat_models"))
+
+    for raw in candidates:
+        parsed = fallback_ids(raw)
+        if parsed:
+            return parsed
+    return ()
+
+
+def host_fallback_provider_resolver(native_context):
+    """Inherit AstrBot's configured fallback_provider_ids when 陪伴小屋 has no explicit fallback."""
+    def resolve(context, _profile):
+        umo = None
+        scope = getattr(context, "scope", None)
+        if scope is not None:
+            message_type = {ScopeKind.PRIVATE: "FriendMessage", ScopeKind.GROUP: "GroupMessage"}.get(scope.kind)
+            if message_type is not None and getattr(scope, "platform", "") and getattr(scope, "native_scope_id", ""):
+                umo = f"{scope.platform}:{message_type}:{scope.native_scope_id}"
+        return read_astrbot_fallback_provider_ids(native_context, umo=umo)
+    return resolve
+
+
+def background_reasoning_policy_resolver(config_reader):
+    """Resolve optional plugin-level background reasoning policy overrides."""
+    def resolve(_context, profile):
+        if getattr(profile, "lane", None) is None or profile.lane.value != "background":
+            return None
+        config = config_reader() if callable(config_reader) else config_reader
+        model_cfg = config.get("model", {}) if isinstance(config, Mapping) else {}
+        if not isinstance(model_cfg, Mapping):
+            return None
+        per_task = model_cfg.get("reasoning_policies")
+        if isinstance(per_task, Mapping):
+            task_value = per_task.get(profile.kind)
+            if isinstance(task_value, str) and task_value.strip() in REASONING_POLICIES:
+                return task_value.strip()
+        global_value = model_cfg.get("background_reasoning_policy")
+        if isinstance(global_value, str) and global_value.strip() in REASONING_POLICIES:
+            return global_value.strip()
+        return None
     return resolve
 
 
