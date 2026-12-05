@@ -119,6 +119,36 @@ window.CompanionConfigPortPage = (() => {
     data.busy = false; render();
   }
 
+  function confirmWithFallbackDialog({title, message, confirmText = "确认", cancelText = "取消"}) {
+    const doc = window.document;
+    if (!doc?.createElement || !doc.body) return Promise.resolve(false);
+    const dlg = doc.createElement("dialog");
+    if (typeof dlg.showModal !== "function") return Promise.resolve(false);
+    dlg.className = "confirmation-dialog";
+    dlg.setAttribute("aria-label", title || "请确认此操作");
+    dlg.innerHTML = `<div class="confirmation-copy"><div><h2>${e(title || "请确认此操作")}</h2><p>${e(message || "")}</p></div></div>`
+      + `<div class="confirmation-actions"><button type="button" class="button small" data-port-cancel>${e(cancelText)}</button>`
+      + `<button type="button" class="button primary small" data-port-accept>${e(confirmText)}</button></div>`;
+    doc.body.appendChild(dlg);
+    return new Promise(resolve => {
+      let settled = false;
+      const done = value => {
+        if (settled) return;
+        settled = true;
+        if (dlg.open) dlg.close();
+        dlg.remove?.();
+        resolve(value);
+      };
+      dlg.addEventListener("click", event => {
+        if (event.target?.closest?.("[data-port-accept]")) { done(true); return; }
+        if (event.target?.closest?.("[data-port-cancel]") || event.target === dlg) done(false);
+      });
+      dlg.addEventListener("cancel", event => { event.preventDefault(); done(false); });
+      dlg.addEventListener("close", () => done(false));
+      dlg.showModal();
+    });
+  }
+
   async function importValues(ticket, file) {
     if (!file || !data?.selection || !sameSelection()) return;
     if (file.size > 262144) { data.error = true; data.message = "文件超过 256 KB，这不是配置导出文件。"; render(); return; }
@@ -131,9 +161,14 @@ window.CompanionConfigPortPage = (() => {
     }
     if (ticket !== version || !sameSelection()) return;
     const sections = Object.keys(document?.sections || {});
+    const confirmOptions = {
+      title: "导入配置",
+      message: `将导入 ${sections.length} 个分区的配置到「${data.scopeLabel}」。安装级共用分区（如预算、表情、主动联系）会同时影响所有角色；只写入可编辑字段，失败的分区会单独列出。`,
+      confirmText: "开始导入",
+    };
     const confirmed = window.CompanionConfirm
-      ? await window.CompanionConfirm({title: "导入配置", message: `将导入 ${sections.length} 个分区的配置到「${data.scopeLabel}」。安装级共用分区（如预算、表情、主动联系）会同时影响所有角色；只写入可编辑字段，失败的分区会单独列出。`, confirmText: "开始导入"})
-      : window.confirm(`将导入 ${sections.length} 个分区的配置到「${data.scopeLabel}」，安装级共用分区会同时影响所有角色，继续？`);
+      ? await window.CompanionConfirm(confirmOptions)
+      : await confirmWithFallbackDialog(confirmOptions);
     if (!confirmed || ticket !== version || !sameSelection()) return;
     data.busy = true; data.error = false; data.message = "正在导入…"; render();
     try {

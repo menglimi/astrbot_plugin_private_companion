@@ -123,7 +123,7 @@
   [data-wb-row="social_distance"],[data-wb-row="reaction_patterns"],[data-wb-row="hobbies"],[data-wb-row="motivations"],
   [data-wb-row="boundaries"],[data-wb-row="taboos"],[data-wb-row="tone"],[data-wb-row="network"],[data-wb-row="world_extra"],[data-wb-row="world"],
   [data-wb-row="main_companion_subject"],[data-wb-row="interaction"],[data-wb-row="extra"],[data-wb-row="import_paths"],[data-wb-row="source_ids"]){grid-column:1/-1}
-.self-page .wb-journal [data-wb-row="main_companion_subject"] .wb-field-main{grid-template-columns:minmax(0,1fr) minmax(240px,380px);align-items:center;column-gap:var(--sp-4)}
+.self-page .wb-journal [data-wb-row="main_companion_subject"] .wb-field-main{grid-template-columns:minmax(12em,1fr) minmax(240px,380px);align-items:center;column-gap:var(--sp-4)}
 .self-page .wb-journal [data-wb-row="main_companion_subject"] .wb-field-main>.wb-control{grid-column:2;grid-row:1;justify-self:end;width:100%;max-width:380px}
 .self-page .wb-journal [data-wb-row="main_companion_subject"] .wb-control select{width:100%;max-width:380px}
 .wb-identity-card{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-4);align-items:start;

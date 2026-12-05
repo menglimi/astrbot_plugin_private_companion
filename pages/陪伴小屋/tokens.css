@@ -394,6 +394,16 @@
   --dur-slow:.4s;
   /* 主题叠化时长。比普通过渡慢，因为整页都在换色。 */
   --dur-theme:.36s;
+
+  /* 全站七层语义层级阶梯（Single Source of Truth）：
+     粘性头 < 3D 浮窗 < 吸底保存条 < 抽屉 < 模态弹层 < 气泡菜单 < 顶层提示条。 */
+  --z-sticky-header:10;
+  --z-floating-pip:20;
+  --z-sticky-savebar:30;
+  --z-drawer:40;
+  --z-modal:50;
+  --z-popover:60;
+  --z-toast:70;
 }
 :root[data-radius="sharp"]{--r-2xs:1px;--r-xs:2px;--r-sm:4px;--r-md:5px;--r-lg:7px;--r-xl:9px}
 :root[data-radius="round"]{--r-2xs:5px;--r-xs:10px;--r-sm:14px;--r-md:20px;--r-lg:26px;--r-xl:34px}
@@ -466,12 +476,13 @@
    所以这里要显式写出复合情况，否则「放大辅助文字」一开，字号设置就失效。 */
 :root[data-type-scale] body{font-size:calc(14px * var(--font-scale))}
 :root[data-type-scale] body.large-text{font-size:calc(16px * var(--font-scale))}
-:root[data-motion] *,:root[data-motion] *::before,:root[data-motion] *::after{
-  transition-duration:var(--dur)!important;
-}
 :root[data-motion="low"] *,:root[data-motion="low"] *::before,:root[data-motion="low"] *::after,
 :root[data-motion="off"] *,:root[data-motion="off"] *::before,:root[data-motion="off"] *::after{
   animation-duration:0s!important;
+}
+:root[data-motion="off"] *,:root[data-motion="off"] *::before,:root[data-motion="off"] *::after{
+  transition-duration:0s!important;
+  transition-delay:0s!important;
 }
 :root[data-radius] .panel,
 :root[data-radius] .content-panel,
@@ -521,7 +532,22 @@
 :root:not([data-room-ready]) body{visibility:hidden}
 :root[data-motion="off"]:not([data-room-ready]) body{visibility:visible}
 
-/* 尊重系统偏好：与我们自己的动效维度取更严格的一方。 */
+/* 尊重系统偏好：减弱动态效果下全站时长令牌归零，所有过渡与动画均为 0s。 */
 @media (prefers-reduced-motion: reduce){
-  .theme-crossfade.is-fading{transition-duration:.01s}
+  :root,
+  :root[data-motion]{
+    --motion:0;
+    --dur-fast:0s;
+    --dur:0s;
+    --dur-slow:0s;
+    --dur-theme:0s;
+  }
+  *,*::before,*::after{
+    animation-duration:0s!important;
+    animation-iteration-count:1!important;
+    transition-duration:0s!important;
+    transition-delay:0s!important;
+    scroll-behavior:auto!important;
+  }
+  .theme-crossfade.is-fading{transition-duration:0s}
 }

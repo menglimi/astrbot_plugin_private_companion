@@ -132,6 +132,15 @@ EXTERNAL_CONTROLS = {
 }
 
 
+# 同一后端配置组因写入层不同而在前端拆成多张卡的分区（例如 private_access
+# 的角色默认权限卡 + 安装级陌生号卡 private_access_installation）。审计时把
+# 主卡与拆分卡联合校验：合并覆盖后端全部字段，且每张拆分卡自身的 order /
+# labels / sections 也必须完整且只引用后端真实字段。
+SPLIT_SPECS = {
+    "private_access": ("private_access_installation",),
+}
+
+
 def page_spec():
     """在前端环境里真的加载一次，取到的就是运行时用的那份 spec。"""
     script = """
@@ -263,6 +272,26 @@ def main():
         order = set(entry.get("order", []))
         labels = set(entry.get("labels", {}))
         sections = {name for section in entry.get("sections", []) for name in section["fields"]}
+        for companion in SPLIT_SPECS.get(kind, ()):
+            if companion not in spec:
+                problems.append(f"{kind} ({group}): 拆分分区 {companion} 在前端 spec 里缺失")
+                continue
+            extra = spec[companion]
+            extra_order = set(extra.get("order", []))
+            extra_labels = set(extra.get("labels", {}))
+            extra_sections = {name for section in extra.get("sections", []) for name in section["fields"]}
+            for unknown in sorted((extra_order | extra_labels | extra_sections) - short):
+                problems.append(f"{companion} ({group}): 字段 {unknown} 不在后端注册表中")
+            for name in sorted((extra_order | extra_sections) - extra_order):
+                problems.append(f"{companion} ({group}): 字段 {name} 没有控件声明（order 缺）")
+            for name in sorted((extra_order | extra_sections) - extra_labels):
+                problems.append(f"{companion} ({group}): 字段 {name} 没有标签（labels 缺）")
+            if extra_sections:
+                for name in sorted(extra_order - extra_sections):
+                    problems.append(f"{companion} ({group}): 字段 {name} 没落进任何段落（sections 缺）")
+            order |= extra_order
+            labels |= extra_labels
+            sections |= extra_sections
 
         for name in sorted(short - order - excused):
             problems.append(f"{kind} ({group}): 字段 {name} 没有控件声明（order 缺）")

@@ -76,7 +76,9 @@ test('所有已迁移页面都在判定名单内且零写死', () => {
                       'models-page.css', 'entrance.css', 'host-options.css',
                       'learning-hub.css', 'perception-subpages.css', 'state-config.css',
                       'storage-page.css', 'understanding-page.css', 'weather-source.css',
-                      'native-extension-panel.css']) {
+                      'native-extension-panel.css', 'styles.css', 'home.css',
+                      'care.css', 'learning-policy.css', 'qzone-images.css',
+                      'screen-observation.css']) {
     assert.ok(out.includes(name), name + ' 未出现在审计输出里');
     const line = out.split('\n').find(l => l.includes(name) && /^\s+[✓✗?]/.test(l)) || '';
     assert.match(line, /^  ✓/, name + ' 未通过：' + line.trim());

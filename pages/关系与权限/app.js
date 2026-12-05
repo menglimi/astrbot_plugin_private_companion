@@ -189,9 +189,12 @@
   function managementButton(tab, label) {
     const button = node("button", label, "secondary group-access-button");
     button.type = "button";
-    button.addEventListener("click", () => window.parent?.postMessage?.({
-      channel: "companion-workspace", kind: "navigate", target: {tab},
-    }, "*"));
+    button.addEventListener("click", () => {
+      const sessionNonce = window.AstrBotPluginPage?.getSessionNonce?.();
+      window.parent?.postMessage?.({
+        channel: "companion-workspace", ...(sessionNonce ? {sessionNonce} : {}), kind: "navigate", target: {tab},
+      }, "*");
+    });
     return button;
   }
   const groupRouteKey = (group) => JSON.stringify([groupBaseKey(group), personaIdsOf(group).length
@@ -1016,19 +1019,25 @@
     if (group.configured && group.role_id) {
       const replySettings = node("button", "本群回应设置", "secondary group-access-button");
       replySettings.type = "button";
-      replySettings.addEventListener("click", () => window.parent?.postMessage?.({
-        channel: "companion-workspace", kind: "navigate",
-        target: {tab: "group-reply", platform_id: group.platform_id, bot_id: group.bot_id,
-          account_id: group.account_id, group_id: id, role_id: group.role_id},
-      }, "*"));
+      replySettings.addEventListener("click", () => {
+        const sessionNonce = window.AstrBotPluginPage?.getSessionNonce?.();
+        window.parent?.postMessage?.({
+          channel: "companion-workspace", ...(sessionNonce ? {sessionNonce} : {}), kind: "navigate",
+          target: {tab: "group-reply", platform_id: group.platform_id, bot_id: group.bot_id,
+            account_id: group.account_id, group_id: id, role_id: group.role_id},
+        }, "*");
+      });
       actions.append(replySettings);
       const groupArchive = node("button", "群公共档案", "secondary group-access-button");
       groupArchive.type = "button";
-      groupArchive.addEventListener("click", () => window.parent?.postMessage?.({
-        channel: "companion-workspace", kind: "navigate",
-        target: {tab: "group-memory", platform_id: group.platform_id, bot_id: group.bot_id,
-          account_id: group.account_id, group_id: id, role_id: group.role_id},
-      }, "*"));
+      groupArchive.addEventListener("click", () => {
+        const sessionNonce = window.AstrBotPluginPage?.getSessionNonce?.();
+        window.parent?.postMessage?.({
+          channel: "companion-workspace", ...(sessionNonce ? {sessionNonce} : {}), kind: "navigate",
+          target: {tab: "group-memory", platform_id: group.platform_id, bot_id: group.bot_id,
+            account_id: group.account_id, group_id: id, role_id: group.role_id},
+        }, "*");
+      });
       actions.append(groupArchive);
     }
     access.append(actions);
@@ -1950,7 +1959,8 @@
   /* 这里只做转发：设置弹窗由外壳（陪伴小屋）统一渲染，工作区里再画一份会
      出现两套配置控件争同一个 sparse owner。 */
   $("open-private-access")?.addEventListener("click", () => {
-    parent.postMessage({channel: "companion-workspace", kind: "open-settings", target: "private-access"}, "*");
+    const sessionNonce = window.AstrBotPluginPage?.getSessionNonce?.();
+    parent.postMessage({channel: "companion-workspace", ...(sessionNonce ? {sessionNonce} : {}), kind: "open-settings", target: "private-access"}, "*");
   });
   $("stranger-add")?.addEventListener("submit", addStrangerManually);
   document.addEventListener("companion-mappings-change", async () => {

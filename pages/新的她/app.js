@@ -893,7 +893,8 @@
             await persist();
             if (entryMode && entryMode !== d.mode) {
               entryMode = d.mode;
-              parent.postMessage({channel: "companion-workspace", kind: "designer-mode", mode: d.mode}, "*");
+              const sessionNonce = window.AstrBotPluginPage?.getSessionNonce?.();
+              parent.postMessage({channel: "companion-workspace", ...(sessionNonce ? {sessionNonce} : {}), kind: "designer-mode", mode: d.mode}, "*");
             }
             $("drafts-dialog").close(); notice("已读取“" + saved.title + "”。"); render();
           } catch (error) { notice(errorText(error), true); } finally { working = false; button.disabled = false; controls(); }
@@ -1112,8 +1113,10 @@
       const text = (d.draft || "").trim() || (d.source_text || "").trim();
       if (!text) return;
       if (window.parent && window.parent !== window) {
+        const sessionNonce = window.AstrBotPluginPage?.getSessionNonce?.();
         window.parent.postMessage({
           channel: "companion-workspace",
+          ...(sessionNonce ? {sessionNonce} : {}),
           kind: "send-to-workshop",
           text,
           personaId: d.source_persona_id || "",

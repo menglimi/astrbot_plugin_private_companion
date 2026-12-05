@@ -132,6 +132,7 @@
   bottom:0;
   width:var(--entrance-w,100vw);
   height:var(--entrance-h,100vh);
+  height:var(--entrance-h,100dvh);
   margin:0;
   border-radius:var(--entrance-radius,0px);
   transform-origin:bottom center;

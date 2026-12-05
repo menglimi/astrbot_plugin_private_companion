@@ -16,10 +16,10 @@
   catch { target.randomUUID = randomUUID; }
 })();
 (() => {
-  const pending=new Map(),pendingConfirms=new Map();let count=0,context=null,readyResolve,draftHandler=null;
+  const pending=new Map(),pendingConfirms=new Map();let count=0,context=null,sessionNonce="",readyResolve,draftHandler=null;
   const DEFAULT_REQUEST_TIMEOUT_MS=18000,MAX_REQUEST_TIMEOUT_MS=300000;
   const ready=new Promise(resolve=>{readyResolve=resolve;});
-  const send=payload=>parent.postMessage({channel:"companion-workspace",...payload},"*");
+  const send=payload=>parent.postMessage({channel:"companion-workspace",...(sessionNonce?{sessionNonce}:{}),...payload},"*");
   /* 外观维度：主题沿用原有通道，另外四项按 name/value 应用。
      工作区各自的样式表只用得上其中一部分，未声明的维度不会产生副作用。
      主题列表取自 theme.js 注册表，不在这里再抄一份——抄一份就会飘，
@@ -45,9 +45,11 @@
     if(event.source!==parent||event.data?.channel!=="companion-workspace")return;
     const message=event.data;
     if(message.kind==="context"){
+      if(typeof message.sessionNonce==="string"&&message.sessionNonce)sessionNonce=message.sessionNonce;
       context=message.context;readyResolve(context);
       document.dispatchEvent(new CustomEvent("companion-context-change",{detail:context}));return;
     }
+    if(sessionNonce&&message.sessionNonce!==sessionNonce)return;
     if(message.kind==="draft-action"){
       Promise.resolve().then(()=>draftHandler?.[message.action]?.()).then(result=>
         send({kind:"draft-action-result",requestId:message.requestId,result:result===true?true:{error:result?.error||"改动仍未处理，请回到成员详情核对。"}}),
@@ -140,6 +142,8 @@
     send({kind:"confirm",requestId,request});
   });}
   window.AstrBotPluginPage={ready:()=>ready,getContext:()=>context,
+    getSessionNonce:()=>sessionNonce,
+    postWorkspaceMessage:payload=>send(payload),
     confirm:request=>hostConfirm(request),
     registerDraftHandler:handler=>{draftHandler=handler;},
     reportDraft:metadata=>send({kind:"draft-state",draft:metadata}),

@@ -1019,7 +1019,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region {
   width: min(var(--shell-pip-card-w), var(--role-card-max-width, 100vw));
   height: min(var(--shell-pip-card-h), var(--role-card-max-height, 100dvh));
   gap: 0;
-  z-index: 15;
+  z-index: var(--z-floating-pip, 20);
   visibility: visible;
   pointer-events: auto;
   opacity: .96;
@@ -1108,7 +1108,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region:focus-within 
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region[data-role-card-dragging="true"] .room-stage { cursor: grabbing; }
 .stage-role-card-menu {
   position: fixed;
-  z-index: 22;
+  z-index: var(--z-popover, 60);
   box-sizing: border-box;
   width: min(300px, calc(100vw - 16px));
   padding: var(--sp-3);
