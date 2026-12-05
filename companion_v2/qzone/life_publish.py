@@ -702,7 +702,7 @@ def _slot_instruction(slot: LengthSlot, *, can_image: bool) -> str:
 def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
                   activities=(), schedules=(), album_candidates=(), can_generate_image=False,
                   style_preset="natural_feed", slot=None, allow_photo_only=False,
-                  timezone_name=None):
+                  timezone_name=None, emotional_spill_hint=""):
     """Build the life-publish drafting prompt (plain text or event-matched image+text plan)."""
     at = normalize_utc(now, field="qzone life publish clock")
     preset = str(style_preset or "natural_feed").strip()
@@ -740,6 +740,9 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
         fragments.append("角色资料：" + facts)
     if voice:
         fragments.append("本人语气与表达习惯（保持角色真实口吻与标点习惯，不要照抄示例原句）：\n" + voice)
+    spill = _clean(emotional_spill_hint, 160)
+    if spill:
+        fragments.append("当前微妙心绪（可选自然带出，不指名道姓、不搬运私聊原话）：" + spill)
     memory = _diary_block(diary)
     if memory:
         if preset == "classic_diary":

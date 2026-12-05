@@ -250,20 +250,26 @@ class SelfReviewService:
             self.runtime, owner_key=owner_key, scope_key=scope_key, at=self.tasks.now(),
         )
         material = {"review_window": job["window_document"], "evidence": job["catalogue"]}
-        prompt_text = PROMPT
+        # Keep the system instruction strictly fixed to PROMPT for 100% KV-cache stability;
+        # per-round conditional rule feedback and the 5th inner voice channel ride in user_instruction.
+        user_guidance_parts = []
         if active_rules:
             material["active_expression_rules"] = active_rules
-            prompt_text = (
-                PROMPT
-                + "\n若 active_expression_rules 中有规则在对话证据里获得用户针对角色说话方式的明确正/负反馈"
-                + "（注意排除用户吐槽同事、影视角色等第三方语境），可在可选字段 rule_feedback 中返回 "
-                + "[{\"signal_id\":\"...\",\"verdict\":\"positive|negative|neutral\",\"evidence_handle\":\"...\"}]；无明确证据则省略。"
+            user_guidance_parts.append(
+                "若 active_expression_rules 中有规则在对话证据里获得用户针对角色说话方式的明确正/负反馈"
+                "（注意排除用户吐槽同事、影视角色等第三方语境），可在可选字段 rule_feedback 中返回 "
+                "[{\"signal_id\":\"...\",\"verdict\":\"positive|negative|neutral\",\"evidence_handle\":\"...\"}]；无明确证据则省略。"
             )
+        from ..worldview import read_inner_voice_instruction
+        inner_voice = read_inner_voice_instruction(self.runtime, context, channel="self_review")
+        if inner_voice:
+            user_guidance_parts.append(inner_voice)
+        user_instruction = "\n".join(part.strip() for part in user_guidance_parts if part)
         request = PromptRequest(BackgroundPromptTrigger(job["request_key"], context.actor.principal,
             context.scope, job["at"]), job["instruction"], SealedForegroundContext(
                 (PromptMaterial(OWNER, "role_self_review_evidence", encode(material)),), (), ()),
-            prompt_text, context.role_binding, output_format=OUTPUT_FORMAT,
-            response_format="json_object")
+            PROMPT, context.role_binding, output_format=OUTPUT_FORMAT,
+            response_format="json_object", user_instruction=user_instruction)
         completion = await self.gateway.generate(run, request)
         try:
             if completion.draft is None:

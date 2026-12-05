@@ -2067,9 +2067,18 @@ class ProactiveContacts:
                 cadence=cadence_payload, prompt_overrides=prompt_overrides)
             stable_extra = "\n".join(text for text in
                 (segmentation.instruction, presentation.instruction) if text)
-            variable_extra = (news_presentation_instruction(segmentation)
-                              if job.intent.purpose == "news"
-                              or source_origin is not None and "news_event" in source_origin else "")
+            news_extra = (news_presentation_instruction(segmentation)
+                          if job.intent.purpose == "news"
+                          or source_origin is not None and "news_event" in source_origin else "")
+            spill_signal, spill_extra = await asyncio.to_thread(
+                self._emotional_spill_for_contact,
+                job.context,
+                purpose=job.intent.purpose,
+                source_origin=source_origin,
+                administrator_test=job.administrator_test,
+                at=at,
+            )
+            variable_extra = "\n".join(text for text in (news_extra, spill_extra) if text)
             if stable_extra:
                 request = replace(request, instruction=request.instruction + "\n" + stable_extra)
             if variable_extra:
@@ -2444,6 +2453,8 @@ class ProactiveContacts:
             if provenance is not None:
                 document["news_provenance"] = provenance
                 document["request_hash"] = job.request_hash
+            if spill_signal is not None and spill_signal.active and body is not None:
+                document["emotional_spill_used"] = True
             def _commit_generated_contact_sync():
                 nonlocal body, offered, segments, generated, judge_task
                 with self.runtime.transaction() as connection:
@@ -2563,6 +2574,8 @@ class ProactiveContacts:
                                     delivery_id=part_request.delivery_id,
                                     at=self.tasks.now(),
                                 )
+                            if document.get("emotional_spill_used"):
+                                self._mark_emotional_spill_emitted(job.context, self.tasks.now())
                         run.record_operation(operation.operation_id)
 
             await asyncio.to_thread(_commit_generated_contact_sync)
@@ -3262,6 +3275,8 @@ class ProactiveContacts:
                     if send:
                         require(self.delivery.queue(self._part_request(contact_id, context, document, 0,
                             datetime.fromisoformat(document["opened_at"]))))
+                        if document.get("emotional_spill_used"):
+                            self._mark_emotional_spill_emitted(context, self.tasks.now())
                     require(self.operations.transition(operation.operation_id, expected_state=OperationState.ACCEPTED,
                         next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
                     run.record_operation(operation.operation_id)
@@ -3275,6 +3290,40 @@ class ProactiveContacts:
             await self._push_contact(context, contact_id, final_body, data.get("purpose"))
         return TaskResult("succeeded", effect="committed", result_ref=contact_id,
                           operation_id=operation.operation_id, receipt_ref=operation.operation_id)
+
+    _EMOTIONAL_SPILL_EXCLUDED_PURPOSES = frozenset({
+        "news", "official_alert", "reminder", "environment", "repair",
+    })
+
+    def _emotional_spill_for_contact(self, context, *, purpose, source_origin, administrator_test, at):
+        """Return ``(signal, round_guidance)`` for eligible private contacts (0 system-prefix impact)."""
+        if administrator_test or purpose in self._EMOTIONAL_SPILL_EXCLUDED_PURPOSES:
+            return None, ""
+        if isinstance(source_origin, dict) and any(
+            key in source_origin for key in ("news_event", "official_alert_event", "reminder_event")
+        ):
+            return None, ""
+        try:
+            from companion_v2.relationships.affect_dynamics import emotional_spill_context_for
+
+            signal = emotional_spill_context_for(self.runtime, context, at)
+        except Exception:
+            return None, ""
+        if not signal.active or not signal.owner_chat_hint:
+            return signal, ""
+        return signal, "【轻柔情绪外溢参考】" + signal.owner_chat_hint
+
+    def _mark_emotional_spill_emitted(self, context, at):
+        try:
+            from companion_v2.relationships.affect_dynamics import AffectDynamicsStore, pair_from_context
+
+            pair = pair_from_context(context)
+            if pair is None:
+                return
+            role_id, user_key, bot_id = pair
+            AffectDynamicsStore(self.runtime).mark_spill_emitted(role_id, user_key, at=at, bot_id=bot_id)
+        except Exception:
+            pass
 
     async def _push_contact(self, context, contact_id, body, purpose):
         """把刚排进投递的主动消息推给对外表达记忆的一方；失败不影响这次投递。
