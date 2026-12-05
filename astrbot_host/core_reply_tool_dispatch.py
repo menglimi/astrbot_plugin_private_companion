@@ -21,14 +21,37 @@ def is_core_tool_batch_active(event) -> bool:
 
 
 def active_core_runner(event, run_context):
+    def _matches(candidate):
+        return (
+            candidate is not None
+            and getattr(candidate, "run_context", None) is run_context
+            and getattr(getattr(run_context, "context", None), "event", None) is event
+        )
+
     try:
         from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
         runner = _ACTIVE_AGENT_RUNNERS.get(event.unified_msg_origin)
-        if (runner is not None and getattr(runner, "run_context", None) is run_context
-                and getattr(getattr(run_context, "context", None), "event", None) is event):
+        if _matches(runner):
             return runner
     except (ImportError, AttributeError):
         pass
+
+    ctx = getattr(run_context, "context", None)
+    runner = getattr(getattr(getattr(ctx, "_output_turn", None), "session", None), "_runner", None)
+    if _matches(runner):
+        return runner
+    if runner is None:
+        rt = getattr(ctx, "_runtime", None)
+        umo = getattr(event, "unified_msg_origin", None)
+        active_turn = getattr(rt, "active_turn", None)
+        if callable(active_turn) and umo is not None:
+            try:
+                turn = active_turn(umo)
+            except Exception:
+                turn = None
+            runner = getattr(getattr(turn, "session", None), "_runner", None)
+            if _matches(runner):
+                return runner
     return None
 
 
