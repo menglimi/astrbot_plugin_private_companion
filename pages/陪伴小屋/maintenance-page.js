@@ -4427,7 +4427,9 @@ window.CompanionMaintenancePage = (() => {
       ["logs", "日志"],
     ];
     const navMarkup = '<nav class="maint-subnav" aria-label="治理与维护二级导航">' + navItems.map(item =>
-      '<button type="button" data-maint-nav="' + item[0] + '" aria-current="' + (state.activeMaintenanceNav === item[0] ? "page" : "false") + '">' + item[1] + '</button>').join("") + '</nav>';
+      '<button type="button" data-maint-nav="' + item[0] + '" aria-current="' + (state.activeMaintenanceNav === item[0] ? "page" : "false") + '">' + item[1] + '</button>').join("") +
+      '<button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="delivery-audit">投递账本</button>' +
+      '</nav>';
     const boardTitles = {overview: "Token 管理", diagnostics: "运行排障", cache: "缓存诊断", efficiency: "近期回复效率",
       recent: "最近调用", prompts: "任务提示词", "system-prompts": "系统提示词", logs: "最近日志"};
     const boardDescriptions = {efficiency: "近 7 日 · 核心发送耗时与历史投递耗时",

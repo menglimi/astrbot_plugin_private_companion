@@ -31924,3 +31924,302 @@ body.reduce-motion dialog::backdrop { transition: none !important; }
   transition: none;
   transform: none;
 }
+
+/* delivery-audit-panel.css */
+/* 陪伴小屋 · 投递状态审计账本样式
+   全量复用 tokens.css 原生主题、字号、间距与圆角令牌，严格兼容六套主题与窄屏横滚。 */
+
+.audit-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+  color: var(--t-text);
+}
+
+.audit-panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-3) var(--sp-4);
+  padding: var(--sp-4);
+  border-radius: var(--r-md);
+  border: 1px solid var(--t-line);
+  background: var(--t-surface);
+  box-shadow: var(--t-shadow);
+}
+
+.audit-panel-header h3 {
+  margin: 0 0 var(--sp-1);
+  font-size: var(--fs-title);
+  font-weight: 700;
+  color: var(--t-text-strong);
+}
+
+.audit-panel-header p {
+  margin: 0;
+  font-size: var(--fs-tiny);
+  color: var(--t-text-soft);
+}
+
+.audit-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.audit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--t-line-firm);
+  background: var(--t-surface-raised);
+  color: var(--t-text-strong);
+  font: inherit;
+  font-size: var(--fs-tiny);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.audit-btn:hover:not(:disabled) {
+  background: var(--t-surface-soft);
+  border-color: var(--t-accent);
+}
+
+.audit-btn:focus-visible {
+  outline: 2px solid var(--t-focus);
+  outline-offset: 2px;
+}
+
+.audit-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.audit-btn.is-primary {
+  border-color: var(--t-accent-solid);
+  background: var(--t-accent-solid);
+  color: var(--t-on-solid);
+}
+
+.audit-btn.is-primary:hover:not(:disabled) {
+  background: var(--t-accent-solid-hover);
+  border-color: var(--t-accent-solid-hover);
+}
+
+.audit-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--sp-3);
+  padding: var(--sp-4);
+  border-radius: var(--r-md);
+  border: 1px solid var(--t-line);
+  background: var(--t-surface);
+}
+
+.audit-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 150px;
+  flex: 1 1 170px;
+}
+
+.audit-field label {
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  color: var(--t-text-soft);
+}
+
+.audit-field select,
+.audit-field input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-xs);
+  border: 1px solid var(--t-line-firm);
+  background: var(--t-surface-raised);
+  color: var(--t-text-strong);
+  font: inherit;
+  font-size: var(--fs-tiny);
+}
+
+.audit-field select:focus-visible,
+.audit-field input:focus-visible {
+  outline: 2px solid var(--t-focus);
+  outline-offset: 1px;
+}
+
+.audit-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--t-line);
+  background: var(--t-surface-soft);
+  font-size: var(--fs-tiny);
+  color: var(--t-text);
+}
+
+.audit-status-bar.is-error {
+  border-color: var(--t-risk);
+  background: var(--t-risk-quiet);
+  color: var(--t-risk-ink);
+}
+
+.audit-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+  gap: var(--sp-3);
+}
+
+.audit-kpi-card {
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--t-line);
+  background: var(--t-surface);
+  min-width: 0;
+}
+
+.audit-kpi-card span {
+  display: block;
+  font-size: var(--fs-micro);
+  color: var(--t-text-soft);
+  margin-bottom: var(--sp-1);
+}
+
+.audit-kpi-card strong {
+  display: block;
+  font-family: var(--numeric-font);
+  font-size: var(--fs-head);
+  font-weight: 700;
+  color: var(--t-text-strong);
+  overflow-wrap: anywhere;
+}
+
+.audit-kpi-card.is-ok strong {
+  color: var(--t-ok-ink);
+}
+
+.audit-kpi-card.is-warn strong {
+  color: var(--t-warn-ink);
+}
+
+.audit-kpi-card.is-risk strong {
+  color: var(--t-risk-ink);
+}
+
+.audit-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 2px var(--sp-2);
+  border-radius: var(--r-pill);
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--t-surface-sunken);
+  color: var(--t-text);
+}
+
+.audit-pill.is-ok {
+  background: var(--t-ok-quiet);
+  color: var(--t-ok-ink);
+}
+
+.audit-pill.is-warn {
+  background: var(--t-warn-quiet);
+  color: var(--t-warn-ink);
+}
+
+.audit-pill.is-risk {
+  background: var(--t-risk-quiet);
+  color: var(--t-risk-ink);
+}
+
+.audit-pill.is-accent {
+  background: var(--t-accent-quiet);
+  color: var(--t-accent-ink);
+}
+
+.audit-empty {
+  padding: var(--sp-6) var(--sp-4);
+  text-align: center;
+  border-radius: var(--r-md);
+  border: 1px dashed var(--t-line-firm);
+  background: var(--t-surface-soft);
+  color: var(--t-text-soft);
+  font-size: var(--fs-body);
+}
+
+.audit-table-wrap {
+  border-radius: var(--r-md);
+  border: 1px solid var(--t-line);
+  background: var(--t-surface);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  max-width: 100%;
+}
+
+.audit-table {
+  width: 100%;
+  min-width: 620px;
+  border-collapse: collapse;
+  font-size: var(--fs-tiny);
+}
+
+.audit-table th,
+.audit-table td {
+  padding: var(--sp-3);
+  text-align: left;
+  border-bottom: 1px solid var(--t-line);
+  vertical-align: top;
+}
+
+.audit-table th {
+  font-size: var(--fs-micro);
+  font-weight: 700;
+  color: var(--t-text-soft);
+  background: var(--t-surface-soft);
+  white-space: nowrap;
+}
+
+.audit-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.audit-nowrap {
+  white-space: nowrap;
+}
+
+.audit-code {
+  font-family: var(--numeric-font);
+  font-size: var(--fs-micro);
+  color: var(--t-text-soft);
+  overflow-wrap: anywhere;
+}
+
+.audit-reason {
+  color: var(--t-text-strong);
+}
+
+@media (max-width: 600px) {
+  .audit-panel-header,
+  .audit-toolbar {
+    padding: var(--sp-3);
+  }
+  .audit-field {
+    min-width: 100%;
+  }
+}

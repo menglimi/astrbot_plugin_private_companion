@@ -47,6 +47,7 @@ from .host_options_api import HostOptionsWebAPI
 from .storage_api import StorageWebAPI
 from .tuning_api import TuningWebAPI
 from .works_api import WorksWebAPI
+from .delivery_audit_api import DeliveryAuditWebAPI
 from .display_names import display_names
 from .identity_derivation import role_display_name
 from .role_paths import HOST_PREFIX as PREFIX, role_legacy_paths
@@ -372,6 +373,7 @@ class MultiHostWebAPI:
         routes += TuningWebAPI(self.controller).routes()
         routes += ConfigPortWebAPI(self.controller).routes()
         routes += WorksWebAPI(self.controller).routes()
+        routes += DeliveryAuditWebAPI(self.controller).routes()
         # Installation-owned groups stay on one route, away from selected chats.
         routes += ConfigurationWebAPI(InstallationControllerView(self.controller),
             allowed_sections=INSTALLATION_CONFIGURATION_SECTIONS).routes()
