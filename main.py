@@ -575,7 +575,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     def _core_reply_followup_guard(self):
         guard = getattr(self, "_core_followup_guard", None)
         if guard is None:
-            guard = CoreReplyFollowUpGuard()
+            guard = CoreReplyFollowUpGuard(host_context=getattr(self, "context", None))
             self._core_followup_guard = guard
         return guard
 

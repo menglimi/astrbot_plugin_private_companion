@@ -271,6 +271,30 @@ class MediaDetectionTests(unittest.TestCase):
 
 
 class CoreReplyFollowUpGuardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_session_runner_reports_same_origin_active_followup(self):
+        active = _stub_event(message_id="active")
+        same_sender = _stub_event(message_id="followup")
+        other_sender = _stub_event(message_id="unrelated", sender_id="20002")
+        other_origin = _stub_event(umo="onebot_qq:GroupMessage:10002")
+        runner = _FakeRunner(active)
+        session = NS(_runner=runner)
+        turn = NS(session=session, input=NS(event=active))
+        runtime = NS(active_turn={active.unified_msg_origin: turn}.get)
+        guard = CoreReplyFollowUpGuard(
+            host_context=NS(agent=NS(_runtimes={"astrbot": runtime})),
+            active_runners_getter=lambda: None,
+        )
+
+        self.assertTrue(guard.has_active_turn(same_sender))
+        self.assertFalse(guard.has_active_turn(active))
+        self.assertFalse(guard.has_active_turn(other_sender))
+        self.assertFalse(guard.has_active_turn(other_origin))
+        session._runner = _FakeRunner(_stub_event(message_id="later-turn"))
+        self.assertFalse(guard.has_active_turn(same_sender))
+        session._runner = runner
+        runner.finish()
+        self.assertFalse(guard.has_active_turn(same_sender))
+
     async def test_plain_text_followup_passes_immediately_when_no_media_ahead(self):
         guard = CoreReplyFollowUpGuard(active_runners_getter=lambda: {})
         ev1 = _stub_event(text="第一句", components=[NS(type="Plain", text="第一句")], message_id="m1")
