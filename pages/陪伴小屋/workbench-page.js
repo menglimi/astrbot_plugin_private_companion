@@ -1249,7 +1249,7 @@ window.CompanionWorkbench = (() => {
     return "";
   }
 
-  function fieldMarkup(state, container, name, spanClass = "") {
+  function fieldMarkup(state, container, name, spanClass = "", tierBadge = "") {
     const item = container.fields[name];
     if (!item) return "";
     const value = state.draft[name];
@@ -1290,7 +1290,7 @@ window.CompanionWorkbench = (() => {
       const policyReset = !locked && (overridden || pendingReset)
         ? `<button type="button" class="wb-reset wb-policy-reset${pendingReset ? " is-pending" : ""}" data-wb-reset="${e(name)}">${icon("undo-2")}<span>${pendingReset ? "已标记恢复继承" : "恢复继承"}</span></button>` : "";
       return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
-        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>${policyReset}</div>`
+        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${tierBadge}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>${policyReset}</div>`
         + (item.help ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
         + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
         + fieldNoteMarkup(item, value, state)
@@ -1298,7 +1298,7 @@ window.CompanionWorkbench = (() => {
     }
     return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${spanClass}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
       + (container.presentation === "journal" ? "" : railMarkup(state, name, item, state.status?.provenance, container))
-      + `<div class="wb-field-main"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>`
+      + `<div class="wb-field-main"><span class="wb-label">${label}${tierBadge}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>`
       + (item.help && container.presentation !== "journal" ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
       + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
       + fieldNoteMarkup(item, value, state)
@@ -1310,14 +1310,43 @@ window.CompanionWorkbench = (() => {
     const s = state;
     /* 分区可以把自己的字段分成若干逻辑段落（如「分段」「拟人」「语音」）。
        分组只是阅读顺序，不改变作用范围：整张卡仍然共用一个编辑令牌与一次保存。 */
-    const groups = state.visibleGroupIds
+    const rawGroups = state.visibleGroupIds
       ? container.groups.filter(group => state.visibleGroupIds.has(group.id))
       : container.groups;
-    const grouped = groups.length > 1;
     const journal = container.presentation === "journal";
     const policy = container.presentation === "policy";
+    const tiersApi = !journal ? window.CompanionConfigTiers : null;
+    const activeTier = tiersApi?.getTier?.() || "expert";
+    const tierFiltering = Boolean(tiersApi && activeTier !== "expert" && s.status);
+    const groupExpanded = tierFiltering && Boolean(tiersApi.isGroupExpanded?.(container.group));
+    const dirtyFieldSet = tierFiltering
+      ? new Set(Object.keys(container.fields).filter(name =>
+          (s.base && s.draft?.[name] !== s.base[name])
+          || Object.hasOwn(s.conflicts || {}, name)
+          || (Array.isArray(s.resetFields) && s.resetFields.includes(name))))
+      : null;
+    const groupTierResults = new Map();
+    let hiddenByTierTotal = 0;
+    const groups = tierFiltering
+      ? rawGroups.filter(group => {
+          const existing = group.fields.filter(name => container.fields[name]);
+          const filtered = tiersApi.filterFields({
+            tier: activeTier,
+            group: container.group,
+            section: group.id || "",
+            fields: existing,
+            dirtySet: dirtyFieldSet,
+            expandedGroup: groupExpanded,
+          });
+          groupTierResults.set(group, filtered);
+          hiddenByTierTotal += filtered.hiddenCount;
+          return filtered.visibleFields.length > 0;
+        })
+      : rawGroups;
+    const grouped = groups.length > 1;
     const groupMarkup = (group, index) => {
-      const names = group.fields.filter(name => container.fields[name]);
+      const tierResult = groupTierResults.get(group) || null;
+      const names = tierResult ? tierResult.visibleFields : group.fields.filter(name => container.fields[name]);
       if (!names.length) return "";
       const visibleNames = names.filter(name => {
         const item = container.fields[name];
@@ -1327,7 +1356,17 @@ window.CompanionWorkbench = (() => {
       const {spans, gridMode} = !journal && !policy
         ? computeGroupSpans(visibleNames, container.fields)
         : {spans: new Map(), gridMode: ""};
-      let rows = names.map(name => fieldMarkup(s, container, name, spans.get(name) || "")).join("");
+      let rows = names.map(name => {
+        const detail = tierResult?.details?.get?.(name);
+        const badge = detail && (detail.pinnedByDirty || detail.penetratedBySearch)
+          ? tiersApi.renderTierBadge(detail.fieldTier, {
+              dirtyPinned: detail.pinnedByDirty,
+              penetrated: detail.penetratedBySearch,
+              compact: true,
+            })
+          : "";
+        return fieldMarkup(s, container, name, spans.get(name) || "", badge);
+      }).join("");
       if (journal && container.group === "role_profile" && group.id === "identity") {
         /* 原来这里左侧还有一块 3:4 的虚线「像位」，只画姓名首字：
            它不读头像、不可点击、对屏幕阅读器隐藏，纯粹占掉 96px 宽。
@@ -1441,6 +1480,16 @@ window.CompanionWorkbench = (() => {
     const reviewCollapsed = container.group === "image_review" && s.draft?.enable_group_nsfw_private_fallback === false;
     const reviewHint = reviewCollapsed
       ? `<p class="wb-review-collapsed-hint" role="status">已关闭：群聊生成图片将直接发送，不经视觉模型审核。</p>` : "";
+    const tierFoldBar = tierFiltering && (hiddenByTierTotal > 0 || groupExpanded)
+      ? `<div class="wb-tier-fold-bar" data-wb-tier-fold="${e(container.group)}" role="status">`
+        + `<span>${hiddenByTierTotal > 0
+          ? `当前为「${e(tiersApi.tierMeta(activeTier).label)}」视图，已收起 ${hiddenByTierTotal} 项高阶设置（有未保存改动时自动保留显示）。`
+          : `已临时展开本区全部高阶设置。`}</span>`
+        + `<div class="wb-tier-fold-actions">`
+        + `<button type="button" class="button small" data-cfg-expand-group="${e(container.group)}">${groupExpanded ? "恢复按层级收起" : "展开本区全部"}</button>`
+        + (hiddenByTierTotal > 0 ? `<button type="button" class="button small" data-cfg-tier="expert">切到专家实验室</button>` : "")
+        + `</div></div>`
+      : "";
     return `<section class="wb-card${container.embedded ? " wb-card--embedded" : ""}${journal ? " wb-journal" : policy ? " wb-policy" : ""}" data-wb-card="${e(container.group)}"${reviewCollapsed ? ' data-review-collapsed="true"' : ""}>`
       + heading + `<div class="wb-card-body">`
        + (s.pending ? `<div class="wb-pending"><p>${e(pendingText)}</p>`
@@ -1450,7 +1499,7 @@ window.CompanionWorkbench = (() => {
            + ` title="不再核对这次请求，读取服务端当前值；草稿会保留">放弃核对并重新读取</button>`
            + `</div></div>` : "")
       + layerBannerMarkup(s, container)
-      + legend + body + reviewHint
+      + legend + body + reviewHint + tierFoldBar
       + `<div class="wb-actions${actionsDirty ? " is-dirty" : ""}">`
       + `<span class="wb-save-context"><button type="button" class="wb-save${s.busy ? " is-busy" : ""}${s.savedState || ""}"`
       + ` data-wb-action="save"${s.locked() || Object.keys(s.conflicts).length ? " disabled" : ""}>`
@@ -3302,12 +3351,17 @@ window.CompanionWorkbench = (() => {
     }
     function stop() { clearTimeout(state.timer); state.timer = null; }
 
+    const onConfigTierChanged = () => {
+      if (state.status && mountPoint()?.isConnected !== false) paint();
+    };
+
     function mount() {
       /* 登记在上面的两个提前返回之前：宿主判断「有没有未保存改动」时，
          一个正在显示「未连接」提示的实例不该被漏掉（它的草稿可能还在）。 */
       registerInstance(handle);
       bind();
       window.addEventListener("companion:catalogs-updated", refreshCatalogs);
+      window.addEventListener("companion:config-tier-changed", onConfigTierChanged);
       if (!window.CompanionProduct?.hosted?.()) {
         const root = mountPoint();
         if (root) root.innerHTML = `<p class="wb-notice">${icon("info")}`
@@ -3349,6 +3403,7 @@ window.CompanionWorkbench = (() => {
       autoRecoveryKey = "";
       unbind();
       window.removeEventListener("companion:catalogs-updated", refreshCatalogs);
+      window.removeEventListener("companion:config-tier-changed", onConfigTierChanged);
        state.status = null; state.container = null; state.draft = null; state.base = null;
        state.pendingReason = "";
       state.busy = false; state.loading = false; state.notice = ""; state.bad = false;
