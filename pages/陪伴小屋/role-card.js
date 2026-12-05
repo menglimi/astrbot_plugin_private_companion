@@ -6,6 +6,30 @@ window.CompanionRoleCard = (() => {
   const DRAG_DISTANCE = 5;
   const MOBILE_BREAKPOINT = 760;
   const MOBILE_PIP_SESSION_KEY = "companion-mobile-pip-state.v1";
+  const DESKTOP_PIP_STORAGE_KEY = "companion-desktop-pip-collapsed.v1";
+  const PREFIX = "/astrbot_plugin_private_companion/";
+  const SAFE_AVATAR_DATA_URL = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/i;
+
+  function readDesktopPipCollapsed() {
+    try {
+      const value = typeof localStorage !== "undefined" && localStorage
+        ? localStorage.getItem(DESKTOP_PIP_STORAGE_KEY) : null;
+      return value === "1" || value === "true" || value === "collapsed";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function writeDesktopPipCollapsed(value) {
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return;
+      if (value === null) {
+        localStorage.removeItem(DESKTOP_PIP_STORAGE_KEY);
+      } else {
+        localStorage.setItem(DESKTOP_PIP_STORAGE_KEY, value ? "1" : "0");
+      }
+    } catch (_) { /* 沙箱 iframe 无 allow-same-origin 时降级到内存态。 */ }
+  }
 
   function readMobilePipChoice() {
     try {
@@ -43,6 +67,8 @@ window.CompanionRoleCard = (() => {
     const scene = root.querySelector("#stageScene");
     const handle = root.querySelector("[data-role-card-handle]");
     const pill = root.querySelector("[data-role-card-pill]");
+    const pillAvatar = root.querySelector("[data-role-card-pill-avatar]");
+    const pillImg = root.querySelector("[data-role-card-pill-img]");
     const pillInitial = root.querySelector("[data-role-card-pill-initial]");
     const collapseBtn = root.querySelector("[data-role-card-collapse]");
     const name = root.querySelector("[data-role-card-name]");
@@ -57,13 +83,19 @@ window.CompanionRoleCard = (() => {
     let docked = false;
     let collapsed = false;
     let mobilePipChoice = readMobilePipChoice();
+    let desktopPipCollapsed = readDesktopPipCollapsed();
     let slide = null;
     let preferenceIdentity = null;
     let preferencePosition = "null";
+    let preferenceCollapsed = "null";
     let drag = null;
     let suppressClick = false;
     let startedOnControl = false;
     let menuKeyboard = false;
+    const avatarCache = new Map();
+    const avatarInflight = new Map();
+    let avatarTicket = 0;
+    let lastAvatarKey = "";
     const controls = "button, a, select, input, label";
 
     const isAway = () => Boolean(shell.section) && !document.body.classList.contains("room-editing");
@@ -92,8 +124,120 @@ window.CompanionRoleCard = (() => {
       ? product.roleChoiceKey({target: product.roleTarget(), role: product.role()}) : "";
 
     function syncShellPipState() {
+      const away = isAway();
+      region.dataset.roleCardCollapsed = String(Boolean(away && collapsed));
       if (!homeShell) return;
-      homeShell.dataset.pipCollapsed = String(Boolean(isAway() && (collapsed || docked)));
+      homeShell.dataset.pipCollapsed = String(Boolean(away && (collapsed || docked)));
+      homeShell.dataset.pipMode = !away ? "none" : docked ? "docked" : collapsed ? "collapsed" : "expanded";
+    }
+
+    function avatarCacheKey() {
+      const installationId = product.identity?.()?.installation_id || "";
+      const botId = product.roleTarget?.()?.bot_id || "";
+      const roleId = product.role?.()?.role_id || "";
+      return JSON.stringify([installationId, botId, roleId]);
+    }
+
+    function isGroupOnlyRole(role) {
+      if (!role) return false;
+      const target = product.roleTarget?.();
+      return target?.scope_kind === "group" && (!role.config_api || role.config_api === role.role_config_api);
+    }
+
+    function relativeConfigRoute(endpoint) {
+      if (typeof endpoint !== "string" || !endpoint) return "";
+      if (typeof product.relative === "function") {
+        try { return product.relative(endpoint); } catch (_) { /* fall through */ }
+      }
+      if (endpoint.startsWith(PREFIX)) return endpoint.slice(PREFIX.length).replace(/^\/+/, "");
+      return endpoint.replace(/^\/+/, "");
+    }
+
+    function applyPillAvatar({url = "", profileName = "", fallbackLabel = "", hasRole = false} = {}) {
+      const cleanUrl = typeof url === "string" && SAFE_AVATAR_DATA_URL.test(url.trim()) ? url.trim() : "";
+      if (pillInitial) {
+        const display = String(profileName || fallbackLabel || "").trim();
+        const ch = hasRole ? Array.from(display)[0] : "屋";
+        pillInitial.textContent = (ch || "屋").toUpperCase();
+      }
+      if (!pillImg) return;
+      if (cleanUrl) {
+        if (pillImg.getAttribute("src") !== cleanUrl) pillImg.src = cleanUrl;
+        pillImg.hidden = false;
+        if (pillInitial) pillInitial.hidden = true;
+        pillAvatar?.classList.add("has-avatar");
+        pill?.classList.add("has-avatar");
+      } else {
+        pillImg.hidden = true;
+        pillImg.removeAttribute("src");
+        if (pillInitial) pillInitial.hidden = false;
+        pillAvatar?.classList.remove("has-avatar");
+        pill?.classList.remove("has-avatar");
+      }
+    }
+
+    function syncPillAvatar({force = false} = {}) {
+      const role = product.role?.();
+      const label = role ? product.roleLabel(role) : "尚未选择角色";
+      const key = avatarCacheKey();
+      if (!role) {
+        lastAvatarKey = key;
+        avatarTicket += 1;
+        applyPillAvatar({url: "", profileName: "", fallbackLabel: label, hasRole: false});
+        return;
+      }
+      if (!force && avatarCache.has(key)) {
+        const cached = avatarCache.get(key);
+        lastAvatarKey = key;
+        applyPillAvatar({url: cached.url, profileName: cached.name, fallbackLabel: label, hasRole: true});
+        return;
+      }
+      if (key !== lastAvatarKey || force) {
+        lastAvatarKey = key;
+        applyPillAvatar({url: "", profileName: "", fallbackLabel: label, hasRole: true});
+      }
+      if (isGroupOnlyRole(role) || !role.config_api || typeof product.request !== "function") {
+        avatarCache.set(key, {url: "", name: ""});
+        return;
+      }
+      const route = relativeConfigRoute(role.config_api);
+      if (!route) {
+        avatarCache.set(key, {url: "", name: ""});
+        return;
+      }
+      const ticket = ++avatarTicket;
+      let pending = !force ? avatarInflight.get(key) : null;
+      if (!pending) {
+        pending = Promise.resolve(product.request("GET", route, {sections: "role_profile"}))
+          .then(payload => {
+            const settings = payload?.sections?.role_profile?.settings
+              || payload?.data?.sections?.role_profile?.settings
+              || {};
+            const rawUrl = typeof settings.avatar_data_url === "string" ? settings.avatar_data_url.trim() : "";
+            const safeUrl = SAFE_AVATAR_DATA_URL.test(rawUrl) ? rawUrl : "";
+            const profileName = typeof settings.name === "string" ? settings.name.trim() : "";
+            const entry = {url: safeUrl, name: profileName};
+            avatarCache.set(key, entry);
+            return entry;
+          })
+          .catch(() => null)
+          .finally(() => {
+            if (avatarInflight.get(key) === pending) avatarInflight.delete(key);
+          });
+        avatarInflight.set(key, pending);
+      }
+      pending.then(entry => {
+        if (!entry) return;
+        if (ticket !== avatarTicket || key !== avatarCacheKey()) return;
+        const currentRole = product.role?.();
+        const currentLabel = currentRole ? product.roleLabel(currentRole) : "尚未选择角色";
+        applyPillAvatar({
+          url: entry.url,
+          profileName: entry.name,
+          fallbackLabel: currentLabel,
+          hasRole: Boolean(currentRole),
+        });
+      });
     }
 
     function anchorPosition(next) {
@@ -106,9 +250,18 @@ window.CompanionRoleCard = (() => {
         : {right:Math.max(0, bounds.left + bounds.width - placed.left - size.width), bottom};
     }
 
-    function savePosition() {
+    function savePosition(extra = null) {
       preferencePosition = JSON.stringify(anchoredPosition);
-      return product.saveBrowserPreferences({room_card_position:anchoredPosition});
+      const patch = extra && typeof extra === "object"
+        ? {room_card_position: anchoredPosition, ...extra}
+        : {room_card_position: anchoredPosition};
+      return product.saveBrowserPreferences?.(patch);
+    }
+
+    function saveDesktopCollapsedPreference(value) {
+      const normalized = value === null ? null : Boolean(value);
+      preferenceCollapsed = JSON.stringify(normalized);
+      return product.saveBrowserPreferences?.({room_card_collapsed: normalized});
     }
 
     function applyPosition(next) {
@@ -132,14 +285,31 @@ window.CompanionRoleCard = (() => {
     }
 
     function restorePosition() {
-      const nextIdentity = product.browserPreferencesIdentity();
-      const stored = product.browserPreferences().room_card_position;
+      const nextIdentity = typeof product.browserPreferencesIdentity === "function"
+        ? product.browserPreferencesIdentity() : null;
+      const prefs = typeof product.browserPreferences === "function"
+        ? (product.browserPreferences() || {}) : {};
+      const stored = prefs.room_card_position;
       const nextPosition = JSON.stringify(stored);
-      if (nextIdentity === preferenceIdentity && nextPosition === preferencePosition) return;
+      const storedCollapsed = typeof prefs.room_card_collapsed === "boolean"
+        ? prefs.room_card_collapsed : null;
+      const nextCollapsed = JSON.stringify(storedCollapsed);
+      const identityChanged = nextIdentity !== preferenceIdentity;
+      if (identityChanged || nextPosition !== preferencePosition) {
+        preferencePosition = nextPosition;
+        anchoredPosition = stored && "bottom" in stored ? stored : null;
+        applyPosition(null);
+      }
+      if (identityChanged || nextCollapsed !== preferenceCollapsed) {
+        preferenceCollapsed = nextCollapsed;
+        if (storedCollapsed !== null) {
+          desktopPipCollapsed = storedCollapsed;
+          writeDesktopPipCollapsed(storedCollapsed);
+        } else if (identityChanged) {
+          desktopPipCollapsed = readDesktopPipCollapsed();
+        }
+      }
       preferenceIdentity = nextIdentity;
-      preferencePosition = nextPosition;
-      anchoredPosition = stored && "bottom" in stored ? stored : null;
-      applyPosition(null);
     }
 
     function placeMenu() {
@@ -157,9 +327,15 @@ window.CompanionRoleCard = (() => {
 
     function setCollapsed(value, {remember = false, animate = false} = {}) {
       const next = Boolean(value) && Boolean(pill) && isAway();
-      if (remember && isMobileViewport()) {
-        mobilePipChoice = next ? "collapsed" : "expanded";
-        writeMobilePipChoice(mobilePipChoice);
+      if (remember) {
+        if (isMobileViewport()) {
+          mobilePipChoice = next ? "collapsed" : "expanded";
+          writeMobilePipChoice(mobilePipChoice);
+        } else {
+          desktopPipCollapsed = next;
+          writeDesktopPipCollapsed(next);
+          saveDesktopCollapsedPreference(next);
+        }
       }
       const changed = next !== collapsed;
       collapsed = next;
@@ -215,6 +391,10 @@ window.CompanionRoleCard = (() => {
       stopSlide();
       if (!isMobileViewport()) {
         startedOnMobile = false;
+        if (desktopPipCollapsed && pill) {
+          if (!collapsed) setCollapsed(true);
+          return;
+        }
         if (collapsed) setCollapsed(false);
       } else if (shouldDefaultMobileCollapse({enteringAway: justEnteredAway})) {
         if (!collapsed) setCollapsed(true);
@@ -306,6 +486,7 @@ window.CompanionRoleCard = (() => {
         pill.title = pillHint;
         pill.setAttribute("aria-label", role ? `展开 ${label} 的小屋预览` : "展开小屋预览");
       }
+      syncPillAvatar();
       const choices = product.roleChoices();
       select.replaceChildren(...choices.map(choice => {
         const option = document.createElement("option");
@@ -317,10 +498,22 @@ window.CompanionRoleCard = (() => {
       select.disabled = choices.length < 2;
       status.textContent = product.browserPreferencesNotice()
         || (choices.length ? "角色设置与资料跟随这里的选择。" : "尚无可选角色。");
-      if (isAway() && shouldDefaultMobileCollapse()) setCollapsed(true);
+      if (isAway() && (shouldDefaultMobileCollapse() || (!isMobileViewport() && desktopPipCollapsed))) setCollapsed(true);
       requestAnimationFrame(() => fitPosition());
     }
 
+    if (pillImg) {
+      pillImg.addEventListener("error", () => {
+        pillImg.hidden = true;
+        pillImg.removeAttribute("src");
+        if (pillInitial) pillInitial.hidden = false;
+        pillAvatar?.classList.remove("has-avatar");
+        pill?.classList.remove("has-avatar");
+        const key = avatarCacheKey();
+        const cached = avatarCache.get(key);
+        if (cached && cached.url) avatarCache.set(key, {...cached, url: ""});
+      });
+    }
     if (pill) {
       pill.addEventListener("click", event => {
         event.stopPropagation();
@@ -360,13 +553,17 @@ window.CompanionRoleCard = (() => {
       }
     });
     reset.addEventListener("click", () => {
+      const hadSavedCollapsed = typeof product.browserPreferences?.()?.room_card_collapsed === "boolean";
       if (isMobileViewport()) mobilePipChoice = "expanded";
       writeMobilePipChoice(null);
+      desktopPipCollapsed = false;
+      writeDesktopPipCollapsed(null);
+      if (hadSavedCollapsed) preferenceCollapsed = "null";
       setCollapsed(false);
       setDocked(false);
       anchoredPosition = null;
       applyPosition(null);
-      savePosition();
+      savePosition(hadSavedCollapsed ? {room_card_collapsed: null} : null);
       fitPosition();
       closeMenu({focus: true});
     });
@@ -474,13 +671,47 @@ window.CompanionRoleCard = (() => {
     if (rail) layoutObserver.observe(rail);
     window.addEventListener("companion:scope-changed", render);
     window.addEventListener("companion:browser-preferences-changed", render);
+    document.addEventListener("companion:role-profile-updated", () => {
+      avatarCache.delete(avatarCacheKey());
+      syncPillAvatar({force: true});
+    });
+    window.addEventListener("companion:role-avatar-sync", event => {
+      const detail = event?.detail || {};
+      const role = product.role?.();
+      if (!role) return;
+      const key = avatarCacheKey();
+      const rawUrl = typeof detail.avatar_data_url === "string" ? detail.avatar_data_url.trim() : "";
+      const safeUrl = SAFE_AVATAR_DATA_URL.test(rawUrl) ? rawUrl : "";
+      const profileName = typeof detail.name === "string" ? detail.name.trim() : "";
+      avatarTicket += 1;
+      lastAvatarKey = key;
+      avatarCache.set(key, {url: safeUrl, name: profileName});
+      applyPillAvatar({
+        url: safeUrl,
+        profileName,
+        fallbackLabel: product.roleLabel(role),
+        hasRole: true,
+      });
+    });
     shell.onChange(() => { closeMenu(); requestAnimationFrame(() => fitPosition({enteringAway: isAway()})); });
     render();
     return {
       render,
-      resetPosition: () => { setCollapsed(false); setDocked(false); anchoredPosition = null; applyPosition(null); savePosition(); fitPosition(); },
+      resetPosition: () => {
+        const hadSavedCollapsed = typeof product.browserPreferences?.()?.room_card_collapsed === "boolean";
+        desktopPipCollapsed = false;
+        writeDesktopPipCollapsed(null);
+        if (hadSavedCollapsed) preferenceCollapsed = "null";
+        setCollapsed(false);
+        setDocked(false);
+        anchoredPosition = null;
+        applyPosition(null);
+        savePosition(hadSavedCollapsed ? {room_card_collapsed: null} : null);
+        fitPosition();
+      },
       fitPosition,
       setCollapsed,
+      syncPillAvatar,
     };
   }
 

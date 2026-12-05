@@ -623,3 +623,360 @@ test("小屋角色卡片浏览器交互", {skip: chromium ? false : "未安装 p
 
   assert.deepEqual(errors, []);
 });
+
+test("收起态角色真实头像、防竞态切换、沙箱偏好持久与 44px 桌面浮标零遮挡", {skip: chromium ? false : "未安装 playwright"}, async t => {
+  const PNG_A = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC";
+  const PNG_B = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mNk+M9QzwAEjDAGNzYAAIoaB/5t8d8AAAAASUVORK5CYII=";
+  const PNG_C = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mNgYGBg+M8ABYwMDBAAAD+QAf9K1bUAAAAASUVORK5CYII=";
+  const layaCss = ["tokens.css", "styles.css", "shell.css", "laya-control-center.css"].map(read).join("\n");
+  const avatarPageHtml = `<!doctype html><html data-theme="courtyard" data-density="standard" data-theme-ready data-room-ready>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${layaCss}</style></head>
+<body>
+<div id="homeShell" data-away="true">
+  <nav class="rail" aria-label="插件导航">导航</nav>
+  <div class="shell-body">
+    ${stage}
+    <section class="shell-panel" id="shellPanel">
+      <div class="shell-panel-body">
+        <div class="laya-hub">
+          <div class="laya-hub-group">
+            <div class="laya-hub-rows">
+              ${Array.from({length: 14}, (_, i) => `
+              <article class="laya-hub-row">
+                <div class="laya-hub-row-copy">
+                  <div class="laya-hub-row-title"><strong>测试决策项 ${i + 1}</strong></div>
+                  <p>验证右侧分段按钮与右下角 44px 角色头像浮标严格零遮挡。</p>
+                </div>
+                <div class="laya-hub-row-control">
+                  <div class="laya-hub-seg">
+                    <button type="button" class="laya-hub-seg-btn is-active">开启</button>
+                    <button type="button" class="laya-hub-seg-btn" data-close-btn="${i}">关闭</button>
+                  </div>
+                </div>
+              </article>`).join("")}
+            </div>
+          </div>
+          <footer class="laya-hub-dirty-bar" data-laya-hub-dirty-bar>
+            <span>已调整 <strong>1</strong> 项模块策略</span>
+            <div class="laya-hub-dirty-actions">
+              <button type="button" class="button small" data-laya-hub-discard>撤销更改</button>
+              <button type="button" class="button small primary" data-laya-hub-save>保存全部改动</button>
+            </div>
+          </footer>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+<script>
+(async()=>{
+  if (location.search.includes("block-storage=1")) {
+    const blocked = () => { throw new DOMException("Storage blocked in sandbox", "SecurityError"); };
+    Object.defineProperty(window, "localStorage", {configurable: true, get: blocked});
+  }
+  const prefRequest = async (method, patch) => {
+    const res = await fetch("/preferences", {
+      method,
+      headers: {"Content-Type": "application/json"},
+      ...(method === "POST" ? {body: JSON.stringify(patch)} : {}),
+    });
+    return (await res.json()).preferences;
+  };
+  let preferences = await prefRequest("GET");
+  const PREFIX = "/astrbot_plugin_private_companion/";
+  const choices = [
+    {
+      target: {bot_id: "bot-a", account_name: "账号甲", scope_kind: "private"},
+      role: {role_id: "role-a", role_name: "Kiana", config_api: PREFIX + "targets/t-a/roles/role-a/config"},
+    },
+    {
+      target: {bot_id: "bot-b", account_name: "账号乙", scope_kind: "private"},
+      role: {role_id: "role-b", role_name: "Mei", config_api: PREFIX + "targets/t-b/roles/role-b/config"},
+    },
+    {
+      target: {bot_id: "bot-c", account_name: "账号丙", scope_kind: "private"},
+      role: {role_id: "role-no-avatar", role_name: "Bronya", config_api: PREFIX + "targets/t-c/roles/role-no-avatar/config"},
+    },
+    {
+      target: {bot_id: "bot-g", account_name: "群聊账号", scope_kind: "group"},
+      role: {
+        role_id: "role-group-only",
+        role_name: "GroupOnly",
+        config_api: PREFIX + "targets/t-g/roles/role-group-only/config",
+        role_config_api: PREFIX + "targets/t-g/roles/role-group-only/config",
+      },
+    },
+  ];
+  let current = 0;
+  window.avatarRequests = [];
+  window.avatarPayloads = {
+    "targets/t-a/roles/role-a/config": {sections: {role_profile: {settings: {name: "琪亚娜", avatar_data_url: "${PNG_A}"}}}},
+    "targets/t-b/roles/role-b/config": {sections: {role_profile: {settings: {name: "芽衣", avatar_data_url: "${PNG_B}"}}}},
+    "targets/t-c/roles/role-no-avatar/config": {sections: {role_profile: {settings: {name: "布洛妮娅", avatar_data_url: ""}}}},
+  };
+  window.deferredResolvers = {};
+  window.deferRoutes = new Set();
+  window.CompanionShell = {section: "decision", onChange: () => {}};
+  window.CompanionProduct = {
+    identity: () => ({installation_id: "inst-avatar-test"}),
+    role: () => choices[current].role,
+    roleTarget: () => choices[current].target,
+    roleChoices: () => choices,
+    roleChoiceKey: c => JSON.stringify([c.target.bot_id, c.role.role_id]),
+    roleLabel: r => r.role_name,
+    accountLabel: t => t.account_name,
+    relative: p => p.startsWith(PREFIX) ? p.slice(PREFIX.length) : p.replace(/^\\/+/, ""),
+    request: async (method, route, query) => {
+      window.avatarRequests.push({method, route, query});
+      if (window.deferRoutes.has(route)) {
+        return new Promise(resolve => { window.deferredResolvers[route] = resolve; });
+      }
+      return structuredClone(window.avatarPayloads[route] || {sections: {role_profile: {settings: {}}}});
+    },
+    browserPreferences: () => preferences,
+    browserPreferencesIdentity: () => "avatar-test-id",
+    browserPreferencesNotice: () => "",
+    saveBrowserPreferences: async patch => {
+      preferences = {...preferences, ...patch};
+      await prefRequest("POST", patch);
+      return true;
+    },
+    chooseRoleKey: async key => {
+      current = choices.findIndex(c => CompanionProduct.roleChoiceKey(c) === key);
+      window.dispatchEvent(new CustomEvent("companion:scope-changed"));
+    },
+  };
+  window.setRoleIndex = idx => {
+    current = idx;
+    window.dispatchEvent(new CustomEvent("companion:scope-changed"));
+  };
+  ${read("role-card.js")}
+})();
+</script></body></html>`;
+
+  const server = http.createServer(async (request, response) => {
+    const pathname = new URL(request.url, "http://127.0.0.1").pathname;
+    if (pathname === "/preferences") {
+      let raw = "";
+      for await (const chunk of request) raw += chunk;
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify(cookiePreferences(request, response, request.method, raw ? JSON.parse(raw) : {})));
+      return;
+    }
+    response.setHeader("Content-Type", "text/html; charset=utf-8");
+    response.end(avatarPageHtml);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({
+    headless: true,
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? {executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE} : {}),
+    args: ["--disable-dev-shm-usage"],
+  });
+  t.after(async () => {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  const baseUrl = `http://127.0.0.1:${server.address().port}/`;
+  const context = await browser.newContext({viewport: {width: 1280, height: 800}});
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+
+  await page.goto(baseUrl);
+  await page.locator("[data-role-card-collapse]").click();
+  await page.locator("[data-role-card-pill]").waitFor({state: "visible"});
+
+  await t.test("真实头像优先渲染且在线绿点位于裁剪盒外不被裁切", async () => {
+    await page.waitForFunction(() => {
+      const img = document.querySelector("[data-role-card-pill-img]");
+      return img && !img.hidden && img.complete && img.naturalWidth > 0;
+    });
+    const state = await page.evaluate(() => {
+      const avatar = document.querySelector("[data-role-card-pill-avatar]");
+      const media = document.querySelector(".stage-role-card-pill-media");
+      const img = document.querySelector("[data-role-card-pill-img]");
+      const initial = document.querySelector("[data-role-card-pill-initial]");
+      const dot = document.querySelector(".stage-role-card-pill-dot");
+      return {
+        hasAvatar: avatar.classList.contains("has-avatar"),
+        imgVisible: !img.hidden && img.naturalWidth > 0,
+        objectFit: getComputedStyle(img).objectFit,
+        initialHidden: initial.hidden,
+        dotOutsideMedia: !media.contains(dot) && avatar.contains(dot),
+        dotZIndex: getComputedStyle(dot).zIndex,
+        pipMode: document.querySelector("#homeShell").dataset.pipMode,
+      };
+    });
+    assert.equal(state.hasAvatar, true);
+    assert.equal(state.imgVisible, true);
+    assert.equal(state.objectFit, "cover");
+    assert.equal(state.initialHidden, true);
+    assert.equal(state.dotOutsideMedia, true, "在线绿点必须位于裁剪层 .stage-role-card-pill-media 之外防裁切");
+    assert.equal(state.dotZIndex, "2");
+    assert.equal(state.pipMode, "collapsed");
+  });
+
+  await t.test("桌面 44×44 贴边浮标与右侧关闭按钮、吸底保存条全视口全密度 0 px² 碰撞", async () => {
+    const viewports = [{width: 1280, height: 800}, {width: 1440, height: 900}, {width: 1920, height: 1080}];
+    const densities = ["compact", "standard", "roomy"];
+    for (const vp of viewports) {
+      await page.setViewportSize(vp);
+      for (const density of densities) {
+        await page.evaluate(d => {
+          document.documentElement.dataset.density = d;
+          window.scrollTo(0, 0);
+        }, density);
+        // Move pointer away so pill is in resting 44x44 state
+        await page.mouse.move(10, 10);
+        await page.waitForFunction(() => {
+          const rect = document.querySelector("[data-role-card-pill]").getBoundingClientRect();
+          return Math.abs(rect.width - 44) <= 1.5 && Math.abs(rect.height - 44) <= 1.5;
+        });
+        const metrics = await page.evaluate(() => {
+          const overlapArea = (a, b) => {
+            const x = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+            const y = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+            return x * y;
+          };
+          const pillRect = document.querySelector("[data-role-card-pill]").getBoundingClientRect();
+          const closeOverlap = Array.from(document.querySelectorAll("[data-close-btn]"))
+            .reduce((max, btn) => Math.max(max, overlapArea(pillRect, btn.getBoundingClientRect())), 0);
+          const dirtyBar = document.querySelector("[data-laya-hub-dirty-bar]");
+          const dirtyBtnOverlap = Array.from(dirtyBar.querySelectorAll("button"))
+            .reduce((max, btn) => Math.max(max, overlapArea(pillRect, btn.getBoundingClientRect())), 0);
+          const dirtyZ = Number(getComputedStyle(dirtyBar).zIndex);
+          const stageRegion = document.querySelector(".stage-region");
+          const stageStyle = getComputedStyle(stageRegion);
+          const stageZ = Number(stageStyle.zIndex);
+
+          window.scrollTo(0, document.documentElement.scrollHeight);
+          const lastRowRect = document.querySelectorAll(".laya-hub-row");
+          const bottomRow = lastRowRect[lastRowRect.length - 1].getBoundingClientRect();
+          const pillAfterScroll = document.querySelector("[data-role-card-pill]").getBoundingClientRect();
+          return {
+            width: Math.round(pillRect.width),
+            height: Math.round(pillRect.height),
+            computedRight: stageStyle.right,
+            computedBottom: stageStyle.bottom,
+            closeOverlap,
+            dirtyBtnOverlap,
+            dirtyZ,
+            stageZ,
+            bottomClearance: Math.round(pillAfterScroll.top - bottomRow.bottom),
+          };
+        });
+        assert.ok(Math.abs(metrics.width - 44) <= 1, `${vp.width}/${density} pill width=${metrics.width}`);
+        assert.ok(Math.abs(metrics.height - 44) <= 1, `${vp.width}/${density} pill height=${metrics.height}`);
+        assert.equal(metrics.computedRight, "8px", `${vp.width}/${density} computed right must be 8px`);
+        assert.equal(metrics.computedBottom, "12px", `${vp.width}/${density} computed bottom must be 12px`);
+        assert.equal(metrics.closeOverlap, 0, `${vp.width}/${density} 关闭按钮重叠必须为 0 px²`);
+        assert.equal(metrics.dirtyBtnOverlap, 0, `${vp.width}/${density} 吸底保存条按钮重叠必须为 0 px²`);
+        assert.ok(metrics.dirtyZ < metrics.stageZ, `吸底保存条 z-index(${metrics.dirtyZ}) 应低于浮标层级(${metrics.stageZ})`);
+        assert.ok(metrics.bottomClearance >= 12, `${vp.width}/${density} 滚底间距应 >= 12px，实际 ${metrics.bottomClearance}`);
+      }
+    }
+    // Hover reveals label smoothly & works across all 6 themes + reduced motion
+    await page.setViewportSize({width: 1280, height: 800});
+    await page.evaluate(() => { document.documentElement.dataset.density = "standard"; });
+    await page.locator("[data-role-card-pill]").hover();
+    await page.waitForFunction(() => getComputedStyle(document.querySelector(".stage-role-card-pill-label")).opacity === "1");
+    for (const theme of ["courtyard", "dawn", "dusk", "night", "walnut", "contrast"]) {
+      await page.evaluate(name => { document.documentElement.dataset.theme = name; }, theme);
+      const bg = await page.evaluate(() => getComputedStyle(document.querySelector("[data-role-card-pill]")).backgroundColor);
+      assert.ok(bg && bg !== "rgba(0, 0, 0, 0)", `theme ${theme} pill background must resolve`);
+    }
+    await page.evaluate(() => { document.documentElement.dataset.motion = "off"; });
+    assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector(".stage-role-card-pill-label")).transitionDuration), "0s");
+    await page.evaluate(() => { delete document.documentElement.dataset.motion; document.documentElement.dataset.theme = "courtyard"; });
+  });
+
+  await t.test("无图、图片 onerror 解码失败与纯群聊角色优雅回退首字母且零报错", async () => {
+    // 1. 无头像角色回退首字母
+    await page.evaluate(() => window.setRoleIndex(2));
+    await page.waitForFunction(() => document.querySelector("[data-role-card-pill-initial]")?.textContent === "布");
+    assert.equal(await page.evaluate(() => document.querySelector("[data-role-card-pill-img]").hidden), true);
+    assert.equal(await page.evaluate(() => document.querySelector("[data-role-card-pill-initial]").hidden), false);
+
+    // 2. 纯群聊角色跳过 role_profile 请求
+    const beforeGroupReqs = await page.evaluate(() => window.avatarRequests.length);
+    await page.evaluate(() => window.setRoleIndex(3));
+    await page.waitForFunction(() => document.querySelector("[data-role-card-pill-initial]")?.textContent === "G");
+    const afterGroupReqs = await page.evaluate(() => window.avatarRequests.length);
+    assert.equal(afterGroupReqs, beforeGroupReqs, "纯群聊角色不得发起 role_profile 请求");
+
+    // 3. 图片 error 事件触发零裂图回退
+    await page.evaluate(() => window.setRoleIndex(0));
+    await page.waitForFunction(() => !document.querySelector("[data-role-card-pill-img]").hidden);
+    await page.evaluate(() => {
+      document.querySelector("[data-role-card-pill-img]").dispatchEvent(new Event("error"));
+    });
+    const afterErr = await page.evaluate(() => ({
+      imgHidden: document.querySelector("[data-role-card-pill-img]").hidden,
+      hasSrc: document.querySelector("[data-role-card-pill-img]").hasAttribute("src"),
+      initialHidden: document.querySelector("[data-role-card-pill-initial]").hidden,
+      hasAvatar: document.querySelector("[data-role-card-pill-avatar]").classList.contains("has-avatar"),
+    }));
+    assert.deepEqual(afterErr, {imgHidden: true, hasSrc: false, initialHidden: false, hasAvatar: false});
+  });
+
+  await t.test("快速切角色防竞态串图 + role-profile-updated / role-avatar-sync 实时同步", async () => {
+    // 1. role-profile-updated 强制失效缓存并重新拉取
+    await page.evaluate(newUrl => {
+      window.avatarPayloads["targets/t-a/roles/role-a/config"].sections.role_profile.settings.avatar_data_url = newUrl;
+      document.dispatchEvent(new Event("companion:role-profile-updated"));
+    }, PNG_C);
+    await page.waitForFunction(expected => document.querySelector("[data-role-card-pill-img]")?.getAttribute("src") === expected, PNG_C);
+
+    // 2. 防竞态：切回 A（慢请求）后立刻切到 B（快请求），随后慢请求 A 返回不得覆盖 B
+    await page.evaluate(newUrlA => {
+      window.deferRoutes.add("targets/t-a/roles/role-a/config");
+      window.avatarPayloads["targets/t-a/roles/role-a/config"].sections.role_profile.settings.avatar_data_url = newUrlA;
+      document.dispatchEvent(new Event("companion:role-profile-updated"));
+    }, PNG_A);
+    await page.waitForFunction(() => typeof window.deferredResolvers["targets/t-a/roles/role-a/config"] === "function");
+    await page.evaluate(() => window.setRoleIndex(1));
+    await page.waitForFunction(expected => document.querySelector("[data-role-card-pill-img]")?.getAttribute("src") === expected, PNG_B);
+    await page.evaluate(staleUrl => {
+      window.deferRoutes.delete("targets/t-a/roles/role-a/config");
+      window.deferredResolvers["targets/t-a/roles/role-a/config"]({
+        sections: {role_profile: {settings: {name: "过期A", avatar_data_url: staleUrl}}},
+      });
+    }, PNG_A);
+    await page.waitForTimeout(60);
+    assert.equal(await page.evaluate(() => document.querySelector("[data-role-card-pill-img]").getAttribute("src")), PNG_B, "慢响应 A 不得回写覆盖当前角色 B");
+
+    // 3. companion:role-avatar-sync 0 额外请求直写同步
+    const reqsBeforeSync = await page.evaluate(() => window.avatarRequests.length);
+    await page.evaluate(url => {
+      window.dispatchEvent(new CustomEvent("companion:role-avatar-sync", {detail: {avatar_data_url: url, name: "新芽衣"}}));
+    }, PNG_C);
+    assert.equal(await page.evaluate(() => document.querySelector("[data-role-card-pill-img]").getAttribute("src")), PNG_C);
+    assert.equal(await page.evaluate(() => window.avatarRequests.length), reqsBeforeSync, "role-avatar-sync 不得发起额外网络请求");
+  });
+
+  await t.test("沙箱禁用 localStorage 时通过 browserPreferences Cookie 持久保留桌面收起态", async () => {
+    const sandboxCtx = await browser.newContext({viewport: {width: 1280, height: 800}});
+    const sandboxPage = await sandboxCtx.newPage();
+    sandboxPage.on("pageerror", err => errors.push(err.message));
+    await sandboxPage.goto(`${baseUrl}?block-storage=1`);
+    await sandboxPage.waitForFunction(() => Boolean(window.CompanionRoleCard) && document.querySelector("#homeShell")?.dataset.pipMode === "expanded");
+    assert.equal(await sandboxPage.evaluate(() => {
+      try { return Boolean(window.localStorage); } catch (e) { return e.name; }
+    }), "SecurityError");
+    assert.equal(await sandboxPage.locator(".stage-region").getAttribute("data-role-card-collapsed"), "false");
+    await sandboxPage.locator("[data-role-card-collapse]").click();
+    await sandboxPage.locator("[data-role-card-pill]").waitFor({state: "visible"});
+    await sandboxPage.waitForFunction(async () => {
+      const res = await fetch("/preferences");
+      return (await res.json()).preferences.room_card_collapsed === true;
+    });
+    await sandboxPage.reload();
+    await sandboxPage.locator("[data-role-card-pill]").waitFor({state: "visible"});
+    assert.equal(await sandboxPage.locator(".stage-region").getAttribute("data-role-card-collapsed"), "true");
+    assert.equal(await sandboxPage.locator("#homeShell").getAttribute("data-pip-mode"), "collapsed");
+    await sandboxCtx.close();
+  });
+
+  assert.deepEqual(errors, []);
+});

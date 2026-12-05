@@ -583,6 +583,10 @@
   padding-bottom:var(--sp-5);
   scroll-padding-bottom:var(--sp-5);
 }
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .action-page{
+  padding-bottom:calc(var(--sp-6) + var(--shell-pip-avoid-h, 56px));
+  scroll-padding-bottom:calc(var(--sp-6) + var(--shell-pip-avoid-h, 56px));
+}
 #homeShell[data-away="true"] .action-qzone #qzoneConfigWorkspace .wb-field,
 #homeShell[data-away="true"] .action-qzone #qzoneConfigWorkspace .wb-group{
   scroll-margin-bottom:calc(var(--sp-6) + var(--shell-pip-h, 0px) + var(--sp-4));
