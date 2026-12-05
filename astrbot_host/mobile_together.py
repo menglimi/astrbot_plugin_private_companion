@@ -7,6 +7,8 @@ import asyncio
 import inspect
 import json
 import re
+import threading
+import time
 
 from companion_v2.conversation.external_tools import ExternalToolInvocation
 from companion_v2.execution.models import TaskError, digest, encode, require
@@ -28,8 +30,40 @@ REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 class MobileTogetherBridge:
     """Resolve a paired phone to a configured V2 private context for each call."""
 
+    _PAIRING_CACHE_TTL_SECONDS = 5.0
+    _MULTI_ACTIVE_PREFIX_LOW = "host.multi.active:"
+    _MULTI_ACTIVE_PREFIX_HIGH = "host.multi.active;"
+
     def __init__(self, controller):
         self.controller = controller
+        self._pairing_cache_lock = threading.Lock()
+        self._pairing_cache = None
+        self._core_pairing_cache = None
+
+    def invalidate_pairing_cache(self):
+        with self._pairing_cache_lock:
+            self._pairing_cache = None
+            self._core_pairing_cache = None
+
+    def _pairing_cache_key(self, session, application):
+        controller = self.controller
+        runtime = getattr(controller, "runtime", None)
+        write_epoch = getattr(runtime, "_write_epoch", None)
+        if type(write_epoch) is not int:
+            return None
+        settings = getattr(controller, "settings", None)
+        targets = tuple(
+            (getattr(t, "target_id", None), getattr(t, "participant_id", None))
+            for t in (getattr(settings, "targets", ()) or ())
+        )
+        return (
+            id(runtime),
+            write_epoch,
+            id(session),
+            id(application),
+            bool(getattr(controller, "_multi_host", False)),
+            targets,
+        )
 
     def _extension_api(self, plugin_id):
         registry = getattr(self.controller, "native_extensions", None)
@@ -60,9 +94,18 @@ class MobileTogetherBridge:
         """
         controller = self.controller
         try:
-            self._running_session()
+            session, application = self._running_session()
         except TaskError:
+            self.invalidate_pairing_cache()
             return ()
+        cache_key = self._pairing_cache_key(session, application)
+        now_mono = time.monotonic()
+        if cache_key is not None:
+            with self._pairing_cache_lock:
+                cached = self._pairing_cache
+                if (cached is not None and cached[0] == cache_key
+                        and (now_mono - cached[1]) <= self._PAIRING_CACHE_TTL_SECONDS):
+                    return cached[2]
         candidates = set()
         if getattr(controller, "_multi_host", False):
             settings = getattr(controller, "settings", None)
@@ -72,8 +115,11 @@ class MobileTogetherBridge:
                     candidates.add(user_id)
             runtime = getattr(controller, "runtime", None)
             if runtime is not None:
-                for row in runtime.read_all("SELECT value FROM runtime_metadata WHERE key LIKE ?",
-                                            ("host.multi.active:%",)):
+                # Indexed prefix range scan on PRIMARY KEY(key) instead of LIKE full-table scan.
+                for row in runtime.read_all(
+                    "SELECT value FROM runtime_metadata WHERE key >= ? AND key < ?",
+                    (self._MULTI_ACTIVE_PREFIX_LOW, self._MULTI_ACTIVE_PREFIX_HIGH),
+                ):
                     try:
                         scope = ScopeRef.restore(json.loads(row["value"]))
                     except (ValueError, TypeError, KeyError):
@@ -93,13 +139,34 @@ class MobileTogetherBridge:
                     current.append(user_id)
             except TaskError:
                 continue
-        return tuple(current)
+        result = tuple(current)
+        if cache_key is not None:
+            with self._pairing_cache_lock:
+                self._pairing_cache = (cache_key, time.monotonic(), result)
+        return result
+
+    async def pairing_candidates_async(self):
+        """Offload pairing candidate SQLite resolution off the event loop."""
+        return await asyncio.to_thread(self.pairing_candidates)
 
     def core_pairing_candidates(self):
         """Return exact private targets whose V2 identity is a core administrator."""
         runtime = getattr(self.controller, "runtime", None)
         if runtime is None:
             return ()
+        try:
+            session, application = self._running_session()
+        except TaskError:
+            self.invalidate_pairing_cache()
+            return ()
+        cache_key = self._pairing_cache_key(session, application)
+        now_mono = time.monotonic()
+        if cache_key is not None:
+            with self._pairing_cache_lock:
+                cached = self._core_pairing_cache
+                if (cached is not None and cached[0] == cache_key
+                        and (now_mono - cached[1]) <= self._PAIRING_CACHE_TTL_SECONDS):
+                    return cached[2]
         from companion_v2.identity_policy.models import AuthorizationTier
         try:
             rows = runtime.read_all(
@@ -111,20 +178,29 @@ class MobileTogetherBridge:
             return ()
         core_subjects = {str(row["subject_id"]) for row in rows}
         if not core_subjects:
-            return ()
-        matches = []
-        for user_id in self.pairing_candidates():
-            try:
-                resolved = self._target_context(user_id)
-            except TaskError:
-                continue
-            context = resolved[2] if isinstance(resolved, tuple) and len(resolved) == 3 else None
-            subject = getattr(getattr(context, "actor", None), "subject", None)
-            kind = getattr(getattr(subject, "kind", None), "value", "")
-            subject_id = getattr(subject, "subject_id", "")
-            if kind == "human" and subject_id in core_subjects:
-                matches.append(user_id)
-        return tuple(sorted(set(matches)))
+            result = ()
+        else:
+            matches = []
+            for user_id in self.pairing_candidates():
+                try:
+                    resolved = self._target_context(user_id)
+                except TaskError:
+                    continue
+                context = resolved[2] if isinstance(resolved, tuple) and len(resolved) == 3 else None
+                subject = getattr(getattr(context, "actor", None), "subject", None)
+                kind = getattr(getattr(subject, "kind", None), "value", "")
+                subject_id = getattr(subject, "subject_id", "")
+                if kind == "human" and subject_id in core_subjects:
+                    matches.append(user_id)
+            result = tuple(sorted(set(matches)))
+        if cache_key is not None:
+            with self._pairing_cache_lock:
+                self._core_pairing_cache = (cache_key, time.monotonic(), result)
+        return result
+
+    async def core_pairing_candidates_async(self):
+        """Offload core administrator pairing candidate resolution off the event loop."""
+        return await asyncio.to_thread(self.core_pairing_candidates)
 
     def _running_session(self):
         controller = self.controller

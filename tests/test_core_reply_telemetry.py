@@ -471,6 +471,7 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_telemetry_owner_rejects_extra_prompt_or_tool_payload_fields(self):
         event, prepared, req = await self.prepare("body-free-owner")
+        self.flush()  # Resolve deferred background request-hook signature (writes nothing to DB).
         observe_core_llm_response(event, response())
         record = event.get_extra(CORE_REPLY_TELEMETRY_EXTRA)["record"]
         with self.assertRaises(ValueError):

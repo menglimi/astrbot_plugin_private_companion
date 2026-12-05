@@ -89,7 +89,8 @@ def compact_speaker_history(items):
     return entries
 
 
-def native_participation_turn(participation, context, native_input, settings, *, group_trigger=None):
+def native_participation_turn(participation, context, native_input, settings, *, group_trigger=None,
+                              include_speaker_history: bool = True):
     """Read effective references; the model remains responsible for participation."""
     values = group_participation_settings(participation.runtime, context)
     at = native_input.at
@@ -135,8 +136,8 @@ def native_participation_turn(participation, context, native_input, settings, *,
     behavior_text = participation.behavior.instruction(context, native_input)
     hints += behavior_text
     act = INTERJECTION if facts["enabled"] and facts["initiative"] else ""
-    compact = compact_group_hints_facts(request, context, settings, recent, {}, native=True,
-                                        current_text=current_text, group_trigger=group_trigger)
+    compact = dict(compact_group_hints_facts(request, context, settings, recent, {}, native=True,
+                                             current_text=current_text, group_trigger=group_trigger) or {})
     if len(merged_ids) > 1:
         compact["merged_fragments"] = len(merged_ids)
     obs_compact = compact_observation_facts(values, observation["facts"])
@@ -149,12 +150,22 @@ def native_participation_turn(participation, context, native_input, settings, *,
         compact["repeat_follow"] = True
     if behavior_text and behavior_text.strip():
         compact["behavior"] = behavior_text.strip()
+    current_speaker = context.actor.principal.native_account_id
     speakers = compact_speaker_history(recent_visible)
     if speakers:
-        compact["recent_speakers"] = speakers
-    compact["current_speaker"] = context.actor.principal.native_account_id
+        if include_speaker_history:
+            compact["recent_speakers"] = speakers
+        else:
+            compact["recent_speakers_count"] = len(speakers)
+    compact["current_speaker"] = current_speaker
+    if include_speaker_history:
+        history_block = speaker_history_instruction(recent_visible, current_speaker)
+    elif recent_visible:
+        history_block = f"\n本轮 current_group_speaker={current_speaker}；只代表本轮，不代表群历史里的其他人。"
+    else:
+        history_block = ""
     return {"instruction": INSTRUCTION + hints
-                + speaker_history_instruction(recent_visible, context.actor.principal.native_account_id)
+                + history_block
                 + "\n这里的发送记录只证明 AstrBot 发送调用正常返回，不等于平台确认送达；缺失记录不能证明此前无人发言。",
             "compact_facts": compact,
             "act": act, "signature": ""}

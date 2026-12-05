@@ -126,11 +126,12 @@ class TogetherRoomsMethods:
         if not target_user or controller is None or registry is None:
             return None
         try:
-            from astrbot_host.mobile_together import MobileTogetherBridge
             from astrbot_host.native_extensions import together_context_execution, together_room_execution
             from companion_v2.execution.models import encode
             from companion_v2.together.provider import scope_key
-            bridge = MobileTogetherBridge(controller)
+            bridge = self._mobile_together_bridge()
+            if bridge is None:
+                return None
             resolved = bridge._target_context(target_user)
             if resolved is None:
                 return None

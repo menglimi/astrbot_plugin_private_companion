@@ -173,6 +173,101 @@ class CoreReplyPrompt:
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
 
 
+_ROLE_STATE_DROP_KEYS = frozenset({"revision"})
+_LIFE_DROP_KEYS = frozenset({"version", "revision", "derivative_revision", "context_key"})
+
+
+def _minute_bucket_timestamp(value: Any) -> Any:
+    if not isinstance(value, str) or not value or "T" not in value:
+        return value
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return value
+    return parsed.replace(second=0, microsecond=0).isoformat()
+
+
+def _compact_fact_tree(
+    value: Any,
+    *,
+    drop_keys: frozenset[str] = frozenset(),
+    drop_false_keys: frozenset[str] = frozenset(),
+    drop_zero_keys: frozenset[str] = frozenset(),
+    bucket_time_keys: frozenset[str] = frozenset(),
+) -> Any:
+    """Losslessly prune null/empty/bookkeeping shells while preserving every active factual cue."""
+    if isinstance(value, list):
+        compacted_list = []
+        for item in value:
+            cleaned = _compact_fact_tree(
+                item,
+                drop_keys=drop_keys,
+                drop_false_keys=drop_false_keys,
+                drop_zero_keys=drop_zero_keys,
+                bucket_time_keys=bucket_time_keys,
+            )
+            if cleaned is None or cleaned == "" or cleaned == [] or cleaned == {}:
+                continue
+            compacted_list.append(cleaned)
+        return compacted_list
+    if not isinstance(value, Mapping):
+        return value
+    cleaned_map: dict[str, Any] = {}
+    for key, item in value.items():
+        if key in drop_keys:
+            continue
+        if item is None or item == "":
+            continue
+        if key in drop_false_keys and item is False:
+            continue
+        if key in drop_zero_keys and type(item) is int and item == 0:
+            continue
+        if key in bucket_time_keys and isinstance(item, str):
+            item = _minute_bucket_timestamp(item)
+        nested = _compact_fact_tree(
+            item,
+            drop_keys=drop_keys,
+            drop_false_keys=drop_false_keys,
+            drop_zero_keys=drop_zero_keys,
+            bucket_time_keys=bucket_time_keys,
+        )
+        if nested is None or nested == "" or nested == [] or nested == {}:
+            continue
+        cleaned_map[key] = nested
+    return cleaned_map
+
+
+def _compact_role_state_payload(payload: Any, *, now: datetime | None = None) -> Any:
+    from .core_reply_extra_slimmer import window_role_state_schedule
+    windowed = window_role_state_schedule(payload, now=now)
+    if not isinstance(windowed, Mapping):
+        return windowed
+    compacted = _compact_fact_tree(
+        windowed,
+        drop_keys=_ROLE_STATE_DROP_KEYS,
+        drop_false_keys=frozenset({"partial"}),
+        drop_zero_keys=frozenset({"skipped"}),
+        bucket_time_keys=frozenset({"updated_at", "captured_at"}),
+    )
+    if isinstance(compacted, dict):
+        activities = compacted.get("activities")
+        if isinstance(activities, dict) and not activities.get("items") and not activities.get("partial"):
+            compacted.pop("activities", None)
+    return compacted
+
+
+def _compact_life_payload(payload: Any) -> Any:
+    if not isinstance(payload, Mapping):
+        return payload
+    return _compact_fact_tree(
+        payload,
+        drop_keys=_LIFE_DROP_KEYS,
+        drop_false_keys=frozenset({"truncated", "selection_partial"}),
+        drop_zero_keys=frozenset({"skipped"}),
+        bucket_time_keys=frozenset({"context_at", "captured_at"}),
+    )
+
+
 def _compact_calendar_payload(payload):
     """Strip disabled calendar sub-blocks so dynamic JSON carries only active signals."""
     if not isinstance(payload, dict):
@@ -417,6 +512,15 @@ def _narrow_expression_style_contributions(contributions, style_decision, *, max
         if summary.state is ContributionState.READY and summary.payload:
             try:
                 details = json.loads(summary.payload)
+                if isinstance(details.get("context_at"), str):
+                    try:
+                        details["context_at"] = (
+                            datetime.fromisoformat(details["context_at"])
+                            .replace(second=0, microsecond=0)
+                            .isoformat()
+                        )
+                    except ValueError:
+                        pass
                 details["rules_injected"] = len(selected_rules)
                 details["selection_partial"] = len(selected_rules) < details.get("rules_available", len(selected_rules))
                 summary = replace(
@@ -729,7 +833,6 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     def role_state():
         from companion_v2.conversation.state_context import ConversationStateContext
-        from .core_reply_extra_slimmer import window_role_state_schedule
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
         if not materials:
@@ -744,7 +847,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             "角色当前状态",
             base_instruction + owner.instruction(materials, **guidance),
             materials,
-            transform=lambda p: window_role_state_schedule(p, now=at),
+            transform=lambda p: _compact_role_state_payload(p, now=at),
         )
 
     def expression_preferences():
@@ -1084,7 +1187,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             owner = getattr(messages, "life_context", None)
             settings = perception_settings()
             life_materials = _capture_materials(owner, context, at, runtime=runtime, **life_context_options(settings))
-            return _material_section("角色生活", LIFE_INSTRUCTION, life_materials)
+            return _material_section("角色生活", LIFE_INSTRUCTION, life_materials,
+                                     transform=_compact_life_payload)
 
         def private_public_reading():
             settings = perception_settings()
@@ -1186,11 +1290,19 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 return ""
             snapshot = application.reply_settings.snapshot(context.actor, context, at)
             settings = {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}
-            turn = native_participation_turn(owner, context, native_input, settings, group_trigger=group_trigger)
+            turn = native_participation_turn(
+                owner, context, native_input, settings,
+                group_trigger=group_trigger, include_speaker_history=False,
+            )
             compact = turn.get("compact_facts")
             if isinstance(compact, dict):
+                slimmed = slim_group_participation_payload(compact)
+                if isinstance(slimmed, dict) and isinstance(slimmed.get("recent_speakers"), list):
+                    speakers_val = slimmed.pop("recent_speakers")
+                    if speakers_val:
+                        slimmed.setdefault("recent_speakers_count", len(speakers_val))
                 return _MaterialSection("群聊参与参考", turn["instruction"],
-                    ({"kind": "group_participation_facts", "content": slim_group_participation_payload(compact)},),
+                    ({"kind": "group_participation_facts", "content": slimmed},),
                     instruction_only_render=True)
             return "\n\n【群聊参与参考】\n" + turn["instruction"]
 
@@ -1269,7 +1381,13 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 owner.contributions(snapshot, context, at, policy=policy,
                                     on_injection=expression_signal_ids.extend))
 
-    optional("expression_style", expression_style)
+    # Cache boundary: per-turn expression_style rules (with minute-bucketed
+    # context_at and Laya-narrowed selection) MUST ALWAYS ride in dynamic
+    # context_blocks (extra_user_content_parts), never toggled into cached
+    # system_prompt (stable_blocks). Static EXPRESSION_STYLE_INSTRUCTION is
+    # hoisted via build_static_contract and expression_preferences lives
+    # permanently in Layer-2 stable_blocks above.
+    optional("expression_style", expression_style, stable=False)
     # 关键词材料：用户这轮问到余额这类需要现查的信息时，由调用方在异步阶段取好再传进来。
     # 这里只负责渲染，不发起请求——上下文构建是同步的，取数放在外面才不会阻塞事件循环。
     if keyword_materials:

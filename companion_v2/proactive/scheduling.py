@@ -2013,17 +2013,38 @@ class ContactSchedule:
                 # A source status must never take down the contact coordinator.
                 pass
 
+    def _held_background_slots(self) -> int:
+        return int(cached_read(
+            self.runtime,
+            "proactive.held_background_slots",
+            frozenset({"execution_attempts"}),
+            lambda: self.runtime.read_one(
+                "SELECT COUNT(*) FROM execution_attempts WHERE lane = 'background' AND slot_held = 1", (),
+            )[0],
+        ))
+
+    def _retained_tasks_at_limit(self, limit: int) -> bool:
+        """Bounded table-epoch-cached check equivalent to COUNT(*) >= limit."""
+        if limit <= 0:
+            return True
+        return bool(cached_read(
+            self.runtime,
+            ("proactive.retained_tasks_at_limit", limit),
+            frozenset({"execution_tasks"}),
+            lambda: self.runtime.read_one(
+                "SELECT 1 FROM execution_tasks LIMIT 1 OFFSET ?",
+                (limit - 1,),
+            ) is not None,
+        ))
+
     def _finish_tick_candidates(self, now, active_workers, active_judges, cursor, native_cursor, *, held=None):
         if held is None:
-            held = self.runtime.read_one(
-                "SELECT COUNT(*) FROM execution_attempts WHERE lane = 'background' AND slot_held = 1", (),
-            )[0]
+            held = self._held_background_slots()
         available = self.tasks.limits.background_slots - held - active_workers - active_judges
         if available <= 0:
             self._note_coordinator(self.tasks.now(), "blocked", "background_capacity_exhausted")
             return None
-        retained = self.runtime.read_one("SELECT COUNT(*) FROM execution_tasks", ())[0]
-        if retained >= self.tasks.limits.retained_tasks:
+        if self._retained_tasks_at_limit(self.tasks.limits.retained_tasks):
             active_count = None
             prune_fn = getattr(self.tasks, "prune_terminal_tasks", None)
             if callable(prune_fn):
@@ -2078,9 +2099,7 @@ class ContactSchedule:
         if CONTACT_KIND not in self.contacts.gateway.router.profiles:
             self._note_coordinator(self.tasks.now(), "blocked", "contact_model_unregistered")
             return ("ready", None, source_prefs)
-        held = self.runtime.read_one(
-            "SELECT COUNT(*) FROM execution_attempts WHERE lane = 'background' AND slot_held = 1", (),
-        )[0]
+        held = self._held_background_slots()
         available = self.tasks.limits.background_slots - held - active_workers - active_judges
         pending_judges = self._prepare_judges(
             self.tasks.now(), max(0, available), active_judges, active_judge_ids,
@@ -2231,7 +2250,7 @@ class ContactSchedule:
             if not self._row_available(row, now):
                 continue
             try:
-                plan = self._plan_one(row, now, preference_cache)
+                plan = self._plan_one(row, now, preference_cache) if preference_cache else self._plan_one(row, now)
             except TaskError as error:
                 self._note_plan_error(row, now, error)
                 continue
@@ -2290,12 +2309,13 @@ class ContactSchedule:
                 self._row_cursor(row)
                 if not self._row_available(row, now):
                     continue
-                planning = asyncio.create_task(asyncio.to_thread(self._plan_one, row, now, preference_cache))
+                plan_args = (row, now, preference_cache) if preference_cache else (row, now)
+                planning = asyncio.create_task(asyncio.to_thread(self._plan_one, *plan_args))
                 self._planning = planning
                 try:
                     plan = await asyncio.shield(planning)
                 except TaskError as error:
-                    self._note_plan_error(row, now, error)
+                    await asyncio.to_thread(self._note_plan_error, row, now, error)
                     continue
                 finally:
                     if self._planning is planning and planning.done():

@@ -578,14 +578,62 @@ class CalendarPlanning:
             self._set_result(context, {"state": "blocked", "mode": mode,
                 "code": getattr(error, "code", "planning_input_invalid")})
 
+    def _probe_role_opportunity(self, role_key, role_bindings, at):
+        """Run blocking SQLite planning eligibility checks for one role."""
+        context, instruction, _ = self._role_anchor(role_bindings)
+        if (self._next_check(role_key, role_bindings) or at) > at:
+            return None
+        self._set_next_check(role_key, role_bindings, at)
+        try:
+            settings = planning_values(self.app.role_state.settings(context)[0])
+            if (settings["schedule_simulation_mode"] != SCHEDULE_MODE_ORCHESTRATED
+                    or not settings["planning_enabled"] or not settings["calendar_enabled"]
+                    or self.app.state_maintenance.foreground_busy(context)):
+                return ("checked", None)
+            deferred = self.gateway.ledger.background_deferral(context, KIND, at=at)
+            if deferred:
+                self._set_result(context, deferred)
+                return ("checked", None)
+            opportunity = self.opportunity(context, settings, at)
+            if opportunity:
+                return ("ready", (context, instruction, opportunity))
+            return ("checked", None)
+        except (TaskError, AgendaError, ValueError) as error:
+            code = getattr(error, "code", "planning_input_invalid")
+            if code in ("supervisor_fenced", "supervisor_generation_conflict"):
+                raise
+            self._set_result(context, {"state": "blocked", "code": code})
+            return ("checked", None)
+
+    def _reap_completed_workers(self):
+        """Pop finished workers before inspecting exceptions so one failure never stalls or kills scheduling."""
+        for key, worker in tuple(self.workers.items()):
+            if not worker.done():
+                continue
+            self.workers.pop(key, None)
+            if worker.cancelled():
+                continue
+            exc = worker.exception()
+            if exc is None:
+                continue
+            code = getattr(exc, "code", None)
+            if code in ("supervisor_fenced", "supervisor_generation_conflict"):
+                raise exc
+            logger.warning(
+                "[CompanionV2] 日程规划后台任务异常 role=%s error_type=%s code=%s",
+                key, type(exc).__name__, code or "-", exc_info=exc,
+            )
+            results = getattr(self, "results", None)
+            if isinstance(results, dict):
+                results[key] = {
+                    "state": "failed",
+                    "code": code or "calendar_planning_worker_failed",
+                }
+
     def advance(self):
         if self.closed:
             return
-        for key, worker in tuple(self.workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.result()
-                del self.workers[key]
+        self._reap_completed_workers()
         if self.workers or KIND not in self.gateway.router.profiles:
             return
         groups = self._role_bindings()
@@ -596,33 +644,45 @@ class CalendarPlanning:
         for offset in range(min(16, len(roles))):
             index = (self.cursor + offset) % len(roles)
             role_key, role_bindings = roles[index]
-            context, instruction, _ = self._role_anchor(role_bindings)
             at = self.tasks.now()
-            if (self._next_check(role_key, role_bindings) or at) > at:
+            outcome = self._probe_role_opportunity(role_key, role_bindings, at)
+            if outcome is None:
                 continue
-            self._set_next_check(role_key, role_bindings, at)
             self.cursor = index + 1
-            try:
-                settings = planning_values(self.app.role_state.settings(context)[0])
-                if (settings["schedule_simulation_mode"] != SCHEDULE_MODE_ORCHESTRATED
-                        or not settings["planning_enabled"] or not settings["calendar_enabled"]
-                        or self.app.state_maintenance.foreground_busy(context)):
-                    continue
-                deferred = self.gateway.ledger.background_deferral(context, KIND, at=at)
-                if deferred:
-                    self._set_result(context, deferred)
-                    continue
-                opportunity = self.opportunity(context, settings, at)
-                if opportunity:
-                    worker = asyncio.create_task(self._automatic(context, instruction, opportunity), name="companion:calendar-planning")
-                    self.workers[role_key] = worker
-                    worker.add_done_callback(lambda done: self.app.notify())
-                    break
-            except (TaskError, AgendaError, ValueError) as error:
-                code = getattr(error, "code", "planning_input_invalid")
-                if code in ("supervisor_fenced", "supervisor_generation_conflict"):
-                    raise
-                self._set_result(context, {"state": "blocked", "code": code})
+            if outcome[0] == "ready":
+                context, instruction, opportunity = outcome[1]
+                worker = asyncio.create_task(self._automatic(context, instruction, opportunity), name="companion:calendar-planning")
+                self.workers[role_key] = worker
+                worker.add_done_callback(lambda done: self.app.notify())
+                break
+
+    async def advance_async(self):
+        """Offload blocking planning SQLite probes off the event loop while keeping task spawn on it."""
+        if self.closed:
+            return
+        self._reap_completed_workers()
+        if self.workers or KIND not in self.gateway.router.profiles:
+            return
+        groups = self._role_bindings()
+        if not groups:
+            return
+        roles = sorted(groups.items())
+        for offset in range(min(16, len(roles))):
+            if self.closed:
+                return
+            index = (self.cursor + offset) % len(roles)
+            role_key, role_bindings = roles[index]
+            at = self.tasks.now()
+            outcome = await asyncio.to_thread(self._probe_role_opportunity, role_key, role_bindings, at)
+            if outcome is None:
+                continue
+            self.cursor = index + 1
+            if outcome[0] == "ready" and not self.closed:
+                context, instruction, opportunity = outcome[1]
+                worker = asyncio.create_task(self._automatic(context, instruction, opportunity), name="companion:calendar-planning")
+                self.workers[role_key] = worker
+                worker.add_done_callback(lambda done: self.app.notify())
+                break
 
     def _outfit_key(self, context, *, role_global=False):
         if role_global:

@@ -186,6 +186,39 @@ TOPIC_CONTINUITY_INSTRUCTION = CONTACT_CONTINUITY
 
 
 INSTRUCTION = CONTACT_GUIDANCE + CONTACT_FORMAT
+PROACTIVE_SHARED_SYSTEM_INSTRUCTION = (
+    "本轮属于主动联系流程（主动起草或发送前人格复核），严格保持当前角色人格、稳定档案、世界观与关系边界。"
+    "本轮具体任务规则、联系目的、来源边界、回复表达要求与输出格式均位于用户消息的 round_guidance 中，请一并严格遵循。"
+)
+PROACTIVE_SHARED_TASK_PROMPT = "保持原人格与稳定档案；按本轮 round_guidance 完成主动联系起草或发送前人格复核。"
+_PROACTIVE_EXPRESSION_SECTION_RE = re.compile(
+    r"(?:\n\n|\n|^)(【(?:回复表达|表达偏好)】[\s\S]*?)(?=\n\n【|\Z)"
+)
+
+
+def split_proactive_role_instruction(role_instruction: str) -> tuple[str, str]:
+    """Keep the stable persona + 【角色稳定档案】 prefix identical across proactive stages.
+
+    Any trailing 【回复表达】 / 【表达偏好】 block attached to ``role_instruction`` is
+    extracted into ``user_instruction`` (``round_guidance``) so ``proactive.compose``
+    and ``proactive.judge`` share a byte-identical system prompt prefix.
+    """
+    if not isinstance(role_instruction, str) or not role_instruction:
+        return role_instruction, ""
+    if "【回复表达】" not in role_instruction and "【表达偏好】" not in role_instruction:
+        return role_instruction, ""
+    extracted = []
+
+    def _collect(match):
+        block = match.group(1).strip()
+        if block:
+            extracted.append(block)
+        return ""
+
+    cleaned = _PROACTIVE_EXPRESSION_SECTION_RE.sub(_collect, role_instruction).strip()
+    if not extracted or not cleaned:
+        return role_instruction, ""
+    return cleaned, "\n\n".join(extracted)
 SKIP_REASONS = frozenset({"insufficient_context", "no_natural_opening", "purpose_mismatch",
                           "repetitive", "respect_user_boundary", "other"})
 PROACTIVE_IMAGE_SUBJECT_MODES = ("character", "scene_only")
@@ -571,12 +604,15 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         diagnostic_instruction += (
             "\n管理员已确认本次创作新图。请写一段简短的创作分享，正文独立成立，不声称已生成或发送。"
             "绘图主题由程序提供，围绕日常静物提起随手画画的想法；除角色边界不合适外选择 send。")
-    # Cache boundary: keep only role/window-stable rules in the system prompt
-    # (`instruction`). Per-contact purpose, origin, greeting, delivery switches,
-    # optional material rules, and diagnostic guidance ride in `user_instruction`
-    # (serialized into the user message's `round_guidance`) so `proactive.compose`
-    # keeps an identical system_hash across contacts.
-    stable_instruction = (
+    # Cache boundary: keep the system prompt (`instruction`) strictly identical
+    # between `proactive.compose` and `proactive.judge` (sharing the exact same
+    # persona + 【角色稳定档案】 + shared contract prefix). Compose-specific
+    # guidance, expression/style templates, per-contact purpose, origin,
+    # greeting, delivery switches, optional material rules, and diagnostic
+    # guidance all ride in `user_instruction` (serialized into `round_guidance`)
+    # so `proactive.judge` hits 100% of `proactive.compose`'s cached system prefix.
+    stable_role_instruction, role_expression_suffix = split_proactive_role_instruction(job.role_instruction)
+    compose_guidance = (
         "\n".join(filter(None, (
             overrides.get("contact_compose", CONTACT_GUIDANCE).strip(),
             CONTACT_EVIDENCE, CONTACT_FORMAT.strip(),
@@ -589,10 +625,11 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
          + style + "\n这些开头、称呼、尾音和句式按当前语境选择，是偶尔自然流露的习惯；"
          "即使参考里写成固定开头，也按表达倾向理解，不要求每次照做。"
          "结合近期实际发送的消息，优先让这次想说的内容自然开场，不为换花样硬换同义口头禅。"
-         if style else "") +
-        "\n本轮具体的联系目的、来源边界、可用互动能力与场景补充位于用户消息的 round_guidance 中，请一并严格遵循。"
+         if style else "")
     )
     variable_parts = [
+        role_expression_suffix,
+        compose_guidance,
         purpose_instruction,
         "\n".join(origin_instructions) if origin_instructions else "",
         dedup_instruction,
@@ -615,8 +652,8 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         diagnostic_instruction.strip(),
     ]
     variable_instruction = "\n".join(part for part in variable_parts if part)
-    return PromptRequest(trigger, job.role_instruction, SealedForegroundContext(tuple(materials), (), ()),
-                          stable_instruction,
+    return PromptRequest(trigger, stable_role_instruction, SealedForegroundContext(tuple(materials), (), ()),
+                          PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
                           context.role_binding, output_format="proactive_contact",
                           user_instruction=variable_instruction)
 

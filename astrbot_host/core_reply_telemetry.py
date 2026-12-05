@@ -113,15 +113,34 @@ def _usage(response):
             "cache_availability": cache_basis, "cost_availability": "unavailable"}
 
 
+def _snapshot_value(value):
+    """Snapshot mutable containers on MainThread so background hashing never races with live state."""
+    value_type = type(value)
+    if value_type in (str, int, float, bool, type(None)):
+        return value
+    if value_type is dict:
+        return {k: _snapshot_value(v) for k, v in value.items()}
+    if value_type is list:
+        return [_snapshot_value(item) for item in value]
+    if value_type is tuple:
+        return tuple(_snapshot_value(item) for item in value)
+    if isinstance(value, Mapping):
+        return {k: _snapshot_value(v) for k, v in value.items()}
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        return _snapshot_value(dump())
+    return value
+
+
 def _tools(toolset):
     return [{"type": "function", "function": {
         "name": _value(tool, "name", ""), "description": _value(tool, "description", ""),
-        "parameters": _value(tool, "parameters", {})}}
+        "parameters": _snapshot_value(_value(tool, "parameters", {}))}}
         for tool in (_value(toolset, "tools", []) or []) if _value(tool, "active", True)]
 
 
-def _signature(model, messages, toolset):
-    signature = signature_for_payload(model, messages, _tools(toolset))
+def _signature_from_captured(model, messages, tools_payload):
+    signature = signature_for_payload(model, messages, tools_payload)
     if not signature.context_observed:
         ordinary = [message for message in messages if isinstance(message, Mapping) and message.get("role") != "system"]
         current_user = next((index for index in range(len(ordinary) - 1, -1, -1) if ordinary[index].get("role") == "user"), None)
@@ -150,11 +169,16 @@ def _signature(model, messages, toolset):
     return signature.to_record()
 
 
-def _request_signature(req):
-    messages = list(_value(req, "contexts", []) or [])
+def _signature(model, messages, toolset):
+    return _signature_from_captured(model, messages, _tools(toolset))
+
+
+def _capture_request_signature_inputs(req):
+    """Snapshot request payload values on MainThread (no hashing) for race-free background hashing."""
+    messages = [_snapshot_value(msg) for msg in (_value(req, "contexts", []) or ())]
     system = _value(req, "system_prompt", "")
     if system:
-        messages.insert(0, {"role": "system", "content": system})
+        messages.insert(0, {"role": "system", "content": str(system)})
     content = [{"type": "text", "text": _value(req, "prompt", "") or ""}]
     content += [{"type": "image_url"} for _ in (_value(req, "image_urls", []) or [])]
     content += [{"type": "input_audio"} for _ in (_value(req, "audio_urls", []) or [])]
@@ -162,21 +186,38 @@ def _request_signature(req):
         part_type = _value(part, "type", "")
         content.append({"type": part_type, "text": _value(part, "text", "")} if part_type == "text" else {"type": part_type})
     messages.append({"role": "user", "content": content})
-    return _signature(_value(req, "model"), messages, _value(req, "func_tool"))
+    return _value(req, "model"), tuple(messages), tuple(_tools(_value(req, "func_tool")))
+
+
+def _request_signature(req):
+    model, messages, tools_payload = _capture_request_signature_inputs(req)
+    return _signature_from_captured(model, list(messages), list(tools_payload))
+
+
+def _capture_runner_signature_inputs(runner, include_model):
+    # Snapshot post-compaction runner messages on MainThread without hashing so
+    # subsequent in-place mutations by the runner cannot race with background hashing.
+    raw_messages = tuple(_snapshot_value(message) for message in runner.run_context.messages)
+    model = _value(runner.req, "model") if include_model else None
+    if not model:
+        getter = getattr(runner.provider, "get_model", None)
+        model = getter() if callable(getter) else None
+    return model, raw_messages, tuple(_tools(_value(runner.req, "func_tool")))
+
+
+def _runner_signature_from_captured(model, raw_messages, tools_payload):
+    messages = []
+    for message in raw_messages:
+        dump = getattr(message, "model_dump", None)
+        messages.append(dump() if callable(dump) else message)
+    return _signature_from_captured(model, messages, list(tools_payload))
 
 
 def _runner_signature(runner, include_model):
     # Read the post-compaction runner messages. No second sanitization call and
     # no mutation of the request, provider, toolset or response occurs here.
-    messages = []
-    for message in runner.run_context.messages:
-        dump = getattr(message, "model_dump", None)
-        messages.append(dump() if callable(dump) else message)
-    model = _value(runner.req, "model") if include_model else None
-    if not model:
-        getter = getattr(runner.provider, "get_model", None)
-        model = getter() if callable(getter) else None
-    return _signature(model, messages, _value(runner.req, "func_tool"))
+    model, raw_messages, tools_payload = _capture_runner_signature_inputs(runner, include_model)
+    return _runner_signature_from_captured(model, raw_messages, tools_payload)
 
 
 def _provider(runner):
@@ -195,6 +236,20 @@ def _at(state):
     return stamp(state["now"]())
 
 
+def _resolve_deferred_signatures(state, payload=None):
+    """Ensure any offloaded signature computations finish on the background worker before persisting."""
+    lock = state.get("_flush_lock")
+    if lock is None:
+        return
+    with lock:
+        resolvers = list(state.get("_deferred_signatures") or ())
+    for resolver in resolvers:
+        try:
+            resolver(payload)
+        except Exception:
+            pass
+
+
 def _snapshot(state):
     submit = state.get("submit")
     if not callable(submit):
@@ -205,11 +260,11 @@ def _snapshot(state):
         lock = threading.Lock()
         state["_flush_lock"] = lock
     try:
-        record = state["record"]
-        record["revision"] += 1
-        record["observed_at"] = _at(state)
-        frozen = copy.deepcopy(record)
         with lock:
+            record = state["record"]
+            record["revision"] += 1
+            record["observed_at"] = _at(state)
+            frozen = copy.deepcopy(record)
             pending = state.get("_pending_flush")
             if pending is not None and not pending["started"]:
                 pending["record"] = frozen
@@ -223,6 +278,7 @@ def _snapshot(state):
                 payload = slot["record"]
                 if state.get("_pending_flush") is slot:
                     state["_pending_flush"] = None
+            _resolve_deferred_signatures(state, payload)
             record_observation(state["runtime"], state["context"], payload)
 
         submit(_persist)
@@ -284,7 +340,10 @@ def prepare_core_reply_telemetry(event, req, *, application, submit=None, now=No
         core.get("_perception_background_injected") is True)
     stable_injected = bool(stable_instruction and stable_instruction in system_prompt)
     injected_purposes = set()
-    stable_purposes = {"expression_preferences", "task_prompt", "role_profile"}
+    stable_purposes = {
+        "expression_preferences", "task_prompt", "role_profile",
+        "relationship_profile", "person_card_static", "growth", "self_review",
+    }
     if stable_injected:
         injected_purposes.update(stable_purposes)
     if background_injected:
@@ -297,14 +356,63 @@ def prepare_core_reply_telemetry(event, req, *, application, submit=None, now=No
     record["offered_tools"] = [name for tool in (_value(_value(req, "func_tool"), "tools", ()) or ())
         if _value(tool, "active", True) and isinstance(name := _value(tool, "name"), str)
         and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.:-]{0,127}", name)][:256]
-    try:
-        record["request_hook_signature"] = _request_signature(req)
-    except Exception:
-        record["request_hook_signature"] = None
+    record["request_hook_signature"] = None
     record["signature_scope"] = "provider_request_hook"
+    flush_lock = threading.Lock()
     state = {"record": record, "context": context, "runtime": application.runtime,
              "submit": submit, "now": clock, "runner": None, "response_ids": set(),
-             "_flush_lock": threading.Lock(), "_pending_flush": None}
+             "_flush_lock": flush_lock, "_pending_flush": None, "_deferred_signatures": []}
+    if callable(submit):
+        try:
+            captured_hook_inputs = _capture_request_signature_inputs(req)
+        except Exception:
+            captured_hook_inputs = None
+        if captured_hook_inputs is not None:
+            hook_done = {"resolved": False, "value": None}
+
+            def _resolve_hook_sig(target_payload=None):
+                with flush_lock:
+                    if hook_done["resolved"]:
+                        sig_val = hook_done["value"]
+                    else:
+                        sig_val = None
+                if not hook_done["resolved"]:
+                    try:
+                        sig_val = _signature_from_captured(*captured_hook_inputs)
+                    except Exception:
+                        sig_val = None
+                    with flush_lock:
+                        if not hook_done["resolved"]:
+                            hook_done["resolved"] = True
+                            hook_done["value"] = sig_val
+                        else:
+                            sig_val = hook_done["value"]
+                with flush_lock:
+                    record["request_hook_signature"] = sig_val
+                    for req_entry in record.get("requests", ()):
+                        if (isinstance(req_entry, dict)
+                                and req_entry.get("signature_scope") == "provider_request_hook"
+                                and req_entry.get("signature") is None):
+                            req_entry["signature"] = sig_val
+                if isinstance(target_payload, dict):
+                    if target_payload.get("request_hook_signature") is None:
+                        target_payload["request_hook_signature"] = sig_val
+                    for req_entry in target_payload.get("requests", ()):
+                        if (isinstance(req_entry, dict)
+                                and req_entry.get("signature_scope") == "provider_request_hook"
+                                and req_entry.get("signature") is None):
+                            req_entry["signature"] = sig_val
+
+            state["_deferred_signatures"].append(_resolve_hook_sig)
+            try:
+                submit(_resolve_hook_sig)
+            except Exception:
+                pass
+    else:
+        try:
+            record["request_hook_signature"] = _request_signature(req)
+        except Exception:
+            record["request_hook_signature"] = None
     def preparation_observer(step):
         record["preparation_steps"].append(copy.deepcopy(step))
     core["_preparation_observer"] = preparation_observer
@@ -396,10 +504,70 @@ def observe_core_agent_begin(event, run_context):
                        "signature": None, "signature_scope": "runner_pre_provider", "measurement_basis": "provider_response"}
             if media is not None:
                 request["media"] = media
-            try:
-                request["signature"] = _runner_signature(runner, kwargs.get("include_model", True))
-            except Exception:
-                request["signature_scope"] = "unavailable"
+            if callable(state.get("submit")):
+                try:
+                    captured_runner_inputs = _capture_runner_signature_inputs(runner, kwargs.get("include_model", True))
+                except Exception:
+                    request["signature_scope"] = "unavailable"
+                    captured_runner_inputs = None
+                if captured_runner_inputs is not None:
+                    req_position = request["position"]
+                    runner_sig_done = {"resolved": False, "value": None, "failed": False}
+                    flush_lock = state.get("_flush_lock")
+
+                    def _resolve_runner_sig(target_payload=None, _req=request, _pos=req_position,
+                                            _cap=captured_runner_inputs, _done=runner_sig_done):
+                        if not _done["resolved"]:
+                            try:
+                                val = _runner_signature_from_captured(*_cap)
+                                failed_flag = False
+                            except Exception:
+                                val = None
+                                failed_flag = True
+                            if flush_lock is not None:
+                                with flush_lock:
+                                    if not _done["resolved"]:
+                                        _done["resolved"] = True
+                                        _done["value"] = val
+                                        _done["failed"] = failed_flag
+                            else:
+                                _done["resolved"] = True
+                                _done["value"] = val
+                                _done["failed"] = failed_flag
+                        sig_val = _done["value"]
+                        sig_failed = _done["failed"]
+
+                        def _apply(entry):
+                            if not isinstance(entry, dict) or entry.get("position") != _pos:
+                                return
+                            if sig_failed:
+                                entry["signature_scope"] = "unavailable"
+                            elif entry.get("signature") is None:
+                                entry["signature"] = sig_val
+
+                        if flush_lock is not None:
+                            with flush_lock:
+                                _apply(_req)
+                        else:
+                            _apply(_req)
+                        if isinstance(target_payload, dict):
+                            for entry in target_payload.get("requests", ()):
+                                _apply(entry)
+
+                    if flush_lock is not None:
+                        with flush_lock:
+                            state.setdefault("_deferred_signatures", []).append(_resolve_runner_sig)
+                    else:
+                        state.setdefault("_deferred_signatures", []).append(_resolve_runner_sig)
+                    try:
+                        state["submit"](_resolve_runner_sig)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    request["signature"] = _runner_signature(runner, kwargs.get("include_model", True))
+                except Exception:
+                    request["signature_scope"] = "unavailable"
             state["record"]["requests"].append(request)
             state["record"]["request_observation_available"] = True
             state["record"]["generation_state"] = "running"

@@ -113,17 +113,36 @@ def _reaction_turn_note(capable, enabled, *, voice_policy=None):
     return "本轮不使用图库表情。直接给出面向用户的回复。"
 
 
-def inject_core_reaction_instruction(event, request, semantic, turn_id):
+def prefetch_core_reaction_inputs(prepared, semantic, turn_id):
+    """Read SQLite-backed reaction capability/availability and gate engine on a worker thread."""
+    context = prepared["context"]
+    capable = semantic.reaction_capable(context)
+    enabled = capable and semantic.reaction_available(context, turn_id)
+    app = getattr(semantic, "app", None)
+    engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared)
+    allowed_override = None
+    if capable and not enabled:
+        prefs = getattr(semantic, "reaction_preferences", None)
+        allowed_fn = getattr(prefs, "allowed", None)
+        allowed_override = bool(callable(allowed_fn) and allowed_fn(context, turn_id))
+    return (capable, enabled, engine, allowed_override)
+
+
+def inject_core_reaction_instruction(event, request, semantic, turn_id, *, precomputed=None):
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(core, dict):
         return
     prepared = core["prepared"]
     context = prepared["context"]
-    capable = semantic.reaction_capable(context)
-    enabled = capable and semantic.reaction_available(context, turn_id)
+    if precomputed is not None:
+        capable, enabled, engine, allowed_override = precomputed
+    else:
+        capable = semantic.reaction_capable(context)
+        enabled = capable and semantic.reaction_available(context, turn_id)
+        app = getattr(semantic, "app", None)
+        engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared)
+        allowed_override = None
     user_text = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
-    app = getattr(semantic, "app", None)
-    engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared)
     turn_gate = evaluate_sticker_turn_gate(
         user_text=user_text,
         laya_decision=prepared.get("laya_decision"),
@@ -141,9 +160,11 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id):
         )
     elif (not enabled and capable and turn_gate.allow
           and turn_gate.tier == "laya_reply_form" and turn_gate.reply_form == "image"):
-        prefs = getattr(semantic, "reaction_preferences", None)
-        allowed_fn = getattr(prefs, "allowed", None)
-        if callable(allowed_fn) and allowed_fn(context, turn_id):
+        if allowed_override is None:
+            prefs = getattr(semantic, "reaction_preferences", None)
+            allowed_fn = getattr(prefs, "allowed", None)
+            allowed_override = bool(callable(allowed_fn) and allowed_fn(context, turn_id))
+        if allowed_override:
             enabled = True
             reason = "laya_reply_form_image"
             logger.info(

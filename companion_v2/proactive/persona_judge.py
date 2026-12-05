@@ -23,8 +23,9 @@ from companion_v2.system_prompts.background_rules import (
 )
 
 from .configuration import GROUP, PURPOSES, judge_exempt_purposes
-from .prompts import (MEMORY_INSTRUCTION, TIMING_ANCHOR_INSTRUCTION, TOPIC_CONTINUITY_INSTRUCTION,
-                      _recent_timing, evidence_materials, history_materials)
+from .prompts import (MEMORY_INSTRUCTION, PROACTIVE_SHARED_SYSTEM_INSTRUCTION, TIMING_ANCHOR_INSTRUCTION,
+                      TOPIC_CONTINUITY_INSTRUCTION, _recent_timing, evidence_materials, history_materials,
+                      split_proactive_role_instruction)
 
 
 KIND = "proactive.judge"
@@ -242,9 +243,14 @@ def judge_request(job, *, prompt_overrides=None):
                          for payload in expression_rules)
     trigger = BackgroundPromptTrigger(job["cause_id"], job["context"].actor.principal,
                                       job["context"].scope, job["observed_at"])
+    stable_role_instruction, role_expression_suffix = split_proactive_role_instruction(job["role_instruction"])
     judge_guidance = overrides.get("proactive_judge", PROACTIVE_JUDGE_GUIDANCE).strip()
     continuity = overrides.get("contact_continuity", TOPIC_CONTINUITY_INSTRUCTION).strip()
-    instruction = "\n".join(filter(None, (
+    # Keep system prompt (`instruction`) byte-identical to `proactive.compose`
+    # so `proactive.judge` reuses 100% of compose's cached persona + stable-profile
+    # prefix; all judge-specific and per-turn conditional rules ride in `user_instruction`.
+    user_instruction = "\n".join(filter(None, (
+        role_expression_suffix,
         judge_guidance,
         PROACTIVE_JUDGE_FORMAT,
         continuity,
@@ -255,10 +261,11 @@ def judge_request(job, *, prompt_overrides=None):
         EXPRESSION_REVIEW_INSTRUCTION if expression_rules else "",
         (dedup_instruction + "确认草稿只是重述时，给出 drop。") if dedup_instruction else "",
     )))
-    return PromptRequest(trigger, job["role_instruction"],
+    return PromptRequest(trigger, stable_role_instruction,
                          SealedForegroundContext(tuple(materials), (), ()),
-                         instruction,
-                         job["context"].role_binding, output_format=OUTPUT_FORMAT)
+                         PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
+                         job["context"].role_binding, output_format=OUTPUT_FORMAT,
+                         user_instruction=user_instruction)
 
 
 def judge_output(text):

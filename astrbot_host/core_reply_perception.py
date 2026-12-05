@@ -1215,6 +1215,102 @@ def request_has_host_kb_results(request) -> bool:
     return False
 
 
+def _host_reminder_and_world_texts(parts) -> tuple[str, str]:
+    """Extract existing host <system_reminder> and external world-location part texts for dedup."""
+    reminder_texts = []
+    world_texts = []
+    for part in parts or ():
+        text = _part_text(part)
+        if not isinstance(text, str) or not text:
+            continue
+        if "<system_reminder>" in text:
+            reminder_texts.append(text)
+        if "world_location" in text:
+            world_texts.append(text)
+    return "\n".join(reminder_texts), "\n".join(world_texts)
+
+
+def _deduplicate_conversation_clock(decoded: dict, reminder_text: str, world_text: str) -> None:
+    """Remove redundant local_date/local_time/weekday/local_now already stated verbatim in host reminders."""
+    if not isinstance(decoded, dict):
+        return
+    combined = "\n".join(part for part in (reminder_text, world_text) if part)
+    if not combined:
+        return
+    for clock_key in ("local_calendar_context", "current_local_time"):
+        clock = decoded.get(clock_key)
+        if not isinstance(clock, dict):
+            continue
+        for field in ("local_now", "local_date", "local_time", "weekday"):
+            val = clock.get(field)
+            if isinstance(val, str) and val and val in combined:
+                clock.pop(field, None)
+        if not clock:
+            decoded.pop(clock_key, None)
+
+
+def _deduplicate_world_location_overlap(details: dict, world_text: str) -> None:
+    """Drop verbatim-duplicated role weather/location in role_state/life when external world-location context already reports it."""
+    if not world_text or not isinstance(details, dict):
+        return
+    background = details.get("companion_background")
+    if not isinstance(background, dict):
+        return
+    sections = background.get("sections")
+    if not isinstance(sections, list):
+        return
+
+    def _strip_dup_fields(mapping: Mapping) -> dict:
+        copied = dict(mapping)
+        for dup_key in ("location", "weather"):
+            val = copied.get(dup_key)
+            if isinstance(val, str) and len(val.strip()) >= 2 and val.strip() in world_text:
+                copied.pop(dup_key, None)
+            elif isinstance(val, Mapping):
+                summary = val.get("summary") or val.get("condition") or val.get("text")
+                if isinstance(summary, str) and len(summary.strip()) >= 2 and summary.strip() in world_text:
+                    copied.pop(dup_key, None)
+        return copied
+
+    for section in sections:
+        if not isinstance(section, dict) or section.get("title") not in ("角色当前状态", "角色生活"):
+            continue
+        materials = section.get("materials")
+        if not isinstance(materials, list):
+            continue
+        updated_materials = []
+        for material in materials:
+            if not isinstance(material, dict) or not isinstance(material.get("content"), Mapping):
+                updated_materials.append(material)
+                continue
+            content = _strip_dup_fields(material["content"])
+            sim = content.get("simulation")
+            if isinstance(sim, Mapping):
+                sim_copy = _strip_dup_fields(sim)
+                if isinstance(sim_copy.get("values"), Mapping):
+                    sim_copy["values"] = _strip_dup_fields(sim_copy["values"])
+                content["simulation"] = sim_copy
+            updated_materials.append({**material, "content": content})
+        section["materials"] = updated_materials
+
+
+def _compact_conversation_dict(value):
+    """Strip empty/null shells from perception conversation dict without dropping active cues."""
+    if not isinstance(value, Mapping):
+        return value
+    out = {}
+    for key, item in value.items():
+        if item is None or item == "" or item == [] or item == {}:
+            continue
+        if isinstance(item, Mapping):
+            nested = _compact_conversation_dict(item)
+            if nested:
+                out[key] = nested
+        else:
+            out[key] = item
+    return out
+
+
 def _structured_background(prepared, turn_context, private_context=None, *,
                            skip_official_kb=False, hoisted_rules=(), hoisted_channel=""):
     base = prepared.get("prompt_context_instruction")
@@ -1518,7 +1614,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         except (TypeError, ValueError):
             decoded = None
         if isinstance(decoded, Mapping):
-            details["conversation"] = decoded
+            decoded = dict(decoded)
             timeline = details.get("private_reply_context")
             clock = decoded.get("current_local_time") or decoded.get("local_calendar_context")
             if timeline and timeline["before_input"] and isinstance(clock, Mapping) and clock.get("timezone"):
@@ -1530,6 +1626,17 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 )
                 if gap is not None:
                     decoded["interaction_gap"] = gap
+            reminder_text, world_text = _host_reminder_and_world_texts(parts)
+            _deduplicate_conversation_clock(decoded, reminder_text, world_text)
+            compacted_conv = _compact_conversation_dict(decoded)
+            if compacted_conv:
+                details["conversation"] = compacted_conv
+            if world_text:
+                _deduplicate_world_location_overlap(details, world_text)
+    else:
+        _, world_text = _host_reminder_and_world_texts(parts)
+        if world_text:
+            _deduplicate_world_location_overlap(details, world_text)
 
     stt_transcribed = _apply_external_stt_to_request(event, request, parts, details)
 
