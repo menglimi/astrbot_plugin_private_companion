@@ -1,7 +1,9 @@
 import unittest
 from types import SimpleNamespace
 
-from astrbot_host.fish_audio import DRAMA_DIRECTION, INDEXTTS_DIRECTION, provider_direction
+from astrbot_host.fish_audio import (
+    DRAMA_DIRECTION, INDEXTTS_DIRECTION, S1_DIRECTION, S2_DIRECTION, S3_PRO_DIRECTION, provider_direction,
+)
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 
 
@@ -30,12 +32,23 @@ class VoiceDirectionModeTests(unittest.IsolatedAsyncioTestCase):
     async def test_auto_only_speaks_for_engines_that_support_directions(self):
         policy = VoiceReplyPolicy(generation_mode="model_tag", provider_id="p1")
         self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "drama-3")), DRAMA_DIRECTION)
-        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s2.1-pro")), "")
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s2.1-pro")), S2_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s2.1-pro-free")), S2_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s2-pro")), S2_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s1")), S1_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s3-pro")), S3_PRO_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "unknown-legacy")), "")
         self.assertEqual(await self.direction(policy, provider("indextts2_tts_api", "indextts2")), INDEXTTS_DIRECTION)
 
-    async def test_forced_fishaudio_keeps_the_drama_contract(self):
+    async def test_forced_fishaudio_dispatches_by_model_family_with_drama_fallback(self):
         policy = VoiceReplyPolicy(generation_mode="model_tag", provider_id="p1", direction_mode="fishaudio")
-        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s2.1-pro")), DRAMA_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s2.1-pro")), S2_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s2.1-pro-free")), S2_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s2-pro")), S2_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s1")), S1_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "s3-pro")), S3_PRO_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "drama-3")), DRAMA_DIRECTION)
+        self.assertEqual(await self.direction(policy, provider("fishaudio_tts_api", "custom-legacy")), DRAMA_DIRECTION)
         self.assertEqual(await self.direction(policy, provider("indextts2_tts_api", "indextts2")), "")
 
     async def test_forced_indextts2_only_targets_index_providers(self):
