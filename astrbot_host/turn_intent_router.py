@@ -225,15 +225,37 @@ def _detect_pending_host_signals(application, context, *, event=None) -> tuple[s
         except Exception:
             pass
     # 2. Recent withdrawn/recalled inputs exist in this window -> recall_query signal.
+    has_recalled = False
     try:
         row = runtime.read_one(
-            "SELECT 1 FROM conversation_inputs WHERE context_key = ? AND withdrawn = 1 LIMIT 1",
+            """SELECT 1
+               FROM conversation_inputs ci
+               JOIN conversation_batches cb ON cb.batch_id = ci.batch_id
+               WHERE cb.origin_key = ? AND ci.withdrawn = 1
+               LIMIT 1""",
             (context.key,),
         )
-        if row is not None:
-            signals.append("recall_query")
+        has_recalled = row is not None
     except Exception:
         pass
+    if not has_recalled:
+        try:
+            row = runtime.read_one(
+                """SELECT 1
+                   FROM conversation_native_observations n
+                   JOIN sources s
+                     ON s.source_id = json_extract(n.source_json, '$.source_id')
+                    AND s.lineage_id = json_extract(n.source_json, '$.version.lineage_id')
+                    AND s.source_revision = json_extract(n.source_json, '$.version.revision')
+                   WHERE n.context_key = ? AND n.kind = 'input' AND s.state = 'revoked'
+                   LIMIT 1""",
+                (context.key,),
+            )
+            has_recalled = row is not None
+        except Exception:
+            pass
+    if has_recalled:
+        signals.append("recall_query")
     return tuple(signals)
 
 

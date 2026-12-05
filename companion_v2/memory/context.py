@@ -26,6 +26,19 @@ class MemoryContext:
     def __init__(self, memory):
         self.memory = memory
 
+    def _ownership_settings(self, context) -> dict:
+        if context is None:
+            return {}
+        settings_reader = getattr(self.memory, "settings", None)
+        if settings_reader is not None and callable(getattr(settings_reader, "read", None)):
+            try:
+                values, _ = settings_reader.read(context)
+                if isinstance(values, dict):
+                    return values
+            except Exception:
+                pass
+        return {}
+
     def delegated(self, context=None) -> bool:
         """这段时期记忆表达是否已经让给别家插件。
 
@@ -34,18 +47,31 @@ class MemoryContext:
         ``memory.ownership_mode``（``self`` / ``external_passthrough`` / ``auto``）。
         """
         if context is not None:
-            settings_reader = getattr(self.memory, "settings", None)
-            if settings_reader is not None and callable(getattr(settings_reader, "read", None)):
-                try:
-                    values, _ = settings_reader.read(context)
-                    mode = str(values.get("memory.ownership_mode") or "auto").strip().casefold()
-                    if mode == "self":
-                        return False
-                    if mode == "external_passthrough":
-                        return True
-                except Exception:
-                    pass
+            values = self._ownership_settings(context)
+            mode = str(values.get("memory.ownership_mode") or "auto").strip().casefold()
+            if mode == "self":
+                return False
+            if mode == "external_passthrough":
+                return True
         return bool(self.memory.delegated())
+
+    def group_delegated(self, context=None) -> bool:
+        """群聊记忆是否随外部记忆接管一并让位（默认关闭，仅在显式开启且处于让位态时生效）。"""
+        if context is None:
+            return False
+        values = self._ownership_settings(context)
+        if not bool(values.get("memory.delegate_group_memory", False)):
+            return False
+        return self.delegated(context)
+
+    def pause_background_reflection(self, context=None) -> bool:
+        """处于外部记忆让位态时是否暂停 V2 后台定时反思（默认关闭）。"""
+        if context is None:
+            return False
+        values = self._ownership_settings(context)
+        if not bool(values.get("memory.pause_background_reflection_when_delegated", False)):
+            return False
+        return self.delegated(context)
 
     def ownership(self) -> dict:
         """给页面/日志用的判定原文（含让位原因），判定不可用时给出兜底原因码。"""
@@ -217,7 +243,7 @@ class MemoryContext:
         policy = self.memory.writer.access.policy_for(context)
         # 让位期连嵌入召回都不做：那会为一份不会注入的材料付一次模型调用，
         # 而且它的结果也不会有人用。
-        if not policy.automatic_context or not policy.context_items or self.delegated():
+        if not policy.automatic_context or not policy.context_items or self.delegated(context):
             return False
 
         unavailable = []
@@ -335,11 +361,11 @@ class MemoryContext:
             raise TaskError("memory_snapshot_invalid", "memory context must retain its original identity")
         if snapshot.get("state") == "unavailable":
             return ()
-        if snapshot.get("state") == DELEGATED_STATE:
-            # 快照是让位期封的、但提问时判定已经反过来（或反过来）：以**提问时**的
-            # 判定为准。让位就让位，不再注入；回到自己就按自己来——两边都以这里的
-            # 一次判定为唯一口径，不留「半注入」的中间态。
-            return () if self.delegated() else self._self_contributions(snapshot, context)
+        # 快照是让位期封的、但提问时判定已经反过来（或反过来）：以**提问时**的
+        # 判定为准。让位就让位，不再注入；回到自己就按自己来——两边都以这里的
+        # 一次判定为唯一口径，不留「半注入」的中间态。
+        if self.delegated(context):
+            return ()
         return self._self_contributions(snapshot, context)
 
     def _self_contributions(self, snapshot, context):

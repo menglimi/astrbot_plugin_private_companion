@@ -436,18 +436,19 @@ class _DuckChoiceQuestion:
     type: str = "choice"
 
 
-def _make_decision_choice_question(question_dict: dict[str, Any]) -> Any:
-    try:
-        from astrbot.core.provider.entities import DecisionChoiceQuestion
-        return DecisionChoiceQuestion(
-            instructions=question_dict["instructions"],
-            criteria=dict(question_dict["criteria"]),
-        )
-    except Exception:
-        return _DuckChoiceQuestion(
-            instructions=question_dict["instructions"],
-            criteria=dict(question_dict["criteria"]),
-        )
+def _make_decision_choice_question(question_dict: dict[str, Any], *, question_factory=None) -> Any:
+    if callable(question_factory):
+        try:
+            return question_factory(
+                instructions=question_dict["instructions"],
+                criteria=dict(question_dict["criteria"]),
+            )
+        except Exception:
+            pass
+    return _DuckChoiceQuestion(
+        instructions=question_dict["instructions"],
+        criteria=dict(question_dict["criteria"]),
+    )
 
 
 async def _ask_astrbot_decision_provider(
@@ -458,14 +459,16 @@ async def _ask_astrbot_decision_provider(
     *,
     allowed_choices: tuple[str, ...],
     timeout_seconds: float = JEV_TIMEOUT_SECONDS,
+    question_factory=None,
 ) -> str | None:
-    """Query a live AstrBot DecisionProvider (SystemOneDecisionProvider) float32-safely."""
+    """Query a live DecisionProvider (e.g. host-adapted SystemOneDecisionProvider) float32-safely."""
     if provider is None:
         return None
     ask = getattr(provider, "ask", None)
     if not callable(ask):
         return None
-    question_obj = _make_decision_choice_question(question_dict)
+    factory = question_factory if callable(question_factory) else getattr(provider, "make_choice_question", None)
+    question_obj = _make_decision_choice_question(question_dict, question_factory=factory)
     try:
         answers = await asyncio.wait_for(
             ask({head: question_obj}, state=state),

@@ -523,7 +523,7 @@ def _knowledge_materials(messages, context, native_input, at, *, members=False,
 
 def _memory_materials(owner, context, native_input, at, timezone_name):
     """Reuse memory selection and validation with a batch-free lexical session."""
-    if owner is None or owner.delegated():
+    if owner is None or owner.delegated(context):
         return ()
     from companion_v2.memory.habits import habit_capture
     from companion_v2.memory.models import owner_key
@@ -1154,6 +1154,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             (messages.group_network.contribution(context, (native_input,), at=at),)))
 
         def group_memory():
+            mem_ctx = getattr(messages, "memory_context", None)
+            group_delegated = getattr(mem_ctx, "group_delegated", None)
+            if callable(group_delegated) and group_delegated(context):
+                return ""
             owner = messages.group_memory.context
             key = "core-reply-" + digest([context.key, native_input.event_id])
             snapshot = owner.capture(context, key)

@@ -589,13 +589,15 @@ class AstrBotStagingController:
 
         self.session.application.attach_laya_decision(laya_for_context)
 
+        from .decision_provider_adapter import wrap_host_decision_provider
+
         def host_decision_provider():
             getter = getattr(self.context, "get_using_decision_provider", None)
             if callable(getter):
                 try:
                     provider = getter()
                     if provider is not None:
-                        return provider
+                        return wrap_host_decision_provider(provider)
                 except Exception:
                     pass
             manager = getattr(self.context, "provider_manager", None)
@@ -603,9 +605,11 @@ class AstrBotStagingController:
                 return None
             current = getattr(manager, "curr_decision_provider_inst", None)
             if current is not None:
-                return current
+                return wrap_host_decision_provider(current)
             insts = getattr(manager, "decision_provider_insts", None)
-            return insts[0] if isinstance(insts, (list, tuple)) and insts else None
+            if isinstance(insts, (list, tuple)) and insts:
+                return wrap_host_decision_provider(insts[0])
+            return None
 
         self.session.application.attach_decision_provider(host_decision_provider)
         return self.session

@@ -93,6 +93,20 @@ def parse_llm_gate_choice(raw: Any, *, allowed: frozenset[str]) -> str | None:
     return lowered if lowered in allowed else None
 
 
+def _extract_session_provider_id(source) -> str:
+    """Read a configured provider id from a duck-typed session or controller."""
+    common = getattr(getattr(source, "settings", None), "common", None)
+    configured = getattr(common, "provider_id", None)
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    profile = getattr(source, "profile", None)
+    configured = getattr(profile, "provider_id", None)
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    configured = getattr(getattr(source, "settings", None), "provider_id", None)
+    return configured.strip() if isinstance(configured, str) and configured.strip() else ""
+
+
 def resolve_routed_light_provider(
     controller,
     session,
@@ -101,6 +115,7 @@ def resolve_routed_light_provider(
     *,
     at=None,
     fallback_provider=None,
+    session_provider_id_resolver=None,
 ):
     """Resolve a lightweight text provider via the V2 Task Model Router."""
     host_context = getattr(controller, "context", None)
@@ -156,13 +171,12 @@ def resolve_routed_light_provider(
     if fallback_provider is not None and callable(getattr(fallback_provider, "text_chat", None)):
         return fallback_provider
 
+    resolver = session_provider_id_resolver if callable(session_provider_id_resolver) else _extract_session_provider_id
     try:
-        from astrbot_host.persona_workshop_api import _session_provider_id
-
         for source in (session, controller):
             if source is None:
                 continue
-            pid = _session_provider_id(source)
+            pid = resolver(source)
             if not pid:
                 continue
             provider = getter(pid)
