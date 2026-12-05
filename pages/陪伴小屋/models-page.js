@@ -1697,9 +1697,10 @@ window.CompanionModelsPage = (() => {
         draft.inherited.provider = false; draft.values.provider = providerId; taskChanged = true;
       }
       if (clearStale) {
-        const curFb = rowFallback(task, draft);
-        if (curFb && (!loaded.has(curFb) || curFb === providerId)) {
-          draft.inherited.fallback = false; draft.values.fallback = "";
+        const curFbList = fallbackList(rowFallback(task, draft));
+        const nextFbList = curFbList.filter(id => loaded.has(id) && id !== providerId);
+        if (nextFbList.length !== curFbList.length) {
+          draft.inherited.fallback = false; draft.values.fallback = fallbackText(nextFbList);
           if (task.fields.fallback?.cleared || task.fields.fallback?.replaced) draft.chosen.fallback = true;
           clearedStale.push(taskName(kind).label);
           taskChanged = true;
@@ -4122,9 +4123,10 @@ window.CompanionModelsPage = (() => {
         } else {
           draft.inherited.provider = false; draft.values.provider = pChoice; touched = true;
           if (fChoice === "__keep__" && clearStale) {
-            const curFb = rowFallback(task, draft);
-            if (curFb && (!loaded.has(curFb) || curFb === pChoice)) {
-              draft.inherited.fallback = false; draft.values.fallback = "";
+            const curFbList = fallbackList(rowFallback(task, draft));
+            const nextFbList = curFbList.filter(id => loaded.has(id) && id !== pChoice);
+            if (nextFbList.length !== curFbList.length) {
+              draft.inherited.fallback = false; draft.values.fallback = fallbackText(nextFbList);
               if (task.fields.fallback?.cleared || task.fields.fallback?.replaced) draft.chosen.fallback = true;
               clearedStale.push(taskName(kind).label);
             }

@@ -1244,7 +1244,7 @@ window.CompanionSemanticPage = (() => {
   }
   async function stageGroupMerge(groupId){
     if(busy||!current()||!dedupScan?.edit_token)return;
-    if(dedupCollapsingGroupIds.has(String(groupId)))return;
+    if(dedupCollapsingGroupIds.size>0)return;
     if(pendingSoftMerge){
       const ok=await commitPendingSoftMerge({skipReload:true});
       if(!ok||!current()||!dedupScan?.edit_token)return;
@@ -1259,8 +1259,14 @@ window.CompanionSemanticPage = (() => {
       ...(Number.isInteger(dup.revision)?{remove_revision:dup.revision}:{}),
     }));
     if(!pairs.length)return;
-    const finalize=()=>{
+    const finalize=async (expectedTicket=null)=>{
       if(!current()||!dedupScan?.edit_token)return;
+      if(expectedTicket!==null&&!active(expectedTicket))return;
+      if(pendingSoftMerge){
+        const ok=await commitPendingSoftMerge({skipReload:true});
+        if(!ok||!current()||!dedupScan?.edit_token)return;
+        if(expectedTicket!==null&&!active(expectedTicket))return;
+      }
       const latestRaw=(dedupScan.library_duplicate_groups||[]).find(g=>String(g.group_id)===String(groupId));
       if(!latestRaw)return;
       const latestResolved=resolveDedupGroup(latestRaw);
@@ -1316,15 +1322,16 @@ window.CompanionSemanticPage = (() => {
       const timerId=scheduleTimer(()=>{
         dedupCollapseTimers.delete(String(groupId));
         dedupCollapsingGroupIds.delete(String(groupId));
-        if(active(collapseTicket))finalize();
+        if(active(collapseTicket))finalize(collapseTicket);
       },DEDUP_COLLAPSE_MS);
       dedupCollapseTimers.set(String(groupId),timerId);
       return;
     }
-    finalize();
+    await finalize();
   }
   async function stageSoftMerge(pairKey){
     if(busy||!current()||!dedupScan?.edit_token)return;
+    if(dedupCollapsingGroupIds.size>0)return;
     if(pendingSoftMerge){
       const ok=await commitPendingSoftMerge({skipReload:true});
       if(!ok||!current()||!dedupScan?.edit_token)return;
