@@ -222,22 +222,29 @@ class CoreStreamVoiceBufferingTests(unittest.IsolatedAsyncioTestCase):
 
     def test_requires_buffering_for_translation_and_direction_modes(self):
         cases = (
+            # Incremental streaming is unlocked for voice_and_text across translation,
+            # direction cues, and whole-reply modes.
             (VoiceReplyPolicy(generation_mode="model_tag", segment_mode="each", language="ja",
-                              foreign_text_mode="translation", direction_mode="off"), True),
+                              foreign_text_mode="translation", direction_mode="off"), False),
             (VoiceReplyPolicy(generation_mode="model_tag", segment_mode="first", language="en",
-                              foreign_text_mode="translation", direction_mode="off"), True),
+                              foreign_text_mode="translation", direction_mode="off"), False),
             (VoiceReplyPolicy(generation_mode="model_tag", segment_mode="each", language="zh",
-                              direction_mode="auto"), True),
+                              direction_mode="auto"), False),
             (VoiceReplyPolicy(generation_mode="model_tag", segment_mode="last", language="zh",
-                              direction_mode="fishaudio"), True),
+                              direction_mode="fishaudio"), False),
             (VoiceReplyPolicy(generation_mode="model_tag", segment_mode="each", language="zh",
-                              direction_mode="indextts2"), True),
+                              direction_mode="indextts2"), False),
+            (VoiceReplyPolicy(generation_mode="model_tag", segment_mode="whole", language="ja",
+                              foreign_text_mode="translation", direction_mode="fishaudio"), False),
             (VoiceReplyPolicy(generation_mode="model_tag", segment_mode="each", language="zh",
                               direction_mode="off"), False),
             (VoiceReplyPolicy(generation_mode="model_tag", segment_mode="each", language="ja",
                               foreign_text_mode="original", direction_mode="off"), False),
             (VoiceReplyPolicy(generation_mode="plain", trigger_mode="always", segment_mode="each",
                               language="zh", direction_mode="auto"), False),
+            # Modes that hide text or require whole audio before text still buffer.
+            (VoiceReplyPolicy(generation_mode="model_tag", segment_mode="whole", delivery_mode="voice_only"), True),
+            (VoiceReplyPolicy(generation_mode="model_tag", segment_mode="whole", position="before_text"), True),
         )
         for policy, expected in cases:
             with self.subTest(policy=policy):
@@ -270,7 +277,7 @@ class CoreStreamVoiceBufferingTests(unittest.IsolatedAsyncioTestCase):
         prepare_core_reply_event(event_ja, prepared_ja, authorize=_allow, prepare_send=prepare_ja)
         prepare_core_reply_segmentation(event_ja)
         prepare_core_reply_streaming_boundary(event_ja)
-        self.assertTrue(core_stream_requires_buffering(event_ja))
+        self.assertFalse(core_stream_requires_buffering(event_ja))
 
         async def stream_ja():
             yield MessageChain(chain=[Plain('<pc_tts lang="ja">おはよう！</pc_tts>早上好！')])
@@ -305,7 +312,7 @@ class CoreStreamVoiceBufferingTests(unittest.IsolatedAsyncioTestCase):
         prepare_core_reply_event(event_dir, prepared_dir, authorize=_allow, prepare_send=prepare_dir)
         prepare_core_reply_segmentation(event_dir)
         prepare_core_reply_streaming_boundary(event_dir)
-        self.assertTrue(core_stream_requires_buffering(event_dir))
+        self.assertFalse(core_stream_requires_buffering(event_dir))
 
         async def stream_dir():
             yield MessageChain(chain=[Plain("<pc_tts>[whisper] 晚安呀</pc_tts>")])

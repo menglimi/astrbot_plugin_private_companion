@@ -21,6 +21,7 @@ from companion_v2.conversation.media.video.narration import KIND, PROMPT
 from companion_v2.execution.models import TaskError
 
 from .cache import VisionCache, VisionFlights, build_vision_cache_key
+from .compressor import DEFAULT_MAX_DURATION_SECONDS
 from .container import inspect_container
 from .gemini_provider import _prepare_generation_config
 from .limits import format_seconds
@@ -139,6 +140,35 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def resolve_max_duration_ms(settings) -> int:
+    raw = (
+        settings.get("video_understanding_max_duration_seconds", DEFAULT_MAX_DURATION_SECONDS)
+        if isinstance(settings, Mapping)
+        else DEFAULT_MAX_DURATION_SECONDS
+    )
+    try:
+        seconds = max(1.0, float(raw))
+    except (TypeError, ValueError):
+        seconds = float(DEFAULT_MAX_DURATION_SECONDS)
+    return max(1000, int(round(seconds * 1000)))
+
+
+def validate_native_video_container(
+    content: bytes,
+    *,
+    mime_type: str = "video/mp4",
+    settings=None,
+):
+    """Run MP4 security & duration validation once without local OpenCV decode caps."""
+    if mime_type != "video/mp4":
+        return None
+    return inspect_container(
+        content,
+        max_duration_ms=resolve_max_duration_ms(settings),
+        enforce_decode_budget=False,
+    )
+
+
 async def summarize_original_video(
     content,
     provider,
@@ -149,6 +179,7 @@ async def summarize_original_video(
     question: str = "",
     vision_cache: VisionCache | None = None,
     vision_flights: VisionFlights | None = None,
+    _container_validated: bool = False,
 ):
     """Send original/compressed bytes via native Gemini or OpenAI-compat relay; return bounded narration."""
     max_chars = int(settings.get("video_understanding_max_chars", 2400))
@@ -157,8 +188,13 @@ async def summarize_original_video(
         raise TaskError("video_narration_timeout", "视频理解等待预算已耗尽。")
     deadline = time.monotonic() + wait_seconds
     max_tokens = int(settings.get("video_understanding_max_tokens", 1024))
-    if mime_type == "video/mp4":
-        await asyncio.to_thread(inspect_container, content)
+    if mime_type == "video/mp4" and not _container_validated:
+        await asyncio.to_thread(
+            validate_native_video_container,
+            content,
+            mime_type=mime_type,
+            settings=settings,
+        )
     prompt = _build_video_prompt(settings, question=question)
     route_info = extract_relay_route_info(provider, model)
     effective_model = route_info.model or str(model or "")
@@ -270,3 +306,6 @@ async def summarize_original_video(
     if vision_cache is not None and cache_key is not None and text:
         vision_cache.set(cache_key, text)
     return text[:max_chars]
+
+
+summarize_original_video.validate_container = validate_native_video_container

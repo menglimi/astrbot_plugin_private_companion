@@ -1167,3 +1167,376 @@ class SingleFlightTimeoutAndAuditRegressionTests(unittest.IsolatedAsyncioTestCas
         # Must NOT have launched a second pass or fallback codec after budget exhaustion!
         self.assertEqual(len(encode_calls), 1)
         self.assertLessEqual(encode_calls[0][1], 1.0)
+
+
+def _mp4_box(kind: bytes, payload: bytes) -> bytes:
+    import struct
+
+    return struct.pack(">I4s", 8 + len(payload), kind) + payload
+
+
+def _build_synthetic_mp4(
+    *,
+    width: int = 640,
+    height: int = 360,
+    frame_count: int = 4229,
+    timescale: int = 30000,
+    sample_delta: int = 1000,
+    codec: bytes = b"hvc1",
+    sample_size: int = 16,
+    external_dref: bool = False,
+) -> bytes:
+    """Build a structurally valid ISO BMFF MP4 for deterministic container/fusion tests."""
+    import struct
+
+    ftyp = _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isomiso2")
+    mdhd = _mp4_box(
+        b"mdhd",
+        struct.pack(">B3sIIIIHH", 0, b"\0\0\0", 0, 0, timescale, frame_count * sample_delta, 0, 0),
+    )
+    hdlr = _mp4_box(b"hdlr", b"\0\0\0\0\0\0\0\0vide" + b"\0" * 12)
+    url_payload = b"\0\0\0\0https://evil.invalid/leak\0" if external_dref else b"\0\0\0\1"
+    url_box = _mp4_box(b"url ", url_payload)
+    dref = _mp4_box(b"dref", b"\0\0\0\0" + struct.pack(">I", 1) + url_box)
+    dinf = _mp4_box(b"dinf", dref)
+    # Visual sample entry: 6 reserved + 2 data_ref_index + 16 pre/res + 2 width + 2 height + 50 pad = 78 bytes
+    entry_payload = (
+        b"\0" * 6
+        + struct.pack(">H", 1)
+        + b"\0" * 16
+        + struct.pack(">HH", width, height)
+        + b"\0" * 50
+    )
+    stsd = _mp4_box(b"stsd", b"\0\0\0\0" + struct.pack(">I", 1) + _mp4_box(codec, entry_payload))
+    stts = _mp4_box(b"stts", b"\0\0\0\0" + struct.pack(">III", 1, frame_count, sample_delta))
+    stsz = _mp4_box(b"stsz", b"\0\0\0\0" + struct.pack(">II", sample_size, frame_count))
+    stsc = _mp4_box(b"stsc", b"\0\0\0\0" + struct.pack(">IIII", 1, 1, frame_count, 1))
+    # Build moov twice: first to compute exact mdat data offset, then with final stco offset.
+    placeholder_stco = _mp4_box(b"stco", b"\0\0\0\0" + struct.pack(">II", 1, 0))
+    stbl_tmp = _mp4_box(b"stbl", stsd + stts + stsz + placeholder_stco + stsc)
+    moov_tmp = _mp4_box(b"moov", _mp4_box(b"trak", _mp4_box(b"mdia", mdhd + hdlr + _mp4_box(b"minf", dinf + stbl_tmp))))
+    mdat_data_offset = len(ftyp) + len(moov_tmp) + 8
+    stco = _mp4_box(b"stco", b"\0\0\0\0" + struct.pack(">II", 1, mdat_data_offset))
+    stbl = _mp4_box(b"stbl", stsd + stts + stsz + stco + stsc)
+    moov = _mp4_box(b"moov", _mp4_box(b"trak", _mp4_box(b"mdia", mdhd + hdlr + _mp4_box(b"minf", dinf + stbl))))
+    mdat = _mp4_box(b"mdat", b"\xaa" * (frame_count * sample_size))
+    return ftyp + moov + mdat
+
+
+class NativeVideoContainerBudgetAndFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_141s_4229_frame_10mb_hevc_mp4_passes_native_understanding_with_1800s_budget(self):
+        # Match realistic 140.967s / 4229-frame / ~10.15 MB hvc1 MP4.
+        mp4_141s = _build_synthetic_mp4(
+            width=640,
+            height=360,
+            frame_count=4229,
+            timescale=30000,
+            sample_delta=1000,
+            codec=b"hvc1",
+            sample_size=2517,  # ~10.15 MB payload
+        )
+        self.assertGreater(len(mp4_141s), 10 * 1024 * 1024)
+        self.assertLess(len(mp4_141s), 11 * 1024 * 1024)
+
+        # Local OpenCV full-frame default budget (120s / 3600f) STILL rejects it.
+        with self.assertRaises(TaskError) as local_err:
+            inspect_container(mp4_141s)
+        self.assertEqual(local_err.exception.code, "host_video_limit")
+
+        # Parameterized remote/native container inspection passes with 1800s budget.
+        movie = inspect_container(mp4_141s, max_duration_ms=1800 * 1000, enforce_decode_budget=False)
+        self.assertEqual((movie.width, movie.height, movie.frame_count), (640, 360, 4229))
+        self.assertAlmostEqual(movie.duration_ms, 140967, delta=5)
+
+        # Full fusion + summarize_original_video flow enters route 1 cleanly with zero subprocesses!
+        route_calls = []
+
+        async def fake_relay(_provider, model, content, **_kwargs):
+            route_calls.append((model, len(content)))
+            return "画面中展示了一个晃动的焦糖甜品。"
+
+        r1 = NS(provider_config={"id": "route-1", "type": "openai_chat_completion", "modalities": ["text", "image"]},
+                get_model=lambda: "gemini-video-1")
+        r2 = NS(provider_config={"id": "route-2", "type": "openai_chat_completion", "modalities": ["text", "image"]},
+                get_model=lambda: "gemini-video-2")
+        settings = {
+            "video_understanding_max_duration_seconds": 1800,
+            "video_understanding_target_mb": 13,
+            "video_understanding_oversize_action": "compress",
+            "video_understanding_wait_seconds": 30,
+        }
+        with TemporaryDirectory(prefix="v2-141s-mp4-") as tmp:
+            fusion = VideoFusionService(compress_cache=CompressCache(tmp, max_bytes=20 * 1024 * 1024))
+            self.addCleanup(fusion.close)
+            with (
+                patch("astrbot_host.video.compressor._run_subprocess", side_effect=AssertionError("fast-path must not spawn subprocess")),
+                patch("astrbot_host.video.core_understanding.relay_video_with_openai_compat", side_effect=fake_relay),
+            ):
+                outcome = await fusion.analyze_video(
+                    mp4_141s,
+                    suffix=".mp4",
+                    routes=((r1, "gemini-video-1"), (r2, "gemini-video-2")),
+                    settings=settings,
+                    summarize_fn=summarize_original_video,
+                )
+        self.assertEqual(outcome.status, "summary")
+        self.assertIn("焦糖甜品", outcome.text)
+        self.assertEqual(len(route_calls), 1)
+        self.assertEqual(route_calls[0][0], "gemini-video-1")
+
+    async def test_65s_60fps_3900_frame_mp4_passes_native_without_triggering_3600_cap(self):
+        mp4_65s_60fps = _build_synthetic_mp4(
+            width=1280,
+            height=720,
+            frame_count=3900,
+            timescale=60000,
+            sample_delta=1000,
+            codec=b"avc1",
+            sample_size=64,
+        )
+        with self.assertRaises(TaskError) as local_err:
+            inspect_container(mp4_65s_60fps)
+        self.assertEqual(local_err.exception.code, "host_video_limit")
+
+        movie = inspect_container(mp4_65s_60fps, max_duration_ms=120 * 1000, enforce_decode_budget=False)
+        self.assertEqual((movie.frame_count, movie.duration_ms), (3900, 65000))
+
+    async def test_malicious_external_dref_mp4_rejected_once_before_route_loop(self):
+        evil_mp4 = _build_synthetic_mp4(frame_count=30, timescale=30, sample_delta=1, external_dref=True)
+        relay_calls = []
+
+        async def should_never_run(*_args, **_kwargs):
+            relay_calls.append(1)
+            return "bad"
+
+        routes = tuple(
+            (NS(provider_config={"id": f"route-{i}", "type": "openai_chat_completion", "modalities": ["text", "image"]},
+                get_model=lambda i=i: f"m-{i}"), f"m-{i}")
+            for i in (1, 2, 3)
+        )
+        with TemporaryDirectory(prefix="v2-evil-dref-") as tmp:
+            fusion = VideoFusionService(compress_cache=CompressCache(tmp, max_bytes=2 * 1024 * 1024))
+            self.addCleanup(fusion.close)
+            with patch("astrbot_host.video.core_understanding.relay_video_with_openai_compat", side_effect=should_never_run):
+                outcome = await fusion.analyze_video(
+                    evil_mp4,
+                    suffix=".mp4",
+                    routes=routes,
+                    settings={"video_understanding_max_duration_seconds": 1800, "video_understanding_target_mb": 13},
+                    summarize_fn=summarize_original_video,
+                )
+        self.assertEqual(outcome.status, "rejected")
+        self.assertIn("外部引用", outcome.error_reason)
+        self.assertNotIn("route-1", outcome.error_reason)
+        self.assertNotIn("route-2", outcome.error_reason)
+        self.assertEqual(relay_calls, [])
+
+    async def test_compressor_contract_aligns_over_duration_in_compress_mode(self):
+        self.assertEqual(
+            classify(500, 200.0, target_bytes=1000, max_duration_s=120, oversize_action="compress").decision,
+            "reject",
+        )
+        mp4_150s = _build_synthetic_mp4(frame_count=150, timescale=1, sample_delta=1, sample_size=16)
+        with self.assertRaises(TaskError) as caught:
+            compress_video(mp4_150s, suffix=".mp4", target_bytes=10 * 1024 * 1024, max_duration_s=120.0, oversize_action="compress")
+        self.assertEqual(caught.exception.code, "host_video_limit")
+
+        # Increasing max_duration_s to 1800 allows the same MP4 through fast-path cleanly.
+        ok = compress_video(mp4_150s, suffix=".mp4", target_bytes=10 * 1024 * 1024, max_duration_s=1800.0, oversize_action="compress")
+        self.assertFalse(ok.compressed)
+        self.assertAlmostEqual(ok.duration_s, 150.0, delta=0.1)
+
+    async def test_main_fallback_frame_extraction_handles_141s_video_beyond_120s_opencv_cap(self):
+        mp4_141s = _build_synthetic_mp4(
+            width=640,
+            height=360,
+            frame_count=4229,
+            timescale=30000,
+            sample_delta=1000,
+            codec=b"hvc1",
+            sample_size=64,
+        )
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        context = _video_context(ScopeKind.PRIVATE)
+        values = {
+            **DEFAULTS,
+            "video_understanding_enabled": True,
+            "video_understanding_private_enabled": True,
+            "video_understanding_max_duration_seconds": 1800,
+            "video_understanding_target_mb": 13,
+        }
+        plugin.staging = NS(
+            now=lambda: None,
+            context=None,
+            session=NS(application=NS(reply_settings=NS(capture=lambda _c, _a: {"settings": values}))),
+        )
+        pkg = f"{ENTRY.__package__}." if ENTRY.__package__ else ""
+        fake_sampled = NS(
+            descriptor=NS(
+                position=0,
+                frame_count=4229,
+                frames=(NS(index=0), NS(index=1409), NS(index=2819), NS(index=4228)),
+            ),
+            content=mp4_141s,
+            frames=(NS(content=b"p1"), NS(content=b"p2"), NS(content=b"p3"), NS(content=b"p4")),
+        )
+        req = NS(extra_user_content_parts=[TextPart(text="[Video Attachment: name dessert.mp4, path C:\\host\\temp\\dessert.mp4]")])
+        ev = NS(get_extra=lambda _k: {"prepared": {"context": context, "event_ref": "fb-141s"}})
+        with (
+            patch(f"{pkg}astrbot_host.video.loader.read_host_resolved_video_bytes", AsyncMock(return_value=mp4_141s)),
+            patch(f"{pkg}astrbot_host.video.core_understanding.select_native_video_routes", return_value=()),
+            patch(f"{pkg}astrbot_host.video.decoder.sample_fallback_video_frames", return_value=fake_sampled) as seek_mock,
+            patch(f"{pkg}astrbot_host.video.loader.decode_video", AsyncMock(side_effect=AssertionError("must use seek fallback for >3600f"))),
+        ):
+            await plugin._attach_core_reply_current_videos(ev, req)
+        seek_mock.assert_called_once()
+        self.assertEqual(video_request_state(req), "sampled_frames")
+        self.assertEqual(len([p for p in req.extra_user_content_parts if getattr(p, "type", None) == "image_url"]), 4)
+
+    async def test_17_5mb_video_fallback_budget_counts_only_sent_png_bytes(self):
+        # 17.5 MB MP4 with 4 x 1 MB PNG frames (= 4 MB <= 20 MB MAX_TURN_BYTES) must succeed
+        # instead of wrongly adding the unsent 17.5 MB source MP4 into MAX_TURN_BYTES.
+        mp4_17_5mb = _build_synthetic_mp4(
+            width=640,
+            height=360,
+            frame_count=1792,
+            timescale=30,
+            sample_delta=1,
+            codec=b"hvc1",
+            sample_size=10240,  # ~17.5 MB payload
+        )
+        self.assertGreater(len(mp4_17_5mb), 17 * 1024 * 1024)
+        self.assertLessEqual(len(mp4_17_5mb), 18 * 1024 * 1024)
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        context = _video_context(ScopeKind.PRIVATE)
+        values = {
+            **DEFAULTS,
+            "video_understanding_enabled": True,
+            "video_understanding_private_enabled": True,
+            "video_understanding_max_duration_seconds": 1800,
+            "video_understanding_target_mb": 18,
+        }
+        plugin.staging = NS(
+            now=lambda: None,
+            context=None,
+            session=NS(application=NS(reply_settings=NS(capture=lambda _c, _a: {"settings": values}))),
+        )
+        pkg = f"{ENTRY.__package__}." if ENTRY.__package__ else ""
+        png_1mb = b"\x89PNG\r\n\x1a\n" + b"x" * (1024 * 1024)
+        fake_sampled = NS(
+            descriptor=NS(
+                position=0,
+                frame_count=1792,
+                frames=(NS(index=0), NS(index=597), NS(index=1194), NS(index=1791)),
+            ),
+            content=mp4_17_5mb,
+            frames=(NS(content=png_1mb), NS(content=png_1mb), NS(content=png_1mb), NS(content=png_1mb)),
+        )
+        req = NS(extra_user_content_parts=[TextPart(text="[Video Attachment: name big17.mp4, path C:\\host\\temp\\big17.mp4]")])
+        ev = NS(get_extra=lambda _k: {"prepared": {"context": context, "event_ref": "fb-17-5mb"}})
+        with (
+            patch(f"{pkg}astrbot_host.video.loader.read_host_resolved_video_bytes", AsyncMock(return_value=mp4_17_5mb)),
+            patch(f"{pkg}astrbot_host.video.core_understanding.select_native_video_routes", return_value=()),
+            patch(f"{pkg}astrbot_host.video.decoder.sample_fallback_video_frames", return_value=fake_sampled) as seek_mock,
+            patch(f"{pkg}astrbot_host.video.loader.decode_video", AsyncMock(side_effect=AssertionError("17.5MB must use seek fallback"))),
+        ):
+            await plugin._attach_core_reply_current_videos(ev, req)
+        seek_mock.assert_called_once()
+        self.assertEqual(video_request_state(req), "sampled_frames")
+        self.assertEqual(len([p for p in req.extra_user_content_parts if getattr(p, "type", None) == "image_url"]), 4)
+
+    def test_vp9_and_av1_in_mp4_reject_fast_path_and_transcode_to_h264(self):
+        import json as _json
+
+        valid_out_mp4 = _build_synthetic_mp4(frame_count=30, timescale=30, sample_delta=1, codec=b"avc1", sample_size=16)
+        for codec_fourcc, codec_name in ((b"vp09", "vp9"), (b"av01", "av1")):
+            with self.subTest(codec=codec_name):
+                bad_codec_mp4 = _build_synthetic_mp4(
+                    frame_count=30, timescale=30, sample_delta=1, codec=codec_fourcc, sample_size=16,
+                )
+                commands = []
+
+                def fake_subproc(args, *, timeout, _name=codec_name):
+                    commands.append(args)
+                    exe = Path(args[0]).name.lower()
+                    if "ffprobe" in exe:
+                        if "output-" in str(args[-1]):
+                            return 0, _json.dumps({
+                                "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "1.0"},
+                                "streams": [{"codec_type": "video", "codec_name": "h264"}],
+                            }).encode(), b""
+                        return 0, _json.dumps({
+                            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "1.0"},
+                            "streams": [{"codec_type": "video", "codec_name": _name}],
+                        }).encode(), b""
+                    Path(args[-1]).write_bytes(valid_out_mp4)
+                    return 0, b"", b""
+
+                with (
+                    patch("astrbot_host.video.compressor.resolve_ffmpeg_tools", return_value=("ffmpeg", "ffprobe")),
+                    patch("astrbot_host.video.compressor._run_subprocess", side_effect=fake_subproc),
+                ):
+                    res = compress_video(bad_codec_mp4, suffix=".mp4", target_bytes=10 * 1024 * 1024)
+                self.assertTrue(res.compressed)
+                self.assertEqual(res.content, valid_out_mp4)
+                self.assertTrue(any("ffmpeg" in Path(cmd[0]).name.lower() for cmd in commands))
+
+    def test_sample_fallback_video_frames_uses_single_batch_and_enforces_budget_and_cancel(self):
+        import threading
+        import time
+        from PIL import Image as PILImage
+        from astrbot_host.video.decoder import sample_fallback_video_frames
+
+        mp4 = _build_synthetic_mp4(width=64, height=48, frame_count=120, timescale=30, sample_delta=1, sample_size=16)
+
+        # 1) Primary multi-input batch extracts all selected frames in 1 ffmpeg call.
+        batch_cmds = []
+
+        def fake_batch_run(cmd, *, deadline, cancel_event=None, step_timeout_s=8.0):
+            batch_cmds.append(cmd)
+            for idx, token in enumerate(cmd):
+                if token == "-y" and idx + 1 < len(cmd):
+                    PILImage.new("RGB", (64, 48), color=(10, 20, 30)).save(cmd[idx + 1], format="PNG")
+            return 0
+
+        with (
+            patch("astrbot_host.video.decoder._ffmpeg_binary", return_value="ffmpeg"),
+            patch("astrbot_host.video.decoder._run_ffmpeg_bounded", side_effect=fake_batch_run),
+        ):
+            sampled = sample_fallback_video_frames(mp4, 0, total_timeout_s=8.0)
+        self.assertEqual(len(batch_cmds), 1)
+        self.assertEqual(len(sampled.frames), 4)
+
+        # 2) Pre-set cancel_event stops immediately without launching any ffmpeg subprocess.
+        cancel = threading.Event()
+        cancel.set()
+        with (
+            patch("astrbot_host.video.decoder._ffmpeg_binary", return_value="ffmpeg"),
+            patch("astrbot_host.video.decoder.subprocess.Popen", side_effect=AssertionError("must not spawn when cancelled")),
+            self.assertRaises(TaskError) as caught_cancel,
+        ):
+            sample_fallback_video_frames(mp4, 0, total_timeout_s=8.0, cancel_event=cancel)
+        self.assertEqual(caught_cancel.exception.code, "host_video_decoder_unavailable")
+
+        # 3) Slow child process is terminated within total_timeout_s without further spawns.
+        spawn_count = [0]
+        started = time.monotonic()
+        real_popen = subprocess.Popen
+
+        def fake_slow_popen(cmd, **kwargs):
+            if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "ffmpeg":
+                spawn_count[0] += 1
+                return real_popen([sys.executable, "-c", "import time; time.sleep(10)"])
+            return real_popen(cmd, **kwargs)
+
+        with (
+            patch("astrbot_host.video.decoder._ffmpeg_binary", return_value="ffmpeg"),
+            patch("astrbot_host.video.decoder.subprocess.Popen", side_effect=fake_slow_popen),
+            self.assertRaises(TaskError) as caught_timeout,
+        ):
+            sample_fallback_video_frames(mp4, 0, total_timeout_s=0.35)
+        elapsed = time.monotonic() - started
+        self.assertEqual(caught_timeout.exception.code, "host_video_decoder_unavailable")
+        self.assertEqual(spawn_count[0], 1)
+        self.assertLess(elapsed, 2.5)

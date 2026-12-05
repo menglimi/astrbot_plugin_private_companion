@@ -41,8 +41,10 @@ withholds fragments that already reached the reader.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import copy
 import logging
+import re
 from types import SimpleNamespace
 
 CORE_TURN_GATE_EXTRA = "_companion_v2_core_turn_gate"
@@ -53,6 +55,13 @@ STEP = "step"
 # message, so the gate would rather not fix that round at all.
 TEXT_COMPONENTS = frozenset({"Plain"})
 DECORATION_COMPONENTS = frozenset({"At", "Reply"})
+# Once an incremental round with tools attached streams this many visible prose
+# characters (or emits an explicit multi-bubble split / completed voice reply
+# tag) without any tool-call delta, release held fragments immediately so normal
+# chat turns stream live while short tool-transition drafts stay withheld.
+SAFE_NON_TOOL_PROSE_CHARS = 64
+_GATE_VOICE_CLOSE_RE = re.compile(r"(?:<|＜|&lt;)\s*/\s*(?:p[\s._-]*c{1,2}[\s._-]*(?:tts|voice)|tts)\s*(?:>|＞|&gt;)", re.I)
+_GATE_TAG_STRIP_RE = re.compile(r"<[^<>]{1,120}>")
 
 logger = logging.getLogger(__name__)
 
@@ -91,9 +100,10 @@ def install_core_reply_turn(event, run_context):
             return None
         downstream_buffered = (not getattr(runner, "streaming", False)) or _downstream_buffers(event)
         has_tools = _runner_has_tools(runner)
+        no_tools_expected = _laya_declares_no_tools(event)
         gate = {"runner": runner, "run_context": run_context, "event": event, "methods": {},
                 "downstream_buffered": downstream_buffered,
-                "hold_fragments": downstream_buffered or has_tools, "draft": None,
+                "hold_fragments": downstream_buffered or (has_tools and not no_tools_expected), "draft": None,
                 "withheld_rounds": [],
                 "emitted": False, "blank": None, "failed": False, "rounds_with_tools": 0,
                 "deferred": 0, "released": 0, "restored": False, "closed": False,
@@ -365,13 +375,32 @@ async def _turn_round(gate, source):
     """Decide what one model round may show, then yield exactly that."""
     fragments, final = [], None
     hold_round = _hold_round_fragments(gate)
+    adaptive_release = (
+        hold_round
+        and not gate.get("downstream_buffered")
+        and bool(getattr(gate.get("runner"), "streaming", False))
+    )
+    saw_tool_chunk = False
+    accumulated_text: list[str] = []
     try:
         async for response in source:
             if getattr(response, "is_chunk", False):
                 if _is_skipped(gate.get("event")):
                     continue
+                if _chunk_carries_tool_call(response):
+                    saw_tool_chunk = True
                 if hold_round:
-                    fragments.append(_snapshot_chunk(response))
+                    snap = _snapshot_chunk(response)
+                    fragments.append(snap)
+                    if adaptive_release and not saw_tool_chunk:
+                        piece = _text_of(snap)
+                        if piece:
+                            accumulated_text.append(piece)
+                            if _prose_crosses_non_tool_threshold("".join(accumulated_text)):
+                                hold_round = False
+                                for held in fragments:
+                                    yield held
+                                fragments.clear()
                 else:
                     yield _snapshot_chunk(response)
                 continue
@@ -738,16 +767,73 @@ def _runner_has_tools(runner):
     return True
 
 
+def _laya_declares_no_tools(event):
+    """Return True when Laya explicitly classified this turn as needing no tools."""
+    if event is None or not callable(getattr(event, "get_extra", None)):
+        return False
+    try:
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    except Exception:
+        return False
+    if not isinstance(core, Mapping):
+        return False
+    prepared = core.get("prepared")
+    if not isinstance(prepared, Mapping):
+        return False
+    decision = prepared.get("laya_decision")
+    if not isinstance(decision, Mapping):
+        return False
+    applied = decision.get("applied_decision")
+    if isinstance(applied, Mapping) and "tool_need" in applied:
+        val = applied.get("tool_need")
+        return val is False or (isinstance(val, str) and val.strip().lower() in {"none", "false", "no"})
+    raw = decision.get("decision")
+    if decision.get("status") == "ok" and isinstance(raw, Mapping) and "tool_need" in raw:
+        enabled_fields = decision.get("enabled_fields")
+        if isinstance(enabled_fields, Mapping) and not enabled_fields.get("tool_need", True):
+            return False
+        val = raw.get("tool_need")
+        return val is False or (isinstance(val, str) and val.strip().lower() in {"none", "false", "no"})
+    if "tool_need" in decision:
+        val = decision.get("tool_need")
+        return val is False or (isinstance(val, str) and val.strip().lower() in {"none", "false", "no"})
+    return False
+
+
+def _chunk_carries_tool_call(response):
+    """Whether a streamed chunk already declares an active tool call."""
+    return bool(getattr(response, "tools_call_name", None) or getattr(response, "tools_call_ids", None))
+
+
+def _prose_crosses_non_tool_threshold(text):
+    """Whether streamed prose clearly indicates a user-facing reply rather than a tool draft."""
+    if not isinstance(text, str) or not text:
+        return False
+    try:
+        from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER
+        if LLM_SEGMENT_MARKER in text:
+            return True
+    except Exception:
+        pass
+    cleaned = _GATE_TAG_STRIP_RE.sub("", text)
+    visible_chars = sum(1 for ch in cleaned if not ch.isspace())
+    if _GATE_VOICE_CLOSE_RE.search(text) and visible_chars >= 4:
+        return True
+    return visible_chars >= SAFE_NON_TOOL_PROSE_CHARS
+
+
 def _hold_round_fragments(gate):
-    """Decide per round whether streamed chunks must wait for tool-call resolution.
+    """Decide per round whether streamed chunks must wait initially for tool-call resolution.
 
     - Non-streaming rounds and buffered downstreams always hold (free).
-    - Incremental rounds WITH tools offered hold only until the round's final
-      frame confirms whether a tool call was requested, eliminating tool-turn
-      double-send even in ``incremental`` mode.
-    - Incremental rounds WITHOUT tools offered (e.g. pure chat or forced final
-      step with ``func_tool=None``) pass every chunk through immediately for
-      minimum first-bubble latency.
+    - Incremental rounds WITHOUT tools offered, or where Laya explicitly declared
+      ``tool_need == "none"`` / ``False`` (with no prior tool round), pass every
+      chunk through immediately from the first token.
+    - Incremental rounds WITH tools offered and no Laya no-tool signal hold
+      adaptively until either a tool-call chunk arrives (staying withheld to
+      prevent partial-prose leaks) or visible prose crosses the safe non-tool
+      reply threshold (releasing fragments live mid-stream).
     """
     if gate.get("downstream_buffered"):
         return True
@@ -756,14 +842,22 @@ def _hold_round_fragments(gate):
         return bool(gate.get("hold_fragments"))
     if not getattr(runner, "streaming", False):
         return True
-    return _runner_has_tools(runner)
+    if not _runner_has_tools(runner):
+        return False
+    if gate.get("rounds_with_tools", 0) == 0 and _laya_declares_no_tools(gate.get("event")):
+        return False
+    return True
 
 
 def _hold_fragments(event, runner):
-    """Whether this turn's fragments can be withheld to prevent tool-turn double-send."""
+    """Whether this turn's fragments start held to prevent tool-turn double-send."""
     if not getattr(runner, "streaming", False):
         return True
-    return _downstream_buffers(event) or _runner_has_tools(runner)
+    if _downstream_buffers(event):
+        return True
+    if not _runner_has_tools(runner):
+        return False
+    return not _laya_declares_no_tools(event)
 
 
 def _downstream_buffers(event):

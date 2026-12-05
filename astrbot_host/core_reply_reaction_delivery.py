@@ -392,6 +392,18 @@ async def prepare_core_reaction_message(event, message, *, authorize, segment_in
     return message
 
 
+def reaction_delivery_mode(reaction):
+    """Safely read configured reaction delivery mode, defaulting to ``separate_after``."""
+    if not isinstance(reaction, dict):
+        return "separate_after"
+    semantic = reaction.get("semantic")
+    try:
+        mode = semantic.store.settings().get("reactions_delivery_mode") if semantic is not None else None
+    except Exception:
+        mode = None
+    return mode or "separate_after"
+
+
 def prefetch_core_reaction_image(event, message, *, authorize):
     """Prepare a separate-after image while the original reply is being sent."""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)

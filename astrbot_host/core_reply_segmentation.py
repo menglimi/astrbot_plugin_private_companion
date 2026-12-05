@@ -17,8 +17,21 @@ from companion_v2.conversation.segment_control import (
 )
 from companion_v2.conversation.stream_segments import TextSegmentStream
 from companion_v2.conversation.text_processing import InternalExpressionProtocolFilter
+from companion_v2.conversation.voice_markup import (
+    BREEZE_BODY_CUES,
+    VOICE_PROTOCOL_GT,
+    VOICE_PROTOCOL_LT,
+    VOICE_TAG_NAME_PATTERN,
+    extract_voice_language,
+    strip_performance_controls,
+    visible_speech,
+)
 from companion_v2.conversation.voice_reply import (
-    AuthoredSpeech, VoiceReplyPolicy, strip_breeze_body_cues, strip_voice_markup,
+    AuthoredSpeech,
+    VoiceReplyPolicy,
+    detected_speech_language,
+    strip_breeze_body_cues,
+    strip_voice_markup,
 )
 from companion_v2.sources.privacy import redact_text
 from .core_reply import (
@@ -37,6 +50,7 @@ from .core_reply_voice import (
     cancel_core_voice_segment_prefetch,
     capture_core_voice_message,
     init_core_voice_segment_prefetch,
+    remember_core_voice_instructions,
 )
 
 
@@ -673,15 +687,18 @@ def core_stream_requires_buffering(event):
 
     Upstream SSE stays enabled in all cases. Downstream buffers only when:
     - segmentation is absent, disabled, or set to ``buffered``; or
-    - active voice policy uses ``segment_mode == "whole"`` (synthesizing the
-      entire reply into one audio clip); or
-    - active voice policy uses model tags with foreign-language translation
-      display or performance direction cues (which need full-turn stripping
-      and span alignment); or
+    - active voice policy requires hiding text (``delivery_mode == "voice_only"``),
+      placing a whole-reply audio clip before text (``segment_mode == "whole"``
+      with ``position == "before_text"``), or explicitly requests synchronous
+      inline voice via ``prepared["voice_inline_sync"]``; or
     - reaction delivery explicitly requests ``separate_before``.
-    In ``incremental`` mode with compatible per-segment voice
-    (``each``/``first``/``last``) and/or tail stickers (``separate_after``),
-    bubbles flush immediately.
+
+    In ``incremental`` mode with ``voice_and_text`` (including
+    ``segment_mode == "whole"``, foreign-language translation display, and
+    FishAudio/IndexTTS2/Breeze performance direction cues) and/or
+    ``separate_after`` reaction stickers, visible text bubbles flush
+    immediately while voice spans and reaction intent are collected for clean
+    post-text background delivery.
     """
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(core, dict):
@@ -690,12 +707,11 @@ def core_stream_requires_buffering(event):
     prepared = prepared if isinstance(prepared, Mapping) else {}
     voice_policy = prepared.get("voice_reply_policy")
     if isinstance(voice_policy, VoiceReplyPolicy):
-        if voice_policy.segment_mode == "whole":
+        if prepared.get("voice_inline_sync"):
             return True
-        if voice_policy.uses_model_tags and (
-            (voice_policy.language != "zh" and voice_policy.foreign_text_mode == "translation")
-            or voice_policy.direction_mode != "off"
-        ):
+        if voice_policy.delivery_mode == "voice_only":
+            return True
+        if voice_policy.segment_mode == "whole" and voice_policy.position == "before_text":
             return True
     seg_state = core.get("_reply_segmentation") or core.get("_group_segmentation")
     if not isinstance(seg_state, dict):
@@ -707,14 +723,512 @@ def core_stream_requires_buffering(event):
         return True
     reaction = core.get("_reaction_reply")
     if isinstance(reaction, dict) and reaction.get("enabled"):
-        semantic = reaction.get("semantic")
-        try:
-            mode = semantic.store.settings().get("reactions_delivery_mode") if semantic is not None else None
-        except Exception:
-            mode = None
-        if mode == "separate_before":
+        from .core_reply_reaction_delivery import reaction_delivery_mode
+        if reaction_delivery_mode(reaction) == "separate_before":
             return True
     return False
+
+
+_STREAM_VOICE_TAG_RE = re.compile(
+    rf"{VOICE_PROTOCOL_LT}\s*(?P<close>/?)\s*(?P<name>{VOICE_TAG_NAME_PATTERN})"
+    rf"(?P<attrs>(?:\s+[^<>＜＞]*?)?)\s*(?P<self>/?)\s*{VOICE_PROTOCOL_GT}",
+    re.I,
+)
+_STREAM_STYLE_SING_RE = re.compile(r"""(?:^|\s)style\s*=\s*(?:"sing"|'sing'|sing\b)""", re.I)
+_STREAM_HAN_RE = re.compile(r"[\u4e00-\u9fff]")
+_STREAM_KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff]")
+_STREAM_CUE_OPEN_CHARS = frozenset(("[", "［", "<", "＜"))
+_STREAM_CUE_MAX_HOLD = 80
+_STREAM_HTML_LT_RE = re.compile(r"(?:&lt;|&#0*60;|&#x0*3c;)", re.I)
+_STREAM_HTML_GT_RE = re.compile(r"(?:&gt;|&#0*62;|&#x0*3e;)", re.I)
+_STREAM_HTML_LT_PARTIAL_RE = re.compile(
+    r"&(?:l|lt|#0*6?|#0*60|#x0*3?|#x0*3c)?\Z",
+    re.I,
+)
+_FENCE_LEADING_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*")
+_FENCE_PREFIX_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*(?:`*|~*)\Z")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})([^\r\n]*)\Z")
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})[ \t]*\Z")
+_FENCE_LINE_MAX_HOLD = 128
+
+
+class _StreamingCueStripper:
+    """Chunk-boundary-safe stripper for inline voice/body direction cues."""
+
+    def __init__(self, cleaner, *, trim_leading_space_after_strip: bool = False):
+        self._cleaner = cleaner
+        self._pending = ""
+        self._trim_leading_space = bool(trim_leading_space_after_strip)
+        self._emitted_non_ws = False
+
+    def feed(self, text: str) -> str:
+        if not text:
+            return ""
+        buf = self._pending + text
+        self._pending = ""
+        out = []
+        idx = 0
+        n = len(buf)
+        while idx < n:
+            ch = buf[idx]
+            if ch == "&":
+                open_match = _STREAM_HTML_LT_RE.match(buf, idx)
+                if open_match is None:
+                    if n - idx <= 10 and _STREAM_HTML_LT_PARTIAL_RE.fullmatch(buf[idx:]) is not None:
+                        self._pending = buf[idx:]
+                        break
+                    self._append_plain(out, "&")
+                    idx += 1
+                    continue
+                nl = buf.find("\n", open_match.end())
+                search_end = nl if nl >= 0 else n
+                close_match = _STREAM_HTML_GT_RE.search(buf, open_match.end(), search_end)
+                if close_match is not None:
+                    seg = buf[idx:close_match.end()]
+                    self._append_cleaned(out, seg)
+                    idx = close_match.end()
+                    continue
+                if nl < 0 and n - idx <= _STREAM_CUE_MAX_HOLD:
+                    self._pending = buf[idx:]
+                    break
+                self._append_cleaned(out, buf[idx:open_match.end()])
+                idx = open_match.end()
+                continue
+            if ch in _STREAM_CUE_OPEN_CHARS:
+                close_char = "]" if ch == "[" else "］" if ch == "［" else ">" if ch == "<" else "＞"
+                close_pos = buf.find(close_char, idx + 1)
+                nl = buf.find("\n", idx + 1)
+                if close_pos >= 0 and (nl < 0 or close_pos < nl):
+                    if ch == "[":
+                        # Preserve negative lookahead `(?!\]|\s*\()` so streaming never tears
+                        # Markdown links like `[pause](https://...)` or double brackets `[[sigh]]`.
+                        if close_pos + 1 < n and buf[close_pos + 1] == "]":
+                            seg = buf[idx:close_pos + 2]
+                            self._append_cleaned(out, seg)
+                            idx = close_pos + 2
+                            continue
+                        look = close_pos + 1
+                        while look < n and buf[look] in " \t":
+                            look += 1
+                        if look == n and n - idx <= _STREAM_CUE_MAX_HOLD:
+                            self._pending = buf[idx:]
+                            break
+                        if look < n and buf[look] == "(":
+                            seg = buf[idx:look + 1]
+                            self._append_cleaned(out, seg)
+                            idx = look + 1
+                            continue
+                    seg = buf[idx:close_pos + 1]
+                    self._append_cleaned(out, seg)
+                    idx = close_pos + 1
+                    continue
+                if nl < 0 and n - idx <= _STREAM_CUE_MAX_HOLD:
+                    self._pending = buf[idx:]
+                    break
+                # Unclosed delimiter past newline or max hold: emit opener as text.
+                self._append_cleaned(out, ch)
+                idx += 1
+                continue
+            next_idx = idx + 1
+            while next_idx < n and buf[next_idx] not in _STREAM_CUE_OPEN_CHARS and buf[next_idx] != "&":
+                next_idx += 1
+            self._append_plain(out, buf[idx:next_idx])
+            idx = next_idx
+        return "".join(out)
+
+    def _append_cleaned(self, out: list[str], segment: str) -> None:
+        cleaned = self._cleaner(segment)
+        if cleaned:
+            self._append_plain(out, cleaned)
+        elif not self._emitted_non_ws:
+            self._trim_leading_space = True
+
+    def _append_plain(self, out: list[str], text: str) -> None:
+        if not text:
+            return
+        if self._trim_leading_space and not self._emitted_non_ws:
+            stripped = text.lstrip(" \t")
+            if stripped:
+                self._trim_leading_space = False
+                self._emitted_non_ws = True
+                out.append(stripped)
+            return
+        if text.strip():
+            self._emitted_non_ws = True
+        out.append(text)
+
+    def flush(self) -> str:
+        if not self._pending:
+            return ""
+        pending = self._pending
+        self._pending = ""
+        out: list[str] = []
+        self._append_cleaned(out, pending)
+        return "".join(out)
+
+
+class _StreamingVoiceProtocolFilter:
+    """Zero-leak streaming filter supporting translation and direction cues without buffering."""
+
+    def __init__(self, voice_policy: VoiceReplyPolicy, *, singsing: bool = False, on_block=None):
+        self._policy = voice_policy
+        self._singsing = bool(singsing)
+        self._translate = bool(
+            voice_policy.uses_model_tags
+            and voice_policy.language != "zh"
+            and voice_policy.foreign_text_mode == "translation"
+        )
+        breeze = voice_policy.direction_mode == "breeze"
+        self._body_cleaner = (
+            (lambda txt: strip_performance_controls(txt, singsing=self._singsing, cues=BREEZE_BODY_CUES))
+            if breeze
+            else (lambda txt: strip_performance_controls(txt, singsing=self._singsing))
+        )
+        self._inner = InternalExpressionProtocolFilter(
+            on_block=on_block,
+            preserve_voice_tags=bool(voice_policy.uses_model_tags),
+        )
+        self._body_stripper = _StreamingCueStripper(self._body_cleaner)
+        self._visible_chunks: list[str] = []
+        self._visible_len = 0
+        self._voice_open: dict | None = None
+        self._voice_spans: list[tuple[int, str, str, bool]] = []
+        self._voice_singing = False
+        self._pending_fallback: dict | None = None
+        self._code_fence: tuple[str, int] | None = None
+        self._at_line_start = True
+        self._fence_line_buf = ""
+
+    @property
+    def _in_code_fence(self) -> bool:
+        return self._code_fence is not None
+
+    @property
+    def visible_text(self) -> str:
+        return "".join(self._visible_chunks)
+
+    @property
+    def voice_singing(self) -> bool:
+        return bool(self._voice_singing or (self._voice_open and self._voice_open.get("singing")))
+
+    def voice_spans(self):
+        spans = list(self._voice_spans)
+        if self._voice_open is not None:
+            spoken = "".join(self._voice_open["chunks"])
+            if spoken.strip():
+                spans.append((
+                    self._voice_open["start"],
+                    spoken,
+                    self._voice_open["lang"],
+                    self._voice_open["singing"],
+                ))
+        return tuple(spans)
+
+    def _emit_visible(self, out: list[str], text: str) -> None:
+        if not text:
+            return
+        out.append(text)
+        self._visible_chunks.append(text)
+        self._visible_len += len(text)
+
+    def _emit_body_prose(self, out: list[str], text: str) -> None:
+        if not text:
+            return
+        cleaned = self._body_stripper.feed(text)
+        if cleaned:
+            self._emit_visible(out, cleaned)
+
+    def _flush_body_stripper(self, out: list[str]) -> None:
+        tail = self._body_stripper.flush()
+        if tail:
+            self._emit_visible(out, tail)
+
+    def _is_opening_fence_line(self, body: str) -> tuple[str, int] | None:
+        match = _FENCE_OPEN_RE.fullmatch(body)
+        if match is None:
+            return None
+        marker, info = match.group(1), match.group(2)
+        if marker[0] == "`" and "`" in info:
+            return None
+        return marker[0], len(marker)
+
+    def _is_closing_fence_line(self, body: str) -> bool:
+        if self._code_fence is None:
+            return False
+        match = _FENCE_CLOSE_RE.fullmatch(body)
+        if match is None:
+            return False
+        marker = match.group(1)
+        return marker[0] == self._code_fence[0] and len(marker) >= self._code_fence[1]
+
+    def _can_continue_fence_line(self, candidate: str) -> bool:
+        if len(candidate) > _FENCE_LINE_MAX_HOLD:
+            return False
+        if self._code_fence is None:
+            if _FENCE_PREFIX_RE.fullmatch(candidate) is not None:
+                return True
+            return self._is_opening_fence_line(candidate) is not None
+        fence_char, fence_len = self._code_fence
+        lead = _FENCE_LEADING_RE.match(candidate)
+        rest = candidate[lead.end():] if lead is not None else candidate
+        if not rest:
+            return True
+        count = 0
+        while count < len(rest) and rest[count] == fence_char:
+            count += 1
+        if count == 0:
+            return False
+        after = rest[count:]
+        if count < fence_len:
+            return after == ""
+        return after.strip(" \t") == ""
+
+    def _flush_fence_buf(self, out: list[str], *, eof: bool) -> None:
+        if not self._fence_line_buf:
+            return
+        pending = self._fence_line_buf
+        self._fence_line_buf = ""
+        if self._code_fence is not None:
+            if self._is_closing_fence_line(pending):
+                self._emit_visible(out, pending)
+                self._code_fence = None
+            else:
+                self._emit_visible(out, pending)
+            if not eof:
+                self._at_line_start = False
+            return
+        self._emit_body_prose(out, pending)
+        if not eof:
+            self._at_line_start = False
+
+    def _emit_body(self, out: list[str], text: str) -> None:
+        if not text:
+            return
+        for part in text.splitlines(keepends=True):
+            has_newline = part.endswith(("\n", "\r"))
+            if not self._at_line_start:
+                if self._code_fence is not None:
+                    self._emit_visible(out, part)
+                else:
+                    self._emit_body_prose(out, part)
+                if has_newline:
+                    self._at_line_start = True
+                continue
+
+            candidate = self._fence_line_buf + part
+            self._fence_line_buf = ""
+            if has_newline:
+                body = candidate.rstrip("\r\n")
+                if self._code_fence is None:
+                    opened = self._is_opening_fence_line(body)
+                    if opened is not None:
+                        # Flush any pending prose/cue buffer BEFORE entering the code fence
+                        # so pre-fence text can never be delayed into or past the fence.
+                        self._flush_body_stripper(out)
+                        self._code_fence = opened
+                        self._emit_visible(out, candidate)
+                    else:
+                        self._emit_body_prose(out, candidate)
+                else:
+                    self._emit_visible(out, candidate)
+                    if self._is_closing_fence_line(body):
+                        self._code_fence = None
+                self._at_line_start = True
+                continue
+
+            if self._can_continue_fence_line(candidate):
+                self._fence_line_buf = candidate
+                continue
+
+            self._at_line_start = False
+            if self._code_fence is not None:
+                self._emit_visible(out, candidate)
+            else:
+                self._emit_body_prose(out, candidate)
+
+    def _flush_body(self, out: list[str]) -> None:
+        self._flush_fence_buf(out, eof=True)
+        self._flush_body_stripper(out)
+
+    def _resolve_pending_fallback(self, out: list[str], *, force: bool = False) -> None:
+        pending = self._pending_fallback
+        if pending is None:
+            return
+        post = pending["post"]
+        marker_pos = post.find(LLM_SEGMENT_MARKER)
+        if marker_pos >= 0:
+            prefix = post[:marker_pos]
+            has_trans = bool(_STREAM_HAN_RE.search(prefix) and not _STREAM_KANA_RE.search(prefix))
+            self._pending_fallback = None
+            if has_trans:
+                self._anchor_span(pending["span_index"], self._visible_len)
+                self._emit_body(out, post.lstrip(" \t"))
+            else:
+                self._flush_body(out)
+                fallback = visible_speech(pending["raw"]).strip()
+                if fallback:
+                    self._anchor_span(pending["span_index"], self._visible_len)
+                    self._emit_visible(out, fallback)
+                self._emit_body(out, post)
+            return
+        stripped = post.strip()
+        if stripped:
+            has_han = bool(_STREAM_HAN_RE.search(stripped))
+            has_kana = bool(_STREAM_KANA_RE.search(stripped))
+            if has_han and not has_kana:
+                self._pending_fallback = None
+                self._flush_body(out)
+                trimmed = post.lstrip(" \t")
+                self._anchor_span(pending["span_index"], self._visible_len)
+                self._emit_body(out, trimmed)
+                return
+            if has_kana or len(stripped) >= 16 or force:
+                self._pending_fallback = None
+                self._flush_body(out)
+                fallback = visible_speech(pending["raw"]).strip()
+                if fallback:
+                    self._anchor_span(pending["span_index"], self._visible_len)
+                    self._emit_visible(out, fallback)
+                self._emit_body(out, post)
+                return
+        elif force:
+            self._pending_fallback = None
+            self._flush_body(out)
+            fallback = visible_speech(pending["raw"]).strip()
+            if fallback:
+                self._anchor_span(pending["span_index"], self._visible_len)
+                self._emit_visible(out, fallback)
+            if post:
+                self._emit_body(out, post)
+
+    def _anchor_span(self, span_index: int, offset: int) -> None:
+        if 0 <= span_index < len(self._voice_spans):
+            _old_off, spoken, lang, singing = self._voice_spans[span_index]
+            self._voice_spans[span_index] = (offset, spoken, lang, singing)
+
+    def _close_active_voice(self, out: list[str], *, at_eof: bool = False) -> None:
+        active = self._voice_open
+        if active is None:
+            return
+        self._voice_open = None
+        spoken = "".join(active["chunks"])
+        lang = active["lang"]
+        singing = active["singing"]
+        if not self._translate:
+            stripper = active.get("stripper")
+            if stripper is not None:
+                rem = stripper.flush()
+                if rem:
+                    self._emit_visible(out, rem)
+        if spoken.strip():
+            span_index = len(self._voice_spans)
+            self._voice_spans.append((active["start"], spoken, lang, singing))
+            if singing:
+                self._voice_singing = True
+            if self._translate:
+                spoken_vis = visible_speech(spoken).strip()
+                spoken_lang = lang or detected_speech_language(spoken_vis)
+                if spoken_lang == "zh" or at_eof:
+                    if spoken_vis:
+                        self._anchor_span(span_index, self._visible_len)
+                        self._emit_visible(out, spoken_vis)
+                else:
+                    self._pending_fallback = {
+                        "span_index": span_index,
+                        "raw": spoken,
+                        "post": "",
+                    }
+
+    def _consume_inner_output(self, chunk: str, out: list[str]) -> None:
+        if not chunk:
+            return
+        pos = 0
+        for match in _STREAM_VOICE_TAG_RE.finditer(chunk):
+            before = chunk[pos:match.start()]
+            if before:
+                self._consume_text_segment(before, out)
+            raw_tag = match.group(0)
+            if self._in_code_fence:
+                self._flush_fence_buf(out, eof=False)
+                self._emit_visible(out, raw_tag)
+                pos = match.end()
+                continue
+            is_close = bool(match.group("close"))
+            is_self = bool(match.group("self"))
+            attrs = match.group("attrs") or ""
+            if is_close:
+                self._close_active_voice(out)
+            elif not is_self:
+                self._resolve_pending_fallback(out, force=True)
+                self._close_active_voice(out)
+                self._flush_body(out)
+                self._voice_open = {
+                    "start": self._visible_len,
+                    "lang": extract_voice_language(attrs),
+                    "singing": bool(_STREAM_STYLE_SING_RE.search(attrs)),
+                    "chunks": [],
+                    "stripper": (
+                        None
+                        if self._translate
+                        else _StreamingCueStripper(visible_speech, trim_leading_space_after_strip=False)
+                    ),
+                }
+            pos = match.end()
+        tail = chunk[pos:]
+        if tail:
+            self._consume_text_segment(tail, out)
+
+    def _consume_text_segment(self, text: str, out: list[str]) -> None:
+        if self._voice_open is not None:
+            self._voice_open["chunks"].append(text)
+            if not self._translate:
+                stripper = self._voice_open["stripper"]
+                cleaned = stripper.feed(text) if stripper is not None else text
+                if cleaned:
+                    self._emit_visible(out, cleaned)
+            return
+        if self._pending_fallback is not None:
+            self._pending_fallback["post"] += text
+            self._resolve_pending_fallback(out, force=False)
+            return
+        self._emit_body(out, text)
+
+    def feed(self, text: str) -> str:
+        if type(text) is not str or not text:
+            return ""
+        inner_out = self._inner.feed(text)
+        if not inner_out:
+            return ""
+        out: list[str] = []
+        self._consume_inner_output(inner_out, out)
+        return "".join(out)
+
+    def flush_segment(self) -> str:
+        """Flush pending plain text before an inline non-Plain component without ending the stream."""
+        out: list[str] = []
+        inner_tail = self._inner.flush_segment()
+        if inner_tail:
+            self._consume_inner_output(inner_tail, out)
+        if self._voice_open is not None:
+            stripper = self._voice_open.get("stripper")
+            if stripper is not None:
+                rem = stripper.flush()
+                if rem:
+                    self._emit_visible(out, rem)
+        self._resolve_pending_fallback(out, force=True)
+        self._flush_fence_buf(out, eof=False)
+        self._flush_body_stripper(out)
+        return "".join(out)
+
+    def finish(self) -> str:
+        out: list[str] = []
+        inner_tail = self._inner.finish()
+        if inner_tail:
+            self._consume_inner_output(inner_tail, out)
+        self._close_active_voice(out, at_eof=True)
+        self._resolve_pending_fallback(out, force=True)
+        self._flush_body(out)
+        return "".join(out)
 
 
 def _strip_stray_voice_markup_chain(message):
@@ -806,6 +1320,8 @@ async def send_managed_core_stream(event, generator):
         policy = state["policy"]
         voice_policy = prepared.get("voice_reply_policy")
         has_active_voice = isinstance(voice_policy, VoiceReplyPolicy)
+        async_whole_voice = bool(has_active_voice and voice_policy.segment_mode == "whole")
+        singsing = bool(prepared.get("voice_singsing_enabled"))
         text_stream = TextSegmentStream(policy)
         text_sequence = 0
         sent_any_text = False
@@ -813,11 +1329,20 @@ async def send_managed_core_stream(event, generator):
         def _on_control_block(canonical, _attrs, _body, raw):
             if canonical == "pc_reaction_expression":
                 capture_core_reaction_intent(event, raw)
+            elif canonical == "pc_instr":
+                remember_core_voice_instructions(event, raw)
 
-        protocol = InternalExpressionProtocolFilter(on_block=_on_control_block)
+        if has_active_voice and (voice_policy.uses_model_tags or voice_policy.direction_mode != "off"):
+            protocol = _StreamingVoiceProtocolFilter(
+                voice_policy,
+                singsing=singsing,
+                on_block=_on_control_block,
+            )
+        else:
+            protocol = InternalExpressionProtocolFilter(on_block=_on_control_block)
 
         def _sync_incremental_voice():
-            if not has_active_voice:
+            if not has_active_voice or async_whole_voice:
                 return
             spans = protocol.voice_spans()
             if not spans:
@@ -840,6 +1365,10 @@ async def send_managed_core_stream(event, generator):
                     "used": set(),
                     "singing": protocol.voice_singing,
                 }
+
+        core["_async_post_text_delivery"] = True
+        if async_whole_voice:
+            core["_voice_async_whole_deferred"] = True
 
         async def publish(parts, *, final=False):
             nonlocal text_sequence, sent_any_text
@@ -869,47 +1398,81 @@ async def send_managed_core_stream(event, generator):
                         text_sequence += 1
                         sent_any_text = True
 
-        async for chunk in generator:
-            if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core):
-                state["stopped"] = True
-                break
-            if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
-                continue
-            components = [Plain(chunk)] if isinstance(chunk, str) else getattr(chunk, "chain", ())
-            for component in components:
-                if isinstance(component, Plain):
-                    visible = protocol.feed(component.text)
-                    if visible:
-                        await publish(text_stream.feed(visible), final=False)
-                else:
-                    trailing = protocol.finish()
-                    if trailing:
-                        await publish(text_stream.feed(trailing), final=False)
-                    await publish(text_stream.finish(), final=False)
-                    text_stream = TextSegmentStream(policy)
-                    with managed_core_delivery(event):
-                        await _send_part(event, state, MessageChain(chain=[component]))
-        if not (state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core)):
-            trailing = protocol.finish()
-            if trailing:
-                await publish(text_stream.feed(trailing), final=False)
-            final_parts = text_stream.finish()
-            if final_parts:
-                await publish(final_parts, final=True)
-            # If the last text bubble already flushed before a trailing reaction tag
-            # arrived (or fallback reply-context lookup applies), deliver the sticker now.
-            if sent_any_text:
-                reaction = core.get("_reaction_reply")
-                if (isinstance(reaction, dict) and reaction.get("enabled")
-                        and not reaction.get("attempted")):
-                    if not reaction.get("intent") and reaction.get("reason") != "model_declined":
-                        capture_core_reaction_intent(event, protocol.visible_text)
-                    if reaction.get("intent"):
-                        reaction["deferred_after_text"] = True
+        try:
+            async for chunk in generator:
+                if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core):
+                    state["stopped"] = True
+                    break
+                if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
+                    continue
+                components = [Plain(chunk)] if isinstance(chunk, str) else getattr(chunk, "chain", ())
+                for component in components:
+                    if isinstance(component, Plain):
+                        visible = protocol.feed(component.text)
+                        if visible:
+                            await publish(text_stream.feed(visible), final=False)
+                    else:
+                        trailing = protocol.flush_segment()
+                        if trailing:
+                            await publish(text_stream.feed(trailing), final=False)
+                        await publish(text_stream.finish(), final=False)
+                        text_stream = TextSegmentStream(policy)
+                        with managed_core_delivery(event):
+                            await _send_part(event, state, MessageChain(chain=[component]))
+            if not (state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core)):
+                trailing = protocol.finish()
+                if trailing:
+                    await publish(text_stream.feed(trailing), final=False)
+                final_parts = text_stream.finish()
+                if final_parts:
+                    await publish(final_parts, final=True)
+
+                voice_spec = None
+                if async_whole_voice and (sent_any_text or protocol.voice_spans()):
+                    runtime = core.get("_voice_async_runtime")
+                    renderer = runtime.get("renderer") if isinstance(runtime, dict) else None
+                    delivery = runtime.get("delivery") if isinstance(runtime, dict) else None
+                    if callable(renderer):
+                        spans = tuple(
+                            (offset, AuthoredSpeech(spoken, lang=lang) if lang else spoken)
+                            for offset, spoken, lang, _singing in protocol.voice_spans()
+                        )
+                        voice_spec = {
+                            "visible_text": protocol.visible_text,
+                            "spans": spans,
+                            "singing": bool(singsing and protocol.voice_singing),
+                            "renderer": renderer,
+                            "delivery": delivery,
+                        }
+
+                deliver_reaction = False
+                if sent_any_text:
+                    reaction = core.get("_reaction_reply")
+                    if (isinstance(reaction, dict) and reaction.get("enabled")
+                            and not reaction.get("attempted")):
+                        if not reaction.get("intent") and reaction.get("reason") != "model_declined":
+                            capture_core_reaction_intent(event, protocol.visible_text)
+                        if reaction.get("intent"):
+                            reaction["deferred_after_text"] = True
+                            deliver_reaction = True
+
+                if voice_spec is not None or deliver_reaction:
+                    dispatch = core.get("_dispatch_post_text_delivery")
+                    if callable(dispatch):
+                        post_task = dispatch(
+                            voice_spec=voice_spec,
+                            deliver_reaction=deliver_reaction,
+                        )
+                        if prepared.get("post_delivery_sync") and post_task is not None:
+                            await post_task
+                    elif deliver_reaction:
                         deliver_deferred = core.get("_deliver_deferred_reaction")
                         if callable(deliver_deferred):
                             with managed_core_delivery(event):
                                 await deliver_deferred()
+        finally:
+            core.pop("_async_post_text_delivery", None)
+            core.pop("_voice_async_whole_deferred", None)
         return None
     finally:
         if isinstance(core, dict):
