@@ -106,7 +106,7 @@ window.CompanionAppearancePage = (() => {
   function blank() {
     return { ready: false, theme: "courtyard", density: "standard", radius: "standard",
              typeScale: "m", motion: "full", followLight: false, largeText: false,
-             systemReduced: false, memoryCompanionHintDismissed: false, notice: "" };
+             simplePrivate: false, systemReduced: false, memoryCompanionHintDismissed: false, notice: "" };
   }
 
   /* 读当前外观。product 还没就绪时（宿主注入比页面脚本晚）用默认值，
@@ -120,6 +120,7 @@ window.CompanionAppearancePage = (() => {
       radius: current.radius || next.radius, typeScale: current.typeScale || next.typeScale,
       motion: current.motion || next.motion });
     if (api && typeof api.followLight === "function") next.followLight = !!api.followLight();
+    if (api && typeof api.viewMode === "function") next.simplePrivate = api.viewMode() === "simple_private";
     next.largeText = !!window.CompanionDisplayPreferences?.largeText?.();
     next.systemReduced = !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     const hintState = window.CompanionMemoryCompanionHint?.current?.();
@@ -196,6 +197,11 @@ window.CompanionAppearancePage = (() => {
       <header class="ap-panel-head"><div class="ap-panel-title"><h2>可读性</h2>
         <p>辅助说明文字；系统状态只读取，不在这里修改。</p></div></header>
       <div class="ap-assist-grid">
+      <label class="ap-switch-row">
+        <span><b>精简私聊视图</b><small>只玩一对一私聊时，一键折叠群聊与高阶功能入口，界面更清爽；已保存的配置不会丢失，随时可切回完整视图。</small></span>
+        <span class="ap-switch${state.simplePrivate ? " on" : ""}" role="switch" tabindex="0"
+          aria-checked="${state.simplePrivate}" data-ap-simple-private aria-label="精简私聊视图"></span>
+      </label>
       <label class="ap-switch-row">
         <span><b>放大辅助文字</b><small>放大说明与详情文字。</small></span>
         <span class="ap-switch${state.largeText ? " on" : ""}" role="switch" tabindex="0"
@@ -421,6 +427,15 @@ window.CompanionAppearancePage = (() => {
       setSwitch(follow, state.followLight);
       return;
     }
+    const simpleSwitch = target.closest("[data-ap-simple-private]");
+    if (simpleSwitch) {
+      const api = product();
+      const next = !state.simplePrivate;
+      state.simplePrivate = next;
+      setSwitch(simpleSwitch, next);
+      api?.setViewMode?.(next ? "simple_private" : "full");
+      return;
+    }
     if (target.closest("[data-ap-large]")) {
       /* 外壳持有该偏好，页面只同步它的值与开关状态。 */
       toggleLargeText();
@@ -463,7 +478,7 @@ window.CompanionAppearancePage = (() => {
 
   function onKeydown(event) {
     if (event.key !== " " && event.key !== "Enter") return;
-    const switcher = event.target.closest?.("[data-ap-follow],[data-ap-large],[data-ap-hint]");
+    const switcher = event.target.closest?.("[data-ap-follow],[data-ap-large],[data-ap-simple-private],[data-ap-hint]");
     if (!switcher) return;
     event.preventDefault();
     switcher.click();
@@ -487,6 +502,15 @@ window.CompanionAppearancePage = (() => {
     }).catch(() => {});
   }
 
+  function onViewModeChanged() {
+    if (!root || !state) return;
+    const next = product()?.viewMode?.() === "simple_private";
+    if (state.simplePrivate === next) return;
+    state.simplePrivate = next;
+    const node = root.querySelector?.("[data-ap-simple-private]");
+    if (node) setSwitch(node, next);
+  }
+
   function mount(node) {
     if (!node) return;
     unmount();
@@ -496,6 +520,7 @@ window.CompanionAppearancePage = (() => {
     render();
     root.addEventListener("click", onClick);
     root.addEventListener("keydown", onKeydown);
+    window.addEventListener?.("companion:view-mode-changed", onViewModeChanged);
     syncHintPreference(ticket);
     if (typeof window.CompanionBrandIcon?.subscribe === "function") {
       let initial = true;
@@ -517,6 +542,7 @@ window.CompanionAppearancePage = (() => {
 
   function unmount() {
     if (unsubBrandIcon) { try { unsubBrandIcon(); } catch (_) {} unsubBrandIcon = null; }
+    window.removeEventListener?.("companion:view-mode-changed", onViewModeChanged);
     if (root) { root.removeEventListener("click", onClick); root.removeEventListener("keydown", onKeydown); }
     root = null; state = null;
     ++version;

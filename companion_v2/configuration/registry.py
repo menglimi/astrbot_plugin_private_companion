@@ -59,6 +59,7 @@ class FieldDefinition:
         object.__setattr__(self, "default", self.validate(self.default))
 
     def validate(self, value: object) -> Scalar:
+        short_name = self.field_id.removeprefix(self.group_id + ".")
         valid = {
             ValueKind.BOOLEAN: type(value) is bool,
             ValueKind.INTEGER: type(value) is int,
@@ -67,29 +68,71 @@ class FieldDefinition:
             ValueKind.WEIGHT: type(value) in (int, float),
         }[self.kind]
         if not valid:
-            raise ConfigurationError("invalid_configuration_value", f"{self.field_id}: incorrect type")
+            expected_label = {
+                ValueKind.BOOLEAN: "开或关",
+                ValueKind.INTEGER: "整数",
+                ValueKind.TEXT: "文字内容",
+                ValueKind.PROBABILITY: "0 到 1 之间的小数",
+                ValueKind.WEIGHT: "大于 0 的数字",
+            }[self.kind]
+            msg = f"格式不正确，需要填写{expected_label}"
+            raise ConfigurationError(
+                "invalid_configuration_value",
+                f"{self.field_id}: incorrect type",
+                details={"field_errors": {short_name: msg}},
+            )
         if (self.kind is ValueKind.TEXT and self.maximum_chars is not None
                 and len(value) > self.maximum_chars):
-            raise ConfigurationError("invalid_configuration_value", f"{self.field_id}: text exceeds maximum length")
+            msg = f"超过 {self.maximum_chars} 字上限（当前 {len(value)} 字），请精简后再保存"
+            raise ConfigurationError(
+                "invalid_configuration_value",
+                f"{self.field_id}: text exceeds maximum length",
+                details={"field_errors": {short_name: msg}},
+            )
         if type(value) in (int, float):
             try:
                 finite = math.isfinite(value)
             except OverflowError:
                 finite = False
             if not finite:
-                raise ConfigurationError("invalid_configuration_value", f"{self.field_id}: nonfinite number")
+                msg = "需要填写有效数字"
+                raise ConfigurationError(
+                    "invalid_configuration_value",
+                    f"{self.field_id}: nonfinite number",
+                    details={"field_errors": {short_name: msg}},
+                )
             if self.kind is ValueKind.PROBABILITY and not 0 <= value <= 1:
-                raise ConfigurationError("invalid_probability", f"{self.field_id}: expected fraction 0..1")
+                msg = "数值需要在 0 到 1 之间"
+                raise ConfigurationError(
+                    "invalid_probability",
+                    f"{self.field_id}: expected fraction 0..1",
+                    details={"field_errors": {short_name: msg}},
+                )
             if self.kind is ValueKind.WEIGHT and value <= 0:
-                raise ConfigurationError("invalid_weight", f"{self.field_id}: expected positive weight")
+                msg = "权重需要大于 0"
+                raise ConfigurationError(
+                    "invalid_weight",
+                    f"{self.field_id}: expected positive weight",
+                    details={"field_errors": {short_name: msg}},
+                )
             if ((self.minimum is not None and value < self.minimum)
                     or (self.maximum is not None and value > self.maximum)):
-                raise ConfigurationError("invalid_configuration_value", f"{self.field_id}: outside range")
+                msg = f"数值超出允许范围（{self.minimum} ~ {self.maximum}）"
+                raise ConfigurationError(
+                    "invalid_configuration_value",
+                    f"{self.field_id}: outside range",
+                    details={"field_errors": {short_name: msg}},
+                )
             if self.kind in (ValueKind.PROBABILITY, ValueKind.WEIGHT):
                 number = Decimal(str(value))
                 if (self.decimal_places is not None and number.as_tuple().exponent < -self.decimal_places
                         and number != number.quantize(Decimal(1).scaleb(-self.decimal_places))):
-                    raise ConfigurationError("invalid_precision", f"{self.field_id}: excessive precision")
+                    msg = f"小数位数过多，最多保留 {self.decimal_places} 位"
+                    raise ConfigurationError(
+                        "invalid_precision",
+                        f"{self.field_id}: excessive precision",
+                        details={"field_errors": {short_name: msg}},
+                    )
                 return float(value) if value != 0 else 0.0
         return value
 

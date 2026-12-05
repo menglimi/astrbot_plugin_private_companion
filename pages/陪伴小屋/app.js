@@ -251,26 +251,37 @@ function navigationButton([next,tab,icon,label]){
 /* 「全部功能」浮层的内容：直接复用左栏分组（window.CompanionShell.railGroups），
    再加一组左栏放不下的二级页（用户、群聊）。以前这里读的是 navGroups，
    那是另一套分组和另一套名字。 */
+function isSimplePrivateView(){
+  return product.viewMode?.()==='simple_private';
+}
 function navigationGroups(){
+  const simplePrivate=isSimplePrivateView();
   const groups=[];
-  const rail=window.CompanionShell?.railGroups?.()||[];
+  const rail=window.CompanionShell?.railGroups?.({simplePrivate})||[];
   for(const [title,items] of rail){
     groups.push([title,items.map(item=>item.view
       ?['life',item.id,item.icon,item.label]
       :['manage',item.id,item.icon,item.label])]);
   }
-  groups.push(['人物与群聊',[['manage','identity-people','users-round','用户'],['manage','identity-groups','messages-square','群聊']]]);
+  groups.push(['人物与群聊',simplePrivate
+    ?[['manage','identity-people','users-round','用户']]
+    :[['manage','identity-people','users-round','用户'],['manage','identity-groups','messages-square','群聊']]]);
   return groups;
 }
 function navigationMarkup(){
+  const simplePrivate=isSimplePrivateView();
   const groups=navigationGroups();
   const known=new Set(groups.flatMap(([,items])=>items.map(([next,tab])=>`${next}:${tab}`)));
   /* 旧列表里还有几项现在既不在左栏也不在上面这一组（例如「家具与能力」），
      保留它们，避免删掉仍然可用的入口。 */
+  const hiddenSet=simplePrivate?new Set(window.CompanionShell?.SIMPLE_PRIVATE_HIDDEN_SECTIONS||[]):null;
   const extras=navItems.map(([next,tab,icon,label])=>[next,tab,icon,label])
-    .filter(([next,tab])=>!known.has(`${next}:${tab}`));
+    .filter(([next,tab])=>!known.has(`${next}:${tab}`)&&!(hiddenSet&&hiddenSet.has(tab)));
   if(extras.length)groups.push(['其他入口',extras]);
-  return groups.map(([group,items])=>`<section class="navigation-group"><h2>${group}</h2>${items.map(navigationButton).join('')}</section>`).join('')
+  const modeBanner=simplePrivate
+    ?`<div class="view-mode-banner" role="status"><span><strong>精简私聊视图</strong>：已隐藏群聊与高阶分区，已保存配置全部保留。</span><button type="button" class="button small" data-toggle-view-mode>切回完整视图</button></div>`
+    :'';
+  return modeBanner+groups.map(([group,items])=>`<section class="navigation-group"><h2>${group}</h2>${items.map(navigationButton).join('')}</section>`).join('')
     +`<section class="navigation-group"><h2>功能地图</h2>${navigationButton(['manage','all','layout-grid','全部功能地图'])}</section>`;
 }
 function navigationDestination(next,tab='',subtab=''){
@@ -1225,6 +1236,7 @@ function updateRoleContext(){
   else if(markup&&host&&!host.hidden)insertRoleContext(host,markup);
 }
 window.addEventListener('companion:scope-changed',()=>{updateRoleContext();refreshStageForScope();void loadRoomLayout();});
+window.addEventListener('companion:view-mode-changed',()=>{renderShell();});
 function paintPanel(){
   const host=$('#shellPanel');
   if(!host)return;
@@ -1529,9 +1541,26 @@ function renderShell(){
   if(breadcrumb)breadcrumb.innerHTML=`<span>${shell?.section?'插件配置':'小屋'}</span>${I('chevron-right')}<strong>${label}</strong>`;
   document.title='陪伴小屋';
   const nav=$('#shellNav');
+  const simplePrivate=isSimplePrivateView();
+  const viewModeTag=simplePrivate?'simple_private':'full';
+  const viewModeBtn=$('#viewModeButton');
+  if(viewModeBtn){
+    viewModeBtn.setAttribute('aria-pressed',String(simplePrivate));
+    viewModeBtn.classList.toggle('is-active',simplePrivate);
+    const labelSpan=viewModeBtn.querySelector('span');
+    if(labelSpan)labelSpan.textContent=simplePrivate?'完整视图':'精简私聊';
+    viewModeBtn.title=simplePrivate
+      ?'当前为精简私聊视图，点击恢复全部功能分区（配置零丢失）'
+      :'单人私聊一键折叠群聊与高阶分区（不丢失任何已保存配置）';
+  }
   if(nav){
-    /* 导航保留同一批按钮，切页时只更新选中态，键盘焦点与悬停不被重绘抹掉。 */
-    if(!nav.querySelector('[data-shell-section]'))nav.innerHTML=shell?.railHTML()||'';
+    /* 导航保留同一批按钮，切页时只更新选中态，键盘焦点与悬停不被重绘抹掉；
+       切换精简私聊视图 / 完整视图时重绘导航。 */
+    if(!nav.querySelector('[data-shell-section]')||nav.dataset.viewMode!==viewModeTag){
+      nav.innerHTML=shell?.railHTML({simplePrivate})||'';
+      nav.dataset.viewMode=viewModeTag;
+      icons();
+    }
     let activeNavLink=null;
     nav.querySelectorAll('[data-shell-section]').forEach(link=>{
       const active=link.dataset.shellSection===shell?.section;
@@ -2729,16 +2758,34 @@ function pageSections(title,sentence,sections,toc=[]){
  * 那是开发自查语，回答「这块做到哪一步」，用户不关心；而且它和控件
  * 同字号同灰度地压在一起，就是「一坨文字」的主要来源。
  * 需要交代生效时机的，放在末尾一句，不放在开头。 */
+function groupMasterSwitchHint(){
+  const groupCount=(product.targets?.()||[]).filter(item=>item?.scope_kind==='group').length;
+  const simplePrivate=isSimplePrivateView();
+  const statusText=groupCount
+    ?`当前角色已绑定 ${groupCount} 个群聊窗口；若你现在只玩一对一私聊、想暂停伴侣在群里说话，可以直接去「账号与会话」取消勾选对应群窗口。`
+    :'当前未绑定任何群聊窗口，伴侣不会主动进群发言；若你只玩一对一私聊，可以直接开启「精简私聊视图」把群聊和高阶入口收起来，页面会更清爽。';
+  return `<aside class="group-master-hint" role="note" aria-label="群聊总开关提示">
+    <div class="group-master-hint-copy">
+      <strong>群聊总开关在哪里？</strong>
+      <p>${escapeHTML(statusText)}</p>
+    </div>
+    <div class="group-master-hint-actions">
+      <button type="button" class="button small" data-go="manage" data-manage="host">去账号与会话管理群聊</button>
+      <button type="button" class="button small" data-toggle-view-mode>${simplePrivate?'切回完整视图':'切换精简私聊视图'}</button>
+    </div>
+  </aside>`;
+}
 function renderDecisionOriginal(){
   const role=product.role?.();
   if(typeof role?.reply_api!=='string')return pageNeedsTarget('群聊参与');
+  const groupHint=groupMasterSwitchHint();
   const roleSettings=configEditors('groupParticipationConfigWorkspace',['group_participation'],'群聊参与');
   const gateSettings=configEditors('decisionGateWorkspace',['busy_gate','life'],'沉默策略 · 忙碌与休息');
   const target=product.target?.();
   if(target?.scope_kind!=='group'||!role.reply_api.startsWith('/astrbot_plugin_private_companion/')
-    ||!role.reply_api.endsWith('/reply'))return roleSettings+gateSettings;
+    ||!role.reply_api.endsWith('/reply'))return groupHint+roleSettings+gateSettings;
   const endpoint=role.reply_api+'/participation';
-  return `${roleSettings}${gateSettings}<div data-decision-group-only hidden>
+  return `${groupHint}${roleSettings}${gateSettings}<div data-decision-group-only hidden>
     <section id="groupInterjectionConfigWorkspace" class="config-editors" data-config-api="${escapeHTML(endpoint)}"
       aria-label="本群主动插话设置">${consoleLoading('正在读取本群插话设置…')}</section>
   </div>`;
@@ -8011,6 +8058,14 @@ document.addEventListener('click',event=>{
   if(el.dataset.voxelTour!==undefined){if(state.reduceMotion||window.matchMedia('(prefers-reduced-motion: reduce)').matches){toast('已开启减少动态效果，可手动旋转和点选家具');return;}voxelController?.toggleTour();return;}
   if(el.dataset.display){const key=el.dataset.display;if(!['largeText','reduceMotion'].includes(key))return;state[key]=!state[key];el.setAttribute('aria-checked',String(state[key]));updateAppearance();if(key==='reduceMotion')voxelController?.setReducedMotion(state.reduceMotion);persist();if(key==='largeText')window.CompanionProduct?.displayPreferencesChanged?.();return;}
   /* 跟随光照是外观维度，存在 product 侧（与主题同组键），不进 state。 */
+  if(el.dataset.toggleViewMode!==undefined){
+    const next=isSimplePrivateView()?'full':'simple_private';
+    void product.setViewMode?.(next);
+    toast(next==='simple_private'
+      ?'已切到精简私聊视图：折叠了群聊与高阶分区，已保存配置全部保留'
+      :'已切回完整视图，全部功能分区均已展开');
+    return;
+  }
   if(el.dataset.followLight!==undefined){const on=product.setFollowLight(!product.followLight());el.setAttribute('aria-checked',String(on));toast(on?'已开启：小屋进入夜晚时会自动切到深色主题':'已关闭：主题不再自动跟随');return;}
   if(el.dataset.libraryFilter){libraryFilter=el.dataset.libraryFilter;render();return;}
   if(el.dataset.memoryView){memoryView=el.dataset.memoryView;render();return;}

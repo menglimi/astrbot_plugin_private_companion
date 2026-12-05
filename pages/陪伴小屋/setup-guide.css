@@ -2600,3 +2600,27 @@
 @media (prefers-reduced-motion: reduce) {
   .setup-progress-btn { transition: none; }
 }
+.setup-profile-field.is-invalid strong { color: var(--t-risk-ink); }
+.setup-profile-field.is-invalid textarea {
+  border-color: var(--t-risk);
+  background: color-mix(in srgb, var(--t-risk-quiet) 32%, var(--t-surface-raised));
+}
+.setup-profile-field-error {
+  display: block;
+  color: var(--t-risk-ink);
+  font-size: var(--fs-micro);
+  line-height: 1.45;
+}
+.setup-missing-guidance {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid color-mix(in srgb, var(--t-warn) 45%, var(--t-line));
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--t-warn) 9%, var(--t-surface-raised));
+  color: var(--t-text);
+  font-size: var(--fs-tiny);
+  line-height: 1.55;
+}
+.setup-missing-guidance strong { color: var(--t-text-strong); font-size: var(--fs-body); }
+.setup-missing-guidance ul { margin: 0; padding-left: var(--sp-4); display: grid; gap: var(--sp-1); }

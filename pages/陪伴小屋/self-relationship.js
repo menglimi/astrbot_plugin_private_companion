@@ -2,7 +2,7 @@
 (() => {
   const state = {roleKey: "", root: null, people: [], selectedKey: "", person: null, section: null,
     contactSection: null, contactDrafts: {}, contactDirty: new Set(), contactPending: null,
-    loading: false, busy: false, error: "", message: "", failed: false, dirty: new Set(), drafts: {}, pending: null, ticket: 0, confirmation: null};
+    loading: false, busy: false, error: "", message: "", failed: false, dirty: new Set(), drafts: {}, fieldErrors: {}, pending: null, ticket: 0, confirmation: null};
   const esc = value => String(value ?? "").replace(/[&<>\"']/g, char => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;", "'":"&#39;"}[char]));
   const product = () => window.CompanionProduct;
   const routeOf = person => ({platform: person.platform, bot_id: person.bot_id,
@@ -24,6 +24,7 @@
     state.contactDrafts = {...(state.contactSection?.settings || {})};
     state.dirty.clear();
     state.contactDirty.clear();
+    state.fieldErrors = {};
     state.pending = null;
     state.contactPending = null;
     render();
@@ -83,17 +84,21 @@
     const identity = `<header class="self-relationship-identity"><span class="self-relationship-avatar" aria-hidden="true"><i data-lucide="user-round"></i></span><div class="self-relationship-identity-main"><div class="self-relationship-name-row"><h3>${esc(name)}</h3><span class="self-relationship-badge">核心用户</span>${options}</div><div class="self-relationship-meta"><span><b>角色</b>${esc(api.roleLabel(role))}</span><span><b>Bot</b>${esc(account)}</span>${hint(`平台：${platform}；用户账号：${person.native_account_id || "—"}。这里只选择关系资料的编辑对象，不会切换页面的会话。`, "查看用户信息")}</div></div><button type="button" class="self-relationship-refresh" data-self-relationship-action="reload" aria-label="重新读取" title="重新读取"><i data-lucide="refresh-cw"></i></button></header>`;
     const settings = state.section?.settings || {};
     const fields = [
-      ["default_nickname", "对用户的称呼", "line", 100],
-      ["role_relation", "关系定位", "line", 240],
-      ["user_gender", "性别", "line", 80],
-      ["user_birthday", "生日", "line", 100],
-      ["user_occupation", "职业", "line", 160],
-      ["interaction", "相处方式", "area", 900],
-      ["extra", "其他补充", "area", 900],
+      ["default_nickname", "对用户的称呼", "line", 100, "例如：阿明 / 小鱼（角色平时怎么叫你）"],
+      ["role_relation", "关系定位", "line", 240, "例如：好朋友 / 恋人 / 搭档"],
+      ["user_gender", "性别", "line", 80, "选填，例如：女 / 男 / 保密"],
+      ["user_birthday", "生日", "line", 100, "例如：2000-05-08 或 农历五月初八"],
+      ["user_occupation", "职业", "line", 160, "选填，例如：大学生 / 设计师"],
+      ["interaction", "相处方式", "area", 900, "例如：平时像熟人一样轻松互损，累的时候会安静陪着聊聊天"],
+      ["extra", "其他补充", "area", 900, "例如：怕打雷、喜欢猫、晚上十一点后不要发长消息"],
     ];
-    const controls = fields.map(([name, label, kind, limit]) => `<label class="self-relationship-field${kind === "area" || name === "user_occupation" ? " is-wide" : ""}"><span>${label}</span>${kind === "area"
-      ? `<textarea data-self-relationship-field="${name}" rows="${name === "interaction" ? 5 : 4}" maxlength="${limit}"${state.loading || state.busy || !state.section ? " disabled" : ""}>${esc(state.drafts[name] ?? settings[name] ?? "")}</textarea>`
-      : `<input type="text" data-self-relationship-field="${name}" maxlength="${limit}" value="${esc(state.drafts[name] ?? settings[name] ?? "")}"${state.loading || state.busy || !state.section ? " disabled" : ""}>`}</label>`).join("");
+    const controls = fields.map(([name, label, kind, limit, placeholder]) => {
+      const fieldError = state.fieldErrors?.[name] || "";
+      const invalidAttr = fieldError ? ' aria-invalid="true"' : "";
+      return `<label data-self-field-row="${name}" class="self-relationship-field${kind === "area" || name === "user_occupation" ? " is-wide" : ""}${fieldError ? " is-invalid" : ""}"><span>${label}</span>${kind === "area"
+      ? `<textarea data-self-relationship-field="${name}" rows="${name === "interaction" ? 5 : 4}" maxlength="${limit}" placeholder="${esc(placeholder)}"${invalidAttr}${state.loading || state.busy || !state.section ? " disabled" : ""}>${esc(state.drafts[name] ?? settings[name] ?? "")}</textarea>`
+      : `<input type="text" data-self-relationship-field="${name}" maxlength="${limit}" placeholder="${esc(placeholder)}" value="${esc(state.drafts[name] ?? settings[name] ?? "")}"${invalidAttr}${state.loading || state.busy || !state.section ? " disabled" : ""}>`}${fieldError ? `<small class="self-relationship-field-error" role="alert">${esc(fieldError)}</small>` : ""}</label>`;
+    }).join("");
     const contactSettings = state.contactSection?.settings || {};
     const contactFields = [
       ["enabled", "主动联系", "toggle"],
@@ -149,6 +154,7 @@
       state.contactDrafts = {...(state.contactSection?.settings || {})};
       state.dirty.clear();
       state.contactDirty.clear();
+      state.fieldErrors = {};
       state.pending = null;
       state.contactPending = null;
     } catch (error) {
@@ -190,6 +196,7 @@
       state.contactDirty.clear();
       state.drafts = {};
       state.contactDrafts = {};
+      state.fieldErrors = {};
       state.pending = null;
       state.contactPending = null;
       if (selected?.settings_available === true) await readProfile(ticket, selected);
@@ -227,13 +234,29 @@
       state.section = result.sections?.profile || section;
       state.drafts = {...state.section.settings};
       state.dirty.clear();
+      state.fieldErrors = {};
       state.pending = null;
       state.error = "";
-      state.message = "关系资料已保存。";
+      state.message = "关系资料已保存，之后的私聊会自动按这些信息相处。";
       state.failed = false;
     } catch (error) {
       if (ticket === state.ticket) {
-        state.error = errorText(error);
+        const rawFieldErrors = error?.details?.field_errors;
+        if (rawFieldErrors && typeof rawFieldErrors === "object" && !Array.isArray(rawFieldErrors)) {
+          const nextErrors = {};
+          for (const [key, msg] of Object.entries(rawFieldErrors)) {
+            const shortKey = key.includes(".") ? key.split(".").pop() : key;
+            if (msg) nextErrors[shortKey] = String(msg);
+          }
+          state.fieldErrors = nextErrors;
+          const entries = Object.entries(nextErrors);
+          state.error = entries.length
+            ? `有 ${entries.length} 项内容需要调整：${entries.slice(0, 2).map(([, msg]) => msg).join("；")}。其余内容已保留。`
+            : errorText(error);
+        } else {
+          state.fieldErrors = {};
+          state.error = errorText(error);
+        }
         state.failed = true;
       }
     } finally {
@@ -311,6 +334,13 @@
       if (!input) return;
       const name = input.dataset.selfRelationshipField;
       state.drafts[name] = input.value;
+      if (state.fieldErrors?.[name]) {
+        delete state.fieldErrors[name];
+        const row = input.closest?.(".self-relationship-field");
+        row?.classList?.remove("is-invalid");
+        row?.querySelector?.(".self-relationship-field-error")?.remove?.();
+        input.removeAttribute?.("aria-invalid");
+      }
       if (input.value === (state.section?.settings?.[name] ?? "")) state.dirty.delete(name);
       else state.dirty.add(name);
       state.pending = null;
@@ -335,6 +365,7 @@
       state.contactDirty.clear();
       state.drafts = {};
       state.contactDrafts = {};
+      state.fieldErrors = {};
       state.pending = null;
       state.contactPending = null;
       state.error = "";
@@ -387,6 +418,7 @@
       state.contactDirty.clear();
       state.drafts = {};
       state.contactDrafts = {};
+      state.fieldErrors = {};
       state.pending = null;
       state.contactPending = null;
       if (role) void readDirectory();

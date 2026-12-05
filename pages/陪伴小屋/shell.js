@@ -140,27 +140,38 @@ window.CompanionShell = (() => {
     ]],
   ];
 
+  /* 精简私聊视图隐藏的群聊与高阶/外设分区（纯前端折叠，配置零丢失，随时可切回完整视图）。 */
+  const SIMPLE_PRIVATE_HIDDEN_SECTIONS = Object.freeze([
+    "learning", "phone", "mobile", "perception", "understanding", "decision", "action", "output",
+  ]);
+  const SIMPLE_PRIVATE_HIDDEN = new Set(SIMPLE_PRIVATE_HIDDEN_SECTIONS);
+
   /* 导航的唯一一份分组数据。左栏和「全部功能」浮层都读它，
      免得两处各维护一套名字（曾经浮层里叫「学习与成长」「资料与备份」，
      左栏叫「学习与反思」「资料与维护」，同一个页面两个名字）。 */
-  function railGroups() {
-    return RAIL_GROUPS.map(([group, items]) => [group, items.map(([id, icon, label, kind]) => ({
-      id, icon, label, view: kind === "view",
-    }))]);
+  function railGroups(options = {}) {
+    const simplePrivate = Boolean(options?.simplePrivate);
+    return RAIL_GROUPS.map(([group, items]) => {
+      const filtered = simplePrivate
+        ? items.filter(([id]) => !SIMPLE_PRIVATE_HIDDEN.has(id))
+        : items;
+      return [group, filtered.map(([id, icon, label, kind]) => ({
+        id, icon, label, view: kind === "view",
+      }))];
+    }).filter(([, items]) => items.length > 0);
   }
 
-  function railHTML() {
-    return RAIL_GROUPS.map(([group, items]) => `
+  function railHTML(options = {}) {
+    return railGroups(options).map(([group, items]) => `
       <div class="shell-nav-group">
         <span class="shell-nav-title">${group}</span>
-        ${items.map(([id, icon, label, kind]) => {
-          const isView = kind === "view";
-          const active = isView ? state.view === id : state.section === id;
-          const action = isView ? `data-shell-view="${id}"` : `data-shell-section="${id}"`;
+        ${items.map(item => {
+          const active = item.view ? state.view === item.id : state.section === item.id;
+          const action = item.view ? `data-shell-view="${item.id}"` : `data-shell-section="${item.id}"`;
           return `
           <button class="shell-nav-link" ${action}
-                  aria-pressed="${active}" ${active ? 'aria-current="page"' : ""} title="${label}">
-            ${I(icon)}<span>${label}</span>
+                  aria-pressed="${active}" ${active ? 'aria-current="page"' : ""} title="${item.label}">
+            ${I(item.icon)}<span>${item.label}</span>
           </button>`;
         }).join("")}
       </div>`).join("");
@@ -168,7 +179,7 @@ window.CompanionShell = (() => {
 
   return {
     $, $$, I,
-    STAGE_STATIONS, VIEWS,
+    STAGE_STATIONS, VIEWS, SIMPLE_PRIVATE_HIDDEN_SECTIONS,
     onChange, emit, paint, railHTML, railGroups,
     selectFurniture, selectSection, selectView, snapshot,
     get furniture() { return state.furniture; },

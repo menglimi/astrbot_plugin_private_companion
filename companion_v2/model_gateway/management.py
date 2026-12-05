@@ -3,6 +3,7 @@
 from dataclasses import asdict, replace
 from datetime import date, timedelta, timezone
 import json
+from zoneinfo import ZoneInfo
 
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget, EffectiveValue
 from companion_v2.execution.models import TaskError, digest, require
@@ -28,7 +29,7 @@ from .pricing_catalog import PriceCatalogStore
 from .reply_efficiency import reply_efficiency_report
 from .refusal import canonical_refusal_terms
 from .fallbacks import fallback_ids
-from .replacement_rules import checked_rules, output_capabilities, validate_targets
+from .replacement_rules import _time_match, build_rules, checked_rules, output_capabilities, validate_targets
 from .usage import MAIN_CHAIN_KIND, ModelUsageReport, usage_source
 from .maintenance_cache import (
     CORE_USAGE_KEYS,
@@ -645,6 +646,145 @@ class ModelManagement:
                 "proactive": {"calls": proactive["calls"] if proactive else 0,
                               "latest_at": proactive["latest_at"] if proactive else None}}
 
+    @staticmethod
+    def _build_routing_truth(tasks, *, at, configuration_layer):
+        """Read-only cross-layer routing & peak-hour truth evaluated with runtime matching logic."""
+        from companion_v2.conversation.date_context import holiday_projection
+
+        cn_zone = ZoneInfo("Asia/Shanghai")
+        cn_now = at.astimezone(cn_zone)
+        cn_holiday = holiday_projection(cn_now.date(), "CN")
+        layer_labels = {
+            "installation": "全局默认",
+            "role": "角色默认",
+            "window": "当前会话窗口",
+            "default": "内置默认",
+        }
+        layers_with_rules = {}
+        time_rules_total = 0
+        time_rules_enabled = 0
+        time_rules_paused = 0
+        keyword_rules_total = 0
+        keyword_rules_enabled = 0
+        active_time_hits = []
+        enabled_time_tasks = []
+        paused_time_tasks = []
+
+        for task in tasks:
+            kind = task.get("kind", "")
+            fields = task.get("fields") or {}
+            rules_field = fields.get("replacement_rules") or {}
+            raw_text = rules_field.get("value") or "[]"
+            source_layer = str(rules_field.get("source") or "default")
+            scope_val = str((fields.get("replacement_scope") or {}).get("value") or "all")
+            try:
+                raw_items = json.loads(raw_text) if isinstance(raw_text, str) else []
+            except (TypeError, ValueError):
+                raw_items = []
+            if not isinstance(raw_items, list):
+                raw_items = []
+            if raw_items:
+                bucket = layers_with_rules.setdefault(
+                    source_layer,
+                    {
+                        "layer": source_layer,
+                        "label": layer_labels.get(source_layer, source_layer),
+                        "task_count": 0,
+                        "rule_count": 0,
+                        "time_rule_count": 0,
+                    },
+                )
+                bucket["task_count"] += 1
+                bucket["rule_count"] += len(raw_items)
+
+            task_has_enabled_time = False
+            task_has_paused_time = False
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                kws = item.get("keywords")
+                has_keywords = bool(
+                    (isinstance(kws, str) and kws.strip())
+                    or (isinstance(kws, list) and any(isinstance(x, str) and x.strip() for x in kws))
+                )
+                has_window = isinstance(item.get("time_window"), dict)
+                is_enabled = item.get("enabled", True) is not False
+                if has_keywords:
+                    keyword_rules_total += 1
+                    if is_enabled:
+                        keyword_rules_enabled += 1
+                elif has_window:
+                    time_rules_total += 1
+                    if raw_items and source_layer in layers_with_rules:
+                        layers_with_rules[source_layer]["time_rule_count"] += 1
+                    if is_enabled:
+                        time_rules_enabled += 1
+                        task_has_enabled_time = True
+                    else:
+                        time_rules_paused += 1
+                        task_has_paused_time = True
+
+            if task_has_enabled_time:
+                enabled_time_tasks.append(kind)
+            if task_has_paused_time and not task_has_enabled_time:
+                paused_time_tasks.append(kind)
+
+            in_scope = (
+                scope_val == "all"
+                or (scope_val == "conversation" and kind == "conversation.reply")
+                or (scope_val == "plugin" and kind != "conversation.reply")
+            )
+            if not in_scope or not raw_items:
+                continue
+            built = build_rules(raw_items)
+            for rule in built.rules:
+                if rule.keywords or rule.start_minute is None or rule.end_minute is None:
+                    continue
+                if _time_match(rule, at):
+                    window_str = (
+                        f"{rule.start_minute // 60:02d}:{rule.start_minute % 60:02d}"
+                        f"-{rule.end_minute // 60:02d}:{rule.end_minute % 60:02d}"
+                    )
+                    active_time_hits.append({
+                        "kind": kind,
+                        "rule_id": rule.rule_id,
+                        "provider_id": rule.provider_id,
+                        "model": rule.model,
+                        "source_layer": source_layer,
+                        "source_label": layer_labels.get(source_layer, source_layer),
+                        "workdays_only": rule.workdays_only,
+                        "timezone": rule.timezone,
+                        "window": window_str,
+                        "reason": (
+                            f"中国工作日高峰时段命中（{window_str}）"
+                            if rule.workdays_only else f"当前时段规则命中（{window_str}）"
+                        ),
+                    })
+                    break
+
+        return {
+            "evaluated_at": at.isoformat(),
+            "local_date": cn_now.date().isoformat(),
+            "local_time": cn_now.strftime("%H:%M"),
+            "timezone": "Asia/Shanghai",
+            "configuration_layer": configuration_layer,
+            "cn_calendar": {
+                "kind": cn_holiday["kind"],
+                "label": cn_holiday["label"],
+                "source": cn_holiday["source"],
+                "is_workday": cn_holiday["source"] == "chinese_calendar" and cn_holiday["kind"] == "workday",
+            },
+            "layers_with_rules": list(layers_with_rules.values()),
+            "time_rules_total": time_rules_total,
+            "time_rules_enabled": time_rules_enabled,
+            "time_rules_paused": time_rules_paused,
+            "keyword_rules_total": keyword_rules_total,
+            "keyword_rules_enabled": keyword_rules_enabled,
+            "active_time_hits": active_time_hits,
+            "enabled_time_tasks": enabled_time_tasks,
+            "paused_time_tasks": paused_time_tasks,
+        }
+
     @outcome
     def status(self, operator, *, layer="role"):
         if layer not in (ConfigLayer.ROLE.value, ConfigLayer.WINDOW.value):
@@ -653,15 +793,19 @@ class ModelManagement:
         with self.app.runtime.read_snapshot():
             self._authorize(operator)
             live_providers = self.app.router.live_providers()
+            now = self.app.now()
+            tasks = [self._project(operator, profile, selected_layer)
+                     for profile in self.app.router.profiles.values()]
             return {"configuration_layer": selected_layer.value,
-                    "tasks": [self._project(operator, profile, selected_layer)
-                              for profile in self.app.router.profiles.values()],
+                    "tasks": tasks,
                     "providers": [{"id": provider.binding.provider, "capabilities": list(provider.capabilities),
                                    "max_output_tokens": provider.maximum_output_tokens,
                                    "supports_model_override": provider.supports_model_override,
                                    "supports_video_relay": provider.supports_video_relay,
                                    "model": provider.model}
                                    for provider in live_providers.values()],
+                    "routing_truth": self._build_routing_truth(
+                        tasks, at=now, configuration_layer=selected_layer.value),
                     "host_state": self.app.state}
 
     @outcome

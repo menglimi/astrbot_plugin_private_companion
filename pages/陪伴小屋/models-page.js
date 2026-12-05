@@ -1051,6 +1051,196 @@ window.CompanionModelsPage = (() => {
       </div>
     </div>`;
   }
+  function collectPureTimeRules(s) {
+    let total = 0, enabled = 0, paused = 0, keywordTotal = 0;
+    const enabledKinds = [], pausedKinds = [];
+    for (const task of snapshot(s)) {
+      const rules = ruleOf(s, task.kind);
+      let hasEnabled = false, hasPaused = false;
+      for (const rule of rules) {
+        if (!rule || typeof rule !== "object") continue;
+        const hasKw = Boolean(ruleKeywordText(rule));
+        if (hasKw) { keywordTotal++; continue; }
+        if (!rule.time_window || typeof rule.time_window !== "object") continue;
+        total++;
+        if (rule.enabled === false) { paused++; hasPaused = true; }
+        else { enabled++; hasEnabled = true; }
+      }
+      if (hasEnabled) enabledKinds.push(task.kind);
+      if (hasPaused) pausedKinds.push(task.kind);
+    }
+    return { total, enabled, paused, keywordTotal, enabledKinds, pausedKinds };
+  }
+  async function toggleAllTimeRouting(s, enable) {
+    if (s.busy || s.loading || s.denied) return;
+    const affectedKinds = [];
+    const previousDrafts = new Map();
+    for (const task of snapshot(s)) {
+      const draft = s.drafts.get(task.kind);
+      if (!draft || draft.pending || draft.stale) continue;
+      const rules = ruleOf(s, task.kind).map(rule => ({ ...rule }));
+      let changed = false;
+      for (const rule of rules) {
+        if (!rule || typeof rule !== "object" || ruleKeywordText(rule) || !rule.time_window) continue;
+        if ((rule.enabled !== false) !== enable) {
+          rule.enabled = enable;
+          changed = true;
+        }
+      }
+      if (changed) {
+        previousDrafts.set(task.kind, {
+          value: draft.values.replacement_rules,
+          inherited: draft.inherited.replacement_rules,
+          touched: draft.touched,
+        });
+        draft.values.replacement_rules = serializeRules(rules);
+        draft.inherited.replacement_rules = false;
+        draft.touched = true;
+        affectedKinds.push(task.kind);
+      }
+    }
+    if (!affectedKinds.length) {
+      s.bad = false;
+      s.notice = enable ? "当前没有已暂停的时段分流规则。" : "当前没有正在启用的时段分流规则。";
+      render();
+      return;
+    }
+    const ticket = version;
+    await saveTasks(s, affectedKinds);
+    if (ticket !== version || !s.status) return;
+    if (!s.bad) {
+      const stats = collectPureTimeRules(s);
+      if (s.status.routing_truth && typeof s.status.routing_truth === "object") {
+        s.status.routing_truth = {
+          ...s.status.routing_truth,
+          time_rules_total: stats.total,
+          time_rules_enabled: stats.enabled,
+          time_rules_paused: stats.paused,
+          enabled_time_tasks: stats.enabledKinds,
+          paused_time_tasks: stats.pausedKinds,
+          active_time_hits: enable
+            ? (Array.isArray(s.status.routing_truth.active_time_hits) ? s.status.routing_truth.active_time_hits : [])
+            : [],
+        };
+      }
+      s.notice = enable
+        ? `已一键恢复全部 ${affectedKinds.length} 项任务的时段分流规则，将按当前时间自动生效。`
+        : `已一键暂停全部 ${affectedKinds.length} 项任务的时段分流，现在统一按默认模型直连。`;
+      render();
+      if (enable) {
+        try {
+          const fresh = await api("GET", taskPath, {layer: s.layer || "role"}, TASK_CONFIG_TIMEOUT_MS);
+          if (ticket === version && s.status && fresh?.routing_truth && typeof fresh.routing_truth === "object") {
+            s.status.routing_truth = fresh.routing_truth;
+            render();
+          }
+        } catch { /* Keep locally reconciled state if background truth refresh fails. */ }
+      }
+    }
+  }
+  function routingTruthBanner(s, { compact = false } = {}) {
+    if (!s.status) return "";
+    const truth = s.status.routing_truth && typeof s.status.routing_truth === "object" ? s.status.routing_truth : null;
+    const g = globalDefaultsInfo(s);
+    const hostRoute = s.status.host_route && typeof s.status.host_route === "object" ? s.status.host_route : {};
+    const mainInfo = truth?.main_conversation || {};
+    const bgInfo = truth?.background_default || {};
+    const mainProvider = mainInfo.provider_id || hostRoute.provider || "";
+    const mainModel = mainInfo.model || hostRoute.model || "";
+    const bgProvider = bgInfo.effective_provider_id || g.effective_provider_id || mainProvider || "";
+    const bgSource = (bgInfo.provider_id || g.provider_id) ? "陪伴通用模型（全局默认）" : "跟随 AstrBot 当前对话模型";
+    const bgBackups = routeBackups(
+      Array.isArray(bgInfo.fallback_provider_ids) && bgInfo.fallback_provider_ids.length
+        ? bgInfo.fallback_provider_ids.join(",")
+        : g.effective_fallback_provider_id,
+      bgProvider
+    );
+    const timeStats = collectPureTimeRules(s);
+    const rawHits = Array.isArray(truth?.active_time_hits) ? truth.active_time_hits : [];
+    const activeHits = timeStats.enabled > 0
+      ? rawHits.filter(hit => timeStats.enabledKinds.includes(hit.kind))
+      : [];
+    const mainHit = activeHits.find(hit => hit.kind === "conversation.reply");
+    const cnCal = truth?.cn_calendar || null;
+    const clockLine = truth?.local_time
+      ? `北京时间 ${truth.local_time}${cnCal?.label ? ` · ${cnCal.label}` : ""}`
+      : "实时判定";
+    const layerLabel = s.layer === "window" ? "本聊天窗口视图" : "角色默认视图";
+    const stats = followStats(s);
+    const locked = s.busy || s.loading || s.denied;
+    const statusTone = activeHits.length > 0 ? "is-active" : timeStats.paused > 0 && timeStats.enabled === 0 ? "is-paused" : "is-steady";
+    const peakHeadline = activeHits.length > 0
+      ? `正在高峰分流（${activeHits.length} 项任务生效中）`
+      : timeStats.enabled > 0
+        ? `已开时段分流 · 此刻直连默认模型`
+        : timeStats.paused > 0
+          ? `分流已暂停（${timeStats.paused} 条时段规则）`
+          : `未开时段分流 · 始终直连默认模型`;
+    const peakSub = activeHits.length > 0
+      ? `下方列出此刻真正被改道的任务与规则来源层；不想分流可点右上角一键暂停。`
+      : timeStats.enabled > 0
+        ? `共启用 ${timeStats.enabled} 条纯时段规则，当前时间未落入分流窗口，所以仍走默认模型。`
+        : timeStats.paused > 0
+          ? `所有时段分流已安全暂停，不会改走替代模型；需要省钱或避高峰时可一键恢复。`
+          : `例如工作日白天自动换用性价比模型，下班和周末再自动切回主力模型。`;
+    const layerProvenance = Array.isArray(truth?.layers_with_rules) && truth.layers_with_rules.length
+      ? `<div class="model-truth-layers"><span>规则生效层分布：</span>${truth.layers_with_rules.map(item =>
+          `<span class="model-truth-layer-chip">${esc(item.label || configSource(item.layer))} · ${item.task_count} 项任务 / ${item.rule_count} 条规则</span>`).join("")}</div>`
+      : "";
+    const hitRows = activeHits.length
+      ? `<ul class="model-truth-hits" aria-label="此刻命中的时段分流">${activeHits.map(hit => {
+          const info = taskName(hit.kind);
+          const target = hit.model ? `${hit.provider_id} (${hit.model})` : hit.provider_id;
+          return `<li class="model-truth-hit">
+            <button type="button" class="model-lk" data-open-policy="${esc(hit.kind)}">${esc(info.label)}</button>
+            <span class="model-truth-arrow" aria-hidden="true">→</span>
+            <strong class="model-truth-target">${esc(target || "未指定提供方")}</strong>
+            <span class="model-truth-reason">${esc(hit.reason || "当前时段规则命中")}</span>
+            <span class="model-truth-src">${esc(hit.source_label || configSource(hit.source_layer))}</span>
+          </li>`;
+        }).join("")}</ul>`
+      : "";
+    const toggleBtn = timeStats.enabled > 0
+      ? `<button type="button" class="button small" data-truth-pause-all ${locked ? "disabled" : ""}>一键暂停全部分流</button>`
+      : timeStats.paused > 0
+        ? `<button type="button" class="button small primary" data-truth-resume-all ${locked ? "disabled" : ""}>一键恢复全部分流</button>`
+        : "";
+    const peakBtn = (s.sub === "pol" && s.pm === "peak")
+      ? ""
+      : `<button type="button" class="button small" data-truth-open-peak ${locked ? "disabled" : ""}>${timeStats.total ? "调整分流规则" : "配置高峰分流"}</button>`;
+    return `<section class="model-truth ${statusTone}${compact ? " is-compact" : ""}" data-routing-truth aria-label="当前生效路由与高峰分流真相条">
+      <div class="model-truth-head">
+        <div class="model-truth-title">
+          <div class="model-eb">实时路由真相 · ${esc(layerLabel)} · ${esc(clockLine)}</div>
+          <h3>现在是谁在干活？一眼看清跨层生效模型与分流状态</h3>
+        </div>
+        <div class="model-truth-actions">${toggleBtn}${peakBtn}</div>
+      </div>
+      <div class="model-truth-grid">
+        <div class="model-truth-item">
+          <span class="model-truth-k">日常主对话（现在和你聊天）</span>
+          <div class="model-truth-v">${mainHit
+            ? `${providerPill(mainHit.provider_id, "未设置", s.hoverProvider)}<span class="model-tag a">此刻高峰分流中</span>`
+            : `${providerPill(mainProvider, "由 AstrBot 当前会话决定", s.hoverProvider)}`}</div>
+          <p class="model-truth-note">${mainHit
+            ? `已按「${esc(mainHit.source_label || configSource(mainHit.source_layer))}」${esc(mainHit.reason || "时段规则")}临时改道（原会话模型：${esc(mainProvider || "宿主默认")}）。`
+            : `${mainModel ? `模型：${esc(mainModel)} · ` : ""}日常聊天默认走 AstrBot 当前会话配置的模型。`}</p>
+        </div>
+        <div class="model-truth-item">
+          <span class="model-truth-k">后台与主动任务默认（记忆 / 主动问候）</span>
+          <div class="model-truth-v">${providerPill(bgProvider, "跟随 AstrBot 当前模型", s.hoverProvider)}${bgBackups.length ? `<span class="model-truth-sub">备用：${esc(bgBackups.join(" → "))}</span>` : `<span class="model-truth-sub">暂无备用兜底</span>`}</div>
+          <p class="model-truth-note">来源：${esc(bgSource)}${stats.pinned ? ` · 另有 ${stats.pinned} 项任务在下方单独固定了模型` : " · 所有后台任务均已对齐"}。</p>
+        </div>
+        <div class="model-truth-item is-peak">
+          <span class="model-truth-k">此刻高峰 / 时段分流判定</span>
+          <div class="model-truth-v"><span class="model-tag ${activeHits.length ? "a" : timeStats.enabled ? "g" : "n"}">${esc(peakHeadline)}</span></div>
+          <p class="model-truth-note">${esc(peakSub)}</p>
+        </div>
+      </div>
+      ${hitRows}
+      ${layerProvenance}
+    </section>`;
+  }
   function globalDefaultsCard(s) {
     if (!s.status) return "";
     const g = globalDefaultsInfo(s);
@@ -1082,7 +1272,7 @@ window.CompanionModelsPage = (() => {
         <div class="model-grow">
           <div class="model-eb">全局默认 · 陪伴通用模型<span class="st">${statusBadge}</span></div>
           <h3>陪伴通用模型（全局默认）</h3>
-          <p class="model-global-desc">所有保持「跟随上级」且角色/会话层未单独覆写的任务，都会自动走这里配置的主模型与备用模型；保存会同步写入插件全局配置。</p>
+          <p class="model-global-desc">配好这里后，记忆整理、主动问候、日常总结等后台任务都会默认用这套模型，不用逐项挑选（比如日常用主力模型，再填一个便宜稳定的当备用）。若某项任务下方单独固定了模型，则以该任务自己的设置为准。</p>
         </div>
         ${g.editable ? `<div class="model-global-actions">
           <button type="button" class="button small" data-global-default-reset ${locked || !dirtyGlobal ? "disabled" : ""}>重置</button>
@@ -1990,6 +2180,9 @@ window.CompanionModelsPage = (() => {
     }
     const policyMode = event.target.closest("[data-model-pm]");
     if (policyMode) { s.pm = policyMode.dataset.modelPm; render(); return; }
+    if (event.target.closest("[data-truth-pause-all]")) { void toggleAllTimeRouting(s, false); return; }
+    if (event.target.closest("[data-truth-resume-all]")) { void toggleAllTimeRouting(s, true); return; }
+    if (event.target.closest("[data-truth-open-peak]")) { s.sub = "pol"; s.pm = "peak"; s.expanded = null; s.drawer = null; render(); return; }
     if (event.target.closest("[data-stale-scan]")) { void scanStaleModels(s); return; }
     if (event.target.closest("[data-stale-replace]")) { void replaceStaleModel(s); return; }
     const topAction = event.target.closest("[data-model-action]")?.dataset.modelAction;
@@ -4280,7 +4473,7 @@ window.CompanionModelsPage = (() => {
       <p class="model-rule-src">${esc(info.label)} · ${esc(task.kind)}</p></li>`; }
   function policyTaskOptions(s, picked) { return snapshot(s).map(task => {
     const info = taskName(task.kind), count = ruleOf(s, task.kind).length;
-    return `<option value="${esc(task.kind)}" ${task.kind === picked?.kind ? "selected" : ""}>${esc(info.label)} · ${esc(task.kind)}${count ? " · ${count} 条规则" : ""}</option>`;
+    return `<option value="${esc(task.kind)}" ${task.kind === picked?.kind ? "selected" : ""}>${esc(info.label)} · ${esc(task.kind)}${count ? ` · ${count} 条规则` : ""}</option>`;
   }).join(""); }
   function keywordPolicy(s) { const task = policyTask(s); if (!task) return '<p class="model-empty">当前没有可用的模型任务。</p>';
     const draft = s.drafts.get(task.kind), locked = s.loading || s.busy || s.denied || draft?.pending;
@@ -4288,7 +4481,7 @@ window.CompanionModelsPage = (() => {
     const inherited = task.fields.replacement_rules.inherited_value || "[]";
     const savedSource = configSource(task.fields.replacement_rules.source);
     return `<article class="model-pol-card"><header class="model-rule-title"><div><h3>关键词替换规则</h3>
-        <p class="model-note">命中时使用目标模型提供方。</p></div>
+        <p class="model-note">聊天或任务内容提到指定关键词时，自动临时切到更擅长的模型（例如提到「写代码、报错」时改走代码特长模型）。</p></div>
         <div class="model-rule-actions"><button type="button" class="button small" data-rule-add ${locked ? "disabled" : ""}>+ 新增规则</button></div></header>
       <ul class="model-rules">${rules.length ? rules.map((rule, index) => ruleCard(s, task, rule, index)).join("") : '<li class="model-empty">这项任务还没有替换规则。</li>'}</ul>
       <p class="model-note">已保存规则来自${esc(savedSource)} · 上级默认规则 ${parseRules(inherited).length} 条 · 当前任务 ${rules.length} 条 · ${custom ? "单独设置" : "跟随上级"}</p>
@@ -4304,7 +4497,7 @@ window.CompanionModelsPage = (() => {
     const extra = providers.some(provider => provider.id === alternative) ? "" : alternative ? `<option value="${esc(alternative)}" selected>${esc(alternative)} · 当前不可用</option>` : "";
     return `<article class="model-pol-card">
       <div class="model-phead"><div class="model-grow"><h3>高价时段替代</h3>
-        <p class="model-note">${esc(configSource(task.fields.replacement_rules.source))}已启用 ${saved.length} 条纯时段规则</p></div>
+        <p class="model-note">在指定时间段内自动切到更省钱或更稳定的模型（例如工作日 09:00–12:00 换轻量模型，其余时间自动回到默认模型）。${esc(configSource(task.fields.replacement_rules.source))}已启用 ${saved.length} 条纯时段规则。</p></div>
         <div class="model-st2">${windows.some(rule => rule.enabled !== false) ? `<button type="button" class="button small" data-peak-pause ${locked ? "disabled" : ""}>暂停时段规则</button>` : ""}
           <label class="model-switch"><input type="checkbox" data-peak-switch ${s.peak.on ? "checked" : ""} ${locked ? "disabled" : ""} aria-label="显示时段规则编辑器"><i></i></label></div></div>
       ${s.peak.on ? `<div class="model-pol-body">
@@ -4339,7 +4532,8 @@ window.CompanionModelsPage = (() => {
     const fallback = effective(task, draft, "fallback"), providers = available(s, task);
     const termsText = effective(task, draft, "refusal_terms") || "", terms = refusalTerms(termsText);
     return `<article class="model-pol-card">
-      <div class="model-phead"><div class="model-grow"><span class="model-eb">安全兜底</span><h3>拒答替代</h3></div>
+      <div class="model-phead"><div class="model-grow"><span class="model-eb">安全兜底</span><h3>拒答替代</h3>
+        <p class="model-note">当主模型拒绝回答或触发安全拦截时，自动换备用模型再试一次，减少对话突然卡住的情况。</p></div>
         <div class="model-st2"><span class="model-tag ${on ? (fallback ? "g" : "a") : "n"}">${on ? (fallback ? "已启用" : "已开启 · 没有备用链路") : "未启用"}</span>
           <label class="model-switch"><input type="checkbox" data-refusal-switch ${on ? "checked" : ""} ${locked ? "disabled" : ""}><i></i></label></div></div>
       ${on ? `<div class="model-pol-body"><div class="model-rf2">
@@ -4363,6 +4557,7 @@ window.CompanionModelsPage = (() => {
     const panel = s.pm === "peak" ? peakPolicy(s) : s.pm === "refuse" && !coreReply(task) ? refusalPolicy(s) : keywordPolicy(s);
     const status = s.loading || (s.notice && s.notice !== "已读取当前任务配置。") ? notice(s) : "";
     return `<div class="model-subpane model-policy">
+      ${routingTruthBanner(s, { compact: true })}
       <div class="model-policy-bar">
         <div class="model-seg model-policy-modes" role="group" aria-label="替换策略">${modes.map(([id, label]) =>
           `<button type="button" data-model-pm="${id}" aria-pressed="${s.pm === id}" class="${s.pm === id ? "on" : ""}">${label}</button>`).join("")}</div>
@@ -4382,7 +4577,7 @@ window.CompanionModelsPage = (() => {
       ? `<section class="model-mlgd-box${s.legendOpen ? " is-open" : ""}"${s.legendOpen ? " open" : ""}><button type="button" class="model-mlgd-toggle" data-model-legend-toggle aria-expanded="${!!s.legendOpen}"><span class="model-mlgd-chev" aria-hidden="true">▸</span><span>模型提供方图例</span><small>${s.status.providers.length} 个 · ${s.legendOpen ? "收起" : "点击展开"}</small></button><div class="model-collapse-shell"><div class="model-collapse-inner"${s.legendOpen ? "" : ' aria-hidden="true" inert'}><div class="model-mlgd legend">${legend}</div></div></div></section>`
       : "";
     const inlineDock = useLiveDom() ? "" : selectionDock(s);
-    return `<div class="model-subpane">${globalDefaultsCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
+    return `<div class="model-subpane">${routingTruthBanner(s)}${globalDefaultsCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */

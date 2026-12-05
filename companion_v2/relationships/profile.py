@@ -34,6 +34,7 @@ FIELD_LABELS = {
     "interaction": "相处方式",
     "extra": "其他补充",
 }
+FIELD_DEFAULTS = {name: "" for name in FIELD_LIMITS}
 
 
 def configuration_fields():
@@ -61,20 +62,62 @@ def target_for(context):
 
 
 def validate_values(values):
-    if type(values) is not dict or set(values) != set(FIELD_LIMITS):
-        raise ConfigurationError("relationship_profile_configuration_invalid",
-                                  "relationship profile fields are incomplete")
+    """Validate relationship profile tolerantly: fill omitted fields with defaults
+    and report every failing field with a plain-Chinese reason."""
+    if type(values) is not dict:
+        raise ConfigurationError(
+            "relationship_profile_configuration_invalid",
+            "relationship profile fields must be a mapping",
+            details={"field_errors": {}, "field_error_list": []},
+        )
+    unknown = sorted(set(values) - set(FIELD_LIMITS))
+    if unknown:
+        field_errors = {key: f"包含未知字段「{key}」，无法保存" for key in unknown}
+        field_error_list = [
+            {"field": key, "label": key, "message": message}
+            for key, message in field_errors.items()
+        ]
+        raise ConfigurationError(
+            "relationship_profile_configuration_invalid",
+            f"unknown relationship profile fields: {', '.join(unknown)}",
+            details={"field_errors": field_errors, "field_error_list": field_error_list},
+        )
+    normalized = {
+        name: (values[name] if name in values else FIELD_DEFAULTS.get(name, ""))
+        for name in FIELD_LIMITS
+    }
+    field_errors: dict[str, str] = {}
+    field_error_list: list[dict[str, str]] = []
+    reasons: list[str] = []
     total = 0
     for name, limit in FIELD_LIMITS.items():
-        value = values[name]
-        if type(value) is not str or len(value) > limit:
-            raise ConfigurationError("relationship_profile_configuration_invalid",
-                                      f"{name} must be text no longer than {limit} characters")
+        value = normalized[name]
+        label = FIELD_LABELS.get(name, name)
+        if type(value) is not str:
+            msg = f"「{label}」需要填写文字内容"
+            field_errors[name] = msg
+            field_error_list.append({"field": name, "label": label, "message": msg})
+            reasons.append(f"{name} must be text no longer than {limit} characters")
+            continue
+        if len(value) > limit:
+            msg = f"「{label}」超过 {limit} 字上限（当前 {len(value)} 字），请精简后再保存"
+            field_errors[name] = msg
+            field_error_list.append({"field": name, "label": label, "message": msg})
+            reasons.append(f"{name} must be text no longer than {limit} characters")
+            continue
         total += len(value)
     if total > TOTAL_CHAR_LIMIT:
-        raise ConfigurationError("relationship_profile_configuration_invalid",
-                                  f"the complete relationship profile must be no longer than {TOTAL_CHAR_LIMIT} characters")
-    return values
+        msg = f"整份熟人卡总字数超过 {TOTAL_CHAR_LIMIT} 字上限（当前 {total} 字），请适当精简后再保存"
+        field_errors["_total"] = msg
+        field_error_list.append({"field": "_total", "label": "整份熟人卡", "message": msg})
+        reasons.append(f"the complete relationship profile must be no longer than {TOTAL_CHAR_LIMIT} characters")
+    if field_errors:
+        raise ConfigurationError(
+            "relationship_profile_configuration_invalid",
+            reasons[0],
+            details={"field_errors": field_errors, "field_error_list": field_error_list},
+        )
+    return normalized
 
 
 class RelationshipProfileConfigurationOwner(SparseConfigurationOwner):
@@ -85,10 +128,21 @@ class RelationshipProfileConfigurationOwner(SparseConfigurationOwner):
     @staticmethod
     def _values(snapshot, fields):
         prefix = GROUP + "."
-        return {
-            field.field_id.removeprefix(prefix): snapshot.fields[field.field_id].value
-            for field in fields
-        }
+        values = {name: FIELD_DEFAULTS.get(name, "") for name in FIELD_LIMITS}
+        for field in fields:
+            item = snapshot.fields.get(field.field_id)
+            if item is not None:
+                values[field.field_id.removeprefix(prefix)] = item.value
+        return values
+
+    def validate_patch_values(self, snapshot, fields, changes, reset_to_inherit=()):
+        values = self._values(snapshot, fields)
+        prefix = GROUP + "."
+        values.update({name.removeprefix(prefix): value for name, value in changes.items()})
+        for name in reset_to_inherit:
+            short_name = name.removeprefix(prefix)
+            values[short_name] = FIELD_DEFAULTS.get(short_name, "")
+        return validate_values(values)
 
     def read(self, target, fields):
         snapshot = super().read(target, fields)
@@ -109,7 +163,8 @@ class RelationshipProfileConfigurationOwner(SparseConfigurationOwner):
         prefix = GROUP + "."
         values.update({name.removeprefix(prefix): value for name, value in changes.items()})
         for name in reset:
-            values[name.removeprefix(prefix)] = ""
+            short_name = name.removeprefix(prefix)
+            values[short_name] = FIELD_DEFAULTS.get(short_name, "")
         validate_values(values)
         return super().write(
             target, fields, changes=changes, reset=reset,
@@ -170,7 +225,7 @@ class ConversationRelationshipProfileContext:
         return "\n\n【当前私聊关系资料】\n" + instruction + "\n" + "\n".join(lines) if lines else ""
 
 
-__all__ = ["FIELD_LABELS", "FIELD_LIMITS", "GROUP", "INSTRUCTION", "OWNER",
+__all__ = ["FIELD_DEFAULTS", "FIELD_LABELS", "FIELD_LIMITS", "GROUP", "INSTRUCTION", "OWNER",
            "TOTAL_CHAR_LIMIT", "ConversationRelationshipProfileContext",
            "RelationshipProfileConfigurationOwner", "configuration_fields",
            "target_for", "validate_values"]

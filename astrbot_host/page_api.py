@@ -26,6 +26,7 @@ from .browser_preferences import (
     MAX_BROWSER_PREFERENCES_BYTES,
     browser_preference_cookie_name,
     encode_browser_preferences,
+    normalize_browser_preferences,
     read_browser_preferences,
     valid_browser_preference,
 )
@@ -607,7 +608,7 @@ class PageWebAPI:
             if (type(value) is not dict or not value or not set(value) <= set(BROWSER_PREFERENCE_KEYS)
                     or any(not valid_browser_preference(key, item) for key, item in value.items())):
                 raise ValueError("invalid browser preferences")
-            preferences = read_browser_preferences(request.cookies, name) | value
+            preferences = normalize_browser_preferences(read_browser_preferences(request.cookies, name) | value)
             encoded = encode_browser_preferences(preferences)
             response = json_response(outcome_response(Outcome.success({"preferences": preferences})),
                                      headers={"Cache-Control": "no-store"})

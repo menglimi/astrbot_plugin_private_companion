@@ -476,6 +476,44 @@ window.CompanionStatePage = (() => {
         <span>${e(timing)}</span></footer>
     </section>`;
   }
+  function capabilityMatrixMarkup(status) {
+    const matrix=status?.capability_health;
+    if(!matrix||!Array.isArray(matrix.items)||!matrix.items.length)return "";
+    const counts=matrix.counts||{};
+    const pills=[
+      ["ready","已就绪",counts.ready||0],
+      ["attention","需关注",counts.attention||0],
+      ["disabled","未启用",counts.disabled||0],
+      ["unconfigured","待配置",counts.unconfigured||0],
+    ];
+    const cards=matrix.items.map(item=>{
+      const stateKey=["ready","attention","disabled","unconfigured"].includes(item.state)?item.state:"attention";
+      const route=item.route||{};
+      const sectionAttr=route.section?` data-cap-section="${e(route.section)}"`:"";
+      const tabAttr=route.tab?` data-cap-tab="${e(route.tab)}"`:"";
+      const subtabAttr=route.subtab?` data-cap-subtab="${e(route.subtab)}"`:"";
+      return `<button type="button" class="state-cap-card is-${stateKey}" data-cap-id="${e(item.id||"")}"${sectionAttr}${tabAttr}${subtabAttr}>
+        <div class="state-cap-top">
+          <span class="state-cap-icon" aria-hidden="true"><i data-lucide="${e(item.icon||"sparkles")}"></i></span>
+          <strong class="state-cap-label">${e(item.label||"")}</strong>
+          <span class="state-cap-badge is-${stateKey}">${e(item.state_label||"")}</span>
+        </div>
+        <p class="state-cap-summary">${e(item.summary||"")}</p>
+        <span class="state-cap-hint"><span>${e(item.hint||"点击前往对应设置")}</span><i data-lucide="chevron-right" aria-hidden="true"></i></span>
+      </button>`;
+    }).join("");
+    return `<section class="state-cap-matrix" data-capability-health-matrix aria-label="全站能力健康矩阵">
+      <header class="state-cap-head">
+        <div>
+          <span class="state-eyebrow">全站能力健康矩阵</span>
+          <h3>一眼看清哪些能力已就绪</h3>
+        </div>
+        <div class="state-cap-pills" aria-label="能力状态统计">${pills.map(([key,label,num])=>`<span class="state-cap-pill is-${key}">${label} <b>${num}</b></span>`).join("")}</div>
+      </header>
+      <div class="state-cap-grid">${cards}</div>
+      <footer class="state-cap-foot">只读状态汇总 · 点击任意卡片直接跳到对应配置项，不会改写你的配置。</footer>
+    </section>`;
+  }
   function extraButtons(status) {
     const settings=status.settings||{};
     const zone=settings.planning_timezone||"Asia/Shanghai";
@@ -797,7 +835,7 @@ window.CompanionStatePage = (() => {
       const values=status.state?.values||{};
       const temporary=Array.isArray(values.conditions)&&values.conditions.length
         ?`<section class="state-conditions-inline"><h3>当前临时状态</h3><ul>${values.conditions.map(item=>`<li><strong>${e(item.kind)}</strong><span>${e(item.text)}</span><small>${item.expires_at?`记录至 ${when(item.expires_at)}`:"未设结束时间"}</small></li>`).join("")}</ul></section>`:"";
-      content=`${dashboardMarkup(status)}${extraButtons(status)}
+      content=`${dashboardMarkup(status)}${capabilityMatrixMarkup(status)}${extraButtons(status)}
         ${activeFeature?featurePanelMarkup(status,activeFeature,{entering:featureEntering}):""}${temporary}`;
     }
     const selectedScope=window.CompanionProduct?.selection?.();
@@ -1026,6 +1064,12 @@ window.CompanionStatePage = (() => {
   }
   function click(event) {
     if(event.target.closest("[data-state-close-home-settings]")){closeSettings();return;}
+    const capCard=event.target.closest("[data-cap-section]");
+    if(capCard) {
+      if(editor&&!editor.discardIfPristine())return;
+      window.navigate?.(capCard.dataset.capSection,capCard.dataset.capTab||"",capCard.dataset.capSubtab||"");
+      return;
+    }
     if(event.target.closest("[data-state-date-settings]")) {
       if(editor&&!editor.discardIfPristine())return;
       window.navigate?.("manage","perception");

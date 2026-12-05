@@ -186,7 +186,7 @@ class ConfigurationWebAPI:
                     raise ValueError("unknown phone task request")
                 return outcome_response(Outcome.success(result))
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             return outcome_response(Outcome.failed("phone_task_request_invalid", "invalid UTF-8 phone task request"))
 
@@ -283,7 +283,7 @@ class ConfigurationWebAPI:
                 payload = await asyncio.to_thread(run_behavior_command)
                 return outcome_response(Outcome.success(payload))
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None))
         except StorageOpenError:
             return outcome_response(Outcome.failed("configuration_storage_unavailable", "the configuration store is not available"))
         except (ValueError, TypeError, KeyError, UnicodeError):
@@ -471,7 +471,7 @@ class ConfigurationWebAPI:
                                    data["section"], elapsed_ms)
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None))
         except StorageOpenError:
             # 写入改到工作线程后，插件可能在两次取用之间完成重载并关掉运行时。
             # 这时给一个可重试的明确结果，而不是让异常冒成 500。
@@ -711,7 +711,7 @@ class ConfigurationWebAPI:
             self._invalidate_section_cache()
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None))
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
@@ -803,7 +803,7 @@ class ConfigurationWebAPI:
 
             return outcome_response(await asyncio.to_thread(run))
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None))
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
@@ -825,7 +825,7 @@ class ConfigurationWebAPI:
 
             return outcome_response(await asyncio.to_thread(run))
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None))
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
@@ -866,7 +866,7 @@ class ConfigurationWebAPI:
             self._invalidate_section_cache()
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None))
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
@@ -900,7 +900,7 @@ class ConfigurationWebAPI:
             self._invalidate_section_cache()
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None))
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
