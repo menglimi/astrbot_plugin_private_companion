@@ -698,18 +698,15 @@ class SessionTopology:
         except (OSError, ValueError, TaskError) as error:
             observed = {}
             issues.append(self._directory_issue(error, default_stage="session_directory"))
-        result = []
-        seen = set()
+        by_origin = {}
         for row in observed.values():
             umo = row.get("unified_msg_origin") if isinstance(row, dict) else None
-            if umo in seen:
-                continue
-            seen.add(umo)
             route = self.route(umo)
             if route is None or (scope_kind is not None and route[1] != scope_kind):
                 continue
-            result.extend(self._partial_windows(umo, accounts, configured, observed,
-                                                route_resolver=self.route))
+            by_origin.setdefault(umo, []).append(row)
+        result = [window for umo in by_origin for window in self._partial_windows(
+            umo, accounts, configured, by_origin, route_resolver=self.route)]
         mappings = ([vars(row) for row in settings.personas] if settings is not None else
                     self.controller.config.get("multi_host", {}).get("personas", [])
                     if self.controller._multi_host else [])

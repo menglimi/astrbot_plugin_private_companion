@@ -768,14 +768,18 @@ class SetupWebAPI:
         self._targets_refresh = task
         return task
 
+    def _invalidate_targets(self):
+        if self._targets_refresh is not None and not self._targets_refresh.done():
+            self._targets_refresh.cancel()
+        self._targets_refresh = self._targets_cache = self._targets_partial = None
+
     async def _refresh_targets(self):
         try:
             document = await self._collect_targets()
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            logger.warning("[CompanionV2] 会话目录后台刷新失败 error_type=%s reason=%s",
-                           type(error).__name__, " ".join(str(error).split())[:200])
+            logger.warning("[CompanionV2] 会话目录后台刷新失败 error_type=%s", type(error).__name__)
             return
         self._targets_cache = deepcopy(document)
         self._targets_cache_at = _time.monotonic()
@@ -901,6 +905,7 @@ class SetupWebAPI:
                 return self._binding()
 
             binding = await asyncio.to_thread(confirm_sync)
+            self._invalidate_targets()
             return self._response(Outcome.success({"binding": binding, "confirmed": True}))
         except TaskError as error:
             return self._error(error.code, str(error))
@@ -930,6 +935,7 @@ class SetupWebAPI:
                 return result.get("binding") or self._binding(), self._status_document(username=username)
 
             binding, status = await asyncio.to_thread(select_sync)
+            self._invalidate_targets()
             return self._response(Outcome.success({"binding": binding, "confirmed": True, "status": status}))
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
@@ -968,6 +974,7 @@ class SetupWebAPI:
                 return self._binding()
 
             binding = await asyncio.to_thread(reset_sync)
+            self._invalidate_targets()
             return self._response(Outcome.success({"binding": binding, "reset": True}))
         except TaskError as error:
             return self._error(error.code, str(error))
