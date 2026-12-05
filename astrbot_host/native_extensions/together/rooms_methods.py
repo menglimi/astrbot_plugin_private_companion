@@ -857,12 +857,18 @@ class TogetherRoomsMethods:
     async def send_room_error(self, room: RoomSession, message: str, *, code: str='room_error', websocket: Any=None) -> None:
         await self.send_room_payload(room, {'type': 'error', 'code': code, 'message': _single_line(message, 500)}, websocket=websocket)
 
-    async def _prime_astrbot_room_history(self, room: RoomSession) -> None:
+    async def _prime_astrbot_room_history(
+        self, room: RoomSession, *, host_conversation: tuple[Any, str, str] | None=None,
+    ) -> None:
         """Load recent user/assistant turns before the first room prompt."""
         if room.history or (not room.user_id) or (not getattr(self, 'sync_astrbot_conversation', True)):
             return
         try:
-            manager, unified_origin, conversation_id = await asyncio.wait_for(self._resolve_astrbot_conversation(room, create=False), timeout=3.0)
+            if host_conversation is None:
+                host_conversation = await asyncio.wait_for(
+                    self._resolve_astrbot_conversation(room, create=False), timeout=3.0,
+                )
+            manager, unified_origin, conversation_id = host_conversation
             if manager is None or not unified_origin or (not conversation_id):
                 return
             getter = getattr(manager, 'get_conversation', None)

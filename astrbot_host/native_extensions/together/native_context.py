@@ -14,6 +14,7 @@ from astrbot_host.external_memory import prepare_external_memory
 from astrbot_host.mobile_together import MobileTogetherBridge
 from companion_v2.adapters.astrbot.memory_owner import read_memory_owner
 from companion_v2.adapters.astrbot.memory_providers import memory_provider_registry
+from companion_v2.adapters.astrbot.native import bounded_native_lookup
 
 
 logger = logging.getLogger(__name__)
@@ -434,7 +435,7 @@ async def _existing_host_conversation(runtime, room):
         return None, "", ""
     bridge, context = resolved.session.bridge, resolved.context
     account = bridge.account(context.scope)
-    origin = bridge._umo(account.platform_id, context.scope.native_scope_id)
+    origin = bridge._umo(account.platform_id, context.scope.session_id)
     await bridge.verify_role(context.scope, context.role_binding)
     identifier, _, _, _ = await bridge._selected_persona(account, origin)
     if not identifier or current_room_context(runtime, room) != resolved:
@@ -444,6 +445,7 @@ async def _existing_host_conversation(runtime, room):
     if conversation is None or current_room_context(runtime, room) != resolved:
         return None, "", ""
     await bridge.verify_role(context.scope, context.role_binding)
-    if current_room_context(runtime, room) != resolved:
+    current_id = await bounded_native_lookup(manager.get_curr_conversation_id(origin), operation="conversation_verify")
+    if current_id != identifier or current_room_context(runtime, room) != resolved:
         return None, "", ""
     return manager, origin, str(identifier)
