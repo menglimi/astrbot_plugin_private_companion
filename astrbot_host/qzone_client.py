@@ -29,6 +29,7 @@ import inspect
 import logging
 import re
 import time
+import weakref
 
 import aiohttp
 
@@ -43,6 +44,8 @@ from companion_v2.qzone.transport import TransportOutcome
 
 COOKIE_ACTION_TIMEOUT_SECONDS = 8.0
 LOGIN_INFO_TIMEOUT_SECONDS = 5.0
+MAX_QZONE_RESPONSE_BYTES = 4 * 1024 * 1024
+_RESPONSE_CHUNK_BYTES = 65536
 # 页面拉状态是 15 秒超时（product-page.js 的 bridge_timeout）。探测按「2 个 action ×
 # (8 个 domain + 1 次无参)」逐个试，每次最多 8 秒——客户端一旦在 get_cookies 上挂住，
 # 整轮仍可能超出页面等待上限。这里给手动探测保留 10 秒总预算，后台看守则可传入更宽裕的
@@ -265,10 +268,26 @@ class QzoneHttpClient:
         self._clock = clock
         self._credential = None
         self._credential_at = 0.0
+        self._credentials: dict[str, tuple[QzoneCredential, float]] = {}
+        self._slot_locks: dict[str, asyncio.Lock] = {}
+        self._sessions: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, aiohttp.ClientSession] = (
+            weakref.WeakKeyDictionary()
+        )
         self._last_success_monotonic = 0.0
         self._tokens = {}
         self._lock = asyncio.Lock()
         self._state = {"source": SOURCE_NONE, "state": STATE_UNKNOWN, "uin_masked": "", "reason": ""}
+
+    def _slot_key(self, self_id: str) -> str:
+        cleaned = str(self_id or "").strip()
+        return cleaned if cleaned else "__default__"
+
+    def _lock_for_slot(self, slot_key: str) -> asyncio.Lock:
+        lock = self._slot_locks.get(slot_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._slot_locks[slot_key] = lock
+        return lock
 
     def _now(self) -> float:
         return float(self._clock()) if callable(self._clock) else time.monotonic()
@@ -286,13 +305,29 @@ class QzoneHttpClient:
                 return ""
         return str(raw or "").strip()
 
+    def _cached_slot(self, *, self_id: str) -> tuple[QzoneCredential | None, float]:
+        slot = self._slot_key(self_id)
+        entry = self._credentials.get(slot)
+        if entry is not None:
+            return entry
+        if not self_id and self._credential is not None:
+            return self._credential, self._credential_at
+        return None, 0.0
+
     def _has_valid_cache(self, *, self_id: str) -> bool:
-        credential = self._credential
+        credential, cached_at = self._cached_slot(self_id=self_id)
         return (
             credential is not None
-            and self._credential_at + self._credential_ttl > self._now()
+            and cached_at + self._credential_ttl > self._now()
             and (credential.source == SOURCE_MANUAL or not self_id.isdecimal() or credential.uin == int(self_id))
         )
+
+    def _clear_slot(self, *, self_id: str) -> None:
+        slot = self._slot_key(self_id)
+        self._credentials.pop(slot, None)
+        if not self_id or (self._credential is not None and self_id.isdecimal() and self._credential.uin == int(self_id)):
+            self._credential = None
+            self._credential_at = 0.0
 
     def is_transport_ready(self, *, self_id=None) -> bool:
         """Whether a manual cookie or configured OneBot transport is available."""
@@ -305,18 +340,19 @@ class QzoneHttpClient:
 
     async def credential(self, *, refresh=False, budget_seconds=None,
                          action_timeout_seconds=None, self_id=None) -> QzoneCredential:
-        """The current session: cached while fresh, re-acquired otherwise.
+        """The current session for ``self_id``: cached per-bot slot while fresh, re-acquired otherwise.
 
-        One refresh runs at a time, so a burst of concurrent calls cannot turn into
-        a burst of OneBot requests. A non-timeout acquisition failure drops the
-        previous snapshot, while a transient timeout preserves any still-valid
-        cached credential so active requests do not get knocked offline by a brief
-        IPC stall.
+        Each ``self_id`` owns an independent cache slot and lock so multi-bot hosts
+        never cross-contaminate credentials across accounts. A non-timeout failure
+        drops only that slot's snapshot, while a transient timeout preserves any
+        still-valid cached credential.
         """
-        async with self._lock:
-            preferred_self_id = str(self_id or "").strip() or self._configured_self_id()
+        preferred_self_id = str(self_id or "").strip() or self._configured_self_id()
+        slot_lock = self._lock_for_slot(self._slot_key(preferred_self_id))
+        async with slot_lock:
             if not refresh and self._has_valid_cache(self_id=preferred_self_id):
-                return self._credential
+                cached, _ = self._cached_slot(self_id=preferred_self_id)
+                return cached
             try:
                 return await self._acquire(
                     budget_seconds=budget_seconds,
@@ -325,12 +361,10 @@ class QzoneHttpClient:
                 )
             except TaskError as error:
                 if error.code != "qzone_credential_timeout":
-                    self._credential = None
-                    self._credential_at = 0.0
+                    self._clear_slot(self_id=preferred_self_id)
                 raise
             except BaseException:
-                self._credential = None
-                self._credential_at = 0.0
+                self._clear_slot(self_id=preferred_self_id)
                 raise
 
     async def _acquire(self, *, budget_seconds=None, action_timeout_seconds=None,
@@ -339,7 +373,7 @@ class QzoneHttpClient:
         if manual:
             fields = parse_cookie_text(manual)
             if has_identity_and_secret(fields):
-                return self._remember(fields, SOURCE_MANUAL)
+                return self._remember(fields, SOURCE_MANUAL, self_id=self_id)
             self._record(SOURCE_MANUAL, STATE_MANUAL_FAILED, fields, "手动 Cookie 缺少身份或会话密钥")
             self._note("credential.acquire", "invalid", manual=True)
             raise TaskError("qzone_credential_invalid", _MANUAL_INVALID)
@@ -389,7 +423,7 @@ class QzoneHttpClient:
             self._record(SOURCE_RUNTIME, STATE_FAILED, {}, _RUNTIME_WRONG_ACCOUNT)
             self._note("credential.acquire", "account_mismatch", manual=False)
             raise TaskError("qzone_credential_invalid", _RUNTIME_WRONG_ACCOUNT)
-        return self._remember(fields, SOURCE_RUNTIME)
+        return self._remember(fields, SOURCE_RUNTIME, self_id=self_id or resolved_self_id)
 
     def _manual_text(self):
         """The configured cookie, or an empty string when there is nothing to use."""
@@ -506,11 +540,15 @@ class QzoneHttpClient:
         result, _timed_out = await cls._call_bot_action(bot, action, params, timeout=timeout)
         return result
 
-    def _remember(self, fields, source):
+    def _remember(self, fields, source, *, self_id: str = ""):
         credential = credential_from_cookies(fields, source=source)
         now = self._now()
         self._credential = credential
         self._credential_at = now
+        slot_id = str(self_id or "").strip()
+        self._credentials[self._slot_key(slot_id)] = (credential, now)
+        if credential.uin:
+            self._credentials[str(credential.uin)] = (credential, now)
         self._last_success_monotonic = now
         self._state = {"source": source, "state": STATE_READY,
                        "uin_masked": _mask_uin(credential.uin), "reason": ""}
@@ -524,6 +562,61 @@ class QzoneHttpClient:
 
     # -- requests --------------------------------------------------------------------
 
+    async def _http_session(self) -> aiohttp.ClientSession:
+        loop = asyncio.get_running_loop()
+        session = self._sessions.get(loop)
+        if session is not None and not getattr(session, "closed", False):
+            return session
+        session = aiohttp.ClientSession(trust_env=False)
+        self._sessions[loop] = session
+        return session
+
+    async def close(self) -> None:
+        """Close all pooled long-lived aiohttp sessions cleanly."""
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        for session in sessions:
+            if session is not None and not getattr(session, "closed", False):
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+
+    aclose = close
+
+    async def _read_bounded_text(self, response) -> str:
+        headers = getattr(response, "headers", None)
+        if headers is not None:
+            raw_len = headers.get("Content-Length")
+            if raw_len is not None:
+                try:
+                    if int(raw_len) > MAX_QZONE_RESPONSE_BYTES:
+                        raise TaskError("qzone_response_too_large", "QQ 空间响应体超过 4 MiB 上限")
+                except ValueError:
+                    pass
+        content = getattr(response, "content", None)
+        iter_chunked = getattr(content, "iter_chunked", None)
+        if callable(iter_chunked):
+            buf = bytearray()
+            async for chunk in iter_chunked(_RESPONSE_CHUNK_BYTES):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > MAX_QZONE_RESPONSE_BYTES:
+                    raise TaskError("qzone_response_too_large", "QQ 空间响应体超过 4 MiB 上限")
+            encoding = "utf-8"
+            get_enc = getattr(response, "get_encoding", None)
+            if callable(get_enc):
+                try:
+                    encoding = get_enc() or "utf-8"
+                except Exception:
+                    encoding = "utf-8"
+            return buf.decode(encoding, errors="replace")
+        text = await response.text()
+        if len(str(text).encode("utf-8")) > MAX_QZONE_RESPONSE_BYTES:
+            raise TaskError("qzone_response_too_large", "QQ 空间响应体超过 4 MiB 上限")
+        return text
+
     async def send(self, request: QzoneRequest, *, timeout: float) -> TransportOutcome:
         """Perform exactly one request with one credential snapshot.
 
@@ -531,7 +624,9 @@ class QzoneHttpClient:
         transport failure comes back as an outcome whose ``delivery_unknown``
         flag tells the caller whether replaying it is allowed.
         """
-        credential = request.credential or await self.credential()
+        credential = request.credential or await self.credential(
+            self_id=getattr(request, "self_id", None),
+        )
         outcome = await self._exchange(request, credential,
                                        timeout=_seconds(timeout, self._request_timeout))
         self._note(request.description, outcome.status, effectful=request.effectful,
@@ -539,20 +634,23 @@ class QzoneHttpClient:
         return outcome
 
     async def _exchange(self, request, credential, timeout):
-        """One bounded HTTP exchange; failures become outcomes, never exceptions."""
+        """One bounded HTTP exchange on a pooled session with a 4 MiB streaming body cap."""
         headers = self._headers(request, credential)
         params = request.params or None
+        req_timeout = aiohttp.ClientTimeout(total=timeout)
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout),
-                                             trust_env=False) as session:
-                if str(request.method).upper() == "GET":
-                    call = session.get(request.url, params=params, headers=headers,
-                                       allow_redirects=False)
-                else:
-                    call = session.post(request.url, params=params, data=request.data or None,
-                                        headers=headers, allow_redirects=False)
-                async with call as response:
-                    return TransportOutcome(status=int(response.status), text=await response.text())
+            session = await self._http_session()
+            if str(request.method).upper() == "GET":
+                call = session.get(request.url, params=params, headers=headers,
+                                   allow_redirects=False, timeout=req_timeout)
+            else:
+                call = session.post(request.url, params=params, data=request.data or None,
+                                    headers=headers, allow_redirects=False, timeout=req_timeout)
+            async with call as response:
+                text = await self._read_bounded_text(response)
+                return TransportOutcome(status=int(response.status), text=text)
+        except TaskError:
+            raise
         except (asyncio.TimeoutError, aiohttp.ClientError, UnicodeError, OSError):
             return self._transport_failure(request)
 
@@ -640,6 +738,7 @@ __all__ = [
     "BACKGROUND_PROBE_BUDGET_SECONDS",
     "COOKIE_ACTION_TIMEOUT_SECONDS",
     "COOKIE_PROBE_BUDGET_SECONDS",
+    "MAX_QZONE_RESPONSE_BYTES",
     "QzoneHttpClient",
     "bot_ws_ready",
 ]

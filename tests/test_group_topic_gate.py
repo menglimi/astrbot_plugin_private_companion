@@ -29,7 +29,9 @@ class TopicGateTests(unittest.TestCase):
                                               text="在吗？", at=NOW, enabled=True, window_seconds=60, max_replies=3)
         self.assertFalse(allowed)
         self.assertEqual(detail["decision"], "budget")
-        self.assertIn("e", new_state["topics"])
+        # Rejected one-shot messages must not leave ghost entries in competing topics.
+        self.assertNotIn("e", new_state["topics"])
+        self.assertEqual(sum(item["skipped"] for item in new_state["skip_counts"].values()), 1)
 
     def test_short_addressed_topic_is_answered_and_consumes_budget(self):
         allowed, new_state, detail = evaluate(state(), event_id="e", reason="mention",
@@ -47,7 +49,8 @@ class TopicGateTests(unittest.TestCase):
                                               at=NOW, enabled=True, window_seconds=60, max_replies=3)
         self.assertFalse(allowed)
         self.assertEqual(detail["decision"], "hard_topic")
-        self.assertEqual(new_state["topics"]["e"]["skipped"], 1)
+        self.assertNotIn("e", new_state["topics"])
+        self.assertEqual(sum(item["skipped"] for item in new_state["skip_counts"].values()), 1)
 
     def test_expired_topics_and_replies_are_dropped(self):
         old = (NOW - timedelta(seconds=200)).isoformat()
@@ -65,7 +68,8 @@ class TopicGateTests(unittest.TestCase):
                                               at=NOW, enabled=True, window_seconds=60, max_replies=3)
         self.assertFalse(allowed)
         self.assertEqual(detail["decision"], "easy_first")
-        self.assertEqual(new_state["topics"]["e"]["skipped"], 1)
+        self.assertNotIn("e", new_state["topics"])
+        self.assertEqual(sum(item["skipped"] for item in new_state["skip_counts"].values()), 1)
 
     def test_starvation_forces_a_repeatedly_skipped_topic(self):
         queued = {"e": {"created": NOW.isoformat(), "skipped": 3, "score": -1}}

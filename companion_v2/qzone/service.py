@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import inspect
 import json
 import time
 
@@ -21,6 +22,8 @@ from companion_v2.execution.models import TaskError, digest, encode, require, st
 from companion_v2.foundation.refs import OperationRef, VersionRef
 from companion_v2.qzone import feed as feed_reader
 from companion_v2.qzone import protocol as P
+from companion_v2.qzone.comments import DEFAULT_LEAK_PATTERNS
+from companion_v2.sources.privacy import public_text_guard
 from companion_v2.qzone.media import DEFAULT_MEDIA_BUDGET_SECONDS, DEFAULT_MEDIA_CONCURRENCY
 from companion_v2.qzone.capability import (COMMENT_ACTION, EXTENSION, LIKE_ACTION, MAX_REFERENCES_PER_SCOPE,
     PUBLISH_ACTION, PUBLISH_CONVERSATION_CHANGED, READ_ACTION, REFERENCE_TTL_MINUTES,
@@ -54,6 +57,85 @@ def owner_key(context):
     """One Zone account per role; a window never owns its own public identity."""
     return "qzone-role:" + digest([context.scope.installation_id, context.role_binding.role.subject_id,
                                    context.scope.bot_id or ""])
+
+
+def _accepts_kwarg(func, name: str) -> bool:
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
+def _private_nicknames_for_role(runtime, context) -> tuple[str, ...]:
+    """Collect private-only nicknames for this role so public QZone text never leaks them."""
+    if runtime is None or not callable(getattr(runtime, "read_all", None)):
+        return ()
+    scope = getattr(context, "scope", None)
+    role_id = str(getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or "")
+    inst_id = str(getattr(scope, "installation_id", "") or "")
+    bot_id = str(getattr(scope, "bot_id", "") or "")
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value):
+        cleaned = " ".join(str(value or "").split()).strip()
+        if len(cleaned) < 2:
+            return
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            terms.append(cleaned)
+
+    try:
+        rows = runtime.read_all(
+            "SELECT document_json FROM memory_views WHERE kind = 'person.acquaintance.v1' AND state = 'active'",
+            (),
+        )
+    except Exception:
+        rows = ()
+    for row in rows or ():
+        try:
+            doc = json.loads(row["document_json"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        route = doc.get("route") if isinstance(doc.get("route"), dict) else {}
+        if inst_id and route.get("installation_id") and route.get("installation_id") != inst_id:
+            continue
+        if role_id and route.get("role_id") and route.get("role_id") != role_id:
+            continue
+        if bot_id and route.get("bot_id") and route.get("bot_id") != bot_id:
+            continue
+        legacy = doc.get("legacy_private_contact")
+        if isinstance(legacy, dict):
+            _add(legacy.get("nickname"))
+        contexts = doc.get("contexts")
+        if isinstance(contexts, dict) and contexts.get("private"):
+            _add(doc.get("admin_nickname"))
+
+    try:
+        rel_rows = runtime.read_all(
+            "SELECT document_json FROM memory_views WHERE kind = 'relationship.profile.v1' AND state = 'active'",
+            (),
+        )
+    except Exception:
+        rel_rows = ()
+    for row in rel_rows or ():
+        try:
+            doc = json.loads(row["document_json"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        fields = doc.get("fields") if isinstance(doc.get("fields"), dict) else doc
+        if isinstance(fields, dict):
+            for key in ("user_nickname", "intimate_name", "pet_name", "address_name", "user_call_name"):
+                _add(fields.get(key))
+    return tuple(terms)
 
 
 def _compact(text):
@@ -255,8 +337,12 @@ class QzoneService:
             return self.store.write(owner, transform(self.store.read(owner)), at=at)
 
     async def _credential(self, context, at):
+        account_id = str(getattr(getattr(context, "scope", None), "account_id", "") or "").strip()
         try:
-            return await self.transport.credential()
+            credential_fn = self.transport.credential
+            if account_id and _accepts_kwarg(credential_fn, "self_id"):
+                return await credential_fn(self_id=account_id)
+            return await credential_fn()
         except TaskError as error:
             recoverable = (
                 P.missing_credential_reason(str(error))
@@ -269,6 +355,21 @@ class QzoneService:
                 at=at,
             )
             raise
+
+    def _guard_public_text(self, context, text: str, *, allow_empty: bool = False) -> None:
+        """Hard programmatic egress gate blocking internal/private leaks before any QZone POST."""
+        blocked_terms = _private_nicknames_for_role(self.runtime, context)
+        verdict = public_text_guard(
+            text,
+            extra_blocked_terms=blocked_terms,
+            leak_patterns=DEFAULT_LEAK_PATTERNS,
+            allow_empty=allow_empty,
+        )
+        if verdict.blocked:
+            raise TaskError(
+                "qzone_privacy_leak_blocked",
+                "公开内容包含内部信息、敏感凭据或私聊称呼，已由隐私防火墙拦截发布",
+            )
 
     def _settings_gate(self, context, at):
         settings = self.configuration(context, at)
@@ -581,6 +682,7 @@ class QzoneService:
         if reason:
             raise TaskError("qzone_action_blocked", reason)
         body = P.clean_text(text, limit=P.MAX_COMMENT_CHARS, field="回复正文")
+        self._guard_public_text(context, body, allow_empty=False)
         reference = self.references.resolve(post_ref, owner_key=owner_key(context), scope_key=context.key,
                                             at=at, kind=COMMENT)
         credential = await self._credential(context, at)
@@ -681,6 +783,7 @@ class QzoneService:
         images = image_batch(images)
         body = "" if images and isinstance(text, str) and not text.strip() else P.clean_text(
             text, limit=P.MAX_PUBLISH_CHARS, field="说说正文", allow_newlines=True)
+        self._guard_public_text(context, body, allow_empty=bool(images))
         media_key = digest([body, [image.content_hash for image in images]]) if images else ""
         refs = _source_refs(source_refs)
         try:

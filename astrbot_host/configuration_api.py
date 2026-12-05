@@ -159,9 +159,13 @@ class ConfigurationWebAPI:
 
     async def phone_task(self):
         from companion_v2.capabilities.privacy import is_core
+        from .management_identity import current_request_username, require_management_operator
         from .web_api import outcome_response
 
         try:
+            username = current_request_username(request)
+            if type(username) is not str or not username.strip() or username.startswith("api_key:"):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
             raw = await request.body()
             if request.query or len(raw) > 4096:
                 raise ValueError("invalid phone task request")
@@ -169,26 +173,31 @@ class ConfigurationWebAPI:
             controller = self.controller
             async with controller._control_lock:
                 session = controller.session
-                if controller._terminated or session is None or controller.runtime is None:
+                runtime = controller.runtime
+                if controller._terminated or session is None or runtime is None:
                     raise TaskError("phone_unavailable", "start the plugin before running a phone task")
-                operator = dashboard_operator(controller.runtime, request.username, at=controller.now())
-                if not is_core(controller.runtime, operator.subject):
+                at = controller.now()
+            context = await self._management_context(controller, session, "", "")
+
+            def _execute_phone_task():
+                operator = require_management_operator(runtime, username, at=at, allow_api_key=False)
+                if not is_core(runtime, operator.subject):
                     raise TaskError("phone_admin_required", "phone tasks require an authenticated administrator")
-                context = await self._management_context(controller, session, "", "")
                 app = session.application
                 app.require_running()
-                if app.private_access_gate.denied(context, at=controller.now()):
+                if app.private_access_gate.denied(context, at=at):
                     raise TaskError("private_access_dialogue_denied", "the target private route is unavailable")
                 service = app.phone_actions
                 if data["action"] == "start" and set(data) <= {"action", "goal", "shopping"}:
                     if type(data.get("goal")) is not str or type(data.get("shopping", False)) is not bool:
                         raise ValueError("invalid phone goal")
-                    result = service.create(context, data["goal"], shopping=data.get("shopping", False))
-                elif data["action"] == "status" and set(data) == {"action", "task_id"}:
-                    result = service.status(context, data["task_id"])
-                else:
-                    raise ValueError("unknown phone task request")
-                return outcome_response(Outcome.success(result))
+                    return service.create(context, data["goal"], shopping=data.get("shopping", False))
+                if data["action"] == "status" and set(data) == {"action", "task_id"}:
+                    return service.status(context, data["task_id"])
+                raise ValueError("unknown phone task request")
+
+            result = await asyncio.to_thread(_execute_phone_task)
+            return outcome_response(Outcome.success(result))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):

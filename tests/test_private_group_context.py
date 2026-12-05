@@ -57,9 +57,11 @@ class PrivateGroupContextTests(unittest.IsolatedAsyncioTestCase):
         manager = _Manager()
         session = self._session("summary", manager)
         text = await session._private_group_context(self._context(), None)
-        self.assertIn("用户：昨晚说的那本书我读完了", text)
-        self.assertIn("角色：那正好", text)
-        self.assertIn("这句不该出现在别的群", text)
+        self.assertTrue(text)
+        self.assertLessEqual(len(text), 150)
+        self.assertIn("近期有私聊互动", text)
+        self.assertNotIn("用户：昨晚说的那本书我读完了", text)
+        self.assertNotIn("这句不该出现在别的群", text)
         self.assertEqual(manager.umo, "default:FriendMessage:995051631")
 
     async def test_missing_conversation_yields_no_material(self):

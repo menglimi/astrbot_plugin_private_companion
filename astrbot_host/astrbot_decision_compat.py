@@ -28,12 +28,21 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from companion_v2.decision.client import LayaClientError
+from companion_v2.decision.schemas import (
+    PROBABILITY_TOLERANCE,
+    is_finite_unit_float,
+    validate_probability_distribution,
+)
+from companion_v2.sources.privacy import redact_secret_text
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_ONE_PROBABILITY_REL_TOL = 1e-3
-SYSTEM_ONE_PROBABILITY_ABS_TOL = 1e-3
+SYSTEM_ONE_PROBABILITY_REL_TOL = PROBABILITY_TOLERANCE
+SYSTEM_ONE_PROBABILITY_ABS_TOL = PROBABILITY_TOLERANCE
 _MAX_RESPONSE_BYTES = 1024 * 1024
+_STREAM_CHUNK_BYTES = 65536
+_MIN_CALLER_TIMEOUT_SECONDS = 0.5
+_MAX_CALLER_TIMEOUT_SECONDS = 30.0
 _MAX_COMPAT_CACHE_ENTRIES = 64
 
 _SYSTEM_ONE_ERROR_PREFIX = "system one endpoint returned an invalid "
@@ -44,28 +53,14 @@ _COMPAT_FINGERPRINTS: OrderedDict[tuple[Any, ...], bool] = OrderedDict()
 
 
 def _redact_error_text(text: str) -> str:
-    cleaned = " ".join(str(text or "").replace("\r", " ").replace("\n", " ").split())
-    if not cleaned:
-        return ""
-    cleaned = re.sub(r"https?://\S+", "[URL]", cleaned, flags=re.I)
-    cleaned = re.sub(r"(?i)\bBearer\s+\S+", "Bearer <hidden>", cleaned)
-    cleaned = re.sub(
-        r"(?i)\b(api[_-]?key|token|secret|password|authorization)\b\s*([:=])\s*\S+",
-        r"\1\2<hidden>",
-        cleaned,
-    )
-    cleaned = re.sub(r"(?<![A-Za-z0-9])(?:sk|pk|rk|ak)[_-][A-Za-z0-9._-]{6,}", "<hidden>", cleaned)
-    return cleaned[:400]
+    return redact_secret_text(text, placeholder="<hidden>", redact_urls=True)[:400]
 
 
 _PROB_EDGE_TOL = 1e-9
 
 
 def _is_finite_unit_number(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
-        return False
-    numeric = float(value)
-    return math.isfinite(numeric) and -_PROB_EDGE_TOL <= numeric <= 1.0 + _PROB_EDGE_TOL
+    return is_finite_unit_float(value) is not None
 
 
 def _clamp_unit_float(value: Any) -> float:
@@ -389,6 +384,7 @@ def validate_system_one_answers(
     *,
     rel_tol: float = SYSTEM_ONE_PROBABILITY_REL_TOL,
     abs_tol: float = SYSTEM_ONE_PROBABILITY_ABS_TOL,
+    allow_partial: bool = False,
 ) -> dict[str, Any]:
     """Validate a System-One JSON response with float32-safe probability tolerance."""
     raw_answers = body.get("answers") if isinstance(body, Mapping) else None
@@ -396,13 +392,18 @@ def validate_system_one_answers(
         raise LayaClientError("laya_response_invalid", "AstrBot System-One 判断返回缺少 answers 对象")
 
     answers: dict[str, Any] = {}
+    first_error: LayaClientError | None = None
     for head, spec in questions.items():
         raw_answer = raw_answers.get(head)
         if not isinstance(raw_answer, Mapping):
-            raise LayaClientError(
+            err = LayaClientError(
                 "laya_astrbot_provider_error",
                 f"AstrBot System-One 判断缺少问题 {head} 的答案",
             )
+            if allow_partial:
+                first_error = first_error or err
+                continue
+            raise err
         qtype = spec.get("type") if isinstance(spec, Mapping) else getattr(spec, "type", "choice")
         if qtype == "choice":
             criteria = spec.get("criteria") if isinstance(spec, Mapping) else getattr(spec, "criteria", None)
@@ -414,26 +415,34 @@ def validate_system_one_answers(
             if (
                 not isinstance(choice, str)
                 or choice not in criteria
-                or not isinstance(probs, Mapping)
-                or set(probs) != set(criteria)
                 or not _is_finite_unit_number(confidence)
-                or not all(_is_finite_unit_number(v) for v in probs.values())
             ):
-                raise LayaClientError(
+                err = LayaClientError(
                     "laya_astrbot_provider_error",
                     f"AstrBot System-One 判断返回了非法选项概率（{head}）",
                 )
-            prob_map = {str(k): _clamp_unit_float(v) for k, v in probs.items()}
-            total = sum(prob_map.values())
-            max_prob = max(prob_map.values())
-            if not (
-                math.isclose(total, 1.0, rel_tol=rel_tol, abs_tol=abs_tol)
-                and math.isclose(prob_map[choice], max_prob, rel_tol=rel_tol, abs_tol=abs_tol)
-            ):
-                raise LayaClientError(
-                    "laya_astrbot_provider_error",
-                    f"AstrBot System-One 判断概率和超出容差（{head} sum={total:.6f}）",
+                if allow_partial:
+                    first_error = first_error or err
+                    continue
+                raise err
+            try:
+                prob_map = validate_probability_distribution(
+                    probs,
+                    head=str(head),
+                    allowed_choices=criteria.keys(),
+                    choice=choice,
+                    require_nonempty=True,
+                    require_exact_keys=True,
+                    check_choice_is_argmax=True,
+                    rel_tol=rel_tol,
+                    abs_tol=abs_tol,
+                    error_code="laya_astrbot_provider_error",
                 )
+            except LayaClientError as err:
+                if allow_partial:
+                    first_error = first_error or err
+                    continue
+                raise
             answers[str(head)] = {
                 "type": "choice",
                 "choice": choice,
@@ -458,24 +467,34 @@ def validate_system_one_answers(
             )
             if (
                 not valid_score
-                or not isinstance(probs, Mapping)
                 or not isinstance(legend, Mapping)
                 or dict(legend) != expected_legend
-                or set(probs) != set(expected_legend)
                 or not _is_finite_unit_number(confidence)
-                or not all(_is_finite_unit_number(v) for v in probs.values())
             ):
-                raise LayaClientError(
+                err = LayaClientError(
                     "laya_astrbot_provider_error",
                     f"AstrBot System-One 判断返回了非法评分概率（{head}）",
                 )
-            prob_map = {str(k): _clamp_unit_float(v) for k, v in probs.items()}
-            total = sum(prob_map.values())
-            if not math.isclose(total, 1.0, rel_tol=rel_tol, abs_tol=abs_tol):
-                raise LayaClientError(
-                    "laya_astrbot_provider_error",
-                    f"AstrBot System-One 评分概率和超出容差（{head} sum={total:.6f}）",
+                if allow_partial:
+                    first_error = first_error or err
+                    continue
+                raise err
+            try:
+                prob_map = validate_probability_distribution(
+                    probs,
+                    head=str(head),
+                    allowed_choices=expected_legend.keys(),
+                    require_nonempty=True,
+                    require_exact_keys=True,
+                    rel_tol=rel_tol,
+                    abs_tol=abs_tol,
+                    error_code="laya_astrbot_provider_error",
                 )
+            except LayaClientError as err:
+                if allow_partial:
+                    first_error = first_error or err
+                    continue
+                raise
             answers[str(head)] = {
                 "type": "score",
                 "score": float(score),
@@ -485,6 +504,8 @@ def validate_system_one_answers(
             }
         else:
             raise LayaClientError("laya_contract_invalid", f"不支持的判断问题类型：{head}")
+    if allow_partial and questions and not answers:
+        raise first_error or LayaClientError("laya_astrbot_provider_error", "AstrBot System-One 判断未返回任何有效答案")
     return {"answers": answers}
 
 
@@ -534,12 +555,37 @@ def _can_reuse_provider_client(provider: object, conn: dict[str, Any]) -> bool:
     return True
 
 
+async def _read_bounded_httpx_json(response: Any) -> Any:
+    """Read an httpx response body with a strict 1 MiB streaming cap."""
+    raw_len = ""
+    headers = getattr(response, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        raw_len = str(headers.get("content-length") or "").strip()
+    if raw_len.isdigit() and int(raw_len) > _MAX_RESPONSE_BYTES:
+        raise LayaClientError("laya_response_too_large", "AstrBot System-One 判断响应超过 1 MiB")
+    aiter_bytes = getattr(response, "aiter_bytes", None)
+    if callable(aiter_bytes):
+        buf = bytearray()
+        async for chunk in aiter_bytes(chunk_size=_STREAM_CHUNK_BYTES):
+            if not chunk:
+                continue
+            if len(buf) + len(chunk) > _MAX_RESPONSE_BYTES:
+                raise LayaClientError("laya_response_too_large", "AstrBot System-One 判断响应超过 1 MiB")
+            buf.extend(chunk)
+        return json.loads(bytes(buf).decode("utf-8"))
+    content = getattr(response, "content", b"")
+    if len(content) > _MAX_RESPONSE_BYTES:
+        raise LayaClientError("laya_response_too_large", "AstrBot System-One 判断响应超过 1 MiB")
+    return response.json()
+
+
 async def ask_system_one_tolerant(
     provider: object,
     questions: Mapping[str, Any],
     state: Any,
     *,
     timeout_seconds: float | None = None,
+    allow_partial: bool = False,
 ) -> dict[str, Any]:
     """Send one System-One request using ``provider``'s own config and validate with 1e-3 tolerance."""
     conn = _extract_provider_connection(provider)
@@ -550,29 +596,43 @@ async def ask_system_one_tolerant(
             "AstrBot System-One 判断提供商缺少有效的 api_base 配置",
         )
     payload = _build_system_one_payload(conn["model"], state, questions)
-    effective_total_timeout = (
-        min(float(timeout_seconds), conn["total_timeout"])
-        if timeout_seconds is not None and timeout_seconds > 0
-        else conn["total_timeout"]
-    )
-    attempt_timeout = min(conn["timeout"], effective_total_timeout) if conn["timeout"] > 0 else effective_total_timeout
+    if timeout_seconds is not None and timeout_seconds > 0:
+        effective_total_timeout = max(
+            _MIN_CALLER_TIMEOUT_SECONDS,
+            min(_MAX_CALLER_TIMEOUT_SECONDS, float(timeout_seconds)),
+        )
+        attempt_timeout = effective_total_timeout
+    else:
+        effective_total_timeout = conn["total_timeout"]
+        attempt_timeout = min(conn["timeout"], effective_total_timeout) if conn["timeout"] > 0 else effective_total_timeout
 
     import httpx
 
+    async def _send_with_client(client: Any, *, pass_timeout: bool) -> Any:
+        stream_fn = getattr(client, "stream", None)
+        if callable(stream_fn):
+            kwargs = {"json": payload}
+            if pass_timeout:
+                kwargs["timeout"] = attempt_timeout
+            async with stream_fn("POST", base_url, **kwargs) as response:
+                response.raise_for_status()
+                return await _read_bounded_httpx_json(response)
+        kwargs = {"json": payload}
+        if pass_timeout:
+            kwargs["timeout"] = attempt_timeout
+        response = await client.post(base_url, **kwargs)
+        response.raise_for_status()
+        return await _read_bounded_httpx_json(response)
+
     async def _post_once() -> Any:
         if _can_reuse_provider_client(provider, conn):
-            response = await provider.client.post(base_url, json=payload, timeout=attempt_timeout)
-        else:
-            async with httpx.AsyncClient(
-                timeout=attempt_timeout,
-                proxy=conn["proxy"],
-                headers=conn["headers"],
-            ) as temp_client:
-                response = await temp_client.post(base_url, json=payload)
-        response.raise_for_status()
-        if len(response.content) > _MAX_RESPONSE_BYTES:
-            raise LayaClientError("laya_response_too_large", "AstrBot System-One 判断响应超过 1 MiB")
-        return response.json()
+            return await _send_with_client(provider.client, pass_timeout=True)
+        async with httpx.AsyncClient(
+            timeout=attempt_timeout,
+            proxy=conn["proxy"],
+            headers=conn["headers"],
+        ) as temp_client:
+            return await _send_with_client(temp_client, pass_timeout=False)
 
     semaphore = getattr(provider, "request_semaphore", None)
 
@@ -592,11 +652,12 @@ async def ask_system_one_tolerant(
             "AstrBot 判断提供商调用超时，本轮继续普通回复流程",
         ) from error
     except httpx.HTTPStatusError as error:
-        status = error.response.status_code
+        status = int(error.response.status_code)
         code = "laya_auth_failed" if status in {401, 403} else "laya_http_error"
         raise LayaClientError(
             code,
             f"AstrBot 判断提供商返回 HTTP {status}",
+            http_status=status,
         ) from error
     except httpx.RequestError as error:
         raise LayaClientError(
@@ -609,4 +670,4 @@ async def ask_system_one_tolerant(
             "AstrBot 判断提供商返回内容不是有效 JSON",
         ) from error
 
-    return validate_system_one_answers(body, questions)
+    return validate_system_one_answers(body, questions, allow_partial=allow_partial)

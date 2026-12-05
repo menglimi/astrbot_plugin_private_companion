@@ -12,9 +12,11 @@ produce reasons and evidence; the action comes from ``harassment.action_for``.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import json
 import logging
 import math
+import threading
 from time import time
 
 from companion_v2.decision.prompt import (
@@ -22,6 +24,7 @@ from companion_v2.decision.prompt import (
     harassment_triage_question,
     render_harassment_triage_state,
 )
+from companion_v2.memory.group.hits import DEFAULT_GROUP_SAFETY_POLICY
 from companion_v2.relationships import harassment
 
 logger = logging.getLogger(__name__)
@@ -173,25 +176,126 @@ class _State:
         self.notice_at = 0.0
 
 
+class _GroupFloodState:
+    __slots__ = ("stamps", "texts", "cooldown_until")
+
+    def __init__(self):
+        self.stamps = []
+        self.texts = []
+        self.cooldown_until = 0.0
+
+
 def _normalized(text):
     return "".join(char for char in (text or "").casefold() if char.isalnum() or "\u4e00" <= char <= "\u9fff")
 
 
 class HarassmentGuard:
     def __init__(self):
-        self._states = {}
+        self._states: OrderedDict[tuple[str, str], _State] = OrderedDict()
+        self._group_states: OrderedDict[tuple[str, str], _GroupFloodState] = OrderedDict()
+        self._state_lock = threading.Lock()
 
     def _state(self, key):
-        state = self._states.get(key)
-        if state is None:
-            state = self._states[key] = _State()
+        with self._state_lock:
+            state = self._states.get(key)
+            if state is not None:
+                self._states.move_to_end(key)
+                return state
+            state = _State()
+            self._states[key] = state
             if len(self._states) > MAX_TRACKED:
-                self._states.pop(next(iter(self._states)), None)
-        return state
+                self._states.popitem(last=False)
+            return state
+
+    def _group_state(self, key):
+        with self._state_lock:
+            state = self._group_states.get(key)
+            if state is not None:
+                self._group_states.move_to_end(key)
+                return state
+            state = _GroupFloodState()
+            self._group_states[key] = state
+            if len(self._group_states) > MAX_TRACKED:
+                self._group_states.popitem(last=False)
+            return state
+
+    @staticmethod
+    def _notice_for(settings, state, now: float) -> str:
+        """Honor notice_cooldown_hours so repeated violations do not spam warning text."""
+        if settings.get("notice_mode") != "text":
+            return ""
+        text = str(settings.get("notice_text") or "")
+        if not text:
+            return ""
+        cooldown_seconds = max(0.0, float(settings.get("notice_cooldown_hours", 0) or 0)) * 3600.0
+        if cooldown_seconds > 0.0 and state.notice_at > 0.0 and (now - state.notice_at) < cooldown_seconds:
+            return ""
+        state.notice_at = now
+        return text
 
     @staticmethod
     def _window(stamps, now, window):
         return [moment for moment in stamps if now - moment <= window]
+
+    def check_group_member(
+        self,
+        *,
+        scope,
+        user_id,
+        text="",
+        mentions=0,
+        now=None,
+        burst_window_seconds: float = 5.0,
+        burst_max_messages: int = 5,
+        duplicate_window_seconds: float = 15.0,
+        duplicate_max_repeats: int = 4,
+        cooldown_seconds: float = 30.0,
+        policy=DEFAULT_GROUP_SAFETY_POLICY,
+    ):
+        """Lightweight real-time single-member group flood & @-bombardment short cooldown."""
+        now_ts = time() if now is None else float(now)
+        scope_s, user_s = str(scope or ""), str(user_id or "")
+        if not scope_s or not user_s:
+            return {"blocked": False}
+        state = self._group_state((scope_s, user_s))
+        with self._state_lock:
+            if state.cooldown_until > now_ts:
+                return {
+                    "blocked": True,
+                    "action": "group_cooldown",
+                    "reasons": ("cooldown_active",),
+                    "until": state.cooldown_until,
+                }
+            state.stamps = [m for m in state.stamps if now_ts - m <= burst_window_seconds]
+            state.stamps.append(now_ts)
+            reasons = []
+            if len(state.stamps) > burst_max_messages:
+                reasons.append("burst")
+            effective_mentions = max(
+                int(mentions or 0),
+                str(text or "").count(policy.mention_marker),
+            )
+            if effective_mentions >= policy.mention_threshold:
+                reasons.append("mention")
+            normalized = _normalized(text)
+            if normalized:
+                state.texts.append((now_ts, normalized))
+            state.texts = [
+                (m, val) for m, val in state.texts if now_ts - m <= duplicate_window_seconds
+            ][-MAX_TEXTS:]
+            if normalized:
+                repeats = sum(1 for _, val in state.texts if val == normalized)
+                if repeats >= duplicate_max_repeats:
+                    reasons.append("duplicate")
+            if not reasons:
+                return {"blocked": False}
+            state.cooldown_until = now_ts + max(5.0, float(cooldown_seconds))
+            return {
+                "blocked": True,
+                "action": "group_cooldown",
+                "reasons": tuple(reasons),
+                "until": state.cooldown_until,
+            }
 
     def check(self, runtime, *, scope, user_id, text, mentions=0, media=False, now=None):
         """Return {"blocked": bool, "action": str, "reasons": [...], ...} for one message."""
@@ -221,7 +325,7 @@ class HarassmentGuard:
             state.strikes = 0
         state.strikes = min(strike + 1, MAX_STRIKES)
         state.last_strike = now
-        strong = "keyword" in reasons
+        strong = "keyword_strong" in reasons
         action, hours = harassment.action_for(settings, state.strikes, strong=strong)
         evidence = harassment.evidence_text(reasons, details)
         dry = bool(settings.get("dry_run"))
@@ -234,9 +338,9 @@ class HarassmentGuard:
             runtime, scope=scope, user_id=user_id, kind=action, reasons=reasons,
             evidence=evidence, strike=state.strikes, hours=hours,
             seconds=settings["cooldown_seconds"] if action == "cooldown" else 0, at=now)
-        state.notice_at = now
+        notice = self._notice_for(settings, state, now)
         return {"blocked": True, "entry": entry, "action": action, "reasons": tuple(reasons),
-                "notice": settings.get("notice_text") if settings.get("notice_mode") == "text" else ""}
+                "notice": notice}
 
     async def check_async(
         self,
@@ -253,9 +357,10 @@ class HarassmentGuard:
         recent_messages=(),
         timeout_seconds: float = HARASSMENT_JUDGE_TIMEOUT_SECONDS,
     ):
-        """Run deterministic check first, then optional Laya/LLM semantic boundary triage."""
+        """Run deterministic check + SQLite/regex off the event loop, then optional semantic triage."""
         now_ts = time() if now is None else float(now)
-        base = self.check(
+        base = await asyncio.to_thread(
+            self.check,
             runtime,
             scope=scope,
             user_id=user_id,
@@ -269,7 +374,7 @@ class HarassmentGuard:
         scope_s, user_s = str(scope or ""), str(user_id or "")
         if not scope_s or not user_s or runtime is None or not str(text or "").strip():
             return base
-        settings = harassment.read_settings(runtime)
+        settings = await asyncio.to_thread(harassment.read_settings, runtime)
         if not settings.get("enabled") or not settings.get("judge_enabled"):
             return base
         if settings.get("exempt_admins") and user_s in harassment._items(settings.get("exempt_ids")):
@@ -292,70 +397,73 @@ class HarassmentGuard:
         if confidence is not None and confidence < threshold:
             return {**base, "judge": triage}
 
-        state = self._state((scope_s, user_s))
-        strike, decayed = harassment.strike_for(
-            settings, {"strikes": state.strikes, "last_strike": state.last_strike}, now_ts,
-        )
-        if decayed:
-            state.strikes = 0
-        state.strikes = min(strike + 1, MAX_STRIKES)
-        state.last_strike = now_ts
-        reasons = ["judge"]
-        strong = category == "harassment"
-        action, hours = harassment.action_for(settings, state.strikes, strong=strong)
-        conf_suffix = f"（{round(confidence * 100)}%）" if confidence is not None else ""
-        detail = f"语义分诊：{_CATEGORY_LABELS.get(category, category)}{conf_suffix}"
-        evidence = harassment.evidence_text(reasons, detail)
-        dry = bool(settings.get("dry_run"))
-        harassment.record_audit(
-            runtime,
-            scope=scope_s,
-            user_id=user_s,
-            action=("would_" + action) if dry else action,
-            reasons=reasons,
-            evidence=evidence,
-            at=now_ts,
-        )
-        if dry:
+        def _apply_triage():
+            state = self._state((scope_s, user_s))
+            strike, decayed = harassment.strike_for(
+                settings, {"strikes": state.strikes, "last_strike": state.last_strike}, now_ts,
+            )
+            if decayed:
+                state.strikes = 0
+            state.strikes = min(strike + 1, MAX_STRIKES)
+            state.last_strike = now_ts
+            reasons = ["judge"]
+            strong = category == "harassment"
+            action, hours = harassment.action_for(settings, state.strikes, strong=strong)
+            conf_suffix = f"（{round(confidence * 100)}%）" if confidence is not None else ""
+            detail = f"语义分诊：{_CATEGORY_LABELS.get(category, category)}{conf_suffix}"
+            evidence = harassment.evidence_text(reasons, detail)
+            dry = bool(settings.get("dry_run"))
+            harassment.record_audit(
+                runtime,
+                scope=scope_s,
+                user_id=user_s,
+                action=("would_" + action) if dry else action,
+                reasons=reasons,
+                evidence=evidence,
+                at=now_ts,
+            )
+            if dry:
+                return {
+                    "blocked": False,
+                    "dry_run": True,
+                    "action": action,
+                    "reasons": tuple(reasons),
+                    "judge": triage,
+                }
+            entry = harassment.add_entry(
+                runtime,
+                scope=scope_s,
+                user_id=user_s,
+                kind=action,
+                reasons=reasons,
+                evidence=evidence,
+                strike=state.strikes,
+                hours=hours,
+                seconds=settings["cooldown_seconds"] if action == "cooldown" else 0,
+                at=now_ts,
+            )
+            notice = self._notice_for(settings, state, now_ts)
             return {
-                "blocked": False,
-                "dry_run": True,
+                "blocked": True,
+                "entry": entry,
                 "action": action,
                 "reasons": tuple(reasons),
+                "notice": notice,
                 "judge": triage,
             }
-        entry = harassment.add_entry(
-            runtime,
-            scope=scope_s,
-            user_id=user_s,
-            kind=action,
-            reasons=reasons,
-            evidence=evidence,
-            strike=state.strikes,
-            hours=hours,
-            seconds=settings["cooldown_seconds"] if action == "cooldown" else 0,
-            at=now_ts,
-        )
-        state.notice_at = now_ts
-        return {
-            "blocked": True,
-            "entry": entry,
-            "action": action,
-            "reasons": tuple(reasons),
-            "notice": settings.get("notice_text") if settings.get("notice_mode") == "text" else "",
-            "judge": triage,
-        }
+
+        return await asyncio.to_thread(_apply_triage)
 
     def _detect(self, settings, state, text, mentions, media, now):
         reasons, details = [], []
         lowered = (text or "").casefold()
         strong = [word for word in harassment.keywords_strong(settings) if word.casefold() in lowered]
         if strong:
-            reasons.append("keyword")
+            reasons.append("keyword_strong")
             details.append("强词：%s" % "、".join(strong[:3]))
         weak = [word for word in harassment.keywords_weak(settings) if word.casefold() in lowered]
         if weak:
-            reasons.append("keyword")
+            reasons.append("keyword_weak")
             details.append("弱词：%s" % "、".join(weak[:3]))
         regex = harassment.regex_hit(settings, text)
         if regex:
@@ -487,4 +595,7 @@ class HarassmentGuard:
         )
 
     def reset(self, scope, user_id):
-        self._states.pop((str(scope or ""), str(user_id or "")), None)
+        key = (str(scope or ""), str(user_id or ""))
+        with self._state_lock:
+            self._states.pop(key, None)
+            self._group_states.pop(key, None)

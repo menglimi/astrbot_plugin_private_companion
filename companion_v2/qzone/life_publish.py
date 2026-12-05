@@ -657,6 +657,25 @@ def looks_like_ai_diary_essay(text: str, *, cadence: CadenceGuidance | None = No
     return bool(reasons), tuple(reasons)
 
 
+def build_privacy_cleanup_request(text: str, *, profile=None, style=""):
+    """Single-shot rewrite prompt when public_text_guard flags private/internal leakage."""
+    system = (
+        "你在帮角色把一条准备发到公开 QQ 空间的说说草稿做隐私脱敏改写。"
+        "这是对 QQ 好友公开的说说：严禁提及私聊、私密称呼/老大/主人、内部系统/插件/模型/提示词、"
+        "以及任何联系方式、账号或密钥。保留可公开的日常片段，只输出改写后的纯正文。"
+    )
+    parts = []
+    facts = profile_line(profile)
+    if facts:
+        parts.append("角色资料：" + facts)
+    extra = _clean(style, MAX_STYLE_CHARS)
+    if extra:
+        parts.append("口吻参考：" + extra)
+    parts.append("原草稿：\n" + str(text or "").strip())
+    parts.append("改写要求：去掉所有私聊称呼、内部术语与敏感信息，保留自然公开的生活感，只输出正文。")
+    return {"system": system, "prompt": "\n\n".join(parts)}
+
+
 def build_concise_trim_request(text: str, *, profile=None, style="", cadence: CadenceGuidance | None = None):
     """Build a single-shot concise rewrite prompt when post-draft screening flags an essay."""
     guidance = cadence or cadence_profile(())
@@ -724,14 +743,18 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
         active_slot = LENGTH_SLOTS["micro"]
 
     if preset == "classic_diary":
-        system = ("你就是这个人，用自己的口吻写 QQ 空间说说。只写你真实经历过或正在经历的"
-                  "日常、感受和观察，不编造没有发生的事，不提 AI、模型、插件或提示词，"
+        system = ("你就是这个人，用自己的口吻写 QQ 空间说说。QQ 空间是对好友公开的动态，不是私密日记；"
+                  "只写可公开的真实日常、感受和观察，严禁提及私聊、私密称呼/老大/主人、联系方式或密钥，"
+                  "不编造没有发生的事，不提 AI、模型、插件或提示词，"
                   "不写系统说明，不把计划写成已经发生。")
     else:
         system = ("你就是这个人，正在用手机随手发一条自己的 QQ 空间说说。\n"
                   "QQ 空间是给好友列表看的随手切片，不是私密日记，也不是语文作文。\n"
+                  "严禁提及私聊、私密称呼/老大/主人、联系方式或密钥；"
                   "只取材于你真实经历或正在进行的日常，不编造未发生的事，不提 AI、模型、插件或提示词，"
                   "不写系统说明，不把未发生的计划写成已发生。")
+
+    from companion_v2.sources.privacy import redact_public_text
 
     facts = profile_line(profile)
     voice = voice_block(profile)
@@ -745,8 +768,12 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
         fragments.append("当前微妙心绪（可选自然带出，不指名道姓、不搬运私聊原话）：" + spill)
     memory = _diary_block(diary)
     if memory:
+        memory = redact_public_text(memory)
         if preset == "classic_diary":
-            fragments.append("最近日记（仅作生活素材，不要照抄，也不要提到日记本身）：\n" + memory)
+            fragments.append(
+                "最近日记（仅作生活素材，不要照抄，不要提到日记本身，并默认过滤私聊、私密称呼与敏感信息）：\n"
+                + memory
+            )
         else:
             fragments.append(
                 "最近生活线索（来自最近日记，仅作事实参考，严禁把日记缩写或改写成小作文；"

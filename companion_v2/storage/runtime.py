@@ -675,6 +675,12 @@ class StorageRuntime:
             "ON proactive_contacts(origin_key, created_at DESC) "
             "WHERE json_extract(record_json, '$.poke') IS NOT NULL",
         ),
+        (
+            "laya_decision_events",
+            "laya_decision_events_observed_idx",
+            "CREATE INDEX IF NOT EXISTS laya_decision_events_observed_idx "
+            "ON laya_decision_events(observed_at DESC, status)",
+        ),
     )
 
     _STARTUP_WAL_TRUNCATE_MIN_BYTES = 8 * 1024 * 1024
