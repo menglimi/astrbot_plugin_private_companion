@@ -860,6 +860,27 @@ class TogetherActivityMethods:
                 expected_revision=expected_rev,
             )
             room.shared_experience_revision = saved_rev
+            try:
+                from companion_v2.references.service import owner_key as role_owner_key
+                from companion_v2.role_work.shared_activity_seed import (
+                    build_together_diary_seed, local_date_for, record_shared_activity_diary_seed,
+                )
+                application, context = resolved
+                seed = build_together_diary_seed(
+                    owner_key=role_owner_key(context),
+                    scope_key=context.key,
+                    room_id=room.room_id,
+                    mode=room.mode,
+                    title=title,
+                    summary=summary,
+                    chapter_or_progress=short_topic,
+                    local_date=local_date_for(now, application=application, context=context),
+                    observed_at=now,
+                    epoch=epoch,
+                )
+                await asyncio.to_thread(record_shared_activity_diary_seed, application.runtime, seed)
+            except Exception:
+                logger.debug('[TogetherCompanion] 共同经历日记种子写入跳过', exc_info=True)
         await self._push_external_shared_experience(resolved, room, summary=summary, now=now, epoch=epoch)
         room.shared_experience_last_fingerprint = fingerprint
         room.shared_experience_epoch = epoch

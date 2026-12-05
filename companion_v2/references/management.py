@@ -25,7 +25,7 @@ from companion_v2.conversation.media.external_generated_album import ExternalIma
 from companion_v2.conversation.media.models import MAX_IMAGE_BYTES, ImageDescriptor
 from companion_v2.conversation.media.output_settings import effective_settings as image_settings, parse_scene_presets
 from companion_v2.execution.models import TaskContext, TaskError, digest, require
-from companion_v2.foundation.refs import ScopeKind, ScopeRef
+from companion_v2.foundation.refs import ReferenceValidationError, ScopeKind, ScopeRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.identity_policy.personas import PersonaDirectory
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
@@ -49,6 +49,8 @@ from companion_v2.references.models import (
     ReferenceSource,
     ReferenceState,
     WardrobeItem,
+    WardrobeOutfit,
+    WardrobeSlot,
 )
 from companion_v2.references.repositories import ReferenceAssetRepository
 from companion_v2.references.service import OWNED_REFERENCE_PREFIX
@@ -56,6 +58,7 @@ from companion_v2.references.wardrobe import (
     GROUP as WARDROBE_GROUP,
     WardrobeConfigurationOwner,
     configuration_fields as wardrobe_fields,
+    seed_starter_wardrobe,
 )
 from companion_v2.storage.generated_album import (
     ALBUM_HIDDEN_KEY_PREFIX, album_filename, hidden_album_ids, sync_generated_album_folder,
@@ -396,6 +399,43 @@ def _asset_view(repository, owner, asset):
     }
 
 
+def _wardrobe_item_view(item: WardrobeItem) -> dict:
+    return {
+        "item_id": item.item_id,
+        "name": item.name,
+        "description": item.description,
+        "tags": item.tags,
+        "asset_id": item.asset_id,
+        "state": item.state.value,
+        "revision": item.revision,
+        "slot": item.slot.value,
+        "style_tags": item.style_tags,
+        "season_tags": item.season_tags,
+        "last_worn_at": item.last_worn_at,
+        "rotation_cooldown_days": item.rotation_cooldown_days,
+    }
+
+
+def _wardrobe_outfit_view(outfit: WardrobeOutfit) -> dict:
+    return {
+        "outfit_id": outfit.outfit_id,
+        "name": outfit.name,
+        "description": outfit.description,
+        "slot_items": outfit.slots_dict(),
+        "style_tags": outfit.style_tags,
+        "season_tags": outfit.season_tags,
+        "weather_tags": outfit.weather_tags,
+        "last_worn_at": outfit.last_worn_at,
+        "rotation_cooldown_days": outfit.rotation_cooldown_days,
+        "is_preset": outfit.is_preset,
+        "state": outfit.state.value,
+        "revision": outfit.revision,
+    }
+
+
+_VALID_SEASONS = frozenset({"spring", "summer", "autumn", "winter"})
+
+
 class ReferenceMaterialManagement:
     """Control-plane facade; its caller must supply the host-pinned role context."""
 
@@ -458,6 +498,10 @@ class ReferenceMaterialManagement:
         withdrawn_items = self.repository.list_items(owner, state=ReferenceState.WITHDRAWN, order_by_updated=True)
         items = (*active_items, *withdrawn_items)
         withdrawn_total = self.repository.count_items(owner, state=ReferenceState.WITHDRAWN)
+        active_outfits = self.repository.list_outfits(owner, state=ReferenceState.ACTIVE)
+        withdrawn_outfits = self.repository.list_outfits(owner, state=ReferenceState.WITHDRAWN)
+        outfits = (*active_outfits, *withdrawn_outfits)
+        withdrawn_outfits_total = self.repository.count_outfits(owner, state=ReferenceState.WITHDRAWN)
         reference_views = []
         for asset in assets:
             view = _asset_view(self.repository, owner, asset)
@@ -487,11 +531,10 @@ class ReferenceMaterialManagement:
             "settings": {"references": reference_options, "wardrobe": wardrobe_options},
             "scene_presets": parse_scene_presets(image_settings(self.runtime, context)["scene_presets_json"]),
             "references": reference_views,
-            "wardrobe": [{"item_id": item.item_id, "name": item.name,
-                          "description": item.description, "tags": item.tags,
-                          "asset_id": item.asset_id, "state": item.state.value,
-                          "revision": item.revision} for item in items],
+            "wardrobe": [_wardrobe_item_view(item) for item in items],
             "wardrobe_counts": {"active": len(active_items), "withdrawn": withdrawn_total},
+            "wardrobe_outfits": [_wardrobe_outfit_view(outfit) for outfit in outfits],
+            "wardrobe_outfit_counts": {"active": len(active_outfits), "withdrawn": withdrawn_outfits_total},
             "daily_outfit": daily,
         }
 
@@ -1176,40 +1219,141 @@ class ReferenceMaterialManagement:
         return {"withdrawn": bool(self.repository.withdraw(
             owner, asset_id, updated_at=at, expected_revision=expected_revision))}
 
+    @staticmethod
+    def _tag_list(values, *, code, label):
+        if type(values) is not list or any(type(tag) is not str for tag in values):
+            raise TaskError(code, f"{label} must be a list of text labels")
+        return tuple(sorted(values))
+
+    @staticmethod
+    def _cooldown(value):
+        if type(value) is not int or isinstance(value, bool) or not 0 <= value <= 365:
+            raise TaskError("wardrobe_cooldown_invalid", "rotation_cooldown_days must be an integer from 0 to 365")
+        return value
+
     def register_wardrobe_item(self, operator, context, *, at, operation_key, name,
-                               description="", tags=(), asset_id=None):
+                               description="", tags=(), asset_id=None, slot=WardrobeSlot.WHOLE.value,
+                               style_tags=None, season_tags=None, rotation_cooldown_days=0):
         owner = self._admit(operator, context, at)
         _reference_options, wardrobe_options = self._settings(context)
         if not wardrobe_options["enabled"]:
             raise TaskError("wardrobe_disabled", "turn on the wardrobe before adding entries")
         operation_key = self._operation_key(operation_key)
-        if type(tags) is not list or any(type(tag) is not str for tag in tags):
-            raise TaskError("wardrobe_tags_invalid", "wardrobe tags must be a list of text labels")
+        clean_tags = self._tag_list(tags, code="wardrobe_tags_invalid", label="wardrobe tags")
+        clean_style = (() if style_tags is None
+                       else self._tag_list(style_tags, code="wardrobe_tags_invalid", label="style_tags"))
+        clean_season = (() if season_tags is None
+                        else self._tag_list(season_tags, code="wardrobe_tags_invalid", label="season_tags"))
+        if type(slot) is not str:
+            raise TaskError("wardrobe_slot_invalid", "wardrobe slot must be a supported slot name")
+        try:
+            coerced_slot = WardrobeSlot(slot.strip().lower())
+        except ValueError as error:
+            raise TaskError("wardrobe_slot_invalid", "wardrobe slot is unsupported") from error
+        cooldown = self._cooldown(rotation_cooldown_days)
         if asset_id is not None:
             linked = self.repository.get(owner, asset_id) if type(asset_id) is str else None
             if (linked is None or linked.state is not ReferenceState.ACTIVE
                     or ReferenceRole.OUTFIT.value not in self.repository.roles_of(owner, asset_id)):
                 raise TaskError("wardrobe_reference_invalid", "a wardrobe picture must be an active outfit reference")
         identifier = "wardrobe_" + digest(["role-wardrobe-registration.v1", owner, operation_key])[:48]
-        item = WardrobeItem(item_id=identifier, name=name, description=description,
-                            tags=tuple(sorted(tags)), asset_id=asset_id,
-                            source=ReferenceSource.OPERATOR)
+        try:
+            item = WardrobeItem(
+                item_id=identifier, name=name, description=description,
+                tags=clean_tags, asset_id=asset_id, source=ReferenceSource.OPERATOR,
+                slot=coerced_slot, style_tags=clean_style, season_tags=clean_season,
+                rotation_cooldown_days=cooldown,
+            )
+        except ReferenceValidationError as error:
+            raise TaskError("wardrobe_item_invalid", str(error)) from error
         existing = self.repository.get_item(owner, identifier)
         if existing is not None:
             if any(getattr(existing, field) != getattr(item, field) for field in (
-                    "item_id", "name", "description", "tags", "asset_id", "source")):
+                    "item_id", "name", "description", "tags", "asset_id", "source",
+                    "slot", "style_tags", "season_tags", "rotation_cooldown_days")):
                 raise TaskError("wardrobe_operation_conflict", "this wardrobe operation key already names another item")
-            return {"item_id": existing.item_id, "name": existing.name, "asset_id": existing.asset_id,
-                    "state": existing.state.value, "revision": existing.revision}
+            return _wardrobe_item_view(existing)
         stored = self.repository.put_item(owner, item, created_at=at)
-        return {"item_id": stored.item_id, "name": stored.name, "asset_id": stored.asset_id,
-                "state": stored.state.value, "revision": stored.revision}
+        return _wardrobe_item_view(stored)
 
     def withdraw_wardrobe_item(self, operator, context, item_id, *, at):
         owner = self._admit(operator, context, at)
         if type(item_id) is not str or not item_id:
             raise TaskError("wardrobe_item_missing", "select one wardrobe item")
         return {"withdrawn": bool(self.repository.withdraw_item(owner, item_id, updated_at=at))}
+
+    def list_wardrobe_outfits(self, operator, context, *, at):
+        owner = self._admit(operator, context, at)
+        active = self.repository.list_outfits(owner, state=ReferenceState.ACTIVE)
+        withdrawn = self.repository.list_outfits(owner, state=ReferenceState.WITHDRAWN)
+        return {
+            "outfits": [_wardrobe_outfit_view(outfit) for outfit in (*active, *withdrawn)],
+            "counts": {
+                "active": len(active),
+                "withdrawn": self.repository.count_outfits(owner, state=ReferenceState.WITHDRAWN),
+            },
+        }
+
+    def register_wardrobe_outfit(self, operator, context, *, at, operation_key, name, slot_items,
+                                 description="", style_tags=None, season_tags=None,
+                                 weather_tags=None, rotation_cooldown_days=3):
+        owner = self._admit(operator, context, at)
+        _reference_options, wardrobe_options = self._settings(context)
+        if not wardrobe_options["enabled"]:
+            raise TaskError("wardrobe_disabled", "turn on the wardrobe before adding outfits")
+        operation_key = self._operation_key(operation_key)
+        if (type(slot_items) is not dict or not slot_items
+                or any(type(slot) is not str or type(item_id) is not str for slot, item_id in slot_items.items())):
+            raise TaskError("wardrobe_outfit_slots_invalid", "slot_items must map slot names to wardrobe item IDs")
+        clean_style = (() if style_tags is None
+                       else self._tag_list(style_tags, code="wardrobe_tags_invalid", label="style_tags"))
+        clean_season = (() if season_tags is None
+                        else self._tag_list(season_tags, code="wardrobe_tags_invalid", label="season_tags"))
+        clean_weather = (() if weather_tags is None
+                         else self._tag_list(weather_tags, code="wardrobe_tags_invalid", label="weather_tags"))
+        cooldown = self._cooldown(rotation_cooldown_days)
+        identifier = "outfit_" + digest(["role-wardrobe-outfit-registration.v1", owner, operation_key])[:48]
+        try:
+            outfit = WardrobeOutfit(
+                outfit_id=identifier,
+                name=name,
+                description=description,
+                slot_items=tuple(sorted((slot.strip().lower(), item_id.strip()) for slot, item_id in slot_items.items())),
+                style_tags=clean_style,
+                season_tags=clean_season,
+                weather_tags=clean_weather,
+                rotation_cooldown_days=cooldown,
+                source=ReferenceSource.OPERATOR,
+            )
+        except ReferenceValidationError as error:
+            raise TaskError("wardrobe_outfit_invalid", str(error)) from error
+        existing = self.repository.get_outfit(owner, identifier)
+        if existing is not None:
+            if any(getattr(existing, field) != getattr(outfit, field) for field in (
+                    "outfit_id", "name", "description", "slot_items",
+                    "style_tags", "season_tags", "weather_tags", "rotation_cooldown_days", "source")):
+                raise TaskError("wardrobe_operation_conflict", "this outfit operation key already names another outfit")
+            return _wardrobe_outfit_view(existing)
+        stored = self.repository.put_outfit(owner, outfit, created_at=at)
+        return _wardrobe_outfit_view(stored)
+
+    def withdraw_wardrobe_outfit(self, operator, context, outfit_id, *, at):
+        owner = self._admit(operator, context, at)
+        if type(outfit_id) is not str or not outfit_id:
+            raise TaskError("wardrobe_outfit_missing", "select one wardrobe outfit")
+        return {"withdrawn": bool(self.repository.withdraw_outfit(owner, outfit_id, updated_at=at))}
+
+    def install_starter_wardrobe(self, operator, context, *, at, season=None):
+        owner = self._admit(operator, context, at)
+        _reference_options, wardrobe_options = self._settings(context)
+        if not wardrobe_options["enabled"]:
+            raise TaskError("wardrobe_disabled", "turn on the wardrobe before installing starter presets")
+        clean_season = None
+        if season is not None and season != "":
+            if type(season) is not str or season.strip().lower() not in _VALID_SEASONS:
+                raise TaskError("wardrobe_season_invalid", "season must be spring, summer, autumn, or winter")
+            clean_season = season.strip().lower()
+        return seed_starter_wardrobe(self.repository, owner, created_at=at, season=clean_season)
 
     def select_daily_outfit(self, operator, context, item_id, *, at):
         owner = self._admit(operator, context, at)

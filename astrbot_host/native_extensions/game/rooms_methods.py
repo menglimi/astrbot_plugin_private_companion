@@ -2,7 +2,7 @@
 from __future__ import annotations
 from .common import *
 from ..usage import tracked_text_chat
-from .native_context import resolve_room_context, room_background
+from .native_context import current_room_context, resolve_room_context, room_background
 
 class GameRoomsMethods:
 
@@ -306,6 +306,7 @@ class GameRoomsMethods:
             return
         if event_name == 'game_finished':
             self._remember_private_game_result(room, payload)
+            self._record_game_diary_seed(room, payload)
             result = self._round_result_text(room, payload, reveal_answer=True)
             self._schedule_commentary(room, f'{game_label}本局结果是：{result}。请像刚一起玩完这一局的搭档一样，回应具体结果和刚才的情绪，可以轻轻回顾一个关键瞬间或自然地期待下一局，不要把输赢说成关系受伤，也不要强行邀约。', priority='finish')
             return
@@ -323,6 +324,68 @@ class GameRoomsMethods:
         if not user_qq:
             return
         self._recent_private_game_results[room.session_id] = _RecentPrivateGameResult(room_id=room.room_id, user_qq=user_qq, summary=self._private_result_summary(room, payload))
+
+    def _record_game_diary_seed(self, room: GameRoom, payload: dict[str, Any]):
+        """Best-effort pure-domain diary seed emission when a private game finishes."""
+        try:
+            if getattr(room, 'source', '') != 'private':
+                return None
+            resolved = current_room_context(self, room)
+            if resolved is None:
+                return None
+            application = resolved.application
+            context = resolved.context
+            runtime = getattr(application, 'runtime', None)
+            if runtime is None or not callable(getattr(runtime, 'transaction', None)):
+                return None
+            from datetime import datetime, timezone
+            from companion_v2.references.service import owner_key as role_owner_key
+            from companion_v2.role_work.shared_activity_seed import (
+                build_game_diary_seed, local_date_for, record_shared_activity_diary_seed,
+            )
+            now = application.now() if callable(getattr(application, 'now', None)) else datetime.now(timezone.utc)
+            raw_result = str(
+                payload.get('result') or payload.get('outcome') or payload.get('winner') or ''
+            ).strip().lower()
+            outcome = (
+                'bot_win' if raw_result in {'bot', 'bot_win', 'ai', 'ai_win'}
+                else 'player_win' if raw_result in {'human', 'human_win', 'player', 'player_win', 'user', 'user_win'}
+                else 'draw' if raw_result in {'draw', 'tie'}
+                else 'milestone' if raw_result in {'cooperative_success', 'milestone'}
+                else 'completed'
+            )
+            score = getattr(room, 'current_score', None)
+            score_summary = (
+                f"累计玩家 {score.human_wins} 胜 / 角色 {score.bot_wins} 胜 / 平 {score.draws}"
+                if score is not None else ''
+            )
+            game_obj = getattr(room, 'game', None)
+            moves = len(getattr(game_obj, 'history', ()) or getattr(game_obj, 'moves', ()) or ())
+            seed = build_game_diary_seed(
+                owner_key=role_owner_key(context),
+                scope_key=context.key,
+                room_id=room.room_id,
+                game_type=str(getattr(room, 'game_type', 'game') or 'game'),
+                outcome=outcome,
+                score_summary=score_summary,
+                moves=moves,
+                local_date=local_date_for(now, application=application, context=context),
+                observed_at=now,
+            )
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                record_shared_activity_diary_seed(runtime, seed)
+                return None
+            task = loop.create_task(asyncio.to_thread(record_shared_activity_diary_seed, runtime, seed))
+            tasks = getattr(self, '_background_tasks', None)
+            if isinstance(tasks, set):
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+            return task
+        except Exception:
+            logger.debug('[GameCompanion] 对局日记种子写入跳过', exc_info=True)
+            return None
 
     async def submit_room_chat(self, room: GameRoom, text: str, *, visitor_token: str) -> dict[str, Any]:
         """Handle one isolated WebUI conversation turn without sending to QQ."""
