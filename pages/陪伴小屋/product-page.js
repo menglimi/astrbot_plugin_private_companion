@@ -107,7 +107,21 @@ window.CompanionProduct = (() => {
     role_profile_configuration_invalid:"角色档案没有通过校验：头像需为 24 KB 以内的 JPEG，单个字段与整份档案都有字数上限。草稿已保留，请调整后再保存。",
     configuration_request_invalid:"配置请求未通过校验，请重新读取后重试。",
     configuration_revision_conflict:"配置已经更新。草稿已保留，读取新版本后再核对。",
-    configuration_storage_unavailable:"配置存储暂时不可用，这次没有写入；请稍后重新保存。"};
+    configuration_storage_unavailable:"配置存储暂时不可用，这次没有写入；请稍后重新保存。",
+    /* 上下文编辑器错误码全中文化，避免裸露英文机器码。 */
+    context_editor_umo_required:"请先选择要查看的对话会话。",
+    context_editor_conflict:"该会话历史刚才已有新变化，已阻止覆盖；请刷新会话后再操作。",
+    context_editor_index_out_of_range:"所选消息序号已变化，请刷新会话后重试。",
+    context_editor_invalid_role:"消息角色无效，仅支持用户、角色、系统或工具。",
+    context_editor_invalid_content:"消息内容格式无效或超过长度限制，请调整后再保存。",
+    context_editor_request_invalid:"上下文编辑请求无效，请刷新页面后重试。",
+    context_history_corrupt:"该会话原始历史记录格式损坏，无法安全解析。",
+    context_history_too_large:"会话历史超过安全大小上限，无法继续写入。",
+    context_snapshot_not_found:"所选回滚快照不存在或已被新快照轮替，请刷新快照列表。",
+    context_snapshot_storage_unavailable:"快照存储目录暂不可用，请检查插件数据目录权限。",
+    conversation_manager_unavailable:"当前宿主会话管理器暂不可用，请确认 AstrBot 正在运行。",
+    conversation_not_found:"未找到所选会话，请刷新会话列表。",
+    conversation_update_unavailable:"当前宿主不支持写回会话历史。"};
   /* 主题六套，按明暗分两组，每套对应小屋的一个时段或陈设风格。
      色值不在这里写——tokens.css 是唯一色源，这里只有名字与分组。
      色卡预览靠给元素套上 data-theme 真实渲染，而不是各写一份色值副本
