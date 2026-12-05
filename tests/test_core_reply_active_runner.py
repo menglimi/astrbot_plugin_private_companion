@@ -16,7 +16,7 @@ from astrbot_host.core_reply_tool_dispatch import active_core_runner
 
 
 FOLLOW_UP = "astrbot.core.pipeline.process_stage.follow_up"
-UMO = "default:GroupMessage:460973561"
+UMO = "default:GroupMessage:123456"
 
 
 def _legacy_registry(mapping):
@@ -24,11 +24,6 @@ def _legacy_registry(mapping):
     module = types.ModuleType(FOLLOW_UP)
     module._ACTIVE_AGENT_RUNNERS = mapping
     return patch.dict(sys.modules, {FOLLOW_UP: module})
-
-
-
-def _turn(event, run_context, runner):
-    return NS(context=NS(event=event), _output_turn=NS(session=NS(_runner=runner)))
 
 
 def _run_context(event, *, output_turn=None, runtime=None):
