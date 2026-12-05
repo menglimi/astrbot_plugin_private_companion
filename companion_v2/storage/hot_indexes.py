@@ -1,0 +1,336 @@
+"""Idempotent hot-table composite, partial, and JSON expression indexes.
+
+Installs targeted read-path indexes for the three highest-churn tables
+(``proactive_contacts``, ``background_deliveries``, and ``laya_decision_events``)
+without altering table DDL or colliding with forward-compatible schema versions.
+
+Why expression / partial indexes instead of ``ALTER TABLE ... GENERATED ALWAYS``:
+1. Existing queries across proactive scheduling, retention, wake/screen/news
+   events, and persona judge already filter via ``json_extract(record_json, ...)``.
+   SQLite's planner directly matches those expressions against expression indexes
+   with zero query rewrites, whereas a VIRTUAL generated-column index is NOT
+   automatically matched by ``json_extract(...)`` predicates.
+2. Zero ``ALTER TABLE`` schema mutations keep ``PRAGMA table_info`` identical to
+   the declared schema, avoid write locks on large legacy databases, remain
+   readable on SQLite < 3.31, and stay 100% idempotent across upgrades/downgrades.
+3. Graceful SQLite version and JSON1 capability probes ensure older/custom
+   SQLite builds skip unsupported index kinds cleanly instead of failing open().
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+import re
+import sqlite3
+
+
+logger = logging.getLogger(__name__)
+
+MIN_SQLITE_PARTIAL_INDEX = (3, 8, 0)
+MIN_SQLITE_EXPRESSION_INDEX = (3, 9, 0)
+MIN_SQLITE_GENERATED_COLUMNS = (3, 31, 0)
+
+_VERSION_DIGITS_RE = re.compile(r"\d+")
+
+
+@dataclass(frozen=True, slots=True)
+class HotIndexSpec:
+    """Declarative specification for one idempotent runtime optimization index."""
+
+    table: str
+    name: str
+    statement: str
+    min_sqlite_version: tuple[int, ...] = (3, 0, 0)
+    requires_json1: bool = False
+
+
+HOT_TABLE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
+    # --- proactive_contacts -------------------------------------------------
+    # Covers MAX(created_at) / COUNT(*) / latest-per-purpose queries in
+    # screen_events, news_events, scheduling._followup_candidate,
+    # service._pre_compose_skip_reason / skip_cooldown_state, and silence feedback.
+    HotIndexSpec(
+        table="proactive_contacts",
+        name="idx_proactive_contacts_origin_purpose_created",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_purpose_created "
+            "ON proactive_contacts("
+            "origin_key, json_extract(record_json, '$.purpose'), created_at DESC, contact_id DESC)"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # Eliminates scanning an entire window's proactive_contacts history when
+    # skip_cooldown_state probes repeated persona_review skips by thought_id.
+    HotIndexSpec(
+        table="proactive_contacts",
+        name="idx_proactive_contacts_origin_thought_created",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_thought_created "
+            "ON proactive_contacts("
+            "origin_key, json_extract(record_json, '$.thought_id'), created_at DESC) "
+            "WHERE json_extract(record_json, '$.thought_id') IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # Ultra-sparse partial index eliminating full-table SCAN proactive_contacts
+    # in execution/retention.py when protecting active judge_pending tasks.
+    HotIndexSpec(
+        table="proactive_contacts",
+        name="idx_proactive_contacts_judge_pending",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_judge_pending "
+            "ON proactive_contacts(task_id, json_extract(record_json, '$.judge.task_id')) "
+            "WHERE json_extract(record_json, '$.decision') = 'judge_pending' "
+            "AND json_extract(record_json, '$.judge.task_id') IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # Sparse partial index accelerating PersonaJudge.cached() lookup by signature.
+    HotIndexSpec(
+        table="proactive_contacts",
+        name="idx_proactive_contacts_origin_judge_sig",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_judge_sig "
+            "ON proactive_contacts("
+            "origin_key, json_extract(record_json, '$.judge.signature'), created_at DESC, contact_id DESC) "
+            "WHERE json_extract(record_json, '$.judge.signature') IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # Ultra-sparse partial index for wake_events morning contact lookups.
+    HotIndexSpec(
+        table="proactive_contacts",
+        name="idx_proactive_contacts_origin_morning_created",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_morning_created "
+            "ON proactive_contacts(origin_key, created_at DESC, contact_id DESC) "
+            "WHERE json_extract(record_json, '$.automatic_origin.morning_event.kind') = 'morning'"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # Ultra-sparse partial index for scheduling._validate_open_loop skip probe.
+    HotIndexSpec(
+        table="proactive_contacts",
+        name="idx_proactive_contacts_origin_open_loop_skip",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_open_loop_skip "
+            "ON proactive_contacts("
+            "origin_key, json_extract(record_json, '$.automatic_origin.open_loop_event.memo_id')) "
+            "WHERE json_extract(record_json, '$.decision') = 'skip' "
+            "AND json_extract(record_json, '$.automatic_origin.open_loop_event.memo_id') IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # Ultra-sparse covering partial index for official_alert_events chain dedup.
+    HotIndexSpec(
+        table="proactive_contacts",
+        name="idx_proactive_contacts_origin_alert_loc",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_alert_loc "
+            "ON proactive_contacts("
+            "origin_key, "
+            "json_extract(record_json, '$.automatic_origin.official_alert_event.location_hash'), "
+            "json_extract(record_json, '$.automatic_origin.official_alert_event.chain_id')) "
+            "WHERE json_extract(record_json, '$.decision') IN ('send', 'judge_pending') "
+            "AND json_extract(record_json, '$.automatic_origin.official_alert_event.location_hash') IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # --- background_deliveries ----------------------------------------------
+    # Eliminates SCAN background_deliveries in delivery/history.interaction()
+    # and eliminates cross-user scan + temp B-tree in scheduling._followup_candidate.
+    HotIndexSpec(
+        table="background_deliveries",
+        name="idx_background_deliveries_origin_owner_state_delivered",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_background_deliveries_origin_owner_state_delivered "
+            "ON background_deliveries(origin_key, owner, state, delivered_at DESC, delivery_id DESC)"
+        ),
+    ),
+    # Eliminates cross-user ANY(owner) skip-scan in delivery/history.capture().
+    HotIndexSpec(
+        table="background_deliveries",
+        name="idx_background_deliveries_origin_state_delivered",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_background_deliveries_origin_state_delivered "
+            "ON background_deliveries(origin_key, state, delivered_at DESC, delivery_id DESC)"
+        ),
+    ),
+    # Ultra-sparse partial index for proactive/service.advance_deliveries():
+    # indexes only delivered non-final parts of multi-part deliveries in exact
+    # (owner, delivered_at, delivery_id) order with zero temp B-tree.
+    HotIndexSpec(
+        table="background_deliveries",
+        name="idx_background_deliveries_multipart_delivered",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_background_deliveries_multipart_delivered "
+            "ON background_deliveries(owner, delivered_at, delivery_id) "
+            "WHERE state = 'delivered' "
+            "AND COALESCE(json_extract(request_json, '$.sequence'), 0) "
+            "< COALESCE(json_extract(request_json, '$.part_count'), 1) - 1"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # --- laya_decision_events -----------------------------------------------
+    # Ascending observed_at aligns with implicit trailing rowid ASC so backwards
+    # index walks satisfy ORDER BY observed_at DESC, rowid DESC with zero temp
+    # B-tree in decision/service.recent(all_origins=True).
+    HotIndexSpec(
+        table="laya_decision_events",
+        name="idx_laya_decision_events_observed",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_laya_decision_events_observed "
+            "ON laya_decision_events(observed_at)"
+        ),
+    ),
+    # Ascending (origin_key, observed_at) aligns with implicit trailing rowid ASC,
+    # satisfying per-origin recent() and 2000-row retention prune with zero temp
+    # B-tree and preventing the planner from falling back to global observed_at scan.
+    HotIndexSpec(
+        table="laya_decision_events",
+        name="idx_laya_decision_events_origin_observed",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_laya_decision_events_origin_observed "
+            "ON laya_decision_events(origin_key, observed_at)"
+        ),
+    ),
+    # Eliminates ANY(origin_key) skip-scan in reply_efficiency and maintenance_cache.
+    HotIndexSpec(
+        table="laya_decision_events",
+        name="idx_laya_decision_events_source_batch_observed",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_laya_decision_events_source_batch_observed "
+            "ON laya_decision_events(source, batch_id, observed_at)"
+        ),
+    ),
+    # Sparse partial index for cold payload compaction & archival scans.
+    HotIndexSpec(
+        table="laya_decision_events",
+        name="idx_laya_decision_events_cold_payloads",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_laya_decision_events_cold_payloads "
+            "ON laya_decision_events(observed_at) "
+            "WHERE request_json IS NOT NULL OR response_json IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_PARTIAL_INDEX,
+    ),
+)
+
+
+def parse_sqlite_version(version_text: str) -> tuple[int, ...]:
+    """Parse an SQLite version string like ``'3.45.3'`` into an integer tuple."""
+    parts = [int(match) for match in _VERSION_DIGITS_RE.findall(str(version_text or ""))[:3]]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def sqlite_version_tuple(connection: sqlite3.Connection | None = None) -> tuple[int, ...]:
+    """Return the active SQLite runtime version as a ``(major, minor, patch)`` tuple."""
+    if connection is not None:
+        try:
+            row = connection.execute("SELECT sqlite_version()").fetchone()
+            if row and row[0]:
+                return parse_sqlite_version(str(row[0]))
+        except sqlite3.Error:
+            pass
+    return parse_sqlite_version(sqlite3.sqlite_version)
+
+
+def supports_generated_columns(connection: sqlite3.Connection | None = None) -> bool:
+    """Return True when the active SQLite engine supports 3.31+ generated columns."""
+    return sqlite_version_tuple(connection) >= MIN_SQLITE_GENERATED_COLUMNS
+
+
+def supports_json_extract(connection: sqlite3.Connection) -> bool:
+    """Probe whether JSON1 ``json_extract`` is available on *connection*."""
+    try:
+        row = connection.execute("SELECT json_extract('{\"k\":1}', '$.k')").fetchone()
+        return bool(row and row[0] == 1)
+    except sqlite3.Error:
+        return False
+
+
+def ensure_hot_table_indexes(
+    connection: sqlite3.Connection,
+    *,
+    tables: set[str] | None = None,
+    existing_indexes: set[str] | None = None,
+    sqlite_version: tuple[int, ...] | None = None,
+    json1_available: bool | None = None,
+) -> tuple[str, ...]:
+    """Idempotently install all supported hot-table indexes on *connection*.
+
+    Returns the tuple of index names newly created during this call. Skips any
+    index whose table is absent, already exists, or requires an SQLite feature
+    not supported by the running engine.
+    """
+    present_tables = (
+        tables
+        if tables is not None
+        else {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IS NOT NULL"
+            )
+        }
+    )
+    present_indexes = (
+        existing_indexes
+        if existing_indexes is not None
+        else {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL"
+            )
+        }
+    )
+
+    pending = [
+        spec
+        for spec in HOT_TABLE_INDEX_SPECS
+        if spec.table in present_tables and spec.name not in present_indexes
+    ]
+    if not pending:
+        return ()
+
+    version = sqlite_version if sqlite_version is not None else sqlite_version_tuple(connection)
+    has_json1: bool | None = json1_available
+    created: list[str] = []
+
+    for spec in pending:
+        if version < spec.min_sqlite_version:
+            logger.info(
+                "Skipping SQLite hot index %s (requires SQLite %s, running %s)",
+                spec.name,
+                ".".join(str(n) for n in spec.min_sqlite_version),
+                ".".join(str(n) for n in version),
+            )
+            continue
+        if spec.requires_json1:
+            if has_json1 is None:
+                has_json1 = supports_json_extract(connection)
+            if not has_json1:
+                logger.info("Skipping SQLite JSON hot index %s (json_extract unavailable)", spec.name)
+                continue
+        try:
+            connection.execute(spec.statement)
+            created.append(spec.name)
+            present_indexes.add(spec.name)
+        except sqlite3.OperationalError as error:
+            logger.warning(
+                "Skipping optional SQLite hot index %s on %s: %s",
+                spec.name,
+                spec.table,
+                type(error).__name__,
+            )
+    return tuple(created)
