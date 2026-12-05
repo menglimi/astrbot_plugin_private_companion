@@ -11,7 +11,7 @@ from tests import test_astrbot_staging_host as _host_import
 import httpx
 import ormsgpack
 from astrbot.core.provider.sources.fishaudio_tts_api_source import ProviderFishAudioTTSAPI
-from astrbot_host.fish_audio import DRAMA_DIRECTION, provider_direction
+from astrbot_host.fish_audio import DRAMA_DIRECTION, S1_DIRECTION, S2_DIRECTION, provider_direction
 from astrbot_host.voice import NativeVoiceReply
 from companion_v2.conversation.voice_reply import AuthoredSpeech, VoiceReplyPolicy
 from companion_v2.foundation.refs import ScopeKind
@@ -39,12 +39,16 @@ class FishAudioTests(unittest.IsolatedAsyncioTestCase):
                 context = NS(get_provider_by_id=lambda _: provider, get_all_tts_providers=lambda: [provider])
                 task = NS(scope=NS(kind=ScopeKind.PRIVATE, platform="test", session_id="private"))
                 speech = "[像在轻声安慰]大丈夫。<soft>ゆっくり休んでね。</soft>"
-                async with httpx.AsyncClient(base_url=provider.api_base,
-                        transport=httpx.MockTransport(handle)) as client:
-                    with patch("astrbot.core.provider.sources.fishaudio_tts_api_source.AsyncClient", return_value=client), \
-                            patch("astrbot.core.provider.sources.fishaudio_tts_api_source.get_astrbot_temp_path", return_value=root), \
-                            patch("astrbot_host.voice.get_astrbot_temp_path", return_value=root):
-                        result = await NativeVoiceReply(context).render(task, speech, provider_id="fish-test")
+                def _make_client(*_args, **_kwargs):
+                    return httpx.AsyncClient(
+                        base_url=provider.api_base,
+                        transport=httpx.MockTransport(handle),
+                    )
+
+                with patch("astrbot.core.provider.sources.fishaudio_tts_api_source.AsyncClient", side_effect=_make_client), \
+                        patch("astrbot.core.provider.sources.fishaudio_tts_api_source.get_astrbot_temp_path", return_value=root), \
+                        patch("astrbot_host.voice.get_astrbot_temp_path", return_value=root):
+                    result = await NativeVoiceReply(context).render(task, speech, provider_id="fish-test")
                 self.assertEqual(result["type"], "record")
                 self.assertEqual(str(sent[0].url), "https://api.fish.audio/v1/tts")
                 self.assertEqual(sent[0].headers["model"], model)
@@ -62,6 +66,10 @@ class FishAudioTests(unittest.IsolatedAsyncioTestCase):
         policy = VoiceReplyPolicy(generation_mode="model_tag", language="ja", ja_provider_id="ja-voice")
         self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), DRAMA_DIRECTION)
         provider.set_model("s2.1-pro-free")
+        self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), S2_DIRECTION)
+        provider.set_model("s1")
+        self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), S1_DIRECTION)
+        provider.set_model("unknown-fish-v0")
         self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), "")
         provider.set_model("s3-pro-free")
         self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), S3_PRO_DIRECTION)
