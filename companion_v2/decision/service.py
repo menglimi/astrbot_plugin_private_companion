@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import importlib.util
 import json
 import logging
+import math
 import re
 import sqlite3
+import threading
 from time import perf_counter
 from uuid import uuid4
 
@@ -36,6 +42,7 @@ _SAFE_FAILURE_REASONS = {
     "laya_multimodal_unsupported": "当前判断后端不支持原生图片输入。",
     "laya_astrbot_provider_unavailable": "未检测到可用的 AstrBot 判断提供商，请先在 AstrBot「模型提供商 -> 判断」中新增并启用。",
     "laya_astrbot_provider_error": "AstrBot 判断提供商调用失败。",
+    "laya_circuit_open": "Laya 端点熔断冷却中，本轮快速放行。",
 }
 
 
@@ -51,6 +58,307 @@ _AUTH_FALLBACK_RE = re.compile(r"^判断服务(?:拒绝访问|鉴权失败)（HT
 _OBSERVATION_BATCH_CHUNK = 400
 _LEGACY_SCOPE_PAGE_SIZE = 200
 _LEGACY_SCOPE_SCAN_BUDGET = 1000
+_LEDGER_RING_MAXLEN = 512
+_LEDGER_PRUNE_EVERY = 50
+_LEDGER_ASYNC_WAIT_SECONDS = 0.25
+
+
+def _default_breaker_snapshot() -> dict:
+    return {
+        "state": "closed",
+        "cooldown_remaining_seconds": 0.0,
+        "consecutive_failures": 0,
+        "last_error_code": "",
+    }
+
+
+def _default_health_24h(window_hours: int = 24) -> dict:
+    return {
+        "window_hours": int(window_hours),
+        "total_calls": 0,
+        "ok_calls": 0,
+        "error_rate": 0.0,
+        "p50_ms": 0,
+        "p95_ms": 0,
+        "top_modules": [],
+    }
+
+
+def _percentile_ms(sorted_values: list[int], percentile: float) -> int:
+    if not sorted_values:
+        return 0
+    if len(sorted_values) == 1:
+        return int(sorted_values[0])
+    index = max(0, min(len(sorted_values) - 1, math.ceil(percentile * len(sorted_values)) - 1))
+    return int(sorted_values[index])
+
+
+class _LayaLedgerWriter:
+    """Bounded ring-buffer off-loop SQLite writer with periodic origin pruning."""
+
+    def __init__(self, *, maxlen: int = _LEDGER_RING_MAXLEN, prune_every: int = _LEDGER_PRUNE_EVERY):
+        self._lock = threading.Lock()
+        self._flush_lock = threading.Lock()
+        self._buffer: deque[tuple[str, object, str, object]] = deque(maxlen=maxlen)
+        self._writes_since_prune: dict[tuple[int, str], int] = {}
+        self._prune_every = max(1, int(prune_every))
+        self._executor: ThreadPoolExecutor | None = None
+        self.dropped_count = 0
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="companion-laya-ledger",
+                )
+            return self._executor
+
+    def _append_entry(self, kind: str, runtime, origin_key: str, payload: object) -> None:
+        with self._lock:
+            if len(self._buffer) >= (self._buffer.maxlen or _LEDGER_RING_MAXLEN):
+                self.dropped_count += 1
+            self._buffer.append((kind, runtime, origin_key, payload))
+
+    def enqueue(self, runtime, origin_key: str, params: tuple) -> None:
+        self._append_entry("insert", runtime, origin_key, params)
+
+    def enqueue_application(self, runtime, origin_key: str, event_id: str, application: dict) -> None:
+        self._append_entry("application", runtime, origin_key, (str(event_id), dict(application)))
+
+    def pending_count(self, runtime=None) -> int:
+        with self._lock:
+            if runtime is None:
+                return len(self._buffer)
+            return sum(1 for item in self._buffer if item[1] is runtime)
+
+    def _apply_one(self, connection, rt_id: int, kind: str, origin_key: str, payload: object,
+                   origins_to_prune: set[str]) -> None:
+        if kind == "application":
+            event_id, application = payload  # type: ignore[misc]
+            row = connection.execute(
+                """SELECT processing_json FROM laya_decision_events
+                   WHERE event_id = ? AND origin_key = ?""",
+                (event_id, origin_key),
+            ).fetchone()
+            if row is None:
+                return
+            try:
+                processing = json.loads(row["processing_json"] or "{}")
+            except (TypeError, ValueError):
+                processing = {}
+            if not isinstance(processing, dict):
+                processing = {}
+            processing["application"] = application
+            connection.execute(
+                "UPDATE laya_decision_events SET processing_json = ? WHERE event_id = ?",
+                (_diagnostic_json(processing, 16384), event_id),
+            )
+            return
+        connection.execute(
+            """INSERT INTO laya_decision_events
+                (event_id, origin_key, batch_id, source, status, mode, reason_code, reason, elapsed_ms,
+                 decision_json, enabled_fields_json, request_json, response_json, processing_json,
+                 observed_at, scope_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            payload,
+        )
+        counter_key = (rt_id, origin_key)
+        next_count = self._writes_since_prune.get(counter_key, 0) + 1
+        if next_count >= self._prune_every:
+            self._writes_since_prune[counter_key] = 0
+            origins_to_prune.add(origin_key)
+        else:
+            self._writes_since_prune[counter_key] = next_count
+
+    def _write_batch(self, runtime, batch: list[tuple[str, str, object]]) -> None:
+        if not batch:
+            return
+        try:
+            with runtime.transaction() as connection:
+                origins_to_prune: set[str] = set()
+                rt_id = id(runtime)
+                for kind, origin_key, payload in batch:
+                    self._apply_one(connection, rt_id, kind, origin_key, payload, origins_to_prune)
+                for origin_key in origins_to_prune:
+                    connection.execute(
+                        """DELETE FROM laya_decision_events WHERE event_id IN (
+                            SELECT event_id FROM laya_decision_events WHERE origin_key = ?
+                            ORDER BY observed_at DESC, rowid DESC LIMIT -1 OFFSET 2000)""",
+                        (origin_key,),
+                    )
+        except Exception as error:
+            if len(batch) > 1:
+                for entry in batch:
+                    self._write_batch(runtime, [entry])
+                return
+            kind = batch[0][0]
+            msg = "Laya 决策应用结果写入失败" if kind == "application" else "Laya 决策记录写入失败"
+            logger.warning("%s code=%s detail=%s",
+                           msg, type(error).__name__, _write_failure_detail(error))
+
+    def flush(self, runtime=None) -> int:
+        """Synchronously drain buffered ledger writes (all runtimes or one runtime)."""
+        with self._flush_lock:
+            with self._lock:
+                if not self._buffer:
+                    return 0
+                if runtime is None:
+                    items = list(self._buffer)
+                    self._buffer.clear()
+                else:
+                    items = []
+                    remaining: deque[tuple[str, object, str, object]] = deque(maxlen=self._buffer.maxlen)
+                    for entry in self._buffer:
+                        if entry[1] is runtime:
+                            items.append(entry)
+                        else:
+                            remaining.append(entry)
+                    self._buffer = remaining
+            if not items:
+                return 0
+            grouped: dict[int, tuple[object, list[tuple[str, str, object]]]] = {}
+            for kind, rt, origin_key, payload in items:
+                bucket = grouped.get(id(rt))
+                if bucket is None:
+                    bucket = (rt, [])
+                    grouped[id(rt)] = bucket
+                bucket[1].append((kind, origin_key, payload))
+            for rt, batch in grouped.values():
+                self._write_batch(rt, batch)
+            return len(items)
+
+    async def _flush_on_executor_bounded(self, runtime, *, wait_seconds: float) -> None:
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(self._get_executor(), self.flush, runtime)
+        if wait_seconds <= 0:
+            future.add_done_callback(lambda fut: fut.exception() if not fut.cancelled() else None)
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(future), timeout=wait_seconds)
+        except asyncio.TimeoutError:
+            future.add_done_callback(lambda fut: fut.exception() if not fut.cancelled() else None)
+        except Exception:
+            pass
+
+    def schedule_flush_offloop(self, runtime=None) -> bool:
+        """Schedule a non-blocking off-loop flush if an asyncio loop is running."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        future = loop.run_in_executor(self._get_executor(), self.flush, runtime)
+        future.add_done_callback(lambda fut: fut.exception() if not fut.cancelled() else None)
+        return True
+
+    async def enqueue_and_flush_async(
+        self,
+        runtime,
+        origin_key: str,
+        params: tuple,
+        *,
+        wait_seconds: float = _LEDGER_ASYNC_WAIT_SECONDS,
+    ) -> None:
+        self.enqueue(runtime, origin_key, params)
+        await self._flush_on_executor_bounded(runtime, wait_seconds=wait_seconds)
+
+    async def enqueue_application_and_flush_async(
+        self,
+        runtime,
+        origin_key: str,
+        event_id: str,
+        application: dict,
+        *,
+        wait_seconds: float = _LEDGER_ASYNC_WAIT_SECONDS,
+    ) -> None:
+        self.enqueue_application(runtime, origin_key, event_id, application)
+        await self._flush_on_executor_bounded(runtime, wait_seconds=wait_seconds)
+
+    async def flush_async(self, runtime=None) -> int:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._get_executor(), self.flush, runtime)
+
+    def shutdown(self, *, timeout: float = 1.5) -> None:
+        with self._lock:
+            executor = self._executor
+            self._executor = None
+            self._writes_since_prune.clear()
+        drained = False
+        if executor is not None:
+            try:
+                fut = executor.submit(self.flush)
+                fut.result(timeout=max(0.05, float(timeout)))
+                drained = True
+            except Exception:
+                pass
+            try:
+                executor.shutdown(wait=drained, cancel_futures=False)
+            except Exception:
+                pass
+        if not drained:
+            try:
+                self.flush()
+            except Exception:
+                pass
+
+    async def shutdown_async(self, *, timeout: float = 1.5) -> None:
+        with self._lock:
+            executor = self._executor
+            self._executor = None
+            self._writes_since_prune.clear()
+        drained = False
+        if executor is not None:
+            loop = asyncio.get_running_loop()
+            try:
+                await asyncio.wait_for(
+                    loop.run_in_executor(executor, self.flush),
+                    timeout=max(0.05, float(timeout)),
+                )
+                drained = True
+            except Exception:
+                pass
+            try:
+                executor.shutdown(wait=drained, cancel_futures=False)
+            except Exception:
+                pass
+        if not drained:
+            try:
+                await asyncio.to_thread(self.flush)
+            except Exception:
+                pass
+
+
+_LEDGER_WRITER = _LayaLedgerWriter()
+
+
+def flush_laya_ledger(runtime=None) -> int:
+    """Flush queued Laya decision ledger entries synchronously."""
+    return _LEDGER_WRITER.flush(runtime)
+
+
+async def flush_laya_ledger_async(runtime=None) -> int:
+    """Flush queued Laya decision ledger entries off the asyncio event loop."""
+    return await _LEDGER_WRITER.flush_async(runtime)
+
+
+def shutdown_laya_ledger_writer(*, timeout: float = 1.5) -> None:
+    """Flush pending Laya ledger writes and gracefully retire the background writer thread."""
+    _LEDGER_WRITER.shutdown(timeout=timeout)
+
+
+async def shutdown_laya_ledger_writer_async(*, timeout: float = 1.5) -> None:
+    """Flush pending Laya ledger writes off-loop and gracefully retire the writer thread."""
+    await _LEDGER_WRITER.shutdown_async(timeout=timeout)
+
+
+def _onnx_packages_available() -> bool:
+    try:
+        return (
+            importlib.util.find_spec("onnxruntime") is not None
+            and importlib.util.find_spec("tokenizers") is not None
+        )
+    except (ImportError, ValueError):
+        return False
 
 
 def _sanitize_auth_text(text: object, *, api_key: str = "") -> str:
@@ -367,7 +675,9 @@ def _public_scope_info(scope_meta: dict | None, *, request_doc=None, source=None
 
 class LayaDecisionService:
     def __init__(self, store: LayaSettingsStore, *, runtime=None, origin_key=None,
-                 scope=None, client_factory=None, astrbot_context=None):
+                 scope=None, client_factory=None, astrbot_context=None,
+                 onnx_available_fn=None, record_ledger: bool = True,
+                 mutate_breaker: bool = True):
         self.store = store
         self.runtime = runtime
         self.origin_key = str(origin_key) if origin_key else None
@@ -377,6 +687,9 @@ class LayaDecisionService:
         self.source = "conversation"
         self.client_factory = client_factory
         self.astrbot_context = astrbot_context
+        self.onnx_available_fn = onnx_available_fn
+        self.record_ledger = bool(record_ledger)
+        self.mutate_breaker = bool(mutate_breaker)
         self._last_recorded_event_id = None
 
     def set_trace(self, event_ref=None, source="conversation"):
@@ -386,24 +699,211 @@ class LayaDecisionService:
 
     def record_application(self, application):
         event_id = self._last_recorded_event_id
-        if self.runtime is None or self.origin_key is None or not event_id or type(application) is not dict:
+        if (not self.record_ledger or self.runtime is None or self.origin_key is None
+                or not event_id or type(application) is not dict):
             return
         try:
-            with self.runtime.transaction() as connection:
-                row = connection.execute("""SELECT processing_json FROM laya_decision_events
-                    WHERE event_id = ? AND origin_key = ?""", (event_id, self.origin_key)).fetchone()
-                if row is None:
-                    return
-                try:
-                    processing = json.loads(row["processing_json"] or "{}")
-                except (TypeError, ValueError):
-                    processing = {}
-                processing["application"] = application
-                connection.execute("UPDATE laya_decision_events SET processing_json = ? WHERE event_id = ?",
-                                   (_diagnostic_json(processing, 16384), event_id))
+            _LEDGER_WRITER.enqueue_application(self.runtime, self.origin_key, event_id, application)
+            if not _LEDGER_WRITER.schedule_flush_offloop(self.runtime):
+                _LEDGER_WRITER.flush(self.runtime)
         except Exception as error:
             logger.warning("Laya 决策应用结果写入失败 code=%s detail=%s",
                            type(error).__name__, _write_failure_detail(error))
+
+    async def record_application_async(self, application):
+        event_id = self._last_recorded_event_id
+        if (not self.record_ledger or self.runtime is None or self.origin_key is None
+                or not event_id or type(application) is not dict):
+            return
+        try:
+            await _LEDGER_WRITER.enqueue_application_and_flush_async(
+                self.runtime, self.origin_key, event_id, application,
+            )
+        except Exception as error:
+            logger.warning("Laya 决策应用结果写入失败 code=%s detail=%s",
+                           type(error).__name__, _write_failure_detail(error))
+
+    def _breaker_state_for_values(self, values: dict) -> dict:
+        breaker_fn = getattr(self.client_factory, "breaker_status", None)
+        if not callable(breaker_fn):
+            return _default_breaker_snapshot()
+        try:
+            snap = breaker_fn(
+                mode=values.get("mode", "local"),
+                endpoint=values.get("endpoint", ""),
+                proxy=values.get("proxy", ""),
+                api_key=values.get("api_key", ""),
+                astrbot_provider_id=values.get("astrbot_provider_id", ""),
+            )
+            if isinstance(snap, dict):
+                return {
+                    "state": str(snap.get("state") or "closed"),
+                    "cooldown_remaining_seconds": round(max(0.0, float(snap.get("cooldown_remaining_seconds") or 0.0)), 2),
+                    "consecutive_failures": int(snap.get("consecutive_failures") or 0),
+                    "last_error_code": str(snap.get("last_error_code") or ""),
+                }
+        except Exception:
+            pass
+        return _default_breaker_snapshot()
+
+    def breaker_state(self) -> dict:
+        """Return a secret-free snapshot of the active endpoint's circuit breaker."""
+        if not callable(getattr(self.client_factory, "breaker_status", None)):
+            return _default_breaker_snapshot()
+        try:
+            raw_fast = getattr(self.store, "raw_fast", None)
+            values = raw_fast() if callable(raw_fast) else self.store.raw()
+            return self._breaker_state_for_values(values)
+        except Exception:
+            pass
+        return _default_breaker_snapshot()
+
+    def is_ready_fast(self) -> bool:
+        """Pure-memory readiness check for hot paths (0 DB queries, 0 disk/HF scans)."""
+        try:
+            raw_fast = getattr(self.store, "raw_fast", None)
+            values = raw_fast() if callable(raw_fast) else self.store.raw()
+        except Exception:
+            return False
+        if not isinstance(values, dict) or values.get("enabled") is not True:
+            return False
+        mode = str(values.get("mode") or "")
+        if mode not in MODE_MODELS:
+            return False
+        if mode == "local":
+            fast_local = getattr(self.client_factory, "runtime_ready_fast", None)
+            if callable(fast_local):
+                try:
+                    if not fast_local(local_model_path=str(values.get("local_model_path") or "")):
+                        return False
+                except Exception:
+                    return False
+            else:
+                return False
+        elif mode == "astrbot":
+            if self.astrbot_context is None:
+                return False
+            catalog_fn = getattr(self.client_factory, "astrbot_decision_catalog", None)
+            if not callable(catalog_fn):
+                return False
+            try:
+                catalog = catalog_fn(self.astrbot_context)
+            except Exception:
+                return False
+            if not isinstance(catalog, dict):
+                return False
+            providers = catalog.get("providers")
+            if catalog.get("available") is not True and not (isinstance(providers, list) and providers):
+                return False
+            selected = str(values.get("astrbot_provider_id") or "").strip()
+            if selected and isinstance(providers, list):
+                if not any(isinstance(item, dict) and item.get("id") == selected for item in providers):
+                    return False
+        elif mode != "gemini_decision":
+            if not str(values.get("endpoint") or "").strip():
+                return False
+        breaker = self._breaker_state_for_values(values)
+        if str(breaker.get("state") or "closed") == "open":
+            return False
+        return True
+
+    def health_24h(self, *, window_hours: int = 24) -> dict:
+        """Compute 24h rolling latency, error rate, and top active modules from the ledger."""
+        hours = max(1, int(window_hours))
+        empty = _default_health_24h(hours)
+        if self.runtime is None:
+            return empty
+        try:
+            flush_laya_ledger(self.runtime)
+            cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+            rows = self.runtime.read_all(
+                """SELECT source, status, elapsed_ms, processing_json
+                   FROM laya_decision_events
+                   WHERE observed_at >= ? AND status IN ('ok', 'failed')""",
+                (cutoff,),
+            )
+        except Exception:
+            return empty
+        if not rows:
+            return empty
+        total_calls = 0
+        ok_calls = 0
+        latencies: list[int] = []
+        module_counts: Counter[str] = Counter()
+        for row in rows:
+            total_calls += 1
+            if row["status"] == "ok":
+                ok_calls += 1
+            raw_ms = row["elapsed_ms"]
+            if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool) and raw_ms >= 0:
+                latencies.append(int(round(raw_ms)))
+            logical_source = str(row["source"] or "conversation").strip() or "conversation"
+            raw_proc = row["processing_json"]
+            if isinstance(raw_proc, str) and '"logical_source"' in raw_proc:
+                try:
+                    proc_doc = json.loads(raw_proc)
+                    if isinstance(proc_doc, dict) and isinstance(proc_doc.get("logical_source"), str):
+                        candidate = proc_doc["logical_source"].strip()
+                        if candidate:
+                            logical_source = candidate
+                except (TypeError, ValueError):
+                    pass
+            module_counts[logical_source] += 1
+        if total_calls <= 0:
+            return empty
+        latencies.sort()
+        failed_calls = max(0, total_calls - ok_calls)
+        top_modules = [
+            {
+                "source": source_name,
+                "count": count,
+                "share": round(count / total_calls, 4),
+            }
+            for source_name, count in sorted(module_counts.items(), key=lambda item: (-item[1], item[0]))[:3]
+        ]
+        return {
+            "window_hours": hours,
+            "total_calls": total_calls,
+            "ok_calls": ok_calls,
+            "error_rate": round(failed_calls / total_calls, 4),
+            "p50_ms": _percentile_ms(latencies, 0.50),
+            "p95_ms": _percentile_ms(latencies, 0.95),
+            "top_modules": top_modules,
+        }
+
+    def _backend_supports_multimodal(self, values: dict) -> bool:
+        mode = str(values.get("mode") or "")
+        if mode == "gemini_decision":
+            return True
+        try:
+            client = self._client(values)
+        except Exception:
+            return False
+        return bool(getattr(client, "supports_multimodal_images", False))
+
+    def _endpoint_configured(self, status: dict) -> bool:
+        mode = str(status.get("mode") or "")
+        if mode == "local":
+            return bool(status.get("package_installed") and status.get("model_cache_ready"))
+        if mode == "gemini_decision":
+            return True
+        if mode == "astrbot":
+            catalog = status.get("astrbot_decision")
+            if not isinstance(catalog, dict):
+                return False
+            if catalog.get("available") is True:
+                return True
+            providers = catalog.get("providers")
+            return bool(isinstance(providers, list) and providers)
+        return bool(str(status.get("endpoint") or "").strip())
+
+    def _onnx_available(self) -> bool:
+        if callable(self.onnx_available_fn):
+            try:
+                return bool(self.onnx_available_fn())
+            except Exception:
+                return False
+        return _onnx_packages_available()
 
     def status(self) -> dict:
         status = self.store.read()
@@ -413,10 +913,26 @@ class LayaDecisionService:
         catalog_fn = getattr(self.client_factory, "astrbot_decision_catalog", None)
         if callable(catalog_fn) and self.astrbot_context is not None:
             status["astrbot_decision"] = catalog_fn(self.astrbot_context)
+        try:
+            raw_values = self.store.raw()
+        except Exception:
+            raw_values = status
+        status["supports_multimodal"] = self._backend_supports_multimodal(raw_values)
+        status["onnx_available"] = self._onnx_available()
+        status["endpoint_configured"] = self._endpoint_configured(status)
+        status["breaker"] = self.breaker_state()
+        status["health_24h"] = self.health_24h()
         return status
 
     def save(self, revision, changes) -> dict:
-        return self.store.update(revision, changes)
+        saved = self.store.update(revision, changes)
+        reset_fn = getattr(self.client_factory, "reset_breakers", None)
+        if callable(reset_fn):
+            try:
+                reset_fn()
+            except Exception:
+                pass
+        return saved
 
     def _client(self, values: dict) -> LayaDecisionClient:
         if values["mode"] not in {"local", "gemini_decision", "astrbot"} and not values["endpoint"].strip():
@@ -441,6 +957,8 @@ class LayaDecisionService:
         if getattr(self.client_factory, "supports_astrbot_context", False) or values["mode"] == "astrbot":
             kwargs["astrbot_context"] = self.astrbot_context
             kwargs["astrbot_provider_id"] = str(values.get("astrbot_provider_id") or "").strip()
+        if not self.mutate_breaker and getattr(self.client_factory, "supports_mutate_breaker", False):
+            kwargs["mutate_breaker"] = False
         return self.client_factory(**kwargs)
 
     def supports_multimodal_images(self) -> bool:
@@ -468,21 +986,22 @@ class LayaDecisionService:
             client = self._client(values)
             result = await client.probe(enabled_fields=test_values["decision_fields"])
         except LayaClientError as error:
-            self._record(test_values, "failed", round((perf_counter() - started) * 1000),
-                         reason_code=error.code, reason=error.reason,
-                         trace=getattr(client, "last_trace", None))
+            await self._record_async(test_values, "failed", round((perf_counter() - started) * 1000),
+                                     reason_code=error.code, reason=error.reason,
+                                     trace=getattr(client, "last_trace", None))
             raise
         decision = result.document()
-        self._record(test_values, "ok", round((perf_counter() - started) * 1000), decision=decision,
-                     trace=getattr(client, "last_trace", None))
+        await self._record_async(test_values, "ok", round((perf_counter() - started) * 1000), decision=decision,
+                                 trace=getattr(client, "last_trace", None))
         return {"status": "ok", "mode": values["mode"],
                 "default_model": values["remote_model"] or MODE_MODELS[values["mode"]],
                 "decision": decision}
 
-    async def decide(self, facts: dict, *, action_only=False, only_fields=None) -> dict:
+    async def decide(self, facts: dict, *, action_only=False, only_fields=None,
+                     timeout_seconds: float | None = None) -> dict:
         values = self.store.raw()
         if not values["enabled"]:
-            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         allowed_fields = frozenset({"action"}) if action_only else (
             frozenset(only_fields) if only_fields is not None else None
@@ -490,33 +1009,37 @@ class LayaDecisionService:
         fields = {name: enabled and (allowed_fields is None or name in allowed_fields)
                   for name, enabled in values["decision_fields"].items()}
         if not any(fields.values()):
-            self._record(values, "skipped", 0, reason_code="laya_no_decision_fields")
+            await self._record_async(values, "skipped", 0, reason_code="laya_no_decision_fields",
+                                     enabled_fields=fields)
             return {"status": "skipped", "reason": "laya_no_decision_fields"}
         started = perf_counter()
         client = None
         try:
             client = self._client(values)
-            result = await client.decide(facts, enabled_fields=fields)
+            if timeout_seconds is not None:
+                result = await client.decide(facts, enabled_fields=fields, timeout_seconds=timeout_seconds)
+            else:
+                result = await client.decide(facts, enabled_fields=fields)
         except LayaClientError as error:
-            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
-                self._record(values, "skipped", round((perf_counter() - started) * 1000),
-                             reason_code=error.code, reason=error.reason,
-                             trace=getattr(client, "last_trace", None))
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
+                                         reason_code=error.code, reason=error.reason,
+                                         trace=getattr(client, "last_trace", None), enabled_fields=fields)
                 return {"status": "skipped", "reason": error.code}
             if error.code == "laya_rule_skip":
-                self._record(values, "skipped", round((perf_counter() - started) * 1000),
-                             reason_code=error.code, reason=_safe_log_reason(error.code, error.reason),
-                             trace=getattr(client, "last_trace", None))
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
+                                         reason_code=error.code, reason=_safe_log_reason(error.code, error.reason),
+                                         trace=getattr(client, "last_trace", None), enabled_fields=fields)
                 return {"status": "skipped", "reason": error.reason}
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
-                         reason_code=error.code,
-                         reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                         trace=getattr(client, "last_trace", None))
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
+                                     reason_code=error.code,
+                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
+                                     trace=getattr(client, "last_trace", None), enabled_fields=fields)
             raise
         except Exception as error:
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
-                         reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
-                         trace=getattr(client, "last_trace", None))
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
+                                     reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
+                                     trace=getattr(client, "last_trace", None), enabled_fields=fields)
             raise
         decision, confidence_gate = (
             _apply_followup_confidence_gate(result, facts, values["followup_confidence_threshold"])
@@ -530,7 +1053,8 @@ class LayaDecisionService:
             trace["processing"]["confidence_gate"] = confidence_gate
             trace["processing"]["model_decision"] = result.document()
             trace["processing"]["effective_decision"] = decision_document
-        self._record(values, "ok", elapsed_ms, decision=decision_document, trace=trace)
+        await self._record_async(values, "ok", elapsed_ms, decision=decision_document, trace=trace,
+                                 enabled_fields=fields)
         response = {"status": "ok", "decision": decision_document, "mode": values["mode"],
                     "elapsed_ms": elapsed_ms, "enabled_fields": fields,
                     "action_confidence": result.action_confidence}
@@ -544,7 +1068,7 @@ class LayaDecisionService:
         """Use one bounded Laya question after the host has checked permission."""
         values = self.store.raw()
         if not values["enabled"]:
-            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
@@ -552,23 +1076,23 @@ class LayaDecisionService:
             client = self._client(values)
             choice = await client.classify_intervention(facts)
         except LayaClientError as error:
-            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
-                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
                 reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
                 trace=_intervention_trace(client))
             raise
         except Exception as error:
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {"intervention_need": choice}
-        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_turn_completeness(self, facts: dict, *,
@@ -576,7 +1100,7 @@ class LayaDecisionService:
         """Run a single-head turn_state Laya check for private continuous-input debounce."""
         values = self.store.raw()
         if not values["enabled"]:
-            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
@@ -587,23 +1111,23 @@ class LayaDecisionService:
             else:
                 choice = await client.classify_turn_completeness(facts)
         except LayaClientError as error:
-            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
-                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
                 reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
                 trace=_intervention_trace(client))
             raise
         except Exception as error:
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {"turn_state": choice}
-        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_multimodal_gate(
@@ -616,7 +1140,7 @@ class LayaDecisionService:
         """Run a single-head multimodal trigger gate micro-check via Laya/JEV."""
         values = self.store.raw()
         if not values["enabled"]:
-            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
@@ -624,40 +1148,39 @@ class LayaDecisionService:
             client = self._client(values)
             classify = getattr(client, "classify_multimodal_gate", None)
             if not callable(classify):
-                self._record(values, "skipped", round((perf_counter() - started) * 1000),
-                             reason_code="laya_multimodal_gate_unsupported")
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
+                                         reason_code="laya_multimodal_gate_unsupported")
                 return {"status": "skipped", "reason": "laya_multimodal_gate_unsupported"}
             if timeout_seconds is not None:
                 choice = await classify(facts, question_key=question_key, timeout_seconds=timeout_seconds)
             else:
                 choice = await classify(facts, question_key=question_key)
         except LayaClientError as error:
-            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_endpoint_missing"}:
-                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_endpoint_missing", "laya_circuit_open"}:
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
                 reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
                 trace=_intervention_trace(client))
             raise
         except Exception as error:
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {question_key: choice}
-        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
-
 
     async def classify_passive_posture(self, facts: dict, *,
                                        timeout_seconds: float | None = None) -> dict:
         """Run a single-head float32-safe turn_posture Laya check for passive chat cadence."""
         values = self.store.raw()
         if not values["enabled"]:
-            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
@@ -668,25 +1191,25 @@ class LayaDecisionService:
             else:
                 choice = await client.classify_passive_posture(facts)
         except LayaClientError as error:
-            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
-                self._record(values, "skipped", round((perf_counter() - started) * 1000),
-                             reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
+                                         reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
-                         reason_code=error.code,
-                         reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                         trace=_intervention_trace(client))
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
+                                     reason_code=error.code,
+                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
+                                     trace=_intervention_trace(client))
             raise
         except Exception as error:
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
-                         reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
-                         trace=_intervention_trace(client))
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
+                                     reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
+                                     trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         trace = _intervention_trace(client)
         confidence = (trace or {}).get("processing", {}).get("confidence") if isinstance(trace, dict) else None
         result = {"turn_posture": choice}
-        self._record(values, "ok", elapsed_ms, decision=result, trace=trace)
+        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=trace)
         return {
             "status": "ok",
             **result,
@@ -700,7 +1223,7 @@ class LayaDecisionService:
         """Run a fast single-head 4-way poke_action classification via Laya/JEV."""
         values = self.store.raw()
         if not values["enabled"]:
-            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
@@ -711,23 +1234,23 @@ class LayaDecisionService:
             else:
                 choice = await client.classify_poke_action(facts)
         except LayaClientError as error:
-            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
-                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
                 reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
                 trace=_intervention_trace(client))
             raise
         except Exception as error:
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {"poke_action": choice}
-        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_poke_context_gate(self, facts: dict, *,
@@ -735,7 +1258,7 @@ class LayaDecisionService:
         """Run a fast boolean pre-gate before Stream B generative LLM."""
         values = self.store.raw()
         if not values["enabled"]:
-            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
@@ -746,32 +1269,41 @@ class LayaDecisionService:
             else:
                 should_join = await client.classify_poke_context_gate(facts)
         except LayaClientError as error:
-            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
-                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
                 reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
                 trace=_intervention_trace(client))
             raise
         except Exception as error:
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         choice = "join" if should_join else "skip"
         result = {"poke_context_join": choice, "should_join": bool(should_join)}
-        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", "should_join": bool(should_join), "choice": choice,
                 "mode": values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_choice(self, head: str, question: dict, state: str, *,
-                              allowed_choices, timeout_seconds: float | None = None) -> dict:
+                              allowed_choices, timeout_seconds: float | None = None,
+                              logical_source: str | None = None) -> dict:
         """Run one bounded single-head choice check (e.g. proactive cadence micro-judgments)."""
         values = self.store.raw()
+        explicit_source = str(logical_source or "").strip()
+        if explicit_source:
+            call_source = explicit_source
+        elif self.source and self.source != "conversation":
+            call_source = str(self.source)
+        else:
+            call_source = f"choice:{head}"
         if not values["enabled"]:
+            await self._record_async(values, "skipped", 0, reason_code="laya_disabled", source=call_source)
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
@@ -779,17 +1311,33 @@ class LayaDecisionService:
             client = self._client(values)
             classify = getattr(client, "classify_choice", None)
             if not callable(classify):
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
+                                         reason_code="laya_client_unsupported", source=call_source)
                 return {"status": "skipped", "reason": "laya_client_unsupported"}
             choice = await classify(head, question, state,
                                     allowed_choices=allowed_choices,
                                     timeout_seconds=timeout_seconds)
         except LayaClientError as error:
-            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_endpoint_missing"}:
+            elapsed_ms = round((perf_counter() - started) * 1000)
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_endpoint_missing", "laya_circuit_open"}:
+                await self._record_async(values, "skipped", elapsed_ms,
+                                         reason_code=error.code, reason=error.reason,
+                                         trace=_intervention_trace(client), source=call_source)
                 return {"status": "skipped", "reason": error.code}
+            await self._record_async(values, "failed", elapsed_ms,
+                                     reason_code=error.code,
+                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
+                                     trace=_intervention_trace(client), source=call_source)
             return {"status": "failed", "reason": error.code}
         except Exception as error:
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
+                                     reason_code=type(error).__name__,
+                                     reason=_safe_log_reason(type(error).__name__, str(error)),
+                                     trace=_intervention_trace(client), source=call_source)
             return {"status": "failed", "reason": type(error).__name__}
         elapsed_ms = round((perf_counter() - started) * 1000)
+        await self._record_async(values, "ok", elapsed_ms, decision={head: choice},
+                                 trace=_intervention_trace(client), source=call_source)
         return {"status": "ok", "choice": choice, "mode": values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_state_delta(self, facts: dict, *,
@@ -797,7 +1345,7 @@ class LayaDecisionService:
         """Run a single-head `state_delta_present` Laya check before full background state maintenance."""
         values = self.store.raw()
         if not values["enabled"]:
-            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
@@ -808,23 +1356,23 @@ class LayaDecisionService:
             else:
                 choice = await client.classify_state_delta(facts)
         except LayaClientError as error:
-            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
-                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
                 reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
                 trace=_intervention_trace(client))
             raise
         except Exception as error:
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {"state_delta_present": choice}
-        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_qzone_gate(self, kind: str, facts: dict, *,
@@ -832,7 +1380,7 @@ class LayaDecisionService:
         """Run one single-head QZone semantic gate check when Laya / JEV is enabled."""
         values = self.store.raw()
         if not values["enabled"]:
-            self._record(values, "skipped", 0, reason_code="laya_disabled")
+            await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
@@ -843,23 +1391,23 @@ class LayaDecisionService:
             else:
                 choice = await client.classify_qzone_gate(kind, facts)
         except LayaClientError as error:
-            if error.code in {"laya_initializing", "laya_gpu_unavailable"}:
-                self._record(values, "skipped", round((perf_counter() - started) * 1000),
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
                 reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
                 trace=_intervention_trace(client))
             raise
         except Exception as error:
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {"kind": kind, "choice": choice}
-        self._record(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_dsh_task(self, summary: dict) -> dict:
@@ -870,13 +1418,22 @@ class LayaDecisionService:
         started = perf_counter()
         try:
             result = await self._client(values).classify_dsh_task(summary)
-        except Exception as error:
-            self._record(values, "failed", round((perf_counter() - started) * 1000),
-                         reason_code=getattr(error, "code", type(error).__name__),
-                         reason="DSH completion classification unavailable")
+        except LayaClientError as error:
+            if error.code == "laya_circuit_open":
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
+                                         reason_code=error.code, reason=error.reason)
+                return {"status": "skipped", "reason": error.code}
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
+                                     reason_code=getattr(error, "code", type(error).__name__),
+                                     reason="DSH completion classification unavailable")
             raise
-        self._record(values, "ok", round((perf_counter() - started) * 1000),
-                     decision={"task": "dsh_completion", **result})
+        except Exception as error:
+            await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
+                                     reason_code=getattr(error, "code", type(error).__name__),
+                                     reason="DSH completion classification unavailable")
+            raise
+        await self._record_async(values, "ok", round((perf_counter() - started) * 1000),
+                                 decision={"task": "dsh_completion", **result})
         return {"status": "ok", **result}
 
     async def classify_questions(
@@ -887,6 +1444,7 @@ class LayaDecisionService:
         logical_source: str | None = None,
         timeout_seconds: float | None = None,
         images=None,
+        allow_partial: bool | None = None,
     ) -> dict:
         """Run one bounded custom decision call (choice/noul/score, optional images)."""
         values = self.store.raw()
@@ -905,7 +1463,7 @@ class LayaDecisionService:
             options = {"timeout_seconds": timeout_seconds}
             if images is not None:
                 options["images"] = images
-            if call_source == "turn_intent_bundle":
+            if allow_partial is True or (allow_partial is None and call_source == "turn_intent_bundle"):
                 options["allow_partial"] = True
             raw = await classify(state, questions, **options)
             elapsed_ms = round((perf_counter() - started) * 1000)
@@ -916,8 +1474,8 @@ class LayaDecisionService:
                        else ans.get("value") if isinstance(ans, dict) else None)
                 for head, ans in answers.items()
             }
-            self._record(values, "ok", elapsed_ms, decision=summary, trace=_intervention_trace(client),
-                         source=call_source)
+            await self._record_async(values, "ok", elapsed_ms, decision=summary, trace=_intervention_trace(client),
+                                     source=call_source)
             return {
                 "status": "ok",
                 "answers": answers,
@@ -928,22 +1486,22 @@ class LayaDecisionService:
             }
         except LayaClientError as error:
             elapsed_ms = round((perf_counter() - started) * 1000)
-            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_multimodal_unsupported"}:
-                self._record(values, "skipped", elapsed_ms,
-                             reason_code=error.code, reason=error.reason,
-                             trace=_intervention_trace(client), source=call_source)
+            if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_multimodal_unsupported", "laya_circuit_open"}:
+                await self._record_async(values, "skipped", elapsed_ms,
+                                         reason_code=error.code, reason=error.reason,
+                                         trace=_intervention_trace(client), source=call_source)
                 return {"status": "skipped", "reason": error.code}
-            self._record(values, "failed", elapsed_ms,
-                         reason_code=error.code,
-                         reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                         trace=_intervention_trace(client), source=call_source)
+            await self._record_async(values, "failed", elapsed_ms,
+                                     reason_code=error.code,
+                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
+                                     trace=_intervention_trace(client), source=call_source)
             raise
         except Exception as error:
             elapsed_ms = round((perf_counter() - started) * 1000)
-            self._record(values, "failed", elapsed_ms,
-                         reason_code=type(error).__name__,
-                         reason=_safe_log_reason(type(error).__name__, str(error)),
-                         trace=_intervention_trace(client), source=call_source)
+            await self._record_async(values, "failed", elapsed_ms,
+                                     reason_code=type(error).__name__,
+                                     reason=_safe_log_reason(type(error).__name__, str(error)),
+                                     trace=_intervention_trace(client), source=call_source)
             raise
 
     def _observations_available(self) -> bool:
@@ -1024,11 +1582,12 @@ class LayaDecisionService:
                     and isinstance(processing_doc.get("logical_source"), str)
                     and processing_doc["logical_source"].strip()):
                 item["source"] = processing_doc["logical_source"].strip()
-            if (isinstance(processing_doc, dict)
-                    and processing_doc.get("logical_mode") == "astrbot"):
-                item["mode"] = "astrbot"
-                if isinstance(processing_doc.get("astrbot_provider_id"), str):
-                    item["astrbot_provider_id"] = processing_doc["astrbot_provider_id"]
+            if isinstance(processing_doc, dict):
+                logical_mode = processing_doc.get("logical_mode")
+                if isinstance(logical_mode, str) and logical_mode in MODE_MODELS:
+                    item["mode"] = logical_mode
+                    if logical_mode == "astrbot" and isinstance(processing_doc.get("astrbot_provider_id"), str):
+                        item["astrbot_provider_id"] = processing_doc["astrbot_provider_id"]
             obs_scope = (by_batch.get(item.get("batch_id"))
                          or by_origin.get(origin_key)
                          or (self._scope_meta if origin_key == self.origin_key else None))
@@ -1147,6 +1706,7 @@ class LayaDecisionService:
     def recent(self, limit=50, *, all_origins: bool = False, scope_key: str | None = None) -> dict:
         if self.runtime is None:
             return {"events": []}
+        flush_laya_ledger(self.runtime)
         limit = max(0, int(limit))
         if limit == 0:
             return {"events": []}
@@ -1181,58 +1741,87 @@ class LayaDecisionService:
             batch_ids=unresolved_batches, origin_keys=unresolved_origins)
         return {"events": self._materialize_events(rows, by_batch, by_origin)}
 
+    def _build_ledger_params(
+        self,
+        values,
+        status,
+        elapsed_ms,
+        *,
+        reason_code=None,
+        reason=None,
+        decision=None,
+        trace=None,
+        source: str | None = None,
+        enabled_fields=None,
+    ) -> tuple[str, tuple]:
+        effective_source = str(source) if source is not None else self.source
+        decision_json = _diagnostic_json(decision, 4096) if decision else None
+        fields_to_record = enabled_fields if isinstance(enabled_fields, dict) else values["decision_fields"]
+        enabled_fields_json = _diagnostic_json(fields_to_record, 2048, sort_keys=True)
+        safe_reason = (_safe_log_reason(reason_code, reason, api_key=str(values.get("api_key") or ""))
+                       if reason_code else None)
+        trace = trace if isinstance(trace, dict) else {}
+        processing = dict(trace.get("processing") or {})
+        processing.update({"status": status, "reason_code": reason_code})
+        if values["mode"] != _ledger_mode(values["mode"]):
+            processing["logical_mode"] = str(values["mode"])[:64]
+        if values["mode"] == "astrbot":
+            processing["astrbot_provider_id"] = str(values.get("astrbot_provider_id") or "")[:128]
+        if effective_source and effective_source not in _LEDGER_ALLOWED_SOURCES:
+            processing["logical_source"] = str(effective_source)[:64]
+        if self._scope_meta and "scope" not in processing:
+            processing["scope"] = dict(self._scope_meta)
+        scope_key = None
+        for candidate in (processing.get("scope"), self._scope_meta):
+            if isinstance(candidate, dict):
+                raw_scope_key = str(candidate.get("scope_key") or "").strip()
+                if raw_scope_key:
+                    scope_key = raw_scope_key[:256]
+                    break
+        if safe_reason:
+            processing["reason"] = safe_reason
+        request_json = _diagnostic_json(trace.get("request"), 131072)
+        response_json = _diagnostic_json(trace.get("response"), 65536)
+        processing_json = _diagnostic_json(processing, 16384)
+        event_id = uuid4().hex
+        params = (
+            event_id, self.origin_key, self.event_ref, _ledger_source(effective_source), status,
+            _ledger_mode(values["mode"]),
+            str(reason_code)[:96] if reason_code else None, str(safe_reason)[:1000] if safe_reason else None,
+            elapsed_ms, decision_json, enabled_fields_json, request_json, response_json, processing_json,
+            datetime.now(timezone.utc).isoformat(), scope_key,
+        )
+        return event_id, params
+
     def _record(self, values, status, elapsed_ms, *, reason_code=None, reason=None, decision=None, trace=None,
-                source: str | None = None):
-        if self.runtime is None or self.origin_key is None:
+                source: str | None = None, enabled_fields=None):
+        if not self.record_ledger or self.runtime is None or self.origin_key is None:
             return
         try:
-            effective_source = str(source) if source is not None else self.source
-            # 这两列的宽度由 laya_decision_events 的 CHECK 定死：超限的 JSON 会被库
-            # 直接拒绝，整条台账连同一句「写入失败」一起消失。改成带上 truncated 标记
-            # 的预览后，行还在，读者也知道自己看到的是被截断的文档。
-            decision_json = _diagnostic_json(decision, 4096) if decision else None
-            enabled_fields_json = _diagnostic_json(values["decision_fields"], 2048, sort_keys=True)
-            safe_reason = (_safe_log_reason(reason_code, reason, api_key=str(values.get("api_key") or ""))
-                           if reason_code else None)
-            trace = trace if isinstance(trace, dict) else {}
-            processing = dict(trace.get("processing") or {})
-            processing.update({"status": status, "reason_code": reason_code})
-            if values["mode"] != _ledger_mode(values["mode"]):
-                processing["logical_mode"] = str(values["mode"])[:64]
-            if values["mode"] == "astrbot":
-                processing["astrbot_provider_id"] = str(values.get("astrbot_provider_id") or "")[:128]
-            if effective_source and effective_source not in _LEDGER_ALLOWED_SOURCES:
-                processing["logical_source"] = str(effective_source)[:64]
-            if self._scope_meta and "scope" not in processing:
-                processing["scope"] = dict(self._scope_meta)
-            scope_key = None
-            for candidate in (processing.get("scope"), self._scope_meta):
-                if isinstance(candidate, dict):
-                    raw_scope_key = str(candidate.get("scope_key") or "").strip()
-                    if raw_scope_key:
-                        scope_key = raw_scope_key[:256]
-                        break
-            if safe_reason:
-                processing["reason"] = safe_reason
-            request_json = _diagnostic_json(trace.get("request"), 131072)
-            response_json = _diagnostic_json(trace.get("response"), 65536)
-            processing_json = _diagnostic_json(processing, 16384)
-            with self.runtime.transaction() as connection:
-                event_id = uuid4().hex
-                connection.execute("""INSERT INTO laya_decision_events
-                    (event_id, origin_key, batch_id, source, status, mode, reason_code, reason, elapsed_ms,
-                     decision_json, enabled_fields_json, request_json, response_json, processing_json,
-                     observed_at, scope_key)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (event_id, self.origin_key, self.event_ref, _ledger_source(effective_source), status,
-                     _ledger_mode(values["mode"]),
-                     str(reason_code)[:96] if reason_code else None, str(safe_reason)[:1000] if safe_reason else None,
-                     elapsed_ms, decision_json, enabled_fields_json, request_json, response_json, processing_json,
-                     datetime.now(timezone.utc).isoformat(), scope_key))
-                connection.execute("""DELETE FROM laya_decision_events WHERE event_id IN (
-                    SELECT event_id FROM laya_decision_events WHERE origin_key = ?
-                    ORDER BY observed_at DESC, rowid DESC LIMIT -1 OFFSET 2000)""", (self.origin_key,))
+            event_id, params = self._build_ledger_params(
+                values, status, elapsed_ms,
+                reason_code=reason_code, reason=reason, decision=decision,
+                trace=trace, source=source, enabled_fields=enabled_fields,
+            )
+            _LEDGER_WRITER.enqueue(self.runtime, self.origin_key, params)
+            _LEDGER_WRITER.flush(self.runtime)
             self._last_recorded_event_id = event_id
+        except Exception as error:
+            logger.warning("Laya 决策记录写入失败 code=%s detail=%s",
+                           type(error).__name__, _write_failure_detail(error))
+
+    async def _record_async(self, values, status, elapsed_ms, *, reason_code=None, reason=None, decision=None,
+                            trace=None, source: str | None = None, enabled_fields=None):
+        if not self.record_ledger or self.runtime is None or self.origin_key is None:
+            return
+        try:
+            event_id, params = self._build_ledger_params(
+                values, status, elapsed_ms,
+                reason_code=reason_code, reason=reason, decision=decision,
+                trace=trace, source=source, enabled_fields=enabled_fields,
+            )
+            self._last_recorded_event_id = event_id
+            await _LEDGER_WRITER.enqueue_and_flush_async(self.runtime, self.origin_key, params)
         except Exception as error:
             logger.warning("Laya 决策记录写入失败 code=%s detail=%s",
                            type(error).__name__, _write_failure_detail(error))

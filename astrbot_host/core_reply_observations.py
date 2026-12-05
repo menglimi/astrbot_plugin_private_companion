@@ -14,6 +14,7 @@ from companion_v2.sources.privacy import redact_text
 
 logger = logging.getLogger(__name__)
 INTERVENTION_DEBOUNCE_SECONDS = 6
+INTERVENTION_POST_REPLY_COALESCE_SECONDS = 2.5
 INTERVENTION_INPUT_WINDOW = timedelta(minutes=3)
 _ERROR_DETAIL_MAX_CHARS = 120
 
@@ -471,11 +472,6 @@ class CoreReplyObservations:
                 if done.cancelled() or done.exception() is not None:
                     return
                 self.session.application.notify()
-                if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE:
-                    if self._intervention_latest.get(context.key) is not None:
-                        ticket = object()
-                        self._intervention_latest[context.key] = ticket
-                        self._queue_intervention(context, ticket, delay=0.2)
             pending.add_done_callback(observed)
         return pending
 
@@ -515,8 +511,17 @@ class CoreReplyObservations:
 
         pending = self._schedule(record, context_key=context.key)
         if pending is not None:
-            pending.add_done_callback(lambda done: self.session.application.notify()
-                if not done.cancelled() and done.exception() is None else None)
+            def phase_observed(done):
+                if done.cancelled() or done.exception() is not None:
+                    return
+                self.session.application.notify()
+                if (state == "completed"
+                        and context.scope.kind is ScopeKind.PRIVATE
+                        and self._intervention_latest.get(context.key) is not None):
+                    ticket = object()
+                    self._intervention_latest[context.key] = ticket
+                    self._queue_intervention(context, ticket, delay=INTERVENTION_POST_REPLY_COALESCE_SECONDS)
+            pending.add_done_callback(phase_observed)
         elif state in ("completed", "failed", "absorbed"):
             from companion_v2.conversation.native_turns import end_inflight_turn
             end_inflight_turn(self.session.runtime, context.key, prepared.get("turn_id"))

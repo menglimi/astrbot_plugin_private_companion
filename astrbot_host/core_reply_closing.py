@@ -290,6 +290,13 @@ async def prepare_private_closing_decision_async(
         return result
     if not (result.get("last_assistant_closing") or result.get("prior_user_closing")):
         return result
+    from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+    bundle = coerce_turn_intent_bundle(prepared.get("laya_turn_bundle")) if isinstance(prepared, dict) else None
+    if (bundle is not None and bundle.is_laya_bundle and bundle.has_head("private_closing_intent")) or result.get("reason") in (
+        "laya_bundle_continue",
+        "laya_bundle_playful_goodnight",
+    ):
+        return result
     context = prepared.get("context") if isinstance(prepared, dict) else None
     service = laya_service
     if service is None and application is not None and isinstance(context, TaskContext):

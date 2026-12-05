@@ -580,14 +580,36 @@ class AstrBotStagingController:
                                                                      configured_slang_search_port(self.context,
                                                                          deepseek_provider_resolver=search_provider_resolver)),
                                                   reaction_role_count=1)
-        from companion_v2.decision import LayaDecisionService, LayaSettingsStore
-        from .laya_client import LayaDecisionClient
+        from companion_v2.decision import (
+            LAYA_DECISION_PORT_ATTR,
+            LayaDecisionPort,
+            register_laya_decision_port,
+        )
+        from .laya_client import LayaDecisionClient, build_laya_decision_service
+
         def laya_for_context(context):
-            return LayaDecisionService(LayaSettingsStore(self.data_root),
-                runtime=self.session.application.runtime, origin_key=context.key,
-                client_factory=LayaDecisionClient, astrbot_context=self.context)
+            return build_laya_decision_service(
+                self.data_root,
+                runtime=self.session.application.runtime,
+                context=context,
+                client_factory=LayaDecisionClient,
+                astrbot_context=self.context,
+                config=lambda: getattr(self, "config", None),
+            )
 
         self.session.application.attach_laya_decision(laya_for_context)
+        if getattr(self.context, LAYA_DECISION_PORT_ATTR, None) is None:
+            self._laya_decision_port = register_laya_decision_port(
+                LayaDecisionPort(lambda: build_laya_decision_service(
+                    self.data_root,
+                    runtime=getattr(getattr(self.session, "application", None), "runtime", None),
+                    origin_key="external_plugin_bus",
+                    client_factory=LayaDecisionClient,
+                    astrbot_context=self.context,
+                    config=lambda: getattr(self, "config", None),
+                )),
+                host_context=self.context,
+            )
 
         from .decision_provider_adapter import wrap_host_decision_provider
 
@@ -1143,6 +1165,31 @@ class AstrBotStagingController:
             return await receive_poke(self, event)
         return await receive_notice(self, event)
 
+    async def _prepare_single_host_turn_bundle(self, event: object, session: object):
+        context = getattr(getattr(session, "profile", None), "target", None)
+        application = getattr(session, "application", None)
+        if context is None or application is None:
+            return None
+        scope = getattr(getattr(context, "audience", None), "scope", None) or getattr(context, "scope", None)
+        scope_kind = getattr(getattr(scope, "kind", None), "value", None) or "private"
+        voice_policy = getattr(getattr(session, "profile", None), "voice_policy", None)
+        try:
+            from .turn_intent_router import prepare_turn_intent_bundle
+            return await prepare_turn_intent_bundle(
+                event=event,
+                application=application,
+                context=context,
+                scope_kind=scope_kind,
+                at=self.now(),
+                voice_policy=voice_policy,
+                include_group_decision=(scope_kind == "group"),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("[CompanionV2] 单宿主 Laya 单次意图路由准备降级 error_type=%s", type(error).__name__)
+            return None
+
     async def receive_claimed(self, event: object, *, on_refusal=None) -> Outcome[str]:
         session = self.session
         if not self.claims(event) or session is None:
@@ -1150,6 +1197,7 @@ class AstrBotStagingController:
         command_result = await receive_calendar_command(self, event, session)
         if command_result is not None:
             return command_result
+        await self._prepare_single_host_turn_bundle(event, session)
         result = await session.receive(event)
         if result.is_success:
             self.latest_batch_id = result.unwrap()
@@ -1296,6 +1344,11 @@ class AstrBotStagingController:
                 await self.native_extensions.aclose()
                 self.native_extensions = None
             self._terminated = True
+            laya_port = getattr(self, "_laya_decision_port", None)
+            self._laya_decision_port = None
+            if laya_port is not None:
+                from companion_v2.decision import unregister_laya_decision_port
+                unregister_laya_decision_port(laya_port, host_context=self.context)
             from .tuning_api import release_host_performance_tuning
             release_host_performance_tuning(self)
             self.unregister_routes()

@@ -16,7 +16,7 @@ from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from companion_v2.model_gateway.management import ModelManagement
 
 from .group_settings import GroupTarget
-from .laya_client import LayaDecisionClient, astrbot_decision_catalog
+from .laya_client import LayaDecisionClient, astrbot_decision_catalog, build_laya_decision_service
 from .management_identity import dashboard_operator
 from .model_api import (
     PREFIX as MODEL_PREFIX,
@@ -42,10 +42,13 @@ class GroupModelWebAPI:
                 (prefix + "/laya/save", self.laya_save, ["POST"], "Save global Laya configuration from this group"),
                 (prefix + "/laya/logs", self.laya_logs, ["GET"], "Report group Laya log availability"),
                 (prefix + "/laya/test", self.laya_test, ["POST"], "Test Laya from this group"),
-                (prefix + "/laya/decide", self.laya_decide, ["POST"], "Preview a Laya decision from this group")]
+                (prefix + "/laya/decide", self.laya_decide, ["POST"], "Preview a Laya decision from this group"),
+                (prefix + "/laya/dry-run", self.laya_dry_run, ["POST"], "Run zero-side-effect Laya decision sandbox from this group")]
 
-    async def _laya_authorized(self):
-        if request.query:
+    async def _laya_authorized(self, *, allow_query_keys=()):
+        allowed = frozenset(allow_query_keys)
+        query = request.query or {}
+        if any(key not in allowed for key in query):
             raise TaskError("model_request_invalid", "model routes do not accept target overrides")
         operator, manager, _ = await self._prepare("role")
         require(manager.authorize(operator))
@@ -58,14 +61,14 @@ class GroupModelWebAPI:
         runtime = (getattr(application, "runtime", None)
                    or getattr(getattr(session, "application", None), "runtime", None)
                    or getattr(self.controller, "runtime", None))
-        scope = getattr(context, "scope", None)
-        raw_scope_key = getattr(scope, "key", None) if scope is not None else None
-        scope_key = raw_scope_key() if callable(raw_scope_key) else raw_scope_key
-        origin_key = getattr(context, "key", None) or scope_key
-        return LayaDecisionService(LayaSettingsStore(Path(self.controller.data_root)),
-                                   runtime=runtime, origin_key=origin_key, scope=scope,
-                                   client_factory=LayaDecisionClient,
-                                   astrbot_context=getattr(self.controller, "context", None))
+        return build_laya_decision_service(
+            Path(self.controller.data_root),
+            runtime=runtime,
+            context=context,
+            client_factory=LayaDecisionClient,
+            astrbot_context=getattr(self.controller, "context", None),
+            config=lambda: getattr(self.controller, "config", None),
+        )
 
     @staticmethod
     def _laya_failure(error):
@@ -115,8 +118,12 @@ class GroupModelWebAPI:
 
     async def laya_logs(self):
         try:
+            query = request.query or {}
+            scope_param = query.get("scope")
+            if scope_param is not None and scope_param not in {"all", "current", "group"}:
+                raise TaskError("model_request_invalid", "invalid Laya log scope")
             async with self.controller._control_lock:
-                _operator, manager = await self._laya_authorized()
+                _operator, manager = await self._laya_authorized(allow_query_keys={"scope"})
                 service = self._laya_service(manager)
                 scope = getattr(getattr(manager, "context", None), "scope", None)
                 raw_key = getattr(scope, "key", None) if scope is not None else None
@@ -124,7 +131,10 @@ class GroupModelWebAPI:
                 if service.runtime is None or not scope_key:
                     return outcome_response(Outcome.success({"events": [], "available": False}))
                 events = service.recent(scope_key=scope_key)["events"]
-                return outcome_response(Outcome.success({"events": events, "available": True, "scope_kind": "group"}))
+                payload = {"events": events, "available": True, "scope_kind": "group"}
+                if scope_param is not None:
+                    payload["scope"] = scope_param
+                return outcome_response(Outcome.success(payload))
         except (TaskError, LayaSettingsError, OSError, ValueError) as error:
             return self._laya_failure(error)
 
@@ -158,6 +168,41 @@ class GroupModelWebAPI:
                 return outcome_response(Outcome.success(await service.decide(data["facts"])))
         except LayaClientError as error:
             return outcome_response(Outcome.success(self._laya_client_failure(error, service)))
+        except (TaskError, LayaSettingsError, OSError, ValueError, TypeError,
+                KeyError, UnicodeError, RecursionError, OverflowError) as error:
+            return self._laya_failure(error)
+
+    async def laya_dry_run(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"text"},
+                optional=("scope_kind", "compare_bundle"),
+                limit=16000,
+            )
+            text = data["text"]
+            if type(text) is not str or not text.strip() or len(text) > 4000:
+                raise ValueError("试测文本不能为空且不能超过 4000 字")
+            raw_scope = data.get("scope_kind")
+            if raw_scope is not None and (type(raw_scope) is not str or raw_scope not in {"private", "group"}):
+                raise ValueError("scope_kind 必须是 private 或 group")
+            compare_bundle = data.get("compare_bundle", False)
+            if type(compare_bundle) is not bool:
+                raise ValueError("compare_bundle 必须是布尔值")
+            async with self.controller._control_lock:
+                _operator, manager = await self._laya_authorized()
+                service = self._laya_service(manager)
+            from .laya_dry_run import run_laya_dry_run
+            async with self._laya_lock:
+                result = await run_laya_dry_run(
+                    service.store,
+                    text=text,
+                    scope_kind=raw_scope or "group",
+                    compare_bundle=compare_bundle,
+                    client_factory=LayaDecisionClient,
+                    astrbot_context=getattr(self.controller, "context", None),
+                )
+            return outcome_response(Outcome.success(result))
         except (TaskError, LayaSettingsError, OSError, ValueError, TypeError,
                 KeyError, UnicodeError, RecursionError, OverflowError) as error:
             return self._laya_failure(error)

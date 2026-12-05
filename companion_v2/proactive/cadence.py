@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+import inspect
 import json
 import logging
 import math
@@ -539,15 +540,21 @@ async def _ask_laya_service(
     if not callable(classify):
         return None
     state_json = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+    call_kwargs: dict[str, Any] = {
+        "allowed_choices": allowed_choices,
+        "timeout_seconds": timeout_seconds,
+    }
+    try:
+        params = inspect.signature(classify).parameters
+        if "logical_source" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            call_kwargs["logical_source"] = "proactive_cadence"
+    except (TypeError, ValueError):
+        call_kwargs["logical_source"] = "proactive_cadence"
     try:
         result = await asyncio.wait_for(
-            classify(
-                head,
-                question_dict,
-                state_json,
-                allowed_choices=allowed_choices,
-                timeout_seconds=timeout_seconds,
-            ),
+            classify(head, question_dict, state_json, **call_kwargs),
             timeout=timeout_seconds + 0.25,
         )
     except asyncio.CancelledError:

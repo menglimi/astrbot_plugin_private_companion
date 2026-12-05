@@ -47,7 +47,7 @@ MOOD_EMOJI_MAP: dict[str, int | None] = {
     "smile": 14,
     "skip": None,
 }
-_PICKER_TIMEOUT_SECONDS = 0.8
+_PICKER_TIMEOUT_SECONDS = 1.5
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": False,

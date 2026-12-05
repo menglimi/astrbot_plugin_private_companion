@@ -63,7 +63,11 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         def resolver(context):
             store = LayaSettingsStore(self.root / "decision-config", context.scope.native_scope_id,
                                       context.role_binding.role.subject_id)
-            store.update(store.raw()["revision"], {"enabled": self.enabled, "decision_fields": self.fields})
+            store.update(store.raw()["revision"], {
+                "enabled": self.enabled,
+                "decision_fields": self.fields,
+                "turn_intent_bundle_enabled": False,
+            })
             return LayaDecisionService(store, runtime=self.app.runtime, origin_key=context.key, client_factory=LayaDecisionClient)
 
         self.app.attach_laya_decision(resolver)
