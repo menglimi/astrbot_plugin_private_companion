@@ -56,8 +56,121 @@ _SELF_CLOSING = re.compile(rf"/\s*{_GT}\Z", re.I)
 _CONTROL_BOUNDARY = r"(?=[\s/>\uff1e&]|\Z)"
 _KNOWN = "|".join(sorted(_TAG_NAMES + _PAUSE_NAMES, key=len, reverse=True))
 _CONTROL_TAIL = rf"(?:(?!{_LT}\s*/?\s*(?:{_KNOWN}){_CONTROL_BOUNDARY})[^<\r\n])*"
+
+# Breeze 逐轮表演说明：``<pc_instr>…</pc_instr>`` 写在所有 <pc_tts> 之外、整轮最前，
+# 单独占一行，只给引擎看、绝不朗读也绝不显示；朗读/显示/分段之前一律剥掉。引擎
+# instructions 字段上限 1000 字符，超出截断。真实模型也会把它写成块内第一项
+# （``<pc_tts><pc_instr>…``）：紧跟开标签、中间只隔空白的写法同样当整轮说明。
+MAX_PC_INSTRUCTION_CHARS = 1000
+_PC_INSTR_OPEN = rf"{_LT}\s*pc[\s._-]*instr\s*{_CONTROL_BOUNDARY}{_GT}"
+_PC_INSTR_CLOSE = rf"{_LT}\s*/\s*pc[\s._-]*instr\s*{_CONTROL_BOUNDARY}{_GT}"
+_PC_INSTR_BODY = rf"{_PC_INSTR_OPEN}(?P<instr_body>[^<]*?){_PC_INSTR_CLOSE}"
+_PC_INSTR_GROUP = rf"(?P<instr>{_PC_INSTR_BODY})"
+_PC_INSTR_RE = re.compile(_PC_INSTR_BODY, re.I)
+_PC_INSTR_TAG_RE = re.compile(rf"(?:{_PC_INSTR_OPEN}|{_PC_INSTR_CLOSE})", re.I)
+# 未闭合的 <pc_instr>：从开标签吞到文本末尾（没有配套闭标签时整段都是引擎指令）。
+_PC_INSTR_DANGLING_RE = re.compile(rf"{_PC_INSTR_OPEN}(?:(?!{_PC_INSTR_CLOSE}).)*\Z", re.I | re.S)
+# 所有 <pc_tts>…</pc_tts> 跨度：只有落在任何跨度之外的 <pc_instr> 才算整轮
+# 说明；落在块内的写法不当说明来源（只剥离，防泄漏）。唯一例外是紧跟块开标签、
+# 中间只隔空白的第一项（真实模型常这么写，见 extract_pc_instructions）。
+_VOICE_SPAN_RE = re.compile(
+    rf"{_LT}\s*{VOICE_TAG_NAME_PATTERN}\b[^>]*?{_GT}.*?"
+    rf"{_LT}\s*/\s*{VOICE_TAG_NAME_PATTERN}\s*{_GT}",
+    re.I | re.S,
+)
+_VOICE_OPEN_RE = re.compile(rf"{_LT}\s*{VOICE_TAG_NAME_PATTERN}\b[^>]*?{_GT}", re.I)
+
+
+def _voice_span_ranges(text):
+    """所有 <pc_tts>…</pc_tts> 块在 text 里的半开区间。"""
+    return tuple((match.start(), match.end()) for match in _VOICE_SPAN_RE.finditer(text))
+
+
+def _voice_span_heads(text):
+    """每个 <pc_tts> 开标签之后、跳过空白后的首个字符位置。"""
+    heads = set()
+    for match in _VOICE_OPEN_RE.finditer(text):
+        tail = text[match.end():]
+        heads.add(match.end() + len(tail) - len(tail.lstrip()))
+    return heads
+
+
+def _inside_voice_span(match, spans):
+    return any(start <= match.start() and match.end() <= end for start, end in spans)
+
+
+def contains_pc_instruction(text):
+    """是否含 <pc_instr> 标签（ASCII / 全角 / HTML 实体三种写法用同一套正则）。"""
+    return type(text) is str and _PC_INSTR_TAG_RE.search(text) is not None
+
+
+def extract_pc_instructions(text):
+    """按出现顺序返回文本里写的 Breeze 整轮表演说明。
+
+    只认落在所有 ``<pc_tts>…</pc_tts>`` 跨度之外的标签：说明是给引擎的，
+    写在朗读块内不算说明来源，只由 :func:`strip_pc_instructions` 剥除防泄漏。
+    唯一例外是块内第一项：``<pc_tts><pc_instr>…``（中间只隔空白）按块外写法
+    收集，多个块都这样开头时按出现顺序收。块内中段/尾部的写法仍只剥不取。
+    空体跳过、空白折叠、整组累计上限 1000 字符（与 Provider 字段上限一致），
+    超长说明截断，避免一条失控的说明塞满请求。
+    """
+    if not contains_pc_instruction(text):
+        return ()
+    spans = _voice_span_ranges(text)
+    heads = _voice_span_heads(text)
+    instructions, budget = [], MAX_PC_INSTRUCTION_CHARS
+    for match in _PC_INSTR_RE.finditer(text):
+        if _inside_voice_span(match, spans) and match.start() not in heads:
+            continue
+        body = " ".join(match.group("instr_body").split())
+        if not body:
+            continue
+        if len(body) > budget:
+            body = body[:budget]
+        instructions.append(body)
+        budget -= len(body)
+        if budget <= 0:
+            break
+    return tuple(instructions)
+
+
+def strip_pc_instructions(text):
+    """Remove paired ``<pc_instr>…</pc_instr>`` and an unfinished trailing one.
+
+    未闭合的开标签整段吞掉（它是引擎说明，绝不能被当正文念出来）；空体 <pc_instr>
+    </pc_instr> 同样剥掉，但不产生说明。
+    """
+    if not contains_pc_instruction(text):
+        return text
+    return _PC_INSTR_DANGLING_RE.sub("", _PC_INSTR_RE.sub("", text))
+
+
+def strip_turn_instructions(text):
+    """剥掉 <pc_instr> 标签，并让说明独占的那一行一起消失。
+
+    模板要求说明写在 <pc_tts> 之前的单独一行：那一行随说明一起消失，分段/切块
+    看到的文本与「没写说明」逐字节一致。行内写法与块内写法只掉标签，语义与
+    :func:`strip_pc_instructions` 相同；未闭合的说明沿用吞到文本末尾的语义。
+    """
+    if not contains_pc_instruction(text):
+        return text
+    if _PC_INSTR_DANGLING_RE.search(text):
+        return strip_pc_instructions(text)
+    lines = []
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        ending = line[len(body):]
+        cleaned = strip_pc_instructions(body)
+        if cleaned == body:
+            lines.append(line)
+        elif cleaned.strip():
+            lines.append(cleaned + ending)
+        # 整行只有说明：这一行随说明一起丢掉，不留空行。
+    return "".join(lines)
+
 _CONTROLS = re.compile(
-    rf"{_LT}\s*(?P<close>/?)\s*(?P<tag>{'|'.join(_TAG_NAMES)}){_CONTROL_BOUNDARY}{_CONTROL_TAIL}{_GT}"
+    rf"{_PC_INSTR_GROUP}"
+    rf"|{_LT}\s*(?P<close>/?)\s*(?P<tag>{'|'.join(_TAG_NAMES)}){_CONTROL_BOUNDARY}{_CONTROL_TAIL}{_GT}"
     rf"|{_LT}\s*(?P<pause>/?)\s*(?P<pause_name>{'|'.join(_PAUSE_NAMES)}){_CONTROL_BOUNDARY}{_CONTROL_TAIL}{_GT}"
     r"|(?P<cue>(?<!\[)\[[^\[\]\r\n]+\](?!\]|\s*\()|［[^［］\r\n]+］)", re.I)
 # FishAudio / TTS parenthetical performance cues stripped only when comparing
@@ -78,26 +191,72 @@ _COVERAGE_PAREN_CUES = re.compile(
 # performance mark such as <soft>…</soft> stays verbatim there, because prose may
 # legitimately mention it and only a speech span decides whether it is a mark.
 # The list is deliberately finite: a bracketed word is ordinary prose unless it
-# names a delivery, so ``[笑]``, ``第[一]章``, ``选项[A]`` and ``价格[￥100]``
-# stay exactly as written.
+# names a delivery, so ``第[一]章``, ``选项[A]``, ``价格[￥100]`` and --- for every
+# engine but Breeze --- ``[笑]`` stay exactly as written.  The Breeze-only Chinese
+# tags live in ``_BREEZE_CUE_WORDS`` and are never applied by this default set:
+# FishAudio / IndexTTS2 / the visible body keep their old behaviour.
 _BODY_CUES = ("pause", "breath", "sigh", "silence", "inhale", "exhale",
               "停顿", "停顿一下", "稍作停顿", "换气", "吸气", "呼气", "叹息", "沉默",
               "轻声", "轻笑", "低语", "嘟囔", "小声", "温柔地", "轻柔地", "小声地",
               # Drama 3 的 [singing] 不在官方标签表里，但既然允许模型尝试，就不能让
               # 它作为普通正文泄漏到聊天里；和停顿、轻笑一样按表演指令剥除。
               "singing", "哼唱", "唱歌")
-# Longest first, so ``[小声地]`` cannot be cut short to a shorter cue that merely
-# prefixes it. Alternation is first-match, so the order is load-bearing even
-# though the closing bracket already forces a retry today.
-_BODY_CUE_ALTERNATION = "|".join(sorted(_BODY_CUES, key=len, reverse=True))
-_BODY_CONTROL = re.compile(
+# Breeze 官方 34 个简体中文方括号标签的全集，与系统提示词 ``BREEZE_DIRECTION`` 授权的
+# 词表严格一致（测试按此防漂移）。它们只在 Breeze 的朗读侧剥除：同样的 ``[笑]`` 对
+# FishAudio/IndexTTS2 与可见正文是正文，旧注释明确要求原样保留。
+_BREEZE_CUE_WORDS = (
+    # 笑
+    "笑", "轻笑", "咯咯笑",
+    # 哭与痛
+    "哭声", "抽泣", "呜咽", "呻吟", "哀号",
+    # 呼吸
+    "叹气", "惊呼", "吸气", "呼气", "喘息",
+    # 发声方式
+    "耳语", "喊叫", "惨叫", "唱歌", "哼歌", "结巴", "停顿",
+    # 喉音与鼻音
+    "清嗓", "咳嗽", "吸鼻子",
+    # 口部声
+    "咂嘴", "啧嘴",
+    # 身体反射
+    "打哈欠", "打喷嚏", "打嗝", "打饱嗝", "吞咽", "干呕",
+    # 反应声
+    "闷哼", "冷笑", "哼鼻子",
+)
+# Breeze 朗读侧使用的完整方括号表演词集合（旧共享集合 + Breeze 中文标签全集）。
+BREEZE_BODY_CUES = _BODY_CUES + _BREEZE_CUE_WORDS
+
+
+def _cue_alternation(cues) -> str:
+    # Longest first, so ``[小声地]`` cannot be cut short to a shorter cue that merely
+    # prefixes it. Alternation is first-match, so the order is load-bearing even
+    # though the closing bracket already forces a retry today.
+    return "|".join(sorted(set(cues), key=len, reverse=True))
+
+
+def _cue_pattern(cues):
+    """编译「暂停类尖括号 + 指定方括号表演词」的剥除正则（带缓存）。"""
+    key = tuple(cues)
+    compiled = _BODY_CONTROL_CACHE.get(key)
+    if compiled is None:
+        compiled = re.compile(
+            rf"{_BODY_CONTROL_PREFIX}|(?<!\[)\[(?:{_cue_alternation(key)})\](?!\]|\s*\()",
+            re.I,
+        )
+        _BODY_CONTROL_CACHE[key] = compiled
+    return compiled
+
+
+_BODY_CONTROL_PREFIX = (
     rf"{_LT}\s*/?\s*(?:{'|'.join(_PAUSE_NAMES)}){_CONTROL_BOUNDARY}{_CONTROL_TAIL}{_GT}"
-    rf"|(?<!\[)\[(?:{_BODY_CUE_ALTERNATION})\](?!\]|\s*\()", re.I)
+)
+_BODY_CONTROL_CACHE = {}
+_BODY_CONTROL = _cue_pattern(_BODY_CUES)
+
 
 
 def visible_speech(text):
     """Unwrap known delivery tags and directions in an authored speech span."""
-    return _CONTROLS.sub("", text)
+    return strip_pc_instructions(_CONTROLS.sub("", text))
 
 
 def strip_coverage_cues(text):
@@ -105,17 +264,24 @@ def strip_coverage_cues(text):
     return _COVERAGE_PAREN_CUES.sub("", visible_speech(text))
 
 
-def strip_performance_controls(text, *, singsing=False):
+def strip_performance_controls(text, *, singsing=False, cues=None):
     """Drop delivery-only marks from body text that no speech span claims.
 
     Narrower than ``visible_speech``: only the pause family in angle brackets and
     the fixed cue list in square brackets disappear. Paired performance marks
     such as ``<soft>``/``<whisper>``, plain prose brackets such as ``<3`` or
     ``[1](url)``, and citations such as ``数组[0]`` are left exactly as written.
+
+    ``cues`` 默认 ``None`` = 旧共享集合（FishAudio/IndexTTS2/可见正文沿用）；
+    传 ``BREEZE_BODY_CUES`` 时把 Breeze 中文表演词也剥掉，只用于 Breeze 朗读侧。
     """
+    # <pc_instr> 是引擎说明，任何对外路径都先整体剥掉。
+    text = strip_pc_instructions(text)
+    pattern = _BODY_CONTROL if cues is None else _cue_pattern(cues)
+    text = pattern.sub("", text)
     if singsing:
         text = _SINGING_BODY_CUE.sub("", text)
-    return _BODY_CONTROL.sub("", text)
+    return text
 
 
 def slice_speech(text, start, end):
@@ -150,6 +316,12 @@ def slice_speech(text, start, end):
         # final cue, such as a laugh after the last word, with the last slice.
         if position > end or position == end < visible_length:
             break
+        # <pc_instr> is engine-only performance direction: it is zero-width for
+        # visible offsets and must never be emitted inside a spoken slice. Without
+        # this branch the match falls through to the cue branch and appends None.
+        if match.group("instr") is not None:
+            cursor = match.end()
+            continue
         tag = match.group("tag")
         closing = bool(match.group("close") or match.group("pause"))
         if tag and not closing and _SELF_CLOSING.search(match[0]):

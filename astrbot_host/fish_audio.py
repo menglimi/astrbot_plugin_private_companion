@@ -1,10 +1,12 @@
-"""Fish Audio model capabilities at the native Provider boundary."""
+"""Voice model capabilities and the shared direction dispatcher at the native Provider boundary."""
 
 import asyncio
 from random import uniform
 
 from companion_v2.conversation.voice_markup import VOICE_LANGUAGES
 from companion_v2.system_prompts.catalog import DRAMA_DIRECTION, INDEXTTS_DIRECTION, S3_PRO_DIRECTION
+
+from .breeze_audio import breeze_direction, is_breeze
 
 
 _FISH_PROVIDER_TYPE = "fishaudio_tts_api"
@@ -109,11 +111,15 @@ def _direction_for(policy, provider_type, model, overrides=None):
         return drama if provider_type == _FISH_PROVIDER_TYPE else ""
     if mode == "indextts2":
         return index if _is_index_tts(provider_type, model) else ""
+    if mode == "breeze":
+        return breeze_direction(overrides) if is_breeze(provider_type) else ""
     # auto：只对明确支持表演指令的引擎开口，其他保持沉默。
     if _is_fish_model(provider_type, model, "drama-3"):
         return drama
     if _is_index_tts(provider_type, model):
         return index
+    if is_breeze(provider_type):
+        return breeze_direction(overrides)
     return ""
 
 
@@ -140,3 +146,31 @@ async def provider_direction(context, policy, umo, channel="", overrides=None):
     except Exception:
         # Optional performance guidance must never interrupt a core reply.
         return ""
+
+
+async def provider_is_breeze(context, policy, umo, channel=""):
+    """Whether the live provider selected for this turn is Breeze (best-effort).
+
+    Same resolution order as provider_direction: an explicitly configured
+    provider wins, otherwise the session's current TTS provider.  Used to gate the
+    visible-body cleanup (the 34 Chinese tags are Breeze-only syntax).
+    """
+    if policy is None or context is None:
+        return False
+    try:
+        provider_id = policy.provider_for_language(channel)
+        if provider_id:
+            provider = context.get_provider_by_id(provider_id)
+            if provider is None or provider not in context.get_all_tts_providers():
+                return False
+        else:
+            getter = getattr(context, "get_using_tts_provider_async", None)
+            if callable(getter):
+                provider = await getter(umo)
+            else:
+                getter = getattr(context, "get_using_tts_provider", None)
+                provider = getter(umo) if callable(getter) else None
+        config = getattr(provider, "provider_config", {}) if provider is not None else {}
+        return is_breeze(config.get("type", "")) if isinstance(config, dict) else False
+    except Exception:
+        return False

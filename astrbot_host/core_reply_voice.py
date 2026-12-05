@@ -31,7 +31,13 @@ from companion_v2.conversation.voice_reply import (
 )
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_presentation import core_reply_presentation
-from companion_v2.conversation.voice_markup import slice_speech, strip_singing_provider_cue, visible_speech
+from companion_v2.conversation.voice_markup import (
+    MAX_PC_INSTRUCTION_CHARS,
+    extract_pc_instructions,
+    slice_speech,
+    strip_singing_provider_cue,
+    visible_speech,
+)
 from .voice import VoiceAudioTooLargeError, singsing_config_origin
 
 
@@ -39,6 +45,9 @@ from companion_v2.storage.tuning_config import active_tts_max_concurrency
 
 MAX_CONCURRENT_TTS = 3
 MAX_CHUNK_ESTIMATED_SECONDS = 75.0
+# Turns are synthesized segment by segment; the turn-wide <pc_instr> note is
+# lifted once and cached on the reply context under this key.
+TURN_INSTRUCTIONS_KEY = "_voice_turn_instructions"
 
 
 def _max_concurrent_tts(policy=None) -> int:
@@ -217,6 +226,38 @@ def voice_turn_note(prepared):
     return "\n".join(notes)
 
 
+# Breeze 硬格式 reminder：只重复输出形状（先一行说明、再下一行语音块），
+# 不写任何表演内容，也不做插件侧推导。它只能进本轮用户尾注，不能进 system prompt。
+_BREEZE_FORMAT_REMINDER = (
+    "本轮语音：先在最前面写一行 <pc_instr>…</pc_instr>（表演说明，不朗读、不显示），"
+    "紧接下一行再按本轮语音规则写 <pc_tts>…</pc_tts>。"
+)
+
+
+def _breeze_direction_present(prepared, direction):
+    """Whether this turn's provider guidance really is the Breeze direction block."""
+    if not direction.strip():
+        return False
+    return bool(isinstance(prepared, Mapping) and prepared.get("voice_provider_is_breeze"))
+
+
+def breeze_format_reminder(prepared):
+    """Per-turn hard-format reminder for Breeze model-tag turns only.
+
+    Rides the per-turn user tail (_turn_notes["voice"]) so sys_hash stays
+    invariant; other engines, plain turns and disabled directions get nothing.
+    """
+    if not isinstance(prepared, Mapping):
+        return ""
+    policy = prepared.get("voice_reply_policy")
+    if not isinstance(policy, VoiceReplyPolicy) or not policy.uses_model_tags:
+        return ""
+    direction = str(prepared.get("voice_provider_instruction") or "")
+    if not _breeze_direction_present(prepared, direction):
+        return ""
+    return _BREEZE_FORMAT_REMINDER
+
+
 def voice_prompt_instruction(policy, provider_instruction="", rules_override="", *, singsing=False):
     if not isinstance(policy, VoiceReplyPolicy):
         return ""
@@ -271,6 +312,10 @@ def observe_core_voice_response(event, response, *, final=True):
         visible, spans = separate_spoken(text, cleanup_policy, singsing=singsing)
         if visible != text:
             response.completion_text = visible
+    if isinstance(policy, VoiceReplyPolicy):
+        # The chain above is now the visible text: the note is already gone from
+        # it, so harvest the raw reply before _turn_instructions reads the chain.
+        _remember_turn_instructions(core, text)
     if not isinstance(policy, VoiceReplyPolicy):
         spans = ()
     core["_voice_checked_code_reply"] = visible if any(is_code for is_code, _ in markdown_code_runs(visible)) else ""
@@ -344,6 +389,9 @@ def capture_core_voice_message(event, message):
     policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
     cleanup_policy = _cleanup_voice_policy(prepared)
     source = _plain_text(message)
+    if isinstance(core, dict):
+        # 原生消息里的说明同样要在清理/分段前抓住：整轮第一条写入缓存并广播到每段。
+        _remember_turn_instructions(core, source)
     if not isinstance(cleanup_policy, VoiceReplyPolicy) or _already_checked_code(core, source):
         return message
     singsing = bool(isinstance(prepared, Mapping) and (
@@ -474,6 +522,115 @@ def _plain_text(message):
     if isinstance(chain, (list, tuple)):
         return "".join(component.text for component in chain if isinstance(component, Plain))
     return message if isinstance(message, str) else ""
+
+
+def _cached_turn_instructions(core):
+    """Return the turn-wide note already cached on this reply context."""
+    if not isinstance(core, dict):
+        return ""
+    value = core.get(TURN_INSTRUCTIONS_KEY)
+    return value if isinstance(value, str) and value.strip() else ""
+
+
+def _turn_note_from_text(text):
+    """Lift the turn-wide `<pc_instr>…</pc_instr>` note out of one raw reply text.
+
+    整轮只取第一条；没有就是空元组。
+    """
+    notes = extract_pc_instructions(text)
+    return (notes[0],) if notes else ()
+
+
+def _remember_turn_instructions(core, text):
+    """Harvest the raw reply's note before observe rewrites the chain.
+
+    `observe_core_voice_response` replaces the result chain with the *visible*
+    text, which no longer carries the note; `_turn_instructions` reads that
+    same chain later, so the raw text has to be cached here first.  Only the
+    note written *outside* the turn's speech wrapper counts (see
+    `extract_pc_instructions`); the first one wins: one instruction per turn,
+    broadcast to every segment.
+    """
+    if not isinstance(core, dict) or _cached_turn_instructions(core):
+        return
+    notes = _turn_note_from_text(text)
+    note = notes[0] if notes else ""
+    if note:
+        core[TURN_INSTRUCTIONS_KEY] = note
+
+
+def remember_core_voice_instructions(event, text):
+    """Harvest the raw reply's note at the earliest provider boundary.
+
+    A later delivery-chain filter (including a third-party plugin) may strip
+    <pc_instr> before observe_core_voice_response sees it; caching the raw model
+    text here keeps the note available for every segment. First note wins, an
+    existing cache is never overwritten, and a broken reply is never raised.
+    Returns the cached note (empty when there is nothing to cache).
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    try:
+        get_extra = getattr(event, "get_extra", None)
+        core = get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(get_extra) else None
+        _remember_turn_instructions(core, text)
+        return _cached_turn_instructions(core)
+    except Exception:
+        return ""
+
+
+def _stored_turn_instructions(event):
+    """Return the turn-wide note already cached on this reply context."""
+    get_extra = getattr(event, "get_extra", None)
+    if not callable(get_extra):
+        return ""
+    try:
+        core = get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    except Exception:
+        return ""
+    return _cached_turn_instructions(core)
+
+
+def _turn_instructions(event, message):
+    """Lift this turn's performance note once and share it with every segment.
+
+    The note is normally harvested from the raw reply and cached by
+    `observe_core_voice_response` before the chain is rewritten; that cached
+    copy wins.  Raw text still carrying the note is the fallback.
+
+    The note sits outside the turn's only speech span (before it, on its own
+    line), but every segment should be performed the same way; the first call
+    caches the note on the reply context so the other segments reuse it.
+    """
+    cached = _stored_turn_instructions(event)
+    if cached:
+        return cached
+    parts = []
+    get_result = getattr(event, "get_result", None)
+    result = get_result() if callable(get_result) else None
+    chain = getattr(result, "chain", None) if result is not None else None
+    if isinstance(chain, (list, tuple)):
+        parts.extend(component.text for component in chain if isinstance(component, Plain))
+    parts.append(_plain_text(message))
+    # The note is one per turn, written once inside the turn's only speech span:
+    # the first one found wins outright (it is never concatenated).
+    note = ""
+    for text in parts:
+        notes = extract_pc_instructions(text)
+        note = notes[0] if notes else ""
+        if note:
+            break
+    if not note:
+        return ""
+    get_extra = getattr(event, "get_extra", None)
+    if callable(get_extra):
+        try:
+            core = get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        except Exception:
+            core = None
+        if isinstance(core, dict):
+            core[TURN_INSTRUCTIONS_KEY] = note
+    return note
 
 
 def _already_checked_code(core, source):
@@ -668,6 +825,9 @@ async def _render_chunk(
         "provider_id": policy.provider_for_language(kind, language=language),
         "timeout_seconds": policy.timeout_seconds,
     }
+    turn_instructions = _stored_turn_instructions(event)
+    if turn_instructions:
+        render_options["instructions"] = turn_instructions
     model_override = getattr(policy, "_model_override", "")
     voice_override = getattr(policy, "_voice_override", "")
     if model_override:
@@ -987,6 +1147,10 @@ async def prepare_core_reply_voice_message(
     if not callable(renderer) or not callable(get_extra):
         note["state"] = "renderer_unavailable"
         return message if checked_code else _clean_plain_runs(message, policy, singsing=singsing)[2]
+
+    # Lift the turn-wide note before any segment is synthesized so every
+    # segment (and the prefetch tasks below) can reuse the same note.
+    _turn_instructions(event, message)
 
     segment_index = max(0, int(segment_index))
     segment_count = max(1, int(segment_count))
