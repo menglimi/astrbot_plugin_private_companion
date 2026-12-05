@@ -9,11 +9,20 @@ from companion_v2.foundation.refs import ScopeKind
 from companion_v2.identity_policy.interventions import (CALENDAR_INTERVENTION,
     REST_WAKE_INTERVENTION, STATE_INTERVENTION, authorized_capabilities)
 from companion_v2.conversation.native_observations import NativeConversationObservations
+from companion_v2.sources.privacy import redact_text
 
 
 logger = logging.getLogger(__name__)
 INTERVENTION_DEBOUNCE_SECONDS = 6
 INTERVENTION_INPUT_WINDOW = timedelta(minutes=3)
+_ERROR_DETAIL_MAX_CHARS = 120
+
+
+def _sanitize_error_detail(error: BaseException, *, limit: int = _ERROR_DETAIL_MAX_CHARS) -> str:
+    detail = " ".join(redact_text(str(error)).split())
+    if not detail:
+        return "none"
+    return detail[:limit]
 
 
 class CoreReplyObservations:
@@ -44,8 +53,12 @@ class CoreReplyObservations:
                         await asyncio.shield(prior)
                 return await asyncio.to_thread(work)
             except Exception as error:
-                logger.warning("[CompanionV2] 核心聊天后台观察失败 error_type=%s code=%s",
-                               type(error).__name__, getattr(error, "code", "unavailable"))
+                logger.warning(
+                    "[CompanionV2] 核心聊天后台观察失败 error_type=%s code=%s detail=%s",
+                    type(error).__name__,
+                    getattr(error, "code", "unavailable"),
+                    _sanitize_error_detail(error),
+                )
                 return None
 
         task = asyncio.create_task(record(), name="companion-v2-native-observation")

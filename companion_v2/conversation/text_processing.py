@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 import json
+import logging
 import re
 from time import monotonic
 
@@ -19,9 +20,11 @@ from .voice_markup import (
 )
 
 
+logger = logging.getLogger(__name__)
+
 MAX_TEXT = 65536
 MAX_STYLE_PROMPT = 4000
-REGEX_SECONDS = 0.05
+REGEX_SECONDS = 0.5
 _PROTOCOL_LT = VOICE_PROTOCOL_LT
 _PROTOCOL_GT = VOICE_PROTOCOL_GT
 REACTION_EXPRESSION_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*reaction[\s._-]*expression"
@@ -1231,6 +1234,7 @@ class ReplyTextPolicy:
         ranges = literal_ranges(original, statements)
         scopes = self.cleanup_scopes
         deadline = monotonic() + REGEX_SECONDS
+        regex_timed_out = [False]
         result, cursor = [], 0
         for part in parts:
             end = cursor + len(part)
@@ -1244,23 +1248,26 @@ class ReplyTextPolicy:
             for index, (chunk, protected) in enumerate(chunks):
                 left_edge, right_edge = offset == 0, offset + len(chunk) == len(part)
                 offset += len(chunk)
-                if protected:
+                if protected or regex_timed_out[0]:
                     continue
                 chunks[index] = (self._clean_scoped(
                     chunk, deadline, scopes,
                     left_edge=left_edge, right_edge=right_edge,
                     allow_leading=index == first and left_edge,
                     allow_trailing=index == last and right_edge,
+                    _timeout_flag=regex_timed_out,
                 ), False)
             result.append("".join(chunk for chunk, _ in chunks))
             cursor = end
         return tuple(result)
 
     def _clean_scoped(self, text, deadline, scopes, *, left_edge=True, right_edge=True,
-                      allow_leading=True, allow_trailing=True):
+                      allow_leading=True, allow_trailing=True, _timeout_flag=None):
         # 词表模式只有真的配置了词条时才按词表清理。空词表必须退回下面的正则
         # 规则：否则「文字整理」开着、词表为空时除首尾空白外什么都不做，
         # 用户填的正则规则永远没有入口。
+        if deadline is None:
+            deadline = monotonic() + REGEX_SECONDS
         words = self.words() if self.content_cleanup_mode == "words" else ()
         if "all" in scopes:
             if words:
@@ -1269,11 +1276,19 @@ class ReplyTextPolicy:
                 return text
             pattern = _pattern(self.content_cleanup_rule)
             try:
-                if monotonic() >= deadline:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
                     raise TimeoutError
-                return pattern.sub("", text, timeout=deadline - monotonic())
-            except TimeoutError as error:
-                raise ValueError("presentation cleanup pattern exceeded its execution budget") from error
+                return pattern.sub("", text, timeout=remaining)
+            except TimeoutError:
+                if _timeout_flag is not None:
+                    _timeout_flag[0] = True
+                logger.warning(
+                    "Presentation cleanup regex exceeded %.3fs budget (scope=all, text_len=%d); skipping cleanup",
+                    REGEX_SECONDS,
+                    len(text),
+                )
+                return text
         if words:
             words = sorted(set(words), key=len, reverse=True)
             if "leading" in scopes and allow_leading:
@@ -1304,19 +1319,26 @@ class ReplyTextPolicy:
             result.append(text[cursor:])
             return "".join(result)
         pattern = _pattern(self.content_cleanup_rule)
+        original_text = text
         try:
             if "leading" in scopes and allow_leading:
                 text = text.lstrip()
                 while text:
-                    match = pattern.match(text, timeout=max(0.000001, deadline - monotonic()))
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    match = pattern.match(text, timeout=remaining)
                     if match is None or match.end() == 0:
                         break
                     text = text[match.end():].lstrip()
             if "trailing" in scopes and allow_trailing:
                 text = text.rstrip()
                 while text:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
                     match = None
-                    for candidate in pattern.finditer(text, timeout=max(0.000001, deadline - monotonic())):
+                    for candidate in pattern.finditer(text, timeout=remaining):
                         if candidate.end() == len(text) and candidate.start() < candidate.end():
                             match = candidate
                     if match is None:
@@ -1327,15 +1349,26 @@ class ReplyTextPolicy:
             if "middle" not in scopes:
                 return text
             result, cursor = [], 0
-            for match in pattern.finditer(text, timeout=max(0.000001, deadline - monotonic())):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            for match in pattern.finditer(text, timeout=remaining):
                 if (left_edge and match.start() == 0) or (right_edge and match.end() == len(text)):
                     continue
                 result.append(text[cursor:match.start()])
                 cursor = match.end()
             result.append(text[cursor:])
             return "".join(result)
-        except TimeoutError as error:
-            raise ValueError("presentation cleanup pattern exceeded its execution budget") from error
+        except TimeoutError:
+            if _timeout_flag is not None:
+                _timeout_flag[0] = True
+            logger.warning(
+                "Presentation cleanup regex exceeded %.3fs budget (scopes=%s, text_len=%d); skipping cleanup",
+                REGEX_SECONDS,
+                ",".join(sorted(scopes)),
+                len(original_text),
+            )
+            return original_text
 
 
 TEXT_DEFAULTS = asdict(ReplyTextPolicy())

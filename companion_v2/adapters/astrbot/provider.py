@@ -1267,7 +1267,10 @@ class AstrBotTextProvider:
             diagnostics = replace(diagnostics, error_type=error_type,
                 error_code=task_error_code, status_code=status_code)
             status_label = status_code if status_code is not None else "unavailable"
-            stream_started = bool(transcript is not None or (native_stream is not None and native_stream.emitted))
+            stream_started = bool(
+                (transcript is not None and (transcript.stream is not None or transcript.chunks > 0))
+                or (native_stream is not None and native_stream.emitted)
+            )
             if (raw is None and not stream_started
                     and (definitely_not_sent(error) or rejected_before_generation(error))):
                 logger.warning(

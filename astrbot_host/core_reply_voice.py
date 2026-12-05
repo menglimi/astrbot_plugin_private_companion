@@ -131,6 +131,12 @@ def apply_multimodal_voice_gate(prepared):
     explicit_flag = bool(prepared.get("voice_explicit_request"))
     primary_mention = bool(prepared.get("voice_primary_mention"))
     random_flip = bool(prepared.get("voice_random_flip"))
+    channel = str(prepared.get("channel") or "").strip().lower()
+    if channel not in {"private", "group"}:
+        context = prepared.get("context")
+        scope = getattr(context, "scope", None)
+        scope_kind = getattr(scope, "kind", None)
+        channel = "group" if getattr(scope_kind, "value", scope_kind) == "group" else "private"
     policy_for_check = active_policy if isinstance(active_policy, VoiceReplyPolicy) else static_policy
     gate = evaluate_voice_turn_gate(
         user_text=user_text,
@@ -139,6 +145,7 @@ def apply_multimodal_voice_gate(prepared):
         laya_decision=laya_decision if isinstance(laya_decision, Mapping) else None,
         engine=engine,
         random_flip=random_flip,
+        channel=channel,
     )
     prepared["_voice_multimodal_gate_marker"] = marker
     prepared["voice_multimodal_gate"] = gate.to_dict()
@@ -152,7 +159,9 @@ def apply_multimodal_voice_gate(prepared):
         )
     elif (gate.allow and gate.tier == "laya_reply_form"
           and gate.reply_form in {"voice", "text_voice"}
-          and isinstance(static_policy, VoiceReplyPolicy)):
+          and isinstance(static_policy, VoiceReplyPolicy)
+          and static_policy.trigger_mode != "request"
+          and static_policy.chance(channel) > 0):
         activated = active_policy if isinstance(active_policy, VoiceReplyPolicy) else voice_policy_for_turn(static_policy, user_text)
         if gate.reply_form == "text_voice" and activated.delivery_mode == "voice_only":
             activated = replace(activated, delivery_mode="voice_and_text")

@@ -635,9 +635,13 @@ def core_stream_requires_buffering(event):
     - segmentation is absent, disabled, or set to ``buffered``; or
     - active voice policy uses ``segment_mode == "whole"`` (synthesizing the
       entire reply into one audio clip); or
+    - active voice policy uses model tags with foreign-language translation
+      display or performance direction cues (which need full-turn stripping
+      and span alignment); or
     - reaction delivery explicitly requests ``separate_before``.
-    In ``incremental`` mode with per-segment voice (``each``/``first``/``last``)
-    and/or tail stickers (``separate_after``), bubbles flush immediately.
+    In ``incremental`` mode with compatible per-segment voice
+    (``each``/``first``/``last``) and/or tail stickers (``separate_after``),
+    bubbles flush immediately.
     """
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(core, dict):
@@ -645,8 +649,14 @@ def core_stream_requires_buffering(event):
     prepared = core.get("prepared")
     prepared = prepared if isinstance(prepared, Mapping) else {}
     voice_policy = prepared.get("voice_reply_policy")
-    if isinstance(voice_policy, VoiceReplyPolicy) and voice_policy.segment_mode == "whole":
-        return True
+    if isinstance(voice_policy, VoiceReplyPolicy):
+        if voice_policy.segment_mode == "whole":
+            return True
+        if voice_policy.uses_model_tags and (
+            (voice_policy.language != "zh" and voice_policy.foreign_text_mode == "translation")
+            or voice_policy.direction_mode != "off"
+        ):
+            return True
     seg_state = core.get("_reply_segmentation") or core.get("_group_segmentation")
     if not isinstance(seg_state, dict):
         return True
@@ -717,7 +727,8 @@ async def send_managed_core_stream(event, generator):
             if not isinstance(chunk, MessageChain):
                 continue
             if buffered is None:
-                buffered = chunk.derive(list(chunk.chain))
+                derive = getattr(chunk, "derive", None)
+                buffered = derive(list(chunk.chain)) if callable(derive) else MessageChain(chain=list(chunk.chain))
             else:
                 buffered.chain.extend(chunk.chain)
         if buffered is None or not buffered.chain:
