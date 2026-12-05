@@ -41,6 +41,7 @@ withholds fragments that already reached the reader.
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from types import SimpleNamespace
 
@@ -308,6 +309,58 @@ async def close_core_reply_turn(event, response=None, *, release=False):
         _restore_blank(gate)
 
 
+def _snapshot_chain(chain):
+    if chain is None:
+        return None
+    parts = getattr(chain, "chain", None)
+    if not isinstance(parts, list):
+        return copy.copy(chain)
+    cloned_parts = [copy.copy(part) for part in parts]
+    derive = getattr(chain, "derive", None)
+    if callable(derive):
+        return derive(cloned_parts)
+    cloned_chain = copy.copy(chain)
+    cloned_chain.chain = cloned_parts
+    return cloned_chain
+
+
+def _snapshot_chunk(response):
+    """Clone a streamed chunk so provider-side object reuse cannot mutate held fragments."""
+    try:
+        snap = copy.copy(response)
+    except Exception:
+        return response
+    chain = getattr(snap, "result_chain", None)
+    if chain is not None:
+        try:
+            snap.result_chain = _snapshot_chain(chain)
+        except Exception:
+            pass
+    for attr in ("tools_call_name", "tools_call_ids"):
+        value = getattr(snap, attr, None)
+        if isinstance(value, list):
+            try:
+                setattr(snap, attr, list(value))
+            except Exception:
+                pass
+    args_value = getattr(snap, "tools_call_args", None)
+    if isinstance(args_value, list):
+        try:
+            snap.tools_call_args = [
+                dict(item) if isinstance(item, dict) else copy.copy(item)
+                for item in args_value
+            ]
+        except Exception:
+            pass
+    extra_value = getattr(snap, "tools_call_extra_content", None)
+    if isinstance(extra_value, dict):
+        try:
+            snap.tools_call_extra_content = dict(extra_value)
+        except Exception:
+            pass
+    return snap
+
+
 async def _turn_round(gate, source):
     """Decide what one model round may show, then yield exactly that."""
     fragments, final = [], None
@@ -318,9 +371,9 @@ async def _turn_round(gate, source):
                 if _is_skipped(gate.get("event")):
                     continue
                 if hold_round:
-                    fragments.append(response)
+                    fragments.append(_snapshot_chunk(response))
                 else:
-                    yield response
+                    yield _snapshot_chunk(response)
                 continue
             if final is not None:
                 # A provider that ends one round twice is malformed.  Keep the
@@ -389,7 +442,7 @@ def _round_plan(gate, fragments, final, *, hold_fragments=None):
             # A tool round without text says nothing that could become a draft.
             return [*fragments, final]
         withheld = {"fragments": fragments, "text": _text_of(final),
-                    "chain": getattr(final, "result_chain", None)}
+                    "chain": _snapshot_chain(getattr(final, "result_chain", None))}
         if hold_fragments:
             # Only the latest draft can be what the turn meant to say.
             gate["draft"], gate["deferred"] = withheld, gate["deferred"] + 1

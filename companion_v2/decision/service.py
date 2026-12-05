@@ -894,8 +894,7 @@ class LayaDecisionService:
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
         client = None
-        previous_source = self.source
-        self.source = str(logical_source or self.source or "laya_gate")
+        call_source = str(logical_source or self.source or "laya_gate")
         try:
             client = self._client(values)
             classify = getattr(client, "classify_questions", None)
@@ -906,7 +905,7 @@ class LayaDecisionService:
             options = {"timeout_seconds": timeout_seconds}
             if images is not None:
                 options["images"] = images
-            if self.source == "turn_intent_bundle":
+            if call_source == "turn_intent_bundle":
                 options["allow_partial"] = True
             raw = await classify(state, questions, **options)
             elapsed_ms = round((perf_counter() - started) * 1000)
@@ -917,7 +916,8 @@ class LayaDecisionService:
                        else ans.get("value") if isinstance(ans, dict) else None)
                 for head, ans in answers.items()
             }
-            self._record(values, "ok", elapsed_ms, decision=summary, trace=_intervention_trace(client))
+            self._record(values, "ok", elapsed_ms, decision=summary, trace=_intervention_trace(client),
+                         source=call_source)
             return {
                 "status": "ok",
                 "answers": answers,
@@ -931,22 +931,20 @@ class LayaDecisionService:
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_multimodal_unsupported"}:
                 self._record(values, "skipped", elapsed_ms,
                              reason_code=error.code, reason=error.reason,
-                             trace=_intervention_trace(client))
+                             trace=_intervention_trace(client), source=call_source)
                 return {"status": "skipped", "reason": error.code}
             self._record(values, "failed", elapsed_ms,
                          reason_code=error.code,
                          reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                         trace=_intervention_trace(client))
+                         trace=_intervention_trace(client), source=call_source)
             raise
         except Exception as error:
             elapsed_ms = round((perf_counter() - started) * 1000)
             self._record(values, "failed", elapsed_ms,
                          reason_code=type(error).__name__,
                          reason=_safe_log_reason(type(error).__name__, str(error)),
-                         trace=_intervention_trace(client))
+                         trace=_intervention_trace(client), source=call_source)
             raise
-        finally:
-            self.source = previous_source
 
     def _observations_available(self) -> bool:
         try:
@@ -1183,10 +1181,12 @@ class LayaDecisionService:
             batch_ids=unresolved_batches, origin_keys=unresolved_origins)
         return {"events": self._materialize_events(rows, by_batch, by_origin)}
 
-    def _record(self, values, status, elapsed_ms, *, reason_code=None, reason=None, decision=None, trace=None):
+    def _record(self, values, status, elapsed_ms, *, reason_code=None, reason=None, decision=None, trace=None,
+                source: str | None = None):
         if self.runtime is None or self.origin_key is None:
             return
         try:
+            effective_source = str(source) if source is not None else self.source
             # 这两列的宽度由 laya_decision_events 的 CHECK 定死：超限的 JSON 会被库
             # 直接拒绝，整条台账连同一句「写入失败」一起消失。改成带上 truncated 标记
             # 的预览后，行还在，读者也知道自己看到的是被截断的文档。
@@ -1201,8 +1201,8 @@ class LayaDecisionService:
                 processing["logical_mode"] = str(values["mode"])[:64]
             if values["mode"] == "astrbot":
                 processing["astrbot_provider_id"] = str(values.get("astrbot_provider_id") or "")[:128]
-            if self.source and self.source not in _LEDGER_ALLOWED_SOURCES:
-                processing["logical_source"] = str(self.source)[:64]
+            if effective_source and effective_source not in _LEDGER_ALLOWED_SOURCES:
+                processing["logical_source"] = str(effective_source)[:64]
             if self._scope_meta and "scope" not in processing:
                 processing["scope"] = dict(self._scope_meta)
             scope_key = None
@@ -1224,7 +1224,7 @@ class LayaDecisionService:
                      decision_json, enabled_fields_json, request_json, response_json, processing_json,
                      observed_at, scope_key)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (event_id, self.origin_key, self.event_ref, _ledger_source(self.source), status,
+                    (event_id, self.origin_key, self.event_ref, _ledger_source(effective_source), status,
                      _ledger_mode(values["mode"]),
                      str(reason_code)[:96] if reason_code else None, str(safe_reason)[:1000] if safe_reason else None,
                      elapsed_ms, decision_json, enabled_fields_json, request_json, response_json, processing_json,

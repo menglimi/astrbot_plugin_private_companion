@@ -84,7 +84,8 @@ class UpstreamSseDecouplingTests(unittest.IsolatedAsyncioTestCase):
                 "channel": "private",
                 "event_id": f"voice-{seg_mode}",
                 "voice_reply_policy": VoiceReplyPolicy(
-                    generation_mode="model_tag", trigger_mode="always", segment_mode=seg_mode
+                    generation_mode="model_tag", trigger_mode="always",
+                    segment_mode=seg_mode, direction_mode="off",
                 ),
                 "reaction_reply_enabled": True,
                 "segmentation_settings": {
@@ -258,7 +259,7 @@ class UpstreamSseDecouplingTests(unittest.IsolatedAsyncioTestCase):
 
         voice_policy = VoiceReplyPolicy(
             generation_mode="model_tag", trigger_mode="always",
-            segment_mode="each", delivery_mode="voice_and_text",
+            segment_mode="each", delivery_mode="voice_and_text", direction_mode="off",
         )
         prepared = {
             "channel": "private",

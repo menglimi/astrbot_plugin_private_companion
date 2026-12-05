@@ -499,6 +499,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 runtime=runtime,
                 origin_key=origin_key or None,
                 client_factory=LayaDecisionClient,
+                astrbot_context=getattr(self, "context", None),
             )
         except Exception:
             return None

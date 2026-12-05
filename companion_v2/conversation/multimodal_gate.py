@@ -470,6 +470,23 @@ def extract_laya_signals(source: Any) -> dict[str, str]:
 # Voice Gate (Turn-level & Delivery-level)
 # ---------------------------------------------------------------------------
 
+def _voice_policy_allows_laya_promotion(policy, channel: str | None = None) -> bool:
+    """Whether Laya reply_form may promote voice under the configured policy."""
+    if policy is None:
+        return True
+    if getattr(policy, "trigger_mode", "") == "request":
+        return False
+    chance_fn = getattr(policy, "chance", None)
+    if callable(chance_fn):
+        resolved_channel = channel if channel in {"private", "group"} else "private"
+        try:
+            if float(chance_fn(resolved_channel)) <= 0.0:
+                return False
+        except Exception:
+            pass
+    return True
+
+
 def evaluate_voice_turn_gate(
     *,
     user_text: str = "",
@@ -478,6 +495,7 @@ def evaluate_voice_turn_gate(
     laya_decision: Mapping[str, Any] | None = None,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     random_flip: bool = False,
+    channel: str | None = None,
 ) -> GateDecision:
     """Evaluate whether voice should be enabled for this turn before reply generation."""
     started = perf_counter()
@@ -494,7 +512,7 @@ def evaluate_voice_turn_gate(
     reply_form = signals.get("reply_form", "")
     reply_style = signals.get("reply_style", "")
 
-    if reply_form in {"voice", "text_voice"}:
+    if reply_form in {"voice", "text_voice"} and _voice_policy_allows_laya_promotion(policy, channel):
         return GateDecision(
             True,
             f"laya_reply_form_{reply_form}",
