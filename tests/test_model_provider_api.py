@@ -658,6 +658,57 @@ class ProviderRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["status"], "ok", response)
         self.assertTrue(response["data"]["reconnected"])
         self.assertFalse(response["data"]["host_registered"])
+        self.assertEqual(response["data"]["status"], "reconnected_no_ops")
+        self.assertIn("尚未配置", response["data"]["message"])
+
+    async def test_image_output_reconnect_distinguishes_active_no_ops_and_incomplete_registration(self):
+        (await self.controller.initialize_profile()).unwrap()
+        from companion_v2.foundation.outcome import Outcome
+        import astrbot_host.model_api as model_api
+
+        # 1. Reconnected with active registered backend -> status="reconnected"
+        ok_result = Outcome.success({"reconnected": True, "state": "running", "report": {}})
+        with patch.object(self.controller, "reconnect_native", AsyncMock(return_value=ok_result)), \
+             patch.object(model_api.ModelWebAPI, "_image_host_registered", return_value=True):
+            active = await self.call(model_api.PREFIX + "/image/output/reconnect", payload=b"{}")
+        self.assertEqual(active["status"], "ok", active)
+        self.assertEqual(active["data"]["status"], "reconnected")
+        self.assertTrue(active["data"]["host_registered"])
+
+        # 2. Reconnected with ready action missing in external.providers -> status="reconnect_registration_incomplete"
+        owner = NS(
+            host_tool_id="native:image.generate",
+            descriptor=NS(tool=NS(action="image.generate"), package=NS(extension_id="image")),
+        )
+        registry = NS(
+            declarations=lambda: (owner,),
+            declaration_readiness=lambda _id: "ready",
+            current_declaration=lambda _id: owner,
+        )
+        live_session = self.controller.session or self.controller.last_session
+        with patch.object(self.controller, "reconnect_native", AsyncMock(return_value=ok_result)), \
+             patch.object(self.controller, "native_extensions", registry), \
+             patch.object(live_session.application, "external", NS(providers={})):
+            incomplete = await self.call(model_api.PREFIX + "/image/output/reconnect", payload=b"{}")
+        self.assertEqual(incomplete["status"], "ok", incomplete)
+        self.assertFalse(incomplete["data"]["host_registered"])
+        self.assertEqual(incomplete["data"]["status"], "reconnect_registration_incomplete")
+
+    async def test_image_output_save_maps_comfyui_idle_unload_invalid_to_explicit_error_code(self):
+        (await self.controller.initialize_profile()).unwrap()
+        import astrbot_host.model_api as model_api
+
+        class InvalidIdleUnloadAPI(FakeImageExtensionAPI):
+            def save_output_configuration(self, revision, changes):
+                error = RuntimeError("comfyui_idle_unload_invalid")
+                error.code = "comfyui_idle_unload_invalid"
+                raise error
+
+        with patch.object(model_api.ModelWebAPI, "_image_extension_api", lambda self: InvalidIdleUnloadAPI()):
+            payload = json.dumps({"revision": "a" * 64, "changes": {"comfyui": {"idle_unload_seconds": 10}}}).encode("utf-8")
+            response = await self.call(model_api.PREFIX + "/image/output/save", payload=payload)
+        self.assertEqual(response["status"], "error")
+        self.assertEqual(response["data"]["code"], "model_image_output_idle_unload_invalid")
 
     async def test_image_output_test_rechecks_authority_and_calls_the_saved_endpoint(self):
         (await self.controller.initialize_profile()).unwrap()

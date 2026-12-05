@@ -15,6 +15,7 @@ window.CompanionOutputPage=(()=>{
     model_image_output_conflict:"配置已在其他页面更新，请重新读取后核对。",
     model_image_output_busy:"正在执行生图任务，请等待当前任务结束后保存。",
     model_image_output_invalid:"配置未保存，请核对地址、端点和数值。",
+    model_image_output_idle_unload_invalid:"ComfyUI 空闲自动释放显存等待秒数仅支持 0（关闭）或 60–3600 秒的整数，请调整后再保存。",
     model_image_output_unconfigured:"还没有可用的生图模型：先添加并启用一个在线模型，或配置本地后端，再打开总开关。",
     model_image_output_store_failed:"配置写不回插件数据目录，请检查目录权限或占用后重试。",
     model_image_output_failed:"操作未完成，请重新读取状态。",
@@ -46,7 +47,7 @@ window.CompanionOutputPage=(()=>{
     nai_upstream_unavailable:"NAI 生图上游服务暂时不可用（如网关 502/503/504 故障），未生成图片，可稍后重试",
     nai_generation_interrupted:"NAI 调用已中断，结果未知，未重复生成",
     nai_output_unavailable:"NAI 返回的图片暂不可读取"};
-  let root=null,abort=null,ticket=0,scope="",base=null,draft=null,revision="",busy="",notice="",bad=false,hostRegistered=false,expanded=new Set(),tests=new Map(),testKeys=new Map(),observation=null,observationBusy=false,observationError="",observationSeq=0,observationRefreshedAt="",sceneEditorOpen=false,sceneDraft=null,sceneError="",sceneSaving=false;
+  let root=null,abort=null,ticket=0,scope="",base=null,draft=null,revision="",busy="",notice="",bad=false,noticeTone="info",hostRegistered=false,expanded=new Set(),tests=new Map(),testKeys=new Map(),observation=null,observationBusy=false,observationError="",observationSeq=0,observationRefreshedAt="",sceneEditorOpen=false,sceneDraft=null,sceneError="",sceneSaving=false;
   let promptCaptures=null,promptCaptureDetail=null,promptCaptureBusy=false,promptCaptureError="",promptCaptureNotice="",promptCaptureSeq=0;
   const formatClock=(date=new Date())=>`${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}:${String(date.getSeconds()).padStart(2,"0")}`;
   let albumSources=[],albumItems=[],albumCursor=null,albumTotal=null,albumLoaded=false,albumLoading=false,albumBatchLoading=false,albumBatchStep=0,albumBatchTotal=0,albumError="",albumSelected=-1,albumSelectedId="",albumSelectedIds=new Set(),albumNotice="",albumBusy="";
@@ -1250,13 +1251,44 @@ window.CompanionOutputPage=(()=>{
     }
     return out;
   }
+  function comfyuiIdleUnloadError(raw){
+    if(raw===undefined||raw===null||raw===""||raw===0)return "";
+    const n=typeof raw==="number"?raw:Number(raw);
+    if(!Number.isInteger(n)||(n!==0&&(n<60||n>3600)))return "仅支持 0（关闭）或 60–3600 之间的整数秒。";
+    return "";
+  }
+  function comfyuiSlotWarnings(raw){
+    let workflows=raw;
+    if(typeof workflows==="string"){try{workflows=JSON.parse(workflows);}catch{return [];}}
+    if(!workflows||typeof workflows!=="object"||Array.isArray(workflows))return [];
+    const out=[];
+    for(const op of ["generate","edit","mask_edit"]){
+      const cfg=workflows[op];
+      if(!cfg||typeof cfg!=="object"||Array.isArray(cfg))continue;
+      const graph=cfg.workflow&&typeof cfg.workflow==="object"?cfg.workflow:null;
+      if(!graph||!Object.keys(graph).length)continue;
+      const fields=cfg.mapping?.fields&&typeof cfg.mapping.fields==="object"?Object.values(cfg.mapping.fields):[];
+      const nodes=Object.values(graph).filter(v=>v&&typeof v==="object");
+      const hasImage=nodes.some(n=>["LoadImage","ETN_LoadImageBase64"].includes(n.class_type))||fields.some(f=>f?.kind==="image");
+      const hasMask=nodes.some(n=>n.class_type==="ETN_LoadMaskBase64")||fields.some(f=>f?.kind==="mask");
+      if(op==="generate"&&(hasImage||hasMask))out.push("generate（文生图槽位）检测到图片或蒙版输入节点，与文生图互斥：带参考图的编辑工作流请放到 edit 或 mask_edit 槽位。");
+      if(op==="edit"&&!hasImage)out.push("edit（普通改图槽位）未检测到图片输入节点（LoadImage / ETN_LoadImageBase64）：纯文生图工作流请放到 generate 槽位。");
+      if(op==="edit"&&hasMask)out.push("edit（普通改图槽位）检测到蒙版节点（ETN_LoadMaskBase64）：蒙版局部改图请放到 mask_edit 槽位。");
+      if(op==="mask_edit"&&(!hasImage||!hasMask))out.push("mask_edit（蒙版局部改图槽位）需同时包含 1 个图片输入与 1 个 ETN_LoadMaskBase64 蒙版输入。");
+    }
+    return out;
+  }
   function local(){
     if(!draft)return "";
     return `<section class="output-capability-card"><header><h2>本地与工具后端</h2></header>${["comfyui","sd_webui"].map(name=>{
       const item=draft[name]||{};
       const urlPlaceholder=name==="comfyui"?"http://127.0.0.1:8188":"http://127.0.0.1:7860";
       const appendWarnings=name==="comfyui"?comfyuiAppendWarnings(item.workflows):[];
-      return `<section class="output-local-editor"><header><h3>${BACKENDS[name]}</h3></header>${field("API 地址",name+".base_url",item.base_url||"","url",`placeholder="${urlPlaceholder}"`)}<div class="output-local-grid">${keyField(name,item)}${field("等待秒数",name+".timeout_seconds",item.timeout_seconds||300,"number",'min="1" max="1800"',"范围 1–1800 秒")}</div><label class="output-native-field"><span>${name==="comfyui"?"文生图、普通改图与蒙版局部改图工作流（JSON）":"通用参数（JSON）"}</span><textarea rows="3" spellcheck="false" data-output-native-field="${name}.${name==="comfyui"?"workflows":"parameters"}"${busy?" disabled":""}>${esc(typeof item[name==="comfyui"?"workflows":"parameters"]==="string"?item[name==="comfyui"?"workflows":"parameters"]:JSON.stringify(item[name==="comfyui"?"workflows":"parameters"]||{},null,2))}</textarea>${name==="sd_webui"?'<small class="output-native-help">通用参数可在这里维护；文生图和改图的专属参数可在模型页分别覆盖。</small>':""}</label>${appendWarnings.length?`<div class="output-config-unavailable" data-output-comfyui-append-warnings role="status">${appendWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}</section>`;
+      const slotWarnings=name==="comfyui"?comfyuiSlotWarnings(item.workflows):[];
+      const idleErr=name==="comfyui"?comfyuiIdleUnloadError(item.idle_unload_seconds):"";
+      const idleField=name==="comfyui"?`<label class="output-native-field"><span>ComfyUI 空闲自动释放显存等待秒数</span><input type="number" data-output-native-field="comfyui.idle_unload_seconds" value="${esc(item.idle_unload_seconds??0)}" min="0" max="3600" step="1" placeholder="0（关闭）"${busy?" disabled":""}><small class="output-native-help">0 为关闭（默认）；开启填 60–3600 秒。出图完成后空闲满该时长且队列为空，通过官方 POST /free 温和释放显存，不中断队列、不杀进程。</small>${idleErr?`<small class="output-field-error" data-output-idle-unload-error role="alert">${esc(idleErr)}</small>`:""}</label>`:"";
+      const slotGuide=name==="comfyui"?`<div class="output-comfyui-slot-guide" data-output-comfyui-slot-guide><strong>文生图槽位（generate）与改图槽位（edit / mask_edit）互斥提醒</strong><span>generate 仅放纯文生图 API 格式工作流（不可含 LoadImage / ETN_LoadImageBase64）；edit 仅放带参考图输入的普通改图工作流；mask_edit 需同时含底图与 ETN_LoadMaskBase64 蒙版节点。请勿将带参考图的编辑工作流导入 generate 槽位。</span></div>`:"";
+      return `<section class="output-local-editor"><header><h3>${BACKENDS[name]}</h3></header>${field("API 地址",name+".base_url",item.base_url||"","url",`placeholder="${urlPlaceholder}"`)}<div class="output-local-grid">${keyField(name,item)}${field("等待秒数",name+".timeout_seconds",item.timeout_seconds||300,"number",'min="1" max="1800"',"范围 1–1800 秒")}</div>${idleField}${slotGuide}<label class="output-native-field"><span>${name==="comfyui"?"文生图、普通改图与蒙版局部改图工作流（JSON）":"通用参数（JSON）"}</span><textarea rows="3" spellcheck="false" data-output-native-field="${name}.${name==="comfyui"?"workflows":"parameters"}"${busy?" disabled":""}>${esc(typeof item[name==="comfyui"?"workflows":"parameters"]==="string"?item[name==="comfyui"?"workflows":"parameters"]:JSON.stringify(item[name==="comfyui"?"workflows":"parameters"]||{},null,2))}</textarea>${name==="sd_webui"?'<small class="output-native-help">通用参数可在这里维护；文生图和改图的专属参数可在模型页分别覆盖。</small>':""}</label>${slotWarnings.length?`<div class="output-comfyui-slot-warn" data-output-comfyui-slot-warnings role="status">${slotWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}${appendWarnings.length?`<div class="output-config-unavailable" data-output-comfyui-append-warnings role="status">${appendWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}</section>`;
     }).join("")}${actions()}</section>`;
   }
   function captureStages(item){
@@ -1346,7 +1378,13 @@ window.CompanionOutputPage=(()=>{
     if(queueHost)queueHost.innerHTML=queue();
     if(localHost)localHost.innerHTML=upscale()+local();
     renderPromptCaptures();
-    root.querySelectorAll("[data-output-native-notice]").forEach(host=>{host.textContent=notice;host.hidden=!notice;host.classList.toggle("is-error",bad);});
+    root.querySelectorAll("[data-output-native-notice]").forEach(host=>{
+      host.textContent=notice;
+      host.hidden=!notice;
+      host.classList.toggle("is-error",bad);
+      host.classList.toggle("is-neutral",!bad&&noticeTone==="neutral");
+      if(host.dataset)host.dataset.tone=bad?"error":noticeTone;
+    });
     renderScenePresets();
     renderAlbum();
     renderObservation();
@@ -1372,10 +1410,10 @@ window.CompanionOutputPage=(()=>{
   }
   async function refresh(){
     if(busy)return;
-    const id=ticket;busy="read";notice="";naiStatus=null;render();
+    const id=ticket;busy="read";notice="";noticeTone="info";naiStatus=null;render();
     try{
       if(!product()?.role()?.model_api){
-        base=draft=null;revision="";hostRegistered=false;naiStatus=null;bad=false;
+        base=draft=null;revision="";hostRegistered=false;naiStatus=null;bad=false;noticeTone="info";
         notice="请先在「账号与会话」配置账号并绑定人格，再选择当前角色的生图后端。";
         const data=await product().request("GET","integration/manifest");
         if(live(id))naiStatus=data?.nai||null;
@@ -1384,23 +1422,29 @@ window.CompanionOutputPage=(()=>{
       const data=await product().request("GET",endpoint());
       if(!live(id))return;
       if(!data?.settings||typeof data.revision!=="string")throw Error("返回的生图后端配置不完整");
-      base=clone(data.settings);draft=clone(data.settings);revision=data.revision;hostRegistered=data.host_registered===true;bad=false;
+      base=clone(data.settings);draft=clone(data.settings);revision=data.revision;hostRegistered=data.host_registered===true;bad=false;noticeTone="info";
       naiStatus=data.nai||null;
       if(!expanded.size&&draft.endpoints[0])expanded.add(draft.endpoints[0].id);
       void refreshReviewModels(id);
-    }catch(error){if(live(id)){bad=true;notice=!product()?.role()?.model_api?"NAI 状态暂不可读；请重新检测，或先在「账号与会话」完成账号与人格配置。":ERRORS[error.code]||ERRORS[error.message]||error.message||"生图后端暂不可读";}}
+    }catch(error){if(live(id)){bad=true;noticeTone="error";notice=!product()?.role()?.model_api?"NAI 状态暂不可读；请重新检测，或先在「账号与会话」完成账号与人格配置。":ERRORS[error.code]||ERRORS[error.message]||error.message||"生图后端暂不可读";}}
     finally{if(live(id)){busy="";render();}}
   }
   async function save(){
     if(busy||!dirty())return;
-    const id=ticket;busy="save";notice="";render();
+    const idleErr=comfyuiIdleUnloadError(draft?.comfyui?.idle_unload_seconds);
+    if(idleErr){bad=true;noticeTone="error";notice="ComfyUI 空闲自动释放显存等待秒数"+idleErr;render();return;}
+    const id=ticket;busy="save";notice="";noticeTone="info";render();
     try{
-      const data=await product().request("POST",endpoint()+"/save",{revision,changes:clone(draft)});
+      const changes=clone(draft);
+      if(changes.comfyui&&Object.hasOwn(changes.comfyui,"idle_unload_seconds")&&(changes.comfyui.idle_unload_seconds===""||changes.comfyui.idle_unload_seconds===null)){
+        changes.comfyui.idle_unload_seconds=0;
+      }
+      const data=await product().request("POST",endpoint()+"/save",{revision,changes});
       if(!live(id))return;
-      base=clone(data.settings);draft=clone(data.settings);revision=data.revision;hostRegistered=data.host_registered===true;bad=false;
+      base=clone(data.settings);draft=clone(data.settings);revision=data.revision;hostRegistered=data.host_registered===true;bad=false;noticeTone="info";
       naiStatus=data.nai||null;
       notice="生图后端已保存";
-    }catch(error){if(live(id)){bad=true;notice=ERRORS[error.code]||ERRORS[error.message]||"保存结果尚未确认，请重新读取核对。";}}
+    }catch(error){if(live(id)){bad=true;noticeTone="error";notice=ERRORS[error.code]||ERRORS[error.message]||"保存结果尚未确认，请重新读取核对。";}}
     finally{if(live(id)){busy="";render();}}
   }
   async function refreshReviewModels(id){
@@ -1416,14 +1460,23 @@ window.CompanionOutputPage=(()=>{
   }
   async function reconnect(){
     if(busy)return;
-    const id=ticket;busy="reconnect";notice="正在重连 V2 执行器…";bad=false;render();
+    const id=ticket;busy="reconnect";notice="正在重连 V2 执行器…";bad=false;noticeTone="info";render();
     try{
       const data=await product().request("POST",endpoint()+"/reconnect",{});
       if(!live(id))return;
       hostRegistered=Boolean(data.reconnected&&data.host_registered);
-      notice=hostRegistered?"V2 图片能力已接入当前会话":data.reconnected?"V2 会话已重连，但当前没有可用的图片操作接入":"V2 会话未能接入图片能力";
-      bad=!hostRegistered;
-    }catch(error){if(live(id)){bad=true;notice=ERRORS[error.code]||ERRORS[error.message]||"V2 执行器重连失败，请重新读取状态。";}}
+      const isNoOps=data.status==="reconnected_no_ops"||(Boolean(data.reconnected)&&!hostRegistered&&data.status!=="reconnect_registration_incomplete");
+      if(hostRegistered){
+        bad=false;noticeTone="info";
+        notice=data.message||"V2 图片能力已接入当前会话";
+      }else if(isNoOps){
+        bad=false;noticeTone="neutral";
+        notice=data.message||"V2 执行器已成功重连；当前尚未配置或启用可用的生图后端，请先在「模型与连接 → 生图模型」或下方配置生图模型。";
+      }else{
+        bad=true;noticeTone="error";
+        notice=data.message||(data.reconnected?"V2 会话已重连，但生图能力尚未完成注册，请稍后刷新或查看 CompanionV2 日志。":"V2 会话未能接入图片能力");
+      }
+    }catch(error){if(live(id)){bad=true;noticeTone="error";notice=ERRORS[error.code]||ERRORS[error.message]||"V2 执行器重连失败，请重新读取状态。";}}
     finally{if(live(id)){busy="";render();}}
   }
   async function testEndpoint(endpointId){
@@ -1475,10 +1528,11 @@ window.CompanionOutputPage=(()=>{
     if(!target.matches("[data-output-native-field]")||!draft||busy)return;
     const path=target.dataset.outputNativeField.split(".");let object=draft;
     for(const key of path.slice(0,-1)){object[key]??={};object=object[key];}
-    object[path.at(-1)]=target.type==="checkbox"?target.checked:target.type==="number"?Number(target.value):target.value;
+    object[path.at(-1)]=target.type==="checkbox"?target.checked:target.type==="number"?(target.value===""?"":Number(target.value)):target.value;
     if(path.at(-1)==="clear_api_key"&&target.checked)object.api_key="";
     if(path.at(-1)==="api_key"&&target.value)object.clear_api_key=false;
     if(path.at(-1)==="enabled")render();
+    if(event.type==="change"&&(target.dataset.outputNativeField==="comfyui.idle_unload_seconds"||target.dataset.outputNativeField==="comfyui.workflows"))render();
     root.querySelectorAll('[data-output-native-action="save"]').forEach(button=>{button.disabled=!dirty();});
     root.querySelectorAll('[data-output-native-action="test"]').forEach(button=>{button.disabled=dirty()||!draft.endpoints.find(item=>item.id===button.dataset.outputEndpoint)?.enabled;});
     if(path.at(-1)==="platform"){

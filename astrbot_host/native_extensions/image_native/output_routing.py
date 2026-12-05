@@ -18,9 +18,11 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 import aiohttp
 
 from .backends import NativeTransportBackend
+from .comfyui_service import ComfyUIIdleUnloader
 from .nai_backend import NAIImageBackend
 from .output_configuration import (XAI_PLATFORM, accepted_request_fields, endpoint_timeout_seconds,
-                                   image_model_family, is_xai_image_host, uses_minimax_h3)
+                                   image_model_family, is_xai_image_host,
+                                   normalize_comfyui_idle_unload_seconds, uses_minimax_h3)
 from .owner import checked
 from .types import (MAX_REFERENCE_IMAGES, BackendResult, NativeImageError,
                     aspect_ratio_dimensions, fingerprint)
@@ -1265,6 +1267,27 @@ class OutputRoutingBackend:
         self.context = context
         self.revision = fingerprint(settings)
         self._closed = False
+        self._comfyui_unloaders: dict[str, ComfyUIIdleUnloader] = {}
+
+    def _comfyui_idle_unloader(self, comfy_config: dict) -> ComfyUIIdleUnloader | None:
+        if self._closed or not isinstance(comfy_config, dict):
+            return None
+        base_url = str(comfy_config.get("base_url") or "").strip().rstrip("/")
+        if not base_url:
+            return None
+        unloader = self._comfyui_unloaders.get(base_url)
+        if unloader is None:
+            unloader = ComfyUIIdleUnloader(
+                base_url,
+                normalize_comfyui_idle_unload_seconds(comfy_config.get("idle_unload_seconds"), strict=False),
+                api_key=str(comfy_config.get("api_key") or ""),
+            )
+            self._comfyui_unloaders[base_url] = unloader
+        return unloader
+
+    def cancel_idle_unload(self) -> None:
+        for unloader in self._comfyui_unloaders.values():
+            unloader.close_sync()
 
     @property
     def operations(self):
@@ -1297,7 +1320,13 @@ class OutputRoutingBackend:
                     continue
                 if route in {"comfyui", "sd_webui"}:
                     try:
-                        yield NativeTransportBackend(route, self.config.get(route, {}), self.directory / route)
+                        cfg = self.config.get(route, {})
+                        yield NativeTransportBackend(
+                            route,
+                            cfg,
+                            self.directory / route,
+                            idle_unloader=(self._comfyui_idle_unloader(cfg) if route == "comfyui" else None),
+                        )
                     except NativeImageError:
                         continue
             return
@@ -1312,7 +1341,13 @@ class OutputRoutingBackend:
         for name in ("comfyui", "sd_webui"):
             if selected in {"auto", name}:
                 try:
-                    yield NativeTransportBackend(name, self.config.get(name, {}), self.directory / name)
+                    cfg = self.config.get(name, {})
+                    yield NativeTransportBackend(
+                        name,
+                        cfg,
+                        self.directory / name,
+                        idle_unloader=(self._comfyui_idle_unloader(cfg) if name == "comfyui" else None),
+                    )
                 except NativeImageError:
                     continue
 
@@ -1415,8 +1450,18 @@ class OutputRoutingBackend:
         name = locator.get("backend")
         if name not in {"comfyui", "sd_webui"}:
             raise NativeImageError("native_backend_changed")
-        backend = NativeTransportBackend(name, self.config.get(name, {}), self.directory / name)
+        cfg = self.config.get(name, {})
+        backend = NativeTransportBackend(
+            name,
+            cfg,
+            self.directory / name,
+            idle_unloader=(self._comfyui_idle_unloader(cfg) if name == "comfyui" else None),
+        )
         return await backend.recover(locator, authorize)
 
     async def close(self):
         self._closed = True
+        unloaders = tuple(self._comfyui_unloaders.values())
+        self._comfyui_unloaders.clear()
+        for unloader in unloaders:
+            await unloader.close()

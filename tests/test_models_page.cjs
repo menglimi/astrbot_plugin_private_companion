@@ -4110,3 +4110,124 @@ test('batch assign and quick-group applySlot preserve valid multi-fallback provi
     h2.page.unmount();
   }
 });
+
+test('ComfyUI idle_unload_seconds, workflow slot mutual-exclusion reminders, and reconnected_no_ops neutral banner', async () => {
+  const h = harness();
+  const node = h.root();
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(status());
+    await flush();
+    node.click('[data-model-tab]', { modelTab: 'image' });
+    h.requests.find(r => r.route === 'model/image').resolve({
+      actions: [
+        { action: 'image.generate', enabled: true, owner: 'image-plugin', provider_id: 'native-image', loaded: true, current: false, registered: false, state: 'unsupported', diagnostic_code: 'native_image_operation_unavailable' },
+        { action: 'image.edit', enabled: true, owner: 'image-plugin', provider_id: 'native-image', loaded: true, current: false, registered: false, state: 'unsupported', diagnostic_code: 'native_image_operation_unavailable' },
+        { action: 'image.mask_edit', enabled: false, owner: 'image-plugin', provider_id: 'native-image', loaded: true, current: false, registered: false, state: 'disabled', diagnostic_code: '' },
+      ],
+      enabled: { 'image.generate': true, 'image.edit': true, 'image.mask_edit': false },
+      authorization: 'checked_for_each_invocation',
+      module: { state: 'running' },
+    });
+    await flush();
+
+    const cfgReq = h.requests.find(r => r.route === 'model/image/output');
+    cfgReq.resolve({
+      revision: 'comfy-r1',
+      host_registered: false,
+      limits: { max_endpoints: 24, comfyui_idle_unload_min: 60, comfyui_idle_unload_max: 3600 },
+      settings: {
+        enabled: false,
+        backend: 'comfyui',
+        endpoints: [],
+        sd_webui: {},
+        comfyui: {
+          base_url: 'http://127.0.0.1:8188',
+          timeout_seconds: 300,
+          idle_unload_seconds: 0,
+          workflows: {
+            generate: {
+              workflow: {
+                '1': { class_type: 'LoadImage', inputs: { image: 'ref.png' } },
+                '2': { class_type: 'SaveImage', inputs: { images: ['1', 0] } },
+              },
+              mapping: {
+                fields: { reference_image_1: { node_id: '1', input_name: 'image', kind: 'image', mode: 'replace' } },
+                output_node: '2',
+              },
+            },
+            edit: {
+              workflow: {
+                '1': { class_type: 'CLIPTextEncode', inputs: { text: '' } },
+                '2': { class_type: 'SaveImage', inputs: { images: ['1', 0] } },
+              },
+              mapping: {
+                fields: { positive_prompt: { node_id: '1', input_name: 'text', kind: 'prompt', mode: 'replace' } },
+                output_node: '2',
+              },
+            },
+          },
+        },
+        operation_routes: { generate: ['comfyui'], edit: ['comfyui'] },
+      },
+    });
+    await flush();
+
+    // 1. Reconnect with reconnected_no_ops renders calm neutral notice and ZERO red error class.
+    assert.match(node.innerHTML, /data-img-reconnect-bar/);
+    assert.match(node.innerHTML, /data-img-reconnect/);
+    node.click('[data-img-reconnect]');
+    const reconnectReq = h.requests.find(r => r.method === 'POST' && r.route === 'model/image/output/reconnect');
+    assert.ok(reconnectReq, 'clicking reconnect posts to model/image/output/reconnect');
+    reconnectReq.resolve({
+      reconnected: true,
+      host_registered: false,
+      status: 'reconnected_no_ops',
+      message: 'V2 执行器已成功重连；当前尚未配置或启用可用的生图后端，请先添加模型或启用本地后端。',
+    });
+    await flush();
+    assert.match(node.innerHTML, /class="model-notice is-neutral"[^>]*data-tone="neutral"/);
+    assert.doesNotMatch(node.innerHTML, /class="model-notice error"/);
+    assert.match(node.innerHTML, /尚未配置或启用可用的生图后端/);
+
+    // 2. ComfyUI idle_unload_seconds field renders and validates out-of-bounds values before save.
+    assert.match(node.innerHTML, /ComfyUI 空闲自动释放显存等待秒数/);
+    assert.match(node.innerHTML, /data-img-config-field="comfyui\.idle_unload_seconds"/);
+    node.change('[data-img-config-field]', { imgConfigField: 'comfyui.idle_unload_seconds', value: 10 });
+    assert.match(node.innerHTML, /data-img-idle-unload-error/);
+    assert.match(node.innerHTML, /60–3600/);
+    const savesBeforeInvalid = h.requests.filter(r => r.route.endsWith('/image/output/save')).length;
+    node.click('[data-img-config-save]');
+    assert.equal(h.requests.filter(r => r.route.endsWith('/image/output/save')).length, savesBeforeInvalid,
+      'invalid idle_unload_seconds must be blocked before posting save');
+
+    // Valid value 300 passes validation and posts cleanly.
+    node.change('[data-img-config-field]', { imgConfigField: 'comfyui.idle_unload_seconds', value: 300 });
+    assert.doesNotMatch(node.innerHTML, /data-img-idle-unload-error/);
+    assert.ok(Array.from(h.page.changedFields()).includes('生图模型 · ComfyUI · 空闲自动释放显存等待秒数'));
+    node.click('[data-img-config-save]');
+    const validSave = h.requests.filter(r => r.route.endsWith('/image/output/save')).at(-1);
+    assert.ok(validSave);
+    assert.equal(validSave.values.changes.comfyui.idle_unload_seconds, 300);
+    validSave.resolve({
+      revision: 'comfy-r2',
+      host_registered: false,
+      settings: validSave.values.changes,
+    });
+    await flush();
+
+    // 3. Workflow slot mutual-exclusion guide and mismatch warnings render in both generate and edit tabs.
+    assert.match(node.innerHTML, /data-img-comfyui-slot-guide/);
+    assert.match(node.innerHTML, /文生图槽位（generate）与改图槽位互斥/);
+    assert.match(node.innerHTML, /data-img-comfyui-slot-warn="generate"/);
+    assert.match(node.innerHTML, /检测到图片或蒙版输入节点/);
+
+    node.click('[data-img-view]', { imgView: 'edit' });
+    assert.match(node.innerHTML, /data-img-comfyui-slot-guide/);
+    assert.match(node.innerHTML, /改图槽位（edit \/ mask_edit）与文生图槽位互斥/);
+    assert.match(node.innerHTML, /data-img-comfyui-slot-warn="edit"/);
+    assert.match(node.innerHTML, /未检测到图片输入节点/);
+  } finally {
+    h.page.unmount();
+  }
+});

@@ -371,6 +371,15 @@ IMAGE_PROVIDER_GROUP = {
                          "help": "导出 API 格式的工作流；留空则使用内置模板"},
             "steps": {"kind": "integer", "group": "sampling", "label": "采样步数",
                       "default": 24, "min": 1, "max": 150},
+            "idle_unload_seconds": {
+                "kind": "integer",
+                "group": "connection",
+                "label": "ComfyUI 空闲自动释放显存等待秒数",
+                "help": "默认 0（关闭）；开启时可填 60–3600 秒。出图后空闲满该时长且队列为空时调用官方 POST /free 安全释放显存。",
+                "default": 0,
+                "min": 0,
+                "max": 3600,
+            },
         },
     },
     "sd_webui": {
@@ -2733,6 +2742,70 @@ class ModelWebAPI:
             registered_actions += 1
         return registered_actions > 0
 
+    def _image_has_unregistered_ready_actions(self) -> bool:
+        registry = self.controller.native_extensions
+        session = self.controller.session or self.controller.last_session
+        if registry is None or session is None:
+            return False
+        declarations = [
+            item for item in registry.declarations()
+            if item.descriptor.package.extension_id == "image"
+            and item.descriptor.tool.action in IMAGE_ACTIONS
+        ]
+        if not declarations:
+            issues = getattr(registry, "issues", ()) or ()
+            return any(
+                isinstance(entry, (tuple, list))
+                and len(entry) >= 1
+                and entry[0] == "astrbot_plugin_private_companion.image"
+                for entry in issues
+            )
+        # If the image extension itself reports zero enabled/configured backend
+        # operations, no action can be registered yet -> reconnected_no_ops.
+        api_getter = getattr(registry, "image_extension_api", None)
+        api = api_getter() if callable(api_getter) else None
+        if api is not None:
+            provider_getter = getattr(api, "companion_v2_native", None)
+            native_provider = provider_getter() if callable(provider_getter) else None
+            backend = getattr(getattr(native_provider, "owner", None), "backend", None)
+            operations = getattr(backend, "operations", None)
+            if operations is not None and not operations:
+                return False
+        readiness = getattr(registry, "declaration_readiness", None)
+        current_declaration = getattr(registry, "current_declaration", None)
+        external = getattr(getattr(session, "application", None), "external", None)
+        providers = getattr(external, "providers", None)
+        for item in declarations:
+            action = item.descriptor.tool.action
+            state = readiness(item.host_tool_id) if callable(readiness) else "ready"
+            if state in {"disabled", "unsupported"}:
+                continue
+            if state != "ready":
+                return True
+            if callable(current_declaration) and current_declaration(item.host_tool_id) != item:
+                return True
+            if not isinstance(providers, dict):
+                return True
+            provider = providers.get(action)
+            if provider is None or provider.descriptor != item.descriptor:
+                return True
+        return False
+
+    def _image_reconnect_outcome(self, *, reconnected: bool, host_registered: bool) -> tuple[str, str]:
+        if not reconnected:
+            return ("reconnect_failed", "V2 会话未能接入图片能力，请刷新状态后重试。")
+        if host_registered:
+            return ("reconnected", "V2 执行器已重连，图片能力已接入当前会话。")
+        if self._image_has_unregistered_ready_actions():
+            return (
+                "reconnect_registration_incomplete",
+                "V2 会话已重连，但已启用的生图能力尚未完成宿主注册，请稍后刷新或查看 CompanionV2 日志。",
+            )
+        return (
+            "reconnected_no_ops",
+            "V2 执行器已成功重连；当前尚未配置或启用可用的生图后端，请先在「模型与连接 → 生图模型」添加模型或启用本地后端。",
+        )
+
     async def image_output(self):
         try:
             def load_output(*_args):
@@ -2841,7 +2914,14 @@ class ModelWebAPI:
             data = result.unwrap()
             async with self.controller._control_lock:
                 self._authorized()
-                data["host_registered"] = self._image_host_registered()
+                host_registered = bool(self._image_host_registered())
+                data["host_registered"] = host_registered
+                status, message = self._image_reconnect_outcome(
+                    reconnected=bool(data.get("reconnected")),
+                    host_registered=host_registered,
+                )
+                data["status"] = status
+                data["message"] = message
             return self._response(Outcome.success(data))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2909,6 +2989,11 @@ class ModelWebAPI:
                     result["host_registered"] = self._image_host_registered()
                 except Exception as error:
                     code = getattr(error, "code", "")
+                    if code == "comfyui_idle_unload_invalid":
+                        raise TaskError(
+                            "model_image_output_idle_unload_invalid",
+                            "ComfyUI 空闲自动释放显存等待秒数仅支持 0（关闭）或 60–3600 之间的整数秒",
+                        ) from error
                     if code == "native_endpoint_unconfigured":
                         raise TaskError(
                             "model_image_output_unconfigured",
