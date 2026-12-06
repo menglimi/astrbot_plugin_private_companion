@@ -21,6 +21,8 @@ from .types import MAX_ARTIFACT_BYTES, NativeImageError, inspect_image
 
 logger = logging.getLogger(__name__)
 MODELS = ("realesrgan-x4plus", "realesrgan-x4plus-anime")
+NCNN_SCALE = 4
+MAX_NCNN_INTERMEDIATE_PIXELS = 64_000_000
 DEFAULTS = {"mode": "off", "target_long_edge": 2048, "timeout_seconds": 60,
             "executable": "", "models_dir": "", "model": MODELS[0]}
 
@@ -51,7 +53,9 @@ def _resize(raw: bytes, size: tuple[int, int]) -> bytes:
     with Image.open(io.BytesIO(raw)) as image:
         image.load()
         has_alpha = "A" in image.getbands() or "transparency" in image.info
-        image = image.convert("RGBA" if has_alpha else "RGB")
+        resize_mode = "RGBA" if has_alpha else "RGB"
+        if image.mode != resize_mode:
+            image = image.convert(resize_mode)
         image = image.resize(size, Image.Resampling.LANCZOS)
         output = io.BytesIO()
         image.save(output, format="PNG")
@@ -83,7 +87,7 @@ async def _run_ncnn(raw, size, config):
         # Fixed argv only; no shell, user arguments, GPU override or model download.
         spawning = asyncio.ensure_future(asyncio.create_subprocess_exec(
             config["executable"], "-i", str(source), "-o", str(target),
-            "-m", config["models_dir"], "-n", config["model"], "-s", "4",
+            "-m", config["models_dir"], "-n", config["model"], "-s", str(NCNN_SCALE),
             "-t", "128", "-j", "1:1:1", "-f", "png",
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         try:
@@ -120,8 +124,8 @@ async def _run_ncnn(raw, size, config):
         candidate, status = await asyncio.to_thread(_read_ncnn_output, target)
         if candidate is None:
             return None, status
-        info = await asyncio.to_thread(inspect_image, candidate)
-        if info["frame_count"] != 1 or info["width"] * info["height"] > MAX_IMAGE_PIXELS:
+        info = await asyncio.to_thread(inspect_image, candidate, max_pixels=MAX_NCNN_INTERMEDIATE_PIXELS)
+        if info["frame_count"] != 1:
             return None, "output_budget"
         if info["width"] < size[0] or info["height"] < size[1]:
             return None, "output_invalid"
@@ -162,7 +166,7 @@ async def postprocess(images: tuple[bytes, ...], operation: str, value=None):
                 max(1, round(height * edge / max(width, height))))
         if (len(images) > MAX_TURN_IMAGES or total > MAX_TURN_BYTES
                 or size[0] * size[1] > MAX_IMAGE_PIXELS
-                or (config["mode"] == "ncnn" and width * height * 16 > MAX_IMAGE_PIXELS)):
+                or (config["mode"] == "ncnn" and width * height * NCNN_SCALE ** 2 > MAX_NCNN_INTERMEDIATE_PIXELS)):
             record["status"] = "output_budget"
             continue
         try:

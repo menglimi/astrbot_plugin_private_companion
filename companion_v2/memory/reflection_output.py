@@ -297,7 +297,8 @@ def _normalize_validity(data, zone):
             continue
         path = "details." + name
         try:
-            moment = datetime.fromisoformat(value)
+            iso_value = value[:-1] + "+00:00" if isinstance(value, str) and value.endswith("Z") else value
+            moment = datetime.fromisoformat(iso_value)
             if moment.tzinfo is None:
                 if name == "valid_to" and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
                     # Validity is an exclusive upper bound, so keep the full local day.

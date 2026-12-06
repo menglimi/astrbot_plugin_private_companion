@@ -17,6 +17,7 @@ from PIL import Image, ImageChops
 # asserted equal by the protocol tests.
 MAX_REFERENCE_IMAGES = 16
 MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
+MAX_ARTIFACT_PIXELS = 40_000_000
 ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9")
 
 
@@ -105,13 +106,13 @@ def require_text(value: str, label: str) -> str:
     return value
 
 
-def inspect_image(raw: bytes) -> dict:
+def inspect_image(raw: bytes, *, max_pixels: int = MAX_ARTIFACT_PIXELS) -> dict:
     if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_ARTIFACT_BYTES:
         raise NativeImageError("image_size_limit")
     try:
         with Image.open(io.BytesIO(raw)) as image:
             media_type = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}.get(image.format)
-            if not media_type or image.width * image.height > 40_000_000:
+            if not media_type or image.width * image.height > max_pixels:
                 raise ValueError("unsupported image")
             width, height, frames = image.width, image.height, getattr(image, "n_frames", 1)
             image.verify()

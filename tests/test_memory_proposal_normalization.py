@@ -77,6 +77,11 @@ class ProposalAttributionTests(unittest.TestCase):
         self.assertEqual(data["valid_from"], "2026-12-06T04:00:00.000000+00:00")
         self.assertEqual(data["valid_to"], "2026-12-06T10:00:00.000000+00:00")
 
+    def test_utc_designator_preserves_the_instant(self):
+        data = normalize_proposal(proposal(valid_to="2026-12-06T12:00:00Z"), {},
+                                  zone=ZoneInfo("Asia/Shanghai"))
+        self.assertEqual(data["valid_to"], "2026-12-06T12:00:00.000000+00:00")
+
     def test_invalid_date_and_reversed_interval_name_the_field_to_repair(self):
         for details in ({"valid_to": "2026-02-31"},
                         {"valid_from": "2026-12-07", "valid_to": "2026-12-06"},

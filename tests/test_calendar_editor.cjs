@@ -5,11 +5,18 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const source = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/calendar-editor.js"), "utf8");
+const cottage = path.join(__dirname, "../pages/陪伴小屋");
+const source = fs.readFileSync(path.join(cottage, "calendar-editor.js"), "utf8");
 const scope = {installation_id:"test-install", operator_id:"dashboard:test", path:"state"};
 const schedule = {anchor:"2026-10-03T00:00:00Z", timezone_name:"Asia/Shanghai", frequency:"daily",
   interval:1, count:null, fold:0, gap_policy:"reject"};
 const data = {kind:"role_plan", title:"晨间散步", detail:"", schedule, duration_minutes:30, presence:""};
+
+test("calendar editor is loaded with its current asset fingerprint", () => {
+  const html = fs.readFileSync(path.join(cottage, "index.html"), "utf8");
+  const {files} = JSON.parse(fs.readFileSync(path.join(cottage, "page-build.json"), "utf8"));
+  assert.ok(html.includes('src="calendar-editor.js?v=' + files["calendar-editor.js"].slice(0, 12) + '"'));
+});
 
 test("pristine calendar drafts can be discarded when switching away", () => {
   const window = {};
