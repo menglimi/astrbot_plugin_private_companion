@@ -474,5 +474,30 @@ window.CompanionLayersPage = (() => {
     void refresh();
   }
 
+  window.CompanionSearchRegistry?.register?.("module.layers", () => [
+    {
+      group: "layers.management",
+      groupTitle: "资料与维护 · 设置层管理",
+      section: "layers",
+      sectionTitle: "设置层管理",
+      field: "layers_manage_and_delete",
+      label: "设置层管理与删除设置层（角色 / 会话覆盖清理）",
+      help: "查看全局、角色、关系与会话四级配置层状态与差异明细，安全删除多余设置层并自动导出 JSON 撤销快照。",
+      aliases: ["设置层管理", "删除设置层", "设置层", "配置层级", "恢复继承", "清除覆盖", "清除窗口覆盖"],
+      location: { next: "manage", tab: "data", subtab: "layers", root: "#layersWorkspace", selector: "[data-layers-delete-ask], #layersWorkspace" },
+    },
+    {
+      group: "layers.management",
+      groupTitle: "资料与维护 · 设置层管理",
+      section: "layers",
+      sectionTitle: "设置层管理",
+      field: "layers_purge_ghosts",
+      label: "一键清理空壳幽灵层（无显式字段的残留设置层）",
+      help: "批量清除已无显式配置项的空壳层，保持配置树干净透明。",
+      aliases: ["空壳层清理", "空壳层", "幽灵层", "一键清理空壳层", "清理幽灵层"],
+      location: { next: "manage", tab: "data", subtab: "layers", root: "#layersWorkspace", selector: "[data-layers-purge-ghosts], #layersWorkspace" },
+    },
+  ]);
+
   return { mount, unmount, refresh };
 })();

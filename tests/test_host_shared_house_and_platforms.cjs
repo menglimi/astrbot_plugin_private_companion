@@ -7,9 +7,8 @@ const vm = require("node:vm");
 
 const ROOT = path.join(__dirname, "..");
 const hostJs = fs.readFileSync(path.join(ROOT, "pages", "宿主管理", "app.js"), "utf8");
-const syncedHostJs = fs.readFileSync(path.join(ROOT, "pages", "陪伴小屋", "workspaces", "host", "app.js"), "utf8");
 const hostHtml = fs.readFileSync(path.join(ROOT, "pages", "宿主管理", "workspace.html"), "utf8");
-const syncedHostHtml = fs.readFileSync(path.join(ROOT, "pages", "陪伴小屋", "workspaces", "host", "index.html"), "utf8");
+const hostBundle = fs.readFileSync(path.join(ROOT, "pages", "陪伴小屋", "workspace-bundles", "host.js"), "utf8");
 
 class MiniElement {
   constructor(tag) {
@@ -157,14 +156,16 @@ test("platformLabel maps WeChat and common platform adapters without falling bac
   assert.equal(platformLabel("qq_official"), "QQ 官方机器人");
   assert.equal(platformLabel("unknown_platform_xyz"), "当前平台");
   assert.equal(platformLabel(""), "当前平台");
-  assert.equal(hostJs, syncedHostJs, "synced workspace host/app.js must match canonical pages/宿主管理/app.js");
+  assert.ok(!fs.existsSync(path.join(ROOT, "pages", "陪伴小屋", "workspaces", "host", "app.js")),
+    "duplicated workspaces/host/app.js should be removed in favor of workspace-bundles/host.js");
+  assert.ok(hostBundle.includes("platformLabel"), "workspace-bundles/host.js must embed canonical pages/宿主管理/app.js");
 });
 
 test("host workspace HTML includes cross-platform shared-house hint and existing-role datalist", () => {
-  for (const [label, html] of [["pages/宿主管理/workspace.html", hostHtml], ["workspaces/host/index.html", syncedHostHtml]]) {
+  for (const [label, html] of [["pages/宿主管理/workspace.html", hostHtml], ["workspace-bundles/host.js", hostBundle]]) {
     assert.match(html, /跨平台共用同一角色小屋/, `${label} should explain cross-platform shared house`);
     assert.match(html, /保持相同角色名与人设即可共享/, `${label} should mention keeping the same role name and persona`);
-    assert.match(html, /<datalist id="existing-role-names"><\/datalist>/, `${label} should declare existing-role datalist`);
+    assert.match(html, /<datalist id=\\?"existing-role-names\\?"><\/datalist>/, `${label} should declare existing-role datalist`);
   }
 });
 

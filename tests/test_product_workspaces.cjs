@@ -279,10 +279,10 @@ test("designer state and late replies survive remount while leaving the extensio
 });
 
 test("persona pickers use modern searchable card grids without blocking parent wheel scroll chaining", () => {
-  const designerMarkup = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/workspaces/designer/index.html"), "utf8");
-  const designerCss = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/workspaces/designer/style.css"), "utf8");
-  const personaMarkup = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/workspaces/persona/index.html"), "utf8");
-  const personaCss = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/workspaces/persona/style.css"), "utf8");
+  const designerMarkup = fs.readFileSync(path.join(__dirname, "../pages/新的她/workspace.html"), "utf8");
+  const designerCss = fs.readFileSync(path.join(__dirname, "../pages/新的她/style.css"), "utf8");
+  const personaMarkup = fs.readFileSync(path.join(__dirname, "../pages/人物设定工坊/workspace.html"), "utf8");
+  const personaCss = fs.readFileSync(path.join(__dirname, "../pages/人物设定工坊/style.css"), "utf8");
   const profileDraft = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/role-profile-draft.js"), "utf8");
   const selfCss = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/self-page.css"), "utf8");
   assert.doesNotMatch(designerMarkup, /id="persona-select"[^>]*size=/);

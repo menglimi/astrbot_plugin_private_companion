@@ -19,10 +19,8 @@ test("persona workshop, designer, and cottage bridge contain zero silent 30000-c
     "pages/人物设定工坊/workspace.html",
     "pages/新的她/app.js",
     "pages/新的她/workspace.html",
-    "pages/陪伴小屋/workspaces/persona/app.js",
-    "pages/陪伴小屋/workspaces/persona/index.html",
-    "pages/陪伴小屋/workspaces/designer/app.js",
-    "pages/陪伴小屋/workspaces/designer/index.html",
+    "pages/陪伴小屋/workspace-bundles/persona.js",
+    "pages/陪伴小屋/workspace-bundles/designer.js",
     "pages/陪伴小屋/product-page.js",
   ];
   for (const rel of files) {
@@ -34,11 +32,11 @@ test("persona workshop, designer, and cottage bridge contain zero silent 30000-c
 });
 
 test("persona workshop mobile .foot-actions .button meets 44px WCAG touch target", () => {
-  for (const rel of ["pages/人物设定工坊/style.css", "pages/陪伴小屋/workspaces/persona/style.css"]) {
-    const css = read(rel);
-    assert.match(css, /\.foot-actions\s+\.button\s*\{[^}]*min-height:\s*44px/, `${rel} must use min-height: 44px`);
-    assert.doesNotMatch(css, /\.foot-actions\s+\.button\s*\{[^}]*min-height:\s*40px/, `${rel} must not regress to 40px`);
-  }
+  const css = read("pages/人物设定工坊/style.css");
+  assert.match(css, /\.foot-actions\s+\.button\s*\{[^}]*min-height:\s*44px/, "pages/人物设定工坊/style.css must use min-height: 44px");
+  assert.doesNotMatch(css, /\.foot-actions\s+\.button\s*\{[^}]*min-height:\s*40px/, "pages/人物设定工坊/style.css must not regress to 40px");
+  assert.match(read("pages/陪伴小屋/workspace-bundles/persona.js"), /\.foot-actions\s+\.button\s*\{[^}]*min-height:\s*44px/,
+    "workspace-bundles/persona.js must reflect min-height: 44px");
 });
 
 test("designer sanitizeDocument preserves 45k and 70k source_text verbatim without silent slicing", () => {

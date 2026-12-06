@@ -258,5 +258,19 @@
   observer.observe(document.body, { childList: true, subtree: true });
   ensureControls();
 
+  window.CompanionSearchRegistry?.register?.("module.role_transfer", () => [
+    {
+      group: "governance.transfer",
+      groupTitle: "自我 · 角色档案迁移",
+      section: "transfer",
+      sectionTitle: "导入导出与迁移",
+      field: "role_profile_import_export",
+      label: "角色档案导入 / 导出与角色档案迁移",
+      help: "将角色完整设定档案导出为 JSON 文件备份，或导入/迁移到另一角色与实例。",
+      aliases: ["角色导出", "导入角色", "角色档案迁移", "角色档案导入导出", "导出角色档案", "导入角色档案"],
+      location: { next: "manage", tab: "governance", subtab: "profile", root: "#roleProfileConfigWorkspace" },
+    },
+  ]);
+
   window.CompanionRoleProfileTransfer = { refresh: ensureControls };
 })();

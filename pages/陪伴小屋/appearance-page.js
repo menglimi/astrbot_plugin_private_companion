@@ -522,5 +522,30 @@ window.CompanionAppearancePage = (() => {
     ++version;
   }
 
+  window.CompanionSearchRegistry?.register?.("module.appearance", () => [
+    {
+      group: "appearance.surface",
+      groupTitle: "外观与设置 · 可读性",
+      section: "readability",
+      sectionTitle: "可读性",
+      field: "appearance_large_text",
+      label: "放大辅助文字（提升说明与详情字号）",
+      help: "开启后同步放大陪伴小屋与嵌入式工作区中的辅助说明与详情文本。",
+      aliases: ["放大辅助文字", "辅助文字", "大字辅助", "可读性"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-large]" },
+    },
+    {
+      group: "appearance.surface",
+      groupTitle: "外观与设置 · 提示与引导",
+      section: "hints",
+      sectionTitle: "记忆搭档提醒开关",
+      field: "appearance_memory_companion_hint",
+      label: "「我会牢牢记住你」记忆搭档安装提醒恢复开关",
+      help: "控制未安装或未启用长期记忆搭档插件时，是否在首页顶部展示友好安装引导。",
+      aliases: ["记忆搭档提醒", "记住你提醒", "恢复记忆提醒", "我会牢牢记住你提醒"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: '[data-ap-hint="memoryCompanion"]' },
+    },
+  ]);
+
   return {mount, unmount, refresh};
 })();

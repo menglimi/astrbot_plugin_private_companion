@@ -852,5 +852,30 @@ window.CompanionDecisionPage = (() => {
     windowStatus = null;
   }
 
+  window.CompanionSearchRegistry?.register?.("module.decision", () => [
+    {
+      group: "decision.surface",
+      groupTitle: "决策 · 回应与安全",
+      section: "response",
+      sectionTitle: "回应规则",
+      field: "decision_response_rules",
+      label: "回应规则（唤醒称呼、私聊与群聊回应条件）",
+      help: "查看并配置角色何时回应、唤醒词匹配与跨会话回应边界规则。",
+      aliases: ["回应规则", "唤醒规则", "回应条件"],
+      location: { next: "manage", tab: "decision", decisionView: "response", root: "#decisionReplyWorkspace" },
+    },
+    {
+      group: "decision.surface",
+      groupTitle: "决策 · 安全防护",
+      section: "safety",
+      sectionTitle: "拦截判断与黑名单管理",
+      field: "decision_safety_blacklist",
+      label: "拦截判断、拦截处置与黑名单管理（骚扰防护）",
+      help: "管理恶意刷屏与骚扰拦截判断、拦截后处置动作及黑名单放行列表。",
+      aliases: ["拦截判断", "拦截处置", "黑名单管理", "骚扰拦截", "安全黑名单"],
+      location: { next: "manage", tab: "decision", decisionView: "safety", root: "#decisionReplyWorkspace" },
+    },
+  ]);
+
   return {mount, unmount, setView, updateReplyStatus, updateParticipationStatus};
 })();

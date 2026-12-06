@@ -1682,5 +1682,41 @@ window.CompanionOutputPage=(()=>{
     if(!root.querySelector("#output-panel-creation")?.hidden)showWorks();
   }
   function showWorks(){if(!worksLoaded)void loadWorks();}
+  window.CompanionSearchRegistry?.register?.("module.output", () => [
+    {
+      group: "output.surface",
+      groupTitle: "产出 · 模型路线",
+      section: "capabilities",
+      sectionTitle: "NAI 后端面板",
+      field: "output_nai_backend",
+      label: "NAI 生图后端与联动状态面板",
+      help: "查看与切换 NovelAI (NAI) 生图插件联动状态、负向词策略与画风预设。",
+      aliases: ["NAI后端", "NAI 后端", "NAI联动", "NAI 联动状态", "NovelAI", "NAI 生图"],
+      location: { next: "manage", tab: "output", outputTab: "capabilities", root: "#outputNaiWorkspace" },
+    },
+    {
+      group: "output.surface",
+      groupTitle: "产出 · 模型路线",
+      section: "capabilities",
+      sectionTitle: "场景预设",
+      field: "output_scene_presets",
+      label: "生图场景预设管理（提示词模板与快捷画风）",
+      help: "维护角色日常自拍、穿搭与特定场景的生图提示词预设卡片。",
+      aliases: ["场景预设", "生图场景预设", "画风预设", "生图预设管理"],
+      location: { next: "manage", tab: "output", outputTab: "capabilities", root: "#outputScenePresetList" },
+    },
+    {
+      group: "output.surface",
+      groupTitle: "产出 · 模型路线",
+      section: "capabilities",
+      sectionTitle: "生图观测",
+      field: "output_image_observability",
+      label: "生图观测与最近调用记录",
+      help: "查看最近生图请求耗时、命中后端、成图结果与失败原因排障明细。",
+      aliases: ["生图观测", "生图调用记录", "画图日志", "成图观测", "最近生图调用"],
+      location: { next: "manage", tab: "output", outputTab: "capabilities", root: "#outputObservationWorkspace" },
+    },
+  ]);
+
   return {mount,unmount,refresh,refreshAlbum:()=>loadAlbum(false),openLightbox,openLightboxList,refreshObservability,showWorks,configUpdated:renderScenePresets};
 })();

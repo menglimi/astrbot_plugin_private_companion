@@ -5351,5 +5351,63 @@ window.CompanionModelsPage = (() => {
   }
   const isBusy = () => Boolean(state && (state.busy || state.globalBusy || state.voice?.busy || state.voice?.ttsBusy
     || state.voice?.ttsTesting || state.image?.busy || state.image?.configSaving || state.laya?.busy || state.search?.busy || pricingWorkbench()?.isBusy?.(state.pricing) || quotaWorkbench()?.isBusy?.(state.quota)));
+  window.CompanionSearchRegistry?.register?.("module.models", () => [
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "pol",
+      sectionTitle: "替换策略",
+      field: "models_replacement_policy",
+      label: "模型替换策略（关键词换模 / 高价时段替代 / 拒答兜底）",
+      help: "按关键词、高价高峰时段或模型拒答自动切换备选模型路由，保护体验与成本。",
+      aliases: ["替换策略", "关键词换模", "高价时段", "高价时段替代", "拒答兜底", "多备选模型链"],
+      location: { next: "manage", tab: "models", modelsTab: "fn", modelsSub: "pol", root: "#modelWorkspace" },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 模型体检",
+      section: "stale",
+      sectionTitle: "失效模型体检与一键替换",
+      field: "models_stale_health_replace",
+      label: "失效模型体检与一键全局替换（A → B）",
+      help: "自动检测已下线或失效的模型 Provider 绑定，支持显式选择新模型一键跨层替换，绝不静默降级。",
+      aliases: ["失效模型替换", "失效模型体检", "一键替换失效模型", "模型体检", "失效模型", "一键全局替换", "批量替换模型"],
+      location: { next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace" },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 决策模型",
+      section: "laya",
+      sectionTitle: "AstrBot 原生判断模型",
+      field: "laya_astrbot_provider_mode",
+      label: "Laya 接入 AstrBot 原生判断提供商（mode=astrbot）",
+      help: "无需独立部署 Laya 服务，直接复用 AstrBot 已配置的轻量判断模型提供方。",
+      aliases: ["AstrBot判断", "AstrBot判断提供商", "AstrBot原生判断", "Laya原生判断", "astrbot_provider_id"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="mode"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 语音模型",
+      section: "voice",
+      sectionTitle: "语音分渠道覆盖",
+      field: "voice_channel_overrides",
+      label: "语音分渠道覆盖（私聊 / 群聊按语种独立指定 TTS）",
+      help: "为私聊或群聊场景及不同语种单独指定朗读语音提供方与发音人。",
+      aliases: ["语音渠道覆盖", "语音分渠道覆盖", "分语种语音", "渠道 TTS 覆盖"],
+      location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace" },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 计价与汇率",
+      section: "pricing",
+      sectionTitle: "阶梯定价与按次计价",
+      field: "pricing_tier_and_turn_rules",
+      label: "模型阶梯定价、按调用轮次计价与缓存费率细项",
+      help: "按上下文长度分阶梯单价、固定按次计费以及提示词缓存读写费率精确核算费用。",
+      aliases: ["阶梯定价", "按调用轮次计价", "按次计价", "缓存费率", "阶梯费率"],
+      location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace" },
+    },
+  ]);
+
   return { mount, unmount, selectTab, selectSub, focusTask, focusQuota, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges };
 })();
