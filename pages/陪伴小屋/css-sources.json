@@ -35,6 +35,8 @@
   "perception-subpages.css",
   "understanding-page.css",
   "setup-guide.css",
+  "quickstart-wizard.css",
+  "companion-tour.css",
   "memory-companion-hint.css",
   "migration-config-table.css",
   "backup-page.css",

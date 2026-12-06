@@ -11,6 +11,85 @@
    - 幂等：保存沿用 operation_key + edit_token，结果未确认时锁编辑并只重试原请求。
    - 草稿：sessionStorage 按 installation + operator + 当前对象/角色 + group 隔离，切页不丢。 */
 "use strict";
+/* 三段式参数微词典（这是什么 / 推荐默认值 / 什么时候需要改）。
+   不承载界面精简开关，避免与三档配置视图（CompanionConfigTiers）产生多套互不连通的开关。 */
+window.CompanionGlossary = (() => {
+  const GLOSSARY = Object.freeze({
+    proactive_intensity_preset: {
+      what: "控制她平时主动找你说话的整体积极度与大致字数节奏。",
+      rec: "推荐「均衡」：既能自然寒暄，又不会频繁刷屏。",
+      when: "觉得太安静时可切到「偏活跃」，想极省流量时改「安静」或关闭主动总开关。",
+    },
+    max_contacts_24h: {
+      what: "限制 24 小时内她最多主动发起几次联系，不含你先发消息时的正常回复。",
+      rec: "默认 4–6 次最接近真人朋友的日常频率。",
+      when: "如果你希望她一天多惦记几次，或者想严控模型费用时调整。",
+    },
+    silence_min_confidence: {
+      what: "主动草稿写完后的「开口把握门槛」（0–1），把握不足就安静不发。",
+      rec: "默认值已经过日常对话校准，一般保持不变即可。",
+      when: "若觉得她经常欲言又止可略微调低；若觉得有些主动消息太生硬可略微调高。",
+    },
+    dedup_min_overlap_ratio: {
+      what: "检测新草稿与最近消息的文字重合度，避免反复说同一句话。",
+      rec: "默认阈值能拦住明显复读，同时不误伤正常问候。",
+      when: "仅当你发现她偶尔重复类似表达，或误杀太多正常消息时再微调。",
+    },
+    group_nsfw_image_review_enabled: {
+      what: "在群聊里发图前，先让视觉审核模型检查一次图片是否适合公开群聊。",
+      rec: "公共群聊强烈建议开启；纯私人测试群可按需关闭。",
+      when: "需要防止群聊误发擦边图、降低封群风险时开启。",
+    },
+    group_nsfw_image_review_mode: {
+      what: "审核发现敏感画面时的处理动作：拦截不发、仅记日志提醒等。",
+      rec: "推荐拦截不发，保护群聊安全。",
+      when: "仅调试审核灵敏度时才临时切到仅记录模式。",
+    },
+    group_nsfw_image_review_sensitivity: {
+      what: "判定敏感画面的松紧尺度：越严格越不容易漏过，但也可能多拦普通泳装/立绘。",
+      rec: "推荐「标准」档位。",
+      when: "群规很严时选「严格」，二次元画风误拦偏多时改「宽松」。",
+    },
+    max_calls_per_turn: {
+      what: "同一轮对话里，允许她最多连续生成几张图片。",
+      rec: "推荐 1–3 次（或选「不限」），防止单轮意外连发多图。",
+      when: "画图费用偏高或群里有人频繁刷图时调小即可。",
+    },
+    enable_daily_token_soft_limit: {
+      what: "每日 Token 软预算闸门：超过预算后优先暂停后台反思、整理等非核心消耗。",
+      rec: "按量付费 API 建议开启，正常聊天不受影响。",
+      when: "想控制每日账单上限时开启。",
+    },
+    part_gap_ms: {
+      what: "一条长回复拆成多句发出时，两句之间的自然打字停顿（毫秒）。",
+      rec: "默认 1200–1800ms 接近真人打字节奏。",
+      when: "希望回复更干脆可调小，喜欢慢节奏打字感可略调大。",
+    },
+    rest_reply_mode: {
+      what: "当角色处于「睡觉 / 休息」时段，你发消息时的回应策略。",
+      rec: "默认智能判断：普通闲聊会轻声迷糊回应，急事仍能叫醒。",
+      when: "希望她作息更严格或永远秒回时调整。",
+    },
+    quiet_enabled: {
+      what: "在设定的深夜/忙碌时段暂停主动联系，不会半夜把你吵醒。",
+      rec: "建议开启并设为 23:00–08:00。",
+      when: "作息昼夜颠倒或希望全天随时可主动找你时修改时段或关闭。",
+    },
+    followup_confidence_threshold: {
+      what: "群聊没人点名时，Laya 判断继续接话所需的最低置信度（0 表示关闭）。",
+      rec: "推荐 40%–55%：自然接住话题又不爱抢话。",
+      when: "觉得她在群里太爱插话就调高，觉得太安静就调低。",
+    },
+  });
+  const glossaryOf = name => (Object.prototype.hasOwnProperty.call(GLOSSARY, name) ? GLOSSARY[name] : null);
+  return {
+    GLOSSARY,
+    glossaryOf,
+    get: glossaryOf,
+    has: name => glossaryOf(name) !== null,
+  };
+})();
+
 window.CompanionWorkbench = (() => {
   const PREFIX = "/astrbot_plugin_private_companion/";
   const STORE = "companion-workbench.v1:";
@@ -236,7 +315,19 @@ window.CompanionWorkbench = (() => {
 
   const e = value => String(value ?? "").replace(/[&<>"']/g, c =>
     ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-  const error = (code, confirmed = false) => Object.assign(new Error(code), {code, confirmed});
+  const error = (code, confirmed = false, reason = "") => Object.assign(new Error(code), {
+    code, confirmed, reason: typeof reason === "string" ? reason : "",
+  });
+  const REQUEST_INVALID_REASONS = {
+    "configuration request is too large": "单次提交的配置内容超过 32 KB 上限。草稿已保留，请精简长文本（角色头像上限 24 KB）后再重试。",
+    "unexpected configuration query": "配置查询参数格式有误，请刷新页面后重试。",
+    "unknown configuration section": "当前接口不支持该配置分组，请刷新页面后重试。",
+    "setup uses the confirmed administrator window": "引导向导固定编辑已确认的核心管理员窗口，请刷新向导后重试。",
+    "unexpected or missing configuration fields": "配置请求缺少必要字段，请刷新页面后再保存。",
+    "provide a stable operation key, edit token and explicit changes": "配置版本令牌或变更内容无效，请重新读取配置后再保存。",
+    "duplicate field": "配置请求中存在重复字段，请刷新页面后重试。",
+    "nonfinite value": "配置数值包含非法非有限值，请核对数字输入后再保存。",
+  };
   function relative(path) {
     if (typeof path !== "string" || !path.startsWith(PREFIX)) throw error("invalid_response");
     const route = path.slice(PREFIX.length);
@@ -258,9 +349,16 @@ window.CompanionWorkbench = (() => {
     && ["ok", "error"].includes(value.status)
     && Object.keys(value).every(name => ENVELOPE_KEYS.has(name))
     && (value.status === "error" || hasOwn(value, "data"));
-  const localized = (problem, fallback) => errors[problem?.code]
-    || (isCode(problem?.message) ? errors[problem.message] : problem?.message)
-    || fallback;
+  const localized = (problem, fallback) => {
+    const code = problem?.code || (isCode(problem?.message) ? problem.message : "");
+    if (code === "configuration_request_invalid") {
+      const reason = typeof problem?.reason === "string" ? problem.reason.trim() : "";
+      if (reason && REQUEST_INVALID_REASONS[reason]) return REQUEST_INVALID_REASONS[reason];
+    }
+    return errors[problem?.code]
+      || (isCode(problem?.message) ? errors[problem.message] : problem?.message)
+      || fallback;
+  };
   /* 服务端的明确回绝与「结果未知」必须分开处理：
      - 明确回绝：待核对请求必须结束，否则一次校验失败就把编辑器永久锁死；
      - 结果未知：请求可能已落库，继续沿用同一个操作标识核对，不能重发新请求。
@@ -1250,6 +1348,21 @@ window.CompanionWorkbench = (() => {
     return "";
   }
 
+  function glossaryMarkup(state, name) {
+    const entry = window.CompanionGlossary?.glossaryOf?.(name);
+    if (!entry) return "";
+    const open = Boolean(state.openGlossaries?.has?.(name));
+    const popId = `${state.instanceId}-gloss-${name}`;
+    return `<button type="button" class="wb-glossary-btn${open ? " is-open" : ""}" data-wb-glossary-btn="${e(name)}" aria-expanded="${open}" aria-controls="${e(popId)}" title="查看通俗说明">?</button>`
+      + (open
+        ? `<div class="wb-glossary-card" id="${e(popId)}" role="region" aria-label="参数通俗说明">`
+          + `<div><strong>这是什么：</strong><span>${e(entry.what)}</span></div>`
+          + `<div><strong>推荐默认值：</strong><span>${e(entry.rec)}</span></div>`
+          + `<div><strong>什么时候需要改：</strong><span>${e(entry.when)}</span></div>`
+          + `</div>`
+        : "");
+  }
+
   function fieldMarkup(state, container, name, spanClass = "") {
     const item = container.fields[name];
     if (!item) return "";
@@ -1263,6 +1376,7 @@ window.CompanionWorkbench = (() => {
     const locked = state.locked() || !layerEditable;
     const label = e(item.label || name);
     const provBadge = provenanceBadgeMarkup(state, name, item, state.status?.provenance, container);
+    const glossary = glossaryMarkup(state, name);
     const reset = windowOverridden && !locked && container.resetWindowPath
       ? `<button type="button" class="wb-reset wb-reset-window" data-wb-reset-window="${e(name)}"`
         + ` title="清除本会话覆盖，立即恢复跟随角色默认">${icon("undo-2")}恢复跟随角色</button>`
@@ -1291,7 +1405,7 @@ window.CompanionWorkbench = (() => {
       const policyReset = !locked && (overridden || pendingReset)
         ? `<button type="button" class="wb-reset wb-policy-reset${pendingReset ? " is-pending" : ""}" data-wb-reset="${e(name)}">${icon("undo-2")}<span>${pendingReset ? "已标记恢复继承" : "恢复继承"}</span></button>` : "";
       return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
-        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>${policyReset}</div>`
+        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>${policyReset}</div>`
         + (item.help ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
         + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
         + fieldNoteMarkup(item, value, state)
@@ -1299,7 +1413,7 @@ window.CompanionWorkbench = (() => {
     }
     return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${spanClass}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
       + (container.presentation === "journal" ? "" : railMarkup(state, name, item, state.status?.provenance, container))
-      + `<div class="wb-field-main"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>`
+      + `<div class="wb-field-main"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>`
       + (item.help && container.presentation !== "journal" ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
       + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
       + fieldNoteMarkup(item, value, state)
@@ -1652,6 +1766,8 @@ window.CompanionWorkbench = (() => {
         fields[name].label = labels[name] || name;
         fields[name].help = helps[name] || "";
         fields[name].writeLayer = definitions[name].write_layer || "";
+        if (definitions[name].default !== undefined) fields[name].default = definitions[name].default;
+        if (definitions[name].tier) fields[name].tier = definitions[name].tier;
         /* 目录型控件（选项来自读取结果，如 TTS 扩展）与多行文本框行数。 */
         if (typeof catalogs[name] === "function") fields[name].catalog = catalogs[name];
         if (typeof fieldNotes[name] === "function") fields[name].note = fieldNotes[name];
@@ -1732,7 +1848,9 @@ window.CompanionWorkbench = (() => {
           new Promise((_, reject) => {timer = setTimeout(() => reject(error("bridge_timeout")), 15000);}),
         ]);
         const wrapped = isEnvelope(response) ? response : isEnvelope(response?.data) ? response.data : null;
-        if (wrapped?.status === "error") throw error(codeOf(wrapped) || "invalid_response", true);
+        if (wrapped?.status === "error") {
+          throw error(codeOf(wrapped) || "invalid_response", true, typeof wrapped.reason === "string" ? wrapped.reason : "");
+        }
         let value = wrapped ? wrapped.data : response;
         /* Some Dashboard bridge versions leave one anonymous {data: ...} wrapper. */
         if (!wrapped && response && typeof response === "object" && !Array.isArray(response)
@@ -1821,6 +1939,8 @@ window.CompanionWorkbench = (() => {
       const control = row.querySelector("[data-wb-field]");
       control?.setAttribute?.("aria-invalid", "true");
       if (!jump) return;
+      const details = row.closest?.("details");
+      if (details) details.open = true;
       /* 保存按钮在表单底部，出错的字段可能在顶部：不跳过去的话，
          用户按完保存看到的只是「什么都没发生」。 */
       row.scrollIntoView?.({block: "center", behavior: REDUCED() ? "auto" : "smooth"});
@@ -2352,6 +2472,15 @@ window.CompanionWorkbench = (() => {
       if (removeReplacementButton) {
         removeReplacementAt(removeReplacementButton.dataset.wbReplacementRemove,
           Number(removeReplacementButton.dataset.wbReplacementIndex));
+        return;
+      }
+      const glossaryBtn = event.target.closest("[data-wb-glossary-btn]");
+      if (glossaryBtn) {
+        const gName = glossaryBtn.dataset.wbGlossaryBtn;
+        state.openGlossaries ||= new Set();
+        if (state.openGlossaries.has(gName)) state.openGlossaries.delete(gName);
+        else state.openGlossaries.add(gName);
+        paint();
         return;
       }
       const chipOption = event.target.closest("[data-wb-chip]");
@@ -3303,12 +3432,17 @@ window.CompanionWorkbench = (() => {
     }
     function stop() { clearTimeout(state.timer); state.timer = null; }
 
+    const onConfigTierChanged = () => {
+      if (state.status && mountPoint()?.isConnected !== false) paint();
+    };
+
     function mount() {
       /* 登记在上面的两个提前返回之前：宿主判断「有没有未保存改动」时，
          一个正在显示「未连接」提示的实例不该被漏掉（它的草稿可能还在）。 */
       registerInstance(handle);
       bind();
       window.addEventListener("companion:catalogs-updated", refreshCatalogs);
+      window.addEventListener("companion:config-tier-changed", onConfigTierChanged);
       if (!window.CompanionProduct?.hosted?.()) {
         const root = mountPoint();
         if (root) root.innerHTML = `<p class="wb-notice">${icon("info")}`
@@ -3350,6 +3484,7 @@ window.CompanionWorkbench = (() => {
       autoRecoveryKey = "";
       unbind();
       window.removeEventListener("companion:catalogs-updated", refreshCatalogs);
+      window.removeEventListener("companion:config-tier-changed", onConfigTierChanged);
        state.status = null; state.container = null; state.draft = null; state.base = null;
        state.pendingReason = "";
       state.busy = false; state.loading = false; state.notice = ""; state.bad = false;

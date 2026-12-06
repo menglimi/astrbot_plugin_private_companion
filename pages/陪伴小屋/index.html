@@ -1,8 +1,22 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta name="companion-api-host" content="astrbot_plugin_private_companion">
   <meta charset="UTF-8">
+  <style>
+    /* 夜间主题首帧防滚动条闪白：在 bundle.css 就绪前即锁定暗色 color-scheme 与底色。 */
+    html[data-theme="night"], html[data-theme="dark"], html[data-theme="walnut"] { color-scheme: dark; }
+    html[data-theme="night"] { background: #15171f; }
+    html[data-theme="walnut"] { background: #1d1a16; }
+    /* 品牌图标首帧防闪：在 bundle.css 与 brand-icon/meta 就绪前隐藏默认图标，绝不先闪默认屋标。 */
+    html[data-brand-icon-state="loading"] #homeShell .rail-brand .brand-symbol > svg,
+    html[data-brand-icon-state="loading"] #homeShell .rail-brand .brand-symbol > [data-lucide],
+    html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > svg,
+    html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [data-lucide] {
+      opacity: 0 !important;
+      pointer-events: none;
+    }
+  </style>
+  <meta name="companion-api-host" content="astrbot_plugin_private_companion">
   <!-- The page is loaded inside AstrBot's sandboxed asset iframe.  A normal
        refresh can otherwise reuse an older cached document while the bundle
        hash has already changed, leaving the old mount script in memory. -->
@@ -10,7 +24,7 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#eef1f8">
+  <meta name="theme-color" content="#eef3ec">
   <meta name="color-scheme" content="light">
   <title>我会永远陪着你 · 陪伴小屋</title>
   <script>
@@ -25,6 +39,8 @@
         var THEMES={courtyard:"day",dawn:"dawn",dusk:"dusk",night:"night",walnut:"dusk",contrast:"day"};
         var FALLBACK="courtyard";
         var LEGACY={mist:"dawn",grove:"courtyard",coral:"dusk",light:"dawn",dark:"night"};
+        var DARK={night:1,walnut:1};
+        var CANVAS={courtyard:"#eef3ec",dawn:"#f4f1ea",dusk:"#faf1e8",night:"#15171f",walnut:"#1d1a16",contrast:"#ffffff"};
         var root=document.documentElement;
         var storageGet=function(key){
           try{var store=typeof localStorage!=="undefined"?localStorage:window.localStorage;return store&&typeof store.getItem==="function"?store.getItem(key):null;}catch(_){return null;}
@@ -35,7 +51,14 @@
         };
         var theme=storageGet("companion-v2-theme")||"";
         theme=LEGACY[theme]||theme;
-        root.dataset.theme=Object.prototype.hasOwnProperty.call(THEMES,theme)?theme:FALLBACK;
+        var resolvedTheme=Object.prototype.hasOwnProperty.call(THEMES,theme)?theme:FALLBACK;
+        root.dataset.theme=resolvedTheme;
+        var scheme=DARK[resolvedTheme]?"dark":"light";
+        if(root.style)root.style.colorScheme=scheme;
+        var csMeta=document.querySelector('meta[name="color-scheme"]');
+        if(csMeta)csMeta.setAttribute("content",scheme);
+        var tcMeta=document.querySelector('meta[name="theme-color"]');
+        if(tcMeta&&CANVAS[resolvedTheme])tcMeta.setAttribute("content",CANVAS[resolvedTheme]);
         root.dataset.density=read("companion-v2-density",["compact","standard","roomy"],"standard");
         root.dataset.radius=read("companion-v2-radius",["sharp","standard","round"],"standard");
         root.dataset.typeScale=read("companion-v2-type-scale",["s","m","l","xl"],"m");
@@ -45,6 +68,32 @@
            在此之前 body 保持 visibility:hidden，不出现默认主题一闪。 */
         root.dataset.themeReady="";
       }catch(_){document.documentElement.dataset.themeReady="";}
+    })();
+  </script>
+  <script>
+    /* 品牌图标首帧防闪烁引导：在样式与侧栏绘制前从 localStorage 恢复状态。
+       命中自定义缓存时立即标为 custom 并预存数据，未命中时标为 loading 显示中性占位，
+       绝不在自定义图标就绪前先闪一帧默认小屋图标。 */
+    (function(){
+      var root=document.documentElement;
+      try{
+        var raw=localStorage.getItem("companion-v2-brand-icon-cache");
+        if(raw){
+          var cached=JSON.parse(raw);
+          if(cached&&cached.state==="custom"&&typeof cached.src==="string"
+            &&/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(cached.src)){
+            root.dataset.brandIconState="custom";
+            window.__companionBrandIconCache=cached;
+            return;
+          }
+          if(cached&&cached.state==="default"){
+            root.dataset.brandIconState="default";
+            window.__companionBrandIconCache=cached;
+            return;
+          }
+        }
+      }catch(_){}
+      root.dataset.brandIconState="loading";
     })();
   </script>
   <script>
@@ -63,7 +112,7 @@
       root.dataset.roomBootGif=choices[Math.floor(Math.random()*choices.length)];
     })();
   </script>
-  <link rel="stylesheet" href="bundle.css?v=ef28ec09a8597d83">
+  <link rel="stylesheet" href="bundle.css?v=21f91a08fdcd377d">
 
 
 
@@ -116,7 +165,7 @@
     <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
     <script defer src="home-sidebar.js?v=099718eb237a"></script>
     <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
-    <script defer src="product-page.js?v=06726fcaba1d"></script>
+    <script defer src="product-page.js?v=5532d566bdd0"></script>
     <script defer src="confirmation-dialog.js?v=29af9be97cf0"></script>
     <script defer src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script>
     <script defer src="native-extension-management.js?v=764074f5c068"></script>
@@ -124,10 +173,13 @@
     <script defer src="self-relationship.js?v=935faac0d205"></script>
     <script defer src="home-environment.js?v=cc65be224d3c"></script>
     <script defer src="memory-companion-hint.js?v=ae7c3f32f945"></script>
-    <script defer src="brand-icon.js?v=1b1a3361bed0"></script>
+    <script defer src="brand-icon.js?v=91d58f825a39"></script>
     <script defer src="migration-config-review.js?v=c7e63aeab56f"></script>
     <script defer src="migration-config-table.js?v=415a19f08c44"></script>
-    <script defer src="setup-guide.js?v=93a647e3a417"></script>
+    <script defer src="legacy-migration-wizard.js?v=954f4311fd9c"></script>
+    <script defer src="quickstart-wizard.js?v=12f880267809"></script>
+    <script defer src="companion-tour.js?v=9cfc7c590426"></script>
+    <script defer src="setup-guide.js?v=512c5dfa5c1d"></script>
     <script defer src="semantic-page.js?v=fdc33a3af2e1"></script>
     <script defer src="perception-page.js?v=a5e6bb3d7961"></script>
     <script defer src="perception-native-page.js?v=62192ae73208"></script>
@@ -148,7 +200,7 @@
     <script defer src="phone-setup.js?v=a521f3a97fe7"></script>
     <script defer src="search-engine.js?v=72dfe99711f6"></script>
     <script defer src="layers-page.js?v=11cf048c2438"></script>
-    <script defer src="app.js?v=163beb50ed7f"></script>
+    <script defer src="app.js?v=e4a578d0aa22"></script>
     <script defer src="role-card.js?v=3c44c5e777c7"></script>
     <script defer src="room-editor.js?v=45f085ac1b99"></script>
     <script defer src="memory-page.js?v=457d3902fb86"></script>
@@ -167,7 +219,7 @@
     <script defer src="state-page.js?v=355241b3be0a"></script>
     <script defer src="reply-page.js?v=23b5d12f9756"></script>
     <script defer src="host-options-page.js?v=d66bb8e374d1"></script>
-    <script defer src="workbench-page.js?v=151518aaba1d"></script>
+    <script defer src="workbench-page.js?v=718e24a56e07"></script>
     <script defer src="memory-settings-section.js?v=d9186484f84c"></script>
     <script defer src="config-editor.js?v=ad521b516e8d"></script>
     <script defer src="output-page.js?v=e8a21d7503da"></script>
@@ -180,12 +232,12 @@
     <script defer src="pricing-workbench.js?v=5c76c1d09df5"></script>
     <script defer src="quota-currency.js?v=f2d5a4d2dc92"></script>
     <script defer src="quota-workbench.js?v=62311698f04c"></script>
-    <script defer src="models-page.js?v=5e1289190bb7"></script>
+    <script defer src="models-page.js?v=2f8d72e7dc1d"></script>
     <script defer src="image-materials-page.js?v=d34c31b1b368"></script>
     <script defer src="maintenance-page.js?v=89d7692b0435"></script>
     <script defer src="reply-diagnostics.js?v=96b326e1bb7c"></script>
     <script defer src="delivery-audit-panel.js?v=e249eeaf56a4"></script>
-    <script defer src="appearance-page.js?v=8bb656fb50c1"></script>
+    <script defer src="appearance-page.js?v=bef7611de2da"></script>
     <script defer src="backup-page.js?v=5b6d9db97791"></script>
     <script defer src="storage-page.js?v=16a629bc23ad"></script>
     <script defer src="tuning-page.js?v=149d21b93e32"></script>
@@ -301,12 +353,12 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=ae9f434dbe50"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=6c1e9dfaf2c9"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=0d57860e352e"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=3ad58b96906a"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=3704a249435f"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=4c82ccabec74"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=f898cfd8f12b"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=ee5cea1fc992"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=d370039d3fcc"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=5fe7ed810504"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=1aa969153680"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=eee4c7065771"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->
@@ -346,6 +398,23 @@
         <span class="brand-symbol"><i data-lucide="house"></i></span>
         <span>陪伴小屋</span>
       </a>
+      <script>
+        (function(){
+          var cached=window.__companionBrandIconCache;
+          if(!cached||cached.state!=="custom"||!cached.src)return;
+          var sym=document.querySelector("#railBrand .brand-symbol");
+          if(!sym)return;
+          sym.classList.add("has-custom-icon");
+          sym.dataset.brandRenderedSrc=cached.src;
+          sym.textContent="";
+          var img=document.createElement("img");
+          img.className="brand-symbol-img";
+          img.dataset.brandImgState="ready";
+          img.src=cached.src;
+          img.alt="陪伴小屋图标";
+          sym.appendChild(img);
+        })();
+      </script>
       <div id="shellNav" class="shell-nav"></div>
       <div class="rail-foot">
         <button class="shell-nav-link" id="searchButton" aria-label="搜索功能与内容" title="搜索 · Ctrl / ⌘ K"><i data-lucide="search"></i><span>搜索</span></button>
