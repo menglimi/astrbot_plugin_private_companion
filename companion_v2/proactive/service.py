@@ -62,6 +62,11 @@ from .afterglow import (
     is_unanswered_afterglow,
     should_decoupled_pre_poke,
 )
+from .cache_sharing import (
+    DEFAULT_CACHE_SHARING_HISTORY_TURNS,
+    apply_cache_sharing,
+    extract_multi_turn_history,
+)
 from .budget import DIAGNOSTIC_TASK_PREFIX, ContactBudget, local_day_start
 from .cadence import (
     DEFAULT_CADENCE_ENGINE,
@@ -408,6 +413,7 @@ class ProactiveContacts:
         self.external_memory_reader = None
         self.role_state = self.life_context = self.calendar = None
         self.expression_context = self.expression_review = None
+        self.foreground_prefix_cache = None
         self.laya_decision_resolver = None
         self.decision_provider_resolver = None
         self.cadence_assistant = ProactiveCadenceAssistant()
@@ -465,6 +471,44 @@ class ProactiveContacts:
         if reader is not None and not callable(reader):
             raise ValueError("external memory reader must be callable or None")
         self.external_memory_reader = reader
+
+    @staticmethod
+    def _cache_sharing_eligible(preferences, *, purpose: str, administrator_test: bool, is_official_alert: bool) -> bool:
+        return (
+            bool(preferences.values.get("cache_sharing_proactive", False))
+            and not administrator_test
+            and not is_official_alert
+            and purpose != "news"
+        )
+
+    async def record_foreground_prefix(self, context, *, role_instruction, submit=None) -> None:
+        """Cache only the bound private persona text after the window opts in."""
+        cache = self.foreground_prefix_cache
+        if (cache is None or context is None or context.scope.kind is not ScopeKind.PRIVATE
+                or not isinstance(role_instruction, str) or not role_instruction.strip()):
+            return
+        at = self.tasks.now()
+        preferences = await asyncio.to_thread(self.preferences.read, context, observed_at=at)
+        if not preferences.is_success or not preferences.unwrap().values["cache_sharing_proactive"]:
+            return
+
+        previous = cache.get_cached(context, role_instruction=role_instruction)
+        snapshot = cache.record(
+            context, role_instruction, role_instruction=role_instruction, at=at, persist=False,
+        )
+        if snapshot is not None and (previous is None or previous.system_hash != snapshot.system_hash):
+            cache.schedule_persist(snapshot, submit=submit)
+
+    async def _foreground_prefix_for_async(self, context, *, role_instruction: str | None) -> str | None:
+        cache = self.foreground_prefix_cache
+        if cache is None or context is None:
+            return None
+        if not isinstance(role_instruction, str) or not role_instruction.strip():
+            return None
+        snapshot = await asyncio.to_thread(cache.get, context, role_instruction=role_instruction)
+        if snapshot is None or not snapshot.system_prompt:
+            return None
+        return snapshot.system_prompt
 
     def _internal_memory_materials(self, context, records, *, session_key, deadline_at):
         """Recall this relationship's V2 memory for one contact or judge pass, or nothing.
@@ -1903,6 +1947,32 @@ class ProactiveContacts:
         request = plan_request_for(base, job, records, preferences=preferences,
                                    prompt_overrides=prompt_overrides,
                                    history_count=history_count)
+        plan_source_origin = job.automatic_origin or job.diagnostic_origin
+        plan_official_alert = (
+            plan_source_origin is not None and "official_alert_event" in plan_source_origin
+            or any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
+        )
+        plan_shared_prefix = (
+            await self._foreground_prefix_for_async(job.context, role_instruction=job.role_instruction)
+            if self._cache_sharing_eligible(
+                preferences,
+                purpose=job.intent.purpose,
+                administrator_test=bool(job.administrator_test),
+                is_official_alert=plan_official_alert,
+            )
+            else None
+        )
+        if plan_shared_prefix:
+            plan_turns = extract_multi_turn_history(
+                dialogue,
+                history,
+                max_turns=int(preferences.values.get("cache_sharing_history_turns", DEFAULT_CACHE_SHARING_HISTORY_TURNS)),
+            )
+            request = apply_cache_sharing(
+                request,
+                shared_system_prefix=plan_shared_prefix,
+                multi_turn_history=plan_turns,
+            )
         fits, detail = self._contact_request_fits(run, request)
         if not fits:
             if detail["limit_code"] == "host_model_limit_output":
@@ -1910,10 +1980,18 @@ class ProactiveContacts:
             base = request_for(job, records, preferences, (), last_reply=None, dialogue=(), memory=(),
                                invitation_schedule=invitation_schedule,
                                annual_calendars=self._annual_calendars(job.context))
-            request = plan_request_for(base, job, records, preferences=preferences,
-                                       prompt_overrides=prompt_overrides,
-                                       history_count=history_count)
+            compact_plan = plan_request_for(base, job, records, preferences=preferences,
+                                            prompt_overrides=prompt_overrides,
+                                            history_count=history_count)
+            request = (
+                apply_cache_sharing(compact_plan, shared_system_prefix=plan_shared_prefix)
+                if plan_shared_prefix
+                else compact_plan
+            )
             fits, detail = self._contact_request_fits(run, request)
+            if not fits and plan_shared_prefix:
+                request = compact_plan
+                fits, detail = self._contact_request_fits(run, request)
             if not fits:
                 self._contact_profile_failure(run, detail)
         completion = None
@@ -2254,6 +2332,33 @@ class ProactiveContacts:
                     generated_images_available=generated_images_available,
                     poke_available=poke_available, extra_instruction=stable_extra,
                     variable_extra_instruction=variable_extra, prompt_overrides=prompt_overrides)
+            shared_prefix = (
+                await self._foreground_prefix_for_async(job.context, role_instruction=job.role_instruction)
+                if (job.plan is None or job.plan["decision"] == "send")
+                and self._cache_sharing_eligible(
+                    preferences,
+                    purpose=job.intent.purpose,
+                    administrator_test=bool(job.administrator_test),
+                    is_official_alert=is_official_alert,
+                )
+                else None
+            )
+            if shared_prefix:
+                cache_turns = int(
+                    preferences.values.get(
+                        "cache_sharing_history_turns", DEFAULT_CACHE_SHARING_HISTORY_TURNS,
+                    )
+                )
+                multi_turns = extract_multi_turn_history(
+                    dialogue,
+                    history,
+                    max_turns=cache_turns,
+                )
+                request = apply_cache_sharing(
+                    request,
+                    shared_system_prefix=shared_prefix,
+                    multi_turn_history=multi_turns,
+                )
             fits, detail = self._contact_request_fits(run, request) if (
                 job.plan is None or job.plan["decision"] == "send") else (True, None)
             if not fits:
@@ -2280,12 +2385,20 @@ class ProactiveContacts:
                         generated_images_available=generated_images_available,
                         poke_available=poke_available, extra_instruction=stable_extra,
                         variable_extra_instruction=variable_extra, prompt_overrides=prompt_overrides)
-                fits, detail = self._contact_request_fits(run, compact)
+                compact_candidate = (
+                    apply_cache_sharing(compact, shared_system_prefix=shared_prefix)
+                    if shared_prefix
+                    else compact
+                )
+                fits, detail = self._contact_request_fits(run, compact_candidate)
+                if not fits and shared_prefix:
+                    compact_candidate = compact
+                    fits, detail = self._contact_request_fits(run, compact_candidate)
                 if not fits:
                     self._contact_profile_failure(run, detail)
                 logger.warning("[CompanionV2] 主动联系上下文超过模型档案，已省略可选记忆/历史 task=%s",
                                run.task.task_id)
-                request = compact
+                request = compact_candidate
             if job.plan is not None and job.plan["decision"] == "skip":
                 completion = ModelCompletion(job.plan_call_id, None, job.plan_usage_known)
                 decision_data = {"decision": "skip", "text": "",
@@ -3228,7 +3341,28 @@ class ProactiveContacts:
             prescreen_engine = prescreen_verdict.engine
         else:
             prompt_overrides = self.system_prompts.overrides(context)
-            completion = await self.gateway.generate(run, judge_request(entry, prompt_overrides=prompt_overrides))
+            judge_official_alert = (
+                origin is not None and "official_alert_event" in origin
+                or any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
+            )
+            judge_shared_prefix = (
+                await self._foreground_prefix_for_async(context, role_instruction=batch["role_instruction"])
+                if self._cache_sharing_eligible(
+                    preferences,
+                    purpose=data["purpose"],
+                    administrator_test=bool(data.get("administrator_test")),
+                    is_official_alert=judge_official_alert,
+                )
+                else None
+            )
+            completion = await self.gateway.generate(
+                run,
+                judge_request(
+                    entry,
+                    prompt_overrides=prompt_overrides,
+                    shared_system_prefix=judge_shared_prefix,
+                ),
+            )
             if completion.draft is None:
                 raise ValueError("persona judgement requires a final decision")
             try:

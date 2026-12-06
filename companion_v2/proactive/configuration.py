@@ -303,7 +303,10 @@ def configuration_fields():
                 "proactive_persona_judge_exempt_purposes": "",
                 # Natural persona-voiced reminders and bounded unreplied follow-ups (both default off).
                 "reminder_persona_voice_enabled": False,
-                "reminder_followup_enabled": False}
+                "reminder_followup_enabled": False,
+                # Opt-in cache-sharing multi-turn proactive composition (default off for safe
+                # backward compatibility; reuses only sanitized pure role prefix + full materials).
+                "cache_sharing_proactive": False}
     defaults.update(PROMPT_DEFAULTS)
     for purpose in PURPOSES:
         defaults.update({
@@ -395,6 +398,7 @@ def configuration_fields():
             ("history_max_chars", 8192, 0, 8192),
             ("planning_history_material_limit", 3, 0, 24),
             ("writing_history_material_limit", 5, 0, 24),
+            ("cache_sharing_history_turns", 8, 0, 24),
             ("official_alert_poll_minutes", 5, 1, 1440),
             ("weather_sample_minutes", 60, 10, 1440))) + (ContactField(
         GROUP + ".unanswered_max_interval_multiplier", GROUP, GROUP, ValueKind.WEIGHT, 2.2,

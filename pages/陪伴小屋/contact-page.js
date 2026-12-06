@@ -2185,6 +2185,7 @@ window.CompanionContactPage = (() => {
     const reminderVoiceOn = value("reminder_persona_voice_enabled") === true;
     const reminderFollowupOn = reminderVoiceOn && value("reminder_followup_enabled") === true;
     const judgeOn = value("enable_llm_proactive_persona_judge") === true;
+    const cacheSharingOn = value("cache_sharing_proactive") === true;
     const balanceOn = value("balance_awareness_enabled") === true;
 
     const known = [
@@ -2323,6 +2324,10 @@ window.CompanionContactPage = (() => {
           active:judgeOn, fields:[
             srcNumber("proactive_persona_judge_threshold", "自评阈值", "", 0, 100, ""),
             srcNumber("proactive_persona_judge_cache_minutes", "自评缓存", "分钟", 0, 720, ""),
+          ]},
+        {master:srcToggle("cache_sharing_proactive", "主动消息复用前台纯净角色前缀（默认关闭）", "开启后，主动起草与人格复核共享去除工具/通道禁令与动态时间戳后的纯净稳定角色前缀，完整保留上下文素材并保持对话交替合法。", {master:true}),
+          active:cacheSharingOn, fields:[
+            srcNumber("cache_sharing_history_turns", "复用对话轮数", "条", 0, 24, "缓存共享主动消息携带的最近真实消息条数（0–24），默认 8。"),
           ]},
       ]},
       {id:"balance", icon:ICON.purse, title:"余额与其它", hint:"余额只影响说不说、说不说金额；两个阈值是绝对值与百分比双保险。", wide:true, sections:[
