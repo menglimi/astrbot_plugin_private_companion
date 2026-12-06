@@ -2288,10 +2288,36 @@ window.CompanionContactPage = (() => {
             "在本地防单调规则之上选开场姿态并筛查 AI 模板味。自动模式检测到可用 Laya / JEV 时自动启用，未配置或离线时静默回退本地规则、绝不消耗付费 LLM；轻量 LLM 模式复用「模型与连接 → 任务路由」里的轻量模型。", {span:true}),
           srcSelect("generation_mode", "生成方式", [["single","一次调用"],["two_stage","先规划再写作"]],
             "两阶段先规划，决定发送后再写作；规划模型可在模型路由中单独设置。实际费用见运行统计。", {span:true}),
-          srcNumber("generation_history_limit", "近期对话轮数", "轮", 0, 64, "同一轮中的分段消息会合并计数，并受上下文字数预算约束。"),
-          srcNumber("history_max_chars", "历史字数上限", "字", 0, 8192, ""),
-          srcNumber("planning_history_material_limit", "双阶段规划历史材料", "项", 0, 24, "在近期对话与历史字数预算内保留的材料项数；设为 0 可停用该阶段的历史材料。"),
-          srcNumber("writing_history_material_limit", "双阶段写作历史材料", "项", 0, 24, "在近期对话与历史字数预算内保留的材料项数；设为 0 可停用该阶段的历史材料。"),
+          srcNumber("generation_history_limit", "近期对话轮数", "轮", 0, 64, (() => {
+            const raw = Number(value("generation_history_limit"));
+            const configured = Number.isFinite(raw) ? raw : 8;
+            const effective = Math.max(0, Math.min(configured, 64));
+            return `你的设置 ${configured} 轮 · 安全上限 64 轮 · 实际生效 ${effective} 轮。同一轮分段合并计数，0 表示停用。`;
+          })()),
+          srcNumber("history_max_chars", "历史字数上限", "字", 0, 8192, (() => {
+            const raw = Number(value("history_max_chars"));
+            const configured = Number.isFinite(raw) ? raw : 1800;
+            const effective = Math.max(0, Math.min(configured, 8192));
+            return `你的设置 ${configured} 字 · 安全上限 8192 字 · 实际生效 ${effective} 字。0 表示不带入历史正文。`;
+          })()),
+          srcNumber("planning_history_material_limit", "双阶段规划历史材料", "项", 0, 24, (() => {
+            const raw = Number(value("planning_history_material_limit"));
+            const configured = Number.isFinite(raw) ? raw : 6;
+            const parentZero = Number(value("generation_history_limit")) === 0 || Number(value("history_max_chars")) === 0;
+            const effective = parentZero ? 0 : Math.max(0, Math.min(configured, 24));
+            return parentZero
+              ? `你的设置 ${configured} 项 · 安全上限 24 项 · 实际生效 0 项（上方近期对话或字数总预算为 0）。`
+              : `你的设置 ${configured} 项 · 安全上限 24 项 · 实际生效 ${effective} 项。设为 0 可停用该阶段历史材料。`;
+          })()),
+          srcNumber("writing_history_material_limit", "双阶段写作历史材料", "项", 0, 24, (() => {
+            const raw = Number(value("writing_history_material_limit"));
+            const configured = Number.isFinite(raw) ? raw : 8;
+            const parentZero = Number(value("generation_history_limit")) === 0 || Number(value("history_max_chars")) === 0;
+            const effective = parentZero ? 0 : Math.max(0, Math.min(configured, 24));
+            return parentZero
+              ? `你的设置 ${configured} 项 · 安全上限 24 项 · 实际生效 0 项（上方近期对话或字数总预算为 0）。`
+              : `你的设置 ${configured} 项 · 安全上限 24 项 · 实际生效 ${effective} 项。设为 0 可停用该阶段历史材料。`;
+          })()),
         ]},
         {master:srcToggle("enable_llm_proactive_persona_judge", "开口前先自评", "多一次模型调用，按阈值决定这条要不要发。", {master:true}),
           active:judgeOn, fields:[

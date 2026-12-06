@@ -62,6 +62,12 @@ function harness(responses) {
         const value = responses.systemPrompts;
         return typeof value === 'function' ? value(requests) : value;
       }
+      if (route.endsWith('/config/live-injection')) {
+        const value = responses.liveInjection;
+        return typeof value === 'function' ? value(requests) : value || {
+          storage_mode: 'memory_only', sqlite_writes: 0, max_turns: 3, turns: [],
+        };
+      }
       if (route === '/model') {
         const value = Array.isArray(responses.model)
           ? responses.model[Math.min(modelReads++, responses.model.length - 1)]
@@ -3297,4 +3303,153 @@ test('top KPI summary cards share top-aligned 3-section flex layout, top-right u
   await flush();
   assert.match(hOk.root.innerHTML, /<span class="maint-usage-status-pill" data-state="ok">53 次确认<\/span>/);
   hOk.page.unmount();
+});
+
+test('system prompt preview supports live last-3-turns inspector and 12-module budget overview with jump links', async () => {
+  const fields = {
+    voice_rules: {kind: 'text', default: '语音默认规则', prompt: {key: 'voice_rules', label: '语音回复规则', group: '回复与表达', description: '语音规则', risk: '影响语音', can_disable: false}},
+  };
+  const jumped = [];
+  const section = {
+    settings: {voice_rules: '语音默认规则'},
+    fields,
+    edit_token: 'live-preview-token',
+    prompt_preview: [{
+      key: 'reply',
+      label: '私聊核心回复',
+      blocks: [{key: 'voice_rules', label: '语音回复规则', injection_slot: 'system', injection_slot_label: 'System 规则', trigger_condition: '始终生效', feature_active: true, source_field: 'system.prompts.voice_rules'}],
+    }],
+    context_budgets: {
+      module_count: 12,
+      entry_count: 35,
+      clamped_count: 1,
+      modules: [{
+        module_id: 'relationship_context',
+        label: '相处背景与关系理解',
+        description: '私聊注入的已采纳主观关系理解',
+        scope_label: '私聊',
+        clamped_count: 1,
+        entries: [{
+          field_id: 'conversation.perception.relationship_context_limit',
+          key: 'relationship_context_limit',
+          label: '关系理解条数',
+          unit: '条',
+          configured: 20,
+          hard_cap: 8,
+          effective: 8,
+          clamped: true,
+          clamp_reason: 'hard_cap',
+          clamp_reason_label: '超出安全上限，已收敛',
+          zero_semantics: 'disabled',
+          jump_target: {kind: 'setting', group: 'conversation.perception', section: 'budget', field: 'relationship_context_limit'},
+        }],
+      }],
+    },
+  };
+  const livePayload = {
+    storage_mode: 'memory_only',
+    sqlite_writes: 0,
+    kv_cache_impact: 'zero_byte_change',
+    max_turns: 3,
+    turns: [
+      {
+        turn_id: 't-3',
+        recorded_at: '2026-12-05T14:35:00+00:00',
+        channel: 'private',
+        scope_kind: 'private',
+        system_prompt_sha256: 'a'.repeat(64),
+        system_prompt_fingerprint: 'aaaaaaaaaaaa',
+        total_chars: 1000,
+        total_estimated_tokens: 480,
+        block_count: 2,
+        truncated_count: 1,
+        zone_summary: {
+          system_static: {label: '静态前缀（可缓存）', chars: 700, estimated_tokens: 340, block_count: 1, share_pct: 70.0},
+          user_dynamic: {label: '本轮动态注入', chars: 300, estimated_tokens: 140, block_count: 1, share_pct: 30.0},
+        },
+        blocks: [
+          {
+            block_id: 'host_persona_prefix',
+            label: '核心人格与宿主系统前缀',
+            zone: 'system_static',
+            zone_label: '静态前缀',
+            chars: 700,
+            estimated_tokens: 340,
+            share_pct: 70.0,
+            item_count: null,
+            truncated: false,
+            truncation_reason: '',
+            jump_target: null,
+            snippet: '你是陪伴助手小星。',
+          },
+          {
+            block_id: 'memory',
+            label: '当前私聊长期记忆',
+            zone: 'user_dynamic',
+            zone_label: '动态注入',
+            chars: 300,
+            estimated_tokens: 140,
+            share_pct: 30.0,
+            item_count: 4,
+            truncated: true,
+            truncation_reason: '触发预算字符截断',
+            jump_target: {kind: 'setting', group: 'memory', section: 'budget', field: 'context_items'},
+            snippet: '记住用户喜欢喝热拿铁。',
+          },
+        ],
+      },
+      {
+        turn_id: 't-2',
+        recorded_at: '2026-12-05T14:30:00+00:00',
+        channel: 'private',
+        scope_kind: 'private',
+        system_prompt_sha256: 'a'.repeat(64),
+        system_prompt_fingerprint: 'aaaaaaaaaaaa',
+        total_chars: 850,
+        total_estimated_tokens: 410,
+        block_count: 1,
+        truncated_count: 0,
+        zone_summary: {
+          system_static: {label: '静态前缀（可缓存）', chars: 850, estimated_tokens: 410, block_count: 1, share_pct: 100.0},
+          user_dynamic: {label: '本轮动态注入', chars: 0, estimated_tokens: 0, block_count: 0, share_pct: 0.0},
+        },
+        blocks: [],
+      },
+    ],
+  };
+  const h = harness({
+    maintenance: {generated_at: localStamp(), summary: {}, totals: {}, daily: [], history: [], recent: [], budget: {}},
+    systemPrompts: {sections: {'system.prompts': section}},
+    liveInjection: livePayload,
+  });
+  h.window.CompanionSettingJump = entry => jumped.push(entry);
+  h.page.mount(h.root, {activeView: 'system-prompts'});
+  await flush();
+
+  h.root.click('[data-system-preview-tab]', {systemPreviewTab: 'live'});
+  await flush();
+  assert.ok(h.requests.some(([method, route]) => method === 'GET' && route.includes('/config/live-injection')));
+  assert.match(h.root.innerHTML, /仅驻留内存 · 0 数据库写盘 · 0 修改系统前缀/);
+  assert.match(h.root.innerHTML, /前缀缓存一致 · SHA-256 <code>aaaaaaaaaaaa<\/code>/);
+  assert.match(h.root.innerHTML, /当前私聊长期记忆/);
+  assert.match(h.root.innerHTML, /触发预算字符截断/);
+  assert.doesNotMatch(h.root.innerHTML, /记住用户喜欢喝热拿铁/);
+
+  h.root.click('[data-preview-setting-jump]', {jumpGroup: 'memory', jumpSection: 'budget', jumpField: 'context_items'});
+  await flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(jumped)), [{group: 'memory', section: 'budget', field: 'context_items'}]);
+
+  h.root.click('[data-live-injection-turn]', {liveInjectionTurn: '1'});
+  await flush();
+  assert.match(h.root.innerHTML, /前第 2 轮/);
+
+  h.root.click('[data-system-preview-tab]', {systemPreviewTab: 'budgets'});
+  await flush();
+  assert.match(h.root.innerHTML, /12 项背景模块预算总览/);
+  assert.match(h.root.innerHTML, /相处背景与关系理解/);
+  assert.match(h.root.innerHTML, /你的设置 <b>20<\/b> 条/);
+  assert.match(h.root.innerHTML, /安全上限 <b>8<\/b> 条/);
+  assert.match(h.root.innerHTML, /实际生效 <b>8<\/b> 条/);
+  assert.match(h.root.innerHTML, /超出安全上限，已收敛/);
+  h.page.unmount();
 });

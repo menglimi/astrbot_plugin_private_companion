@@ -50,7 +50,7 @@ from companion_v2.storage.runtime import StorageOpenError
 
 from .knowledge_sources import AstrBotKnowledgeSources
 
-from .management_identity import dashboard_operator
+from .management_identity import current_request_username, dashboard_operator
 
 
 PREFIX = "/astrbot_plugin_private_companion/config"
@@ -149,6 +149,9 @@ class ConfigurationWebAPI:
                 (PREFIX + "/layers/purge-ghosts", self.layers_purge_ghosts, ["POST"],
                  "Atomically purge empty ghost configuration layers"),
             ])
+        if "system.prompts" in self.sections and self.setup_context is None:
+            routes.append((PREFIX + "/live-injection", self.live_injection, ["GET"],
+                           "Read recent in-memory live prompt injection snapshots for the selected window"))
         if "group_participation" in self.sections:
             routes.extend([(PREFIX + "/behavior", self.behavior_status, ["GET"], "Read role-owned group habits"),
                            (PREFIX + "/behavior/command", self.behavior_command, ["POST"], "Review one learned group habit")])
@@ -308,13 +311,89 @@ class ConfigurationWebAPI:
     async def behavior_command(self):
         return await self._run_behavior(command=True)
 
-    async def _management_context(self, controller, session, target_id, role_id):
+    async def live_injection(self):
+        """Read recent in-memory live prompt injection snapshots (zero SQLite writes)."""
+        from companion_v2.conversation.live_injection_inspector import (
+            MAX_TURNS_PER_WINDOW,
+            get_live_injection_inspector,
+            window_key_for,
+        )
+        from .web_api import outcome_response
+        try:
+            username = current_request_username(request)
+            if (type(username) is not str or not username.strip()
+                    or username != username.strip() or len(username) > 128
+                    or username.startswith("api_key:")):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            query = request.query
+            if (set(query.keys()) - {"target_id", "role_id", "limit"}
+                    or any(len(query.getlist(key)) != 1 for key in query.keys())):
+                raise TaskError("configuration_request_invalid", "unexpected live-injection query")
+            raw_limit = query.get("limit", "")
+            if raw_limit:
+                if raw_limit not in ("1", "2", "3"):
+                    raise TaskError("configuration_request_invalid", "limit must be between 1 and 3")
+                limit = int(raw_limit)
+            else:
+                limit = MAX_TURNS_PER_WINDOW
+            controller = self.controller
+            if getattr(controller, "target_id", None):
+                controller = controller.controller
+            if controller._terminated:
+                raise TaskError("staging_host_terminated", "plugin is stopped")
+            runtime = controller.runtime
+            if runtime is None:
+                raise TaskError("staging_not_initialized", "load the V2 profile first")
+            observed_at = controller.now()
+            operator = await asyncio.to_thread(
+                dashboard_operator, runtime, username, at=observed_at, allow_binding=False,
+            )
+            session = controller.session or controller.last_session
+            if session is None:
+                raise TaskError("staging_not_initialized", "load the V2 profile first")
+            application = session.application
+            context = await self._management_context(
+                controller, session, query.get("target_id", ""), query.get("role_id", ""),
+                exact_window=True,
+            )
+            if context.scope.kind not in (ScopeKind.PRIVATE, ScopeKind.GROUP):
+                raise TaskError("configuration_target_unavailable", "select a chat window")
+
+            def read_live():
+                SystemPromptManagement(application, context)._authorize(operator, "configuration.read")
+                inspector = get_live_injection_inspector(application)
+                win_key = window_key_for(context)
+                turns = inspector.recent_turns(win_key, limit=limit) if inspector is not None else ()
+                scope = getattr(context, "scope", None)
+                scope_kind = getattr(getattr(scope, "kind", None), "value", "private")
+                return {
+                    "storage_mode": "memory_only",
+                    "sqlite_writes": 0,
+                    "kv_cache_impact": "zero_byte_change",
+                    "max_turns": MAX_TURNS_PER_WINDOW,
+                    "window_fingerprint": win_key[:12] if win_key else "",
+                    "scope_kind": scope_kind,
+                    "turns": list(turns),
+                }
+
+            payload = await asyncio.to_thread(read_live)
+            return outcome_response(Outcome.success(payload))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed(
+                "configuration_storage_unavailable", "the configuration store is not available"))
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            return outcome_response(Outcome.failed(
+                "configuration_request_invalid", "invalid live-injection request"))
+
+    async def _management_context(self, controller, session, target_id, role_id, *, exact_window=False):
         """Resolve the page's selected target instead of always the private profile."""
-        active = session.profile.target
         # TargetControllerView already resolves and validates the role route.
         # TaskContext has no target_id; compare the page selection with the
         # scoped controller instead of reinterpreting it as a different window.
-        route_target = getattr(controller, "target_id", None)
+        route = self.controller
+        route_target = getattr(route, "target_id", None)
         if route_target:
             settings = getattr(controller, "settings", None)
             canonical_role = (
@@ -323,17 +402,21 @@ class ConfigurationWebAPI:
                 else role_id
             )
             if ((target_id and target_id != route_target)
-                    or (canonical_role and canonical_role != controller.role_id)):
+                    or (canonical_role and canonical_role != route.role_id)):
                 raise TaskError("configuration_target_changed",
                                 "the selected target or role differs from the configuration route")
-            return active
-        if not target_id or target_id == getattr(active, "target_id", None):
-            return active
-        # Installation-only editors run under a synthetic SYSTEM scope. They have
-        # no per-window target to switch to; a page selection must not turn their
-        # save into a group/private window write.
-        if getattr(getattr(active, "scope", None), "kind", None) is ScopeKind.SYSTEM:
-            return active
+            if not exact_window:
+                return session.profile.target
+            target_id, role_id = route_target, route.role_id
+        else:
+            active = session.profile.target
+            if not target_id or target_id == getattr(active, "target_id", None):
+                if exact_window and role_id and active.role_binding.role.subject_id != role_id:
+                    raise TaskError("configuration_target_changed", "the selected role changed")
+                return active
+            # Installation editors have no per-window target to switch to.
+            if getattr(getattr(active, "scope", None), "kind", None) is ScopeKind.SYSTEM:
+                return active
         from .group_settings import GroupTarget
         try:
             target = controller.settings.target(target_id)
@@ -343,6 +426,8 @@ class ConfigurationWebAPI:
         if target is None:
             raise TaskError("configuration_target_unavailable", "the selected target is unavailable")
         if not isinstance(target, GroupTarget):
+            if exact_window and route_target:
+                return await asyncio.to_thread(controller.authority.context, target_id, role_id)
             raise TaskError("configuration_target_inactive",
                             "only the active private conversation can edit its settings")
         bridge = session.bridge.groups

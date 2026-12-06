@@ -146,6 +146,9 @@ def _present_pre_split_parts(body, matched_parts, presentation, *, tool_names=()
         text, leaked = presentation.framework_guard(cleaned_body)
         if leaked:
             return (text,)
+        text, host_failed = presentation.model_failure_guard(cleaned_body)
+        if host_failed:
+            return (text,)
     output = []
     for segment in matched_parts:
         output.extend(present_text_parts(

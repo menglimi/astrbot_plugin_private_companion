@@ -30,7 +30,7 @@ from .private_debounce import infer_preset as infer_private_debounce_preset
 from .private_reply_decision import DEFAULTS as PRIVATE_REPLY_DECISION_DEFAULTS
 from .private_reply_decision import LIMITS as PRIVATE_REPLY_DECISION_LIMITS
 from .private_reply_decision import Settings as PrivateReplyDecisionSettings
-from .text_processing import TEXT_DEFAULTS, text_policy
+from .text_processing import FALLBACK_COPY_FIELDS, TEXT_DEFAULTS, text_policy
 from .voice_reply import VoiceReplyPolicy
 from .media.understanding import (
     DEFAULTS as UNDERSTANDING_DEFAULTS,
@@ -426,6 +426,7 @@ def validate(values):
     outbound = set(OUTBOUND_DEFAULTS)
     forward = set(FORWARD_DEFAULTS)
     presentation = set(TEXT_DEFAULTS)
+    presentation_core = presentation - FALLBACK_COPY_FIELDS
     captions = set(CONTEXT_IMAGE_DEFAULTS)
     image_narration = set(IMAGE_NARRATION_DEFAULTS)
     understanding = set(UNDERSTANDING_DEFAULTS)
@@ -445,7 +446,7 @@ def validate(values):
             - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - passive_cadence
             or (optional & voice and not (voice - {"voice_conversion_scope"}) <= optional)
             or any(optional & block and not block <= optional for block in
-                   (air, continuation, private_closing, private_debounce_timing, presentation))
+                   (air, continuation, private_closing, private_debounce_timing, presentation_core))
             or optional & spacing not in (set(), spacing)
             or optional & forward not in (set(), forward)
             or wakeup_fields not in (set(), GROUP_WAKEUP_LEGACY_FIELDS, GROUP_WAKEUP_PREVIOUS_FIELDS,
