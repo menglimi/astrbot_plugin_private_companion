@@ -110,7 +110,97 @@ NEAR_DEDUP_SEQUENCE_RATIO = 0.78
 NEAR_DEDUP_BIGRAM_JACCARD = 0.72
 NEAR_DEDUP_COMBINED_JACCARD = 0.65
 NEAR_DEDUP_COMBINED_SEQUENCE = 0.62
+FLIGHT_SHIELD_METADATA_PREFIX = "reality.travel.flight_shield:"
+FLIGHT_SHIELD_MAX_HOURS = 18
 logger = logging.getLogger(__name__)
+
+
+def is_urgent_proactive_origin(origin):
+    """Return True for safety/reminder origins exempt from in-flight quiet-shield."""
+    if not isinstance(origin, dict):
+        return False
+    if "official_alert_event" in origin or "official_alert_pending" in origin:
+        return True
+    if "reminder_voice_event" in origin:
+        return True
+    calendar_marker = origin.get("calendar_event")
+    if isinstance(calendar_marker, dict) and calendar_marker.get("purpose", "reminder") == "reminder":
+        return True
+    travel_marker = origin.get("reality_travel_event")
+    if isinstance(travel_marker, dict) and travel_marker.get("event_type") == "landed_flight":
+        return True
+    return False
+
+
+def flight_quiet_shield_state(runtime, context, at):
+    """Return active flight quiet-shield document if user is in flight and within cap, else None."""
+    if runtime is None or context is None:
+        return None
+    key = FLIGHT_SHIELD_METADATA_PREFIX + str(context.key)
+    try:
+        row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
+    except Exception:
+        return None
+    if row is None or not row["value"]:
+        return None
+    try:
+        doc = json.loads(row["value"])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("active") is not True:
+        return None
+    now_utc = normalize_utc(at, field="flight shield clock")
+    until_raw = doc.get("until")
+    since_raw = doc.get("since")
+    until_dt = None
+    if isinstance(until_raw, str) and until_raw:
+        try:
+            until_dt = normalize_utc(datetime.fromisoformat(until_raw), field="flight shield until")
+        except (TypeError, ValueError):
+            until_dt = None
+    if until_dt is None and isinstance(since_raw, str) and since_raw:
+        try:
+            since_dt = normalize_utc(datetime.fromisoformat(since_raw), field="flight shield since")
+            until_dt = since_dt + timedelta(hours=FLIGHT_SHIELD_MAX_HOURS)
+        except (TypeError, ValueError):
+            until_dt = None
+    if until_dt is not None and now_utc >= until_dt:
+        return None
+    return doc
+
+
+def set_flight_quiet_shield(runtime, context, *, active: bool, at, event_id: str = "", until=None, flight_no: str = ""):
+    """Persist or lift the automatic flight quiet-shield in ``runtime_metadata``."""
+    now_utc = normalize_utc(at, field="flight shield update clock")
+    key = FLIGHT_SHIELD_METADATA_PREFIX + str(context.key)
+    if active:
+        cap_until = normalize_utc(until, field="flight shield until") if until is not None else (
+            now_utc + timedelta(hours=FLIGHT_SHIELD_MAX_HOURS)
+        )
+        max_until = now_utc + timedelta(hours=FLIGHT_SHIELD_MAX_HOURS)
+        if cap_until > max_until:
+            cap_until = max_until
+        doc = {
+            "active": True,
+            "since": stamp(now_utc),
+            "until": stamp(cap_until),
+            "event_id": str(event_id or "")[:80],
+        }
+        if flight_no:
+            doc["flight_no"] = str(flight_no)[:24]
+    else:
+        doc = {
+            "active": False,
+            "lifted_at": stamp(now_utc),
+            "lifted_by_event_id": str(event_id or "")[:80],
+        }
+    with runtime.transaction() as connection:
+        connection.execute(
+            "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, encode(doc)),
+        )
+    return doc
 
 
 def _normalize_dedup_text(text):
@@ -1169,6 +1259,12 @@ class ProactiveContacts:
                                     kill_reason = preferences.kill_switch_reason()
                                     if kill_reason:
                                         raise TaskError(kill_reason, "proactive contact is disabled")
+                                    if (not is_urgent_proactive_origin(automatic_origin)
+                                            and flight_quiet_shield_state(self.runtime, context, at) is not None):
+                                        raise TaskError(
+                                            "proactive_flight_quiet_shield",
+                                            "non-urgent automatic proactive contact is suppressed while user is in flight",
+                                        )
                                 self.budget.contacts(context, preferences, at)
                             if automatic_origin is not None and automatic_origin.get("role_hash") != digest(role_instruction):
                                 raise TaskError("contact_persona_changed", "automatic contact must keep its original role instruction")
@@ -1647,6 +1743,10 @@ class ProactiveContacts:
         if job.administrator_test:
             return None
         reminder_marker = reminder_voice_marker(job.automatic_origin)
+        if (job.automatic_origin is not None
+                and not is_urgent_proactive_origin(job.automatic_origin)
+                and flight_quiet_shield_state(self.runtime, job.context, at) is not None):
+            return {"gate": "flight_quiet_shield", "skip_reason": "proactive_flight_quiet_shield"}
         from companion_v2.conversation.native_turns import foreground_busy
         if ((reminder_marker is None or reminder_marker["kind"] != "reminder_due")
                 and foreground_busy(self.runtime, job.context, at=at)):
@@ -2998,6 +3098,15 @@ class ProactiveContacts:
             entry["expression_rules"] = expression_review_rules
             if combined_protected:
                 entry["protected_statements"] = combined_protected
+        if isinstance(origin, dict):
+            travel_marker = origin.get("reality_travel_event")
+            if isinstance(travel_marker, dict):
+                if travel_marker.get("event_type"):
+                    entry["travel_event_type"] = str(travel_marker["event_type"])
+                if "is_moving" in travel_marker:
+                    entry["is_moving"] = bool(travel_marker["is_moving"])
+                if travel_marker.get("mode"):
+                    entry["travel_mode"] = str(travel_marker["mode"])
         threshold = preferences.values["proactive_persona_judge_threshold"]
         prescreen_verdict = None
         laya_resolver = getattr(self, "laya_decision_resolver", None)
@@ -3160,6 +3269,13 @@ class ProactiveContacts:
                             allowed = False
                             send = False
                             post_review_skip_reason = "proactive_disabled"
+                            generated = None
+                        elif (origin is not None
+                              and not is_urgent_proactive_origin(origin)
+                              and flight_quiet_shield_state(self.runtime, context, now_at) is not None):
+                            allowed = False
+                            send = False
+                            post_review_skip_reason = "proactive_flight_quiet_shield"
                             generated = None
                     reaction = None
                     if allowed and offered is not None and pending_reaction_intent:

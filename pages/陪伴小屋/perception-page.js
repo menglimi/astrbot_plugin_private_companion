@@ -34,6 +34,9 @@ window.CompanionPerceptionPage = (() => {
       ["public_base_url","外部访问地址","string"],["allowed_user_id","允许的用户 ID","string"],
       ["session_ttl_hours","配对会话有效期 / 小时","int",1,720],["location_ttl_seconds","位置有效期 / 秒","int",60,86400],
       ["amap_reverse_geocode_enabled","启用高德逆地理编码","bool"],["amap_api_key","高德 API Key","secret"],
+      ["location_address_precision","位置地址精度","select",["district","street","precise"],{district:"城市/城区级（默认隐私）",street:"街道/商圈级",precise:"精确地址与 POI 级"}],
+      ["allow_prompt_coordinates","私聊允许注入脱敏坐标","bool"],
+      ["proactive_travel_mode","出行主动关怀模式","select",["minimal_quiet","warm_check_in"],{minimal_quiet:"安静低打扰（默认）",warm_check_in:"温暖同行关心"}],
       ["amap_cache_ttl_seconds","地理编码缓存 / 秒","int",60,604800],["amap_request_timeout_seconds","地理编码超时 / 秒","int",1,20],
       ["telemetry_enabled","接收设备状态","bool"],["telemetry_ttl_seconds","设备状态有效期 / 秒","int",60,604800],
       ["activity_enabled","接收活动状态","bool"],["activity_ttl_seconds","活动状态有效期 / 秒","int",60,86400],
@@ -55,7 +58,7 @@ window.CompanionPerceptionPage = (() => {
       return `<div class="perception-setting perception-setting-toggle"><span><strong>${label}</strong>${hint ? `<small>${hint}</small>` : ""}</span><label class="model-switch"><input ${common} type="checkbox" ${value === true ? "checked" : ""}><i></i></label></div>`;
     }
     if (Array.isArray(meta.enum) && meta.enum.length) {
-      control = `<select ${common}>${meta.enum.map(option => `<option value="${escape(option)}" ${String(option) === String(value ?? "") ? "selected" : ""}>${escape(option)}</option>`).join("")}</select>`;
+      control = `<select ${common}>${meta.enum.map(option => `<option value="${escape(option)}" ${String(option) === String(value ?? "") ? "selected" : ""}>${escape(meta.labels?.[option] || option)}</option>`).join("")}</select>`;
     } else if (type === "text") {
       control = `<textarea ${common} rows="3">${escape(value)}</textarea>`;
     } else {
@@ -74,7 +77,12 @@ window.CompanionPerceptionPage = (() => {
   function realityForms(settings) {
     return Object.entries(realitySections).map(([section, spec]) => {
       const values = settings[section] || {};
-      const fields = spec.fields.map(([key, label, type, min, max]) => [key, {description:label, type, min, max,
+      const fields = spec.fields.map(([key, label, type, minOrEnum, maxOrLabels]) => [key, {
+        description:label, type,
+        min: Array.isArray(minOrEnum) ? undefined : minOrEnum,
+        max: Array.isArray(minOrEnum) ? undefined : maxOrLabels,
+        enum: Array.isArray(minOrEnum) ? minOrEnum : undefined,
+        labels: Array.isArray(minOrEnum) ? maxOrLabels : undefined,
         sensitive:type === "secret", configured:settings.secrets?.[key + "_configured"] === true}]);
       return form("reality", section, section, spec.title, "", fields, values);
     }).join("");

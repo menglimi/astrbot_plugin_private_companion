@@ -380,23 +380,55 @@ class MobileSnapshotOwner:
             if isinstance(screen, dict) and screen.get("session_ref") not in active_refs:
                 self.gateway._mobile_screen_clients.pop(user_id, None)
 
-    def session_authorized(self, session: dict) -> bool:
-        """Recheck formal sessions without changing legacy unattested sessions."""
+    def session_authorization_state(self, session: dict) -> str:
+        """Classify session attestation as ``authorized``, ``pending`` (early boot), or ``rejected``."""
+        if "session_authorized" in self.__dict__:
+            return "authorized" if self.session_authorized(session) else "rejected"
         subject = session.get("snapshot_subject_ref")
         if not subject:
-            return False
+            return "rejected"
         user_id = session.get("user_id")
-        if user_id != self.gateway._mobile_allowed_user_id():
-            return False
+        if not user_id:
+            return "rejected"
+        cfg_str = getattr(self.gateway, "_cfg_str", None)
+        explicit_allowed = cfg_str("mobile.allowed_user_id", "") if callable(cfg_str) else ""
+        if explicit_allowed and user_id != explicit_allowed:
+            return "rejected"
         api = getattr(self.gateway, "v2_host_api", lambda: None)()
+        if api is None:
+            return "pending"
+        allowed = self.gateway._mobile_allowed_user_id()
+        if allowed and user_id != allowed:
+            return "rejected"
+        checker = getattr(api, "reality_mobile_context", None)
+        if not callable(checker):
+            return "pending"
         try:
-            context = api.reality_mobile_context(user_id) if api is not None else {}
+            context = checker(user_id)
         except Exception:
-            return False
-        return bool(isinstance(context, dict)
-                    and context.get("schema") == "companion.reality-mobile-context.v1"
-                    and context.get("subject_ref") == subject
-                    and context.get("context_key") == session.get("snapshot_context_key"))
+            return "pending"
+        if context is None or (isinstance(context, dict) and not context):
+            candidates: list[Any] = []
+            for getter_name in ("mobile_core_pairing_candidates", "mobile_pairing_candidates"):
+                getter = getattr(api, getter_name, None)
+                if callable(getter):
+                    try:
+                        vals = getter()
+                        if isinstance(vals, (list, tuple, set)):
+                            candidates.extend(vals)
+                    except Exception:
+                        return "pending"
+            return "pending" if not candidates else "rejected"
+        if (isinstance(context, dict)
+                and context.get("schema") == "companion.reality-mobile-context.v1"
+                and context.get("subject_ref") == subject
+                and context.get("context_key") == session.get("snapshot_context_key")):
+            return "authorized"
+        return "rejected"
+
+    def session_authorized(self, session: dict) -> bool:
+        """Recheck formal sessions without changing legacy unattested sessions."""
+        return self.session_authorization_state(session) == "authorized"
 
     def stamp(self, user_id: str, kind: str, item: dict, *, session: dict | None = None,
               previous: dict | None = None) -> None:
@@ -410,7 +442,12 @@ class MobileSnapshotOwner:
             item.pop("_rv1", None)
             return  # Legacy / unattested inputs remain snapshot-only.
         received = float(item["received_at"])
-        ttl = {"location": self.gateway._mobile_location_ttl(), "device": 86400,
+        location_retention = (
+            self.gateway._mobile_location_stale_retention()
+            if callable(getattr(self.gateway, "_mobile_location_stale_retention", None))
+            else self.gateway._mobile_location_ttl()
+        )
+        ttl = {"location": location_retention, "device": 86400,
                "activity": self.gateway._mobile_activity_ttl(), "telemetry": self.gateway._mobile_telemetry_ttl()}[kind]
         origin = next(entry for entry in sessions
                       if entry["snapshot_session_ref"] == session["snapshot_session_ref"])
@@ -469,9 +506,15 @@ class MobileSnapshotOwner:
         return state
 
     def _policy(self):
+        location_retention = (
+            self.gateway._mobile_location_stale_retention()
+            if callable(getattr(self.gateway, "_mobile_location_stale_retention", None))
+            else self.gateway._mobile_location_ttl()
+        )
         return (self.gateway._mobile_enabled() and not self.gateway._mobile_runtime_stopped,
                 self.gateway._mobile_activity_enabled(), self.gateway._mobile_telemetry_enabled(),
-                self.gateway._mobile_location_ttl(), self.gateway._mobile_activity_ttl(), self.gateway._mobile_telemetry_ttl())
+                self.gateway._mobile_location_ttl(), location_retention,
+                self.gateway._mobile_activity_ttl(), self.gateway._mobile_telemetry_ttl())
 
     def envelope(self, invocation: object) -> dict:
         with self.gateway._mobile_state_lock:

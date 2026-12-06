@@ -652,6 +652,11 @@ const probes = [
   { q: "zdjs", expectPage: "主动检视" },
   { q: "系统提示词", expectPage: "系统提示词" },
   { q: "提示词预览", expectPage: "系统提示词" },
+  { q: "精确地址", expectField: "mobile.location_address_precision" },
+  { q: "位置精度", expectField: "mobile.location_address_precision" },
+  { q: "扫码配对", expectField: "mobile_qr_pairing" },
+  { q: "二维码配对", expectField: "mobile_qr_pairing" },
+  { q: "已配对设备", expectField: "mobile_paired_devices" },
 ];
 for (const probe of probes) {
   const hits = rankedSearchResults(probe.q);

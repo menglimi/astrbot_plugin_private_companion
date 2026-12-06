@@ -519,6 +519,74 @@ class ContactSchedule:
                 or not marker["place_fingerprint"]):
             raise TaskError("contact_reality_location_invalid", "mobile location origin marker is invalid")
 
+    @staticmethod
+    def _validate_reality_travel(marker):
+        allowed_types = {"departed", "arrived_airport", "landed_flight", "arrived_home", "arrived_destination"}
+        required_keys = {"event_id", "event_type", "occurred_at", "source_id", "is_moving"}
+        optional_keys = {"mode", "reaction_mode"}
+        if (type(marker) is not dict
+                or not required_keys <= set(marker) <= required_keys | optional_keys
+                or not isinstance(marker.get("event_id"), str)
+                or not marker["event_id"].strip()
+                or marker.get("event_type") not in allowed_types
+                or type(marker.get("occurred_at")) not in (int, float)
+                or isinstance(marker.get("occurred_at"), bool)
+                or not math.isfinite(marker["occurred_at"])
+                or not isinstance(marker.get("source_id"), str)
+                or not marker["source_id"].startswith("reality-travel-")
+                or type(marker.get("is_moving")) is not bool):
+            raise TaskError("contact_reality_travel_invalid", "mobile travel origin marker is invalid")
+
+    def reality_travel_origin(
+        self,
+        context,
+        at,
+        *,
+        event_id,
+        event_type,
+        occurred_at,
+        source_id,
+        is_moving=False,
+        mode="",
+        reaction_mode="",
+    ):
+        """Bind a production mobile travel milestone to the latest completed private conversation."""
+        if context.scope.kind.value != "private":
+            raise TaskError("reality_location_not_authorized", "mobile travel contact requires a private window")
+        latest = self.latest_conversation(context)
+        if latest is None:
+            raise TaskError("contact_conversation_changed",
+                            "mobile travel contact requires a completed private conversation")
+        keys = latest.keys() if hasattr(latest, "keys") else ()
+        batch_id = latest["batch_id"] if "batch_id" in keys else latest.get("turn_id")
+        if not isinstance(batch_id, str) or not batch_id:
+            raise TaskError("contact_conversation_changed",
+                            "the latest private conversation has no stable identity")
+        origin, batch, event = self._origin(context, batch_id, at)
+        preferences = require(self.contacts.preferences.read(context, observed_at=at))
+        kill_reason = preferences.kill_switch_reason() if hasattr(preferences, "kill_switch_reason") else None
+        if kill_reason:
+            raise TaskError(kill_reason, "automatic opportunities are disabled")
+        values = getattr(preferences, "values", None)
+        if isinstance(values, Mapping) and not values.get("automatic_enabled", True):
+            raise TaskError("contact_automatic_disabled", "automatic opportunities are disabled")
+        idle = self._post_reply_idle_seconds(preferences)
+        if at < self._conversation_activity_at(context, event, batch, at=at) + timedelta(seconds=idle):
+            raise TaskError("contact_conversation_active", "original conversation has not reached its configured idle time")
+        marker = {
+            "event_id": str(event_id or "").strip(),
+            "event_type": str(event_type or "").strip().lower(),
+            "occurred_at": occurred_at,
+            "source_id": source_id,
+            "is_moving": bool(is_moving),
+        }
+        if isinstance(mode, str) and mode.strip():
+            marker["mode"] = mode.strip().lower()[:24]
+        if isinstance(reaction_mode, str) and reaction_mode.strip():
+            marker["reaction_mode"] = reaction_mode.strip().lower()[:24]
+        self._validate_reality_travel(marker)
+        return {**origin, "reality_travel_event": marker}, batch, event
+
     def reality_location_origin(self, context, at, *, captured_at, source_id, place_fingerprint):
         """Bind a production mobile location event to the latest completed private conversation."""
         if context.scope.kind.value != "private":
@@ -586,7 +654,7 @@ class ContactSchedule:
                          "meal_event", "weather_event", "weather_change_event", "official_alert_event",
                          "balance_event", "news_event", "screen_event", "greeting_event", "burst_event",
                          "relationship_event", "followup_event", "open_loop_event", "morning_event",
-                         "health_event", "reality_location_event"}
+                         "health_event", "reality_location_event", "reality_travel_event"}
         rhythm_event_markers = event_markers - {"relationship_event"}
         if current.get("reanchored"):
             # The latest completed conversation took over. Keep the original
@@ -670,6 +738,8 @@ class ContactSchedule:
             self._validate_open_loop(context, origin["open_loop_event"], preferences, at)
         if "reality_location_event" in origin:
             self._validate_reality_location(origin["reality_location_event"])
+        if "reality_travel_event" in origin:
+            self._validate_reality_travel(origin["reality_travel_event"])
         return current
 
     def bound_role(self, context, at, *, origin=None):
