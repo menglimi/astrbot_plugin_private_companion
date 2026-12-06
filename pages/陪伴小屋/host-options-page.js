@@ -168,6 +168,10 @@ window.CompanionHostOptionsPage = (() => {
           <small>命中回戳后连续戳回对方的次数。</small></div>
           <input class="host-options-number" type="number" name="back_times" min="1" max="5" step="1"
             inputmode="numeric" data-wb-field="back_times" value="${value.back_times}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>五连戳彩蛋</strong>
+          <small>同时命中文字回复与回戳时有小概率触发。群聊和同一发起人各有触发间隔。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="super_poke_enabled" data-wb-field="super_poke_enabled" aria-label="五连戳彩蛋" ${value.super_poke_enabled ? "checked" : ""}>
+            <span>${value.super_poke_enabled ? "已开启" : "已关闭"}</span></label></div>
         <div class="host-options-row"><div class="host-options-copy"><strong>模型即兴回复</strong>
           <small>开启后由戳一戳专用模型生成短回复，生成失败时使用预设短句。</small></div>
           <label class="host-options-switch"><input type="checkbox" role="switch" name="model_reply_enabled" data-wb-field="model_reply_enabled" ${value.model_reply_enabled ? "checked" : ""}>
@@ -359,6 +363,8 @@ window.CompanionHostOptionsPage = (() => {
           model_reply_probability: fraction(form, "model_reply_probability"), replies,
           context_reply_enabled: !!formElement(form, "context_reply_enabled")?.checked,
           context_delay_seconds: delaySeconds};
+        const superPokeControl = formElement(form, "super_poke_enabled");
+        if (superPokeControl) changes.super_poke_enabled = superPokeControl.checked;
         if (modeControl) {
           const responseMode = String(modeControl.value || "").trim();
           if (!POKE_RESPONSE_MODE_OPTIONS.some(([val]) => val === responseMode))

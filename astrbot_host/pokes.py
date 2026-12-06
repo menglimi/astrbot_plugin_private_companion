@@ -898,11 +898,9 @@ async def receive_poke(controller, event):
             )
             policy = controller.poke_policy
             scope_rate_key = f"{route.platform_id}:{route.login}:{route.kind.value}:{route.peer}"
-            # Respect hard probability rails and ignore decisions (e.g. Laya ignore
-            # or trigger_probability == 0) before rolling the super-poke upgrade.
+            # The easter egg changes the count only after both actions are selected.
             super_poke_eligible = (
-                (decision.should_reply or decision.should_poke_back)
-                and policy.trigger_probability > 0.0
+                decision.should_reply and decision.should_poke_back
                 and policy.should_super_poke(key)
             )
             super_poke_triggered = (

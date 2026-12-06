@@ -1067,6 +1067,7 @@ def prepare_core_reply_event(
                     message = await message
             from .core_reply_media_delivery import is_optional_singing_message, native_reply_messages, native_wire_message
             from .core_reply_voice import commit_pending_voice_claim, release_pending_voice_claim
+            from .core_reply_image_delivery import observe_generated_image_send
             from .core_reply_idempotency import (record_core_reply_delivery,
                                                   should_drop_core_reply_duplicate)
             result = None
@@ -1111,12 +1112,15 @@ def prepare_core_reply_event(
                 state["send_attempts"] += 1
                 notify_delivery("started")
                 from .core_reply_behavior import observe_core_behavior_delivery
+                image_delivery = state.get("_generated_image_delivery")
+                observe_generated_image_send(image_delivery, part, "started")
                 observe_core_behavior_delivery(event, part, "started")
                 try:
                     send_result = await state["_original_send"](wire, *args, **kwargs)
                 except BaseException:
                     state["send_unknown"] += 1
                     notify_delivery("unknown")
+                    observe_generated_image_send(image_delivery, part, "unknown")
                     observe_core_behavior_delivery(event, part, "unknown")
                     raise
                 if send_result is False:
@@ -1126,6 +1130,7 @@ def prepare_core_reply_event(
                         break
                     state["send_failed"] += 1
                     notify_delivery("failed")
+                    observe_generated_image_send(image_delivery, part, "failed")
                     observe_core_behavior_delivery(event, part, "failed")
                     raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
                 result = send_result
@@ -1136,6 +1141,7 @@ def prepare_core_reply_event(
                     commit_pending_voice_claim(event)
                 notify_delivery("returned")
                 observe_core_behavior_delivery(event, part, "returned")
+                observe_generated_image_send(image_delivery, part, "returned")
                 notify_sent(sent_core_text(part))
                 try:
                     from .core_reply_reaction_delivery import observe_core_reaction_returned

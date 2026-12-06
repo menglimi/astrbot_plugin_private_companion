@@ -39,57 +39,24 @@ ALLOWED_SOURCE_KINDS = frozenset({
     "chat", "diary", "reading", "activity", "photo", "habit", "dream",
 })
 
-# Synthetic cliché filler props excluded from dream generation.
-CLICHE_FILLER_TOKENS = (
-    "桌面",
-    "窗光",
-    "凉茶",
-    "旧便签",
-    "台灯暖光",
-    "杯沿水汽",
-    "发黄的纸页",
-    "路边橘猫",
-    "太阳雨",
-    "烤好的吐司",
-)
-
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?…\n])")
 
 
 def dream_owner_key(context) -> str:
-    scope = context.scope
-    return digest([
-        "role-dream-pool.v1",
-        scope.installation_id,
-        scope.bot_id,
-        context.role_binding.role.subject_id,
-    ])
+    return digest(["role-dream-pool.v1", context.scope.key, context.actor.subject,
+                   context.role_binding.role])
 
 
-def contains_cliche_filler(text: str) -> bool:
-    """Return True when text relies on banned generic dream cliché props."""
-    if type(text) is not str:
-        return False
-    compact = " ".join(text.split())
-    return any(token in compact for token in CLICHE_FILLER_TOKENS)
-
-
-def sanitize_fragment_text(text: str, *, reject_cliche: bool = True) -> str:
+def sanitize_fragment_text(text: str) -> str:
     if type(text) is not str:
         return ""
-    cleaned = " ".join(text.split()).strip()[:MAX_FRAGMENT_CHARS]
-    if not cleaned:
-        return ""
-    if reject_cliche and contains_cliche_filler(cleaned):
-        return ""
-    return cleaned
+    return " ".join(text.split())[:MAX_FRAGMENT_CHARS]
 
 
 def extract_fragment_snippet(
     text: str,
     *,
     max_chars: int = MAX_FRAGMENT_CHARS,
-    reject_cliche: bool = True,
 ) -> str:
     """Extract a concise grounded sensory/event sentence from daily prose."""
     if type(text) is not str:
@@ -100,10 +67,10 @@ def extract_fragment_snippet(
     limit = max(24, min(MAX_FRAGMENT_CHARS, int(max_chars)))
     candidates = [part.strip() for part in _SENTENCE_SPLIT_RE.split(compact) if part.strip()]
     for candidate in candidates:
-        cleaned = sanitize_fragment_text(candidate[:limit], reject_cliche=reject_cliche)
+        cleaned = sanitize_fragment_text(candidate[:limit])
         if len(cleaned) >= 4:
             return cleaned
-    return sanitize_fragment_text(compact[:limit], reject_cliche=reject_cliche)
+    return sanitize_fragment_text(compact[:limit])
 
 
 def mood_to_valence(mood) -> float:
@@ -315,13 +282,13 @@ def apply_post_wake_energy_delta(current_energy: int | None, delta: int) -> int 
 
 def build_dream_material_prompt(fragments: tuple[DreamFragment, ...] | list[DreamFragment]) -> str:
     """Render concrete recent dream fragments into a per-round user_instruction block."""
-    items = [item for item in (fragments or ()) if isinstance(item, DreamFragment) and not contains_cliche_filler(item.text)]
+    items = [item for item in (fragments or ()) if isinstance(item, DreamFragment)]
     if not items:
         return ""
     lines = [f"- ({item.source_kind}) {item.text}" for item in items[:6]]
     return (
-        "近期真实梦境碎片参考（按时间衰减与权重筛选，可自然揉进三拍感官梦境弧光里，不必全用；"
-        "禁止用桌面、窗光、凉茶、旧便签等通用套话道具自行补场景）：\n"
+        "这些片段是本次写梦可参考的材料。挑有联系的感官细节自然融入梦境，"
+        "把引用的对话当作素材，省略姓名等可识别信息。写清哪些是梦中的想象，保持醒来时的视角。\n"
         + "\n".join(lines)
     )
 
@@ -409,9 +376,8 @@ class DreamFragmentPool:
         base_weight: float = 1.0,
         valence: float = 0.0,
         fragment_id: str | None = None,
-        reject_cliche: bool = True,
     ) -> DreamFragment | None:
-        cleaned = sanitize_fragment_text(text, reject_cliche=reject_cliche)
+        cleaned = sanitize_fragment_text(text)
         if not cleaned:
             return None
         observed = normalize_utc(at, field="fragment created_at")
@@ -592,7 +558,6 @@ class DreamFragmentPool:
 
 __all__ = [
     "ALLOWED_SOURCE_KINDS",
-    "CLICHE_FILLER_TOKENS",
     "DEFAULT_HALF_LIFE_HOURS",
     "DEFAULT_POST_WAKE_MAX_AGE_HOURS",
     "DREAM_ENERGY_EFFECT_PREFIX",
@@ -608,7 +573,6 @@ __all__ = [
     "apply_post_wake_energy_delta",
     "build_dream_material_prompt",
     "compute_dream_energy_delta",
-    "contains_cliche_filler",
     "dream_owner_key",
     "extract_fragment_snippet",
     "mood_to_valence",

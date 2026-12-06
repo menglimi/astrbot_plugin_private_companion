@@ -466,12 +466,14 @@ class RoleLifeRuntime:
             recall_clarity = "partial"
             try:
                 entry = self.app.role_journal.get(target.key)
-                if entry is not None and entry.draft.recall is not None:
+                matching_scope = entry is not None and entry.draft.context.scope == self.context.scope
+                if matching_scope and entry.draft.recall is not None:
                     recall_clarity = entry.draft.recall.value
-                derivatives = self.app.role_journal.derivatives(target.key, _validated_entry=entry)
+                derivatives = (self.app.role_journal.derivatives(target.key, _validated_entry=entry)
+                               if matching_scope else None)
                 if derivatives is not None:
                     for raw_frag in derivatives.material.dream_fragments:
-                        cleaned = sanitize_fragment_text(raw_frag, reject_cliche=True)
+                        cleaned = sanitize_fragment_text(raw_frag)
                         if cleaned:
                             push_items.append({
                                 "fragment_id": "df-" + digest([owner, target.key.local_date, cleaned.casefold()])[:24],

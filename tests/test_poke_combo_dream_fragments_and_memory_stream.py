@@ -20,7 +20,10 @@ from astrbot.core.message.components import Image, Plain
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_image_delivery import (
     complete_generated_image_delivery,
+    observe_generated_image_cache,
+    observe_generated_image_send,
     offer_generated_images,
+    remember_returned_generated_images,
 )
 from astrbot_host.external_memory import (
     push_daily_outfit_memory,
@@ -43,7 +46,7 @@ from companion_v2.conversation.pokes import (
     SUPER_POKE_REPLIES,
     SuperPokeRateLimiter,
 )
-from companion_v2.execution.models import digest
+from companion_v2.execution.models import TaskContext, digest
 from companion_v2.foundation.refs import (
     AudienceRef,
     RoleOwnerRef,
@@ -52,7 +55,7 @@ from companion_v2.foundation.refs import (
     SubjectKind,
     SubjectRef,
 )
-from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, RoleBinding
+from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, ResolvedIdentity, RoleBinding
 from companion_v2.role_work.journal.models import (
     DreamRecall,
     JournalContext,
@@ -64,7 +67,6 @@ from companion_v2.role_work.journal.models import (
 from companion_v2.role_work.journal.prompts import dream_instruction, request_for
 from companion_v2.role_work.journal.writing import RoleJournalWriter
 from companion_v2.role_work.life.dream_fragments import (
-    CLICHE_FILLER_TOKENS,
     DreamEnergyEffect,
     DreamFragmentPool,
     MAX_DREAM_ENERGY_DELTA,
@@ -73,7 +75,6 @@ from companion_v2.role_work.life.dream_fragments import (
     apply_post_wake_energy_delta,
     build_dream_material_prompt,
     compute_dream_energy_delta,
-    contains_cliche_filler,
     dream_owner_key,
     mood_to_valence,
 )
@@ -98,7 +99,7 @@ def _open_temp_runtime(test_case: unittest.TestCase) -> StorageRuntime:
     return runtime
 
 
-def _fake_context(scope_kind: ScopeKind = ScopeKind.PRIVATE, *, role_id: str = "role-aria"):
+def _fake_context(scope_kind: ScopeKind = ScopeKind.PRIVATE, *, role_id: str = "role-aria", window: str = "1"):
     scope = ScopeRef(
         "inst-16a",
         "aiocqhttp",
@@ -106,8 +107,8 @@ def _fake_context(scope_kind: ScopeKind = ScopeKind.PRIVATE, *, role_id: str = "
         "10001" if scope_kind is ScopeKind.PRIVATE else "90001",
         bot_id="bot-1",
         account_id="bot-1",
-        conversation_id="conv-1",
-        session_id="sess-1",
+        conversation_id=f"conv-{window}",
+        session_id=f"sess-{window}",
     )
     principal = AuthenticatedHostPrincipal(
         "inst-16a",
@@ -119,15 +120,9 @@ def _fake_context(scope_kind: ScopeKind = ScopeKind.PRIVATE, *, role_id: str = "
     )
     subject = SubjectRef("inst-16a", SubjectKind.HUMAN, "human-1")
     role = SubjectRef("inst-16a", SubjectKind.BOT, role_id)
-    actor = NS(principal=principal, subject=subject)
+    actor = ResolvedIdentity(principal, subject, "binding-1", 1, 1)
     binding = RoleBinding(scope=scope, role=role, revision=1)
-    return NS(
-        key=f"ctx:{scope_kind.value}:{role_id}",
-        scope=scope,
-        actor=actor,
-        role_binding=binding,
-        audience=AudienceRef(scope, (subject,)),
-    )
+    return TaskContext(actor, binding, AudienceRef(scope, (subject,)))
 
 
 class _RecordingPushPort:
@@ -173,7 +168,7 @@ class SuperPokeBoundaryTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         default_policy = PokePolicy.parse(None)
         self.assertEqual(default_policy.super_poke_probability, SUPER_POKE_DEFAULT_PROBABILITY)
         self.assertEqual(default_policy.super_poke_times, 5)
-        self.assertTrue(default_policy.super_poke_enabled)
+        self.assertFalse(default_policy.super_poke_enabled)
         self.assertTrue({"super_poke_enabled", "super_poke_probability", "super_poke_times", "super_poke_cooldown_seconds"}.issubset(POKE_FIELDS))
         self.assertGreaterEqual(len(POKE_FLAVOR_HINTS), 6)
         self.assertGreaterEqual(len(SUPER_POKE_REPLIES), 4)
@@ -255,6 +250,16 @@ class SuperPokeBoundaryTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(triggered["state"], "delivered")
         self.assertTrue(triggered.get("super_poke"))
         self.assertEqual(triggered["poke_back_count"], 5)
+
+    async def test_super_poke_keeps_text_only_reply(self):
+        self.configure_poke(back=0.0)
+        await self.start_host()
+        api = self.native.platform.client._api._wsr_api
+
+        result = (await self.controller.receive_notice(poke_notice(self.event(identifier="816")))).unwrap()
+        self.assertFalse(result.get("super_poke", False))
+        self.assertEqual(result.get("poke_back_count", 0), 0)
+        self.assertEqual([action for action, _ in api.calls], ["send_private_msg"])
 
 
 class DailyOutfitAndMemoryStreamTests(unittest.IsolatedAsyncioTestCase):
@@ -339,7 +344,6 @@ class DailyOutfitAndMemoryStreamTests(unittest.IsolatedAsyncioTestCase):
         group_ctx = _fake_context(ScopeKind.GROUP)
         app = NS(memory_push=port)
 
-        # Delivered generated photo through complete_generated_image_delivery
         extras = {
             CORE_REPLY_CONTEXT_EXTRA: {
                 "prepared": {"context": priv_ctx, "native_input": NS(text="发张自拍给我看看", images=())},
@@ -356,18 +360,31 @@ class DailyOutfitAndMemoryStreamTests(unittest.IsolatedAsyncioTestCase):
             prepared=extras[CORE_REPLY_CONTEXT_EXTRA]["prepared"],
             state=extras[CORE_REPLY_CONTEXT_EXTRA],
         )
-        offer_generated_images(session, "generate_photo", "call-1", ("art-photo-01",))
+        offer_generated_images(session, "generate_photo", "call-1", ("art-photo-01", "art-photo-02"))
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        first, second = (Path(tmp.name) / name for name in ("first.png", "second.png"))
+        for path in (first, first, second):
+            observe_generated_image_cache(event, NS(tool_name="generate_photo", tool_call_id="call-1",
+                                                     file_path=str(path)))
+        delivery = session.state["_generated_image_delivery"]
         response = NS(
             role="assistant",
             tools_call_name=(),
             completion_text="刚在江边拍到的落日余晖",
-            result_chain=NS(chain=[Image(file="photo.png"), Plain(text="刚在江边拍到的落日余晖")]),
+            result_chain=NS(chain=[Image(file=second.as_uri()), Plain(text="刚在江边拍到的落日余晖")]),
         )
-        await complete_generated_image_delivery(event, response, runner=NS(streaming=False, was_aborted=lambda: False))
-        # Second call must be idempotent (memory_pushed already True).
-        await complete_generated_image_delivery(event, response, runner=NS(streaming=False, was_aborted=lambda: False))
+        await complete_generated_image_delivery(event, response, runner=None)
+        self.assertEqual(port.records, [])
+        observe_generated_image_send(delivery, NS(chain=[Image(file=first.as_uri())]), "failed")
+        await remember_returned_generated_images(event)
+        self.assertEqual(port.records, [])
+        for _ in range(2):
+            observe_generated_image_send(delivery, response.result_chain, "returned")
+            await remember_returned_generated_images(event)
 
         self.assertEqual(len(port.records), 1)
+        self.assertEqual(dict(port.records[0].metadata)["artifact_id"], "art-photo-02")
         self.assertEqual(port.records[0].kind, PUSH_SHARED_EXPERIENCE)
         self.assertEqual(port.records[0].visibility, "private_pair")
         self.assertIn("江边拍到的落日余晖", port.records[0].content)
@@ -401,6 +418,15 @@ class DailyOutfitAndMemoryStreamTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DreamFragmentPoolEndToEndTests(unittest.IsolatedAsyncioTestCase):
+    def test_dream_pool_keeps_same_role_windows_separate(self):
+        pool = DreamFragmentPool(_open_temp_runtime(self))
+        owner = dream_owner_key(_fake_context())
+        other_owner = dream_owner_key(_fake_context(window="2"))
+        pool.add_fragment(owner, text="把毕业答辩用的图放在桌面上", source_kind="chat", at=NOW)
+
+        self.assertTrue(pool.list_active(owner, at=NOW))
+        self.assertEqual(pool.list_active(other_owner, at=NOW), ())
+
     def test_single_transaction_concurrent_writes_lose_zero_fragments(self):
         runtime = _open_temp_runtime(self)
         pool = DreamFragmentPool(runtime, max_fragments=32)
@@ -491,10 +517,7 @@ class DreamFragmentPoolEndToEndTests(unittest.IsolatedAsyncioTestCase):
             {"mood": {"baseline": 6, "joy": 4, "anger": 1, "sorrow": 3, "fear": 7, "intensity": "moderate", "description": "替他有点揪心"}},
         )
 
-        # Cliché filler must still be rejected.
         pool = DreamFragmentPool(runtime)
-        self.assertTrue(contains_cliche_filler("桌面上的凉茶和旧便签"))
-        self.assertIsNone(pool.add_fragment(owner, text="窗光洒在桌面的凉茶杯上", source_kind="diary", at=now))
 
         active = pool.list_active(owner, at=now + timedelta(hours=1))
         kinds = {item.source_kind for item in active}
@@ -506,8 +529,8 @@ class DreamFragmentPoolEndToEndTests(unittest.IsolatedAsyncioTestCase):
         #    pushes grounded dream snippets to external memory, and NEVER feeds "dream" back into pool!
         wake_at = now + timedelta(hours=9)
         dream_key = JournalKey(role_owner, JournalKind.DREAM, "2026-06-13")
-        dream_entry = NS(draft=NS(recall=DreamRecall.FULL))
-        dream_derivs = NS(material=NS(dream_fragments=("梦见乘坐破冰船驶向星空海面", "桌面上的旧便签")))
+        dream_entry = NS(draft=NS(context=NS(scope=ctx.scope), recall=DreamRecall.FULL))
+        dream_derivs = NS(material=NS(dream_fragments=("梦见乘坐破冰船驶向星空海面", "")))
         life = object.__new__(RoleLifeRuntime)
         life.runtime = runtime
         life.context = ctx
@@ -525,6 +548,9 @@ class DreamFragmentPoolEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(push_items), 1)
         self.assertIn("破冰船驶向星空海面", push_items[0]["text"])
         self.assertNotEqual(push_items[0]["valence"], 0.0)
+        asyncio.run(life._push_dream_fragments(push_items, local_date=dream_key.local_date))
+        record, = life.app.memory_push.records
+        self.assertEqual((record.kind, record.visibility, record.context), (PUSH_SHARED_EXPERIENCE, "private_pair", ctx))
 
         # Pool must contain ZERO "dream" echo-chamber fragments!
         after_wake = pool.list_active(owner, at=wake_at)
@@ -645,9 +671,8 @@ class DreamFragmentPoolEndToEndTests(unittest.IsolatedAsyncioTestCase):
         user_b = json.loads(wired_b.messages[-1]["content"])
         self.assertIn("黑伞", user_a["round_guidance"])
         self.assertIn("珊瑚礁", user_b["round_guidance"])
-        self.assertIn("桌面", build_dream_material_prompt((f1,)))  # appears only in ban-list reminder
+        self.assertIn("梦中的想象", build_dream_material_prompt((f1,)))
         self.assertLessEqual(MAX_DREAM_FRAGMENTS, 64)
-        self.assertGreaterEqual(len(CLICHE_FILLER_TOKENS), 8)
 
 
 if __name__ == "__main__":

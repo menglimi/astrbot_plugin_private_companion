@@ -95,6 +95,19 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
              "on_failure": on_failure,
              "restored": False, "batch_active": False, "silent_pending": False}
     original_consume = getattr(runner, "_consume_follow_up_notice", None)
+    original_prepare_result = getattr(runner, "prepare_tool_result", None)
+
+    async def observe_prepared_result(*args, **kwargs):
+        result = await original_prepare_result(*args, **kwargs)
+        if isinstance(result, tuple) and len(result) == 2:
+            from .core_reply_image_delivery import observe_generated_image_cache
+
+            try:
+                for cached in result[1]:
+                    observe_generated_image_cache(event, cached)
+            except (AttributeError, OSError, TypeError, ValueError):
+                logger.debug("[CompanionV2] 无法登记生图缓存回执", exc_info=True)
+        return result
 
     def consume_follow_up():
         # A later tool in this batch can still choose to listen. Do not mark new
@@ -277,6 +290,8 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
     event.set_extra(CORE_TOOL_DISPATCH_EXTRA, state)
     try:
         wrappers = [("_handle_function_tools", bound_tools), ("step", observed_step)]
+        if callable(original_prepare_result):
+            wrappers.append(("prepare_tool_result", observe_prepared_result))
         if callable(original_fallback):
             wrappers.append(("_iter_llm_responses_with_fallback", observed_fallback))
         if callable(original_consume):

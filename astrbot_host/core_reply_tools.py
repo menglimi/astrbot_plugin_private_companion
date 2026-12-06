@@ -1059,7 +1059,9 @@ class CoreReplyToolSession:
                     if auto_outcome is not None:
                         return auto_outcome
                     from .core_reply_image_delivery import offer_generated_images
-                    offer_generated_images(self, native_tool_name(action), call_id, result.get("artifact_ids", ()))
+                    artifact_ids = result.get("artifact_ids", ())
+                    if len(artifact_ids) == len(images):
+                        offer_generated_images(self, native_tool_name(action), call_id, artifact_ids)
                 return CallToolResult(content=[TextContent(type="text", text=encode(result)),
                     *(ImageContent(type="image", data=native_image_data(image), mimeType=image.descriptor.mime_type)
                       for image in images)])
@@ -1159,7 +1161,12 @@ class CoreReplyToolSession:
             self.state["send_returns"] += 1
 
         allowed_ids = {id(comp) for comp in getattr(outbound, "chain", ())}
-        delivered_count = sum(1 for comp, _, _ in image_pairs if id(comp) in allowed_ids)
+        delivered_indices = [index for index, (comp, _, _) in enumerate(image_pairs) if id(comp) in allowed_ids]
+        delivered_count = len(delivered_indices)
+        artifact_ids = result.get("artifact_ids", ())
+        if delivered_indices and len(artifact_ids) == len(image_pairs):
+            from .core_reply_image_delivery import record_auto_generated_images
+            record_auto_generated_images(self, artifact_ids, delivered_indices)
         result["delivered"] = True
         result["delivery_mode"] = "auto_send"
         result["delivered_image_count"] = delivered_count

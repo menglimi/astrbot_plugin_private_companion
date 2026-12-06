@@ -407,12 +407,15 @@ def build_dream_fragment_push_record(
     clean_text = " ".join(str(text or "").split()).strip()[:400]
     if not fid or not clean_text:
         return None
-    platform, anchor, base_meta, ctx = _context_push_identity(context)
+    platform, _anchor, base_meta, ctx = _context_push_identity(context)
+    if ctx is None or ctx.scope.kind is not ScopeKind.PRIVATE or ctx.audience.recipients != (ctx.actor.subject,):
+        return None
     day = str(local_date or "").strip()[:32]
     prefix = f"{day} 梦境碎片：" if day else "梦境碎片："
     metadata = [
         *base_meta,
         ("event_type", "dream_fragment"),
+        ("memory_type", "persona_life"),
         ("action_label", "梦境碎片"),
         ("fragment_id", fid),
         ("valence", round(max(-1.0, min(1.0, float(valence))), 3)),
@@ -420,11 +423,10 @@ def build_dream_fragment_push_record(
     if day:
         metadata.append(("local_date", day))
     return MemoryPushRecord(
-        memory_id=push_memory_id(PUSH_PERSONA_LIFE, "dream_fragment", anchor, fid),
+        memory_id=push_memory_id(PUSH_SHARED_EXPERIENCE, "dream_fragment", ctx.scope.key, fid),
         content=prefix + clean_text,
-        kind=PUSH_PERSONA_LIFE,
-        scope="unknown",
-        session_id="private_companion_v2:dream_fragment",
+        kind=PUSH_SHARED_EXPERIENCE,
+        scope="private",
         platform=platform,
         occurred_at=str(occurred_at or ""),
         tags=("dream_fragment", "dream", "persona_life"),
@@ -432,7 +434,7 @@ def build_dream_fragment_push_record(
         confidence=0.78,
         importance=0.42,
         context=ctx,
-        visibility="bot_self",
+        visibility="private_pair",
     )
 
 

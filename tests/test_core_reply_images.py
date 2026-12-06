@@ -157,26 +157,39 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
     async def test_real_sdk_loop_reports_unknown_image_send_without_replay(self):
         await self.exercise_native_image_delivery("unknown")
 
+    async def test_real_sdk_loop_remembers_image_after_auto_send(self):
+        await self.exercise_native_image_delivery("auto_send")
+
     async def exercise_native_image_delivery(self, outcome):
         from astrbot.core.agent.hooks import BaseAgentRunHooks
         from astrbot.core.agent.run_context import ContextWrapper
         from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
         from astrbot.core.agent.tool import ToolSet
         from astrbot.core.astr_agent_context import AstrAgentContext
-        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
+        try:
+            from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+        except ModuleNotFoundError as error:
+            if error.name not in {"astrbot.core.astr_agent_runtime", "astrbot.core.astr_agent_runtime.tool_executor"}:
+                raise
+            from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
         from astrbot.core.provider.entities import LLMResponse, ProviderRequest
         from astrbot.core.star.context import Context
+        from astrbot_host.astrbot_compat import active_host_runners
         from astrbot_host.core_reply_image_delivery import complete_generated_image_delivery
         from astrbot_host.core_reply_native_send import SendMessageToUserTool, inject_core_reply_send_tool
         from astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
         from tests.test_core_reply_pipeline import PipelineEvent
 
         editing = outcome == "not_sent"
+        if outcome != "auto_send":
+            self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                                  {OUTPUT_GROUP + ".image_delivery_mode": "model_review"})
         action = "image.edit" if editing else "image.generate"
         prompt = "帮我把这张图改成蓝色" if editing else "来张自拍看看"
         images = (image_bytes("red"),) if editing else ()
         event, original = self.prepare("native-image-loop", images, event=PipelineEvent(), text=prompt)
+        memory = NS(push=AsyncMock(return_value="photo-memory"))
+        self.app.memory_push = memory
         request = ProviderRequest(prompt=prompt, system_prompt=original.system_prompt,
             func_tool=ToolSet(tools=[*original.func_tool.tools, SendMessageToUserTool()]))
         inject_core_reply_send_tool(event, request)
@@ -195,6 +208,8 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
                     tools_call_name=[native_tool_name(action)],
                     tools_call_args=[{"prompt": "蓝色" if editing else "selfie，在书桌边穿着家居服"}])
             if len(requests) == 2:
+                if outcome == "auto_send":
+                    return LLMResponse(role="assistant", completion_text="给你看看。")
                 results = "\n".join(message.content for message in wrapper.messages
                                     if message.role == "tool" and isinstance(message.content, str))
                 path = re.search(r"cached at path='([^']+)'", results).group(1)
@@ -219,8 +234,12 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
                       get_model=lambda: "synthetic", text_chat=text_chat)
         runner = ToolLoopAgentRunner()
         await runner.reset(provider, request, wrapper, FunctionToolExecutor(), Hooks())
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
+        registry = active_host_runners()
+        if registry is None:
+            wrapper.context._output_turn = NS(session=NS(_runner=runner), done=False, emit=lambda _event: None)
+        else:
+            registry[event.unified_msg_origin] = runner
+            self.addCleanup(registry.pop, event.unified_msg_origin, None)
         self.addCleanup(restore_core_tool_dispatch, event)
         for _ in range(3):
             if runner.done():
@@ -228,14 +247,27 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
             _responses = [response async for response in runner.step()]
         self.assertTrue(runner.done())
         self.assertEqual(len(self.image_backend.calls), 1)
+        if outcome == "auto_send":
+            self.assertEqual([[type(part) for part in chain] for chain in event.sent], [[Image]])
+            platform.send_by_session.assert_not_awaited()
+            memory.push.assert_awaited_once()
+            return
         self.assertEqual(len(cached), 1)
         final_text = runner.get_final_llm_resp().completion_text
         if outcome == "not_sent":
             platform.send_by_session.assert_not_awaited()
+            memory.push.assert_not_awaited()
             self.assertEqual(final_text, "给你看看。\n\n图片已生成，但这轮没有发送。")
             self.assert_no_reply_work(event)
             return
         platform.send_by_session.assert_awaited_once()
+        if outcome == "returned":
+            memory.push.assert_awaited_once()
+            record, = memory.push.call_args.args
+            self.assertEqual(record.visibility, "private_pair")
+            self.assertTrue(dict(record.metadata)["artifact_id"])
+        else:
+            memory.push.assert_not_awaited()
         expected_text = ("给你看看。\n\n图片已生成，发送结果暂时无法确认。"
                          if outcome == "unknown" else "给你看看。")
         self.assertEqual(final_text, expected_text)

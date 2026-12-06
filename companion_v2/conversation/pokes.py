@@ -124,7 +124,7 @@ class PokePolicy:
     context_delay_seconds: int = 5
     poke_response_mode: str = DEFAULT_POKE_RESPONSE_MODE
     poke_decision_engine: str = DEFAULT_POKE_DECISION_ENGINE
-    super_poke_enabled: bool = True
+    super_poke_enabled: bool = False
     super_poke_probability: float = SUPER_POKE_DEFAULT_PROBABILITY
     super_poke_times: int = SUPER_POKE_DEFAULT_TIMES
     super_poke_cooldown_seconds: int = SUPER_POKE_DEFAULT_COOLDOWN_SECONDS
@@ -148,7 +148,7 @@ class PokePolicy:
         context_delay_seconds = value.get("context_delay_seconds", 5)
         poke_response_mode = value.get("poke_response_mode", DEFAULT_POKE_RESPONSE_MODE)
         poke_decision_engine = value.get("poke_decision_engine", DEFAULT_POKE_DECISION_ENGINE)
-        super_poke_enabled = value.get("super_poke_enabled", True)
+        super_poke_enabled = value.get("super_poke_enabled", False)
         super_poke_times = value.get("super_poke_times", SUPER_POKE_DEFAULT_TIMES)
         super_poke_cooldown_seconds = value.get("super_poke_cooldown_seconds", SUPER_POKE_DEFAULT_COOLDOWN_SECONDS)
         if (type(enabled) is not bool or type(model_reply_enabled) is not bool

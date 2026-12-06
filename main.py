@@ -3388,6 +3388,7 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):
+        from .astrbot_host.core_reply_image_delivery import remember_returned_generated_images
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
         from .astrbot_host.qq_pre_reply_reaction import clear_pre_reply_reaction
 
@@ -3422,6 +3423,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                           else "returned" if send_returned else "failed" if state.get("send_failed") else "not_started")
             finish_core_reply_telemetry(event, delivery=state)
             restore_core_reply_event(event)
+            await remember_returned_generated_images(event)
             logger.info("[CompanionV2] AstrBot 核心回复阶段结束 event_ref=%s send_attempted=%s send_state=%s",
                         event_ref, send_attempted, send_state)
             if (send_state in {"unknown", "not_started"} and isinstance(prepared, dict)
