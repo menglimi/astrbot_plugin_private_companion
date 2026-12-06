@@ -5715,6 +5715,20 @@ window.CompanionMaintenancePage = (() => {
     }
   }
 
+  window.CompanionSearchRegistry?.register?.("module.maintenance", () => [
+    {
+      group: "maintenance.surface",
+      groupTitle: "治理与维护 · 观测与排障",
+      section: "observability",
+      sectionTitle: "阶段观测与延迟分布",
+      field: "maintenance_stage_p50_latency",
+      label: "阶段观测覆盖与 P50 响应延迟分布（含 P50 Laya 决策耗时）",
+      help: "查看每轮消息上下文构建、工具注入、Laya 决策与模型生成的 P50 延迟与观测覆盖率。",
+      aliases: ["阶段观测", "阶段观测覆盖", "P50", "P50 延迟", "响应延迟", "耗时分布", "P50 Laya 决策"],
+      location: { next: "manage", tab: "maintenance", root: "#maintenanceWorkspace", selector: "#maintenanceWorkspace" },
+    },
+  ]);
+
   return {mount, unmount, formatCurrencyAmount};
 })();
 

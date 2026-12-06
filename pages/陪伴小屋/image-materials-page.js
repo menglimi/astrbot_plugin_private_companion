@@ -993,5 +993,41 @@ window.CompanionImageMaterialsPage = (() => {
     state.uploadFile = null; state.uploadDataUrl = ""; state.uploadLabel = ""; state.editAssetId = "";
   }
 
+  window.CompanionSearchRegistry?.register?.("module.image_materials", () => [
+    {
+      group: "materials.surface",
+      groupTitle: "产出 · 参考素材与衣柜",
+      section: "materials",
+      sectionTitle: "每日穿搭与参考图库",
+      field: "materials_daily_outfit",
+      label: "每日穿搭图（生成今日穿搭与查看记录）",
+      help: "为角色生成或查看今日穿搭参考图，并同步到衣柜与形象陈设。",
+      aliases: ["每日穿搭", "生成今日穿搭", "今日穿搭", "穿搭图"],
+      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace" },
+    },
+    {
+      group: "materials.surface",
+      groupTitle: "产出 · 参考素材与衣柜",
+      section: "materials",
+      sectionTitle: "每日穿搭与参考图库",
+      field: "materials_reference_gallery",
+      label: "参考图库与全屏灯箱预览（4:5 完整构图）",
+      help: "管理角色形象参考图、调整顺序并点击任意参考图全屏缩放查看原图。",
+      aliases: ["参考图库", "形象参考图", "参考图灯箱", "参考图预览"],
+      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace" },
+    },
+    {
+      group: "materials.surface",
+      groupTitle: "产出 · 参考素材与衣柜",
+      section: "materials",
+      sectionTitle: "每日穿搭与参考图库",
+      field: "materials_base_identity_ref",
+      label: "基础身份参考图与衣柜条目管理",
+      help: "指定角色画图时的基础身份立绘参考，并维护日常衣柜装扮条目。",
+      aliases: ["基础身份参考", "基础参考图", "衣柜条目", "衣柜条目管理"],
+      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace" },
+    },
+  ]);
+
   return {mount, unmount, refresh, reload: () => loadInventory(state.ticket)};
 })();

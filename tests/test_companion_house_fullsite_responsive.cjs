@@ -135,17 +135,17 @@ test("全站样式表：零未定义变量，且小屋样式引用的 --t-* 与 
   }
 });
 
-test("工作区样式投影与源码保持一致（identity / host）", () => {
-  assert.equal(
-    read("pages/关系与权限/style.css"),
-    read("pages/陪伴小屋/workspaces/identity/style.css"),
-    "关系与权限样式应与 workspaces/identity/style.css 同步一致"
-  );
-  assert.equal(
-    read("pages/宿主管理/style.css"),
-    read("pages/陪伴小屋/workspaces/host/style.css"),
-    "宿主管理样式应与 workspaces/host/style.css 同步一致"
-  );
+test("工作区样式由规范源码直接打包进 workspace-bundles，不再在 workspaces/ 复制重复副本（identity / host）", () => {
+  const idBundle = read("pages/陪伴小屋/workspace-bundles/identity.js");
+  const hostBundle = read("pages/陪伴小屋/workspace-bundles/host.js");
+  assert.ok(!fs.existsSync(path.join(ROOT, "pages/陪伴小屋/workspaces/identity/style.css")),
+    "不应再残留重复的 workspaces/identity/style.css 副本");
+  assert.ok(!fs.existsSync(path.join(ROOT, "pages/陪伴小屋/workspaces/host/style.css")),
+    "不应再残留重复的 workspaces/host/style.css 副本");
+  assert.ok(idBundle.includes(JSON.stringify(read("pages/关系与权限/style.css").trim().slice(0, 120)).slice(1, -1)),
+    "workspace-bundles/identity.js 应包含规范关系与权限样式");
+  assert.ok(hostBundle.includes(JSON.stringify(read("pages/宿主管理/style.css").trim().slice(0, 120)).slice(1, -1)),
+    "workspace-bundles/host.js 应包含规范宿主管理样式");
 });
 
 test("perception-subpages.css：5 槽导航、消除 (2,2) 网格碰撞、健康卡片通栏与容器折行", () => {

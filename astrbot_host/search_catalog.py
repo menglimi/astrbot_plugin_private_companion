@@ -1,8 +1,15 @@
-"""Metadata catalog for full-site search and global feature overview.
+"""Metadata catalog for full-site search and global feature overview (v2).
 
-Automatically inspects `_conf_schema.json`, native extension schemas under
-`astrbot_host/native_extensions/*/settings-schema.json`, and registered model
-tasks so global search never drifts out of sync with backend schemas.
+Automatically inspects:
+- `_conf_schema.json` visible leaf keys
+- `astrbot_host/native_extensions/*/settings-schema.json`
+- `companion_v2/system_prompts/catalog.py` (all built-in system prompt slots)
+- `companion_v2` canonical `FieldRegistry` domain fields
+- `astrbot_host/integration_catalog.py` (`BUNDLED_EXTENSIONS` + `EXTERNAL_PROVIDERS`)
+- built-in Agent Skills under `skills/*/SKILL.md`
+- registered model tasks & performance tuning catalog
+
+so global search never drifts out of sync with backend schemas.
 """
 
 from __future__ import annotations
@@ -403,8 +410,382 @@ def builtin_skills_catalog() -> list[dict[str, Any]]:
     return items
 
 
+# Extra beginner-friendly Chinese aliases per built-in system prompt slot.
+SYSTEM_PROMPT_EXTRA_ALIASES: dict[str, tuple[str, ...]] = {
+    "voice_rules": ("语音标签", "pc_tts", "朗读标签规则", "语音格式规则"),
+    "voice_drama": ("Drama 3", "FishAudio Drama 3", "表演指令", "方括号语气指令"),
+    "voice_s3_pro": ("S3 Pro", "Fish Audio S3 Pro", "S3 Pro 朗读指令", "局部语气标签", "日语语种标记"),
+    "voice_indextts": ("IndexTTS2", "IndexTTS", "情绪指令", "情绪描述"),
+    "voice_breeze": ("Breeze", "Breeze TTS", "非语言标签", "pc_instr", "表演说明"),
+    "background": ("背景总则", "身份边界", "防越权", "背景资料规则"),
+    "relationship": ("相处资料规则", "私聊关系说明"),
+    "knowledge": ("世界知识规则", "世界观说明"),
+    "memory": ("私聊记忆规则", "记忆摘要说明"),
+    "reply_style": ("去AI味", "自然表达", "聊天风格", "防敷衍", "防重复", "不写小作文", "对话风格提示词"),
+    "reply_time_style": ("时间表达", "隔夜接话", "问候时间规则"),
+    "reply_policy": ("核心回复策略", "感知与媒体边界", "表情包理解规则", "状态归属规则"),
+    "reply_cycle": ("聊天中的周期阶段表达", "私聊周期提示词", "周期表达建议"),
+    "contact_compose": ("单阶段主动联系提示词", "主动开场提示词"),
+    "contact_continuity": ("话题承接提示词", "防重复话题"),
+    "contact_plan": ("双阶段规划提示词", "主动规划提示词"),
+    "contact_write": ("双阶段写作提示词", "主动写作提示词"),
+    "contact_image": ("主动消息配图", "主动生图配图规则", "主动发图提示词"),
+    "contact_greeting": ("日常问候提示词", "早安晚安提示词"),
+    "contact_night_greeting": ("夜间问候提示词", "晚安问候提示词"),
+    "proactive_judge": ("主动发送前自检", "去套话", "主动复核提示词", "人格自检"),
+    "state_maintenance": ("状态维护总说明", "后台状态维护提示词"),
+    "state_expression": ("状态表达偏好说明", "精力饥饿表达"),
+    "state_cycle": ("周期阶段表达", "生理期提示词"),
+    "state_mood": ("心情描述提示词", "情绪表达提示词"),
+    "journal_common": ("日记与梦境共用说明", "手账写作共用提示词"),
+    "journal_diary": ("日记写作提示词", "写日记提示词"),
+    "journal_dream": ("梦境写作提示词", "写梦境提示词"),
+    "journal_derivatives": ("日记与梦境摘要提示词", "手账摘要提示词"),
+}
+
+
+def system_prompts_catalog() -> list[dict[str, Any]]:
+    """Export all built-in system prompt slots directly from catalog.ENTRIES."""
+    from companion_v2.system_prompts.catalog import ENTRIES
+
+    items: list[dict[str, Any]] = []
+    for entry in ENTRIES:
+        aliases = [
+            entry.key,
+            entry.label,
+            entry.group,
+            f"{entry.label}提示词",
+            "系统提示词",
+            *SYSTEM_PROMPT_EXTRA_ALIASES.get(entry.key, ()),
+        ]
+        if entry.can_disable:
+            aliases.extend(("关闭可选提示词", f"关闭{entry.label}"))
+        items.append({
+            "key": entry.key,
+            "label": entry.label,
+            "group": entry.group,
+            "description": entry.description,
+            "can_disable": bool(entry.can_disable),
+            "aliases": list(dict.fromkeys(a for a in aliases if a)),
+        })
+    return items
+
+
+@lru_cache(maxsize=1)
+def _static_field_registry_summary() -> dict[str, Any]:
+    """Assemble the canonical domain FieldRegistry field metadata without live DB/AstrBot."""
+    from companion_v2.conversation.busy_gate import configuration_fields as busy_fields
+    from companion_v2.conversation.content.authoring_service import (
+        configuration_fields as content_authoring_fields,
+    )
+    from companion_v2.conversation.content.cover_assets import (
+        configuration_fields as content_cover_fields,
+    )
+    from companion_v2.conversation.media.output_settings import (
+        configuration_fields as image_output_fields,
+    )
+    from companion_v2.conversation.media.quota import configuration_fields as image_quota_fields
+    from companion_v2.conversation.media.review import configuration_fields as image_review_fields
+    from companion_v2.conversation.participation import (
+        configuration_fields as participation_fields,
+    )
+    from companion_v2.conversation.perception_settings import (
+        configuration_fields as perception_fields,
+    )
+    from companion_v2.conversation.recall_settings import configuration_fields as recall_fields
+    from companion_v2.conversation.relay_settings import configuration_fields as relay_fields
+    from companion_v2.conversation.reply_settings import configuration_fields as reply_fields
+    from companion_v2.conversation.segmentation import SegmentationPolicy
+    from companion_v2.conversation.voice_reply import VoiceReplyPolicy
+    from companion_v2.conversation.web_understanding import configuration_fields as web_fields
+    from companion_v2.device.configuration import configuration_fields as phone_fields
+    from companion_v2.expression.configuration import (
+        configuration_fields as expression_fields,
+        group_configuration_fields as expression_group_fields,
+        private_configuration_fields as expression_private_fields,
+    )
+    from companion_v2.expression.reaction_configuration import (
+        configuration_fields as reaction_fields,
+    )
+    from companion_v2.knowledge.configuration import configuration_fields as knowledge_fields
+    from companion_v2.library.configuration import configuration_fields as library_fields
+    from companion_v2.memory.configuration import configuration_fields as memory_fields
+    from companion_v2.memory.episode_settings import configuration_fields as episode_fields
+    from companion_v2.memory.person.configuration import (
+        configuration_fields as person_fields,
+        learning_configuration_fields as person_learning_fields,
+    )
+    from companion_v2.model_gateway.budget import configuration_fields as budget_fields
+    from companion_v2.proactive.configuration import configuration_fields as proactive_fields
+    from companion_v2.qzone.configuration import configuration_fields as qzone_fields
+    from companion_v2.references.configuration import configuration_fields as reference_fields
+    from companion_v2.references.wardrobe import configuration_fields as wardrobe_fields
+    from companion_v2.relationships.private_access import (
+        configuration_fields as private_access_fields,
+    )
+    from companion_v2.relationships.profile import (
+        configuration_fields as relationship_profile_fields,
+    )
+    from companion_v2.role_profile.configuration import (
+        configuration_fields as role_profile_fields,
+    )
+    from companion_v2.role_work.growth.configuration import (
+        configuration_fields as growth_fields,
+        skill_configuration_fields as growth_skill_fields,
+    )
+    from companion_v2.role_work.life.configuration import configuration_fields as life_fields
+    from companion_v2.role_work.state.configuration import configuration_fields as state_fields
+    from companion_v2.screen.configuration import configuration_fields as screen_fields
+    from companion_v2.system_prompts.configuration import (
+        configuration_fields as system_prompt_fields,
+    )
+
+    batches = (
+        life_fields(),
+        growth_fields(),
+        growth_skill_fields(),
+        role_profile_fields(),
+        relationship_profile_fields(),
+        state_fields(),
+        reply_fields(SegmentationPolicy(), False, 0.8, VoiceReplyPolicy()),
+        perception_fields(),
+        memory_fields(),
+        episode_fields(),
+        person_fields(),
+        person_learning_fields(),
+        image_quota_fields(),
+        image_review_fields(),
+        image_output_fields(),
+        expression_fields(),
+        expression_private_fields(),
+        expression_group_fields(),
+        reaction_fields(),
+        busy_fields(),
+        participation_fields(),
+        knowledge_fields(),
+        budget_fields(),
+        screen_fields(),
+        recall_fields(),
+        web_fields(),
+        library_fields(),
+        reference_fields(),
+        wardrobe_fields(),
+        qzone_fields(),
+        phone_fields(),
+        private_access_fields(),
+        relay_fields(),
+        system_prompt_fields(),
+        proactive_fields(),
+        content_authoring_fields(),
+        content_cover_fields(),
+    )
+    seen: dict[str, dict[str, Any]] = {}
+    group_counts: dict[str, int] = {}
+    for batch in batches:
+        for fd in batch:
+            fid = str(getattr(fd, "field_id", "") or "")
+            if not fid or fid in seen:
+                continue
+            gid = str(getattr(fd, "group_id", "") or "")
+            kind_obj = getattr(fd, "kind", None)
+            kind = kind_obj.value if hasattr(kind_obj, "value") else str(kind_obj or "text")
+            layers = [
+                layer.value if hasattr(layer, "value") else str(layer)
+                for layer in (getattr(fd, "layers", ()) or ())
+            ]
+            apply_obj = getattr(fd, "apply_mode", None)
+            apply_mode = apply_obj.value if hasattr(apply_obj, "value") else str(apply_obj or "")
+            seen[fid] = {
+                "field_id": fid,
+                "group_id": gid,
+                "kind": kind,
+                "layers": layers,
+                "apply_mode": apply_mode,
+                "core_only": bool(getattr(fd, "core_only", False)),
+            }
+            group_counts[gid] = group_counts.get(gid, 0) + 1
+
+    groups = [
+        {"group_id": gid, "field_count": group_counts[gid]}
+        for gid in sorted(group_counts)
+    ]
+    return {
+        "group_count": len(groups),
+        "field_count": len(seen),
+        "groups": groups,
+        "fields": [seen[k] for k in sorted(seen)],
+    }
+
+
+def field_registry_catalog(controller: Any = None) -> dict[str, Any]:
+    """Export FieldRegistry metadata (live registry merged with static canonical catalog)."""
+    summary = _static_field_registry_summary()
+    fields_by_id = {item["field_id"]: dict(item) for item in summary["fields"]}
+    session = None
+    if controller is not None:
+        session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+    live_reg = getattr(getattr(getattr(session, "application", None), "configuration", None), "registry", None)
+    live_fields = getattr(live_reg, "fields", None)
+    if isinstance(live_fields, dict) or hasattr(live_fields, "items"):
+        for fid, fd in live_fields.items():
+            if not isinstance(fid, str) or not fid or fid in fields_by_id:
+                continue
+            gid = str(getattr(fd, "group_id", "") or "")
+            kind_obj = getattr(fd, "kind", None)
+            kind = kind_obj.value if hasattr(kind_obj, "value") else str(kind_obj or "text")
+            layers = [
+                layer.value if hasattr(layer, "value") else str(layer)
+                for layer in (getattr(fd, "layers", ()) or ())
+            ]
+            apply_obj = getattr(fd, "apply_mode", None)
+            apply_mode = apply_obj.value if hasattr(apply_obj, "value") else str(apply_obj or "")
+            fields_by_id[fid] = {
+                "field_id": fid,
+                "group_id": gid,
+                "kind": kind,
+                "layers": layers,
+                "apply_mode": apply_mode,
+                "core_only": bool(getattr(fd, "core_only", False)),
+            }
+    group_counts: dict[str, int] = {}
+    for item in fields_by_id.values():
+        gid = item["group_id"]
+        group_counts[gid] = group_counts.get(gid, 0) + 1
+    groups = [{"group_id": gid, "field_count": group_counts[gid]} for gid in sorted(group_counts)]
+    return {
+        "group_count": len(groups),
+        "field_count": len(fields_by_id),
+        "groups": groups,
+        "fields": [fields_by_id[k] for k in sorted(fields_by_id)],
+    }
+
+
+ECOSYSTEM_PROVIDER_ALIASES: dict[str, tuple[str, ...]] = {
+    "game": ("游戏棋桌", "共同游玩", "五子棋", "象棋", "海龟汤", "game_companion"),
+    "live": ("直播与表演", "Live2D", "VTube Studio", "OBS", "SoulLink", "弹幕"),
+    "reality": ("现实触及", "米家", "摄像头", "手机闹钟", "现实设备台"),
+    "together": ("一起房间", "共处电话", "一起看", "一起读", "共读"),
+    "image": ("生图与相册", "画面工作室", "参考图库", "NAI 生图"),
+    "content": ("创作书架", "作品库", "QQ 空间", "原稿", "写小说"),
+    "screen": ("屏幕陪伴", "屏幕台", "主动识屏", "截屏"),
+    "video_vision": ("基米看得见视频", "观影机", "外部视频扩展"),
+    "private_core_legacy": ("旧版陪伴核心", "旧版插件状态"),
+    "bilibot": ("B站联动", "B站 AI Bot", "小电视", "bilibili_ai_bot", "B站动态"),
+    "memory_companion": ("长期记忆搭档", "我会牢牢记住你", "记忆面板", "LivingMemory 兼容"),
+}
+
+
+def external_providers_catalog(controller: Any = None) -> list[dict[str, Any]]:
+    """Export bundled extensions, EXTERNAL_PROVIDERS, and ecosystem connector entries."""
+    from .integration_catalog import BUNDLED_EXTENSIONS, EXTERNAL_PROVIDERS
+
+    entries: list[dict[str, Any]] = []
+    seen_caps: set[str] = set()
+
+    for ext in BUNDLED_EXTENSIONS:
+        cap = str(ext.get("capability_id") or ext.get("extension_id") or "")
+        if not cap or cap in seen_caps:
+            continue
+        seen_caps.add(cap)
+        furniture = ext.get("furniture") if isinstance(ext.get("furniture"), dict) else {}
+        aliases = [
+            cap,
+            str(ext.get("extension_id") or ""),
+            str(ext.get("label") or ""),
+            str(furniture.get("name") or ""),
+            *ECOSYSTEM_PROVIDER_ALIASES.get(cap, ()),
+        ]
+        entries.append({
+            "kind": "bundled_extension",
+            "id": str(ext.get("extension_id") or cap),
+            "capability_id": cap,
+            "label": str(ext.get("label") or cap),
+            "description": str(ext.get("description") or ""),
+            "furniture_name": str(furniture.get("name") or ""),
+            "aliases": list(dict.fromkeys(a for a in aliases if a)),
+        })
+
+    for prov in EXTERNAL_PROVIDERS:
+        cap = str(prov.get("capability_id") or prov.get("plugin_id") or "")
+        if not cap or cap in seen_caps:
+            continue
+        seen_caps.add(cap)
+        furniture = prov.get("furniture") if isinstance(prov.get("furniture"), dict) else {}
+        aliases = [
+            cap,
+            str(prov.get("plugin_id") or ""),
+            str(prov.get("label") or ""),
+            str(furniture.get("name") or ""),
+            *ECOSYSTEM_PROVIDER_ALIASES.get(cap, ()),
+        ]
+        entries.append({
+            "kind": "external_provider",
+            "id": str(prov.get("plugin_id") or cap),
+            "capability_id": cap,
+            "label": str(prov.get("label") or cap),
+            "description": str(prov.get("description") or ""),
+            "furniture_name": str(furniture.get("name") or ""),
+            "aliases": list(dict.fromkeys(a for a in aliases if a)),
+        })
+
+    # Include any runtime-registered dynamic providers (e.g. bilibili_ai_bot)
+    # plus canonical ecosystem discovery anchors so users can always find ecosystem connectors.
+    runtime_providers = []
+    manifest = getattr(controller, "integration_manifest", None) if controller is not None else None
+    if callable(manifest):
+        try:
+            payload = manifest()
+            if isinstance(payload, dict) and isinstance(payload.get("providers"), list):
+                runtime_providers = payload["providers"]
+        except Exception:
+            runtime_providers = []
+    for prov in runtime_providers:
+        if not isinstance(prov, dict):
+            continue
+        cap = str(prov.get("capability_id") or prov.get("plugin_id") or "")
+        if not cap or cap in seen_caps:
+            continue
+        seen_caps.add(cap)
+        entries.append({
+            "kind": "external_provider",
+            "id": str(prov.get("plugin_id") or cap),
+            "capability_id": cap,
+            "label": str(prov.get("label") or cap),
+            "description": str(prov.get("description") or ""),
+            "furniture_name": str((prov.get("furniture") or {}).get("name") or ""),
+            "aliases": list(dict.fromkeys(
+                a for a in (cap, str(prov.get("plugin_id") or ""), str(prov.get("label") or ""),
+                            *ECOSYSTEM_PROVIDER_ALIASES.get(cap, ())) if a
+            )),
+        })
+
+    ecosystem_defaults = (
+        ("bilibot", "astrbot_plugin_bilibili_ai_bot", "B站联动（B站 AI Bot / 小电视）",
+         "查看 B 站 AI Bot 联动、作息心情同步与动态协同入口。", "小电视"),
+        ("memory_companion", "astrbot_plugin_memory_companion", "长期记忆搭档（我会牢牢记住你）",
+         "查看独立长期记忆插件联动、记忆协同与 LivingMemory 迁移兼容说明。", "记忆搭档"),
+    )
+    for cap, plugin_id, label, desc, furniture_name in ecosystem_defaults:
+        if cap in seen_caps:
+            continue
+        seen_caps.add(cap)
+        entries.append({
+            "kind": "ecosystem_partner",
+            "id": plugin_id,
+            "capability_id": cap,
+            "label": label,
+            "description": desc,
+            "furniture_name": furniture_name,
+            "aliases": list(dict.fromkeys(
+                a for a in (cap, plugin_id, label, furniture_name, *ECOSYSTEM_PROVIDER_ALIASES.get(cap, ())) if a
+            )),
+        })
+
+    return entries
+
+
 def build_search_catalog(controller: Any = None) -> dict[str, Any]:
-    """Build full searchable metadata payload without exposing secrets."""
+    """Build full searchable metadata payload (v2) without exposing secrets."""
     config = getattr(controller, "config", None) if controller is not None else None
     plugin_items = plugin_schema_visible_items()
     for item in plugin_items:
@@ -414,10 +795,13 @@ def build_search_catalog(controller: Any = None) -> dict[str, Any]:
     extensions = native_extension_schema_catalog()
     tasks = registered_model_tasks(controller)
     return {
-        "version": 1,
+        "version": 2,
         "model_tasks": tasks,
         "plugin_config": plugin_items,
         "native_extensions": extensions,
         "performance_tuning": performance_tuning_catalog(),
         "builtin_skills": builtin_skills_catalog(),
+        "system_prompts": system_prompts_catalog(),
+        "field_registry": field_registry_catalog(controller),
+        "external_providers": external_providers_catalog(controller),
     }

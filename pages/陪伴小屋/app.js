@@ -6679,6 +6679,7 @@ function openDetailDialog(title,body){
   return true;
 }
 
+/* 单一真相源：导航与全局搜索共享的声明式页面路由表（NAV_ROUTES = searchIndex）。 */
 const searchIndex=[
   ['首页与小屋','生活总览、观察与家具能力','house','life','home',{aliases:['首页','小屋','总览']}],
   ['布置房间','切换小屋场景主题、房屋样式与家具摆放','sofa','life','home',{roomEditor:true,aliases:['房间布置','家具摆放','场景主题','房屋样式','装修小屋','小屋布局']}],
@@ -6686,7 +6687,7 @@ const searchIndex=[
   ['日记与生活','日记、睡眠、阅读与作息配置','notebook-pen','life','diary',{aliases:['日记','睡眠','阅读','作息','梦境']}],
   ['生活观察','日记、梦境、生活轨迹、状态与交互影响','scan-eye','home-section','observation',{aliases:['轨迹','观察']}],
   ['家具与能力','基础生活与拓展家具，启用状态和连接','armchair','home-section','furniture',{aliases:['能力目录','拓展','一起活动','共读','棋桌']}],
-  ['自我','角色档案、外貌口吻、相处资料与世界知识','user-round','manage','governance',{subtab:'profile',aliases:['角色档案','人设','角色设定','人设工坊','配置层级','窗口覆盖']}],
+  ['自我','角色档案、外貌口吻、相处资料与世界知识','user-round','manage','governance',{subtab:'profile',aliases:['角色档案','人设','角色设定','人设工坊','角色导出','导入角色','角色档案迁移']}],
   ['相处资料','核心用户称呼、关系定位与相处方式','heart-handshake','manage','governance',{subtab:'relationship',aliases:['关系资料','核心用户']}],
   ['人格处理','规范人格、创建人格与拟人优化','notebook-pen','manage','governance',{subtab:'questionnaire',aliases:['人格问卷','创建人格','拟人优化','人设工坊','长人设']}],
   ['世界知识','世界设定、导入来源与注入上限','book-open-text','manage','governance',{subtab:'knowledge',aliases:['世界观','知识库']}],
@@ -6707,30 +6708,31 @@ const searchIndex=[
   ['语义目录','全局语义模型策略与观察素材分类','library','manage','learning',{subtab:'semantic',aliases:['全局语义策略','语义素材']}],
   ['每日复盘','角色每日自我复盘开关与历史复盘记录','history','manage','learning',{subtab:'reflection',aliases:['自我复盘','每日反思','插件复盘','self_review']}],
   ['感知','感知仪表盘、时空环境、模型能力、现实触及、外部资讯、健康与撤回记录','scan-eye','manage','perception',{aliases:['感知仪表盘','感知总览','环境','历法','撤回','余额','健康感知','时空与环境']}],
-  ['日期与历法','当前日期时区、节假日、农历、节气与黄历上下文设置','calendar-days','manage','perception',{perceptionTab:'config-environment:perception-detail-calendar',aliases:['历法','日历','节气','黄历','农历','日期设置']}],
+  ['日期与历法','当前日期时区、节假日、调休、农历、节气与黄历上下文设置','calendar-days','manage','perception',{perceptionTab:'config-environment:perception-detail-calendar',aliases:['历法','日历','节气','黄历','农历','日期设置','节假日调休']}],
   ['外部资讯','外部资讯来源、网络探索与每日资讯池配置','newspaper','manage','perception',{perceptionTab:'config-news:perception-detail-external',aliases:['资讯来源','AI 资讯','网络探索','外部资讯与检索','每日资讯']}],
   ['现实触及','屏幕读取、手机摄像头授权与米家家居','radio','manage','perception',{perceptionTab:'config-screen',aliases:['屏幕','摄像头','米家','设备授权']}],
   ['理解','图片、视频、文件、网页与合并转发理解','brain-circuit','manage','understanding',{understandingTab:'overview',aliases:['图片理解','视频理解','文件理解','网页理解','合并转发']}],
-  ['决策','本轮唤醒、回复节奏、安全防护与群聊参与判断','brain','manage','decision',{decisionView:'overview',aliases:['群聊参与','唤醒','插话','安全防护']}],
+  ['决策','本轮唤醒、回应规则、回复节奏、安全防护、黑名单与群聊参与判断','brain','manage','decision',{decisionView:'overview',aliases:['群聊参与','唤醒','插话','安全防护','回应规则','拦截判断','黑名单管理','工具档位']}],
   ['Laya 决策控制中心','统一管理全部 Laya / JEV 模块开关、一键预设与内置联动门控','cpu','manage','decision',{subtab:'laya',decisionView:'laya',aliases:['Laya 控制中心','决策控制中心','控制中心','决策中心','统一配置','Laya 统一配置','Laya','JEV','laya','jev']}],
-  ['行动','QQ 空间能力开关、频控与主题策略、发说说与拓展行动能力','play','manage','action',{aliases:['QQ 空间','说说','好友动态','空间','空间能力开关','频控与主题策略']}],
+  ['行动','QQ 空间能力开关、频控与主题策略、生活说说文风（去AI味/短说说）与拓展行动能力','play','manage','action',{aliases:['QQ 空间','说说','好友动态','空间','空间能力开关','频控与主题策略','去AI味','短说说','生活说说文风','纯图说说','睡眠暂停发空间']}],
   ['主动联系','主动契机、强度档位、联系节律盘、晨间唤醒与开口闸门','heart-handshake','manage','contact',{contactView:'dial',aliases:['节律盘','免打扰','晨间唤醒','契机','开口闸门','强度档位','主动联系强度','联系节奏']}],
   ['主动检视','查看主动联系素材池、外部素材、历史主动记录与触发诊断','sparkles','manage','contact',{contactView:'materials',aliases:['素材与主动检视','外部素材','主动记录','主动素材池','内部记录']}],
-  ['表达','文字风格与分段、语音朗读、表情配图与平台动作','message-square-more','manage','expression',{subtab:'text',aliases:['文字风格','分段','语音朗读','表情配图','平台动作','戳一戳']}],
-  ['产出','图像生成触发、额度审核与模型路线','shapes','manage','output',{outputTab:'visual',aliases:['生图','图像生成','生图触发']}],
+  ['表达','文字风格与分段、语音朗读、表情配图、群聊降噪与平台动作','message-square-more','manage','expression',{subtab:'text',aliases:['文字风格','分段','语音朗读','表情配图','平台动作','戳一戳']}],
+  ['群聊降噪','控制群聊高频刷屏与无效噪音触发的去噪策略','volume-x','manage','expression',{expressionModule:'expression-group',aliases:['群消息降噪','群聊表达去噪','群聊表达']}],
+  ['产出','图像生成触发、额度审核、NAI 后端、场景预设与生图观测','shapes','manage','output',{outputTab:'visual',aliases:['生图','图像生成','生图触发','NAI后端','场景预设','生图观测']}],
   ['产出图库','查看、筛选、导出与管理当前角色与群聊已生成的图片','images','manage','output',{outputTab:'gallery',aliases:['相册','图库','生图相册','群聊相册','来源筛选','图库导出']}],
-  ['参考素材与衣柜','参考图、衣柜穿搭与素材管理','shirt','manage','output',{outputTab:'materials',aliases:['参考图','衣柜','穿搭','素材']}],
+  ['参考素材与衣柜','参考图库、每日穿搭、基础身份参考与衣柜管理','shirt','manage','output',{outputTab:'materials',aliases:['参考图','参考图库','衣柜','穿搭','每日穿搭','基础身份参考','素材']}],
   ['创作与作品','Content 作品库、原生创作与作品预览','book-open','manage','output',{outputTab:'creation',aliases:['作品库','创作书架','Content','原稿','小说']}],
-  ['模型与连接','功能任务路由、主备模型与后台任务预算','sliders-horizontal','manage','models',{subtab:'fn',aliases:['任务模型','功能模型','模型路由','模型管理','陪伴通用模型','备用模型']}],
-  ['语音模型','TTS 语音服务、发音人音色与试听','audio-lines','manage','models',{subtab:'voice',aliases:['TTS','发音人','音色','语音服务']}],
+  ['模型与连接','功能任务路由、主备模型、替换策略、失效模型体检与后台任务预算','sliders-horizontal','manage','models',{subtab:'fn',aliases:['任务模型','功能模型','模型路由','模型管理','陪伴通用模型','备用模型','替换策略','高价时段','失效模型替换','模型体检']}],
+  ['语音模型','TTS 语音服务、分渠道覆盖、发音人音色与试听','audio-lines','manage','models',{subtab:'voice',aliases:['TTS','发音人','音色','语音服务','语音渠道覆盖']}],
   ['生图模型','在线生图、ComfyUI 与 SD WebUI 连接','image','manage','models',{subtab:'image',aliases:['ComfyUI','SD WebUI','文生图','改图','画图']}],
   ['联网搜索模型','DeepSeek 与外置联网搜索服务配置','globe','manage','models',{subtab:'search',aliases:['联网搜索','搜索服务','DeepSeek 搜索','网页搜索']}],
-  ['计价与汇率','模型单价配置、币种显示与实时汇率','coins','manage','models',{subtab:'pricing',aliases:['模型单价','单价','汇率','费用','价格','成本']}],
+  ['计价与汇率','模型单价配置、阶梯定价、按次计价、币种显示与实时汇率','coins','manage','models',{subtab:'pricing',aliases:['模型单价','单价','汇率','费用','价格','成本','阶梯定价','按调用轮次计价']}],
   ['额度看板','多站点余额监控、订阅余量与滚动窗口、指定主站、双单位切换与陪伴余额感知联动','wallet-cards','manage','models',{subtab:'quota',aliases:['多站点余额','中转站余额','NewAPI 额度','神人站','余额看板','指定主站','主站','主站点','切换主站','账户余额','订阅余量','订阅窗口','滚动窗口','5小时窗口','quota']}],
-  ['Laya 决策模型','Laya / Gemini Decision 决策接口、连接测试与运行日志','cpu','manage','models',{subtab:'laya',aliases:['Laya','外置决策','Gemini Decision','gemini-decision-1','gemini_decision']}],
-  ['治理与维护','Token 费用统计、运行诊断、投递排障与缓存状态','settings-2','manage','maintenance',{aliases:['运行诊断','运行状态','排障','Token 统计','费用统计']}],
+  ['Laya 决策模型','Laya / Gemini Decision 决策接口、AstrBot 原生判断接入、连接测试与运行日志','cpu','manage','models',{subtab:'laya',aliases:['Laya','外置决策','Gemini Decision','gemini-decision-1','gemini_decision','AstrBot判断','AstrBot判断提供商']}],
+  ['治理与维护','Token 费用统计、阶段观测 P50 延迟、运行诊断、投递排障与缓存状态','settings-2','manage','maintenance',{aliases:['运行诊断','运行状态','排障','Token 统计','费用统计','阶段观测','P50','响应延迟']}],
   ['任务提示词','查看与自定义各后台模型任务的运行提示词模板','file-code-2','manage','maintenance',{subtab:'prompts',aliases:['提示词模板','任务提示','模型提示词']}],
-  ['系统提示词','编辑角色级系统提示词并按场景预览上下文与预算','scroll-text','manage','maintenance',{subtab:'system-prompts',aliases:['提示词预览','场景预览','核心回复策略','reply_policy','proactive_judge','上下文预算','系统提示']}],
+  ['系统提示词','编辑全部角色级系统提示词槽位并按场景预览上下文与预算','scroll-text','manage','maintenance',{subtab:'system-prompts',aliases:['提示词预览','场景预览','核心回复策略','reply_policy','proactive_judge','上下文预算','系统提示','关闭可选提示词']}],
   ['每日巡视','每日状态巡视时刻、记录与保留时长','scan-heart','manage','maintenance',{subtab:'patrol',aliases:['巡视','状态巡视']}],
   ['回复诊断','当前会话最近回复的组成、耗时与诊断详情','stethoscope','manage','maintenance',{subtab:'reply-diagnostics',aliases:['消息诊断','回复排障']}],
   ['资料与维护','插件存储空间占用、数据库体检与一键瘦身','database','manage','data',{subtab:'storage',aliases:['存储管理','插件存储','数据清理','数据库瘦身','数据库体检','一键瘦身','VACUUM']}],
@@ -6738,15 +6740,20 @@ const searchIndex=[
   ['备份与还原','创建、校验与还原插件数据备份','archive','manage','data',{subtab:'backup',aliases:['备份','还原','恢复']}],
   ['旧版资料迁入','从旧版数据目录迁入角色与历史资料','folder-input','manage','data',{subtab:'migration',aliases:['迁移','旧版数据']}],
   ['配置导入导出','导出脱敏配置快照或从文件导入','arrow-up-down','manage','data',{subtab:'port',aliases:['导出配置','导入配置']}],
+  ['设置层管理','查看全局/角色/关系/会话覆盖差异，安全删除多余设置层与一键清理空壳层','layers','manage','data',{subtab:'layers',aliases:['删除设置层','设置层','配置层级','空壳层清理','空壳层','幽灵层','恢复继承','清除覆盖','清除窗口覆盖']}],
   ['账号与会话','陪伴通用模型（全局默认）、Bot 账号、角色映射与跨平台共享窗口绑定','power','manage','host',{aliases:['Bot 账号','角色映射','会话','私聊目标','陪伴通用模型','共享启动模型','插件启动模型','全局默认模型','跨平台','跨平台共用','共享角色','微信']}],
   ['开始使用','首次连接、陪伴通用模型、选择对象、内置部署技能与快速配置','rocket','manage','setup',{aliases:['首次连接','引导','新手配置','陪伴通用模型','快速配置','部署指南']}],
   ['内置部署技能','插件内置中文 Agent Skill（companion-deployment），覆盖安装升级、绑定与排障','book-open-text','manage','setup',{aliases:['skill','skills','技能','内置技能','agent skill','companion-deployment','部署技能','SKILL.md']}],
   ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone',{aliases:['ADB','手机操作','安卓']}],
   ['手机端连接','陪伴终端配对、网关与上报','link-2','manage','mobile',{aliases:['陪伴终端','配对','网关','手机上报']}],
-  ['外观与设置','主题、密度、圆角、字号与动效','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式']}],
+  ['外观与设置','主题、密度、圆角、字号、动效与提示引导','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式','放大辅助文字','记忆搭档提醒']}],
   ['自定义左上角图标','上传、裁剪并更换陪伴小屋左上角品牌图标，支持一键恢复默认','image-plus','manage','appearance',{openBrandIcon:true,aliases:['自定义图标','左上角图标','面板图标','陪伴小屋图标','更换图标','brand icon','zdytb','zsjtb']}],
-  ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
+  ['游戏棋桌','聊天内棋类、派对游戏房间与内置游戏扩展设置','gamepad-2','manage','all',{nativeExtension:{id:'game',field:'',inline:false},aliases:['共同游玩','五子棋','象棋','海龟汤','游戏扩展']}],
+  ['直播与表演','Live2D、VTube Studio、OBS、弹幕与实时表演设置','radio','manage','all',{nativeExtension:{id:'live',field:'',inline:false},aliases:['Live2D','VTube Studio','OBS','SoulLink','直播扩展']}],
+  ['全部功能','全局功能开关地图与生态联动总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览','B站联动','LivingMemory 兼容']}],
 ];
+const NAV_ROUTES=searchIndex;
+window.CompanionSearchRegistry?.registerNavRoutes?.(NAV_ROUTES);
 const configSearchLocations={
   'device.phone':{next:'manage',tab:'phone',root:'#phoneAdbWorkspace'},
   quota:{next:'manage',tab:'output',outputTab:'visual',root:'#imageControlWorkspace'},
@@ -7372,6 +7379,11 @@ function focusTokenTaskWorkbench(target,jump,attempt=0){
 async function openSearchPage(data){
   if(!Array.isArray(data))return false;
   const [,,,routeKind,tab,opts={}]=data;
+  if(opts.nativeExtension){
+    window.CompanionNativeExtensionPanel?.focusField?.(opts.nativeExtension.id,opts.nativeExtension.field||'');
+    showDetail('cap-'+opts.nativeExtension.id);
+    return true;
+  }
   if(routeKind==='home-section'){goHomeSection(tab);return true;}
   if(!routeKind){showDetail(tab);return true;}
   const jump=++tokenTaskSettingsJump;
@@ -7382,7 +7394,9 @@ async function openSearchPage(data){
   requestAnimationFrame(()=>{
     if(jump!==tokenTaskSettingsJump)return;
     if(opts.modelsTab)window.CompanionModelsPage?.selectTab?.(opts.modelsTab,{notify:false});
+    if(opts.modelsSub)window.CompanionModelsPage?.selectSub?.(opts.modelsSub);
     if(opts.outputTab)activateOutputTab(opts.outputTab,{focus:true,scroll:true});
+    if(opts.expressionModule)activateExpressionModule(opts.expressionModule);
     if(opts.perceptionTab)activatePerceptionTab(opts.perceptionTab,{focus:true,scroll:true});
     if(opts.understandingTab)window.CompanionUnderstandingPage?.select?.(opts.understandingTab,{focus:true});
     if(opts.decisionView)window.CompanionDecisionPage?.setView?.(opts.decisionView);

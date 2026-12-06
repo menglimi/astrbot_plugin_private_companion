@@ -19,7 +19,8 @@ from starlette.requests import Request
 from astrbot_host.account_session_api import AccountSessionWebAPI
 from astrbot_host.page_api import PREFIX
 from astrbot_host.search_catalog import build_search_catalog
-from tools.audit_search_coverage import run_audit
+from companion_v2.system_prompts.catalog import ENTRIES as SYSTEM_PROMPT_ENTRIES
+from tools.audit_search_coverage import run_audit, verify_index_html_search_script_order
 
 
 class SearchCatalogUnitTests(unittest.TestCase):
@@ -37,9 +38,14 @@ class SearchCatalogUnitTests(unittest.TestCase):
             }
         )
         catalog = build_search_catalog(fake_controller)
-        self.assertEqual(catalog["version"], 1)
-        self.assertGreaterEqual(len(catalog["model_tasks"]), 25)
+        self.assertEqual(catalog["version"], 2)
+        self.assertGreaterEqual(len(catalog["model_tasks"]), 26)
         self.assertEqual(len(catalog["plugin_config"]), 120)
+        self.assertEqual(len(catalog["system_prompts"]), len(SYSTEM_PROMPT_ENTRIES))
+        self.assertGreaterEqual(len(catalog["system_prompts"]), 29)
+        self.assertGreaterEqual(catalog["field_registry"]["group_count"], 30)
+        self.assertGreaterEqual(catalog["field_registry"]["field_count"], 800)
+        self.assertGreaterEqual(len(catalog["external_providers"]), 10)
 
         by_path = {item["path"]: item for item in catalog["plugin_config"]}
         self.assertIs(by_path["performance.enabled"]["current_value"], True)
@@ -72,19 +78,60 @@ class SearchCatalogUnitTests(unittest.TestCase):
                 self.assertNotIn("current_value", item)
 
         ext_counts = {ext["id"]: ext["field_count"] for ext in catalog["native_extensions"]}
-        self.assertEqual(ext_counts, {"game": 28, "live": 157, "reality": 50, "together": 42})
+        self.assertEqual(ext_counts, {"game": 28, "live": 157, "reality": 50, "together": 45})
 
     def test_automated_search_coverage_audit_gate_passes(self):
         result = run_audit()
         self.assertTrue(result["ok"], f"Search coverage audit failed: {result['errors']}")
         self.assertEqual(result["errors"], [])
+        self.assertEqual(result["catalog_version"], 2)
         self.assertEqual(result["conf_schema_visible_count"], 120)
-        self.assertGreaterEqual(result["models_page_task_count"], 25)
-        self.assertEqual(result["frontend"]["native_extension_fields"], 277)
+        self.assertGreaterEqual(result["models_page_task_count"], 26)
+        self.assertEqual(result["system_prompts_count"], len(SYSTEM_PROMPT_ENTRIES))
+        self.assertGreaterEqual(result["field_registry_groups"], 30)
+        self.assertGreaterEqual(result["field_registry_fields"], 800)
+        self.assertGreaterEqual(result["external_providers_count"], 10)
+        self.assertEqual(result["frontend"]["native_extension_fields"], 280)
+        self.assertEqual(result["frontend"]["system_prompts_count"], len(SYSTEM_PROMPT_ENTRIES))
+        self.assertGreaterEqual(result["frontend"]["registered_module_sources"], 9)
         self.assertEqual(result["frontend"]["learning_subtabs_count"], 8)
         self.assertGreaterEqual(result["frontend"]["performance_tuning_count"], 13)
-        self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 57)
-        self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1250)
+        self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 70)
+        self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1350)
+        self.assertGreaterEqual(len(result["index_html_search_registrants"]), 8)
+
+    def test_index_html_search_script_order_gate_catches_premature_registration(self):
+        errors, registrants = verify_index_html_search_script_order()
+        self.assertEqual(errors, [])
+        for expected in (
+            "appearance-page.js",
+            "decision-page.js",
+            "image-materials-page.js",
+            "layers-page.js",
+            "maintenance-page.js",
+            "models-page.js",
+            "output-page.js",
+            "role-profile-transfer.js",
+        ):
+            self.assertIn(expected, registrants)
+
+        with TemporaryDirectory(prefix="search-order-") as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "index.html").write_text(
+                '<script defer src="early-mod.js?v=1"></script>\n'
+                '<script defer src="search-engine.js?v=1"></script>\n',
+                encoding="utf-8",
+            )
+            (tmp_dir / "early-mod.js").write_text(
+                'window.CompanionSearchRegistry?.register?.("early", () => []);\n',
+                encoding="utf-8",
+            )
+            (tmp_dir / "search-engine.js").write_text("// engine\n", encoding="utf-8")
+            bad_errors, _ = verify_index_html_search_script_order(tmp_dir)
+            self.assertTrue(
+                any("early-mod.js" in msg and "loads BEFORE" in msg for msg in bad_errors),
+                f"Expected load-order violation, got: {bad_errors}",
+            )
 
 
 class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
@@ -125,10 +172,13 @@ class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
         ok = await self._request()
         self.assertEqual(ok["status"], "ok")
         data = ok["data"]
-        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["version"], 2)
         self.assertEqual(len(data["plugin_config"]), 120)
         self.assertEqual(len(data["native_extensions"]), 4)
-        self.assertGreaterEqual(len(data["model_tasks"]), 25)
+        self.assertGreaterEqual(len(data["model_tasks"]), 26)
+        self.assertEqual(len(data["system_prompts"]), len(SYSTEM_PROMPT_ENTRIES))
+        self.assertGreaterEqual(data["field_registry"]["field_count"], 800)
+        self.assertGreaterEqual(len(data["external_providers"]), 10)
 
 
 class FallbackProviderSaveTests(unittest.IsolatedAsyncioTestCase):

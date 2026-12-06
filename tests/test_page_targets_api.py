@@ -442,11 +442,11 @@ class SinglePageTests(PageRequests, unittest.IsolatedAsyncioTestCase):
                     rf'src="/api/plugin/page/content/{re.escape(plugin_root.name)}/[^" ]+/assets/{asset}\?'
                 )
                 self.assertNotIn(f'src="assets/{asset}', html)
-        host_page = await service.resolve_plugin_page_file(plugin, "陪伴小屋", "workspaces/host/index.html")
-        host_html = host_page.read_text(encoding="utf-8")
-        self.assertRegex(host_html, r'<script src="app\.js(?:\?[^\"]*)?" defer></script>')
-        self.assertIn('id="topology-canvas"', host_html)
-        self.assertIn("embedded-bridge.js", host_html)
+        host_bundle = await service.resolve_plugin_page_file(plugin, "陪伴小屋", "workspace-bundles/host.js")
+        host_bundle_text = host_bundle.read_text(encoding="utf-8")
+        self.assertIn('CompanionWorkspaceBundle["host"]', host_bundle_text)
+        self.assertIn('topology-canvas', host_bundle_text)
+        self.assertIn("companion-workspace", host_bundle_text)
         content = NS(root_dir_name="astrbot_plugin_content_companion", reserved=False)
         self.assertNotIn("framework-preview-v1", [p.name for p in await service.discover_plugin_pages(content)])
 

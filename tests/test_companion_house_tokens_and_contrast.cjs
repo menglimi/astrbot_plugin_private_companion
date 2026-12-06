@@ -195,9 +195,11 @@ test("三大嵌入式工作区（persona / designer / relationships）补齐六�
 
   for (const [name, canonicalPath] of workspaces) {
     const css = fs.readFileSync(canonicalPath, "utf8");
-    const projected = fs.readFileSync(path.join(PAGE, "workspaces", name, "style.css"), "utf8");
-    assert.equal(projected.replace(/\r\n/g, "\n").trim(), css.replace(/\r\n/g, "\n").trim(),
-      `workspaces/${name}/style.css 与源码页不同步`);
+    assert.ok(!fs.existsSync(path.join(PAGE, "workspaces", name, "style.css")),
+      `workspaces/${name}/style.css 重复副本应已移除，统一从规范源码打包`);
+    const bundleText = fs.readFileSync(path.join(PAGE, "workspace-bundles", `${name}.js`), "utf8");
+    const marker = JSON.stringify(css.replace(/\r\n/g, "\n").trim().slice(0, 120)).slice(1, -1);
+    assert.ok(bundleText.includes(marker), `workspace-bundles/${name}.js 未同步规范样式`);
 
     const themes = extractThemeMaps(css);
     for (const id of ["dawn", "courtyard", "dusk", "night", "walnut", "contrast"]) {
