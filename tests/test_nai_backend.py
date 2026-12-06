@@ -313,3 +313,33 @@ class NAIBackendTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("secret.example", diag["detail"])
                 self.assertNotIn("sk-abcdef1234567890", diag["detail"])
                 self.assertNotIn("pst-novelaiSecretToken99", diag["detail"])
+
+    def test_nai5_backend_enriches_tool_prompt_schema_only_for_v5_tag_mode(self):
+        from astrbot_host.core_reply_image_prompt import core_image_tool_contract
+
+        for model_name in ("nai-diffusion-5-full", "nai-diffusion-5-curated", "nai5", "nai5-curated"):
+            _, v5_params = core_image_tool_contract(
+                "image.generate",
+                "",
+                {"properties": {"prompt": {"type": "string"}}},
+                image_values={"nai_backend": True, "nai_model": model_name, "prompt_format": "nai"},
+            )
+            desc = v5_params["properties"]["prompt"]["description"]
+            self.assertIn("NovelAI Diffusion V5", desc)
+            self.assertIn("1.3::tag::", desc)
+
+        _, v45_params = core_image_tool_contract(
+            "image.generate",
+            "",
+            {"properties": {"prompt": {"type": "string"}}},
+            image_values={"nai_backend": True, "nai_model": "nai-diffusion-4-5-full", "prompt_format": "nai"},
+        )
+        self.assertEqual(v45_params["properties"]["prompt"]["description"], "画面描述。")
+
+        _, natural_params = core_image_tool_contract(
+            "image.generate",
+            "",
+            {"properties": {"prompt": {"type": "string"}}},
+            image_values={"nai_backend": True, "nai_model": "nai-diffusion-5-full", "prompt_format": "natural"},
+        )
+        self.assertEqual(natural_params["properties"]["prompt"]["description"], "画面描述。")
