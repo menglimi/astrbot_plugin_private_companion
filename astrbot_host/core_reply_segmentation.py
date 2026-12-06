@@ -464,7 +464,13 @@ def prepare_core_reply_segmentation(event):
                 raise
         if already_native_parts:
             source = getattr(getattr(event, "get_result", lambda: None)(), "chain", ())
-            count = max(1, sum(isinstance(part, Plain) for part in source))
+            plain_parts = [part for part in source if isinstance(part, Plain)]
+            count = max(1, len(plain_parts))
+            if state["sent"] == 0:
+                init_core_voice_segment_prefetch(
+                    core, prepared, tuple(MessageChain(chain=[part]) for part in plain_parts),
+                    event=event, native_parts=True,
+                )
             core["voice_segment_index"], core["voice_segment_count"] = state["sent"], count
             core["outbound_first_text_segment"] = 0
             attempts = core["send_attempts"]
@@ -477,6 +483,8 @@ def prepare_core_reply_segmentation(event):
                 state["stopped"] = True
                 raise
             finally:
+                if state["stopped"] or core.get("reply_interrupted") or state["sent"] >= count:
+                    await cancel_core_voice_segment_prefetch(core)
                 core.pop("voice_segment_index", None)
                 core.pop("voice_segment_count", None)
                 core.pop("outbound_first_text_segment", None)
@@ -501,7 +509,7 @@ def prepare_core_reply_segmentation(event):
             parts = (collapse_segments_for_t2i(message, parts),)
         first_text_segment = next((index for index, part in enumerate(parts)
                                    if sent_core_text(part).strip()), 0)
-        init_core_voice_segment_prefetch(core, prepared, parts)
+        init_core_voice_segment_prefetch(core, prepared, parts, event=event)
         try:
             for index, part in enumerate(parts):
                 if state["stopped"] or core.get("silent_suppressed"):
