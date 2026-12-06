@@ -302,7 +302,7 @@ function navigationDestination(next,tab='',subtab=''){
       :tab==='models'?(MODEL_TABS.includes(subtab)?subtab:'fn')
       :tab==='decision'?(['overview','laya','response','tempo','safety','guard','group'].includes(subtab)?subtab:'')
       :tab==='expression'?(['text','segment','style','cleanup','voice','components','checks','timing','platform','reaction','group'].includes(subtab)?subtab:'')
-      :tab==='maintenance'?(['diagnostics','delivery','reply-diagnostics','cache','efficiency','recent','prompts','system-prompts','logs','patrol'].includes(subtab)?subtab:'')
+      :tab==='maintenance'?(['diagnostics','delivery','reply-diagnostics','cache','efficiency','recent','prompts','system-prompts','logs','patrol','context-editor'].includes(subtab)?subtab:'')
         :tab==='data'?(['storage','tuning','backup','migration','port','layers'].includes(subtab)?subtab:'storage')
         :tab==='memory'?(['records','settings'].includes(subtab)?subtab:'')
         :tab==='perception'?(['environment','models','news','screen','balance','recall','injection'].includes(subtab)?subtab:'')
@@ -1121,7 +1121,7 @@ function renderSectionPanel(id){
   if(!renderer)return renderHomePanel();
   const headerActions = id === 'expression' || id === 'decision'
     ? '<a class="text-button reply-diagnostics-link" href="#manage/maintenance/reply-diagnostics">查看本会话回复诊断</a>'
-    : id === 'maintenance' && maintenancePane !== 'patrol' && maintenancePane !== 'reply-diagnostics'
+    : id === 'maintenance' && !['patrol', 'reply-diagnostics', 'context-editor'].includes(maintenancePane)
       ? `<button class="button small shell-panel-secondary-action" type="button" data-maint-open-patrol>${I('clipboard-check')}<span>每日巡视设置</span></button>`
       : '';
   const icon=id==='phone'?'smartphone':id==='mobile'?'link-2':'settings-2';
@@ -1339,6 +1339,10 @@ function mountPanelWorkspaces(){
   guarded('本会话回复诊断',()=>diagnosticsHost
     ?window.CompanionReplyDiagnostics?.mount(diagnosticsHost)
     :window.CompanionReplyDiagnostics?.unmount());
+  const contextEditorHost=$('#contextEditorWorkspace');
+  guarded('上下文编辑器',()=>contextEditorHost
+    ?window.CompanionContextEditorPanel?.mount(contextEditorHost)
+    :window.CompanionContextEditorPanel?.unmount());
   if(!$('#setupGuideHost')&&!$('#legacyMigrationWorkspace'))guarded('首次配置引导卸载',()=>unmountSetupGuide());
   const roleStateHost=$('#roleStateWorkspace');
   const roleWeatherHost=$('#perceptionRoleWeatherWorkspace');
@@ -4693,6 +4697,7 @@ function renderMaintenancePageOriginal(){
     <section class="content-panel" aria-labelledby="reply-diagnostics-heading"><h3 id="reply-diagnostics-heading">当前会话的回复诊断</h3>
       <div id="replyDiagnosticsWorkspace">${consoleLoading('正在打开回复诊断…')}</div></section></div>`;
   if(maintenancePane==='patrol')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" aria-current="page">每日巡视</button></nav><section id="roleStateWorkspace" data-state-section="patrol" aria-label="每日巡视维护设置"></section></div>`;
+  if(maintenancePane==='context-editor')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">上下文编辑器</button></nav><section id="contextEditorWorkspace" aria-label="可视化上下文编辑器"></section></div>`;
   return `<div class="maintenance-page"><section id="maintenanceWorkspace" aria-label="运行诊断与排障"></section></div>`;
 }
 function renderExpressionLearning(){
@@ -5307,9 +5312,9 @@ const allFunctionsGroups=[
     ['output','shapes','产出','图像生成、作品、素材与创作'],
   ]],
   ['数据与维护',[
-    ['maintenance','settings-2','治理与维护','运行诊断、缓存、效率与巡护',[
+    ['maintenance','settings-2','治理与维护','运行诊断、缓存、效率、上下文编辑与巡护',[
       ['诊断','diagnostics'],['缓存','cache'],['效率','efficiency'],['最近','recent'],
-      ['提示词','prompts'],['巡护','patrol']]],
+      ['提示词','prompts'],['上下文编辑','context-editor'],['巡护','patrol']]],
     ['data','database','资料与维护','存储、性能调优、备份与迁移',[
       ['存储','storage'],['性能调优','tuning'],['备份','backup'],['迁移','migration']]],
   ]],
@@ -6733,6 +6738,7 @@ const searchIndex=[
   ['系统提示词','编辑角色级系统提示词并按场景预览上下文与预算','scroll-text','manage','maintenance',{subtab:'system-prompts',aliases:['提示词预览','场景预览','核心回复策略','reply_policy','proactive_judge','上下文预算','系统提示']}],
   ['每日巡视','每日状态巡视时刻、记录与保留时长','scan-heart','manage','maintenance',{subtab:'patrol',aliases:['巡视','状态巡视']}],
   ['回复诊断','当前会话最近回复的组成、耗时与诊断详情','stethoscope','manage','maintenance',{subtab:'reply-diagnostics',aliases:['消息诊断','回复排障']}],
+  ['上下文编辑器','可视化检索、编辑、插入、删除原生对话历史并支持 30 份快照回滚','file-pen-line','manage','maintenance',{subtab:'context-editor',aliases:['对话历史编辑','上下文回滚','快照回滚']}],
   ['资料与维护','插件存储空间占用、数据库体检与一键瘦身','database','manage','data',{subtab:'storage',aliases:['存储管理','插件存储','数据清理','数据库瘦身','数据库体检','一键瘦身','VACUUM']}],
   ['性能调优','五档性能预设（自动/省内存/平衡/高性能/兼容稳妥）与高级微调','gauge','manage','data',{subtab:'tuning',aliases:['性能档位','极简','极简模式','极简网页模式','省内存','低配机','平衡推荐','高性能','兼容稳妥','机械硬盘','HDD','卡顿','防卡顿']}],
   ['备份与还原','创建、校验与还原插件数据备份','archive','manage','data',{subtab:'backup',aliases:['备份','还原','恢复']}],
