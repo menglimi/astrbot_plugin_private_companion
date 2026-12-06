@@ -324,13 +324,17 @@ class ConflictGateAndProactiveVisualWorthyTests(unittest.IsolatedAsyncioTestCase
         staged = write_output(json.dumps({"text": "窗边光影真好", "visual_worthy": False}, ensure_ascii=False), 0.85)
         self.assertIs(staged["visual_worthy"], False)
 
-        # Invalid visual_worthy type or on skip is rejected cleanly.
+        # Invalid visual_worthy type or truthy flag on skip is rejected cleanly; falsy flag on skip is tolerated.
         for bad in (
             {"decision": "send", "text": "正文", "visual_worthy": "yes"},
-            {"decision": "skip", "text": "", "visual_worthy": False},
+            {"decision": "skip", "text": "", "visual_worthy": True},
         ):
             with self.assertRaises(ValueError):
                 contact_output(json.dumps(bad, ensure_ascii=False))
+        self.assertEqual(
+            contact_output(json.dumps({"decision": "skip", "text": "", "visual_worthy": False}, ensure_ascii=False)),
+            (None, None),
+        )
 
         # visual_worthy takes precedence over bag-of-words with 0 extra JEV/LLM calls!
         jev_mock = NS(classify_multimodal_gate=AsyncMock(return_value={"status": "ok", "visual_scene_worthy": "skip"}))

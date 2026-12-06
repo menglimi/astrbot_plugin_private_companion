@@ -225,12 +225,19 @@ class ContactRhythm:
         if row is None:
             return None
         try:
-            purpose = json.loads(row["record_json"]).get("purpose")
+            record = json.loads(row["record_json"])
         except (TypeError, ValueError):
             return None
-        delivered_at = (datetime.fromisoformat(row["delivered_at"])
-                        if row["delivered_at"] else None)
-        return {"contact_id": row["contact_id"], "created_at": datetime.fromisoformat(row["created_at"]),
+        if not isinstance(record, dict):
+            return None
+        purpose = record.get("purpose")
+        try:
+            created_at = datetime.fromisoformat(row["created_at"])
+            delivered_at = (datetime.fromisoformat(row["delivered_at"])
+                            if row["delivered_at"] else None)
+        except (TypeError, ValueError):
+            return None
+        return {"contact_id": row["contact_id"], "created_at": created_at,
                 "delivered_at": delivered_at,
                 "purpose": purpose if isinstance(purpose, str) else ""}
 
@@ -290,9 +297,12 @@ class ContactRhythm:
         if row is None:
             return False
         try:
-            purpose = json.loads(row["record_json"]).get("purpose")
+            record = json.loads(row["record_json"])
         except (TypeError, ValueError):
             return False
+        if not isinstance(record, dict):
+            return False
+        purpose = record.get("purpose")
         if purpose not in BURST_ORIGIN_PURPOSES:
             return False
         if row["delivered_at"] is None:

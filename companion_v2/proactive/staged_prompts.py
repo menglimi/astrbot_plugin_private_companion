@@ -23,7 +23,8 @@ from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
 from .prompt_templates import effective_template
 from .prompts import (DIAGNOSTIC_PRESENTATION_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION, INSOMNIA_GREETING_INSTRUCTION,
                       ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
-                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, resolve_purpose_guidance,
+                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, normalize_contact_decision_data,
+                      parse_contact_json_object, resolve_purpose_guidance,
                       split_proactive_role_instruction)
 
 
@@ -122,13 +123,24 @@ def plan_request_for(base, job, records, *, preferences=None, prompt_overrides=N
 
 
 def plan_output(text):
-    data = json.loads(text)
-    if type(data) is not dict or data.get("decision") not in ("send", "skip"):
+    raw_data = parse_contact_json_object(text, required_keys=("decision", "decision_confidence"))
+    allowed_keys = {"decision", "decision_confidence", "skip_reason", "angle", "facts", "avoid"}
+    if type(raw_data) is not dict or set(raw_data) - allowed_keys or raw_data.get("decision") not in ("send", "skip"):
         raise ValueError("contact plan requires send or skip")
+    data = normalize_contact_decision_data(raw_data, required_keys=("decision", "decision_confidence"))
     confidence = data.get("decision_confidence")
     if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
         raise ValueError("contact plan requires bounded confidence")
     if data["decision"] == "skip":
+        # Tolerate empty brief placeholders ("", []) alongside null emitted by
+        # strict-schema providers on skip, while rejecting non-empty brief content.
+        for key in ("angle", "facts", "avoid"):
+            if key in data:
+                val = data[key]
+                if (key == "angle" and val == "") or (key in ("facts", "avoid") and val == []):
+                    data.pop(key)
+                else:
+                    raise ValueError("skipped contact plan requires one reason")
         if set(data) != {"decision", "decision_confidence", "skip_reason"} or data["skip_reason"] not in SKIP_REASONS:
             raise ValueError("skipped contact plan requires one reason")
     else:
@@ -220,11 +232,13 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
 
 
 def write_output(text, confidence):
-    data = json.loads(text)
+    raw_data = parse_contact_json_object(text, required_keys=("text",))
     allowed = {"text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
                "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy",
                "coverage", "coverage_quote"}
-    if (type(data) is not dict or set(data) - allowed or type(data.get("text")) is not str
-            or not data["text"].strip()):
+    if type(raw_data) is not dict or set(raw_data) - allowed:
+        raise ValueError("contact writing requires a body without a send decision")
+    data = normalize_contact_decision_data(raw_data, required_keys=("text",))
+    if type(data.get("text")) is not str or not data["text"].strip():
         raise ValueError("contact writing requires a body without a send decision")
     return {"decision": "send", "decision_confidence": confidence, **data}

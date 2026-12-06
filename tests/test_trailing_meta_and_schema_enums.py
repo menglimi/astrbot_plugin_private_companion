@@ -668,16 +668,20 @@ class SchemaEnumsAndKvCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertTrue(is_proactive_visual_scene_worthy("想给你看个小东西", visual_scene_worthy=True))
         self.assertTrue(is_proactive_visual_scene_worthy("窗边晚霞真美", visual_scene_worthy=None))
 
-        # Validation rejects invalid enum values and media hints on skip.
+        # Validation rejects invalid enum values and truthy/non-empty media hints on skip.
         for bad in (
             {"decision": "send", "text": "正文", "image_subject_mode": "edit_preserve"},
             {"decision": "send", "text": "正文", "visual_scene_worthy": "yes"},
             {"decision": "send", "text": "正文", "voice_worthy": 1},
-            {"decision": "skip", "text": "", "visual_scene_worthy": False},
+            {"decision": "skip", "text": "", "visual_scene_worthy": True},
+            {"decision": "skip", "text": "", "image_subject_mode": "character"},
         ):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     contact_output(json.dumps(bad, ensure_ascii=False))
+        self.assertEqual(contact_output(json.dumps(
+            {"decision": "skip", "text": "", "visual_scene_worthy": False, "voice_worthy": False},
+            ensure_ascii=False)), (None, None))
         self.assertEqual(PROACTIVE_IMAGE_SUBJECT_MODES, ("character", "scene_only"))
 
         # ProactiveContacts._expression_plans respects authoritative voice_worthy.
