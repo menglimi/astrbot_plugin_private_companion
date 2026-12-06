@@ -7,6 +7,7 @@ import json
 from companion_v2.execution.models import TaskError, digest, require, stamp
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ReferenceValidationError
+from companion_v2.sources.dependencies import validation_batch
 
 from .management import RoleGrowthManagement
 from .models import GrowthState
@@ -49,12 +50,12 @@ class GrowthProgressManagement:
             if experience is None or receipt_fingerprint(experience) != source["receipt_hash"]:
                 raise TaskError("growth_progress_receipt_changed", "completed receipt changed or was withdrawn")
             record = self.growth._record(row["growth_id"], owner, context)
-            if (record.revision != row["base_revision"] or record.state not in
-                    (GrowthState.ACTIVE, GrowthState.PAUSED) or record.created_at > experience.occurred_at):
-                raise TaskError("growth_revision_conflict", "growth target changed after the suggestion")
             unavailable = self.growth._unavailable(record, context, at)
             if unavailable:
                 raise TaskError(unavailable, "original growth evidence is no longer available")
+            if (record.revision != row["base_revision"] or record.state not in
+                    (GrowthState.ACTIVE, GrowthState.PAUSED) or record.created_at > experience.occurred_at):
+                raise TaskError("growth_revision_conflict", "growth target changed after the suggestion")
             for item in experience.sources:
                 if item.scope != context.scope:
                     raise TaskError("source_scope_mismatch", "receipt evidence belongs to another private scope")
@@ -66,13 +67,23 @@ class GrowthProgressManagement:
         except (KeyError, TypeError, ValueError) as error:
             raise TaskError("growth_progress_receipt_changed", "stored receipt identity is invalid") from error
 
+    def _readable_record(self, growth_id, owner, context, at):
+        """Return the target record only when it stays authorized and source-readable in this scope."""
+        try:
+            record = self.growth._record(growth_id, owner, context)
+        except TaskError:
+            return None
+        if self.growth._unavailable(record, context, at) is not None:
+            return None
+        return record
+
     @outcome
     def list(self, *, operator, context, limit=20, after_id=None):
         if type(limit) is not int or not 1 <= limit <= 50 or (after_id is not None and
                 (type(after_id) is not str or not after_id.strip() or len(after_id) > 512)):
             raise TaskError("growth_progress_query_invalid", "invalid review page")
         at = self.ledger.now()
-        with self.runtime.read_snapshot():
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
             owner, policy_revision = self.growth._authorize(operator, context, at)
             rows = self.runtime.read_all("""SELECT * FROM role_growth_progress_reviews
                 WHERE owner_key = ? AND scope_key = ? AND state = 'pending'
@@ -87,15 +98,19 @@ class GrowthProgressManagement:
                 except TaskError as error:
                     unavailable = error.code
                     source = None
-                    record = None
-                items.append({"review_id": row["review_id"], "growth_id": row["growth_id"],
+                    record = self._readable_record(row["growth_id"], owner, context, at)
+                item = {"review_id": row["review_id"], "growth_id": row["growth_id"],
                     "base_revision": row["base_revision"], "growth_title": record.title if record else None,
                     "progress_note": row["progress_note"] if unavailable is None else None,
                     "evidence": evidence if unavailable is None else [],
                     "receipt_stream": source["stream"] if source else None,
                     "created_at": row["created_at"], "unavailable_reason": unavailable,
                     "actions": ["accept", "reject"] if unavailable is None else ["reject"],
-                    "view_token": self._token(operator, context, row, policy_revision)})
+                    "view_token": self._token(operator, context, row, policy_revision)}
+                if record is not None:
+                    item["current_revision"] = record.revision
+                    item["current_state"] = record.state.value
+                items.append(item)
             return {"items": items, "next_cursor": rows[limit - 1]["review_id"] if len(rows) > limit else None,
                 "context_key": context.key, "role_id": owner.persona_id}
 

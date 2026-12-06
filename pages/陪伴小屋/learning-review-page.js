@@ -19,6 +19,12 @@ window.CompanionLearningReviewPage = (() => {
     play:"玩笑",tease:"打趣",intimacy:"亲昵",boundary:"边界",emotion:"情绪表达",casual:"闲聊",
     proactive:"主动联系",any:"不限"};
   const ERRORS = {growth_view_stale:"记录已变化，请重新读取。",growth_progress_decided:"这条进展已经处理。",
+    growth_revision_conflict:"该成长目标已更新至新版本，请重新读取后驳回这条旧进展建议。",
+    growth_progress_receipt_changed:"这条进展对应的原始经历记录已变更或撤回，请重新读取后驳回。",
+    growth_progress_review_unavailable:"这条进展审阅记录已失效，请重新读取列表。",
+    growth_record_unavailable:"对应的成长目标已不存在或不在当前授权范围内，请重新读取。",
+    source_scope_mismatch:"原始依据所属会话范围与当前视图不一致，无法采纳。",
+    source_revoked:"关联的原始依据已撤回，无法采纳。",source_expired:"关联的原始依据已过期，无法采纳。",
     expression_view_stale:"候选已变化，请重新读取。",expression_decided:"这条规则已经处理。",
     self_review_view_stale:"指导已变化，请重新读取。",self_review_decided:"这条指导已经处理。",
     bridge_unavailable:"连接暂不可用，请重新读取。",staging_not_initialized:"角色数据尚未加载，请重新读取。"};
@@ -27,10 +33,66 @@ window.CompanionLearningReviewPage = (() => {
     expression_rule_review_revoked: "相关样本审批已撤回或驳回，无法采纳。",
     expression_sample_changed: "依据原文已不可读取，无法采纳，只能驳回。",
     expression_applicability_invalid: "适用条件格式无效，无法采纳，只能驳回。",
+    growth_revision_conflict: "该成长目标已更新至新版本，这条基于旧版本的进展建议已过期，直接驳回清理即可。",
+    growth_progress_receipt_changed: "这条进展对应的原始经历记录已变更或撤回，无法再采纳，只能驳回。",
+    growth_progress_review_unavailable: "这条进展审阅记录已失效，请刷新列表或驳回清理。",
+    growth_record_unavailable: "对应的成长目标已不存在或不在当前授权范围内，无法采纳，只能驳回。",
+    growth_management_invalid: "对应的成长目标标识无效，无法采纳，只能驳回。",
+    source_scope_mismatch: "原始依据所属会话范围与当前视图不一致，无法采纳，只能驳回。",
+    source_revoked: "关联的原始依据已撤回，无法采纳，只能驳回。",
+    source_expired: "关联的原始依据已过期，无法采纳，只能驳回。",
+    source_not_found: "关联的原始依据已不存在，无法采纳，只能驳回。",
+    source_not_active: "关联的原始依据尚未生效，暂时无法采纳，只能驳回。",
+    source_reference_mismatch: "关联的原始依据版本已变化，无法采纳，只能驳回。",
+    source_reference_invalid: "关联的原始依据标识无效，无法采纳，只能驳回。",
+    source_audience_denied: "当前对象无权读取关联的原始依据，无法采纳，只能驳回。",
+    source_content_changed: "关联的原始依据内容已变更，无法采纳，只能驳回。",
+    source_dependency_unavailable: "关联的上游依据已不可读取，无法采纳，只能驳回。",
+    source_dependency_expired: "关联的上游依据已过期，无法采纳，只能驳回。",
+    source_dependency_cycle: "关联的依据链存在异常循环，无法采纳，只能驳回。",
+    source_owner_unavailable: "关联的原始依据来源暂不可用，无法采纳，只能驳回。",
+    source_owner_invalid: "关联的原始依据校验未通过，无法采纳，只能驳回。",
+    source_unavailable: "关联的原始依据已不可读取，无法采纳，只能驳回。",
+    memory_activity_receipt_invalid: "这条进展对应的原始活动记录无效，无法采纳，只能驳回。",
+    memory_activity_receipt_unavailable: "这条进展对应的原始活动记录已不可读取，无法采纳，只能驳回。",
+    memory_activity_receipt_unconfirmed: "这条进展对应的原始活动尚未确认完成，无法采纳，只能驳回。",
+    memory_activity_receipt_changed: "这条进展对应的原始活动记录已变更，无法采纳，只能驳回。",
+    journal_dependency_changed: "这条进展对应的日记记录已修改或撤回，无法采纳，只能驳回。",
+    journal_unavailable: "这条进展对应的日记记录已不可读取，无法采纳，只能驳回。",
+    life_context_scope: "原始经历记录所属会话范围与当前视图不一致，无法采纳，只能驳回。",
+    life_context_not_active: "原始经历记录当前尚未生效，无法采纳，只能驳回。",
+    self_review_evidence_changed: "这条复盘对应的原始依据已变更或重置，无法采纳，只能驳回。",
+    self_review_item_unavailable: "这条复盘指导已失效，请刷新列表或驳回清理。",
   };
   const e = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const norm = value => typeof value === "string" ? value.trim() : "";
-  const unavailableNotice = reason => UNAVAILABLE_REASONS[norm(reason)] || "依据已不可读取，只能驳回。";
+  const positiveInt = value => Number.isInteger(value) && value > 0 ? value : null;
+  function growthRevisionConflictNotice(item) {
+    const base = positiveInt(item?.base_revision);
+    const current = positiveInt(item?.current_revision);
+    const state = norm(item?.current_state);
+    const fromBase = base ? `这条基于第 ${base} 版的进展建议已过期，直接驳回清理即可。`
+      : "这条基于旧版本的进展建议已过期，直接驳回清理即可。";
+    if (state === "achieved") {
+      return `${current ? `该成长目标已达成（当前第 ${current} 版）` : "该成长目标已达成"}，${fromBase}`;
+    }
+    if (state === "retired") {
+      return `${current ? `该成长目标已归档（当前第 ${current} 版）` : "该成长目标已归档"}，${fromBase}`;
+    }
+    if (state === "proposed") {
+      return `${current ? `该成长目标已修订至第 ${current} 版（待重新确认）` : "该成长目标已修订并等待重新确认"}，${fromBase}`;
+    }
+    if (current && (!base || current !== base)) {
+      return `该成长目标已更新至第 ${current} 版，${fromBase}`;
+    }
+    return UNAVAILABLE_REASONS.growth_revision_conflict;
+  }
+  function unavailableNotice(reasonOrItem) {
+    const item = reasonOrItem && typeof reasonOrItem === "object" ? reasonOrItem : null;
+    const code = norm(item ? item.unavailable_reason : reasonOrItem);
+    if (code === "growth_revision_conflict") return growthRevisionConflictNotice(item);
+    return UNAVAILABLE_REASONS[code] || "依据已不可读取，只能驳回。";
+  }
   const sameText = (left, right) => Boolean(left && right && left === right);
   const when = value => typeof value === "string" && Number.isFinite(Date.parse(value))
     ? new Date(value).toLocaleString("zh-CN",{hour12:false,month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "时间未知";
@@ -314,7 +376,12 @@ window.CompanionLearningReviewPage = (() => {
   }
   function subtitleFor(item) {
     if (item._type === "style") return norm(item.expression?.situation);
-    if (item._type === "growth") return "成长记录中提出的进展，等待你核实";
+    if (item._type === "growth") {
+      if (norm(item.unavailable_reason) === "growth_revision_conflict") {
+        return "该成长目标已更新，这条旧版进展建议已过期";
+      }
+      return "成长记录中提出的进展，等待你核实";
+    }
     return "每日复盘中整理出的建议，等待你确认";
   }
   function quoteFor(item, itemTitle, itemSubtitle) {
@@ -455,7 +522,7 @@ window.CompanionLearningReviewPage = (() => {
           ${current._type==="style"&&current.source_kind==="shared_pack"?`<p class="lh-review-meta">分享包 · ${e(current.source_title||"导入规则")}</p>`:""}
           ${current._type==="style"&&(current.positive_feedback||current.negative_feedback)?`<p class="lh-review-meta">明确反馈 · 认可 ${e(current.positive_feedback||0)} / 不喜欢 ${e(current.negative_feedback||0)}</p>`:""}
           ${current._type==="style"&&current.review_reason?`<p class="lh-review-feedback-reason">${e(current.review_reason)}</p>`:""}
-          ${current.unavailable_reason?`<p class="lh-review-unavailable">${e(unavailableNotice(current.unavailable_reason))}</p>`:""}
+          ${current.unavailable_reason?`<p class="lh-review-unavailable">${e(unavailableNotice(current))}</p>`:""}
           ${proof.length?`<details class="lh-review-evidence"${proof.length<=3?" open":""}><summary>依据 · ${proof.length} 条</summary><ol>${proof.map(text=>`<li>${e(text)}</li>`).join("")}</ol></details>`:""}
         </div>
         <div class="lh-review-detail-bottom">
