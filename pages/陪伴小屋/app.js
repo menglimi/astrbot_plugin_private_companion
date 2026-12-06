@@ -38,9 +38,15 @@ const initial = {
   diary:'下午的阳光落在书页上，刚好照亮了那句读了两遍的话。\n\n我把杯子挪到窗边，继续读了几页。没有急着读完，喜欢的句子就留在便签里。\n\n晚一些想出去走走。也许会路过那家还没进去过的小书店。',
   activityPaused:false,
 };
+function safeLocalGet(key){
+  try{const store=typeof localStorage!=='undefined'?localStorage:window.localStorage;return store&&typeof store.getItem==='function'?store.getItem(key):null;}catch{return null;}
+}
+function safeLocalSet(key,value){
+  try{const store=typeof localStorage!=='undefined'?localStorage:window.localStorage;if(!store||typeof store.setItem!=='function')return false;store.setItem(key,String(value));return true;}catch{return false;}
+}
 let state = structuredClone(initial);
 try {
-  const data = JSON.parse(localStorage.getItem(KEY) || localStorage.getItem(LEGACY_KEY) || 'null');
+  const data = JSON.parse(safeLocalGet(KEY) || safeLocalGet(LEGACY_KEY) || 'null');
   if(data) state={...state,...data,configSnapshotVersion:configSnapshot.version,modules:data.configSnapshotVersion===configSnapshot.version?{...state.modules,...data.modules}:state.modules};
 } catch {}
 delete state.preferences;
@@ -69,14 +75,12 @@ let outputTabId='visual';
 let selfProfileSection='identity';
 const PERSONA_MODE_IDS=['questionnaire','create','optimize'];
 function readPersonaRecreationMode(){
-  try{
-    const saved=typeof localStorage!=='undefined'&&localStorage?localStorage.getItem('companion.persona-mode'):null;
-    return PERSONA_MODE_IDS.includes(saved)?saved:'questionnaire';
-  }catch{return 'questionnaire';}
+  const saved=safeLocalGet('companion.persona-mode');
+  return PERSONA_MODE_IDS.includes(saved)?saved:'questionnaire';
 }
 function savePersonaRecreationMode(mode){
   if(!PERSONA_MODE_IDS.includes(mode))return;
-  try{if(typeof localStorage!=='undefined'&&localStorage)localStorage.setItem('companion.persona-mode',mode);}catch{}
+  safeLocalSet('companion.persona-mode',mode);
 }
 let personaRecreationMode=readPersonaRecreationMode();
 let personaGuideOpen=false;
@@ -106,7 +110,7 @@ const HOST='astrbot_plugin_private_companion';
 let hostConnection={state:'checking',label:'陪伴小屋 · 正在连接',detail:'正在读取角色与会话…'};
 let integrationSnapshot=null;
 let hostProbeVersion=0;
-function persist(){try{localStorage.setItem(KEY,JSON.stringify(state));return true;}catch{return false;}}
+function persist(){try{return safeLocalSet(KEY,JSON.stringify(state));}catch{return false;}}
 function saved(message){toast(persist()?message:`${message}；此环境仅保留至页面关闭`);}
 const roomLayoutLoads = new Map();
 function loadRoomLayout(){
@@ -499,7 +503,7 @@ function publishCatalogSnapshot(){
       detail:hostConnection.detail,targets:targets.length,roles:roles.length,
       private_targets:targets.filter(target=>target.scope_kind==='private').length,
       group_targets:targets.filter(target=>target.scope_kind==='group').length};
-    localStorage.setItem('companion-catalog-snapshot',JSON.stringify(snapshot));
+    safeLocalSet('companion-catalog-snapshot',JSON.stringify(snapshot));
   }catch{}
 }
 function updateHostChrome(){
@@ -820,18 +824,23 @@ function renderShellSide(){
       if(nextAge!==shellSideAge)ageNode.textContent=nextAge;
       if(nextSchedule!==shellSideSchedule&&agendaHost.innerHTML!==nextSchedule){
         const previous=agendaHost.querySelector?.('.home-agenda-scroll');
+        const previousFocusKey=previous?.dataset?.agendaFocusKey||'';
         const scrollTop=previous?.scrollTop||0;
         const restoreFocus=previous?.contains?.(document.activeElement)||false;
         agendaHost.innerHTML=nextSchedule;
         const current=agendaHost.querySelector?.('.home-agenda-scroll');
-        if(current){current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
-        window.CompanionHomeSidebar?.syncScrollFade?.(agendaHost);
+        const sameFocus=Boolean(previous&&current&&previousFocusKey===(current.dataset?.agendaFocusKey||''));
+        if(current){if(sameFocus)current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
+        window.CompanionHomeSidebar?.syncScrollFade?.(agendaHost,{preserveUserScroll:sameFocus});
       }
       shellSideAge=nextAge;
       shellSideSchedule=nextSchedule;
       return;
     }
   }
+  const previousAgenda=host.querySelector?.('.home-agenda-scroll');
+  const previousFocusKey=previousAgenda?.dataset?.agendaFocusKey||'';
+  const previousScrollTop=previousAgenda?.scrollTop||0;
   host.innerHTML=nextHint+homeStateBand()+homeScheduleBand();
   shellSideHost=host;
   shellSideHint=nextHint;
@@ -839,7 +848,10 @@ function renderShellSide(){
   shellSideAge=nextAge;
   shellSideSchedule=nextSchedule;
   icons(host);
-  window.CompanionHomeSidebar?.syncScrollFade?.(host);
+  const currentAgenda=host.querySelector?.('.home-agenda-scroll');
+  const sameFocus=Boolean(previousAgenda&&currentAgenda&&previousFocusKey===(currentAgenda.dataset?.agendaFocusKey||''));
+  if(currentAgenda&&sameFocus)currentAgenda.scrollTop=previousScrollTop;
+  window.CompanionHomeSidebar?.syncScrollFade?.(host,{preserveUserScroll:sameFocus});
 }
 let homeAgendaClockTimer=null;
 function refreshHomeStateAge(){
@@ -860,13 +872,15 @@ async function refreshHomeAgendaClock(refresh=false){
   const next=scheduleCard();
   if(host.innerHTML!==next){
     const previous=host.querySelector('.home-agenda-scroll');
+    const previousFocusKey=previous?.dataset?.agendaFocusKey||'';
     const scrollTop=previous?.scrollTop||0;
     const restoreFocus=previous?.contains(document.activeElement)||false;
     host.innerHTML=next;
     shellSideSchedule=next;
     const current=host.querySelector('.home-agenda-scroll');
-    if(current){current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
-    window.CompanionHomeSidebar?.syncScrollFade?.(host);
+    const sameFocus=Boolean(previous&&current&&previousFocusKey===(current.dataset?.agendaFocusKey||''));
+    if(current){if(sameFocus)current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
+    window.CompanionHomeSidebar?.syncScrollFade?.(host,{preserveUserScroll:sameFocus});
   }
 }
 function armHomeAgendaClock(){
@@ -2480,7 +2494,12 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
 }
 /* 仪表盘与其他页面入口共用配置定位；模型、TTS 与生图也在下方的同一工作区编辑。 */
 /* 地址栏用的公开名是 openPerceptionTab；activate 留着兼容现有调用。 */
-window.CompanionPerceptionTabs={activate:activatePerceptionTab,openPerceptionTab:activatePerceptionTab,closeSingle:closePerceptionSingle};
+function openPerceptionSingleGroup(){
+  const activePage=document.querySelector('[data-perception-page]:not([hidden])');
+  const dest=activePage?.dataset?.perceptionPage;
+  if(dest)activatePerceptionTab(dest,{focus:true,scroll:true});
+}
+window.CompanionPerceptionTabs={activate:activatePerceptionTab,openPerceptionTab:activatePerceptionTab,closeSingle:closePerceptionSingle,openSingleGroup:openPerceptionSingleGroup};
 /* 现实触及页的竖列导航：左侧一条分组栏，右侧只显示当前分组。
    分组用的是页面内已有的挂载点，切换只改可见性，不动各自的读写通道。 */
 function selectRealitySection(section){
@@ -2507,7 +2526,7 @@ function renderPerceptionOriginal(){
   return `<div class="perception-page">
     <div id="perceptionOverviewWorkspace" class="perception-overview-workspace">${consoleLoading('正在读取此刻可用的上下文…')}</div>
     <div id="perceptionConfigEmpty" class="perception-config-empty">
-      ${I('mouse-pointer-click')}<span><strong>点击上方任意条目</strong>，在下方单独展开这一项的配置；不会展开整个分类。</span>
+      ${I('mouse-pointer-click')}<span><strong>点击上方任意感知卡片</strong>，在下方单独展开该项的实况详情与配置；也可点击分区右侧「分区设置」展开整组。</span>
     </div>
     <div id="perceptionConfigWorkspace" class="perception-config-workspace" hidden>
       <nav class="perception-config-nav" role="tablist" aria-label="感知设置">
@@ -2518,13 +2537,16 @@ function renderPerceptionOriginal(){
         <button id="perception-tab-external" type="button" role="tab" aria-selected="false" aria-controls="perception-page-external" data-perception-tab="config-news">${I('layers-3')}外部与记录</button>
       </nav>
       <div id="perceptionSingleItemHead" class="perception-single-item-head" hidden>
-        <button type="button" class="perception-single-back" onclick="window.CompanionPerceptionTabs?.closeSingle?.()">${I('arrow-left')}<span>返回感知总览</span></button>
+        <button type="button" class="perception-single-back" data-perception-close-single>${I('arrow-left')}<span>返回感知总览</span></button>
         <div class="perception-single-crumb" aria-label="当前位置">
           <span id="perceptionSingleItemGroup" class="perception-single-group">单项配置</span>
           <span class="perception-single-sep" aria-hidden="true">/</span>
           <strong id="perceptionSingleItemTitle"></strong>
         </div>
-        <span id="perceptionSingleItemStatus" class="perception-single-status" hidden></span>
+        <div class="perception-single-actions">
+          <span id="perceptionSingleItemStatus" class="perception-single-status" hidden></span>
+          <button type="button" class="perception-single-jump" data-perception-open-group><span>展开整组</span>${I('chevron-right')}</button>
+        </div>
       </div>
       <div id="perceptionSingleItemPreview" class="perception-single-preview" hidden></div>
     <div class="perception-config-panels">
@@ -7919,6 +7941,8 @@ document.addEventListener('click',event=>{
     }
     return;
   }
+  if(el.hasAttribute('data-perception-close-single')){closePerceptionSingle();return;}
+  if(el.hasAttribute('data-perception-open-group')){openPerceptionSingleGroup();return;}
   if(el.dataset.realityTab){selectRealitySection(el.dataset.realityTab);return;}
   if(el.dataset.perceptionFocus || el.dataset.perceptionTab){
     const id=el.dataset.perceptionFocus||el.dataset.perceptionTab;

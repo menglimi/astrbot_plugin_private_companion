@@ -440,3 +440,75 @@ test("需求 14 回归：长日程（19 条及以上）完整渲染且可平滑�
     assert.equal(longScroller.dataset.fadeTop, "true");
     assert.equal(longScroller.dataset.fadeBottom, "false", "滚至最底项后底部渐隐遮罩应彻底清除，确保末条全文清晰");
 });
+
+test("今日安排严格按时间正序排列（00:23 → 23:10）并在首帧/当前项切换时自动聚焦 [进行中]，15s 刷新保留手动滚动位置", () => {
+    const listeners = {};
+    const document = {
+        addEventListener(type, fn) { listeners[type] = fn; },
+        querySelectorAll: () => [],
+    };
+    const window = {addEventListener() {}};
+    vm.runInNewContext(readPage("home-sidebar.js"), {window, document});
+    const {renderSchedule, syncScrollFade} = window.CompanionHomeSidebar;
+
+    // 2026-12-04 08:01 Asia/Shanghai = 2026-12-04T00:01:00Z
+    const now = Date.parse("2026-12-04T00:01:00Z");
+    const items = [
+        {id: "night", sequence: 0, kind: "role_plan", state: "accepted", title: "睡前放空",
+         start: "2026-12-04T15:10:00Z", end: "2026-12-04T15:40:00Z"}, // 23:10 CST
+        {id: "afternoon", sequence: 0, kind: "role_plan", state: "accepted", title: "午后练琴",
+         start: "2026-12-04T06:00:00Z", end: "2026-12-04T07:30:00Z"}, // 14:00 CST
+        {id: "morning", sequence: 0, kind: "role_plan", state: "accepted", title: "起床洗漱与暖胃早餐",
+         start: "2026-12-04T00:45:00Z", end: "2026-12-04T01:30:00Z"}, // 08:45 CST
+    ];
+    const html = renderSchedule({
+        now,
+        state: {
+            settings: {enabled: true, planning_timezone: "Asia/Shanghai"},
+            state: {revision: 1, values: {}},
+            occurrences: {partial: false, items},
+            sleep_schedule: {enabled: false},
+        },
+        life: {
+            activities: [{
+                activity_id: "sleep-1", state: "active", kind: "sleep", title: "睡眠休息",
+                started_at: "2026-12-03T16:23:00Z", due_at: "2026-12-04T00:23:00Z", // 00:23 - 08:23 CST
+            }],
+            config: {diary_enabled: false},
+        },
+    });
+    const olHtml = html.match(/<ol class="home-agenda-rows"[\s\S]*?<\/ol>/)?.[0] || "";
+    const titles = [...olHtml.matchAll(/<strong>([^<]+)<\/strong>/g)].map(m => m[1]);
+    assert.deepEqual(titles, ["睡眠休息", "起床洗漱与暖胃早餐", "午后练琴", "睡前放空"],
+        "今日安排时间轴必须按 00:00 → 24:00 时间正序排列，与顶部进度点一致");
+    assert.match(html, /data-agenda-focus-key="activity:sleep-1"/);
+
+    // 首帧自动聚焦 [data-current="true"]
+    const currentRow = {offsetTop: 420, offsetHeight: 64};
+    const scroller = {
+        dataset: {agendaFocusKey: "calendar:afternoon:0"},
+        scrollTop: 0,
+        clientHeight: 300,
+        scrollHeight: 1200,
+        classList: {contains: name => name === "home-agenda-scroll"},
+        querySelector: sel => sel === '.home-agenda-row[data-current="true"]' ? currentRow : null,
+    };
+    syncScrollFade({querySelectorAll: () => [scroller]});
+    const focusedTop = scroller.scrollTop;
+    assert.ok(focusedTop > 200 && focusedTop < 420, `首帧应将进行中条目聚焦至视口中上部，实得 scrollTop=${focusedTop}`);
+    assert.equal(scroller.dataset.fadeTop, "true");
+    assert.equal(scroller.dataset.fadeBottom, "true");
+
+    // 15s 时钟刷新（同一 focusKey）：严格保留用户手动滚动位置
+    scroller.scrollTop = 760;
+    syncScrollFade({querySelectorAll: () => [scroller]}, {preserveUserScroll: true});
+    assert.equal(scroller.scrollTop, 760, "同一活动期间 15s 刷新不得打断用户手动滚动位置");
+
+    // 活动切换（新 focusKey）：自动聚焦至新活动行（或首条 planned 回落）
+    const nextPlannedRow = {offsetTop: 180, offsetHeight: 60};
+    scroller.dataset.agendaFocusKey = "calendar:morning:0";
+    scroller.querySelector = sel => sel === '.home-agenda-row[data-tone="planned"]' ? nextPlannedRow : null;
+    syncScrollFade({querySelectorAll: () => [scroller]}, {preserveUserScroll: false});
+    assert.ok(scroller.scrollTop < 180 && scroller.scrollTop > 0,
+        `当前活动切换时应重新聚焦至下一个计划条目，实得 scrollTop=${scroller.scrollTop}`);
+});
