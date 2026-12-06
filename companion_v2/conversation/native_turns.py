@@ -8,6 +8,7 @@ import asyncio
 from collections import OrderedDict
 from datetime import datetime, timedelta
 import json
+import logging
 import threading
 import time
 
@@ -37,7 +38,9 @@ TABLE = "conversation_native_turns"
 TERMINAL_TURN_STATES = ("completed", "failed", "absorbed")
 VALID_TURN_STATES = ("prepared", "running", "completed", "failed", "absorbed")
 _INFLIGHT_TTL_SECONDS = 600.0
+NATIVE_TURN_STALE_BUSY_SECONDS = 900
 _INFLIGHT_LOCK = threading.Lock()
+logger = logging.getLogger(__name__)
 
 
 def _inflight_map(runtime):
@@ -549,8 +552,8 @@ def latest_assistant_reply_at(runtime, context_key, *, end=None):
         return None
 
 
-def open_turn_cutoff(at):
-    return stamp(at - timedelta(seconds=_INFLIGHT_TTL_SECONDS))
+def open_turn_cutoff(at, *, stale_seconds=NATIVE_TURN_STALE_BUSY_SECONDS):
+    return stamp(at - timedelta(seconds=stale_seconds))
 
 
 def has_open_turn_for_role(runtime, context, *, after=None):
@@ -593,12 +596,12 @@ def has_open_turn_for_role(runtime, context, *, after=None):
     return bool(after is None or (active_at and active_at > after))
 
 
-def foreground_busy(runtime, context, *, at=None, role_wide=False):
+def foreground_busy(runtime, context, *, at=None, role_wide=False, stale_seconds=NATIVE_TURN_STALE_BUSY_SECONDS):
     if has_inflight_turn(runtime, context.key):
         return True
     if role_wide and has_inflight_turn_for_role(runtime, context):
         return True
-    cutoff = open_turn_cutoff(at) if at is not None else None
+    cutoff = open_turn_cutoff(at, stale_seconds=stale_seconds) if at is not None else None
     if has_open_turn(runtime, context.key, scope_kind=context.scope.kind.value, after=cutoff):
         return True
     if role_wide and has_open_turn_for_role(runtime, context, after=cutoff):
@@ -606,6 +609,61 @@ def foreground_busy(runtime, context, *, at=None, role_wide=False):
     row = latest_scope(runtime, context.scope)
     return bool(row is not None and row["generation_state"] in OPEN_TURN_STATES
                 and (cutoff is None or row["phase_at"] > cutoff))
+
+
+def reap_stale_open_turns(runtime, *, at, max_age_seconds=NATIVE_TURN_STALE_BUSY_SECONDS, context=None):
+    """Safely mark zombie prepared/running native turns older than ``max_age_seconds`` as failed."""
+    if runtime is None or at is None or not turns_available(runtime):
+        return 0
+    cutoff = open_turn_cutoff(at, stale_seconds=max_age_seconds)
+    open_rows = runtime.read_all(
+        """SELECT turn_id, context_key, context_json, role_binding_key, phase_at
+           FROM conversation_native_turns
+           WHERE generation_state IN ('prepared', 'running')
+             AND phase_at <= ?""",
+        (cutoff,),
+    )
+    if not open_rows:
+        return 0
+    if context is not None:
+        target_owner = _role_owner_key(context)
+        matched = []
+        for row in open_rows:
+            if target_owner is not None:
+                candidate = _role_owner_from_json(row["role_binding_key"])
+                if candidate is None:
+                    candidate = _role_owner_from_json(resolve_context_json(runtime, row["context_json"]))
+                if candidate == target_owner:
+                    matched.append(row)
+            elif row["context_key"] == context.key:
+                matched.append(row)
+        open_rows = matched
+        if not open_rows:
+            return 0
+    stamped_at = stamp(at)
+    reaped_pairs = []
+    with runtime.transaction() as connection:
+        for row in open_rows:
+            updated = connection.execute(
+                """UPDATE conversation_native_turns
+                   SET generation_state = 'failed', phase_at = ?
+                   WHERE turn_id = ?
+                     AND generation_state IN ('prepared', 'running')
+                     AND phase_at <= ?""",
+                (stamped_at, row["turn_id"], cutoff),
+            ).rowcount
+            if updated:
+                reaped_pairs.append((row["context_key"], row["turn_id"]))
+    for ctx_key, turn_id in reaped_pairs:
+        end_inflight_turn(runtime, ctx_key, turn_id)
+    if reaped_pairs:
+        logger.warning(
+            "[CompanionV2] 已回收超期未闭合原生对话回合 count=%d stale_seconds=%d cutoff=%s",
+            len(reaped_pairs),
+            int(max_age_seconds),
+            cutoff,
+        )
+    return len(reaped_pairs)
 
 
 def input_event(messages, row, at):
@@ -740,6 +798,9 @@ class NativeConversationTurns:
                 WHERE turn_id = ?""", (stamped, stamped, turn_id))
         if closed_context_key:
             end_inflight_turn(self.runtime, closed_context_key, turn_id)
+
+    def reap_stale_open(self, *, at, max_age_seconds=NATIVE_TURN_STALE_BUSY_SECONDS, context=None):
+        return reap_stale_open_turns(self.runtime, at=at, max_age_seconds=max_age_seconds, context=context)
 
     def latest(self, context_key):
         return latest(self.runtime, context_key)

@@ -151,6 +151,41 @@ class AccountRecovery:
                 app.contact_schedule.bind_context(context)
                 if app.presence is not None:
                     app.presence.bind(context)
+            app = session.application
+            account = session.bridge.accounts.get(key)
+            if account is not None and hasattr(app.state_maintenance, "persisted_unbound_anchors"):
+                anchors = await asyncio.to_thread(
+                    app.state_maintenance.persisted_unbound_anchors,
+                    platform_id=key[0],
+                    account_id=key[1],
+                )
+                for anchor in anchors:
+                    try:
+                        _cid, live_role, live_instruction = await session.bridge._role(
+                            account, anchor.scope.native_scope_id
+                        )
+                        self.connections.assert_current(lease)
+                        if (live_role != anchor.role_binding.role
+                                or not isinstance(live_instruction, str)
+                                or not live_instruction.strip()):
+                            continue
+                        await asyncio.to_thread(
+                            app.state_maintenance.bind,
+                            anchor,
+                            live_instruction,
+                            guard=session.bridge.verify_role,
+                        )
+                    except TaskError as error:
+                        if error.code in (
+                            "host_persona_unmapped",
+                            "host_persona_window_unbound",
+                            "host_native_session_unavailable",
+                            "host_persona_changed",
+                            "host_route_changed",
+                            "host_target_unavailable",
+                        ):
+                            continue
+                        raise
             self.connections.assert_current(lease)
             self.completed[key] = lease.generation
             self.failures.pop(key, None)

@@ -997,6 +997,16 @@ class MultiHostSession:
                     self.application.contact_schedule.bind_context(context)
                     if self.application.presence is not None:
                         self.application.presence.bind(context)
+                elif self.application.state_maintenance._current_role_binding(context) is None:
+                    try:
+                        await asyncio.to_thread(
+                            self.application.state_maintenance.bind_from_role_activity,
+                            context,
+                            captured.instruction,
+                            guard=self.bridge.verify_role,
+                        )
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 群入站角色状态锚点恢复跳过 error_type=%s", type(error).__name__)
                 return Outcome.success(result)
             except TaskError as error:
                 if isinstance(target, GroupTarget):
@@ -1342,6 +1352,13 @@ class MultiHostSession:
                         speaker_text,
                         captured.at,
                     )
+                    if self.application.state_maintenance._current_role_binding(context) is None:
+                        try:
+                            self.application.state_maintenance.bind_from_role_activity(
+                                context, captured.instruction, guard=self.bridge.verify_role
+                            )
+                        except Exception as error:
+                            logger.debug("[CompanionV2] 群观察角色状态锚点恢复跳过 error_type=%s", type(error).__name__)
 
                 await asyncio.to_thread(record_group_observation)
                 if reply_candidate:

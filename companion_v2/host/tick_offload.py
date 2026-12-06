@@ -14,11 +14,13 @@ from datetime import datetime, timedelta, timezone as utc_timezone
 import inspect
 import json
 from logging import getLogger
+import sqlite3
 from threading import Event
 from time import monotonic
 from zoneinfo import ZoneInfo
 
 from companion_v2.host.tick_budget import StagedOffload
+from companion_v2.storage.runtime import StorageReaderBusyError
 
 from companion_v2.agenda.background import AgendaBackground
 from companion_v2.agenda.models import AgendaError
@@ -46,7 +48,7 @@ from companion_v2.execution.models import (
 from companion_v2.execution.runner import CAPACITY_REFUSALS
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.foundation.worker_reaping import reap_done_workers
+from companion_v2.foundation.worker_reaping import is_supervisor_fencing_error, reap_done_workers
 from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.memory.checkpoints import MemoryCheckpointRecovery
 from companion_v2.memory.reflection_jobs import MemoryReflectionJobs
@@ -1249,6 +1251,7 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
             sm.persist_reaped_workers(reaped_updates)
             reaped_persisted[0] = True
         sm.patrol()
+        sm.flush_deferred_commits()
         if has_active_workers:
             return None, False
         after = sm._scan_after
@@ -1265,28 +1268,31 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
         )
         for row in rows:
             sm._scan_after = (row["next_at"], row["context_key"])
-            now = sm.tasks.now()
-            if sm._preflight_checks.get(row["context_key"], now) > now:
-                continue
-            context = TaskContext.restore(json.loads(row["context_json"]))
-            active_binding = sm._current_role_binding(context)
-            if active_binding is None:
-                if in_boot_grace:
-                    sm._scan_after = None
-                    logger.debug(
-                        "[CompanionV2] 启动宽限期内暂缓状态维护上下文预检 schedule=%s",
-                        row["context_key"][:12],
-                    )
-                    return None, False
-                sm._record_preflight(
-                    row, context, state="waiting", code="state_role_context_unavailable", stage="binding"
-                )
-                continue
-            context, instruction, guard = active_binding
-            if sm._budget_checks.get(context.key, sm.tasks.now()) > sm.tasks.now():
-                continue
-            stage = "schedule_refresh"
+            context = None
+            stage = "row_restore"
             try:
+                now = sm.tasks.now()
+                if sm._preflight_checks.get(row["context_key"], now) > now:
+                    continue
+                context = TaskContext.restore(json.loads(row["context_json"]))
+                stage = "binding"
+                active_binding = sm._current_role_binding(context)
+                if active_binding is None:
+                    if in_boot_grace:
+                        sm._scan_after = None
+                        logger.debug(
+                            "[CompanionV2] 启动宽限期内暂缓状态维护上下文预检 schedule=%s",
+                            row["context_key"][:12],
+                        )
+                        return None, False
+                    sm._record_preflight(
+                        row, context, state="waiting", code="state_role_context_unavailable", stage="binding"
+                    )
+                    continue
+                context, instruction, guard = active_binding
+                if sm._budget_checks.get(context.key, sm.tasks.now()) > sm.tasks.now():
+                    continue
+                stage = "schedule_refresh"
                 sm.bind(context, instruction, guard=guard)
                 row = sm._read_scheduled_cycle(context)
                 if row is None:
@@ -1364,8 +1370,23 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                     _restore_claimed_cycle()
                     return None, False
                 return (context, instruction, row, claim, review), False
+            except (sqlite3.OperationalError, StorageReaderBusyError):
+                raise
             except TaskError as error:
+                if is_supervisor_fencing_error(error):
+                    raise
                 sm._record_preflight(row, context, state="blocked", code=error.code, stage=stage)
+                continue
+            except Exception as error:
+                if is_supervisor_fencing_error(error):
+                    raise
+                logger.exception(
+                    "[CompanionV2] 状态维护扫描单行异常已隔离 schedule=%s stage=%s error_type=%s",
+                    row["context_key"][:12],
+                    stage,
+                    type(error).__name__,
+                )
+                sm._record_preflight(row, context, state="blocked", code="state_scan_row_error", stage=stage)
                 continue
         if len(rows) < 16:
             sm._scan_after = None

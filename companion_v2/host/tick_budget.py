@@ -24,12 +24,15 @@ import sqlite3
 import time
 from typing import Callable
 
+from companion_v2.foundation.worker_reaping import is_supervisor_fencing_error
 from companion_v2.storage.runtime import StorageReaderBusyError
 
 
 logger = logging.getLogger(__name__)
 SLOW_UNIT_WARNING_SECONDS = 0.5
 SLOW_UNIT_LOG_INTERVAL_SECONDS = 300.0
+UNIT_FAILURE_BASE_BACKOFF_SECONDS = 5.0
+UNIT_FAILURE_MAX_BACKOFF_SECONDS = 300.0
 
 
 @dataclass(frozen=True)
@@ -96,6 +99,7 @@ class TickScheduler:
         self._rotated = False
         self._slow_log_at: dict[str, float] = {}
         self._slow_suppressed: dict[str, int] = {}
+        self._unit_failures: dict[str, tuple[int, float]] = {}
 
     @property
     def cursor(self) -> int:
@@ -106,6 +110,27 @@ class TickScheduler:
     @property
     def names(self) -> tuple[str, ...]:
         return tuple(unit.name for unit in self._units)
+
+    def _record_unit_failure(self, unit_name: str, error: Exception) -> dict[str, object]:
+        prev_count = self._unit_failures.get(unit_name, (0, 0.0))[0]
+        count = prev_count + 1
+        backoff = min(
+            UNIT_FAILURE_MAX_BACKOFF_SECONDS,
+            UNIT_FAILURE_BASE_BACKOFF_SECONDS * (3 ** min(count - 1, 4)),
+        )
+        self._unit_failures[unit_name] = (count, self._clock() + backoff)
+        logger.error(
+            "[CompanionV2] 维护单元异常已隔离 unit=%s error_type=%s consecutive_failures=%d backoff_s=%.1f",
+            unit_name,
+            type(error).__name__,
+            count,
+            backoff,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        return {
+            "isolated_error": type(error).__name__,
+            "consecutive_failures": count,
+        }
 
     async def advance(self) -> TickReport:
         """Run units from the cursor until the slice is spent, then report.
@@ -121,15 +146,45 @@ class TickScheduler:
             if ran and self._rotated and self._clock() - started >= self._budget_seconds:
                 return TickReport(False, tuple(ran), results)
             unit = self._units[self._cursor]
+            failure_state = self._unit_failures.get(unit.name)
+            if failure_state is not None and self._clock() < failure_state[1]:
+                results[unit.name] = {
+                    "isolated_cooldown": True,
+                    "consecutive_failures": failure_state[0],
+                }
+                self._cursor += 1
+                if self._cursor >= len(self._units):
+                    self._cursor = 0
+                    self._rotated = True
+                    return TickReport(True, tuple(ran), results)
+                continue
             if not self._rotated and unit.stage is not None:
                 batch: list[tuple[TickUnit, StagedOffload]] = []
                 probe = self._cursor
+                stage_iso_error: tuple[TickUnit, Exception] | None = None
+                stage_op_error: tuple[TickUnit, Exception] | None = None
                 try:
                     while probe < len(self._units):
                         candidate = self._units[probe]
                         if candidate.stage is None:
                             break
-                        plan = candidate.stage()
+                        cand_failure = self._unit_failures.get(candidate.name)
+                        if cand_failure is not None and self._clock() < cand_failure[1]:
+                            break
+                        try:
+                            plan = candidate.stage()
+                        except (sqlite3.OperationalError, StorageReaderBusyError) as error:
+                            if batch:
+                                break
+                            stage_op_error = (candidate, error)
+                            break
+                        except Exception as error:
+                            if is_supervisor_fencing_error(error):
+                                raise
+                            if batch:
+                                break
+                            stage_iso_error = (candidate, error)
+                            break
                         if plan is None:
                             break
                         if plan.barrier_before and batch:
@@ -145,13 +200,35 @@ class TickScheduler:
                         if b_plan.cleanup is not None:
                             b_plan.cleanup()
                     raise
+                if stage_op_error is not None:
+                    fail_unit, error = stage_op_error
+                    results[fail_unit.name] = {
+                        "deferred": "sqlite_operational_error",
+                        "message": str(error)[:200],
+                    }
+                    return TickReport(False, tuple(ran), results)
+                if stage_iso_error is not None:
+                    fail_unit, error = stage_iso_error
+                    results[fail_unit.name] = self._record_unit_failure(fail_unit.name, error)
+                    ran.append(fail_unit.name)
+                    self._cursor += 1
+                    if self._cursor >= len(self._units):
+                        self._cursor = 0
+                        self._rotated = True
+                        return TickReport(True, tuple(ran), results)
+                    continue
                 if batch:
                     applied: set[int] = set()
+                    op_err = None
+                    iso_err = None
+                    fence_err = None
                     try:
                         if any(plan.kind == "offload" for _, plan in batch):
                             def _run_staged_batch():
                                 done_items = []
-                                op_err = None
+                                batch_op_err = None
+                                batch_iso_err = None
+                                batch_fence_err = None
                                 for idx, (b_unit, b_plan) in enumerate(batch):
                                     if b_plan.kind == "skip":
                                         done_items.append((idx, b_unit, b_plan, b_plan.value))
@@ -159,27 +236,46 @@ class TickScheduler:
                                     try:
                                         scanned = b_plan.scan()
                                     except (sqlite3.OperationalError, StorageReaderBusyError) as error:
-                                        op_err = (idx, b_unit, error)
+                                        batch_op_err = (idx, b_unit, error)
+                                        break
+                                    except Exception as error:
+                                        if is_supervisor_fencing_error(error):
+                                            batch_fence_err = error
+                                            break
+                                        batch_iso_err = (idx, b_unit, error)
                                         break
                                     done_items.append((idx, b_unit, b_plan, scanned))
-                                return done_items, op_err
+                                return done_items, batch_op_err, batch_iso_err, batch_fence_err
 
-                            done_items, op_err = await asyncio.to_thread(_run_staged_batch)
+                            done_items, op_err, iso_err, fence_err = await asyncio.to_thread(_run_staged_batch)
                         else:
                             done_items = [
                                 (idx, b_unit, b_plan, b_plan.value)
                                 for idx, (b_unit, b_plan) in enumerate(batch)
                             ]
-                            op_err = None
 
                         for idx, b_unit, b_plan, scanned in done_items:
-                            if b_plan.kind == "skip":
-                                value = scanned
-                            else:
-                                value = b_plan.apply(scanned) if b_plan.apply is not None else scanned
-                                if inspect.isawaitable(value):
-                                    value = await value
+                            try:
+                                if b_plan.kind == "skip":
+                                    value = scanned
+                                else:
+                                    value = b_plan.apply(scanned) if b_plan.apply is not None else scanned
+                                    if inspect.isawaitable(value):
+                                        value = await value
+                            except (sqlite3.OperationalError, StorageReaderBusyError) as error:
+                                op_err = (idx, b_unit, error)
+                                iso_err = None
+                                fence_err = None
+                                break
+                            except Exception as error:
+                                if is_supervisor_fencing_error(error):
+                                    raise
+                                iso_err = (idx, b_unit, error)
+                                op_err = None
+                                fence_err = None
+                                break
                             applied.add(idx)
+                            self._unit_failures.pop(b_unit.name, None)
                             results[b_unit.name] = value
                             ran.append(b_unit.name)
                             self._cursor += 1
@@ -187,6 +283,8 @@ class TickScheduler:
                         for idx, (_, b_plan) in enumerate(batch):
                             if idx not in applied and b_plan.cleanup is not None:
                                 b_plan.cleanup()
+                    if fence_err is not None:
+                        raise fence_err
                     if op_err is not None:
                         _idx, fail_unit, error = op_err
                         results[fail_unit.name] = {
@@ -194,6 +292,16 @@ class TickScheduler:
                             "message": str(error)[:200],
                         }
                         return TickReport(False, tuple(ran), results)
+                    if iso_err is not None:
+                        _idx, fail_unit, error = iso_err
+                        results[fail_unit.name] = self._record_unit_failure(fail_unit.name, error)
+                        ran.append(fail_unit.name)
+                        self._cursor += 1
+                        if self._cursor >= len(self._units):
+                            self._cursor = 0
+                            self._rotated = True
+                            return TickReport(True, tuple(ran), results)
+                        continue
                     if self._cursor >= len(self._units):
                         self._cursor = 0
                         self._rotated = True
@@ -211,6 +319,7 @@ class TickScheduler:
                         results[unit.name] = await result
                     else:
                         results[unit.name] = result
+                self._unit_failures.pop(unit.name, None)
             except (sqlite3.OperationalError, StorageReaderBusyError) as error:
                 # A transient SQLite lock must not terminate the whole host
                 # loop. Keep the cursor on this unit so the next slice retries
@@ -220,6 +329,10 @@ class TickScheduler:
                     "message": str(error)[:200],
                 }
                 return TickReport(False, tuple(ran), results)
+            except Exception as error:
+                if is_supervisor_fencing_error(error):
+                    raise
+                results[unit.name] = self._record_unit_failure(unit.name, error)
             finally:
                 unit_finished = time.monotonic()
                 elapsed = unit_finished - unit_started

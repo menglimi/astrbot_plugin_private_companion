@@ -187,7 +187,12 @@ class _TaskRunner:
                     except (Exception, asyncio.CancelledError) as error:
                         code = error.code if isinstance(error, TaskError) else "unhandled_exception"
                         if isinstance(error, TaskDeferred):
-                            label = "后台任务等待账号重连" if code == "host_account_offline" else "后台任务等待本地预算"
+                            if code == "host_account_offline":
+                                label = "后台任务等待账号重连"
+                            elif code == "state_foreground_active":
+                                label = "后台状态等待前台回复结束后延后落库"
+                            else:
+                                label = "后台任务等待本地预算"
                             logger.info("[CompanionV2] %s task=%s kind=%s code=%s retry_at=%s",
                                         label, task.task_id, task.spec.kind, code, error.retry_at.isoformat())
                             return Outcome.success(RunResult(require(self._stopped(claim, "worker_error")),

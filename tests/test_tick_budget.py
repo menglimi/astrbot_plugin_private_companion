@@ -111,7 +111,9 @@ class TickSchedulerTests(unittest.IsolatedAsyncioTestCase):
             await scheduler.advance()
         self.assertEqual(ran, list(names))
 
-    async def test_a_failing_unit_stops_the_slice_and_propagates(self):
+    async def test_a_failing_unit_is_isolated_while_fencing_still_propagates(self):
+        from companion_v2.execution.models import TaskError
+
         ran = []
 
         def explode():
@@ -119,11 +121,28 @@ class TickSchedulerTests(unittest.IsolatedAsyncioTestCase):
 
         scheduler = TickScheduler((TickUnit("first", recorder(ran)("first")),
                                    TickUnit("boom", explode),
-                                   TickUnit("never", recorder(ran)("never"))),
+                                   TickUnit("after", recorder(ran)("after"))),
                                   budget_seconds=10.0)
-        with self.assertRaises(RuntimeError):
-            await scheduler.advance()
-        self.assertEqual(ran, ["first"])
+        with self.assertLogs("companion_v2.host.tick_budget", level="ERROR"):
+            report = await scheduler.advance()
+        self.assertTrue(report.completed)
+        self.assertEqual(ran, ["first", "after"])
+        self.assertEqual(report.results["boom"], {"isolated_error": "RuntimeError", "consecutive_failures": 1})
+
+        # Supervisor fencing signals must still stop the slice and propagate immediately.
+        fenced_ran = []
+
+        def fenced():
+            raise TaskError("supervisor_fenced", "superseded")
+
+        fenced_scheduler = TickScheduler((TickUnit("first", recorder(fenced_ran)("first")),
+                                          TickUnit("fenced", fenced),
+                                          TickUnit("never", recorder(fenced_ran)("never"))),
+                                         budget_seconds=10.0)
+        with self.assertRaises(TaskError) as caught:
+            await fenced_scheduler.advance()
+        self.assertEqual(caught.exception.code, "supervisor_fenced")
+        self.assertEqual(fenced_ran, ["first"])
 
     def test_a_rotation_needs_named_unique_units_and_a_positive_budget(self):
         with self.assertRaises(ValueError):

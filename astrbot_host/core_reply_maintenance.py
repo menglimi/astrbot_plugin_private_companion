@@ -18,7 +18,30 @@ class CoreReplyMaintenance:
         self._closed = False
 
     def schedule(self, context, instruction, *, source_future=None):
-        if self._closed or context.scope.kind is not ScopeKind.PRIVATE:
+        if self._closed:
+            return None
+        if context.scope.kind is not ScopeKind.PRIVATE:
+            app = getattr(self.session, "application", None)
+            sm = getattr(app, "state_maintenance", None)
+            if sm is not None and sm._current_role_binding(context) is None:
+                async def _recover_state_anchor():
+                    try:
+                        await asyncio.to_thread(
+                            sm.bind_from_role_activity,
+                            context,
+                            instruction,
+                            guard=self.session.bridge.verify_role,
+                        )
+                    except Exception as error:
+                        logger.debug(
+                            "[CompanionV2] 群聊活跃角色状态锚点恢复跳过 error_type=%s",
+                            type(error).__name__,
+                        )
+
+                task = asyncio.create_task(_recover_state_anchor(), name="companion-v2-group-state-anchor")
+                self._pending.add(task)
+                task.add_done_callback(self._pending.discard)
+                return task
             return None
         scope = context.scope
         route = (scope.platform, scope.account_id, scope.bot_id, scope.native_scope_id)

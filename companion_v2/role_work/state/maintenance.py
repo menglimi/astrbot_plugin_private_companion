@@ -5,10 +5,14 @@ from datetime import datetime, timedelta
 import json
 import random
 import re
+import sqlite3
+import time
 from logging import getLogger
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.foundation.refs import ScopeKind, normalize_utc
+from companion_v2.foundation.worker_reaping import is_supervisor_fencing_error, reap_done_workers
+from companion_v2.storage.runtime import StorageReaderBusyError
 
 from companion_v2.system_prompts.background_rules import (
     STATE_CYCLE_GUIDANCE, STATE_EVIDENCE, STATE_EXPRESSION_GUIDANCE, STATE_MAINTENANCE_GUIDANCE,
@@ -18,8 +22,8 @@ from companion_v2.system_prompts.context import SystemPromptContext
 from companion_v2.conversation.foreground import BackgroundPromptTrigger, PromptMaterial, PromptRequest, SealedForegroundContext
 from companion_v2.conversation.messages import event_from_document
 from companion_v2.conversation.reset import boundary as reset_boundary
-from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDefinition,
-    TaskError, TaskRegistration, TaskResult, TaskSpec, digest, encode, require, stamp)
+from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDeferred,
+    TaskDefinition, TaskError, TaskRegistration, TaskResult, TaskSpec, digest, encode, require, stamp)
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.sap_json_repair import (
     parse_json_dict_tolerant,
@@ -87,6 +91,10 @@ KIND = "role.state.maintain"
 STATE_BUDGET_SECONDS = 180
 STATE_MARGIN_SECONDS = 30
 STATE_PROVIDER_TIMEOUT_SECONDS = STATE_BUDGET_SECONDS - STATE_MARGIN_SECONDS
+STATE_WORKER_HARD_TIMEOUT_SECONDS = STATE_BUDGET_SECONDS + 30
+STATE_CANCELLED_RETRY_MINUTES = 2
+FOREGROUND_DEFER_RETRY_SECONDS = 15
+FOREGROUND_DEFER_MAX_AGE_SECONDS = 600
 PREFLIGHT_RETRY_SECONDS = 30
 # The local patrol reads state once per bound role and never calls a model; the
 # throttle only keeps the wake loop from re-reading configuration on every tick.
@@ -465,6 +473,9 @@ class StateMaintenance:
         self.runtime = runtime
         self.system_prompts = SystemPromptContext(runtime)
         self.pending, self.committed, self.workers, self.results, self.worker_schedules = {}, set(), {}, {}, {}
+        self._worker_started_at = {}
+        self._deferred_commits = {}
+        self._monotonic = time.monotonic
         self._pending_reaped = []
         self.closed = False
         self.bindings = {}
@@ -607,6 +618,102 @@ class StateMaintenance:
         if refresh and (schedule_changed or binding_changed and self._is_schedule_anchor(context)):
             self._clear_preflight(context)
 
+    def bind_from_role_activity(self, context, instruction=None, *, guard=None):
+        """Recover a persisted private state-schedule anchor when the same role is live elsewhere.
+
+        After a restart, a role may stay active in group chats long before a
+        private message arrives. Rather than leaving ``role_state_schedules``
+        stuck in ``state_role_context_unavailable``, restore the existing
+        authorized private anchor without ever putting a group context into
+        ``self.bindings``.
+        """
+        if self.closed or context is None:
+            return False
+        if context.scope.kind is ScopeKind.PRIVATE:
+            if isinstance(instruction, str) and instruction.strip():
+                self.bind(context, instruction, guard=guard)
+                return True
+            return False
+        if self._current_role_binding(context) is not None:
+            return False
+        schedule_key = role_schedule_key(context)
+        row = self.runtime.read_one(
+            "SELECT context_json, settings_json, enabled FROM role_state_schedules WHERE context_key = ?",
+            (schedule_key,),
+        )
+        if row is None or not row["enabled"]:
+            return False
+        try:
+            anchor_context = TaskContext.restore(json.loads(row["context_json"]))
+        except (TypeError, ValueError, KeyError):
+            return False
+        if (anchor_context.scope.kind is not ScopeKind.PRIVATE
+                or role_owner(anchor_context) != role_owner(context)
+                or not self._can_anchor_schedule(anchor_context)):
+            return False
+        effective_instruction = instruction if isinstance(instruction, str) and instruction.strip() else ""
+        if not effective_instruction and row["settings_json"]:
+            try:
+                saved = json.loads(row["settings_json"])
+                saved_instruction = saved.get("instruction") if isinstance(saved, dict) else ""
+                if isinstance(saved_instruction, str) and saved_instruction.strip():
+                    effective_instruction = saved_instruction
+            except (TypeError, ValueError):
+                effective_instruction = ""
+        if not effective_instruction:
+            return False
+        effective_guard = None
+        if guard is not None:
+            live_context = context
+
+            async def _role_activity_guard(anchor_scope, anchor_binding, anchor_instruction=None):
+                try:
+                    return await guard(anchor_scope, anchor_binding, anchor_instruction)
+                except TaskError as error:
+                    if error.code in (
+                        "host_native_session_unavailable",
+                        "host_persona_window_unbound",
+                        "host_target_unavailable",
+                    ):
+                        return await guard(live_context.scope, live_context.role_binding, anchor_instruction)
+                    raise
+
+            effective_guard = _role_activity_guard
+        self.bind(anchor_context, effective_instruction, guard=effective_guard)
+        logger.info(
+            "[CompanionV2] 已通过活跃角色上下文恢复持久化状态维护锚点 schedule=%s source_scope=%s",
+            schedule_key[:12],
+            context.scope.kind.value,
+        )
+        if getattr(self, "app", None) is not None:
+            self.app.notify()
+        return True
+
+    def persisted_unbound_anchors(self, *, platform_id=None, account_id=None):
+        """Return enabled persisted private anchors that do not yet have a live binding."""
+        rows = self.runtime.read_all(
+            "SELECT context_key, context_json FROM role_state_schedules WHERE enabled = 1",
+            (),
+        )
+        anchors = []
+        for row in rows:
+            try:
+                anchor = TaskContext.restore(json.loads(row["context_json"]))
+            except (TypeError, ValueError, KeyError):
+                continue
+            if anchor.scope.kind is not ScopeKind.PRIVATE:
+                continue
+            if platform_id is not None and anchor.scope.platform != platform_id:
+                continue
+            if account_id is not None and anchor.scope.account_id != account_id:
+                continue
+            if self._current_role_binding(anchor) is not None:
+                continue
+            if not self._can_anchor_schedule(anchor):
+                continue
+            anchors.append(anchor)
+        return tuple(anchors)
+
     async def bind_async(self, context, instruction, *, guard=None):
         """Keep live bindings on the host loop and prepare schedules off it."""
         old = self.bindings.get(context.key)
@@ -684,7 +791,8 @@ class StateMaintenance:
         encoded = encode(values)
         row = self.runtime.read_one("SELECT * FROM role_state_schedules WHERE context_key = ?", (schedule_key,))
         legacy = self.runtime.read_all("""SELECT * FROM role_state_schedules
-            WHERE json_extract(context_json, '$.role_binding.scope.installation_id') = ?
+            WHERE json_valid(context_json)
+              AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?
               AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
               AND json_extract(context_json, '$.role_binding.role.subject_id') = ?
               AND context_key != ? ORDER BY next_at, context_key""",
@@ -1221,16 +1329,34 @@ class StateMaintenance:
     def _launch_cycle(self, context, instruction, row, claim, review):
         next_at, retry_at = claim
         periodic = next_at is not None
+        schedule_key = row["context_key"]
         if periodic:
             # Advance next_at before dispatch so restart doesn't repeat an unknown request.
             request_id = "state-period-" + digest([context.key, row["revision"], row["next_at"]])
             operation = self.run(context, instruction, request_id)
         else:
-            request_id = "state-review-" + digest([row["context_key"], review["revision"], retry_at])
+            request_id = "state-review-" + digest([schedule_key, review["revision"], retry_at])
             operation = self.run(context, instruction, request_id, review_revision=review["revision"])
-        worker = asyncio.create_task(operation)
+        timeout = STATE_WORKER_HARD_TIMEOUT_SECONDS
+
+        async def _bounded_cycle():
+            try:
+                return await asyncio.wait_for(operation, timeout=timeout)
+            except asyncio.TimeoutError as error:
+                logger.error(
+                    "[CompanionV2] 状态维护 worker 触发硬壁钟超时 schedule=%s timeout_seconds=%s",
+                    schedule_key[:12],
+                    timeout,
+                )
+                raise TaskError(
+                    "state_worker_hard_timeout",
+                    "state maintenance worker exceeded hard wall-clock timeout",
+                ) from error
+
+        worker = asyncio.create_task(_bounded_cycle())
         self.workers[context.key] = worker
-        self.worker_schedules[context.key] = (row["context_key"], row["revision"], periodic)
+        self._worker_started_at[context.key] = self._monotonic()
+        self.worker_schedules[context.key] = (schedule_key, row["revision"], periodic)
         worker.add_done_callback(lambda done: self.app.notify())
 
     def _idle_fingerprint(self, context, settings, token, now, *, calendar=None, activities=None,
@@ -2127,7 +2253,11 @@ class StateMaintenance:
             def _before_state_retry():
                 run.validate()
                 if self.foreground_busy(context):
-                    raise TaskError("state_foreground_active", "defer state changes while an original reply is using them")
+                    raise TaskDeferred(
+                        "state_foreground_active",
+                        "defer state changes while an original reply is using them",
+                        retry_at=self.tasks.now() + timedelta(seconds=FOREGROUND_DEFER_RETRY_SECONDS),
+                    )
 
             result, (data, after_minutes, mood_error) = await self.gateway.generate_with_validation_retry(
                 run,
@@ -2138,45 +2268,48 @@ class StateMaintenance:
             )
             logger.debug("[CompanionV2][开发者追踪] 状态维护正文解析 task=%s data=%r",
                          run.task.task_id, data)
+        deferred_stashed = False
         try:
             with self.runtime.transaction() as connection:
                 run.validate()
-                if self.foreground_busy(context):
-                    raise TaskError("state_foreground_active", "defer state changes while an original reply is using them")
                 if combined_cal is not None:
                     self._sanitize_status_levels(data)
                     mood_error = self._retain_previous_mood(job, data)
-                run.begin_effect()
-                if pending_post_wake is not None:
-                    data = self._apply_post_wake_energy_in_txn(
-                        connection, context, data, pending_post_wake, at=job["at"],
+                if self.foreground_busy(context):
+                    deferred_retry_at = self.tasks.now() + timedelta(seconds=FOREGROUND_DEFER_RETRY_SECONDS)
+                    self._stash_deferred_commit(
+                        context=context,
+                        job=job,
+                        data=data,
+                        after_minutes=after_minutes,
+                        mood_error=mood_error,
+                        pending_post_wake=pending_post_wake,
+                        task_id=run.task.task_id,
+                        call_id=result.call_id,
+                        combined_cal=combined_cal,
+                        calendar_items=calendar_items,
+                        calendar_rejected=calendar_rejected,
+                        created_at=self.tasks.now(),
                     )
-                receipt = self.service.write(context, data=data, expected_revision=job["revision"],
-                    operation_key=run.task.task_id, sources=job["sources"], projected_inputs=True,
-                    mood_interest=(mood_round["interest"] if mood_round["gate"] == "open" and mood_error is None
-                                   else None),
-                    preserve_mood_dynamics=mood_error is not None)
-                if not job.get("intervention"):
-                    maintenance_context.settle_dialogue(self, context, job["at"])
-                idle_fp = self._idle_fingerprint(
-                    context, job["settings"], job["token"], job["at"],
-                    calendar=job["calendar"], activities=job["activities"],
-                    sleep_execution=job["sleep_execution"],
-                    cycle_timeline=job["cycle_timeline"], growth_refs=job["growth_refs"],
-                    active_life_lease=job.get("active_life_lease"))
-                committed_revision = receipt.get("revision") if isinstance(receipt, dict) else None
-                if type(committed_revision) is not int:
-                    committed_revision = job["revision"] + 1
-                self._save_idle_fingerprint(connection, context, revision=committed_revision,
-                                            settled_at=job["at"], fingerprint=idle_fp)
-                self._clear_dialogue_stale(connection, context, through=job["at"])
-                review = job["review_appointment"]
-                review_appointment.settle(self.runtime, connection, role_schedule_key(context), review,
-                    after_minutes=after_minutes, due=review_appointment.is_due(review, job["at"]),
-                    at=self.tasks.now())
-                if combined_cal is not None:
-                    apply_combined_calendar_changes(
-                        self.app, context, combined_cal, calendar_items, task_id=run.task.task_id)
+                    deferred_stashed = True
+                    raise TaskDeferred(
+                        "state_foreground_active",
+                        "defer state commit while an original reply is using them",
+                        retry_at=deferred_retry_at,
+                    )
+                run.begin_effect()
+                receipt, _committed_revision = self._apply_state_write_in_txn(
+                    connection,
+                    context=context,
+                    job=job,
+                    data=data,
+                    after_minutes=after_minutes,
+                    mood_error=mood_error,
+                    pending_post_wake=pending_post_wake,
+                    task_id=run.task.task_id,
+                    combined_cal=combined_cal,
+                    calendar_items=calendar_items,
+                )
                 self.committed.add(run.task.task_id)
                 run.record_operation(receipt["operation_id"])
             if combined_cal is not None:
@@ -2199,9 +2332,270 @@ class StateMaintenance:
                                run.task.task_id, str(error))
             logger.debug("[CompanionV2][开发者追踪] 状态维护处理失败 task=%s error_type=%s",
                          run.task.task_id, type(error).__name__, exc_info=True)
-            if run.task.task_id not in self.committed:
+            if run.task.task_id not in self.committed and not deferred_stashed:
                 self.gateway.ledger.discard(result.call_id)
             raise
+
+    def _apply_state_write_in_txn(
+        self,
+        connection,
+        *,
+        context,
+        job,
+        data,
+        after_minutes,
+        mood_error,
+        pending_post_wake,
+        task_id,
+        combined_cal=None,
+        calendar_items=(),
+    ):
+        mood_round = job["mood_round"]
+        if pending_post_wake is not None:
+            data = self._apply_post_wake_energy_in_txn(
+                connection, context, data, pending_post_wake, at=job["at"],
+            )
+        receipt = self.service.write(
+            context,
+            data=data,
+            expected_revision=job["revision"],
+            operation_key=task_id,
+            sources=job["sources"],
+            projected_inputs=True,
+            mood_interest=(
+                mood_round["interest"]
+                if mood_round["gate"] == "open" and mood_error is None
+                else None
+            ),
+            preserve_mood_dynamics=mood_error is not None,
+        )
+        if not job.get("intervention"):
+            maintenance_context.settle_dialogue(self, context, job["at"])
+        idle_fp = self._idle_fingerprint(
+            context,
+            job["settings"],
+            job["token"],
+            job["at"],
+            calendar=job["calendar"],
+            activities=job["activities"],
+            sleep_execution=job["sleep_execution"],
+            cycle_timeline=job["cycle_timeline"],
+            growth_refs=job["growth_refs"],
+            active_life_lease=job.get("active_life_lease"),
+        )
+        committed_revision = receipt.get("revision") if isinstance(receipt, dict) else None
+        if type(committed_revision) is not int:
+            committed_revision = job["revision"] + 1
+        self._save_idle_fingerprint(
+            connection,
+            context,
+            revision=committed_revision,
+            settled_at=job["at"],
+            fingerprint=idle_fp,
+        )
+        self._clear_dialogue_stale(connection, context, through=job["at"])
+        review = job["review_appointment"]
+        review_appointment.settle(
+            self.runtime,
+            connection,
+            role_schedule_key(context),
+            review,
+            after_minutes=after_minutes,
+            due=review_appointment.is_due(review, job["at"]),
+            at=self.tasks.now(),
+        )
+        if combined_cal is not None:
+            from companion_v2.role_work.combined_intervention import apply_combined_calendar_changes
+            apply_combined_calendar_changes(
+                self.app, context, combined_cal, calendar_items, task_id=task_id
+            )
+        return receipt, committed_revision
+
+    def _discard_deferred_call(self, draft):
+        call_id = draft.get("call_id") if isinstance(draft, dict) else None
+        if not call_id:
+            return
+        try:
+            self.gateway.ledger.discard(call_id)
+        except Exception:
+            pass
+
+    def _stash_deferred_commit(
+        self,
+        *,
+        context,
+        job,
+        data,
+        after_minutes,
+        mood_error,
+        pending_post_wake,
+        task_id,
+        call_id,
+        combined_cal,
+        calendar_items,
+        calendar_rejected,
+        created_at,
+    ):
+        schedule_key = role_schedule_key(context)
+        previous = self._deferred_commits.pop(schedule_key, None)
+        if previous is not None:
+            self._discard_deferred_call(previous)
+        self._deferred_commits[schedule_key] = {
+            "context": context,
+            "job": job,
+            "data": dict(data),
+            "after_minutes": after_minutes,
+            "mood_error": mood_error,
+            "pending_post_wake": pending_post_wake,
+            "task_id": task_id,
+            "call_id": call_id,
+            "combined_cal": combined_cal,
+            "calendar_items": tuple(calendar_items),
+            "calendar_rejected": tuple(calendar_rejected),
+            "created_at": created_at,
+        }
+        logger.info(
+            "[CompanionV2] 前台对话活跃，已暂存生成的新状态草稿等待无损延后落库 schedule=%s task=%s",
+            schedule_key[:12],
+            task_id,
+        )
+
+    def _commit_deferred_draft(self, schedule_key, draft, now):
+        context = draft["context"]
+        job = draft["job"]
+        if (now - draft["created_at"]).total_seconds() > FOREGROUND_DEFER_MAX_AGE_SECONDS:
+            self._deferred_commits.pop(schedule_key, None)
+            self._discard_deferred_call(draft)
+            logger.info("[CompanionV2] 延后状态草稿超过保留时效已释放 schedule=%s", schedule_key[:12])
+            return False
+        if self.foreground_busy(context):
+            return False
+        try:
+            self.app.require_running()
+            self.service.access.check(context, KIND, at=now)
+            settings, token = self.service.settings(context)
+            if not settings["enabled"] or token != job["token"]:
+                raise TaskError("state_settings_changed", "state configuration changed")
+            self.service.evidence.validate(context, job["sources"], at=now)
+            binding = self.bindings.get(context.key)
+            if binding is None or binding[1] != job["instruction"]:
+                raise TaskError("state_binding_changed", "original persona is no longer bound")
+            if reset_boundary(self.runtime, context.scope) != job.get("reset_boundary"):
+                raise TaskError("state_inputs_changed", "conversation reset superseded deferred state")
+            if job.get("intervention"):
+                self._check_intervention(context, now)
+                if self._input_epochs.get(context.key, 0) != job["input_epoch"]:
+                    raise TaskError("state_inputs_changed", "new conversation input superseded deferred intervention")
+            record = self.service.records.get(context, "current")
+            if (record["revision"] if record else 0) != job["revision"] or digest(record) != job["record_hash"]:
+                raise TaskError("state_changed", "state revision already advanced while commit was deferred")
+            if (self._calendar(context, job["at"]) != job["calendar"]
+                    or self.service.activity_context(context) != job["activities"]):
+                raise TaskError("state_material_changed", "calendar or activity changed while commit was deferred")
+            if self.service.body_clock.read(context, now=job["at"]) != job["sleep_execution"]:
+                raise TaskError("state_material_changed", "physical sleep changed while commit was deferred")
+            if self._skills_changed(job, context, now):
+                raise TaskError("state_material_changed", "skills changed while commit was deferred")
+            committed_result = None
+            committed_revision = None
+            with self.runtime.transaction() as connection:
+                if self.foreground_busy(context):
+                    return False
+                receipt, committed_revision = self._apply_state_write_in_txn(
+                    connection,
+                    context=context,
+                    job=job,
+                    data=draft["data"],
+                    after_minutes=draft["after_minutes"],
+                    mood_error=draft["mood_error"],
+                    pending_post_wake=draft["pending_post_wake"],
+                    task_id=draft["task_id"],
+                    combined_cal=draft["combined_cal"],
+                    calendar_items=draft["calendar_items"],
+                )
+                committed_result = {
+                    "state": "succeeded",
+                    "effect": "deferred_commit",
+                    "committed_at": stamp(now),
+                    "operation_id": receipt["operation_id"],
+                }
+                sched_row = connection.execute(
+                    "SELECT next_at, result_json FROM role_state_schedules WHERE context_key = ?",
+                    (schedule_key,),
+                ).fetchone()
+                if sched_row is not None and not self._is_manual_queued(sched_row):
+                    next_due = stamp(self._next_periodic_due(context, settings["maintenance_minutes"], now))
+                    connection.execute(
+                        """UPDATE role_state_schedules
+                           SET result_json = ?,
+                               next_at = CASE WHEN next_at < ? THEN ? ELSE next_at END
+                           WHERE context_key = ?""",
+                        (encode(committed_result), next_due, next_due, schedule_key),
+                    )
+            self._deferred_commits.pop(schedule_key, None)
+            self.results[context.key] = committed_result
+            if draft["combined_cal"] is not None:
+                from companion_v2.role_work.combined_intervention import record_combined_calendar_result
+                record_combined_calendar_result(
+                    self.app,
+                    context,
+                    task_id=draft["task_id"],
+                    saved=len(draft["calendar_items"]),
+                    rejected=draft["calendar_rejected"],
+                )
+            if draft["mood_error"] is not None:
+                logger.warning(
+                    "[CompanionV2] 延后状态草稿心情字段未通过校验，已沿用上一有效心情并保存其余状态 task=%s detail=%s",
+                    draft["task_id"],
+                    str(draft["mood_error"]),
+                )
+            if not job.get("intervention"):
+                dirty_at = self._trailing_refresh_dirty.pop(schedule_key, None)
+                if dirty_at is not None and dirty_at > job["at"]:
+                    self._schedule_trailing_refresh(context, dirty_at)
+            self._record_chat_dream_fragment(job, draft["data"])
+            logger.info(
+                "[CompanionV2] 前台对话已结束，延后状态草稿已无损合并落库 schedule=%s revision=%s",
+                schedule_key[:12],
+                committed_revision,
+            )
+            return True
+        except (sqlite3.OperationalError, StorageReaderBusyError):
+            raise
+        except TaskError as error:
+            if is_supervisor_fencing_error(error):
+                raise
+            self._deferred_commits.pop(schedule_key, None)
+            self._discard_deferred_call(draft)
+            logger.info(
+                "[CompanionV2] 延后状态草稿校验未通过已放弃 schedule=%s code=%s",
+                schedule_key[:12],
+                error.code,
+            )
+            return False
+        except Exception as error:
+            if is_supervisor_fencing_error(error):
+                raise
+            self._deferred_commits.pop(schedule_key, None)
+            self._discard_deferred_call(draft)
+            logger.warning(
+                "[CompanionV2] 延后状态草稿落库异常已放弃 schedule=%s error_type=%s",
+                schedule_key[:12],
+                type(error).__name__,
+                exc_info=True,
+            )
+            return False
+
+    def flush_deferred_commits(self):
+        """Commit any deferred state drafts whose foreground replies have finished."""
+        if self.closed or not self._deferred_commits:
+            return 0
+        now = self.tasks.now()
+        committed = 0
+        for schedule_key, draft in tuple(self._deferred_commits.items()):
+            if self._commit_deferred_draft(schedule_key, draft, now):
+                committed += 1
+        return committed
 
     def _pending_post_wake_effect(self, context, at):
         """Peek an unconsumed bounded post-wake dream energy shift for this role."""
@@ -2286,32 +2680,95 @@ class StateMaintenance:
         except Exception:
             pass
 
+    @staticmethod
+    def _unpack_worker_schedule(schedule_ref):
+        if isinstance(schedule_ref, tuple) and len(schedule_ref) >= 2:
+            schedule_key = schedule_ref[0]
+            expected_revision = schedule_ref[1]
+            periodic = len(schedule_ref) < 3 or bool(schedule_ref[2])
+            return schedule_key, expected_revision, periodic
+        return schedule_ref, None, True
+
     def collect_reaped_workers(self):
         """Reap completed background workers on the owning event loop."""
         pending = self.__dict__.setdefault("_pending_reaped", [])
         updates = list(pending)
         pending.clear()
-        for key, worker in tuple(self.workers.items()):
-            if not worker.done():
-                continue
-            del self.workers[key]
+        started_map = self.__dict__.setdefault("_worker_started_at", {})
+
+        def _on_result(key, _worker, result):
             schedule_ref = self.worker_schedules.pop(key, None)
-            if isinstance(schedule_ref, tuple) and len(schedule_ref) >= 2:
-                schedule_key, expected_revision = schedule_ref[0], schedule_ref[1]
-            else:
-                schedule_key, expected_revision = schedule_ref, None
-            if worker.cancelled():
-                continue
-            error = worker.exception()
-            result = ({"state": "failed", "code": getattr(error, "code", "state_worker_failed"),
-                       "retryable": True} if error else worker.result())
-            failed = error is not None or (isinstance(result, dict) and result.get("state") == "failed")
+            started_map.pop(key, None)
+            schedule_key, expected_revision, periodic = self._unpack_worker_schedule(schedule_ref)
+            failed = isinstance(result, dict) and result.get("state") == "failed"
+            deferred_retry = (
+                result.get("retry_at")
+                if isinstance(result, dict)
+                and result.get("state") == "deferred"
+                and isinstance(result.get("retry_at"), str)
+                and result.get("retry_at")
+                else None
+            )
             if failed and isinstance(result, dict):
                 result = {**result, "retryable": True}
             self.results[key] = result
             if schedule_key is not None:
-                periodic = not isinstance(schedule_ref, tuple) or len(schedule_ref) < 3 or schedule_ref[2]
-                updates.append((schedule_key, encode(self.results[key]), failed and periodic, expected_revision))
+                if failed and periodic:
+                    updates.append((schedule_key, encode(result), True, expected_revision, 5))
+                elif deferred_retry is not None and periodic:
+                    updates.append((schedule_key, encode(result), True, expected_revision, deferred_retry))
+                else:
+                    updates.append((schedule_key, encode(result), False, expected_revision, None))
+
+        def _on_error(key, _worker, error):
+            schedule_ref = self.worker_schedules.pop(key, None)
+            started_map.pop(key, None)
+            schedule_key, expected_revision, periodic = self._unpack_worker_schedule(schedule_ref)
+            code = getattr(error, "code", "state_worker_failed")
+            logger.error(
+                "[CompanionV2] 状态维护 worker 执行异常 schedule=%s error_type=%s code=%s",
+                str(schedule_key or key)[:12],
+                type(error).__name__,
+                code,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+            result = {"state": "failed", "code": code, "retryable": True}
+            self.results[key] = result
+            if schedule_key is not None:
+                updates.append((schedule_key, encode(result), periodic, expected_revision, 5))
+
+        def _on_cancelled(key, _worker):
+            schedule_ref = self.worker_schedules.pop(key, None)
+            started_map.pop(key, None)
+            schedule_key, expected_revision, periodic = self._unpack_worker_schedule(schedule_ref)
+            logger.warning(
+                "[CompanionV2] 状态维护 worker 被取消，周期任务将快速重排 schedule=%s periodic=%s",
+                str(schedule_key or key)[:12],
+                periodic,
+            )
+            result = {"state": "cancelled", "retryable": True}
+            self.results[key] = result
+            if schedule_key is not None:
+                updates.append(
+                    (schedule_key, encode(result), periodic, expected_revision, STATE_CANCELLED_RETRY_MINUTES)
+                )
+
+        try:
+            reap_done_workers(
+                self.workers,
+                on_result=_on_result,
+                on_error=_on_error,
+                on_cancelled=_on_cancelled,
+                log=logger,
+                label="state_maintenance",
+            )
+        finally:
+            for orphan_key in tuple(self.worker_schedules):
+                if orphan_key not in self.workers:
+                    self.worker_schedules.pop(orphan_key, None)
+            for orphan_key in tuple(started_map):
+                if orphan_key not in self.workers:
+                    started_map.pop(orphan_key, None)
         return tuple(updates)
 
     def requeue_reaped_workers(self, updates):
@@ -2321,8 +2778,14 @@ class StateMaintenance:
         pending = self.__dict__.setdefault("_pending_reaped", [])
         pending[:0] = list(updates)
 
+    def _resolve_reap_retry_at(self, retry_target):
+        if isinstance(retry_target, str) and retry_target:
+            return retry_target
+        minutes = retry_target if isinstance(retry_target, (int, float)) and retry_target > 0 else 5
+        return stamp(self.tasks.now() + timedelta(minutes=minutes))
+
     def persist_reaped_workers(self, updates):
-        """Persist reaped worker results, pulling transient failures forward by 5 minutes.
+        """Persist reaped worker results, pulling transient failed/cancelled schedules forward.
 
         Permanent model configuration errors (such as deleted/unregistered
         providers or HTTP 401/403/404 auth/model rejections) use exponential
@@ -2340,25 +2803,34 @@ class StateMaintenance:
         sig = self._routing_signature()
         with self.runtime.transaction() as connection:
             for item in updates:
-                if len(item) >= 4:
-                    schedule_key, encoded_result, failed, expected_revision = item[:4]
+                if len(item) >= 5:
+                    schedule_key, encoded_result, pull_forward, expected_revision, retry_target = item[:5]
+                elif len(item) >= 4:
+                    schedule_key, encoded_result, pull_forward, expected_revision = item[:4]
+                    retry_target = 5
                 else:
-                    schedule_key, encoded_result, failed = item
+                    schedule_key, encoded_result, pull_forward = item
                     expected_revision = None
+                    retry_target = 5
                 parsed_payload = None
                 failure_code_val = ""
-                if failed:
-                    try:
-                        parsed = json.loads(encoded_result)
-                        if isinstance(parsed, dict):
-                            parsed_payload = parsed
-                            if isinstance(parsed.get("code"), str):
-                                failure_code_val = parsed["code"]
-                    except (TypeError, ValueError):
-                        failure_code_val = ""
-                else:
+                result_state = ""
+                try:
+                    parsed = json.loads(encoded_result)
+                    if isinstance(parsed, dict):
+                        parsed_payload = parsed
+                        if isinstance(parsed.get("state"), str):
+                            result_state = parsed["state"]
+                        if isinstance(parsed.get("code"), str):
+                            failure_code_val = parsed["code"]
+                except (TypeError, ValueError):
+                    failure_code_val = ""
+                is_failed_result = (result_state == "failed") or (
+                    pull_forward and result_state not in ("deferred", "cancelled")
+                )
+                if not is_failed_result and not pull_forward and result_state not in ("cancelled", "deferred"):
                     self._config_backoff.record_success(schedule_key)
-                permanent_config_err = failed and is_permanent_model_config_error(
+                permanent_config_err = is_failed_result and is_permanent_model_config_error(
                     parsed_payload if parsed_payload is not None else failure_code_val
                 )
                 if permanent_config_err:
@@ -2377,8 +2849,10 @@ class StateMaintenance:
                             "（请在陪伴小屋模型页更换为有效模型，保存后立即恢复）",
                             schedule_key[:12], failure_code_val or "permanent_config_error", retry_at,
                         )
+                elif pull_forward:
+                    retry_at = self._resolve_reap_retry_at(retry_target)
                 else:
-                    retry_at = stamp(now + timedelta(minutes=5))
+                    retry_at = None
                 if expected_revision is not None:
                     if permanent_config_err:
                         connection.execute(
@@ -2387,7 +2861,7 @@ class StateMaintenance:
                                 next_at = CASE WHEN next_at < ? THEN ? ELSE next_at END
                             WHERE context_key = ? AND revision = ?""",
                             (encoded_result, retry_at, retry_at, schedule_key, expected_revision))
-                    elif failed:
+                    elif pull_forward:
                         connection.execute(
                             """UPDATE role_state_schedules
                             SET result_json = ?,
@@ -2418,7 +2892,7 @@ class StateMaintenance:
                             next_at = CASE WHEN next_at < ? THEN ? ELSE next_at END
                         WHERE context_key = ?""",
                         (encoded_result, retry_at, retry_at, schedule_key))
-                elif failed:
+                elif pull_forward:
                     connection.execute(
                         """UPDATE role_state_schedules
                         SET result_json = ?,
@@ -2451,6 +2925,7 @@ class StateMaintenance:
             pass
         self.patrol()
         self._reap_completed_workers()
+        self.flush_deferred_commits()
         if self.workers or self.pending:
             return
         # Seek past visited records, including retired/unavailable/disabled ones.
@@ -2463,36 +2938,39 @@ class StateMaintenance:
         current_sig = self._routing_signature()
         for row in rows:
             self._scan_after = (row["next_at"], row["context_key"])
-            now = self.tasks.now()
-            if self._config_backoff.detect_recovery(row["context_key"], signature=current_sig):
-                self._preflight_checks.pop(row["context_key"], None)
-                now_stamp = stamp(now)
-                if row["next_at"] > now_stamp:
-                    with self.runtime.transaction() as connection:
-                        connection.execute(
-                            """UPDATE role_state_schedules SET next_at = ?
-                            WHERE context_key = ? AND revision = ?""",
-                            (now_stamp, row["context_key"], row["revision"]),
-                        )
-                    row = self.runtime.read_one(
-                        "SELECT * FROM role_state_schedules WHERE context_key = ?",
-                        (row["context_key"],),
-                    )
-                    if row is None:
-                        continue
-            if self._preflight_checks.get(row["context_key"], now) > now:
-                continue
-            context = TaskContext.restore(json.loads(row["context_json"]))
-            active_binding = self._current_role_binding(context)
-            if active_binding is None:
-                self._record_preflight(row, context, state="waiting", code="state_role_context_unavailable",
-                                       stage="binding")
-                continue
-            context, instruction, guard = active_binding
-            if self._budget_checks.get(context.key, self.tasks.now()) > self.tasks.now():
-                continue
-            stage = "schedule_refresh"
+            context = None
+            stage = "row_restore"
             try:
+                now = self.tasks.now()
+                if self._config_backoff.detect_recovery(row["context_key"], signature=current_sig):
+                    self._preflight_checks.pop(row["context_key"], None)
+                    now_stamp = stamp(now)
+                    if row["next_at"] > now_stamp:
+                        with self.runtime.transaction() as connection:
+                            connection.execute(
+                                """UPDATE role_state_schedules SET next_at = ?
+                                WHERE context_key = ? AND revision = ?""",
+                                (now_stamp, row["context_key"], row["revision"]),
+                            )
+                        row = self.runtime.read_one(
+                            "SELECT * FROM role_state_schedules WHERE context_key = ?",
+                            (row["context_key"],),
+                        )
+                        if row is None:
+                            continue
+                if self._preflight_checks.get(row["context_key"], now) > now:
+                    continue
+                context = TaskContext.restore(json.loads(row["context_json"]))
+                stage = "binding"
+                active_binding = self._current_role_binding(context)
+                if active_binding is None:
+                    self._record_preflight(row, context, state="waiting", code="state_role_context_unavailable",
+                                           stage="binding")
+                    continue
+                context, instruction, guard = active_binding
+                if self._budget_checks.get(context.key, self.tasks.now()) > self.tasks.now():
+                    continue
+                stage = "schedule_refresh"
                 self.bind(context, instruction, guard=guard)
                 row = self._read_scheduled_cycle(context)
                 if row is None:
@@ -2555,8 +3033,23 @@ class StateMaintenance:
                     continue
                 self._launch_cycle(context, instruction, row, claim, review)
                 return
+            except (sqlite3.OperationalError, StorageReaderBusyError):
+                raise
             except TaskError as error:
+                if is_supervisor_fencing_error(error):
+                    raise
                 self._record_preflight(row, context, state="blocked", code=error.code, stage=stage, error=error)
+                continue
+            except Exception as error:
+                if is_supervisor_fencing_error(error):
+                    raise
+                logger.exception(
+                    "[CompanionV2] 状态维护扫描单行异常已隔离 schedule=%s stage=%s error_type=%s",
+                    row["context_key"][:12],
+                    stage,
+                    type(error).__name__,
+                )
+                self._record_preflight(row, context, state="blocked", code="state_scan_row_error", stage=stage)
                 continue
         if len(rows) < 16:
             self._scan_after = None
@@ -2575,6 +3068,16 @@ class StateMaintenance:
         if self._patrol_checked_at is not None and (now - self._patrol_checked_at).total_seconds() < PATROL_CHECK_SECONDS:
             return
         self._patrol_checked_at = now
+        try:
+            from companion_v2.conversation.native_turns import reap_stale_open_turns
+            reap_stale_open_turns(self.runtime, at=now)
+        except Exception as error:
+            if is_supervisor_fencing_error(error):
+                raise
+            logger.warning(
+                "[CompanionV2] 巡检清理超期原生对话回合跳过 error_type=%s",
+                type(error).__name__,
+            )
         for context, _instruction, _guard in tuple(self.bindings.values()):
             try:
                 settings, _token = self.service.settings(context)
@@ -2598,6 +3101,9 @@ class StateMaintenance:
 
     async def close(self):
         self.closed = True
+        for draft in tuple(self._deferred_commits.values()):
+            self._discard_deferred_call(draft)
+        self._deferred_commits.clear()
         self.cancel_running()
         await self.runner.close()
         if self.workers:
