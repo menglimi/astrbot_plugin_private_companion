@@ -980,7 +980,19 @@ window.CompanionLayaControlCenter = (() => {
     return false;
   }
 
-  async function applyPreset(presetId) {
+  function layaFieldSpecs() {
+    const specs = {};
+    for (const spec of ALL_SWITCHES) {
+      const choices = {};
+      for (const opt of spec.options || []) {
+        choices[String(opt.value)] = opt.label;
+      }
+      specs[spec.id] = { label: spec.title, choices };
+    }
+    return specs;
+  }
+
+  async function applyPreset(presetId, triggerElement = null) {
     if (state.busy || state.loading) return;
     const preset = PRESETS.find(item => item.id === presetId);
     if (!preset) return;
@@ -1002,6 +1014,28 @@ window.CompanionLayaControlCenter = (() => {
       return;
     }
     const changeMap = Object.fromEntries(diff.map(item => [item.id, item.to]));
+    const presetApi = window.CompanionPresetDiffUndo;
+    if (presetApi?.isInteractive?.()) {
+      const currentValues = Object.fromEntries(diff.map(item => [item.id, item.from]));
+      await presetApi.applyPresetWithDiff({
+        scope: "laya",
+        presetId: preset.id,
+        presetLabel: preset.label,
+        presetDesc: preset.description,
+        currentValues,
+        targetValues: changeMap,
+        fieldSpecs: layaFieldSpecs(),
+        triggerElement,
+        notify: msg => {
+          state.notice = msg;
+          notifyToast(msg);
+          paint();
+        },
+        onApply: async patch => saveChangesMap(patch, `已应用「${preset.label}」`),
+        onRestore: async restorePatch => saveChangesMap(restorePatch, `已撤销「${preset.label}」预设`),
+      });
+      return;
+    }
     await saveChangesMap(changeMap, `已应用「${preset.label}」`);
   }
 
@@ -1186,6 +1220,7 @@ window.CompanionLayaControlCenter = (() => {
         </div>
         ${state.busy && state.busyLabel ? `<p class="laya-hub-notice" role="status" aria-busy="true">${esc(state.busyLabel)}</p>` : ""}
         ${!state.busy && state.notice ? `<p class="laya-hub-notice${state.bad ? " is-error" : ""}" role="status">${esc(state.notice)}</p>` : ""}
+        ${!state.busy ? (window.CompanionPresetDiffUndo?.renderUndoBanner?.("laya") || "") : ""}
       </section>
 
       <div class="laya-hub-matrix" aria-label="全部模块决策矩阵">${groupsHtml}</div>
@@ -1203,9 +1238,13 @@ window.CompanionLayaControlCenter = (() => {
   }
 
   function onClick(event) {
+    if (event.target?.closest?.('[data-preset-undo="laya"]')) {
+      void window.CompanionPresetDiffUndo?.undoLast?.("laya");
+      return;
+    }
     const presetBtn = event.target?.closest?.("[data-laya-hub-preset]");
     if (presetBtn) {
-      void applyPreset(presetBtn.dataset.layaHubPreset);
+      void applyPreset(presetBtn.dataset.layaHubPreset, presetBtn);
       return;
     }
     const switchBtn = event.target?.closest?.("[data-laya-hub-switch]");
@@ -1249,6 +1288,11 @@ window.CompanionLayaControlCenter = (() => {
     }
   }
 
+  function onLayaUndoChanged(event) {
+    if (!root) return;
+    if (!event?.detail?.scope || event.detail.scope === "laya") paint();
+  }
+
   function mount(node, options = {}) {
     if (!node) return;
     const sameNode = root === node;
@@ -1260,6 +1304,7 @@ window.CompanionLayaControlCenter = (() => {
       state = createInitialState(options);
       root.addEventListener?.("click", onClick);
       root.addEventListener?.("change", onChange);
+      window.addEventListener?.("companion:preset-undo-changed", onLayaUndoChanged);
       guardUnregister = window.CompanionPageGuards?.register?.(
         "laya-control-center",
         "Laya 决策控制中心",
@@ -1296,6 +1341,8 @@ window.CompanionLayaControlCenter = (() => {
       root.removeEventListener?.("click", onClick);
       root.removeEventListener?.("change", onChange);
     }
+    window.removeEventListener?.("companion:preset-undo-changed", onLayaUndoChanged);
+    window.CompanionPresetDiffUndo?.clearUndo?.("laya");
     root = null;
     state = createInitialState();
   }

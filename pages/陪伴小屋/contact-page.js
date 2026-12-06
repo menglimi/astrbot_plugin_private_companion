@@ -1123,6 +1123,77 @@ window.CompanionContactPage = (() => {
      它们本来就是「按一天铺开的数据」，24 根柱子要的是横向空间，
      挤进右栏只会把每根柱子压到十来像素。
      控件顺序按「改了会立刻改变环的哪一圈」排，不按字段在注册表里的顺序。 */
+  function contactScenarioPresetStrip() {
+    const presetApi = window.CompanionPresetDiffUndo;
+    const presets = presetApi?.SCENARIO_PRESETS?.contact;
+    if (!Array.isArray(presets) || !presets.length || !settingsAvailable()) return "";
+    const undoBanner = presetApi.renderUndoBanner?.("contact") || "";
+    const cards = presets.map(preset => `<button type="button" class="preset-chip-card" data-contact-preset="${e(preset.id)}"${data.pendingWrite ? " disabled" : ""}>
+      <span class="preset-chip-card-top"><strong>${e(preset.label)}</strong><em>${e(preset.badge)}</em></span>
+      <small>${e(preset.description)}</small>
+    </button>`).join("");
+    return `<section class="preset-strip" data-contact-preset-strip aria-label="主动联系场景一键预设">
+      <div class="preset-strip-head">
+        <strong>场景快捷预设</strong>
+        <span>点击先看人话前后对比，确认后再应用；不满意随时一键撤销。</span>
+      </div>
+      <div class="preset-strip-grid">${cards}</div>
+      ${undoBanner}
+    </section>`;
+  }
+
+  function restoreContactPresetSnapshot(snapshot) {
+    if (!data || !snapshot || !Array.isArray(snapshot.changes)) return false;
+    for (const item of snapshot.changes) {
+      if (!item.wasDirty) {
+        delete data.draft[item.field];
+        data.touched.delete(item.field);
+        if (item.field === "proactive_intensity_preset") data.tierDraft = null;
+      } else {
+        data.draft[item.field] = item.before;
+        data.touched.add(item.field);
+        if (item.field === "proactive_intensity_preset") data.tierDraft = tierOf(item.before);
+      }
+      const part = PULSE_PART[item.field];
+      if (part) data.pulse.add(part);
+    }
+    notice(`已撤销「${snapshot.presetLabel}」预设，${snapshot.changes.length} 项配置已还原。`);
+    render();
+    return true;
+  }
+
+  async function applyContactPreset(presetId, triggerElement) {
+    if (!data || data.pendingWrite || !settingsAvailable()) return;
+    const presetApi = window.CompanionPresetDiffUndo;
+    const preset = (presetApi?.SCENARIO_PRESETS?.contact || []).find(item => item.id === presetId);
+    if (!preset || !presetApi) return;
+    const currentValues = {};
+    const targetValues = {};
+    for (const [field, nextVal] of Object.entries(preset.values)) {
+      if (data.settings && !Object.prototype.hasOwnProperty.call(data.settings, field)
+          && !Object.prototype.hasOwnProperty.call(data.draft, field)) continue;
+      currentValues[field] = value(field);
+      targetValues[field] = nextVal;
+    }
+    await presetApi.applyPresetWithDiff({
+      scope: "contact",
+      presetId: preset.id,
+      presetLabel: preset.label,
+      presetDesc: preset.description,
+      currentValues,
+      targetValues,
+      dirtyFields: new Set(data.touched),
+      triggerElement,
+      notify: msg => { notice(msg); render(); },
+      onApply: patch => {
+        for (const [field, val] of Object.entries(patch)) set(field, val);
+        notice(`已应用「${preset.label}」预设，保存后生效；可随时点击「撤销上次预设改动」。`);
+        render();
+      },
+      onRestore: (_patch, snapshot) => restoreContactPresetSnapshot(snapshot),
+    });
+  }
+
   function dialView() {
     const span = quietSpan();
     const quietOn = value("quiet_enabled") === true;
@@ -1146,7 +1217,7 @@ window.CompanionContactPage = (() => {
       ["tier", "三圈 · 强度档位", tier.label, tier.key !== "off"],
       ["greet", "内圈 · 问候窗口", greetingsOn ? "每日问候" : "未开启", greetingsOn],
     ];
-    return `<div class="ct-dial-wrap">
+    return `${contactScenarioPresetStrip()}<div class="ct-dial-wrap">
       <div class="ct-dial-stage${pulse.map(part => " is-pulse-" + part).join("")}">
         <div class="ct-dial-face">${dialSVG()}
           <div class="ct-center is-${v.tone}">
@@ -3020,8 +3091,43 @@ window.CompanionContactPage = (() => {
       set("proactive_hour_activity_curve", curveText(new Array(24).fill(1)));
       notice("已拉平到 1.00，保存后生效：所有小时同等保留。"); render(); return;
     }
-    const tier = event.target.closest("[data-tier]")?.dataset.tier;
+    const contactPresetBtn = event.target.closest("[data-contact-preset]");
+    if (contactPresetBtn) {
+      void applyContactPreset(contactPresetBtn.dataset.contactPreset, contactPresetBtn);
+      return;
+    }
+    const contactUndoBtn = event.target.closest('[data-preset-undo="contact"]');
+    if (contactUndoBtn) {
+      void window.CompanionPresetDiffUndo?.undoLast?.("contact");
+      return;
+    }
+    const tierBtn = event.target.closest("[data-tier]");
+    const tier = tierBtn?.dataset.tier;
     if (tier && TIER_BY_KEY[tier]) {
+      const currentTier = data.tierDraft || tierOf(value("proactive_intensity_preset"));
+      const presetApi = window.CompanionPresetDiffUndo;
+      if (presetApi?.isInteractive?.() && tier !== currentTier) {
+        const meta = TIER_BY_KEY[tier];
+        void presetApi.applyPresetWithDiff({
+          scope: "contact",
+          presetId: `tier:${tier}`,
+          presetLabel: `强度档位 · ${meta.label}`,
+          presetDesc: tier === "off"
+            ? "停发后台自动主动消息，仅保留你主动发消息时的被动回应。"
+            : `切换主动联系强度档位至「${meta.label}」，不放宽每日上限与免打扰规则。`,
+          currentValues: { proactive_intensity_preset: currentTier },
+          targetValues: { proactive_intensity_preset: tier },
+          dirtyFields: new Set(data.touched),
+          triggerElement: tierBtn,
+          notify: msg => { notice(msg); render(); },
+          onApply: () => {
+            set("proactive_intensity_preset", tier);
+            render();
+          },
+          onRestore: (_patch, snapshot) => restoreContactPresetSnapshot(snapshot),
+        });
+        return;
+      }
       /* 环的形变不在这里当场加类：render() 会立刻重写整块 DOM，
          加在旧节点上的动画一帧都放不出来（改版前这里就是这么写的，
          于是 ct-shift 是一条从没跑过的规则）。
@@ -3379,6 +3485,7 @@ window.CompanionContactPage = (() => {
     root.addEventListener("pointermove", pointerMove);
     root.addEventListener("pointerup", pointerUp);
     root.addEventListener("pointercancel", pointerUp);
+    window.addEventListener?.("companion:preset-undo-changed", onContactUndoChanged);
     render();
     try {
       bridge = await whenBridgeReady(ticket);
@@ -3397,8 +3504,14 @@ window.CompanionContactPage = (() => {
       render();
     }
   }
+  function onContactUndoChanged(event) {
+    if (!root || !data) return;
+    if (!event?.detail?.scope || event.detail.scope === "contact") render();
+  }
   function unmount() {
     window.CompanionScreenObservation?.unmount();
+    window.removeEventListener?.("companion:preset-undo-changed", onContactUndoChanged);
+    window.CompanionPresetDiffUndo?.clearUndo?.("contact");
     ++version;
     expandedMaterialCards.clear();
     pendingFocus = null;
