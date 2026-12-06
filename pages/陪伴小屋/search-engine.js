@@ -358,6 +358,7 @@
     ["皮套", "虚拟形象", "嘴型对口型", "面部捕捉", "vts", "vtube", "l2dstudio", "facs", "soullink"],
     ["醒目留言", "打赏感谢", "superchat", "提词字幕", "透明字幕", "overlay", "推流开播", "obs", "bili_live", "laplace", "twitch"],
     ["等我说完再回", "连发合并", "语义补话", "防抖", "本地ONNX", "private_debounce", "private_debounce_semantic", "私聊接话判断", "接话判断", "private_reply_decision"],
+    ["群聊防抖", "群防抖", "群聊连发合并", "群消息防抖", "刷屏防抖", "高峰防抖", "刷屏合并", "高峰合并", "按发言人防抖", "全群背景聚合", "group_debounce", "group_debounce_preset", "group_high_intensity_queue"],
     ["法定节假日", "节假日", "节假日调休", "农历", "节气", "holiday_enabled", "holiday_country"],
     ["海外时区", "夏令时", "角色所在地时间", "本地时间策略", "calendar_timezone"],
     ["每日穿搭", "今日穿搭", "衣柜", "多槽位衣柜", "参考图库", "wardrobe"],
@@ -1190,6 +1191,14 @@
         targetField: "private_debounce_semantic_mode",
         selector: '[data-wb-field="private_debounce_semantic_mode"], #decisionReplyWorkspace',
         hostConfigHint: "私聊语义防抖本地 ONNX 目录、阈值与超时在 AstrBot 后台「插件配置 → 私聊语义防抖」中修改；此处可切换语义补话判断模式。",
+      };
+    }
+    if (section === "group_high_intensity_queue") {
+      return {
+        next: "manage", tab: "decision", decisionView: "tempo", root: "#decisionReplyWorkspace",
+        targetField: "group_debounce_preset",
+        selector: '[data-wb-field="group_debounce_preset"], #decisionReplyWorkspace',
+        hostConfigHint: "此处为全局安装默认兜底；推荐直接在「陪伴小屋 → 群聊回应决策 → 参与节奏 → 群聊防抖」按角色或单个群聊一键选择预设档位。",
       };
     }
     if (section === "runtime") {

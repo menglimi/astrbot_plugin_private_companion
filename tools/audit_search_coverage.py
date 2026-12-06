@@ -835,6 +835,9 @@ const probes = [
   { q: "投递状态审计账本", expectPage: "投递状态审计账本" },
   { q: "投递账本", expectAnyField: ["maintenance_delivery_audit_ledger"] },
   { q: "关闭 3D", expectField: "appearance_lite_room_3d" },
+  { q: "群聊防抖", expectAnyField: ["group_debounce_enabled", "group_debounce_preset"] },
+  { q: "群防抖", expectAnyField: ["group_debounce_enabled", "group_debounce_preset"] },
+  { q: "刷屏大群", expectAnyField: ["group_debounce_preset", "group_burst_enabled", "group_burst_merge_scope"] },
 ];
 for (const probe of probes) {
   const hits = rankedSearchResults(probe.q);

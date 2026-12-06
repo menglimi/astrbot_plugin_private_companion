@@ -14,7 +14,7 @@ window.CompanionDecisionPage = (() => {
   ];
   const replyViewSections = {
     response: ["wakeup_direct", "wakeup_interest", "wakeup_members"],
-    tempo: ["group_continuation", "private_debounce", "private_reply_decision", "wakeup_cold_group", "wakeup_fatigue"],
+    tempo: ["group_continuation", "group_debounce", "private_debounce", "private_reply_decision", "wakeup_cold_group", "wakeup_fatigue"],
     safety: ["silence_policy", "group_air_guard", "private_closing", "group_content_safety"],
   };
   let root = null;
@@ -137,6 +137,40 @@ window.CompanionDecisionPage = (() => {
   };
   const signal = (label, value) => `<span class="decision-signal"><b>${label}</b><span>${value}</span></span>`;
   const badge = (label, active) => `<span class="decision-state${active ? " is-on" : ""}">${label} · ${active ? "开启" : "关闭"}</span>`;
+  const groupDebouncePreset = settings => {
+    if (!ready(settings)) return "";
+    if (settings.group_debounce_enabled === false || settings.group_debounce_preset === "off") return "off";
+    const preset = settings.group_debounce_preset;
+    if (["standard", "speaker_burst", "group_burst", "custom"].includes(preset)) return preset;
+    if (settings.group_burst_enabled === true) {
+      return settings.group_burst_merge_scope === "group" ? "group_burst" : "speaker_burst";
+    }
+    return "standard";
+  };
+  const groupDebounceSummary = settings => {
+    const preset = groupDebouncePreset(settings);
+    if (!preset) return "—";
+    return ({
+      off: "已关闭",
+      standard: "标准合并",
+      speaker_burst: "活跃群·按发言人",
+      group_burst: "刷屏大群·背景聚合",
+      custom: "高级自定义",
+    })[preset] || "标准合并";
+  };
+  const groupDebounceNote = settings => {
+    const preset = groupDebouncePreset(settings);
+    if (!preset) return pending();
+    if (preset === "off") return "0 秒等待 · 逐条进入回复判定";
+    if (preset === "standard") return "平时 0.8–1.6 秒合并连发 · 高峰合并关闭";
+    if (preset === "speaker_burst") return "高峰 10 秒≥4 条切入 6 秒按发言人防抖";
+    if (preset === "group_burst") return "高峰 10 秒≥4 条切入 6 秒全群背景聚合";
+    const minS = (Number(settings.group_debounce_min_ms ?? 800) / 1000).toFixed(1).replace(/\.0$/, "");
+    const maxS = (Number(settings.group_debounce_max_ms ?? 1600) / 1000).toFixed(1).replace(/\.0$/, "");
+    return settings.group_burst_enabled === true
+      ? `基础 ${minS}–${maxS} 秒 · 高峰 ${shown(settings.group_burst_merge_seconds, " 秒")}合并`
+      : `基础 ${minS}–${maxS} 秒 · 高峰合并关闭`;
+  };
 
   function overviewMarkup() {
     const s = setting();
@@ -185,7 +219,7 @@ window.CompanionDecisionPage = (() => {
             <span class="decision-step-number">1</span><span class="decision-step-copy"><b>回应判断</b><small>直呼、提问、兴趣与图片相关性</small><em>${directCount === null ? "—" : `${directCount} 个`} 直呼词 · 提问识别 ${flag(s, "group_wakeup_question_enabled")}</em></span>${icon("arrow-right")}
           </button>
           <button type="button" class="decision-chain-step" data-decision-open="tempo">
-            <span class="decision-step-number">2</span><span class="decision-step-copy"><b>参与节奏</b><small>冷群重启、等待、疲劳与冷却</small><em>冷群重启 ${flag(s, "group_wakeup_cold_group_enabled")} · 疲劳上限 ${shown(s.group_wakeup_fatigue_limit)} 点</em></span>${icon("arrow-right")}
+            <span class="decision-step-number">2</span><span class="decision-step-copy"><b>参与节奏</b><small>群聊防抖、冷群重启、等待、疲劳与冷却</small><em>群聊防抖 ${groupDebounceSummary(s)} · 冷群重启 ${flag(s, "group_wakeup_cold_group_enabled")} · 疲劳上限 ${shown(s.group_wakeup_fatigue_limit)} 点</em></span>${icon("arrow-right")}
           </button>
           <button type="button" class="decision-chain-step" data-decision-open="safety">
             <span class="decision-step-number">3</span><span class="decision-step-copy"><b>沉默与安全</b><small>撤回、收尾、空气护栏与内容边界</small><em>撤回沉默 ${flag(s, "recall_silence_enabled")} · 收尾 ${flag(s, "private_closing_guard_enabled")} · 空气护栏 ${flag(s, "group_air_guard_enabled")}</em></span>${icon("arrow-right")}
@@ -206,6 +240,7 @@ window.CompanionDecisionPage = (() => {
               ${signal("主要成员", memberCount === null ? "—" : `${memberCount} 人`)}
             </div></div>
             <div><strong>参考信号</strong><div class="decision-signals">
+              ${signal("群聊防抖", groupDebounceSummary(s))}
               ${signal("上下文关联", listCount(s, "group_wakeup_context_words"))}
               ${signal("兴趣关键词", interestCount === null ? "—" : `${interestCount} 个`)}
               ${signal("图片相关性", flag(s, "group_wakeup_image_enabled"))}
@@ -246,7 +281,9 @@ window.CompanionDecisionPage = (() => {
       </div>`;
     }
     if (view === "tempo") {
-      return `<div class="decision-stats decision-stats-three">
+      return `<div class="decision-stats decision-stats-four">
+        ${stat("群聊防抖", groupDebounceSummary(s), groupDebounceNote(s),
+          groupDebouncePreset(s) && groupDebouncePreset(s) !== "off" ? "ok" : "")}
         ${stat("冷群重启", flag(s, "group_wakeup_cold_group_enabled"),
           on(s, "group_wakeup_cold_group_enabled") ? `静默 ${shown(s.group_wakeup_cold_group_idle_minutes)} 分钟后评估` : replyReady ? "只作为判断材料" : pending())}
         ${stat("参与疲劳上限", shown(s.group_wakeup_fatigue_limit, " 点"), `每 ${shown(s.group_wakeup_fatigue_decay_minutes)} 分钟恢复 1 点`)}
@@ -303,7 +340,7 @@ window.CompanionDecisionPage = (() => {
         laya: "统一调度 · 一键预设与模块矩阵",
         overview: "四段独立 · 只回应不发起",
         response: `总闸 · ${replyReady ? on(s, "group_wakeup_enabled") ? "默认开" : "已关闭" : "读取中"}`,
-        tempo: `冷群重启 · ${flag(s, "group_wakeup_cold_group_enabled")}`,
+        tempo: `群聊防抖 · ${groupDebounceSummary(s)} · 冷群重启 · ${flag(s, "group_wakeup_cold_group_enabled")}`,
         safety: `沉默 · ${flag(s, "recall_silence_enabled")} · 护栏 ${replyReady ? ["enable_group_injection_guard", "enable_group_privacy_guard", "enable_group_reality_promise_guard"].filter(key => on(s, key)).length + " / 3" : "读取中"}`,
         guard: !harassmentApplies() ? "只对私聊窗口生效"
           : harassment.data ? `已拦截 ${harassment.data.entries.length} 人 · ${harassment.data.settings.enabled ? "已开启" : "未开启"}` : "读取中",

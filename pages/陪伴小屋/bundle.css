@@ -6748,6 +6748,7 @@ body.state-connected{min-width:320px}
   padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);
   background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.5;
   overflow-wrap:anywhere}
+.reply-debounce-badge>span{min-width:0;overflow-wrap:anywhere}
 .reply-debounce-badge svg{flex:none;width:1em;height:1em;margin-top:.2em}
 .reply-debounce-badge.is-ok{border-color:var(--t-ok-quiet);background:var(--t-ok-quiet);color:var(--t-ok-ink)}
 .reply-debounce-badge.is-warn{border-color:var(--t-warn-quiet);background:var(--t-warn-quiet);color:var(--t-warn-ink)}
