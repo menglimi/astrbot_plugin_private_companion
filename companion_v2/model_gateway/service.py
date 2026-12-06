@@ -23,7 +23,7 @@ from companion_v2.sources.dependencies import validation_batch
 
 from .background_circuit import BackgroundProviderCircuitBreaker
 from .budget import BudgetDeferral, BudgetLedger
-from .failures import ModelFailure
+from .failures import ModelFailure, is_permanent_model_config_error, routing_change_signature
 from .media_budget import ImageHistoryBudgetPolicy
 from .models import (MAX_MODEL_OUTPUT_TOKENS, MAX_TOOL_CATALOG, RELEASE_WITHOUT_USAGE, Amount, LocalProvider,
                      ModelCompletion, ModelEnvelope, ProviderResponse, ToolSpec)
@@ -95,8 +95,7 @@ _ACCOUNT_OFFLINE_CODES = frozenset({"host_account_offline", "host_platform_unava
 _CONNECT_TIMEOUT_TYPES = frozenset({"ConnectTimeout", "PoolTimeout"})
 _CONNECT_FAILED_TYPES = frozenset({"ConnectError", "UnsupportedProtocol"})
 ACCOUNT_OFFLINE_DEFER_SECONDS = 15.0
-TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({429, 500, 502, 503, 504, 520, 521, 522, 524, 530})
-CALENDAR_FALLBACK_MIN_SECONDS = 5
+TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 524, 530})
 BACKGROUND_FALLBACK_MIN_SECONDS = 5
 BACKGROUND_FALLBACK_RESERVE_SECONDS = 30
 BACKGROUND_TRANSIENT_TRANSPORT_ERRORS = frozenset({
@@ -741,6 +740,20 @@ class LocalModelGateway:
 
         not_started_attempts: list[dict] = []
         is_background = plan.audit["profile"]["lane"] == Lane.BACKGROUND.value
+        routing_sig = await asyncio.to_thread(routing_change_signature, self.router) if is_background else ""
+
+        def record_background_config_failure(diagnostics):
+            reason = (f"http_{diagnostics.status_code}"
+                      if type(diagnostics.status_code) is int else
+                      str(diagnostics.error_code or "permanent_config_error"))
+            self.background_circuit.record_failure(
+                provider_id, at=self.tasks.now(), immediate=True, reason=reason, signature=routing_sig,
+            )
+            remaining_probes.discard(provider_id)
+            logger.warning(
+                "[CompanionV2] 后台模型配置暂不可用，优先使用备选 provider=%s task=%s kind=%s reason=%s",
+                provider_id, run.task.task_id, plan.audit["profile"]["kind"], reason,
+            )
         background_uncommitted = (
             is_background and allow_fallback and not envelope.tools and on_reply_prefix is None
         )
@@ -749,7 +762,7 @@ class LocalModelGateway:
         probed_providers: frozenset[str] = frozenset()
         if background_timeout_fallback:
             ordered_providers, probed_providers = self.background_circuit.prioritize(
-                ordered_providers, at=self.tasks.now(),
+                ordered_providers, at=self.tasks.now(), signature=routing_sig,
             )
             if ordered_providers[0][0] != providers[0][0]:
                 logger.info(
@@ -854,7 +867,7 @@ class LocalModelGateway:
                     try:
                         self._record_proactive_prompt_snapshot(
                             run.task.task_id, call_id, provider.binding.provider,
-                            envelope.model_override or provider.model, messages)
+                            provider_envelope.model_override or provider.model, messages)
                     except Exception as error:
                         logger.debug("[CompanionV2] proactive prompt snapshot failed task=%s call=%s error_type=%s",
                                      run.task.task_id, call_id, type(error).__name__, exc_info=True)
@@ -1064,6 +1077,8 @@ class LocalModelGateway:
                         "task_error_code": task_error_code,
                         "status_code": diagnostics.status_code if diagnostics is not None else None,
                     })
+                    if is_background and is_permanent_model_config_error(diagnostics):
+                        record_background_config_failure(diagnostics)
                     if task_error_code in CONTEXT_BLOCKING_TASK_CODES:
                         if task_error_code == "host_account_offline":
                             registration = run.supervisor.registrations.get(run.task.spec.kind)
@@ -1114,6 +1129,17 @@ class LocalModelGateway:
                         and diagnostics.error_type in BACKGROUND_EMPTY_PARSE_ERRORS
                         and visible_chars == 0
                     )
+                    if (background_uncommitted and not prefix_committed and not response.tool_calls
+                            and failure is ModelFailure.TRANSPORT and diagnostics is not None
+                            and not diagnostics.completion_present
+                            and is_permanent_model_config_error(diagnostics)):
+                        record_background_config_failure(diagnostics)
+                        if has_next_fallback:
+                            await asyncio.to_thread(
+                                self.ledger.release, call_id,
+                                reason=RELEASE_WITHOUT_USAGE, observed_at=self.tasks.now(),
+                            )
+                            continue
                     if is_background and (transient_upstream or background_transport_drop):
                         tripped = self.background_circuit.record_failure(provider_id, at=self.tasks.now())
                         remaining_probes.discard(provider_id)

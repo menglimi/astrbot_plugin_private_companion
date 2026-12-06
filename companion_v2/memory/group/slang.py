@@ -430,15 +430,25 @@ class GroupSlang:
                   '[{"term":"词","meaning":"含义","usage":"用法","confidence":0.0,"evidence":[样例index]}]。'
                   'confidence 表示本群样例对该含义的支持程度；低于 0.65 或证据不足时不要输出。样例：'
                   + json.dumps({"candidates": promoted_terms, "examples": examples}, ensure_ascii=False))
+        provider_id = str(cfg.get("analysis_provider") or "").strip()
+        if hasattr(self.service, "provider_circuit_open") and self.service.provider_circuit_open("group_slang", provider_id):
+            return
         with self.store.db() as db:
             db.execute("""INSERT INTO learning(owner,checked_at,retry_after) VALUES (?,0,?)
                 ON CONFLICT(owner) DO UPDATE SET retry_after=excluded.retry_after""",
                 (owner, now + 1800))
-        if cfg["slang_web_search_enabled"]:
-            reference = await self._external_reference(cfg, examples, cfg["timeout_seconds"])
-            if reference:
-                prompt = prompt + "\n" + EXTERNAL_NOTE + json.dumps(reference, ensure_ascii=False)
-        result = await asyncio.wait_for(self.service.gateway.port.analyze(cfg["analysis_provider"], prompt), cfg["timeout_seconds"])
+        try:
+            if cfg["slang_web_search_enabled"]:
+                reference = await self._external_reference(cfg, examples, cfg["timeout_seconds"])
+                if reference:
+                    prompt = prompt + "\n" + EXTERNAL_NOTE + json.dumps(reference, ensure_ascii=False)
+            result = await asyncio.wait_for(self.service.gateway.port.analyze(cfg["analysis_provider"], prompt), cfg["timeout_seconds"])
+        except Exception as error:
+            if hasattr(self.service, "record_provider_failure"):
+                self.service.record_provider_failure("group_slang", provider_id, error)
+            raise
+        if hasattr(self.service, "record_provider_success"):
+            self.service.record_provider_success("group_slang", provider_id)
         self.memory.access.check(context, "group.memory.write")
         if not isinstance(result, list) or len(result) > 6:
             raise ValueError("invalid vocabulary analysis")

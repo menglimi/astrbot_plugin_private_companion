@@ -438,7 +438,7 @@
       },
       "replacement_rules": {
         "description": "回复模型替换规则 JSON",
-        "hint": "默认 [] 关闭。示例：[{\"id\":\"code\",\"provider_id\":\"AstrBot Provider ID\",\"keywords\":[\"写代码\"],\"priority\":10}]。可加 model 覆盖模型名，费用按全局费率估算；time_window 支持 timezone、start/end（HH:MM）及 weekdays（0=周一）。仅匹配本轮消息，关键词和时段同时配置时须同时命中；同一任务的工具续答保持首次选择。",
+        "hint": "默认 [] 关闭。示例：[{\"id\":\"code\",\"provider_id\":\"AstrBot Provider ID\",\"keywords\":[\"写代码\"],\"priority\":10}]。可加 model 覆盖模型名；time_window 支持 timezone、start/end（HH:MM）、weekdays（0=周一）及可选 day_scope（all / workdays_only / holidays_only，自动识别中国法定节假日与周末调休上班日）。仅匹配本轮消息，关键词和时段同时配置时须同时命中；同一任务的工具续答保持首次选择。",
         "type": "text",
         "default": "[]"
       },
@@ -730,7 +730,13 @@
         "description": "指定 TTS Provider ID",
         "type": "string",
         "default": "",
-        "hint": "留空使用当前会话 TTS Provider。"
+        "hint": "留空使用当前会话 TTS Provider；支持逗号分隔多个备选 ID 按顺序故障切换。"
+      },
+      "fallback_provider_ids": {
+        "description": "通用备选 TTS Provider 链",
+        "type": "string",
+        "default": "",
+        "hint": "可选，多个 TTS Provider ID 用逗号或换行分隔（最多 5 个），主 TTS 未加载或合成失败时依次切换。"
       },
       "zh_provider_id": {
         "description": "中文 TTS Provider ID",
@@ -740,7 +746,14 @@
       "ja_provider_id": {
         "description": "日语 TTS Provider ID",
         "type": "string",
-        "default": ""
+        "default": "",
+        "hint": "支持单个 ID 或逗号分隔的日语 TTS 备选链。"
+      },
+      "ja_fallback_provider_ids": {
+        "description": "日语备选 TTS Provider 链",
+        "type": "string",
+        "default": "",
+        "hint": "可选，多个日语 TTS Provider ID 用逗号或换行分隔（最多 5 个），主日语 TTS 异常或未加载时自动顺次切换。"
       },
       "en_provider_id": {
         "description": "英语 TTS Provider ID",

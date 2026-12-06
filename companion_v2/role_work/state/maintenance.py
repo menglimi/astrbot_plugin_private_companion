@@ -26,6 +26,11 @@ from companion_v2.execution.sap_json_repair import (
     validate_against_schema_hint,
 )
 from companion_v2.execution.service import outcome
+from companion_v2.model_gateway.failures import (
+    ConfigErrorBackoff,
+    is_permanent_model_config_error,
+    routing_change_signature,
+)
 from companion_v2.model_gateway.models import ModelTaskProfile
 from companion_v2.model_gateway.service import (
     BackgroundValidationError,
@@ -468,6 +473,7 @@ class StateMaintenance:
         self._scan_after = None
         self._budget_checks = {}
         self._preflight_checks = {}
+        self._config_backoff = ConfigErrorBackoff(base_seconds=300, max_seconds=3600, log_interval_seconds=3600)
         self._input_epochs = {}
         self._last_noted_inputs = {}
         self._last_input_at = {}
@@ -612,9 +618,13 @@ class StateMaintenance:
             self._clear_preflight(context)
         self.app.notify()
 
+    def _routing_signature(self):
+        return routing_change_signature(getattr(self, "app", None))
+
     def _clear_preflight(self, context):
         schedule_key = role_schedule_key(context)
         self._preflight_checks.pop(schedule_key, None)
+        self._config_backoff.clear(schedule_key)
         row = self.runtime.read_one("SELECT result_json FROM role_state_schedules WHERE context_key = ?",
                                     (schedule_key,))
         if row is None or not row["result_json"]:
@@ -628,7 +638,7 @@ class StateMaintenance:
                                (schedule_key, row["result_json"]))
         self.results.pop(context.key, None)
 
-    def _record_preflight(self, row, context, *, state, code, stage):
+    def _record_preflight(self, row, context, *, state, code, stage, error=None):
         schedule_key = row["context_key"]
         result = {"state": state, "code": code, "stage": stage}
         encoded = encode(result)
@@ -641,7 +651,24 @@ class StateMaintenance:
                                    (encoded, schedule_key))
         key = context.key if context is not None else schedule_key
         self.results[key] = result
-        self._preflight_checks[schedule_key] = self.tasks.now() + timedelta(seconds=PREFLIGHT_RETRY_SECONDS)
+        now = self.tasks.now()
+        if is_permanent_model_config_error(error if error is not None else code):
+            retry_at, should_log = self._config_backoff.record_failure(
+                schedule_key,
+                now,
+                code=code,
+                task_kind=KIND,
+                signature=self._routing_signature(),
+            )
+            self._preflight_checks[schedule_key] = retry_at
+            if should_log:
+                logger.warning(
+                    "[CompanionV2] 状态维护因模型配置失效已退避 schedule=%s stage=%s code=%s next_retry_at=%s"
+                    "（请在陪伴小屋模型页更换为有效模型，保存后立即恢复）",
+                    schedule_key[:12], stage, code, stamp(retry_at),
+                )
+            return
+        self._preflight_checks[schedule_key] = now + timedelta(seconds=PREFLIGHT_RETRY_SECONDS)
         if changed:
             if code == "state_role_context_unavailable":
                 logger.info("[CompanionV2] 角色状态计划已保留，等待可信运行上下文 schedule=%s",
@@ -2295,7 +2322,13 @@ class StateMaintenance:
         pending[:0] = list(updates)
 
     def persist_reaped_workers(self, updates):
-        """Persist reaped worker results, pulling failed schedules forward by 5 minutes.
+        """Persist reaped worker results, pulling transient failures forward by 5 minutes.
+
+        Permanent model configuration errors (such as deleted/unregistered
+        providers or HTTP 401/403/404 auth/model rejections) use exponential
+        backoff up to 60 minutes instead of pulling ``next_at`` forward every
+        5 minutes, and wake immediately when model config or the live provider
+        catalog changes.
 
         When the worker captured the schedule revision at dispatch time, stale
         reaps cannot overwrite a newer manual ``queued`` request or push an
@@ -2303,6 +2336,8 @@ class StateMaintenance:
         """
         if not updates:
             return
+        now = self.tasks.now()
+        sig = self._routing_signature()
         with self.runtime.transaction() as connection:
             for item in updates:
                 if len(item) >= 4:
@@ -2310,9 +2345,49 @@ class StateMaintenance:
                 else:
                     schedule_key, encoded_result, failed = item
                     expected_revision = None
+                parsed_payload = None
+                failure_code_val = ""
+                if failed:
+                    try:
+                        parsed = json.loads(encoded_result)
+                        if isinstance(parsed, dict):
+                            parsed_payload = parsed
+                            if isinstance(parsed.get("code"), str):
+                                failure_code_val = parsed["code"]
+                    except (TypeError, ValueError):
+                        failure_code_val = ""
+                else:
+                    self._config_backoff.record_success(schedule_key)
+                permanent_config_err = failed and is_permanent_model_config_error(
+                    parsed_payload if parsed_payload is not None else failure_code_val
+                )
+                if permanent_config_err:
+                    retry_dt, should_log = self._config_backoff.record_failure(
+                        schedule_key,
+                        now,
+                        code=failure_code_val or "permanent_config_error",
+                        task_kind=KIND,
+                        signature=sig,
+                    )
+                    self._preflight_checks[schedule_key] = retry_dt
+                    retry_at = stamp(retry_dt)
+                    if should_log:
+                        logger.warning(
+                            "[CompanionV2] 状态维护因模型配置失效已退避 schedule=%s code=%s next_retry_at=%s"
+                            "（请在陪伴小屋模型页更换为有效模型，保存后立即恢复）",
+                            schedule_key[:12], failure_code_val or "permanent_config_error", retry_at,
+                        )
+                else:
+                    retry_at = stamp(now + timedelta(minutes=5))
                 if expected_revision is not None:
-                    if failed:
-                        retry_at = stamp(self.tasks.now() + timedelta(minutes=5))
+                    if permanent_config_err:
+                        connection.execute(
+                            """UPDATE role_state_schedules
+                            SET result_json = ?,
+                                next_at = CASE WHEN next_at < ? THEN ? ELSE next_at END
+                            WHERE context_key = ? AND revision = ?""",
+                            (encoded_result, retry_at, retry_at, schedule_key, expected_revision))
+                    elif failed:
                         connection.execute(
                             """UPDATE role_state_schedules
                             SET result_json = ?,
@@ -2336,8 +2411,14 @@ class StateMaintenance:
                         current_result = None
                     if isinstance(current_result, dict) and current_result.get("state") == "queued":
                         continue
-                if failed:
-                    retry_at = stamp(self.tasks.now() + timedelta(minutes=5))
+                if permanent_config_err:
+                    connection.execute(
+                        """UPDATE role_state_schedules
+                        SET result_json = ?,
+                            next_at = CASE WHEN next_at < ? THEN ? ELSE next_at END
+                        WHERE context_key = ?""",
+                        (encoded_result, retry_at, retry_at, schedule_key))
+                elif failed:
                     connection.execute(
                         """UPDATE role_state_schedules
                         SET result_json = ?,
@@ -2379,9 +2460,26 @@ class StateMaintenance:
             WHERE (? IS NULL OR next_at > ? OR (next_at = ? AND context_key > ?))
             ORDER BY next_at, context_key LIMIT 16""",
             (after[0], after[0], after[0], after[1]) if after else (None, None, None, None))
+        current_sig = self._routing_signature()
         for row in rows:
             self._scan_after = (row["next_at"], row["context_key"])
             now = self.tasks.now()
+            if self._config_backoff.detect_recovery(row["context_key"], signature=current_sig):
+                self._preflight_checks.pop(row["context_key"], None)
+                now_stamp = stamp(now)
+                if row["next_at"] > now_stamp:
+                    with self.runtime.transaction() as connection:
+                        connection.execute(
+                            """UPDATE role_state_schedules SET next_at = ?
+                            WHERE context_key = ? AND revision = ?""",
+                            (now_stamp, row["context_key"], row["revision"]),
+                        )
+                    row = self.runtime.read_one(
+                        "SELECT * FROM role_state_schedules WHERE context_key = ?",
+                        (row["context_key"],),
+                    )
+                    if row is None:
+                        continue
             if self._preflight_checks.get(row["context_key"], now) > now:
                 continue
             context = TaskContext.restore(json.loads(row["context_json"]))
@@ -2458,7 +2556,7 @@ class StateMaintenance:
                 self._launch_cycle(context, instruction, row, claim, review)
                 return
             except TaskError as error:
-                self._record_preflight(row, context, state="blocked", code=error.code, stage=stage)
+                self._record_preflight(row, context, state="blocked", code=error.code, stage=stage, error=error)
                 continue
         if len(rows) < 16:
             self._scan_after = None

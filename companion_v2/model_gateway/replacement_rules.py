@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MATCH_MODES = frozenset({"contains", "exact", "regex"})
 KEYWORD_LOGICS = frozenset({"any", "all"})
+DAY_SCOPES = frozenset({"all", "workdays_only", "holidays_only"})
+HOLIDAY_COUNTRIES = frozenset({"CN", "WEEKEND_ONLY"})
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,8 @@ class RouteRule:
     end_minute: int | None
     weekdays: tuple[int, ...]
     workdays_only: bool = False
+    day_scope: str = "all"
+    holiday_country: str = "CN"
 
 
 @dataclass(frozen=True)
@@ -110,32 +114,53 @@ def build_rules(raw: object) -> RuleBuildResult:
             window = item.get("time_window")
             timezone_name, start, end, weekdays = "", None, None, ()
             workdays_only = False
+            raw_day_scope = (window.get("day_scope", item.get("day_scope", "all"))
+                             if isinstance(window, dict) else item.get("day_scope", "all"))
+            raw_holiday_country = (window.get("holiday_country", item.get("holiday_country", "CN"))
+                                   if isinstance(window, dict) else item.get("holiday_country", "CN"))
+            if type(raw_day_scope) is not str or raw_day_scope not in DAY_SCOPES:
+                raise ValueError("day_scope")
+            if type(raw_holiday_country) is not str or raw_holiday_country not in HOLIDAY_COUNTRIES:
+                raise ValueError("holiday_country")
+            day_scope = raw_day_scope
+            holiday_country = raw_holiday_country
             if window is not None:
                 if not isinstance(window, dict):
                     raise ValueError("time_window")
-                timezone_name = window.get("timezone", "")
+                workdays_only = window.get("workdays_only", False)
+                if type(workdays_only) is not bool:
+                    raise ValueError("workdays_only must be boolean")
+                if workdays_only and day_scope == "all":
+                    day_scope = "workdays_only"
+                timezone_name = window.get("timezone", "Asia/Shanghai" if day_scope != "all" else "")
                 try:
                     ZoneInfo(timezone_name)
                 except (TypeError, ZoneInfoNotFoundError, ValueError) as error:
                     raise ValueError("timezone") from error
-                start, end = _minute(window.get("start")), _minute(window.get("end"))
-                if start == end:
-                    raise ValueError("empty_time_window")
+                has_bounds = "start" in window or "end" in window
+                if has_bounds or day_scope == "all":
+                    start, end = _minute(window.get("start")), _minute(window.get("end"))
+                    if start == end:
+                        raise ValueError("empty_time_window")
                 raw_days = window.get("weekdays", list(range(7)))
                 if (not isinstance(raw_days, (list, tuple)) or not raw_days or
                         any(type(day) is not int or day not in range(7) for day in raw_days)):
                     raise ValueError("weekdays")
                 weekdays = tuple(sorted(set(raw_days)))
-                workdays_only = window.get("workdays_only", False)
-                if type(workdays_only) is not bool:
-                    raise ValueError("workdays_only must be boolean")
-            if not keywords and start is None:
+            elif day_scope != "all":
+                timezone_name = item.get("timezone", "Asia/Shanghai")
+                try:
+                    ZoneInfo(timezone_name)
+                except (TypeError, ZoneInfoNotFoundError, ValueError) as error:
+                    raise ValueError("timezone") from error
+                weekdays = tuple(range(7))
+            if not keywords and start is None and day_scope == "all":
                 raise ValueError("selector_required")
             patterns = tuple(re.compile(word, 0 if case_sensitive else re.IGNORECASE)
                              for word in keywords) if mode == "regex" else ()
             rules.append(RouteRule(rule_id, provider_id, model, priority, index,
                                    keywords, mode, logic, case_sensitive, patterns, timezone_name, start,
-                                   end, weekdays, workdays_only))
+                                   end, weekdays, workdays_only, day_scope, holiday_country))
             seen_ids.add(rule_id)
         except (re.error, TypeError, ValueError) as error:
             issues.append(f"{index}:{error}")
@@ -152,7 +177,15 @@ def checked_rules(raw: str) -> tuple[RouteRule, ...]:
     return result.rules
 
 
-def validate_targets(rules, providers, *, capabilities, max_output_tokens=None, task_kind=""):
+def validate_targets(
+    rules,
+    providers,
+    *,
+    capabilities,
+    max_output_tokens=None,
+    task_kind="",
+    live_provider_ids=None,
+):
     """Check every declared route target against the loaded providers.
 
     ``max_output_tokens=None`` compares no ceiling: a registry default is
@@ -162,6 +195,8 @@ def validate_targets(rules, providers, *, capabilities, max_output_tokens=None, 
     from .models import provider_supports_task
 
     for rule in rules:
+        if live_provider_ids is not None and rule.provider_id not in live_provider_ids:
+            raise ValueError("route target provider is not currently loaded in AstrBot")
         provider = providers.get(rule.provider_id)
         if provider is None:
             raise ValueError("route target has no registered V2 provider")
@@ -176,7 +211,7 @@ def validate_targets(rules, providers, *, capabilities, max_output_tokens=None, 
 def output_capabilities(values, providers):
     """Every output capability this task's route can actually send to.
 
-    One request can land on the primary provider, on the fallback, or on any
+    One request can land on the primary provider, on the fallback chain, or on any
     replacement-rule target, so the budget a task declares has to fit all of
     them -- a value that only fits the primary still fails after a keyword
     match. Dispatch and the settings projection read the same answer here,
@@ -214,9 +249,33 @@ def _keyword_match(rule: RouteRule, message: str) -> str | None:
     return next((word for word, hit in zip(rule.keywords, matched) if hit), None)
 
 
+def _day_scope_match(rule: RouteRule, day) -> bool:
+    if rule.workdays_only and rule.holiday_country == "CN" and rule.day_scope == "workdays_only":
+        from companion_v2.conversation.date_context import holiday_projection
+
+        holiday = holiday_projection(day, "CN")
+        return holiday["source"] == "chinese_calendar" and holiday["kind"] == "workday"
+    if rule.day_scope == "all":
+        return day.weekday() in rule.weekdays
+    if rule.holiday_country == "WEEKEND_ONLY":
+        return day.weekday() < 5 if rule.day_scope == "workdays_only" else day.weekday() >= 5
+    from companion_v2.conversation.date_context import holiday_projection
+
+    holiday = holiday_projection(day, rule.holiday_country)
+    kind = str(holiday.get("kind") or "")
+    if rule.day_scope == "workdays_only":
+        return kind in {"workday", "makeup_workday"}
+    if rule.day_scope == "holidays_only":
+        return kind in {"holiday", "weekend"}
+    return day.weekday() in rule.weekdays
+
+
 def _time_match(rule: RouteRule, at: datetime) -> bool:
     if rule.start_minute is None or rule.end_minute is None:
-        return True
+        if rule.day_scope == "all":
+            return True
+        local = at.astimezone(ZoneInfo(rule.timezone or "Asia/Shanghai"))
+        return _day_scope_match(rule, local.date())
     local = at.astimezone(ZoneInfo(rule.timezone))
     minute = local.hour * 60 + local.minute
     day = local.date()
@@ -227,12 +286,7 @@ def _time_match(rule: RouteRule, at: datetime) -> bool:
         if minute >= rule.end_minute:
             return False
         day -= timedelta(days=1)
-    if rule.workdays_only:
-        from companion_v2.conversation.date_context import holiday_projection
-
-        holiday = holiday_projection(day, "CN")
-        return holiday["source"] == "chinese_calendar" and holiday["kind"] == "workday"
-    return day.weekday() in rule.weekdays
+    return _day_scope_match(rule, day)
 
 
 def match_route(rules: tuple[RouteRule, ...] | list[RouteRule], message: str, at: datetime) -> RouteMatch | None:
@@ -246,7 +300,8 @@ def match_route(rules: tuple[RouteRule, ...] | list[RouteRule], message: str, at
             continue
         if not _time_match(rule, at):
             continue
-        reason = "keyword_and_time" if rule.keywords and rule.start_minute is not None else (
+        has_time_selector = rule.start_minute is not None or rule.day_scope != "all"
+        reason = "keyword_and_time" if rule.keywords and has_time_selector else (
             "keyword" if rule.keywords else "time")
         return RouteMatch(rule.rule_id, rule.provider_id, rule.model, reason, keyword)
     return None
