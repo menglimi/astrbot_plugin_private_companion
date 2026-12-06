@@ -49,7 +49,7 @@ PREFIX = "/astrbot_plugin_private_companion/setup"
 # Profile editors submit the complete edited field set in one request. The
 # per-field limits are larger than the small command-route body cap.
 PROFILE_BODY_LIMIT = 262144
-MODEL_PROBE_TIMEOUT_SECONDS = 15.0
+MODEL_PROBE_TIMEOUT_SECONDS = 45.0
 # A large native directory is read in the background. The Dashboard gets a
 # cached or local snapshot immediately instead of waiting on every window.
 TARGETS_CACHE_SECONDS = 60.0
@@ -987,7 +987,7 @@ class SetupWebAPI:
     @staticmethod
     def _probe_error_hint(error: Exception) -> tuple[str, str]:
         if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
-            return "timeout", "请求超时（15 秒内未返回）。请检查代理、接口地址或模型服务状态。"
+            return "timeout", f"请求超时（{int(MODEL_PROBE_TIMEOUT_SECONDS)} 秒内未返回）。请检查代理、接口地址或模型服务状态。"
         if isinstance(error, TaskError) and error.code == "host_provider_empty_reply":
             return "failed", "模型未返回可显示的文本。请检查模型类型和输出设置。"
         status_code = extract_error_status_code(error)

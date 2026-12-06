@@ -69,7 +69,7 @@ PROMPT = (
 )
 
 
-def screen_interpretation_profile(provider, *, max_output_tokens=MAX_OUTPUT_TOKENS, timeout_seconds=20):
+def screen_interpretation_profile(provider, *, max_output_tokens=MAX_OUTPUT_TOKENS, timeout_seconds=TIMEOUT_SECONDS):
     """The background vision profile this interpretation needs; unconfigured by default."""
     return ModelTaskProfile(PROFILE_KIND, Lane.BACKGROUND, provider,
         "对已授权的屏幕原件写简短、谨慎的可见内容解读。",

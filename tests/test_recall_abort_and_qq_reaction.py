@@ -975,5 +975,145 @@ class MainRecallAndReactionHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(zero_calls, [{"message_id": "0"}, {"id": "0"}])
 
 
+class RecallExternalMemoryBridgeHookTests(unittest.IsolatedAsyncioTestCase):
+    async def test_receive_notice_forwards_recall_to_optional_duck_typed_memory_withdraw_hook(self):
+        from unittest.mock import patch
+        from astrbot_host import recalls
+        from companion_v2.adapters.astrbot.memory_owner import MemoryOwnerHandle
+        from companion_v2.capabilities.ownership import (
+            MemoryOwnership,
+            REASON_EXTERNAL_ACTIVE,
+            REASON_MODULE_ABSENT,
+            RENDER_EXTERNAL,
+            RENDER_SELF,
+        )
+
+        record = _make_recall("-2066291913", kind=ScopeKind.GROUP)
+        notice_event = NS(
+            unified_msg_origin="qq:GroupMessage:100001",
+            message_obj=NS(raw_message={"post_type": "notice", "notice_type": "group_recall"}),
+            message_str="",
+        )
+        controller = NS(
+            _control_lock=asyncio.Lock(),
+            context=object(),
+            now=lambda: datetime.now(timezone.utc),
+            session=NS(
+                application=NS(
+                    platform_recall=lambda _rec: Outcome.success({
+                        "withdrawn_inputs": 1,
+                        "revoked_quotes": 0,
+                        "recalled_replies": 0,
+                        "cancelled": 0,
+                    }),
+                )
+            ),
+        )
+
+        # Case 1: Direct bridge handle exposing async withdraw_message(session_id, message_id).
+        direct_calls: list[tuple[str, str]] = []
+
+        class _DirectBridge:
+            async def withdraw_message(self, session_id: str, message_id: str):
+                direct_calls.append((session_id, message_id))
+                return {"ok": True, "withdrawn": True}
+
+        direct_owner = MemoryOwnerHandle(
+            MemoryOwnership(owner=RENDER_EXTERNAL, reason=REASON_EXTERNAL_ACTIVE, provider="memory_companion"),
+            _DirectBridge(),
+        )
+        with (
+            patch.object(recalls, "capture_recall", return_value=record),
+            patch.object(recalls, "read_memory_owner", return_value=direct_owner),
+        ):
+            outcome = await recalls.receive_notice(controller, notice_event)
+        self.assertIsNone(outcome.failure)
+        self.assertEqual(direct_calls, [("qq:GroupMessage:100001", "-2066291913")])
+
+        # Case 2: MemoryProviderRegistration-like handle whose `.plugin` exposes withdraw_message.
+        plugin_calls: list[tuple[str, str]] = []
+
+        class _PluginWithWithdraw:
+            async def withdraw_message(self, session_id: str, message_id: str):
+                plugin_calls.append((session_id, message_id))
+                return {"ok": True, "withdrawn": True}
+
+        reg_owner = MemoryOwnerHandle(
+            MemoryOwnership(owner=RENDER_EXTERNAL, reason=REASON_EXTERNAL_ACTIVE, provider="memory_companion"),
+            NS(plugin=_PluginWithWithdraw()),
+        )
+        with (
+            patch.object(recalls, "capture_recall", return_value=record),
+            patch.object(recalls, "read_memory_owner", return_value=reg_owner),
+        ):
+            outcome = await recalls.receive_notice(controller, notice_event)
+        self.assertIsNone(outcome.failure)
+        self.assertEqual(plugin_calls, [("qq:GroupMessage:100001", "-2066291913")])
+
+        # Case 3: Private recall without unified_msg_origin derives FriendMessage session id
+        # and accepts a synchronous duck-typed withdraw_message hook.
+        sync_calls: list[tuple[str, str]] = []
+        private_record = _make_recall("900012", kind=ScopeKind.PRIVATE)
+        private_event = NS(
+            unified_msg_origin="   ",
+            message_obj=NS(raw_message={"post_type": "notice", "notice_type": "friend_recall"}),
+            message_str="",
+        )
+
+        class _SyncBridge:
+            def withdraw_message(self, session_id: str, message_id: str):
+                sync_calls.append((session_id, message_id))
+                return True
+
+        sync_owner = MemoryOwnerHandle(
+            MemoryOwnership(owner=RENDER_EXTERNAL, reason=REASON_EXTERNAL_ACTIVE, provider="memory_companion"),
+            _SyncBridge(),
+        )
+        with (
+            patch.object(recalls, "capture_recall", return_value=private_record),
+            patch.object(recalls, "read_memory_owner", return_value=sync_owner),
+        ):
+            outcome = await recalls.receive_notice(controller, private_event)
+        self.assertIsNone(outcome.failure)
+        self.assertEqual(
+            sync_calls,
+            [(f"{private_record.platform}:FriendMessage:{private_record.native_scope_id}", "900012")],
+        )
+
+        # Case 4: Bridge raises, times out, lacks hook (older plugin), or is absent -> recall still succeeds.
+        class _BrokenBridge:
+            async def withdraw_message(self, _session_id: str, _message_id: str):
+                raise RuntimeError("bridge down")
+
+        class _SlowBridge:
+            async def withdraw_message(self, _session_id: str, _message_id: str):
+                await asyncio.sleep(5)
+
+        broken_owner = MemoryOwnerHandle(
+            MemoryOwnership(owner=RENDER_EXTERNAL, reason=REASON_EXTERNAL_ACTIVE, provider="memory_companion"),
+            _BrokenBridge(),
+        )
+        slow_owner = MemoryOwnerHandle(
+            MemoryOwnership(owner=RENDER_EXTERNAL, reason=REASON_EXTERNAL_ACTIVE, provider="memory_companion"),
+            _SlowBridge(),
+        )
+        legacy_owner = MemoryOwnerHandle(
+            MemoryOwnership(owner=RENDER_EXTERNAL, reason=REASON_EXTERNAL_ACTIVE, provider="memory_companion"),
+            NS(),
+        )
+        absent_owner = MemoryOwnerHandle(
+            MemoryOwnership(owner=RENDER_SELF, reason=REASON_MODULE_ABSENT),
+            None,
+        )
+        for owner in (broken_owner, slow_owner, legacy_owner, absent_owner):
+            with (
+                patch.object(recalls, "capture_recall", return_value=record),
+                patch.object(recalls, "read_memory_owner", return_value=owner),
+                patch.object(recalls, "_EXTERNAL_MEMORY_WITHDRAW_TIMEOUT_SECONDS", 0.02),
+            ):
+                outcome = await recalls.receive_notice(controller, notice_event)
+            self.assertIsNone(outcome.failure)
+
+
 if __name__ == "__main__":
     unittest.main()

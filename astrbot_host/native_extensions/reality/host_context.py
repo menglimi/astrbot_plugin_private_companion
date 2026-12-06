@@ -127,7 +127,7 @@ class RealityHostContext:
                 "scene": background, "umo": self.origin(context)}
 
     async def generate(self, prompt, *, user_id, umo="", provider_id=None, max_tokens=160,
-                       system_prompt="", task="reality_touch", timeout_seconds=30, timeout_key=None):
+                       system_prompt="", task="reality_touch", timeout_seconds=90, timeout_key=None):
         original = self.target(user_id, umo=umo)
         runtime = original[3]
         host = self.controller.context

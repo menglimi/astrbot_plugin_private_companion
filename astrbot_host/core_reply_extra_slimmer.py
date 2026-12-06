@@ -315,6 +315,8 @@ class DailyPinnedHoistCache:
         if cached is not None:
             return cached
         rendered = str(loader() or "")
+        if not rendered:
+            return ""
         with self._lock:
             if cache_key not in self._entries:
                 if len(self._entries) >= self._max_entries:
