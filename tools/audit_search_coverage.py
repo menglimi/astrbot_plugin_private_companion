@@ -835,6 +835,8 @@ const probes = [
   { q: "投递状态审计账本", expectPage: "投递状态审计账本" },
   { q: "投递账本", expectAnyField: ["maintenance_delivery_audit_ledger"] },
   { q: "关闭 3D", expectField: "appearance_lite_room_3d" },
+  { q: "群聊睡眠静默", expectField: "sleep_mute_group_enabled" },
+  { q: "睡着屏蔽群聊", expectField: "sleep_mute_group_enabled" },
 ];
 for (const probe of probes) {
   const hits = rankedSearchResults(probe.q);
