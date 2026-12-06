@@ -46,6 +46,7 @@ from companion_v2.execution.models import (
 from companion_v2.execution.runner import CAPACITY_REFUSALS
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.worker_reaping import reap_done_workers
 from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.memory.checkpoints import MemoryCheckpointRecovery
 from companion_v2.memory.reflection_jobs import MemoryReflectionJobs
@@ -244,13 +245,21 @@ def stage_background(bg: BackgroundCoordinator, *, planners: bool = True) -> Sta
             ):
                 return None
     failed_cancels = []
-    for task_id, worker in tuple(bg._workers.items()):
-        if worker.done():
-            del bg._workers[task_id]
-            if not worker.cancelled():
-                result = worker.result()
-                if result.failure:
-                    failed_cancels.append((task_id, result.failure.code))
+
+    def _on_bg_result(task_id, _worker, result):
+        if result.failure:
+            failed_cancels.append((task_id, result.failure.code))
+
+    def _on_bg_error(task_id, _worker, exc):
+        failed_cancels.append((task_id, getattr(exc, "code", None) or "background_worker_failed"))
+
+    reap_done_workers(
+        bg._workers,
+        on_result=_on_bg_result,
+        on_error=_on_bg_error,
+        log=logger,
+        label="background_delivery",
+    )
 
     offload_planners = []
     if planners:
@@ -262,28 +271,22 @@ def stage_background(bg: BackgroundCoordinator, *, planners: bool = True) -> Sta
                 and uses_default_method(planner, GroupImageReviewService, "submit")
             ):
                 if not (planner.closed or planner.app is None or planner.review is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
-                            planner.pending.pop(task_id, None)
+                    reap_done_workers(
+                        planner._workers,
+                        on_result=lambda task_id, _w, _r, p=planner: p.pending.pop(task_id, None),
+                        on_error=lambda task_id, _w, _e, p=planner: p.pending.pop(task_id, None),
+                        on_cancelled=lambda task_id, _w, p=planner: p.pending.pop(task_id, None),
+                        log=logger,
+                        label="image_review",
+                    )
                     offload_planners.append(("image_review", planner))
             elif uses_default_method(planner, ScreenInterpretationService, "advance"):
                 if not (planner._closed or planner.app is None or planner.runner is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
+                    reap_done_workers(planner._workers, log=logger, label="screen_interpretation")
                     offload_planners.append(("screen_interp", planner))
             elif uses_default_method(planner, ScreenPeekService, "advance"):
                 if not (planner._closed or planner.app is None or planner.runner is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
+                    reap_done_workers(planner._workers, log=logger, label="screen_peek")
                     offload_planners.append(("screen_peek", planner))
 
     available = bg.tasks.limits.background_slots - len(bg._workers)
@@ -370,13 +373,21 @@ async def advance_background_async(bg: BackgroundCoordinator, *, planners: bool 
     if bg._closed:
         return False
     failed_cancels = []
-    for task_id, worker in tuple(bg._workers.items()):
-        if worker.done():
-            del bg._workers[task_id]
-            if not worker.cancelled():
-                result = worker.result()
-                if result.failure:
-                    failed_cancels.append((task_id, result.failure.code))
+
+    def _on_bg_result(task_id, _worker, result):
+        if result.failure:
+            failed_cancels.append((task_id, result.failure.code))
+
+    def _on_bg_error(task_id, _worker, exc):
+        failed_cancels.append((task_id, getattr(exc, "code", None) or "background_worker_failed"))
+
+    reap_done_workers(
+        bg._workers,
+        on_result=_on_bg_result,
+        on_error=_on_bg_error,
+        log=logger,
+        label="background_delivery",
+    )
 
     # Reap completed planner workers on the event loop before the batched SQLite scan.
     custom_planners = []
@@ -390,28 +401,22 @@ async def advance_background_async(bg: BackgroundCoordinator, *, planners: bool 
                 and uses_default_method(planner, GroupImageReviewService, "submit")
             ):
                 if not (planner.closed or planner.app is None or planner.review is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
-                            planner.pending.pop(task_id, None)
+                    reap_done_workers(
+                        planner._workers,
+                        on_result=lambda task_id, _w, _r, p=planner: p.pending.pop(task_id, None),
+                        on_error=lambda task_id, _w, _e, p=planner: p.pending.pop(task_id, None),
+                        on_cancelled=lambda task_id, _w, p=planner: p.pending.pop(task_id, None),
+                        log=logger,
+                        label="image_review",
+                    )
                     offload_planners.append(("image_review", planner))
             elif uses_default_method(planner, ScreenInterpretationService, "advance"):
                 if not (planner._closed or planner.app is None or planner.runner is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
+                    reap_done_workers(planner._workers, log=logger, label="screen_interpretation")
                     offload_planners.append(("screen_interp", planner))
             elif uses_default_method(planner, ScreenPeekService, "advance"):
                 if not (planner._closed or planner.app is None or planner.runner is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
+                    reap_done_workers(planner._workers, log=logger, label="screen_peek")
                     offload_planners.append(("screen_peek", planner))
             else:
                 custom_planners.append(planner)
@@ -510,20 +515,22 @@ def stage_memory_schedule(ms: MemorySchedule) -> StagedOffload | None:
         return None
     if not recovery_running:
         ms._schedule_configuration_refresh()
-    for key, worker in tuple(ms.workers.items()):
-        if worker.done():
-            del ms.workers[key]
-            if not worker.cancelled():
-                error = worker.exception()
-                ms.results[key] = (
-                    {"state": "failed", "code": "memory_schedule_failed"} if error else worker.result()
-                )
+    reap_done_workers(
+        ms.workers,
+        on_result=lambda key, _w, result: ms.results.__setitem__(key, result),
+        on_error=lambda key, _w, _e: ms.results.__setitem__(
+            key, {"state": "failed", "code": "memory_schedule_failed"}
+        ),
+        log=logger,
+        label="memory_schedule",
+    )
     if not cont.closed:
-        for job_id, (_, worker) in tuple(cont.workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.exception()
-                del cont.workers[job_id]
+        reap_done_workers(
+            cont.workers,
+            extract=lambda pair: pair[1],
+            log=logger,
+            label="memory_reflection_continuation",
+        )
     capacity = ms.reflection.tasks.limits.background_slots - len(ms.workers)
     cont_active_batches = {batch_id for batch_id, _ in cont.workers.values()}
     cont_workers_count = len(cont.workers)
@@ -633,24 +640,26 @@ async def advance_memory_schedule_async(ms: MemorySchedule) -> None:
         if ms.recovery.state == "running":
             return
     ms._schedule_configuration_refresh()
-    for key, worker in tuple(ms.workers.items()):
-        if worker.done():
-            del ms.workers[key]
-            if not worker.cancelled():
-                error = worker.exception()
-                ms.results[key] = (
-                    {"state": "failed", "code": "memory_schedule_failed"} if error else worker.result()
-                )
+    reap_done_workers(
+        ms.workers,
+        on_result=lambda key, _w, result: ms.results.__setitem__(key, result),
+        on_error=lambda key, _w, _e: ms.results.__setitem__(
+            key, {"state": "failed", "code": "memory_schedule_failed"}
+        ),
+        log=logger,
+        label="memory_schedule",
+    )
     capacity = ms.reflection.tasks.limits.background_slots - len(ms.workers)
     cont = ms.continuations
     offload_continuations = uses_default_method(cont, MemoryReflectionJobs, "advance")
     if offload_continuations:
         if not cont.closed:
-            for job_id, (_, worker) in tuple(cont.workers.items()):
-                if worker.done():
-                    if not worker.cancelled():
-                        worker.exception()
-                    del cont.workers[job_id]
+            reap_done_workers(
+                cont.workers,
+                extract=lambda pair: pair[1],
+                log=logger,
+                label="memory_reflection_continuation",
+            )
     else:
         cont.advance(capacity)
 
@@ -830,11 +839,19 @@ def _scan_life_routine_sync(
 def _reap_and_snapshot_life_routine(routine: RoleLifeRuntime):
     if routine.context is None or routine._closed:
         return None
-    for key, worker in tuple(routine._workers.items()):
-        if worker.done():
-            if not worker.cancelled():
-                routine.results[key] = worker.result()
-            del routine._workers[key]
+    reap_done_workers(
+        routine._workers,
+        on_result=lambda key, _w, result: routine.results.__setitem__(key, result),
+        on_error=lambda key, _w, exc: routine.results.__setitem__(
+            key,
+            Outcome.failed(
+                getattr(exc, "code", None) or "life_execution_failed",
+                "routine stopped; inspect its recorded outcome",
+            ),
+        ),
+        log=logger,
+        label="life_routine",
+    )
     if routine.instruction is None or routine._retired:
         return None
     active_workers = frozenset(routine._workers)
@@ -1376,11 +1393,15 @@ def stage_calendar_planning(cp: CalendarPlanning) -> StagedOffload | None:
         return None
     if cp.closed:
         return StagedOffload("skip")
-    for key, worker in tuple(cp.workers.items()):
-        if worker.done():
-            if not worker.cancelled():
-                worker.result()
-            del cp.workers[key]
+    reap_done_workers(
+        cp.workers,
+        on_error=lambda key, _w, exc: cp.results.__setitem__(
+            key,
+            {"state": "failed", "code": getattr(exc, "code", None) or "planning_worker_failed"},
+        ),
+        log=logger,
+        label="calendar_planning",
+    )
     if cp.workers or PLANNING_KIND not in cp.gateway.router.profiles or not cp.app.state_maintenance.bindings:
         return StagedOffload("skip")
     groups = cp._role_bindings()
@@ -1761,11 +1782,19 @@ def stage_journal_schedule(js: JournalScheduleDriver) -> StagedOffload | None:
     """Prepare due daily journal schedule calculations for off-loop execution."""
     if not uses_default_method(js, JournalScheduleDriver, "advance"):
         return None
-    for key, worker in tuple(js._workers.items()):
-        if worker.done():
-            del js._workers[key]
-            if not worker.cancelled():
-                js.results[key] = worker.result()
+    reap_done_workers(
+        js._workers,
+        on_result=lambda key, _w, result: js.results.__setitem__(key, result),
+        on_error=lambda key, _w, exc: js.results.__setitem__(
+            key,
+            Outcome.failed(
+                getattr(exc, "code", None) or "journal_schedule_failed",
+                "daily invocation stopped; no implicit replay is scheduled",
+            ),
+        ),
+        log=logger,
+        label="journal_schedule",
+    )
     capacity = js.triggers.tasks.limits.background_slots - len(js._workers)
     if capacity <= 0 or not js._schedules:
         return StagedOffload("skip", barrier_before=True)

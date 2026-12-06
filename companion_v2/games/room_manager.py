@@ -60,6 +60,7 @@ class RoomManager:
     FINISHED_PLAYER_HEARTBEAT_TIMEOUT_SECONDS = 60
     IDENTITY_TOKEN_TTL_SECONDS = 300
     CHAT_COOLDOWN_SECONDS = 0.8
+    TURTLE_SOUP_PREPARING_TIMEOUT_SECONDS = 90
 
     def __init__(
         self,
@@ -1889,6 +1890,9 @@ class RoomManager:
                     )
                     continue
             if isinstance(room.game, TurtleSoupGame) and room.game.phase == "preparing":
+                if current - room.last_activity_at < self.TURTLE_SOUP_PREPARING_TIMEOUT_SECONDS:
+                    continue
+                expired.append((room.room_id, "海龟汤出题超时，房间已自动销毁"))
                 continue
             if (
                 self.empty_player_timeout
@@ -1919,6 +1923,9 @@ class RoomManager:
             await self._pig_dice_bot_turn(room)
             return
         board_event: dict[str, object] = {"actor": "bot"}
+
+        # Phase 1: snapshot state under room.lock, then release the lock before
+        # running Pikafish or Gomoku search so resign/heartbeat stay responsive.
         async with room.lock:
             if room.status != "active" or room.game is None or room.game.finished:
                 return
@@ -1926,8 +1933,13 @@ class RoomManager:
             if isinstance(game, (TurtleSoupGame, DrawGuessGame)):
                 return
             if isinstance(game, XiangqiGame):
+                if game.turn != game.bot_side:
+                    return
+                expected_moves = list(game.moves)
+                expected_legal = set(game.legal_moves)
+                difficulty = game.difficulty
                 try:
-                    await game.place_bot(self._require_xiangqi_engine())
+                    engine = self._require_xiangqi_engine()
                 except Exception:
                     room.status = "paused"
                     room.add_message(
@@ -1935,17 +1947,78 @@ class RoomManager:
                         "象棋引擎暂时不可用，对局已暂停。恢复引擎后可在 QQ 或管理台继续。",
                     )
                     raise
+                mode = "xiangqi"
             elif isinstance(game, GomokuGame):
-                move = await asyncio.to_thread(game.choose_bot_move)
-                game.place(move[0], move[1], game.bot_color)
-                board_event.update(
-                    row=move[0], column=move[1], color=game.bot_color
+                if game.turn != game.bot_color:
+                    return
+                expected_len = len(game.history)
+                gomoku_snapshot = GomokuGame(
+                    human_color=game.human_color,
+                    difficulty=game.difficulty,
+                    board=[row[:] for row in game.board],
+                    turn=game.turn,
+                    winner=game.winner,
+                    draw=game.draw,
+                    history=list(game.history),
                 )
+                mode = "gomoku"
             else:
                 move = game.choose_bot_move()
                 game.place(move[0], move[1], game.bot_mark)
                 board_event.update(row=move[0], column=move[1], color=game.bot_mark)
-            finished = game.finished
+                finished = game.finished
+                mode = "done"
+
+        # Phase 2: compute AI move outside room.lock.
+        if mode == "xiangqi":
+            try:
+                chosen_move = await engine.choose_move(expected_moves, difficulty)
+                if chosen_move not in expected_legal:
+                    raise RuntimeError("Pikafish 返回了当前局面的非法着法")
+                next_legal = await engine.legal_moves(expected_moves + [chosen_move])
+            except Exception:
+                async with room.lock:
+                    if (
+                        room.status == "active"
+                        and room.game is game
+                        and not game.finished
+                        and game.moves == expected_moves
+                    ):
+                        room.status = "paused"
+                        room.add_message(
+                            "system",
+                            "象棋引擎暂时不可用，对局已暂停。恢复引擎后可在 QQ 或管理台继续。",
+                        )
+                raise
+            # Phase 3: optimistic commit under room.lock.
+            async with room.lock:
+                if (
+                    room.status != "active"
+                    or room.game is not game
+                    or game.finished
+                    or game.moves != expected_moves
+                    or game.turn != game.bot_side
+                ):
+                    return
+                game.commit_precomputed_move(chosen_move, next_legal)
+                finished = game.finished
+        elif mode == "gomoku":
+            move = await asyncio.to_thread(gomoku_snapshot.choose_bot_move)
+            async with room.lock:
+                if (
+                    room.status != "active"
+                    or room.game is not game
+                    or game.finished
+                    or len(game.history) != expected_len
+                    or game.turn != game.bot_color
+                ):
+                    return
+                game.place(move[0], move[1], game.bot_color)
+                board_event.update(
+                    row=move[0], column=move[1], color=game.bot_color
+                )
+                finished = game.finished
+
         await self._emit("board_changed", room, board_event)
         if finished:
             await self._finish_game(room)

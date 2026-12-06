@@ -14,6 +14,7 @@ from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.sap_json_repair import validate_against_schema_hint
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
+from companion_v2.foundation.worker_reaping import reap_done_workers
 from companion_v2.identity_policy.interventions import (CALENDAR_INTERVENTION,
     REST_WAKE_INTERVENTION, require_capability)
 from companion_v2.model_gateway.models import ModelTaskProfile
@@ -581,11 +582,14 @@ class CalendarPlanning:
     def advance(self):
         if self.closed:
             return
-        for key, worker in tuple(self.workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.result()
-                del self.workers[key]
+        reap_done_workers(
+            self.workers,
+            on_error=lambda key, _worker, exc: self.results.__setitem__(
+                key,
+                {"state": "failed", "code": getattr(exc, "code", None) or "planning_worker_failed"},
+            ),
+            label="calendar_planning",
+        )
         if self.workers or KIND not in self.gateway.router.profiles:
             return
         groups = self._role_bindings()
@@ -694,6 +698,6 @@ class CalendarPlanning:
             await asyncio.wait(tuple(self.workers.values()), timeout=0.25)
         for key, worker in tuple(self.workers.items()):
             if worker.done():
+                self.workers.pop(key, None)
                 if not worker.cancelled():
                     worker.exception()
-                del self.workers[key]
