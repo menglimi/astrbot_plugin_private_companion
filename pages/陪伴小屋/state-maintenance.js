@@ -29,6 +29,12 @@ window.CompanionStateMaintenance = (() => {
     background_gate_engine:{label:"后台状态与日记智能预筛引擎",type:"select",choices:backgroundGateEngines,
       help:"控制后台状态 15 分钟对话兜底刷新与多批日记选材前的预筛方式：默认自动优先使用 Laya JEV（未配置时静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则 0ms 运行不额外调用模型。"},
     maintenance_minutes:{label:"维护间隔（分钟）",type:"number",max:1440},
+    maintenance_dialogue_lookback_days:{label:"后台维护对话回看天数",type:"number",min:1,max:14,
+      help:"后台状态刷新最多回看最近几天对话；安全上限 14 天。"},
+    maintenance_dialogue_limit:{label:"后台维护参考对话条数",type:"number",min:0,max:64,
+      help:"后台状态刷新最多读取多少条对话；安全上限 64 条，0 表示跳过对话背景。"},
+    maintenance_dialogue_max_chars:{label:"后台维护对话字数上限",type:"number",min:0,max:20000,
+      help:"后台状态刷新带入的对话总字数上限；安全上限 20000 字，0 表示跳过对话背景。"},
     reply_state_injection_mode:{label:"普通私聊状态注入模式",type:"select",choices:stateInjectionModes,
       help:"控制普通私聊读取角色状态的方式：完整状态含数值与时间线；仅带当前感受只注入清醒/休息状态、主观心情、体感与有效症状，自动省略情绪与睡眠数值及说明，不影响阅读记录与日记。"},
     proactive_state_injection_mode:{label:"主动联系状态注入模式",type:"select",choices:stateInjectionModes,
@@ -45,6 +51,10 @@ window.CompanionStateMaintenance = (() => {
     ...Object.fromEntries(["energy","sleep","busy","location"].map(name=>[name+"_enabled",{label:"启用"+homeFeatures[name].label+"模拟",type:"boolean"}])),
     ...Object.fromEntries(Object.entries(homeFeatures).filter(([,spec])=>spec.special).map(([name,spec])=>["home_only_special_"+name,{label:spec.label+"展示条件",type:"boolean"}])),
     humanized_state_intensity:{label:"状态表达强度",type:"number",min:0,max:100},
+    humanized_state_max_facets:{label:"状态表达最多呈现维度（0=跟随强度）",type:"number",min:0,max:8,
+      help:"限制每次状态表达最多呈现的体感侧面数；安全上限 8 项，0 表示跟随状态表达强度默认档位。"},
+    humanized_state_max_chars:{label:"状态表达指令字数上限（0=跟随强度）",type:"number",min:0,max:1200,
+      help:"限制状态表达指令的最大字符数；安全上限 1200 字，0 表示跟随状态表达强度默认档位。"},
     schedule_simulation_mode:{label:"日程模式",type:"select",choices:scheduleModes},
     planning_enabled:{label:"启用自动规划",type:"boolean"},
     planning_density:{label:"日程密度",type:"select",choices:planningDensities,help:"控制每日自动规划的充实程度（简约留白 / 均衡日常 / 充实全天）。"},
@@ -109,9 +119,10 @@ window.CompanionStateMaintenance = (() => {
      否则「阶段时长」那一块会串到别的字段上。 */
   const groups={home:["enabled","maintenance_grant_scope","background_gate_engine","maintenance_minutes",
       "reply_state_injection_mode","proactive_state_injection_mode",
+      "maintenance_dialogue_lookback_days","maintenance_dialogue_limit","maintenance_dialogue_max_chars",
       ...Object.keys(homeFeatures).flatMap(name=>[
       name+"_enabled","home_show_"+name,...(homeFeatures[name].special?["home_only_special_"+name]:[])])],
-    intensity:["humanized_state_intensity","energy_expression_prompt"],
+    intensity:["humanized_state_intensity","humanized_state_max_facets","humanized_state_max_chars","energy_expression_prompt"],
     maintenance:["hunger_enabled","health_enabled"],
     health:["health_enabled","health_expression_prompt"],
     hunger:["hunger_enabled","hunger_expression_prompt"],
@@ -382,6 +393,11 @@ window.CompanionStateMaintenance = (() => {
       if(name==="reply_cycle_hint_mode"&&value===undefined)value="default";
       if(name==="background_gate_engine"&&(value===undefined||value===""))value="auto_jev";
       if(name==="planning_density"&&value===undefined)value="sparse";
+      if(name==="maintenance_dialogue_lookback_days"&&value===undefined)value=3;
+      if(name==="maintenance_dialogue_limit"&&value===undefined)value=16;
+      if(name==="maintenance_dialogue_max_chars"&&value===undefined)value=4000;
+      if(name==="humanized_state_max_facets"&&value===undefined)value=0;
+      if(name==="humanized_state_max_chars"&&value===undefined)value=0;
       if(name==="planning_weather_location"&&locationParts)value=weatherLocationValue(locationParts);
       if(field.type==="number"||field.type==="range")value=Number(value);
       if(field.type==="probability")value=Number(value);
@@ -438,6 +454,10 @@ window.CompanionStateMaintenance = (() => {
       :(name==="reply_state_injection_mode"||name==="proactive_state_injection_mode")&&(rawVal===undefined||rawVal==="")?"full"
       :name==="reply_cycle_hint_mode"&&(rawVal===undefined||rawVal==="")?"default"
       :name==="background_gate_engine"&&(rawVal===undefined||rawVal==="")?"auto_jev"
+      :name==="maintenance_dialogue_lookback_days"&&rawVal===undefined?3
+      :name==="maintenance_dialogue_limit"&&rawVal===undefined?16
+      :name==="maintenance_dialogue_max_chars"&&rawVal===undefined?4000
+      :(name==="humanized_state_max_facets"||name==="humanized_state_max_chars")&&rawVal===undefined?0
       :rawVal;
     const text=title||spec.label;
     const base=`id="${id}" data-state-field="${name}"${ariaLabel?` aria-label="${e(ariaLabel)}"`:""}`;
@@ -553,11 +573,15 @@ window.CompanionStateMaintenance = (() => {
           `<div class="state-home-display-summary"><span data-state-home-count>${Object.keys(homeFeatures).filter(name=>values[name+"_enabled"]&&values["home_show_"+name]).length} 项允许展示</span><small>特殊状态依据已有记录判断</small></div><div class="state-home-feature-list">${Object.entries(homeFeatures).map(([name,spec])=>{
             const special="home_only_special_"+name,id="state-config-"+special;
             return `<article class="state-home-feature" data-state-home-feature="${name}"><div class="state-home-feature-copy"><i data-lucide="${spec.icon}" aria-hidden="true"></i><div><h5>${spec.label}</h5><p>${spec.help}</p></div></div><div class="state-home-feature-controls">${configField(name+"_enabled",values,e,{title:"状态模拟",ariaLabel:spec.label+"状态模拟"})}${configField("home_show_"+name,values,e,{title:"首页展示",ariaLabel:spec.label+"首页展示"})}${spec.special?`<label class="state-home-display-policy" for="${id}"><span class="sr-only">${spec.label}展示条件</span><select id="${id}" data-state-field="${special}" data-state-display-policy ${values["home_show_"+name]?"":"disabled"}><option value="always" ${values[special]?"":"selected"}>始终展示</option><option value="special" ${values[special]?"selected":""}>${spec.special}</option></select></label>`:'<span class="state-home-display-policy-note">始终展示</span>'}</div></article>`;
-          }).join("")}</div><p class="state-home-special-note">仅特殊状态展示时，正常、未知或未记录的值会隐藏；状态模拟关闭的项目也不会出现在首页。</p>`);
+          }).join("")}</div><p class="state-home-special-note">仅特殊状态展示时，正常、未知或未记录的值会隐藏；状态模拟关闭的项目也不会出现在首页。</p>`)
+        +configGroup(4,"后台维护对话预算","控制后台刷新状态时读取近期对话的天数、条数和字数预算；实际生效值会自动收敛在安全上限内。",
+          `<div class="state-config-grid">${configField("maintenance_dialogue_lookback_days",values,e,{tile:true,help:(()=>{const c=Number(values.maintenance_dialogue_lookback_days??3);const eff=Math.max(1,Math.min(Number.isFinite(c)?c:3,14));return `你的设置 ${Number.isFinite(c)?c:3} 天 · 安全上限 14 天 · 实际生效 ${eff} 天`;})()})}${configField("maintenance_dialogue_limit",values,e,{tile:true,help:(()=>{const c=Number(values.maintenance_dialogue_limit??16);const eff=Math.max(0,Math.min(Number.isFinite(c)?c:16,64));return `你的设置 ${Number.isFinite(c)?c:16} 条 · 安全上限 64 条 · 实际生效 ${eff} 条（0=跳过）`;})()})}${configField("maintenance_dialogue_max_chars",values,e,{tile:true,help:(()=>{const c=Number(values.maintenance_dialogue_max_chars??4000);const eff=Math.max(0,Math.min(Number.isFinite(c)?c:4000,20000));return `你的设置 ${Number.isFinite(c)?c:4000} 字 · 安全上限 20000 字 · 实际生效 ${eff} 字（0=跳过）`;})()})}</div>`);
     }
     if(draft.kind==="intensity")return configGroup(1,"表达强度","0 表示不注入状态表达与数值说明（保留当前主观感受）；数值越高，身体与情绪的余波越容易自然影响回复语气。",
       configField("humanized_state_intensity",values,e,{slider:true}))
-      +configGroup(2,"精力模拟引导","引导精力的模拟倾向，不直接设定数值；留空使用默认表现，最多 512 字。",configField("energy_expression_prompt",values,e));
+      +configGroup(2,"状态表达预算","限制状态感受注入的维度数与字符上限；设为 0 表示跟随上方表达强度档位默认，超过安全上限会自动收敛。",
+        `<div class="state-config-grid">${configField("humanized_state_max_facets",values,e,{tile:true,help:(()=>{const c=Number(values.humanized_state_max_facets??0);const eff=Math.max(0,Math.min(Number.isFinite(c)?c:0,8));return eff===0?`你的设置 0 项 · 安全上限 8 项 · 实际生效：跟随强度档位默认`:`你的设置 ${c} 项 · 安全上限 8 项 · 实际生效 ${eff} 项`;})()})}${configField("humanized_state_max_chars",values,e,{tile:true,help:(()=>{const c=Number(values.humanized_state_max_chars??0);const eff=Math.max(0,Math.min(Number.isFinite(c)?c:0,1200));return eff===0?`你的设置 0 字 · 安全上限 1200 字 · 实际生效：跟随强度档位默认`:`你的设置 ${c} 字 · 安全上限 1200 字 · 实际生效 ${eff} 字`;})()})}</div>`)
+      +configGroup(3,"精力模拟引导","引导精力的模拟倾向，不直接设定数值；留空使用默认表现，最多 512 字。",configField("energy_expression_prompt",values,e));
     if(draft.kind==="datetime")return configGroup(1,"角色当地时间","小屋时钟、今日安排与日程规划共用这个时区。",configField("planning_timezone",values,e,{title:"小屋与日程时区",tile:true,help:"使用 IANA 时区名称，例如 Asia/Shanghai 或 Asia/Tokyo。"}));
     if(draft.kind==="planning") {
       const modes={
@@ -769,6 +793,11 @@ window.CompanionStateMaintenance = (() => {
     proactive_state_injection_mode:["主动状态注入","主动联系仅带当前感受","主动仅带当前感受","proactive feeling_only"],
     reply_cycle_hint_mode:["普通聊天阶段表达建议","聊天阶段建议","周期阶段建议","仅用角色阶段偏好","关闭额外阶段建议","phase_preference"],
     background_gate_engine:["后台预筛","智能预筛","状态预筛","日记选材预筛","预筛引擎","Laya JEV","寒暄过滤","治理与维护"],
+    maintenance_dialogue_lookback_days:["状态维护对话回看","后台状态回看天数","状态上下文预算"],
+    maintenance_dialogue_limit:["状态维护对话条数","后台状态对话条数","状态上下文预算"],
+    maintenance_dialogue_max_chars:["状态维护对话字数","后台状态对话上限","状态上下文预算"],
+    humanized_state_max_facets:["状态表达维度","体感侧面上限","状态表达预算"],
+    humanized_state_max_chars:["状态表达字数","状态表达上限","状态表达预算"],
   };
   const SEARCH_CANONICAL_SECTION_OVERRIDES={
     background_gate_engine:"home",

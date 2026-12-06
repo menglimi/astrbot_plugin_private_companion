@@ -168,6 +168,7 @@ class CoreReplyPrompt:
     perception_policy: str | None = None
     native_contact_parts: tuple[tuple[str, int], ...] = ()
     static_contract_features: dict[str, bool] | None = None
+    section_snapshots: tuple[dict, ...] = ()
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
@@ -662,6 +663,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                             laya_decision=None):
     """Build optional background independently; no failed section blocks reply."""
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
+    section_snapshots = []
     sent_rounds, sent_round_refs, native_contact_parts = {}, {}, []
     measured, started = [], time.monotonic()
     messages = application.messages
@@ -707,6 +709,23 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 blocks.append(rendered)
                 context_blocks.append(block.structured() if isinstance(block, _MaterialSection)
                                       else {"text": rendered.strip()})
+            if stable or include_in_background:
+                if isinstance(block, _MaterialSection):
+                    snap_title = block.title
+                    snap_items = len(block.materials)
+                    snap_text = rendered if isinstance(rendered, str) else ""
+                else:
+                    snap_title = ""
+                    snap_items = None
+                    snap_text = rendered.strip() if isinstance(rendered, str) else ""
+                section_snapshots.append({
+                    "section": name,
+                    "title": snap_title,
+                    "stable": bool(stable),
+                    "chars": len(rendered) if isinstance(rendered, str) else 0,
+                    "item_count": snap_items,
+                    "snippet": snap_text[:320],
+                })
             sections.append(name)
         return block
 
@@ -1278,6 +1297,14 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         if keyword_block:
             blocks.append(keyword_block)
             context_blocks.append({"text": keyword_block.strip()})
+            section_snapshots.append({
+                "section": "keyword_materials",
+                "title": "关键词实时材料",
+                "stable": False,
+                "chars": len(keyword_block),
+                "item_count": len(keyword_materials),
+                "snippet": keyword_block.strip()[:320],
+            })
             sections.append("keyword_materials")
             measured.append({"owner": "private_companion.v2", "purpose": "keyword_materials",
                              "state": "ready", "elapsed_ms": 0, "chars": len(keyword_block)})
@@ -1312,6 +1339,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         perception_policy=prompt_overrides.get("reply_policy"),
         native_contact_parts=tuple(native_contact_parts),
         static_contract_features=static_contract_features,
+        section_snapshots=tuple(section_snapshots),
     )
 
 

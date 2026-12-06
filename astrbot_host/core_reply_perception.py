@@ -1347,13 +1347,13 @@ async def inject_core_reply_perception_context(event, request, *, native_context
 
     details = {}
     original = prepared.get("native_input")
+    now = None
     if application is not None:
         eligible_parts = set(prepared.get("native_contact_parts", ()))
         contacts = tuple(contact for block in prepared.get("prompt_context_blocks", ())
                          for material in block.get("materials", ())
                          if (contact := _confirmed_contact(material, eligible_parts=eligible_parts)) is not None)
         synced = False
-        now = None
         try:
             from companion_v2.conversation.perception_settings import (
                 private_reply_context_options, read_perception_values,
@@ -1600,6 +1600,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         pass
     from astrbot.core.agent.message import TextPart
 
+    dynamic_context_chars = 0
     if details:
         try:
             text = _CONTEXT_PREFIX + json.dumps(details, ensure_ascii=False, sort_keys=True,
@@ -1608,11 +1609,21 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             text = ""
         if text:
             parts.append(TextPart(text=text).mark_as_temp())
+            dynamic_context_chars = len(text)
             state["_perception_background_injected"] = bool(details.get("companion_background"))
             state["_perception_material_injected"] = bool(
                 details.get("conversation") or details.get("expression_guidance")
                 or details.get("image_reference_material") or details.get("private_reply_context")
                 or details.get("astrbot_animated_image_understanding"))
+    if application is not None:
+        try:
+            from companion_v2.conversation.live_injection_inspector import record_core_reply_live_injection
+            record_core_reply_live_injection(
+                application, event, request, prepared, details,
+                state=state, dynamic_context_chars=dynamic_context_chars, now=now,
+            )
+        except Exception:
+            pass
     await _append_reply_temperature_part(parts, prepared, application, query_text, event=event)
 
 

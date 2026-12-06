@@ -208,8 +208,11 @@ def _chunks(text, ranges):
 
 _FRAMEWORK_TRACEBACK = re.compile(r"\bTraceback \(most recent call last\):")
 _FRAMEWORK_FRAMES = re.compile(r'(?m)^\s*File "[^"\n]+", line \d+, in ')
+_HOST_PROVIDER_FAILURE_DUMP = re.compile(r"^\s*AstrBot\s*请求失败[。：:\n][\s\S]*(?:错误类型|错误信息|请检查)")
 _IDENTITY_ANCHORS = (re.compile(r"\[QQ:\d{5,12}\]"), re.compile(r"(?<![\w])QQ[:：]\d{5,12}"))
 FRAMEWORK_GUARD_REPLACEMENT = "（这条回复没有正常生成，按安全策略不予展示。）"
+MAX_FALLBACK_NOTICE_CHARS = 300
+FALLBACK_COPY_FIELDS = frozenset(("model_failure_notice", "framework_guard_replacement"))
 REALITY_PROMISE_GUARD_REPLACEMENT = "这类现实操作需要可验证的外部人员或工具处理，我不能把未确认的结果说成已经完成。"
 FORBIDDEN_WORD_SCOPES = frozenset(("bot_only", "group_only", "bot_and_group"))
 
@@ -1098,6 +1101,8 @@ class ReplyTextPolicy:
     content_replacement_enabled: bool = False
     content_replacements: str = "[]"
     framework_error_guard_enabled: bool = True
+    model_failure_notice: str = ""
+    framework_guard_replacement: str = ""
     enable_forbidden_word_recall: bool = False
     recall_forbidden_words: str = "[]"
     recall_forbidden_scope: str = "bot_and_group"
@@ -1119,6 +1124,17 @@ class ReplyTextPolicy:
             raise ValueError("prompt style mode is invalid")
         if type(self.style_prompt) is not str or len(self.style_prompt) > MAX_STYLE_PROMPT:
             raise ValueError("style prompt must be bounded text")
+        for fallback_name, fallback_value in (
+            ("model_failure_notice", self.model_failure_notice),
+            ("framework_guard_replacement", self.framework_guard_replacement),
+        ):
+            if (type(fallback_value) is not str
+                    or len(fallback_value) > MAX_FALLBACK_NOTICE_CHARS
+                    or any(ord(char) < 32 and char not in "\n\t" for char in fallback_value)):
+                raise ValueError(f"{fallback_name} must be safe text within {MAX_FALLBACK_NOTICE_CHARS} characters")
+            if (_FRAMEWORK_TRACEBACK.search(fallback_value)
+                    or len(_FRAMEWORK_FRAMES.findall(fallback_value)) >= 2):
+                raise ValueError(f"{fallback_name} cannot contain framework traceback patterns")
         try:
             self.humanized
         except ValueError as error:
@@ -1192,14 +1208,28 @@ class ReplyTextPolicy:
                 blocks.append(humanized)
         return "\n".join(blocks)
 
+    @property
+    def effective_framework_guard_replacement(self):
+        cleaned = self.framework_guard_replacement.strip() if isinstance(self.framework_guard_replacement, str) else ""
+        return cleaned or FRAMEWORK_GUARD_REPLACEMENT
+
     def framework_guard(self, text):
         """Strip internal identity anchors; replace whole framework dumps with safe text."""
         if type(text) is not str or not self.framework_error_guard_enabled:
             return text, False
         cleaned = _strip_identity_anchors(text)
         if _FRAMEWORK_TRACEBACK.search(cleaned) or len(_FRAMEWORK_FRAMES.findall(cleaned)) >= 2:
-            return FRAMEWORK_GUARD_REPLACEMENT, True
+            return self.effective_framework_guard_replacement, True
         return cleaned, False
+
+    def model_failure_guard(self, text):
+        """Replace raw AstrBot host provider failure dumps only when a role custom notice is set."""
+        custom = self.model_failure_notice.strip() if isinstance(self.model_failure_notice, str) else ""
+        if not custom or type(text) is not str or not text.strip():
+            return text, False
+        if _HOST_PROVIDER_FAILURE_DUMP.search(text):
+            return custom.replace("{reason}", "").strip() or custom, True
+        return text, False
 
     def forbidden_word_guard(self, text, *, scope_kind="private", is_bot_output=True):
         """Return the first configured match for an explicitly identified outbound.
@@ -1400,6 +1430,8 @@ TEXT_DEFAULTS = asdict(ReplyTextPolicy())
 OUTPUT_TEXT_FIELDS = tuple(key for key in TEXT_DEFAULTS
                            if key.startswith(("content_cleanup_", "content_replacement"))) + (
     "framework_error_guard_enabled",
+    "model_failure_notice",
+    "framework_guard_replacement",
     "enable_forbidden_word_recall",
     "recall_forbidden_words",
     "recall_forbidden_scope",

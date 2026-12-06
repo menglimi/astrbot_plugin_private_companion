@@ -63,7 +63,9 @@ from ..system_prompts.configuration import (GROUP as SYSTEM_PROMPT_GROUP,
     MAX_PROMPT_CHARS, OWNER as SYSTEM_PROMPT_OWNER)
 from ..system_prompts.catalog import ENTRY_BY_KEY as SYSTEM_PROMPT_ENTRIES
 from ..system_prompts.preview import build_role_preview as build_system_prompt_preview
+from ..conversation.context_budgets import ContextBudgetConfig
 from ..conversation.perception_settings import GROUP as PERCEPTION_GROUP
+from ..memory.configuration import GROUP as MEMORY_GROUP
 from ..role_work.state.configuration import GROUP as STATE_GROUP
 from ..relationships.profile import (FIELD_LIMITS as RELATIONSHIP_PROFILE_FIELD_LIMITS,
     GROUP as RELATIONSHIP_PROFILE_GROUP, OWNER as RELATIONSHIP_PROFILE_OWNER,
@@ -76,7 +78,7 @@ from ..screen.configuration import (GROUP as SCREEN_GROUP, OWNER as SCREEN_OWNER
 from ..qzone.configuration import (GROUP as QZONE_GROUP, OWNER as QZONE_OWNER,
     configuration_fields as qzone_fields)
 from ..device.configuration import (GROUP as PHONE_GROUP, OWNER as PHONE_OWNER,
-    configuration_fields as phone_fields)
+    configuration_fields as phone_fields, target_for as phone_target_for)
 from ..library.configuration import (GROUP as LIBRARY_GROUP, OWNER as LIBRARY_OWNER,
     configuration_fields as library_fields)
 from ..references.configuration import (GROUP as REFERENCE_GROUP, OWNER as REFERENCE_OWNER,
@@ -461,7 +463,10 @@ class PhoneManagement(GroupEditor):
     error_prefix = "device_phone"
 
     def _target(self):
-        return self.app.phone_settings.target_for(self.context)
+        app = getattr(self, "app", None)
+        if app is not None and getattr(app, "phone_settings", None) is not None:
+            return app.phone_settings.target_for(self.context)
+        return phone_target_for(self.context)
 
     @staticmethod
     def _adb_diagnostic(settings, *, config_source, target, available=False):
@@ -918,14 +923,25 @@ class SystemPromptManagement(GroupEditor):
     @outcome
     def status(self, operator):
         base = require(super().status(operator))
+        perception_values = self._role_group_values(PERCEPTION_GROUP)
+        proactive_values = self._role_group_values(CONTACT_GROUP)
+        state_values = self._role_group_values(STATE_GROUP)
+        life_values = self._role_group_values(LIFE_GROUP)
+        memory_values = self._role_group_values(MEMORY_GROUP)
         preview = build_system_prompt_preview(
             base.get("settings"),
-            perception_values=self._role_group_values(PERCEPTION_GROUP),
-            proactive_values=self._role_group_values(CONTACT_GROUP),
-            state_values=self._role_group_values(STATE_GROUP),
-            life_values=self._role_group_values(LIFE_GROUP),
+            perception_values=perception_values,
+            proactive_values=proactive_values,
+            state_values=state_values,
+            life_values=life_values,
         )
-        return {**base, "prompt_preview": preview}
+        context_budgets = ContextBudgetConfig.from_settings(
+            perception=perception_values,
+            proactive=proactive_values,
+            state=state_values,
+            memory=memory_values,
+        ).to_payload()
+        return {**base, "prompt_preview": preview, "context_budgets": context_budgets}
 
 
 class RelationshipProfileManagement(GroupEditor):
@@ -1040,7 +1056,10 @@ class WardrobeManagement(GroupEditor):
     error_prefix = "wardrobe"
 
     def _target(self):
-        return self.app.wardrobe_settings.target(self.context)
+        app = getattr(self, "app", None)
+        if app is not None and getattr(app, "wardrobe_settings", None) is not None:
+            return app.wardrobe_settings.target(self.context)
+        return super()._target()
 
 
 class ReferenceManagement(GroupEditor):
@@ -1059,7 +1078,10 @@ class ReferenceManagement(GroupEditor):
     error_prefix = "reference"
 
     def _target(self):
-        return self.app.reference_settings.target(self.context)
+        app = getattr(self, "app", None)
+        if app is not None and getattr(app, "reference_settings", None) is not None:
+            return app.reference_settings.target(self.context)
+        return super()._target()
 
 
 class ProactiveContactManagement(GroupEditor):

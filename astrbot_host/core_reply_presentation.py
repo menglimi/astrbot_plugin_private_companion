@@ -143,6 +143,9 @@ def present_text_parts(text, presentation, split=None, *, tool_names=()):
         text, leaked = presentation.framework_guard(text)
         if leaked:
             return (text,)
+        text, host_failed = presentation.model_failure_guard(text)
+        if host_failed:
+            return (text,)
         text = presentation.replace_text(text)
     if split:
         parts = split(text)

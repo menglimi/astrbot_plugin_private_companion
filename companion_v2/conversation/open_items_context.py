@@ -8,13 +8,14 @@ from companion_v2.agenda.service import AgendaService
 from companion_v2.execution.models import TaskError, digest, require, stamp
 from companion_v2.foundation.refs import ScopeKind
 
+from .context_budgets import HARD_CAP_OPEN_ITEMS, HARD_CAP_OPEN_ITEMS_CHARS, clamp_budget
 from .foreground import ContextContribution, ContributionState
 
 
 SNAPSHOT_VERSION = "conversation.open-items.v1"
 SCAN_LIMIT = 32
-MAX_ITEMS = 3
-MAX_PAYLOAD_CHARS = 8192
+MAX_ITEMS = HARD_CAP_OPEN_ITEMS
+MAX_PAYLOAD_CHARS = HARD_CAP_OPEN_ITEMS_CHARS
 SURFACE_COOLDOWN = timedelta(days=3)
 MAX_CONTEXT_SURFACES = 3
 FOLLOWUP_REVIEW_WINDOW = timedelta(hours=48)
@@ -86,8 +87,8 @@ class OpenItemsReader:
     def capture(self, context, at, *, limit=MAX_ITEMS, max_chars=MAX_PAYLOAD_CHARS):
         snapshot = {"version": SNAPSHOT_VERSION, "context_key": context.key, "captured_at": stamp(at),
                     "state": "ready", "references": [], "truncated": False, "reason": None}
-        item_limit = max(0, min(MAX_ITEMS, int(limit)))
-        char_limit = max(0, min(MAX_PAYLOAD_CHARS, int(max_chars)))
+        item_limit = clamp_budget(limit, hard_cap=MAX_ITEMS, default=MAX_ITEMS)
+        char_limit = clamp_budget(max_chars, hard_cap=MAX_PAYLOAD_CHARS, default=MAX_PAYLOAD_CHARS)
         if item_limit == 0 or char_limit == 0:
             return snapshot
         try:

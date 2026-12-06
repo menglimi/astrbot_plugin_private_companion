@@ -16,12 +16,18 @@ from ..background_gate import (
     validate_gate_engine as validate_background_gate_engine,
 )
 
+from companion_v2.conversation.context_budgets import (
+    HARD_CAP_STATE_DIALOGUE_CHARS,
+    HARD_CAP_STATE_DIALOGUE_ITEMS,
+    HARD_CAP_STATE_DIALOGUE_LOOKBACK_DAYS,
+)
+
 DEFAULT_DIALOGUE_LOOKBACK_DAYS = 3
-MAX_DIALOGUE_LOOKBACK_DAYS = 14
+MAX_DIALOGUE_LOOKBACK_DAYS = HARD_CAP_STATE_DIALOGUE_LOOKBACK_DAYS
 DEFAULT_DIALOGUE_LIMIT = 32
-MAX_DIALOGUE_LIMIT = 64
+MAX_DIALOGUE_LIMIT = HARD_CAP_STATE_DIALOGUE_ITEMS
 DEFAULT_DIALOGUE_MAX_CHARS = 10000
-MAX_DIALOGUE_MAX_CHARS = 20000
+MAX_DIALOGUE_MAX_CHARS = HARD_CAP_STATE_DIALOGUE_CHARS
 from companion_v2.agenda.planning_config import DEFAULTS as PLANNING_DEFAULTS, MAXIMUMS as PLANNING_MAXIMUMS
 from companion_v2.agenda.planning_config import WEATHER_MAX_AGE_MINIMUM
 from companion_v2.agenda.planning_config import validate_settings as validate_planning

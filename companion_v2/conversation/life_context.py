@@ -5,16 +5,23 @@ import json
 
 from companion_v2.execution.models import TaskError, digest, stamp
 
+from .context_budgets import (
+    HARD_CAP_LIFE_ACTIVITIES,
+    HARD_CAP_LIFE_JOURNALS_PER_KIND,
+    HARD_CAP_LIFE_LOOKBACK_DAYS,
+    HARD_CAP_LIFE_MAX_CHARS,
+    clamp_budget,
+)
 from .foreground import ContextContribution, ContributionState
 
 
 SNAPSHOT_VERSION = "conversation.life-context.v1"
-MAX_ACTIVITIES = 6
-MAX_JOURNALS_PER_KIND = 4
+MAX_ACTIVITIES = HARD_CAP_LIFE_ACTIVITIES
+MAX_JOURNALS_PER_KIND = HARD_CAP_LIFE_JOURNALS_PER_KIND
 DEFAULT_JOURNAL_LIMIT = 4
 MAX_JOURNALS = MAX_JOURNALS_PER_KIND * 2
 JOURNAL_MODES = ("auto", "summary", "body", "full", "excerpt", "on_demand")
-MAX_PAYLOAD_CHARS = 12000
+MAX_PAYLOAD_CHARS = HARD_CAP_LIFE_MAX_CHARS
 
 
 def normalize_journal_mode(mode: str) -> str:
@@ -43,11 +50,21 @@ class ConversationLifeContext:
                 diary_lookback_days=0, dream_lookback_days=0):
         snapshot = {"version": SNAPSHOT_VERSION, "context_key": context.key, "captured_at": stamp(at),
                     "state": "ready", "references": [], "truncated": False, "skipped": 0, "reason": None}
+        activity_limit = clamp_budget(activity_limit, hard_cap=MAX_ACTIVITIES, default=MAX_ACTIVITIES)
+        diary_limit = clamp_budget(diary_limit, hard_cap=MAX_JOURNALS_PER_KIND, default=MAX_JOURNALS_PER_KIND)
+        dream_limit = clamp_budget(dream_limit, hard_cap=MAX_JOURNALS_PER_KIND, default=MAX_JOURNALS_PER_KIND)
         effective_journal_limit = (
             min(MAX_JOURNALS, diary_limit + dream_limit)
             if journal_limit is None
-            else journal_limit
+            else clamp_budget(journal_limit, hard_cap=MAX_JOURNALS, default=DEFAULT_JOURNAL_LIMIT)
         )
+        max_chars = clamp_budget(max_chars, hard_cap=MAX_PAYLOAD_CHARS, default=MAX_PAYLOAD_CHARS)
+        activity_max_chars = min(max_chars, clamp_budget(activity_max_chars, hard_cap=MAX_PAYLOAD_CHARS, default=MAX_PAYLOAD_CHARS))
+        diary_max_chars = min(max_chars, clamp_budget(diary_max_chars, hard_cap=MAX_PAYLOAD_CHARS, default=MAX_PAYLOAD_CHARS))
+        dream_max_chars = min(max_chars, clamp_budget(dream_max_chars, hard_cap=MAX_PAYLOAD_CHARS, default=MAX_PAYLOAD_CHARS))
+        activity_lookback_days = clamp_budget(activity_lookback_days, hard_cap=HARD_CAP_LIFE_LOOKBACK_DAYS, default=0)
+        diary_lookback_days = clamp_budget(diary_lookback_days, hard_cap=HARD_CAP_LIFE_LOOKBACK_DAYS, default=0)
+        dream_lookback_days = clamp_budget(dream_lookback_days, hard_cap=HARD_CAP_LIFE_LOOKBACK_DAYS, default=0)
         if not max_chars or not (activity_limit or effective_journal_limit and (diary_limit or dream_limit)):
             return snapshot
         journal_modes = {

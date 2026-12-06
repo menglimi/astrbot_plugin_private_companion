@@ -12,12 +12,13 @@ import json
 from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, SubjectKind
 
+from .context_budgets import HARD_CAP_SELF_REVIEW_CHARS, HARD_CAP_SELF_REVIEW_ITEMS, clamp_budget
 from .foreground import ContextContribution, ContributionState
 
 
 SNAPSHOT_VERSION = "conversation.self-review-context.v1"
-MAX_ITEMS = 6
-MAX_PAYLOAD_CHARS = 4000
+MAX_ITEMS = HARD_CAP_SELF_REVIEW_ITEMS
+MAX_PAYLOAD_CHARS = HARD_CAP_SELF_REVIEW_CHARS
 SELF_REVIEW_INSTRUCTION = (
     "这是角色此前采纳的短期表达建议，只约束角色自己的说法，不是用户的要求或对他人的结论。"
     "条目可能由系统自动采纳，也可能经人工确认；adopted_by 标明来源，不代表用户认可这条建议的内容。"
@@ -48,8 +49,8 @@ class ConversationSelfReviewContext:
                     "state": "ready", "references": [], "truncated": False, "reason": None}
         if not _enabled(self.runtime):
             return snapshot
-        item_limit = max(0, min(MAX_ITEMS, int(limit)))
-        char_limit = max(0, min(MAX_PAYLOAD_CHARS, int(max_chars)))
+        item_limit = clamp_budget(limit, hard_cap=MAX_ITEMS, default=MAX_ITEMS)
+        char_limit = clamp_budget(max_chars, hard_cap=MAX_PAYLOAD_CHARS, default=MAX_PAYLOAD_CHARS)
         if item_limit == 0 or char_limit == 0:
             return snapshot
         try:
