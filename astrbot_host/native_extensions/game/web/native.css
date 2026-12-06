@@ -636,16 +636,16 @@ body:has(.gomoku-stage) { min-width: 0; }
 .gomoku-intersections.pointer-dragging, .gomoku-intersections.pointer-dragging * { cursor: grabbing; }
 .gomoku-piece.just-placed .stone { animation: gomoku-settle .16s var(--ease) both; }
 .gomoku-interaction-readout { min-height: 22px; width: min(100%, 620px); margin: 9px 0 -4px; color: var(--muted); font-size: 12px; text-align: center; font-variant-numeric: tabular-nums; }
-.gomoku-lens { position: absolute; z-index: 8; top: 6px; width: 124px; max-width: 48%; padding: 6px; border: 1px solid #AA9469; border-radius: 8px; color: #543C23; background: #F1E3C1; box-shadow: 0 6px 18px rgba(0, 0, 0, .24); pointer-events: none; }
+.gomoku-lens { position: absolute; z-index: 8; top: 6px; width: 124px; max-width: 48%; padding: 6px; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--ink); background: var(--surface-raised); box-shadow: var(--shadow-md); pointer-events: none; }
 .gomoku-lens[data-side="left"] { left: 6px; }
 .gomoku-lens[data-side="right"] { right: 6px; }
 .gomoku-lens-label { display: block; margin-bottom: 5px; font-size: 11px; text-align: center; }
-.gomoku-lens-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); aspect-ratio: 1; }
-.gomoku-lens-cell { position: relative; display: grid; place-items: center; min-width: 0; background: linear-gradient(#8B7752, #8B7752) center/1px 100% no-repeat, linear-gradient(#8B7752, #8B7752) center/100% 1px no-repeat; }
-.gomoku-lens-cell.outside { background: #E6D6B0; }
+.gomoku-lens-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); aspect-ratio: 1; border-radius: 5px; background: var(--surface-soft); overflow: hidden; }
+.gomoku-lens-cell { position: relative; display: grid; place-items: center; min-width: 0; background: linear-gradient(var(--line-strong), var(--line-strong)) center/1px 100% no-repeat, linear-gradient(var(--line-strong), var(--line-strong)) center/100% 1px no-repeat; }
+.gomoku-lens-cell.outside { background: var(--surface-sunken); }
 .gomoku-lens-cell .stone { width: 86%; }
-.gomoku-lens-cell.lens-target::after { content: ""; position: absolute; inset: 0; border: 1.5px solid #A74130; border-radius: 3px; }
-.gomoku-lens-cell.lens-target.invalid::after { border-color: #C93128; }
+.gomoku-lens-cell.lens-target::after { content: ""; position: absolute; inset: 0; border: 1.5px solid var(--coral); border-radius: 3px; }
+.gomoku-lens-cell.lens-target.invalid::after { border-color: var(--coral-ink); }
 .piece-tray:has(.gomoku-tray-piece) { width: min(100%, 620px); margin: 12px auto 0; background: var(--surface); box-shadow: var(--shadow-sm); }
 .piece-tray:has(.gomoku-tray-piece) .piece-tray-heading { flex: 0 0 auto; }
 .gomoku-tray-piece { min-height: 52px; gap: 10px; padding: 6px 12px; font-size: 12px; cursor: grab; touch-action: none; }

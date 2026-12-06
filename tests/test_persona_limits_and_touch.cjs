@@ -121,3 +121,20 @@ test("workshop paintPasteCount reports honest limit ratio and over-limit validat
   assert.equal(els["paste-limit-hint"].hidden, false);
   assert.match(els["paste-limit-hint"].textContent, /超出 4,464 字/);
 });
+
+test("persona workshop #note Enter listener guards IME composition in both source and synced workspace", () => {
+  for (const rel of ["pages/人物设定工坊/app.js", "pages/陪伴小屋/workspaces/persona/app.js"]) {
+    const src = read(rel);
+    const match = src.match(/\$\("note"\)\.addEventListener\("keydown",\s*(event\s*=>\s*\{[\s\S]*?\})\);/);
+    assert.ok(match, `${rel} missing #note keydown listener`);
+    let saved = 0;
+    const handler = vm.runInNewContext(`(${match[1]})`, { saveDraft: () => { saved += 1; } });
+
+    handler({ key: "Enter", isComposing: true, keyCode: 13 });
+    handler({ key: "Enter", isComposing: false, keyCode: 229 });
+    assert.equal(saved, 0, `${rel} #note IME composition Enter must not trigger saveDraft()`);
+
+    handler({ key: "Enter", isComposing: false, keyCode: 13 });
+    assert.equal(saved, 1, `${rel} #note plain Enter should trigger saveDraft()`);
+  }
+});

@@ -1023,6 +1023,51 @@ class MobileGatewayProxyHardeningTests(unittest.IsolatedAsyncioTestCase):
             ["pump_cancelled", "upstream_ws_closed", "session_closed", "server_ws_closed"],
         )
 
+    def test_persisted_state_retries_windows_lock_and_cleans_tmp_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "mobile_gateway_state.json"
+            gw = _FakeGateway()
+            gw._mobile_state_file = lambda: state_file
+            gw._mobile_location_ttl = lambda: 900
+            token_hash = "a" * 64
+            gw._mobile_sessions[token_hash] = {
+                "token_hash": token_hash,
+                "pairing_hash": gw._mobile_pairing_scope_hash(),
+                "session_id": "sess-1",
+                "user_id": "u-1",
+                "device_id": "dev-1",
+                "device_name": "Pixel",
+                "created_at": 1_700_000_000.0,
+                "last_seen_at": 4_100_000_000.0,
+                "expires_at": 4_100_000_000.0,
+            }
+
+            real_replace = os.replace
+            attempts = 0
+
+            def flaky_replace(src, dst):
+                nonlocal attempts
+                attempts += 1
+                if attempts <= 2:
+                    err = PermissionError(13, "sharing violation")
+                    err.winerror = 32
+                    raise err
+                return real_replace(src, dst)
+
+            with patch("companion_v2.foundation.subprocess_kit.os.replace", side_effect=flaky_replace), \
+                 patch("companion_v2.foundation.subprocess_kit.time.sleep"):
+                gw._mobile_save_persisted_state()
+
+            self.assertEqual(attempts, 3)
+            self.assertTrue(state_file.is_file())
+            self.assertEqual([p.name for p in Path(tmp).iterdir() if p.name.endswith(".tmp")], [])
+
+            # Persistent failure must still clean up temporary file
+            with patch("companion_v2.foundation.subprocess_kit.os.replace", side_effect=OSError("disk full")), \
+                 patch("companion_v2.foundation.subprocess_kit.time.sleep"):
+                gw._mobile_save_persisted_state()
+            self.assertEqual([p.name for p in Path(tmp).iterdir() if p.name.endswith(".tmp")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

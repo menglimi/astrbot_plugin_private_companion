@@ -157,6 +157,78 @@ class BrandIconSecurityAndStoreTests(unittest.TestCase):
             self.assertFalse((Path(tmp) / "panel_brand_icon.webp").exists())
             self.assertFalse(store.read_meta()["custom"])
 
+    def test_process_icon_bytes_never_mutates_global_pil_max_image_pixels_and_rejects_oversized_dims(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from PIL import Image
+
+        sentinel = 123_456_789
+        original = Image.MAX_IMAGE_PIXELS
+        png = _png_bytes(64, 64)
+        observed: list[int | None] = []
+        Image.MAX_IMAGE_PIXELS = sentinel
+        try:
+            def worker(_idx: int):
+                processed, out_mime, out_ext = process_icon_bytes(png, "image/png", "png")
+                observed.append(Image.MAX_IMAGE_PIXELS)
+                return processed, out_mime, out_ext
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(worker, range(8)))
+            self.assertEqual(len(results), 8)
+            self.assertTrue(all(val == sentinel for val in observed))
+            self.assertEqual(Image.MAX_IMAGE_PIXELS, sentinel)
+
+            # Even when Pillow's global limit is higher, process_icon_bytes must still reject > MAX_IMAGE_PIXELS
+            # right after Image.open() without mutating Image.MAX_IMAGE_PIXELS or decoding pixels.
+            verify_called = False
+
+            class _FakeGiantProbe:
+                size = (6000, 6000)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def verify(self):
+                    nonlocal verify_called
+                    verify_called = True
+
+            with patch.object(Image, "open", return_value=_FakeGiantProbe()):
+                with self.assertRaises(TaskError) as ctx:
+                    process_icon_bytes(png, "image/png", "png")
+            self.assertEqual(ctx.exception.code, "brand_icon_invalid")
+            self.assertFalse(verify_called, "oversized dimensions must be rejected before probe.verify()")
+            self.assertEqual(Image.MAX_IMAGE_PIXELS, sentinel)
+        finally:
+            Image.MAX_IMAGE_PIXELS = original
+
+    def test_atomic_write_retries_transient_windows_lock_via_win_safe_replace(self):
+        import os as _os
+
+        real_replace = _os.replace
+        attempts = 0
+
+        def flaky_replace(src, dst):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 2:
+                err = PermissionError(13, "sharing violation")
+                err.winerror = 32
+                raise err
+            return real_replace(src, dst)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = BrandIconStore(Path(tmp))
+            with patch("companion_v2.foundation.subprocess_kit.os.replace", side_effect=flaky_replace), \
+                 patch("companion_v2.foundation.subprocess_kit.time.sleep"):
+                saved = store.save_data_url(_to_data_url(_png_bytes(32, 32), "image/png"))
+            self.assertTrue(saved["custom"])
+            self.assertGreaterEqual(attempts, 3)
+            leftovers = [p.name for p in Path(tmp).iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
 
 class BrandIconWebAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_api_meta_upload_binary_etag_and_delete_roundtrip(self):

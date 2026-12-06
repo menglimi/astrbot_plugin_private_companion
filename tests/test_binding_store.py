@@ -127,6 +127,31 @@ class RefusalTests(unittest.TestCase):
             leftovers = [item.name for item in Path(folder).iterdir() if item.name.endswith(".tmp")]
             self.assertEqual(leftovers, [])
 
+    def test_write_binding_retries_transient_windows_lock(self):
+        import os
+        from unittest.mock import patch
+
+        real_replace = os.replace
+        attempts = 0
+
+        def flaky_replace(src, dst):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 2:
+                err = PermissionError(13, "sharing violation")
+                err.winerror = 32
+                raise err
+            return real_replace(src, dst)
+
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("companion_v2.foundation.subprocess_kit.os.replace", side_effect=flaky_replace), \
+                 patch("companion_v2.foundation.subprocess_kit.time.sleep"):
+                write_binding(folder, sample())
+            self.assertEqual(attempts, 3)
+            self.assertEqual(read_binding(folder).document(), sample().document())
+            leftovers = [item.name for item in Path(folder).iterdir() if item.name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
 
 if __name__ == "__main__":
     unittest.main()

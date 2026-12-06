@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from companion_v2.foundation.subprocess_kit import atomic_replace_win_safe, unlink_win_safe
+
 from .identity_derivation import derived_identity, normalize_persona_id
 
 
@@ -118,12 +120,9 @@ def write_binding(profile_root: Path, binding: PendingBinding) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        atomic_replace_win_safe(temporary, path)
     finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+        unlink_win_safe(temporary, ignore_errors=True)
 
 
 def clear_binding(profile_root: Path) -> bool:

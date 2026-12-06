@@ -103,10 +103,15 @@ async function mountNative(game, {
   const bridgeRematches = [];
   const historyCalls = [];
   const store = {...storage};
+  const docListeners = new Map();
+  const winListeners = new Map();
   let pollFn = null;
+  let nextIntervalId = 1;
+  const intervalStats = {activeId: null, sets: 0, clears: 0};
 
   const document = {
     documentElement: rootEl,
+    visibilityState: "visible",
     getElementById: $,
     activeElement: null,
     createElement: (tag) => new Element(tag),
@@ -114,6 +119,13 @@ async function mountNative(game, {
     querySelector: (selector) => {
       if (selector === 'meta[name="theme-color"]') return metaTheme;
       return null;
+    },
+    addEventListener(name, callback) {
+      if (!docListeners.has(name)) docListeners.set(name, new Set());
+      docListeners.get(name).add(callback);
+    },
+    removeEventListener(name, callback) {
+      docListeners.get(name)?.delete(callback);
     },
   };
 
@@ -148,10 +160,23 @@ async function mountNative(game, {
         bridgeRematches.push({gameId, roomUrl});
       },
     },
-    setInterval(cb) { pollFn = cb; return 1; },
-    clearInterval() {},
-    addEventListener() {},
-    removeEventListener() {},
+    setInterval(cb) {
+      pollFn = cb;
+      intervalStats.sets += 1;
+      intervalStats.activeId = nextIntervalId++;
+      return intervalStats.activeId;
+    },
+    clearInterval(id) {
+      intervalStats.clears += 1;
+      if (id === intervalStats.activeId) intervalStats.activeId = null;
+    },
+    addEventListener(name, callback) {
+      if (!winListeners.has(name)) winListeners.set(name, new Set());
+      winListeners.get(name).add(callback);
+    },
+    removeEventListener(name, callback) {
+      winListeners.get(name)?.delete(callback);
+    },
   };
   if (sandboxStorageThrows) {
     Object.defineProperty(win, "localStorage", {
@@ -196,7 +221,7 @@ async function mountNative(game, {
   await flush();
   return {
     $, rootEl, metaTheme, requests, parentMessages, bridgeFinished, bridgeRematches,
-    historyCalls, store, poll: pollFn, elements,
+    historyCalls, store, poll: pollFn, elements, document, docListeners, winListeners, intervalStats,
   };
 }
 
@@ -597,4 +622,117 @@ test("安全存储封装与 prefers-reduced-motion 静态门禁 + 原生页沙�
   assert.equal(nativeView.rootEl.getAttribute("data-theme"), "dark");
   nativeView.$("themeToggle").listeners.click();
   assert.equal(nativeView.rootEl.getAttribute("data-theme"), "light");
+});
+
+test("五子棋放大镜使用双主题语义令牌（零刺眼硬编码）且后台标签页暂停 1.8s 轮询", async () => {
+  const lensRules = nativeCss.match(/\.gomoku-lens[^{]*\{[^}]*\}/g) || [];
+  assert.ok(lensRules.length >= 4, "应包含 .gomoku-lens 相关样式规则");
+  for (const rule of lensRules) {
+    assert.doesNotMatch(rule, /#[0-9a-fA-F]{3,8}\b/, `五子棋放大镜规则不得含硬编码 hex: ${rule}`);
+  }
+  const lensBlock = lensRules.join("\n");
+  assert.match(lensBlock, /background:\s*var\(--surface-raised\)/);
+  assert.match(lensBlock, /color:\s*var\(--ink\)/);
+  assert.match(lensBlock, /border:\s*1px solid var\(--line-strong\)/);
+  assert.match(lensBlock, /background:\s*var\(--surface-sunken\)/);
+  assert.match(lensBlock, /border:\s*1\.5px solid var\(--coral\)/);
+  assert.match(lensBlock, /border-color:\s*var\(--coral-ink\)/);
+
+  const activeGame = sampleFinishedGame("gomoku", "player");
+  activeGame.status = "active";
+  activeGame.outcome = null;
+  activeGame.result = null;
+  const view = await mountNative(activeGame, {partner: {name: "青禾", avatar_url: ""}});
+  const initialRequests = view.requests.length;
+  assert.equal(view.intervalStats.sets, 1);
+  assert.notEqual(view.intervalStats.activeId, null);
+  const visHandlers = [...(view.docListeners.get("visibilitychange") || [])];
+  assert.equal(visHandlers.length, 1, "应绑定 document.visibilitychange 监听");
+
+  // 切至后台隐藏标签 -> 立即暂停轮询且不发请求
+  view.document.visibilityState = "hidden";
+  visHandlers.forEach((fn) => fn());
+  await flush();
+  assert.equal(view.intervalStats.clears, 1);
+  assert.equal(view.intervalStats.activeId, null);
+  assert.equal(view.requests.length, initialRequests);
+
+  // 切回可见 -> 立即同步一次状态并恢复唯一轮询定时器
+  view.document.visibilityState = "visible";
+  visHandlers.forEach((fn) => fn());
+  await flush();
+  assert.equal(view.requests.length, initialRequests + 1, "切回可见时应立即拉取一次最新对局状态");
+  assert.equal(view.intervalStats.sets, 2);
+  assert.notEqual(view.intervalStats.activeId, null);
+
+  // 可见态重复触发 visibilitychange 不得泄漏第二个定时器
+  visHandlers.forEach((fn) => fn());
+  await flush();
+  assert.equal(view.intervalStats.sets, 2);
+
+  // pagehide 清理定时器与 visibilitychange 监听器
+  const pagehideHandlers = [...(view.winListeners.get("pagehide") || [])];
+  pagehideHandlers.forEach((fn) => fn());
+  assert.equal(view.intervalStats.activeId, null);
+  assert.equal((view.docListeners.get("visibilitychange") || new Set()).size, 0);
+});
+
+test("游戏房 /room/ 聊天框回车严格拦截中文 IME 组合态（isComposing 与 keyCode=229）", async () => {
+  const appSource = fs.readFileSync(path.join(webDir, "app.js"), "utf8");
+  const elements = new Map();
+  let submitCount = 0;
+  const $ = (id) => {
+    if (!elements.has(id)) {
+      const el = new Element(id === "board" || id === "drawCanvas" ? "canvas" : "div");
+      el.width = 760; el.height = 760; el.style = {}; el.value = ""; el.checked = false;
+      el.scrollHeight = 40; el.scrollTop = 0; el.clientHeight = 40; el.offsetWidth = 100;
+      el.getContext = () => ({
+        clearRect() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
+        arc() {}, fill() {}, save() {}, restore() {}, translate() {}, scale() {},
+        fillText() {}, strokeRect() {}, roundRect() {},
+      });
+      el.querySelector = () => new Element("span");
+      el.focus = () => {};
+      if (id === "chatComposer") el.requestSubmit = () => { submitCount += 1; };
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+  const rootEl = new Element("html");
+  const document = {
+    documentElement: rootEl,
+    title: "",
+    getElementById: $,
+    createElement: (tag) => new Element(tag),
+    querySelector: () => new Element("div"),
+    querySelectorAll: () => [],
+  };
+  const win = {
+    location: {href: "https://games.example/room/ime-room-token-1234567890123456", pathname: "/room/ime-room-token-1234567890123456", search: ""},
+    parent: {postMessage() {}},
+    localStorage: {getItem: () => null, setItem() {}},
+    sessionStorage: {getItem: () => null, setItem() {}},
+    URL, URLSearchParams,
+    AbortController: function AbortController() { this.signal = {}; this.abort = () => {}; },
+    fetch: async () => ({ok: false, json: async () => ({status: "error"})}),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    addEventListener() {},
+  };
+  vm.runInContext(appSource, vm.createContext({document, window: win, URL, URLSearchParams}));
+  await flush();
+
+  const onKeydown = $("chatInput").listeners.keydown;
+  assert.equal(typeof onKeydown, "function");
+
+  let prevented = 0;
+  onKeydown({key: "Enter", shiftKey: false, isComposing: true, keyCode: 13, preventDefault() { prevented += 1; }});
+  onKeydown({key: "Enter", shiftKey: false, isComposing: false, keyCode: 229, preventDefault() { prevented += 1; }});
+  onKeydown({key: "Enter", shiftKey: true, isComposing: false, keyCode: 13, preventDefault() { prevented += 1; }});
+  assert.equal(submitCount, 0, "IME 组合态与 Shift+Enter 均不得误发聊天消息");
+  assert.equal(prevented, 0);
+
+  onKeydown({key: "Enter", shiftKey: false, isComposing: false, keyCode: 13, preventDefault() { prevented += 1; }});
+  assert.equal(prevented, 1);
+  assert.equal(submitCount, 1, "普通 Enter 应正常提交聊天消息");
 });

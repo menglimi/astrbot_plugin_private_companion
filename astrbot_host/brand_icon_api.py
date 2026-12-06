@@ -18,6 +18,7 @@ from astrbot.api.web import file_response, json_response, request
 
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.outcome import Outcome
+from companion_v2.foundation.subprocess_kit import atomic_replace_win_safe, unlink_win_safe
 
 
 PREFIX = "/astrbot_plugin_private_companion"
@@ -110,76 +111,76 @@ def process_icon_bytes(raw: bytes, mime: str, ext: str) -> tuple[bytes, str, str
     except ImportError:
         return raw, mime, ext
 
-    previous_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     try:
-        try:
-            with Image.open(io.BytesIO(raw)) as probe:
-                probe.verify()
-        except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as error:
-            raise TaskError("brand_icon_invalid", "图片无法解析或已损坏，请更换其他图片。") from error
-
-        with Image.open(io.BytesIO(raw)) as image:
-            width, height = image.size
+        with Image.open(io.BytesIO(raw)) as probe:
+            width, height = probe.size
             if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
                 raise TaskError("brand_icon_invalid", "图片尺寸超出安全限制。")
-            is_animated = bool(getattr(image, "is_animated", False) and getattr(image, "n_frames", 1) > 1)
-            if ext == "gif" and is_animated:
-                if max(width, height) <= MAX_ICON_DIMENSION:
-                    return raw, "image/gif", "gif"
-                # Resize animated GIF safely while keeping animation timing.
-                frames = []
-                durations = []
-                frame_count = min(int(getattr(image, "n_frames", 1)), 120)
-                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
-                for idx in range(frame_count):
-                    image.seek(idx)
-                    frame = image.convert("RGBA")
-                    frame.thumbnail((MAX_ICON_DIMENSION, MAX_ICON_DIMENSION), resample)
-                    frames.append(frame)
-                    durations.append(int(image.info.get("duration", 80)))
-                output = io.BytesIO()
-                frames[0].save(
-                    output,
-                    format="GIF",
-                    save_all=True,
-                    append_images=frames[1:],
-                    duration=durations,
-                    loop=int(image.info.get("loop", 0)),
-                    optimize=True,
-                )
-                processed = output.getvalue()
-                if processed and len(processed) <= MAX_ICON_BYTES:
-                    return processed, "image/gif", "gif"
+            probe.verify()
+    except TaskError:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as error:
+        raise TaskError("brand_icon_invalid", "图片无法解析或已损坏，请更换其他图片。") from error
+
+    with Image.open(io.BytesIO(raw)) as image:
+        width, height = image.size
+        if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+            raise TaskError("brand_icon_invalid", "图片尺寸超出安全限制。")
+        is_animated = bool(getattr(image, "is_animated", False) and getattr(image, "n_frames", 1) > 1)
+        if ext == "gif" and is_animated:
+            if max(width, height) <= MAX_ICON_DIMENSION:
                 return raw, "image/gif", "gif"
-
-            image = ImageOps.exif_transpose(image)
+            # Resize animated GIF safely while keeping animation timing.
+            frames = []
+            durations = []
+            frame_count = min(int(getattr(image, "n_frames", 1)), 120)
             resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
-            if max(image.size) > MAX_ICON_DIMENSION:
-                image.thumbnail((MAX_ICON_DIMENSION, MAX_ICON_DIMENSION), resample)
-
+            for idx in range(frame_count):
+                image.seek(idx)
+                frame = image.convert("RGBA")
+                frame.thumbnail((MAX_ICON_DIMENSION, MAX_ICON_DIMENSION), resample)
+                frames.append(frame)
+                durations.append(int(image.info.get("duration", 80)))
             output = io.BytesIO()
-            if ext == "jpg":
-                clean = image.convert("RGB")
-                clean.save(output, format="JPEG", quality=92, optimize=True)
-                processed = output.getvalue()
-                out_mime, out_ext = "image/jpeg", "jpg"
-            elif ext == "webp":
-                clean = image.convert("RGBA") if image.mode in ("RGBA", "LA", "PA", "P") else image.convert("RGB")
-                clean.save(output, format="WEBP", quality=92, method=4)
-                processed = output.getvalue()
-                out_mime, out_ext = "image/webp", "webp"
-            else:
-                clean = image.convert("RGBA") if image.mode in ("RGBA", "LA", "PA", "P") else image.convert("RGB")
-                clean.save(output, format="PNG", optimize=True)
-                processed = output.getvalue()
-                out_mime, out_ext = "image/png", "png"
+            frames[0].save(
+                output,
+                format="GIF",
+                save_all=True,
+                append_images=frames[1:],
+                duration=durations,
+                loop=int(image.info.get("loop", 0)),
+                optimize=True,
+            )
+            processed = output.getvalue()
+            if processed and len(processed) <= MAX_ICON_BYTES:
+                return processed, "image/gif", "gif"
+            return raw, "image/gif", "gif"
 
-            if not processed or len(processed) > MAX_ICON_BYTES:
-                raise TaskError("brand_icon_too_large", "处理后的图标文件超出 2 MiB 限制。")
-            return processed, out_mime, out_ext
-    finally:
-        Image.MAX_IMAGE_PIXELS = previous_limit
+        image = ImageOps.exif_transpose(image)
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+        if max(image.size) > MAX_ICON_DIMENSION:
+            image.thumbnail((MAX_ICON_DIMENSION, MAX_ICON_DIMENSION), resample)
+
+        output = io.BytesIO()
+        if ext == "jpg":
+            clean = image.convert("RGB")
+            clean.save(output, format="JPEG", quality=92, optimize=True)
+            processed = output.getvalue()
+            out_mime, out_ext = "image/jpeg", "jpg"
+        elif ext == "webp":
+            clean = image.convert("RGBA") if image.mode in ("RGBA", "LA", "PA", "P") else image.convert("RGB")
+            clean.save(output, format="WEBP", quality=92, method=4)
+            processed = output.getvalue()
+            out_mime, out_ext = "image/webp", "webp"
+        else:
+            clean = image.convert("RGBA") if image.mode in ("RGBA", "LA", "PA", "P") else image.convert("RGB")
+            clean.save(output, format="PNG", optimize=True)
+            processed = output.getvalue()
+            out_mime, out_ext = "image/png", "png"
+
+        if not processed or len(processed) > MAX_ICON_BYTES:
+            raise TaskError("brand_icon_too_large", "处理后的图标文件超出 2 MiB 限制。")
+        return processed, out_mime, out_ext
 
 
 def _atomic_write_bytes(target: Path, payload: bytes) -> None:
@@ -190,12 +191,9 @@ def _atomic_write_bytes(target: Path, payload: bytes) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, target)
+        atomic_replace_win_safe(temporary, target)
     finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+        unlink_win_safe(temporary, ignore_errors=True)
 
 
 def _default_meta() -> dict[str, Any]:

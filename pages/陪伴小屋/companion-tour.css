@@ -109,6 +109,7 @@
   right:var(--sp-5);
   bottom:var(--sp-5);
   z-index:75;
+  box-sizing:border-box;
   width:min(calc(100vw - var(--sp-6)),360px);
   display:flex;
   flex-direction:column;
@@ -118,6 +119,14 @@
   border-radius:var(--r-lg);
   background:var(--t-surface-raised);
   box-shadow:var(--t-shadow-lift);
+}
+@media (max-width: 640px){
+  .ctour-invite{
+    left:var(--sp-3);
+    right:var(--sp-3);
+    width:auto;
+    bottom:calc(76px + env(safe-area-inset-bottom));
+  }
 }
 .ctour-invite-copy{
   display:flex;
