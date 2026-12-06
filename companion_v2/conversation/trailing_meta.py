@@ -18,6 +18,7 @@ import json
 import re
 from typing import Any
 
+from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
 from companion_v2.sources.privacy import redact_text
 from .text_processing import (
     REACTION_EXPRESSION_TAG_NAME,
@@ -63,7 +64,6 @@ _LEGACY_REACTION_BLOCK = re.compile(
     rf"(?P<body>.*?)"
     rf"{VOICE_PROTOCOL_LT}\s*/\s*{REACTION_EXPRESSION_TAG_NAME}\s*{VOICE_PROTOCOL_GT}"
 )
-_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
 
 def _clean_text(value: Any, *, limit: int = 160, redact: bool = False) -> str:
@@ -81,13 +81,20 @@ def _decode_json_dict(raw_body: str) -> dict[str, Any] | None:
         return None
     if text.startswith("```") and text.endswith("```") and "\n" in text:
         text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    for candidate in (text, _TRAILING_COMMA_RE.sub(r"\1", text)):
-        try:
-            value = json.loads(candidate)
-        except (TypeError, ValueError, RecursionError):
-            continue
-        if isinstance(value, dict):
-            return value
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        value = None
+    if isinstance(value, dict):
+        return value
+    sap = parse_json_dict_tolerant(
+        text,
+        allow_truncation_repair=True,
+        reject_duplicate_keys=True,
+        reject_nonfinite=True,
+    )
+    if sap.ok and type(sap.value) is dict:
+        return sap.value
     return None
 
 

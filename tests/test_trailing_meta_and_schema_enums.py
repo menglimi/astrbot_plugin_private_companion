@@ -171,6 +171,42 @@ class TrailingMetaParsingAndStreamingTests(unittest.IsolatedAsyncioTestCase):
         sentinel_raw = '好开心<pc_meta>{"closing":false[[PCTTS:abc123]]'
         self.assertEqual(strip_internal_expression_protocol(sentinel_raw), "好开心[[PCTTS:abc123]]")
 
+    def test_pc_meta_falls_back_to_sap_json_repair_on_slightly_malformed_payload(self):
+        # Single quotes, unquoted keys, Python bool literals, trailing comma.
+        raw = (
+            "早点休息哦。"
+            "<pc_meta>{'closing': True, state_delta: {'needs_maintain': false, 'mood_shift': '轻松',}}</pc_meta>"
+        )
+        clean, meta = extract_trailing_meta(raw)
+        self.assertEqual(clean, "早点休息哦。")
+        self.assertTrue(meta.present)
+        self.assertEqual(meta.source, "pc_meta")
+        self.assertIs(meta.closing, True)
+        self.assertEqual(
+            meta.state_delta,
+            {"needs_maintain": False, "mood_shift": "轻松", "activity": ""},
+        )
+
+        # Missing outer closing brace inside closed <pc_meta>...</pc_meta> also recovers cleanly.
+        missing_brace = (
+            "挥挥手～"
+            '<pc_meta>{"closing": true, "reaction": {"intent": "挥手告别", "appropriate": true}</pc_meta>'
+        )
+        clean2, meta2 = extract_trailing_meta(missing_brace)
+        self.assertEqual(clean2, "挥挥手～")
+        self.assertTrue(meta2.present)
+        self.assertIs(meta2.closing, True)
+        self.assertEqual(meta2.reaction, {"intent": "挥手告别", "appropriate": True})
+
+        # Unrepairable garbage, duplicate keys, or non-finite literals still fail closed without leaking tags.
+        clean_dup, meta_dup = extract_trailing_meta('好的。<pc_meta>{closing: true, closing: false}</pc_meta>')
+        self.assertEqual(clean_dup, "好的。")
+        self.assertFalse(meta_dup.present)
+
+        clean_nan, meta_nan = extract_trailing_meta('收到。<pc_meta>{closing: NaN}</pc_meta>')
+        self.assertEqual(clean_nan, "收到。")
+        self.assertFalse(meta_nan.present)
+
     def test_streaming_filter_zero_ttfb_and_split_or_truncated_pc_meta(self):
         flt = InternalExpressionProtocolFilter()
         # Ordinary prose emits immediately on the very first chunk (zero TTFB delay).

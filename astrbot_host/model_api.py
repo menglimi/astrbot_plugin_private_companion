@@ -83,6 +83,7 @@ def _probe_error_summary(error):
     return (type(error).__name__ + ": " + text.replace("\n", " ").replace("\r", " "))[:320]
 
 PREFIX = "/astrbot_plugin_private_companion/model"
+MODEL_PROBE_TIMEOUT_SECONDS = 45.0
 VOICE_FIELDS = {"zh": "voice_zh_provider_id", "ja": "voice_ja_provider_id", "en": "voice_en_provider_id"}
 VOICE_CHANNELS = {"private": "私聊", "group": "群聊"}
 CHANNEL_VOICE_FIELDS = {
@@ -1169,7 +1170,7 @@ class ModelWebAPI:
                     raise TaskError("model_provider_unavailable", "provider has no live V2 adapter")
             started = monotonic()
             try:
-                await asyncio.wait_for(model.probe(), timeout=30)
+                await asyncio.wait_for(model.probe(), timeout=MODEL_PROBE_TIMEOUT_SECONDS)
                 result, code = "ok", ""
             except asyncio.TimeoutError:
                 result, code = "unknown", "model_probe_timeout"

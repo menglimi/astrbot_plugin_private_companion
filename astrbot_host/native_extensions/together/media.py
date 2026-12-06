@@ -95,7 +95,7 @@ class BilibiliMediaResolver:
         if not is_bilibili_page_url(normalized):
             raise ValueError("这不是可识别的 B 站视频链接")
 
-        timeout = ClientTimeout(total=30, connect=10, sock_read=20)
+        timeout = ClientTimeout(total=90, connect=10, sock_read=60)
         headers = self._api_headers(request_headers)
         async with ClientSession(timeout=timeout, headers=headers) as session:
             normalized = await self._expand_short_url(session, normalized)

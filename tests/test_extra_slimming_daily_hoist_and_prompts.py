@@ -328,6 +328,39 @@ class ExtraSlimmingAndHoistTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("晚间突变成长记录", p3.stable_instruction)
             self.assertIn("晚间突变表达风格", p3.context_instruction)
 
+    def test_daily_pinned_hoist_cache_does_not_pin_transient_empty_render(self):
+        cache = DailyPinnedHoistCache()
+        responses = iter(["", None, "有效成长记录", "不应覆盖的晚间内容"])
+        calls = 0
+
+        def _loader():
+            nonlocal calls
+            calls += 1
+            return next(responses)
+
+        common = {
+            "role_key": "role-1",
+            "scope_kind": "private",
+            "local_day": "2026-10-16",
+            "section": "role_growth",
+            "loader": _loader,
+        }
+        # First transient empty/None renders must NOT be pinned for the whole day.
+        self.assertEqual(cache.get_or_pin(**common), "")
+        self.assertEqual(cache.get_or_pin(**common), "")
+        self.assertEqual(calls, 2)
+
+        # First non-empty render succeeds and gets pinned for subsequent turns that day.
+        self.assertEqual(cache.get_or_pin(**common), "有效成长记录")
+        self.assertEqual(calls, 3)
+        self.assertEqual(cache.get_or_pin(**common), "有效成长记录")
+        self.assertEqual(calls, 3)
+
+        # After explicit invalidation, the next call loads fresh content.
+        cache.invalidate(role_key="role-1")
+        self.assertEqual(cache.get_or_pin(**common), "不应覆盖的晚间内容")
+        self.assertEqual(calls, 4)
+
     def test_external_memory_skipped_when_delegated_and_opt_out_flag_set(self):
         app = NS(
             messages=_stub_messages(

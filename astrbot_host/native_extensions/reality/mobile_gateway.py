@@ -42,6 +42,7 @@ PLUGIN_NAME = 'astrbot_plugin_private_companion.reality'
 MOBILE_API_VERSION = '1.0'
 MOBILE_MAX_BODY_BYTES = 256 * 1024
 MOBILE_STATUS_DISCOVERY_TIMEOUT_SECONDS = 4.0
+MOBILE_GAME_CREATE_TIMEOUT_SECONDS = 60.0
 MOBILE_AMAP_NOTIFY_WAIT_SECONDS = 5.0
 MOBILE_MAX_SESSIONS_PER_USER = 8
 MOBILE_STATE_FILENAME = 'mobile_gateway_state.json'
@@ -1704,14 +1705,21 @@ class MobileGatewayMixin:
             return self._mobile_json_error('V2 游戏模块未启用', 503)
         payload = await self._mobile_request_payload()
         try:
-            response = await self.v2_host_api().companion_v2_mobile_game_create(
-                self._mobile_token_from_request(), payload.get('request_id'), _clean(payload.get('game_type'), 40),
-                via_mobile_gateway=True)
+            response = await asyncio.wait_for(
+                self.v2_host_api().companion_v2_mobile_game_create(
+                    self._mobile_token_from_request(), payload.get('request_id'), _clean(payload.get('game_type'), 40),
+                    via_mobile_gateway=True),
+                timeout=MOBILE_GAME_CREATE_TIMEOUT_SECONDS,
+            )
             if response.get('state') != 'succeeded':
                 body, status_code = self._mobile_json_error('游戏结果暂不可确认，请保留原 request_id', 409)
                 body['uncertain'] = response.get('state') == 'unknown'
                 return body, status_code
             result = response['result']
+        except asyncio.TimeoutError:
+            body, status_code = self._mobile_json_error('游戏房间创建超时，请保留原 request_id 稍后重试', 504)
+            body['uncertain'] = True
+            return body, status_code
         except (ValueError, PermissionError) as exc:
             return self._mobile_json_error(str(exc), 409)
         except (RuntimeError, OSError) as exc:
