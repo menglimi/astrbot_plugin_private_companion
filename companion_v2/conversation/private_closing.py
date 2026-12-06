@@ -238,6 +238,10 @@ def is_closing(text):
     return bool(closing_categories(text))
 
 
+def question_or_request(text):
+    return bool(_QUESTION_OR_REQUEST.search(text))
+
+
 def _ends_with_strong_closing(compact):
     if not compact:
         return False
@@ -271,7 +275,7 @@ def role_closed(text, *, explicit_closing=False):
     visible = strip_closing_protocol(strip_trailing_meta_protocol(raw))
     if not visible.strip():
         return False
-    if _QUESTION_OR_REQUEST.search(visible):
+    if question_or_request(visible):
         return False
     compact = normalize(visible)
     if not compact or len(compact) > MAX_BOT_CLOSING_CHARS:

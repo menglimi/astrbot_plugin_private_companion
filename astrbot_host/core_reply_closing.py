@@ -126,7 +126,7 @@ def _settings(application, context, at):
     return private_closing.Settings.from_values(values)
 
 
-def prepare_private_closing_decision(event, prepared, *, application, now=None):
+def prepare_private_closing_decision(event, prepared, *, application, now=None, recent_dialogue=None):
     """Return the pre-model closing decision and append its optional guidance.
 
     The caller merges ``suppress_reply`` with the ordinary decision result and
@@ -170,7 +170,8 @@ def prepare_private_closing_decision(event, prepared, *, application, now=None):
         return result
     try:
         recent = _apply_recorded_closing_marker(
-            application, context, _read_dialogue(application, context, at),
+            application, context, recent_dialogue if recent_dialogue is not None
+            else _read_dialogue(application, context, at),
         )
     except Exception as error:
         result.update(reason="history_unavailable", elapsed_ms=_elapsed(started),
@@ -278,9 +279,11 @@ async def prepare_private_closing_decision_async(
     application,
     now=None,
     laya_service=None,
+    recent_dialogue=None,
 ):
     """Run deterministic closing guard first, then optional Laya semantic check on colloquial endings."""
-    result = prepare_private_closing_decision(event, prepared, application=application, now=now)
+    result = prepare_private_closing_decision(
+        event, prepared, application=application, now=now, recent_dialogue=recent_dialogue)
     if (
         result.get("status") != "ok"
         or result.get("suppress_reply")
@@ -307,7 +310,8 @@ async def prepare_private_closing_decision_async(
         at = now() if callable(now) else datetime.now(timezone.utc)
     try:
         recent = _apply_recorded_closing_marker(
-            application, context, _read_dialogue(application, context, at),
+            application, context, recent_dialogue if recent_dialogue is not None
+            else _read_dialogue(application, context, at),
         )
     except Exception:
         recent = ()

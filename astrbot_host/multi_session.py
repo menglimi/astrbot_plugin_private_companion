@@ -41,6 +41,9 @@ from companion_v2.conversation.reply_settings import (
 from companion_v2.conversation.private_debounce import (
     DEFAULTS as PRIVATE_DEBOUNCE_DEFAULTS, Policy as PrivateDebouncePolicy,
 )
+from companion_v2.conversation.private_reply_decision import (
+    DEFAULTS as PRIVATE_REPLY_DECISION_DEFAULTS, Settings as PrivateReplyDecisionSettings,
+)
 from companion_v2.conversation.media.review_service import image_review_profile
 from companion_v2.conversation.media.context_caption import context_caption_profile
 from companion_v2.conversation.media.image_narration import image_narration_profile
@@ -470,6 +473,7 @@ class CoreReplyPlan:
     context: TaskContext
     debounce: PrivateDebouncePolicy | None = None
     connection_lease: object = None
+    private_reply_decision: PrivateReplyDecisionSettings | None = None
 
 
 class PrivateDialogueDenied(TaskError):
@@ -1329,16 +1333,22 @@ class MultiHostSession:
             context = self._select_core_reply_context(target, captured)
             self._validate_core_group_admission(group_admission, context, captured)
             debounce = None
+            private_reply_decision = None
             try:
                 snapshot = self.application.reply_settings.snapshot(
                     context.actor, context, self.now())
                 values = {name: snapshot.values[GROUP + "." + name]
                           for name in PRIVATE_DEBOUNCE_DEFAULTS}
                 debounce = private_debounce_settings(values)
+                if context.scope.kind is ScopeKind.PRIVATE:
+                    decision_values = {name: snapshot.values.get(GROUP + "." + name, default)
+                                       for name, default in PRIVATE_REPLY_DECISION_DEFAULTS.items()}
+                    private_reply_decision = PrivateReplyDecisionSettings.from_values(decision_values)
             except Exception as error:
                 logger.warning("[CompanionV2] 私聊防抖设置暂不可读，保留普通回复 error_type=%s",
                                type(error).__name__)
-            return CoreReplyOutcome.success(CoreReplyPlan(captured, context, debounce, connection_lease))
+            return CoreReplyOutcome.success(CoreReplyPlan(
+                captured, context, debounce, connection_lease, private_reply_decision))
         except TaskError as error:
             return CoreReplyOutcome.from_failure(error)
         except Exception as error:

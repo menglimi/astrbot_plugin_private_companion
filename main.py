@@ -134,6 +134,7 @@ from companion_v2.conversation.group_llm_block import GroupLLMBlock
 from companion_v2.conversation.group_timing import SELF_MENTION
 from companion_v2.conversation import debounce_log
 from .astrbot_host.private_debounce import PrivateDebounce, PrivateDeliveryDedup
+from .astrbot_host.private_reply_decision import PrivateReplyDecision, log_decision as log_private_reply_decision
 from .astrbot_host.group_debounce import GroupDebounce, group_plain_text, replace_group_plain_text
 from companion_v2.adapters.astrbot.group import group_event_route
 from companion_v2.adapters.astrbot.voice_stt import has_external_stt_extra, read_stt_extra
@@ -530,6 +531,29 @@ class PrivateCompanionV2StagingPlugin(Star):
             )
             self._private_debounce = manager
         return manager
+
+    def _private_reply_decider(self):
+        decider = getattr(self, "_private_reply_decision", None)
+        if decider is None:
+            decider = self._private_reply_decision = PrivateReplyDecision()
+        return decider
+
+    async def _assess_private_reply(self, manager, reservation, event, plan, *, event_ref):
+        pending = reservation.pending
+        pending.waiting_for_reply_input = True
+        try:
+            application = getattr(getattr(self.staging, "session", None), "application", None)
+            assessment = await self._private_reply_decider().assess(event, plan, application, event_ref=event_ref)
+            if pending.force_ready:
+                return "ready", None
+            if assessment.action != "wait":
+                return "ready", assessment
+            log_private_reply_decision(event_ref, "wait", assessment.reason)
+            status = await manager.wait_for_reply_input(
+                reservation, event, seconds=plan.private_reply_decision.wait_seconds)
+            return status, assessment
+        finally:
+            pending.waiting_for_reply_input = False
 
     def _group_debounce_manager(self):
         manager = getattr(self, "_group_debounce", None)
@@ -1719,6 +1743,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 debounce_pending = candidate_manager.reserve(target_key, event, caption, attachments=attachments)
                 if debounce_pending is not None:
                     debounce_manager = candidate_manager
+        if channel == "private" and debounce_pending is None:
+            existing_debounce = getattr(self, "_private_debounce", None)
+            if isinstance(existing_debounce, PrivateDebounce):
+                existing_debounce.release_reply_wait(target_key)
         forward_parse_task = None
         if event_has_forward:
             if debounce_pending is not None:
@@ -1873,6 +1901,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             suppress_default_reply(event)
         core_reply_plan = None
         debounced_entries = None
+        private_assessment = None
+        private_decision_settings = None
         if debounce_pending is not None:
             try:
                 prepare_context = getattr(self.staging, "prepare_core_reply_context", None)
@@ -1886,6 +1916,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 if context_result is not None and context_result.failure is None:
                     core_reply_plan = context_result.unwrap()
                     policy = getattr(core_reply_plan, "debounce", None)
+                    private_decision_settings = getattr(core_reply_plan, "private_reply_decision", None)
                 else:
                     policy = None
                 burst_has_forwards = event_has_forward or any(
@@ -1894,6 +1925,11 @@ class PrivateCompanionV2StagingPlugin(Star):
                 )
                 effective_policy = forward_burst_debounce_policy(
                     policy, has_forwards=burst_has_forwards)
+                judge_private_text = (private_decision_settings is not None and private_decision_settings.enabled
+                                      and plain_text is not None and not burst_has_forwards)
+                if judge_private_text and (effective_policy is None or not effective_policy.enabled):
+                    from companion_v2.conversation.private_debounce import Policy
+                    effective_policy = Policy(min_seconds=0.01, max_seconds=0.01, total_seconds=0.01)
                 status = await debounce_manager.configure(
                     debounce_pending, event, effective_policy,
                     context=getattr(core_reply_plan, "context", None),
@@ -1903,6 +1939,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                     status = await debounce_manager.wait_for_resolution(debounce_pending, event)
                 if status == "active":
                     status = await debounce_manager.wait_for_quiet(debounce_pending, event)
+                    if (status == "ready" and judge_private_text and len(debounce_pending.pending.entries) == 1
+                            and not debounce_pending.pending.force_ready):
+                        status, private_assessment = await self._assess_private_reply(
+                            debounce_manager, debounce_pending, event, core_reply_plan, event_ref=event_ref)
                     if status == "ready":
                         debounced_entries = await debounce_manager.finish(debounce_pending, event)
                         if debounced_entries is None:
@@ -2019,10 +2059,22 @@ class PrivateCompanionV2StagingPlugin(Star):
         application = getattr(getattr(self.staging, "session", None), "application", None)
         decision = await prepare_core_reply_decision(event, prepared, application=application, now=self.staging.now)
         closing = {"suppress_reply": False, "action": "reply", "reason": "not_private"}
+        private_silent = False
         if channel == "private":
+            context_key = getattr(prepared.get("context"), "key", None)
+            if private_assessment is not None and private_assessment.context_key != context_key:
+                private_assessment = None
             try:
-                closing = await prepare_private_closing_decision_async(
-                    event, prepared, application=application, now=self.staging.now)
+                if private_assessment is None or private_assessment.closing is None:
+                    closing = await prepare_private_closing_decision_async(
+                        event, prepared, application=application, now=self.staging.now)
+                else:
+                    closing = private_assessment.closing
+                    prepared["private_closing"] = closing
+                    if closing.get("instruction"):
+                        prepared["prompt_instruction"] = (
+                            str(prepared.get("prompt_instruction") or "") + "\n\n" + closing["instruction"]
+                        ).strip()
                 if (not closing.get("suppress_reply") and closing.get("categories")
                         and closing.get("status") == "ok"):
                     from companion_v2.conversation.private_closing import CLOSING_TAG_INSTRUCTION
@@ -2032,6 +2084,19 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception as error:
                 logger.warning("[CompanionV2] 私聊收尾判断暂不可用，继续核心回复 event_ref=%s error_type=%s",
                                event_ref, type(error).__name__)
+            if private_assessment is not None and not closing.get("suppress_reply"):
+                action, reason = private_assessment.action, private_assessment.reason
+                if action == "silent":
+                    private_silent = self._private_reply_decider().allow_silent(
+                        context_key, max_per_hour=private_decision_settings.max_silent_per_hour)
+                    if not private_silent:
+                        action, reason = "reply", "silence_limit"
+                elif action == "wait":
+                    action, reason = "reply", "wait_ended"
+                log_private_reply_decision(event_ref, action, reason)
+            decider = getattr(self, "_private_reply_decision", None)
+            if decider is not None and not private_silent and not closing.get("suppress_reply"):
+                decider.note_reply(context_key)
             try:
                 model_tag_note = self._harassment_guard().model_tag_instruction(self.staging.runtime)
                 if model_tag_note:
@@ -2040,7 +2105,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                     ).strip()
             except Exception:
                 pass
-        suppress_reply = bool(decision.get("suppress_reply") or closing.get("suppress_reply"))
+        suppress_reply = bool(decision.get("suppress_reply") or closing.get("suppress_reply") or private_silent)
 
         if (channel == "group" and group_admission is not None and group_admission.get("reason") == "repeat"
                 and not suppress_reply):
@@ -2098,6 +2163,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                     "mode": "skip", "reason": "Laya 判断本轮行动为 " + action,
                     "act": "", "signature": "", "source": "laya", "decision_action": action})
                 reason_code, stage = "laya_" + action, "decision"
+            elif private_silent:
+                reason_code, stage = "private_reply_decision_silent", "decision"
             else:
                 action = str(closing.get("action") or "silent")
                 reason_code = "private_closing_" + str(closing.get("reason") or "closing")
@@ -2107,12 +2174,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                 submit=getattr(observer, "submit", None), now=self.staging.now)
             self._observe_core_phase(prepared, "completed")
             self._record_no_reply(event, reason_code, origin_key=origin_key,
-                channel=channel, event_ref=event_ref, stage=stage, turn=prepared.get("turn_id"), expected=False)
+                channel=channel, event_ref=event_ref, stage=stage, turn=prepared.get("turn_id"), expected=private_silent)
             restore_core_reply_event(event)
             if decision.get("suppress_reply"):
                 logger.info("[CompanionV2] Laya 决策跳过主模型 event_ref=%s turn_id=%s action=%s",
                             event_ref, prepared.get("turn_id"), action)
-            else:
+            elif not private_silent:
                 logger.info("[CompanionV2] 私聊收尾判断跳过主模型 event_ref=%s turn_id=%s action=%s reason=%s",
                             event_ref, prepared.get("turn_id"), action, closing.get("reason"))
             return

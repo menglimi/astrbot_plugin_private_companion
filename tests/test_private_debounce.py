@@ -126,6 +126,14 @@ class PrivateDebounceStateTests(unittest.IsolatedAsyncioTestCase):
         return PrivateDebounce(Policy(enabled=True, min_seconds=0.05,
                                       max_seconds=0.08, total_seconds=0.2))
 
+    async def test_reply_decision_wait_expires_without_losing_the_input(self):
+        manager = self.make_manager()
+        self.addAsyncCleanup(manager.close)
+        event = object()
+        reservation = manager.reserve("target", event, "我刚想到一件事……")
+        self.assertEqual(await manager.wait_for_reply_input(reservation, event, seconds=0.01), "ready")
+        self.assertEqual(manager.combined(reservation, await manager.finish(reservation, event)), "我刚想到一件事……")
+
     async def test_semantic_hold_uses_latest_input_and_obeys_total_deadline(self):
         judged = asyncio.Event()
         reading = [0.0]
