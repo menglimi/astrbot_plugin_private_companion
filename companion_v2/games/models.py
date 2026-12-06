@@ -207,6 +207,8 @@ class GameRoom:
     chat_transcripts: dict[str, list[dict[str, str]]] = field(default_factory=dict)
     close_reason: str = ""
     last_commentary_at: float = 0.0
+    last_result: str = ""
+    last_finished_at: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     chat_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
@@ -312,6 +314,70 @@ class GameRoom:
     def touch(self) -> None:
         """Mark a meaningful room operation."""
         self.last_activity_at = time.time()
+
+    def structured_result(self) -> dict[str, object] | None:
+        """Return an authoritative finished match-result payload for the current round."""
+        if self.status not in {"finished", "rematch_pending"}:
+            return None
+        winner_map = {
+            "human_win": "user",
+            "cooperative_success": "user",
+            "bot_win": "companion",
+            "cooperative_unsolved": "companion",
+            "draw": "draw",
+            "mixed": "draw",
+        }
+        winner = winner_map.get(self.last_result)
+        if winner is None and self.game is not None and getattr(self.game, "finished", False):
+            if isinstance(self.game, DrawGuessGame):
+                winner = "user" if self.game.solved else "companion"
+            elif isinstance(self.game, TurtleSoupGame):
+                winner = "user" if getattr(self.game, "winner", None) == "human" else "companion"
+            elif getattr(self.game, "draw", False):
+                winner = "draw"
+            elif getattr(self.game, "winner", None) is not None:
+                human_mark = getattr(
+                    self.game,
+                    "human_color",
+                    getattr(self.game, "human_mark", getattr(self.game, "human_side", "human")),
+                )
+                winner = "user" if self.game.winner == human_mark else "companion"
+        if winner is None:
+            return None
+        labels = {
+            "gomoku": "五子棋",
+            "xiangqi": "中国象棋",
+            "tictactoe": "井字棋",
+            "turtle_soup": "海龟汤",
+            "pig_dice": "掷骰竞分",
+            "draw_guess": "你画我猜",
+            "blackjack": "二十一点",
+        }
+        label = labels.get(self.game_type, self.game_type)
+        if self.game_type == "draw_guess":
+            timed_out = isinstance(self.game, DrawGuessGame) and self.game.timed_out
+            summary = (
+                "你画我猜结束：合作猜中"
+                if winner == "user"
+                else ("你画我猜结束：作画超时，本轮未猜中" if timed_out else "你画我猜结束：本轮未猜中")
+            )
+        elif self.game_type == "turtle_soup":
+            summary = "海龟汤结束：成功解开汤底" if winner == "user" else "海龟汤结束：汤底已揭晓"
+        else:
+            summary = {
+                "user": f"{label}结束：你赢了",
+                "companion": f"{label}结束：对方赢了",
+                "draw": f"{label}结束：双方平局",
+            }[winner]
+        return {
+            "type": "companion_game_finished",
+            "game_id": self.room_id,
+            "room_id": self.room_id,
+            "game_type": self.game_type,
+            "winner": winner,
+            "summary": summary,
+            "finished_at": self.last_finished_at or None,
+        }
 
     def public_snapshot(self, visitor_token: str = "") -> dict[str, object]:
         """Return room state without QQ identities or management secrets."""
@@ -452,6 +518,7 @@ class GameRoom:
                 "draws": self.draws,
                 "games": self.completed_games,
             },
+            "result": self.structured_result(),
             "turtle_soup_stats": {
                 "questions": self.turtle_soup_stats.questions,
                 "hints": self.turtle_soup_stats.hints,

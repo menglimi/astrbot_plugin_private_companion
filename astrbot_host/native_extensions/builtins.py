@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+import hashlib
 import inspect
 import logging
 from pathlib import Path
@@ -150,14 +151,54 @@ def _configure_screen_provider_sqlite(provider, *, busy_timeout_ms: int = 5000):
     return provider
 
 
+def _bundled_module_hash(name: str) -> str:
+    """Return the runtime artifact hash for a bundled non-image/screen module."""
+    if name == "content":
+        from companion_v2.content.provider import package_hash
+        return package_hash()
+    if name == "together":
+        from companion_v2.together.provider import _package_hash
+        return _package_hash()
+    if name == "reality":
+        from companion_v2.reality.provider import _package_hash
+        return _package_hash()
+    if name == "live":
+        from companion_v2.live import provider as live_provider
+        return hashlib.sha256(Path(live_provider.__file__).read_bytes()).hexdigest()
+    if name == "game":
+        from companion_v2.games.native import provider as game_provider
+        source = Path(game_provider.__file__)
+        return hashlib.sha256(b"".join(path.read_bytes() for path in (
+            source,
+            source.parent.parent / "tictactoe.py",
+            source.parent.parent / "gomoku.py",
+            source.parent.parent / "pig_dice.py",
+            source.parent.parent / "blackjack.py",
+            source.parent.parent / "xiangqi.py",
+            source.parent.parent / "pikafish.py",
+            source.parent / "xiangqi.py",
+            source.parent.parent / "turtle_soup.py",
+            source.parent.parent / "turtle_soup_ai.py",
+            source.parent.parent / "draw_guess.py",
+            source.parent / "context.py",
+        ))).hexdigest()
+    raise ValueError(f"unsupported bundled module hash target: {name}")
+
+
+def _bundled_module_version(name: str) -> str:
+    """Derive SemVer build-metadata version so in-release updates keep old descriptors immutable."""
+    return f"{PRODUCT_VERSION}+{name}.{_bundled_module_hash(name)[:12]}"
+
+
 def create_bundled_extension(data_root, name, *, now=None, context=None, controller=None):
     root = Path(data_root).resolve()
     factory = lambda: create_bundled_extension(root, name, now=now, context=context, controller=controller)
     if name == "content":
         from companion_v2.content.assembly import build_provider
         from companion_v2.content.provider import PLUGIN_ID
-        port = build_provider(root / "extensions" / name, version=PRODUCT_VERSION, live=lambda: None)
-        return BundledNativeLease(PLUGIN_ID, port, factory=factory,
+        version = _bundled_module_version(name)
+        port = build_provider(root / "extensions" / name, version=version, live=lambda: None)
+        return BundledNativeLease(PLUGIN_ID, port, factory=factory, package_version=version,
             furniture=FurnitureDescriptor(name, name, "创作书架", name))
     if name == "image":
         # Rebuilt transports can differ within one public release. Keep each
@@ -181,8 +222,9 @@ def create_bundled_extension(data_root, name, *, now=None, context=None, control
     config = ExtensionSettings(root, name)
     module = import_module("." + name + ".runtime", __package__)
     runtime = getattr(module, name.title() + "Runtime")(context, config, config.root, controller)
+    version = _bundled_module_version(name)
     return BundledNativeLease("astrbot_plugin_private_companion." + name,
-        runtime.build_native(PRODUCT_VERSION), api=runtime, factory=factory,
+        runtime.build_native(version), api=runtime, factory=factory, package_version=version,
         furniture=FurnitureDescriptor(name, name, labels[name], name))
 
 

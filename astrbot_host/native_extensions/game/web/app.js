@@ -5,7 +5,113 @@
   const accessToken = match ? match[1] : "";
   const storageKey = `game-companion:${accessToken}:visitor`;
   const rememberIdentityKey = "game-companion:remember-identity";
-  const mobileVisitorToken = new URLSearchParams(window.location.search).get("visitor_token") || "";
+  const themeStorageKey = "companion-game-theme";
+  const pageParams = typeof URLSearchParams === "function"
+    ? new URLSearchParams(window.location.search || "")
+    : { get: () => null };
+  const mobileVisitorToken = pageParams.get("visitor_token") || "";
+  const queryPartnerName = sanitizePartnerName(pageParams.get("partner") || "");
+  let activeTheme = "light";
+  let emittedRoomFinishedKey = "";
+
+  function safeStorageGet(key) {
+    try {
+      return window.localStorage?.getItem(key) ?? null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function safeStorageSet(key, value) {
+    try {
+      window.localStorage?.setItem(key, String(value));
+    } catch (_) {}
+  }
+
+  function setButtonIconLabel(button, iconName, labelText) {
+    if (!button) return;
+    button.replaceChildren();
+    const icon = document.createElement("i");
+    icon.setAttribute("data-lucide", iconName);
+    icon.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.textContent = labelText;
+    button.append(icon, label);
+  }
+
+  function sanitizePartnerName(value) {
+    if (typeof value !== "string") return "";
+    const cleaned = value.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 24);
+    if (!cleaned || cleaned === "陪伴者" || cleaned === "Bot") return "";
+    return cleaned;
+  }
+
+  function partnerName() {
+    const serverName = sanitizePartnerName(room?.partner?.name || "");
+    if (queryPartnerName && queryPartnerName !== "伙伴") return queryPartnerName;
+    if (serverName) return serverName;
+    if (queryPartnerName) return queryPartnerName;
+    return "伙伴";
+  }
+
+  function normalizeTheme(value) {
+    const raw = String(value || "").trim().toLowerCase();
+    if (["dark", "night", "walnut"].includes(raw)) return "dark";
+    if (["light", "dawn", "courtyard", "dusk"].includes(raw)) return "light";
+    return "";
+  }
+
+  function applyTheme(mode, { persist = false } = {}) {
+    activeTheme = mode === "dark" ? "dark" : "light";
+    document.documentElement?.setAttribute("data-theme", activeTheme);
+    document.documentElement?.setAttribute("data-companion-theme", activeTheme);
+    document.documentElement?.setAttribute("data-native-theme-ready", "1");
+    document.documentElement?.setAttribute("data-companion-theme-native", "1");
+    const metaTheme = document.querySelector?.('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute("content", activeTheme === "dark" ? "#111D18" : "#F6F8F5");
+    const toggle = document.getElementById("roomThemeToggle");
+    if (toggle) {
+      const nextIsDark = activeTheme !== "dark";
+      toggle.setAttribute("aria-label", nextIsDark ? "切换深翠暗夜主题" : "切换浅色暖纸主题");
+      toggle.setAttribute("aria-pressed", String(activeTheme === "dark"));
+      toggle.replaceChildren();
+      const iconEl = document.createElement("i");
+      iconEl.setAttribute("data-lucide", nextIsDark ? "moon" : "sun");
+      iconEl.setAttribute("aria-hidden", "true");
+      const labelEl = document.createElement("span");
+      labelEl.textContent = nextIsDark ? "深翠暗夜" : "浅色暖纸";
+      toggle.append(iconEl, labelEl);
+      icons();
+    }
+    if (persist) {
+      safeStorageSet(themeStorageKey, activeTheme);
+    }
+  }
+
+  function initThemeAndEmbed() {
+    const embedFlag = String(pageParams.get("embed") || "").trim().toLowerCase();
+    if (embedFlag === "1" || embedFlag === "true") {
+      document.documentElement?.setAttribute("data-embed", "1");
+    }
+    let initial = normalizeTheme(pageParams.get("theme"));
+    if (!initial) {
+      initial = normalizeTheme(safeStorageGet(themeStorageKey));
+    }
+    if (!initial && typeof window.matchMedia === "function") {
+      try {
+        const dark = Boolean(window.matchMedia("(prefers-color-scheme: dark)")?.matches);
+        const light = Boolean(window.matchMedia("(prefers-color-scheme: light)")?.matches);
+        if (dark && !light) initial = "dark";
+      } catch (_) {}
+    }
+    applyTheme(initial || "light", { persist: false });
+    const toggle = document.getElementById("roomThemeToggle");
+    if (toggle) {
+      toggle.addEventListener("click", () => {
+        applyTheme(activeTheme === "dark" ? "light" : "dark", { persist: true });
+      });
+    }
+  }
   const board = document.getElementById("board");
   const boardStage = document.querySelector(".board-stage");
   const soupStage = document.getElementById("soupStage");
@@ -18,7 +124,7 @@
   const context = board.getContext("2d");
   const toast = document.getElementById("toast");
   let visitorToken = accessToken
-    ? window.localStorage.getItem(storageKey) || mobileVisitorToken
+    ? safeStorageGet(storageKey) || mobileVisitorToken
     : "";
   let room = null;
   let selectedSide = "human_black";
@@ -79,7 +185,7 @@
   }
 
   function rememberIdentity() {
-    return window.localStorage.getItem(rememberIdentityKey) !== "0";
+    return safeStorageGet(rememberIdentityKey) !== "0";
   }
 
   function setRoom(nextRoom) {
@@ -138,7 +244,7 @@
       remember_identity: rememberIdentity(),
     });
     visitorToken = String(data.visitor_token || "");
-    window.localStorage.setItem(storageKey, visitorToken);
+    safeStorageSet(storageKey, visitorToken);
     setRoom(data.room);
     lastSeenMessageId = latestMessageId(room);
     lastRenderedMessageId = lastSeenMessageId;
@@ -227,7 +333,7 @@
   function statusLabel(status) {
     return {
       waiting: "等待玩家", setup: "等待开局", active: "对局中", paused: "已暂停",
-      finished: "本局结束", rematch_pending: "等待 Bot 回应", closed: "房间已结束",
+      finished: "本局结束", rematch_pending: `等待${partnerName()}回应`, closed: "房间已结束",
     }[status] || "等待中";
   }
 
@@ -298,7 +404,7 @@
       botPiece.classList.toggle("black", room.game.bot_color === 1);
       botPiece.classList.toggle("white", room.game.bot_color !== 1);
       humanPiece.querySelector("span:last-child").textContent = `玩家棋子（${room.game.human_color === 1 ? "黑" : "白"}）`;
-      botPiece.querySelector("span:last-child").textContent = `Bot 棋子（${room.game.bot_color === 1 ? "黑" : "白"}）`;
+      botPiece.querySelector("span:last-child").textContent = `${partnerName()}棋子（${room.game.bot_color === 1 ? "黑" : "白"}）`;
     }
     boardStage.classList.toggle("xiangqi", xiangqi);
     boardStage.classList.toggle("tictactoe", tictactoe);
@@ -319,7 +425,7 @@
         : (tictactoe ? "三乘三井字棋棋盘" : "十五乘十五五子棋棋盘"),
     );
     const buttons = Array.from(document.querySelectorAll("[data-side]"));
-    let values = [["human_black", "我先手"], ["bot_black", "Bot先手"], ["random", "随机"]];
+    let values = [["human_black", "我先手"], ["bot_black", `${partnerName()}先手`], ["random", "随机"]];
     if (xiangqi) {
       values = [["human_red", "我执红"], ["human_black", "我执黑"], ["random", "随机"]];
     } else if (tictactoe) {
@@ -353,9 +459,24 @@
         ? `${room.visitor_display_name}（观众）`
         : `${room.visitor_number || "?"}号观众`)
       : `匿名观众（${room.visitor_number || "?"}号）`;
+    const partner = partnerName();
     chatInput.placeholder = room.game_type === "turtle_soup"
-      ? "提问、给线索，或和 Bot 聊天"
-      : "和 Bot 说点什么";
+      ? `提问、给线索，或和${partner}聊天`
+      : `和${partner}说点什么`;
+    const chatTitle = document.getElementById("chatPanelTitle");
+    if (chatTitle) chatTitle.textContent = `${partner}对话`;
+    const diceBotName = document.getElementById("diceBotName");
+    if (diceBotName) diceBotName.textContent = partner;
+    const bjSub = document.getElementById("blackjackSubtitle");
+    if (bjSub) bjSub.textContent = `和${partner}庄家比点数`;
+    const bjRole = document.getElementById("blackjackDealerRole");
+    if (bjRole) bjRole.textContent = `${partner}是庄家`;
+    const bjLabel = document.getElementById("blackjackDealerLabel");
+    if (bjLabel) bjLabel.textContent = `庄家（${partner}）`;
+    const drawSub = document.getElementById("drawSubtitle");
+    if (drawSub) drawSub.textContent = `你来画，${partner}来猜`;
+    const drawGuessLabel = document.getElementById("drawGuessActionLabel");
+    if (drawGuessLabel) drawGuessLabel.textContent = `让${partner}猜`;
     document.getElementById("chatSend").disabled = chatBusy;
     const pigDice = room.game_type === "pig_dice";
     const drawGuess = room.game_type === "draw_guess";
@@ -369,8 +490,9 @@
     const playerHostedSoup = turtleSoup && room.turtle_soup_mode === "player_host";
     document.getElementById("humanScoreLabel").textContent = drawGuess ? "猜中" : turtleSoup ? (playerHostedSoup ? "玩家" : "解开") : "玩家";
     document.getElementById("drawScoreLabel").textContent = drawGuess ? "总轮数" : turtleSoup ? "总题数" : (pigDice ? "总局数" : "平局");
-    document.getElementById("botScoreLabel").textContent = drawGuess ? "未猜中" : turtleSoup ? (playerHostedSoup ? "Bot 猜中" : "放弃") : "Bot";
+    document.getElementById("botScoreLabel").textContent = drawGuess ? "未猜中" : turtleSoup ? (playerHostedSoup ? `${partner}猜中` : "放弃") : partner;
     if (turtleSoup || pigDice || drawGuess) document.getElementById("drawScore").textContent = room.score?.games ?? 0;
+    renderRoomResultBanner();
     renderSeat();
     renderPeople();
     renderMessages();
@@ -381,7 +503,87 @@
     drawBoard();
     animateBoardChange();
     renderTurn();
+    emitRoomFinishedIfNeeded();
     icons();
+  }
+
+  function renderRoomResultBanner() {
+    const banner = document.getElementById("roomResultBanner");
+    if (!banner) return;
+    banner.replaceChildren();
+    if (!room || (room.status !== "finished" && room.status !== "rematch_pending")) {
+      banner.hidden = true;
+      return;
+    }
+    const partner = partnerName();
+    const res = room.result && typeof room.result === "object" ? room.result : null;
+    const winner = res?.winner || "draw";
+    banner.hidden = false;
+    const copy = document.createElement("div");
+    copy.className = "room-result-banner-copy";
+    const title = document.createElement("h2");
+    title.className = "room-result-banner-title";
+    title.textContent = winner === "user"
+      ? "🎉 你赢了这一局"
+      : winner === "companion"
+      ? `🌿 ${partner}赢了这一局`
+      : "🤝 棋逢对手，本局平局";
+    const sub = document.createElement("p");
+    sub.className = "room-result-banner-sub";
+    sub.textContent = room.status === "rematch_pending"
+      ? `正在等待${partner}回应新一局…`
+      : `${partner}：这局很尽兴呀，要不要再来一局？`;
+    copy.append(title, sub);
+    banner.appendChild(copy);
+    if (room.is_player) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "primary-action room-result-rematch";
+      btn.dataset.action = "rematch";
+      btn.disabled = busy || room.status === "rematch_pending";
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = room.status === "rematch_pending" ? `等待${partner}回应` : "🔄 再来一局";
+      btn.appendChild(labelSpan);
+      btn.addEventListener("click", () => { void seatAction(); });
+      banner.appendChild(btn);
+    }
+  }
+
+  function emitRoomFinishedIfNeeded() {
+    if (!room || (room.status !== "finished" && room.status !== "rematch_pending")) return;
+    const res = room.result && typeof room.result === "object" ? room.result : null;
+    const winner = res?.winner;
+    if (!winner || !["user", "companion", "draw"].includes(winner)) return;
+    const gamesCount = Number(room.score?.games || 0);
+    const dedupKey = `${room.room_id || accessToken}:${room.game_type}:${gamesCount}:${winner}`;
+    if (emittedRoomFinishedKey === dedupKey) return;
+    emittedRoomFinishedKey = dedupKey;
+    const partner = partnerName();
+    const label = gameLabel();
+    const summary = winner === "user"
+      ? `${label}结束：你赢了`
+      : winner === "companion"
+      ? `${label}结束：${partner}赢了`
+      : `${label}结束：双方平局`;
+    const payload = {
+      type: "companion_game_finished",
+      game_id: String(res.game_id || room.room_id || ""),
+      room_id: String(res.room_id || room.room_id || accessToken || ""),
+      game_type: String(res.game_type || room.game_type || ""),
+      winner,
+      summary,
+      finished_at: typeof res.finished_at === "number" ? res.finished_at : Math.floor(Date.now() / 1000),
+    };
+    try {
+      if (window.parent && window.parent !== window && typeof window.parent.postMessage === "function") {
+        window.parent.postMessage(payload, "*");
+      }
+    } catch (_) {}
+    try {
+      if (window.CompanionBridge && typeof window.CompanionBridge.onGameFinished === "function") {
+        window.CompanionBridge.onGameFinished(payload.winner, payload.summary);
+      }
+    } catch (_) {}
   }
 
   function animateBoardChange() {
@@ -439,12 +641,13 @@
           + "绑定玩家 " + room.identity_token
         : "令牌已过期，刷新页面后重新获取";
     }
+    const partner = partnerName();
     if (!room.is_player && room.admin_room) {
-      action.innerHTML = '<i data-lucide="clock-3"></i><span>等待管理员安排</span>';
+      setButtonIconLabel(action, "clock-3", "等待管理员安排");
       action.disabled = true;
       note.textContent = "管理员将在游戏管理台绑定玩家序号与 QQ。";
     } else if (!room.is_player) {
-      action.innerHTML = '<i data-lucide="log-in"></i><span>加入对局</span>';
+      setButtonIconLabel(action, "log-in", "加入对局");
       const capacity = Number(room.player_capacity || 1);
       const full = capacity > 0 && (room.player_numbers || []).length >= capacity;
       action.disabled = busy || full || identityRequired;
@@ -456,25 +659,33 @@
         ? `玩家席 ${room.player_numbers?.length || 0} / ${capacity || "不限"}，加入后按顺序轮流操作。`
         : room.player_number ? `${room.player_number} 号正在玩家席。` : "第一个加入玩家席的人开始对局。";
     } else if (room.status === "setup") {
-      action.innerHTML = room.game_type === "turtle_soup"
-        ? room.turtle_soup_mode === "player_host"
-          ? '<i data-lucide="message-circle-question"></i><span>开始让 Bot 猜</span>'
-          : '<i data-lucide="sparkles"></i><span>开始出题</span>'
-        : room.game_type === "pig_dice"
-        ? '<i data-lucide="dice-5"></i><span>开始掷骰</span>'
-        : room.game_type === "draw_guess"
-        ? '<i data-lucide="paintbrush"></i><span>开始作画</span>'
-        : room.game_type === "blackjack"
-        ? '<i data-lucide="spade"></i><span>开始发牌</span>'
-        : '<i data-lucide="play"></i><span>开始新一局</span>';
+      if (room.game_type === "turtle_soup") {
+        if (room.turtle_soup_mode === "player_host") {
+          setButtonIconLabel(action, "message-circle-question", `开始让${partner}猜`);
+        } else {
+          setButtonIconLabel(action, "sparkles", "开始出题");
+        }
+      } else if (room.game_type === "pig_dice") {
+        setButtonIconLabel(action, "dice-5", "开始掷骰");
+      } else if (room.game_type === "draw_guess") {
+        setButtonIconLabel(action, "paintbrush", "开始作画");
+      } else if (room.game_type === "blackjack") {
+        setButtonIconLabel(action, "spade", "开始发牌");
+      } else {
+        setButtonIconLabel(action, "play", "开始新一局");
+      }
       note.textContent = room.player_confirmed ? "身份已确认。" : "身份尚未通过 QQ 确认，暂不允许进入玩家席。";
     } else if (room.status === "finished") {
-      action.innerHTML = room.game_type === "turtle_soup"
-        ? `<i data-lucide="rotate-ccw"></i><span>${room.turtle_soup_mode === "player_host" ? "申请再出一题" : "申请再来一道"}</span>`
-        : '<i data-lucide="rotate-ccw"></i><span>申请再来一局</span>';
-      note.textContent = "Bot 会结合当前人格决定是否接受。";
+      setButtonIconLabel(
+        action,
+        "rotate-ccw",
+        room.game_type === "turtle_soup"
+          ? (room.turtle_soup_mode === "player_host" ? "申请再出一题" : "申请再来一道")
+          : "申请再来一局",
+      );
+      note.textContent = `${partner}会结合当前状态决定是否接受。`;
     } else if (room.status === "rematch_pending") {
-      action.innerHTML = '<i data-lucide="loader-circle"></i><span>等待 Bot 回应</span>';
+      setButtonIconLabel(action, "loader-circle", `等待${partner}回应`);
       action.disabled = true;
       note.textContent = "";
     } else {
@@ -564,7 +775,7 @@
         visitor_token: visitorToken,
       });
       setRoom(data.room);
-      window.localStorage.setItem(rememberIdentityKey, "0");
+      safeStorageSet(rememberIdentityKey, "0");
       showToast("此浏览器已不再记住身份");
     } catch (error) {
       showToast(error?.message || "无法取消浏览器信任");
@@ -597,7 +808,7 @@
         const meta = document.createElement("span");
         meta.className = "message-meta";
         if (role === "bot") {
-          meta.textContent = "Bot";
+          meta.textContent = partnerName();
         } else {
           const sender = String(message.sender_name || "匿名观众");
           meta.textContent = message.sender_number
@@ -619,15 +830,16 @@
 
   function renderTurtleSoup() {
     if (room?.game_type !== "turtle_soup") return;
+    const partner = partnerName();
     const game = room.game;
     const puzzle = game?.puzzle;
     const playerHosted = game?.mode === "player_host" || room.turtle_soup_mode === "player_host";
     document.getElementById("soupTitle").textContent = playerHosted
-      ? "玩家出题 · Bot 猜"
+      ? `玩家出题 · ${partner}猜`
       : puzzle?.title || "正在准备题目";
     document.getElementById("soupSurface").textContent = playerHosted
-      ? "玩家轮流提供公开线索或回答 Bot 的问题；Bot 不会提前看到隐藏汤底。"
-      : puzzle?.surface || (game?.failure_reason ? "Bot 正在重新整理题目。" : "Bot 正在构思一道新的海龟汤。");
+      ? `玩家轮流提供公开线索或回答${partner}的问题；${partner}不会提前看到隐藏汤底。`
+      : puzzle?.surface || (game?.failure_reason ? `${partner}正在重新整理题目。` : `${partner}正在构思一道新的海龟汤。`);
     document.getElementById("soupContentLevel").textContent = {
       all_ages: "全年龄", normal: "普通", unrestricted: "不限制",
     }[puzzle?.content_level || game?.content_level] || "普通";
@@ -641,9 +853,9 @@
       : `${game?.discovered_fact_count ?? 0} / ${game?.key_fact_count ?? 0}`;
     const progressLabels = document.querySelectorAll(".soup-progress dt");
     if (progressLabels.length === 4) {
-      progressLabels[0].textContent = playerHosted ? "Bot 提问" : "提问";
+      progressLabels[0].textContent = playerHosted ? `${partner}提问` : "提问";
       progressLabels[1].textContent = playerHosted ? "参与玩家" : "提示";
-      progressLabels[2].textContent = playerHosted ? "Bot 猜测" : "答案尝试";
+      progressLabels[2].textContent = playerHosted ? `${partner}猜测` : "答案尝试";
       progressLabels[3].textContent = playerHosted ? "公开回合" : "关键事实";
     }
 
@@ -685,10 +897,10 @@
         const response = document.createElement("p");
         response.className = "response";
         response.textContent = entry.kind === "reverse" && entry.pending
-          ? entry.response || "Bot 推理中"
+          ? entry.response || `${partner}推理中`
           : entry.kind === "reverse"
-          ? `Bot ${entry.bot_action === "guess" ? "猜测" : "提问"}：${entry.response || ""}`
-          : entry.response || "Bot 判断中";
+          ? `${partner}${entry.bot_action === "guess" ? "猜测" : "提问"}：${entry.response || ""}`
+          : entry.response || `${partner}判断中`;
         item.append(prompt, response);
         history.appendChild(item);
       });
@@ -704,13 +916,14 @@
 
   function renderPigDice() {
     if (room?.game_type !== "pig_dice") return;
+    const partner = partnerName();
     const game = room.game;
     if (!game) renderedDiceSequence = 0;
     document.getElementById("diceTarget").textContent = game?.target_score ?? 50;
     document.getElementById("diceHumanScore").textContent = game?.human_score ?? 0;
     document.getElementById("diceBotScore").textContent = game?.bot_score ?? 0;
     document.getElementById("diceTurnTotal").textContent = game?.turn_total ?? 0;
-    document.getElementById("diceRisk").textContent = `Bot 风格：${{
+    document.getElementById("diceRisk").textContent = `${partner}风格：${{
       cautious: "稳健", balanced: "均衡", bold: "大胆",
     }[game?.risk_style] || "均衡"}`;
 
@@ -729,9 +942,9 @@
 
     const status = document.getElementById("diceStatus");
     if (!game) status.textContent = "等待开局";
-    else if (game.finished) status.textContent = game.winner === "human" ? "玩家获胜" : "Bot 获胜";
+    else if (game.finished) status.textContent = game.winner === "human" ? "玩家获胜" : `${partner}获胜`;
     else if (room.status === "paused") status.textContent = "对局已暂停";
-    else status.textContent = game.turn === "human" ? "轮到玩家" : "Bot 正在掷骰";
+    else status.textContent = game.turn === "human" ? "轮到玩家" : `${partner}正在掷骰`;
 
     const history = document.getElementById("diceHistory");
     history.replaceChildren();
@@ -745,7 +958,7 @@
       entries.forEach((entry) => {
         const item = document.createElement("div");
         item.className = `dice-event ${entry.actor || "human"} ${entry.action || "roll"}`;
-        const actor = entry.actor === "human" ? "玩家" : "Bot";
+        const actor = entry.actor === "human" ? "玩家" : partner;
         let text = `${actor} 掷出 ${entry.value}`;
         if (entry.action === "bust") text = `${actor} 掷出 1，损失 ${entry.lost || 0} 分`;
         if (entry.action === "hold") text = `${actor} 收手，存下 ${entry.banked || 0} 分`;
@@ -978,20 +1191,21 @@
       ? (game.solved ? "已猜中" : game.timed_out ? "已超时" : "本轮结束")
       : `${remaining} 秒`;
     document.getElementById("drawGuessCount").textContent = `猜测 ${game.guess_count || 0} / ${game.max_guesses || 5}`;
+    const partner = partnerName();
     const prompt = document.getElementById("drawPrompt");
     if (game.finished && game.answer) {
       prompt.textContent = `答案是“${game.answer}”。${game.solved ? "这轮合作成功。" : "下一轮可以换个画法。"}`;
     } else if (game.answer && room.is_player) {
-      prompt.textContent = `题目：${game.answer}。请把它画出来，观众和 Bot 不会看到答案。`;
+      prompt.textContent = `题目：${game.answer}。请把它画出来，观众和${partner}不会看到答案。`;
     } else if (game.processing) {
-      prompt.textContent = "Bot 正在看图，只会消耗一次猜测。";
+      prompt.textContent = `${partner}正在看图，只会消耗一次猜测。`;
     } else if (!room.game) {
       prompt.textContent = room.is_player ? "开始后，你会在这里看到题目。" : "等待玩家开始新一轮。";
     } else {
-      prompt.textContent = room.is_player ? "画出题目后，点击“让 Bot 猜”；可以继续补画。" : "玩家正在作画，你可以在对话区和 Bot 聊天。";
+      prompt.textContent = room.is_player ? `画出题目后，点击“让${partner}猜”；可以继续补画。` : `玩家正在作画，你可以在对话区和${partner}聊天。`;
     }
     drawContext.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
-    drawContext.fillStyle = "#fffdf8";
+    drawContext.fillStyle = "#ffffff";
     drawContext.fillRect(0, 0, drawCanvas.width, drawCanvas.height);
     drawStrokes.forEach(drawStroke);
     const readonly = busy || !room.is_player || room.status !== "active" || game.processing || game.finished;
@@ -1010,7 +1224,7 @@
     if (!guesses.length) {
       const empty = document.createElement("p");
       empty.className = "draw-empty";
-      empty.textContent = "Bot 的每次猜测会显示在这里";
+      empty.textContent = `${partner}的每次猜测会显示在这里`;
       history.appendChild(empty);
     } else {
       guesses.forEach((item) => {
@@ -1130,10 +1344,11 @@
       const format = drawCanvas.toDataURL("image/webp", 0.78);
       const data = await request("POST", "draw/guess", { visitor_token: visitorToken, image_data_url: format });
       setRoom(data.room);
-      showToast(data.correct ? "Bot 猜中了" : `Bot 猜：${data.guess}`);
+      const partner = partnerName();
+      showToast(data.correct ? `${partner}猜中了` : `${partner}猜：${data.guess}`);
     } catch (error) {
       try { await loadState(); } catch (_syncError) { /* polling will retry */ }
-      showToast(error?.message || "Bot 暂时无法看图");
+      showToast(error?.message || `${partnerName()}暂时无法看图`);
     } finally {
       busy = false;
       render();
@@ -1190,6 +1405,7 @@
   }
 
   function renderTurn() {
+    const partner = partnerName();
     const stone = document.getElementById("turnStone");
     const label = document.getElementById("turnLabel");
     const turnSignature = `${room?.game_type || ""}|${room?.game?.turn ?? ""}|${room?.status || ""}`;
@@ -1204,11 +1420,11 @@
       stone.textContent = "?";
       const game = room.game;
       label.textContent = game?.preparing
-        ? "Bot 出题中"
+        ? `${partner}出题中`
         : game?.processing
-          ? "Bot 判断中"
+          ? `${partner}判断中`
           : room.status === "finished"
-            ? (game?.mode === "player_host" ? (game?.bot_solved ? "Bot 已猜中" : "出题结束") : (game?.solved ? "已经解开" : "汤底揭晓"))
+            ? (game?.mode === "player_host" ? (game?.bot_solved ? `${partner}已猜中` : "出题结束") : (game?.solved ? "已经解开" : "汤底揭晓"))
             : room.status === "paused"
               ? "已经暂停"
               : game?.phase === "ready"
@@ -1220,7 +1436,7 @@
       stone.classList.add("o");
       stone.textContent = room.game?.solved ? "✓" : "✎";
       label.textContent = room.game?.processing
-        ? "Bot 看图中"
+        ? `${partner}看图中`
         : room.status === "finished"
         ? (room.game?.solved ? "合作猜中" : "本轮结束")
         : room.is_player ? "轮到你作画" : "观看玩家作画";
@@ -1230,10 +1446,10 @@
       stone.classList.add("o");
       stone.textContent = room.game?.last_roll || "?";
       label.textContent = room.game?.finished
-        ? (room.game.winner === "human" ? "玩家获胜" : "Bot 获胜")
+        ? (room.game.winner === "human" ? "玩家获胜" : `${partner}获胜`)
         : room.status === "paused"
           ? "已经暂停"
-          : room.game?.turn === "human" ? "玩家回合" : "Bot 回合";
+          : room.game?.turn === "human" ? "玩家回合" : `${partner}回合`;
       return;
     }
     if (!room.game) {
@@ -1247,11 +1463,11 @@
       : (tictactoe ? room.game.human_mark : room.game.human_color);
     const humanTurn = room.game.turn === humanSide;
     if (pendingMove) {
-      label.textContent = "Bot 思考中";
+      label.textContent = `${partner}思考中`;
     } else {
       label.textContent = room.game.winner
-        ? (room.game.winner === humanSide ? "玩家获胜" : "Bot 获胜")
-        : (room.game.draw ? "平局" : (humanTurn ? "玩家走棋" : "Bot 思考中"));
+        ? (room.game.winner === humanSide ? "玩家获胜" : `${partner}获胜`)
+        : (room.game.draw ? "平局" : (humanTurn ? "玩家走棋" : `${partner}思考中`));
     }
     if (xiangqi) {
       stone.classList.add(room.game.turn === "red" ? "red" : "black");
@@ -1903,7 +2119,7 @@
   });
   document.getElementById("seatAction").addEventListener("click", seatAction);
   document.getElementById("rememberIdentity").addEventListener("change", (event) => {
-    window.localStorage.setItem(rememberIdentityKey, event.target.checked ? "1" : "0");
+    safeStorageSet(rememberIdentityKey, event.target.checked ? "1" : "0");
   });
   document.getElementById("forgetIdentity").addEventListener("click", forgetTrustedIdentity);
   document.getElementById("chatComposer").addEventListener("submit", submitChat);
@@ -1962,6 +2178,7 @@
   window.addEventListener("pagehide", (event) => {
     if (!event.persisted) notifyLeave();
   });
+  initThemeAndEmbed();
   setRoomView("game");
   icons();
   join()

@@ -32,9 +32,15 @@
 
   window.CompanionGomokuRoom = {
     create({node, $, getGame, isBusy, getSelectedPiece, clearSelectedPiece,
-      setSelectedPiece, sendAction, render, setNotice, refreshControls}) {
+      setSelectedPiece, sendAction, render, setNotice, refreshControls, getPartnerName}) {
+      const partner = () => (typeof getPartnerName === "function" ? getPartnerName() : "") || "伙伴";
       let freePlacement = false;
-      const touchLayout = window.matchMedia?.("(pointer: coarse), (max-width: 560px)").matches ?? false;
+      let touchLayout = false;
+      try {
+        touchLayout = Boolean(window.matchMedia?.("(pointer: coarse), (max-width: 560px)")?.matches);
+      } catch (_) {
+        touchLayout = false;
+      }
       let confirmPlacement = touchLayout;
       let showNumbers = false;
       let pending = null;
@@ -196,11 +202,11 @@
 
       function phase() {
         const game = getGame();
-        if (game.status === "finished") return {player: "你赢了", bot: "陪伴者赢了", draw: "本局平局"}[game.outcome] || "本局结束";
+        if (game.status === "finished") return {player: "你赢了", bot: `${partner()}赢了`, draw: "本局平局"}[game.outcome] || "本局结束";
         if (game.status !== "active") return "对局已关闭";
         if (isBusy()) return "正在同步落子…";
         if (freePlacement) return "自由摆子";
-        return humanTurn(game.state) ? `轮到你 · ${colorName(game.state.human_color)}` : `轮到陪伴者 · ${colorName(game.state.bot_color)}`;
+        return humanTurn(game.state) ? `轮到你 · ${colorName(game.state.human_color)}` : `轮到${partner()} · ${colorName(game.state.bot_color)}`;
       }
 
       function synchronize(state) {
@@ -343,7 +349,7 @@
           const element = node("button", "floating-piece gomoku-piece");
           const lastMove = piece.row === last?.[0] && piece.column === last?.[1];
           const winning = chain.some(([r, c]) => piece.row === r && piece.column === c);
-          const owner = piece.color === state.human_color ? "你" : "陪伴者";
+          const owner = piece.color === state.human_color ? "你" : partner();
           element.type = "button";
           element.dataset.pieceId = piece.piece_id;
           element.dataset.focusKey = piece.piece_id;
@@ -394,8 +400,8 @@
           const piece = node("button", "control-button gomoku-tray-piece");
           piece.type = "button";
           piece.append(node("span", `stone ${color === 1 ? "stone-black" : "stone-white"}`),
-            node("span", "", `${colorName(color)} · ${color === state.human_color ? "你" : "陪伴者"}`));
-          piece.setAttribute("aria-label", `${colorName(color)} · ${color === state.human_color ? "你" : "陪伴者"}，点击取子或拖到棋盘`);
+            node("span", "", `${colorName(color)} · ${color === state.human_color ? "你" : partner()}`));
+          piece.setAttribute("aria-label", `${colorName(color)} · ${color === state.human_color ? "你" : partner()}，点击取子或拖到棋盘`);
           piece.disabled = !active();
           piece.dataset.focusKey = `tray-${color}`;
           piece.setAttribute("aria-pressed", String(getSelectedPiece()?.kind === "tray" && getSelectedPiece().color === color));
@@ -413,7 +419,7 @@
           cancel.disabled = !getSelectedPiece() || isBusy();
           controls.appendChild(cancel);
         } else if (!humanTurn(state)) {
-          const reply = button("让陪伴者接着下", () => sendAction({action: "reply"}), "primary");
+          const reply = button(`让${partner()}接着下`, () => sendAction({action: "reply"}), "primary");
           reply.disabled = isBusy();
           controls.appendChild(reply);
         } else if (confirmPlacement) {

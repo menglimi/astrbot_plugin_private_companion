@@ -335,9 +335,10 @@ class MobileTogetherBridge:
         finally:
             MOBILE_ROOM_CALL.reset(marker)
         if response.state != "succeeded":
+            code = self._native_error(registry, response.operation_id) or str(getattr(response, "error_code", "") or "")[:100]
             return {"matched": True, "state": response.state, "effect": response.effect,
                     "operation_id": response.operation_id, "receipt_ref": response.receipt_ref,
-                    "code": self._native_error(registry, response.operation_id)}
+                    "code": code}
         if response.source is None or response.source.state is not GovernanceState.ACTIVE:
             raise TaskError("mobile_together_result_unavailable", "the operation completed but its result is no longer authorized")
         metadata = json.loads(response.source.payload).get("native", {})

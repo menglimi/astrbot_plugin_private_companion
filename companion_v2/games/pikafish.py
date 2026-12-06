@@ -222,7 +222,7 @@ class PikafishService:
             digest = str(asset.get("digest") or "")
             if not url or not digest.startswith("sha256:"):
                 raise RuntimeError("Pikafish 发行资产缺少下载地址或 SHA-256 摘要")
-            member = self._archive_binary_member()
+            self._archive_binary_member()
             self.install_root.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(
                 prefix="pikafish-install-", dir=self.install_root.parent
@@ -235,17 +235,16 @@ class PikafishService:
                 if actual != expected:
                     raise RuntimeError("Pikafish 下载文件校验失败，已拒绝安装")
                 extracted = temporary_root / "archive"
-                await asyncio.to_thread(
-                    self._extract_archive,
+                binary_member, nnue_member = await asyncio.to_thread(
+                    self._extract_release_archive,
                     archive_path,
                     extracted,
-                    [member, "pikafish.nnue", "Copying.txt", "NNUE-License.md", "AUTHORS"],
                 )
                 staging = temporary_root / "managed"
                 staging.mkdir()
                 binary_name = "pikafish.exe" if os.name == "nt" else "pikafish"
-                shutil.copy2(extracted / member, staging / binary_name)
-                shutil.copy2(extracted / "pikafish.nnue", staging / "pikafish.nnue")
+                shutil.copy2(extracted / binary_member, staging / binary_name)
+                shutil.copy2(extracted / nnue_member, staging / "pikafish.nnue")
                 for name in ("Copying.txt", "NNUE-License.md", "AUTHORS"):
                     source = extracted / name
                     if source.is_file():
@@ -446,23 +445,92 @@ class PikafishService:
         if size < 1024 * 1024:
             raise RuntimeError("Pikafish 下载文件异常过小")
 
-    def _archive_binary_member(self) -> str:
+    def _archive_binary_candidates(self) -> tuple[str, ...]:
         system = platform.system().lower()
         machine = platform.machine().lower()
         if system == "linux" and machine in {"x86_64", "amd64"}:
             flags = self._cpu_flags()
+            if "avx2" in flags:
+                return (
+                    "Pikafish-Linux-x86-64-universal",
+                    "Pikafish-Linux-x86-64-avx2",
+                    "Linux/pikafish-avx2",
+                    "Pikafish-Linux-x86-64-bmi2",
+                    "Linux/pikafish-bmi2",
+                    "Pikafish-Linux-x86-64-sse41-popcnt",
+                    "Linux/pikafish-sse41-popcnt",
+                )
             return (
-                "Linux/pikafish-avx2"
-                if "avx2" in flags
-                else "Linux/pikafish-sse41-popcnt"
+                "Pikafish-Linux-x86-64-universal",
+                "Pikafish-Linux-x86-64-sse41-popcnt",
+                "Linux/pikafish-sse41-popcnt",
             )
         if system == "windows" and machine in {"x86_64", "amd64"}:
-            return "Windows/pikafish-avx2.exe"
+            return (
+                "Pikafish-Windows-x86-64-universal.exe",
+                "Windows/Pikafish-Windows-x86-64-universal.exe",
+                "Windows/pikafish-avx2.exe",
+                "Pikafish-Windows-x86-64-avx2.exe",
+                "Windows/pikafish-bmi2.exe",
+                "Pikafish-Windows-x86-64-bmi2.exe",
+                "Windows/pikafish-sse41-popcnt.exe",
+                "Pikafish-Windows-x86-64-sse41-popcnt.exe",
+            )
         if system == "darwin" and machine in {"arm64", "aarch64"}:
-            return "MacOS/pikafish-apple-silicon"
+            return (
+                "Pikafish-MacOS-apple-silicon",
+                "MacOS/pikafish-apple-silicon",
+            )
         raise RuntimeError(
             f"当前平台暂无 Pikafish 自动安装包：{platform.system()} {platform.machine()}"
         )
+
+    def _archive_binary_member(self, archive_names: list[str] | set[str] | None = None) -> str:
+        candidates = self._archive_binary_candidates()
+        if archive_names is None:
+            return candidates[0]
+        normalized = {str(name).replace("\\", "/").casefold(): str(name) for name in archive_names}
+        for candidate in candidates:
+            hit = normalized.get(candidate.casefold())
+            if hit is not None:
+                return hit
+        # Resilient basename match across root or platform subdirectories for future releases.
+        system = platform.system().lower()
+        machine = platform.machine().lower()
+        for raw_name in archive_names:
+            norm = str(raw_name).replace("\\", "/")
+            low = norm.casefold()
+            if "pikafish" not in low or low.endswith(".nnue"):
+                continue
+            if system == "windows" and machine in {"x86_64", "amd64"} and low.endswith(".exe"):
+                if any(tag in low for tag in ("universal", "avx2", "bmi2", "sse41")):
+                    return str(raw_name)
+            elif system == "linux" and machine in {"x86_64", "amd64"} and not low.endswith((".exe", ".txt", ".md")):
+                if "linux" in low and any(tag in low for tag in ("universal", "avx2", "bmi2", "sse41")):
+                    return str(raw_name)
+            elif system == "darwin" and machine in {"arm64", "aarch64"} and not low.endswith((".exe", ".txt", ".md")):
+                if "apple-silicon" in low or ("macos" in low and "arm" in low):
+                    return str(raw_name)
+        return candidates[0]
+
+    def _extract_release_archive(self, archive_path: Path, target: Path) -> tuple[str, str]:
+        try:
+            import py7zr
+        except ImportError as exc:
+            raise RuntimeError("缺少 py7zr，无法解压 Pikafish 安装包") from exc
+        with py7zr.SevenZipFile(archive_path, mode="r") as archive:
+            names = list(archive.getnames())
+        binary_member = self._archive_binary_member(names)
+        nnue_member = next(
+            (name for name in names if str(name).replace("\\", "/").casefold().endswith("pikafish.nnue")),
+            "pikafish.nnue",
+        )
+        self._extract_archive(
+            archive_path,
+            target,
+            [binary_member, nnue_member, "Copying.txt", "NNUE-License.md", "AUTHORS"],
+        )
+        return binary_member, nnue_member
 
     def _platform_label(self) -> str:
         try:
