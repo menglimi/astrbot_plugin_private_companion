@@ -1316,3 +1316,43 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region[data-role-car
 .stage-region[data-role-card-dock-side="left"] .stage-role-card-handle svg { transform:rotate(180deg); }
 .stage-role-card-handle:focus-visible { outline:2px solid var(--t-focus);outline-offset:-3px; }
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region[data-role-card-dragging="true"] .stage-role-card-handle { opacity:0;cursor:grabbing; }
+
+/* ---- 精简私聊视图提示与群聊总开关提示 ---- */
+.view-mode-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid color-mix(in srgb, var(--t-accent) 34%, var(--t-line));
+  border-radius: var(--r-sm);
+  background: var(--t-accent-quiet);
+  color: var(--t-text);
+  font-size: var(--fs-tiny);
+  line-height: 1.5;
+}
+.view-mode-banner strong { color: var(--t-accent-ink); }
+.group-master-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid color-mix(in srgb, var(--t-accent) 28%, var(--t-line));
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--t-accent-quiet) 45%, var(--t-surface-raised));
+  color: var(--t-text);
+}
+.group-master-hint-copy { display: grid; gap: var(--sp-1); flex: 1 1 260px; min-width: 0; }
+.group-master-hint-copy strong { color: var(--t-text-strong); font-size: var(--fs-body); font-weight: 650; }
+.group-master-hint-copy p { margin: 0; color: var(--t-text-soft); font-size: var(--fs-tiny); line-height: 1.55; }
+.group-master-hint-actions { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; flex: none; }
+@media (max-width: 640px) {
+  .group-master-hint { padding: var(--sp-3); }
+  .group-master-hint-actions { width: 100%; }
+  .group-master-hint-actions button { flex: 1; }
+}

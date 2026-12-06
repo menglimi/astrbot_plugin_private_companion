@@ -794,9 +794,27 @@ class ModelWebAPI:
             if action in {"status", "configure"} and result.is_success:
                 if action == "status":
                     payload = dict(result.unwrap())
-                    payload["host_route"] = self._host_route(_session)
-                    payload["global_defaults"] = read_global_model_defaults(self.controller)
+                    host_route = self._host_route(_session)
+                    global_defaults = read_global_model_defaults(self.controller)
+                    payload["host_route"] = host_route
+                    payload["global_defaults"] = global_defaults
                     payload["tab_badges"] = await asyncio.to_thread(self._tab_badges, _session, operator)
+                    if isinstance(payload.get("routing_truth"), dict):
+                        payload["routing_truth"] = {
+                            **payload["routing_truth"],
+                            "main_conversation": {
+                                "provider_id": str(host_route.get("provider") or ""),
+                                "model": str(host_route.get("model") or ""),
+                                "config_name": str((host_route.get("config") or {}).get("name") or ""),
+                                "source": "host_conversation",
+                            },
+                            "background_default": {
+                                "provider_id": str(global_defaults.get("provider_id") or ""),
+                                "effective_provider_id": str(global_defaults.get("effective_provider_id") or ""),
+                                "fallback_provider_ids": list(global_defaults.get("effective_fallback_provider_ids") or []),
+                                "source_layer": "installation" if global_defaults.get("provider_id") else "host_conversation",
+                            },
+                        }
                     result = Outcome.success(payload)
                 result = Outcome.success(project_core_reply_configuration(result.unwrap()))
             if action == "maintenance" and result.is_success:
@@ -834,6 +852,16 @@ class ModelWebAPI:
                 # role-level accounting that already succeeded.
                 if host_checks is not None:
                     payload["host_checks"] = host_checks
+                try:
+                    from .capability_health import build_capability_health_matrix
+                    payload["capability_health"] = await asyncio.to_thread(
+                        build_capability_health_matrix,
+                        self.controller,
+                        session=_session,
+                        operator=operator,
+                    )
+                except Exception:
+                    logger.debug("[CompanionV2] 维护页能力健康矩阵读取跳过", exc_info=True)
                 # External reads can take time; revalidate before returning the
                 # diagnostics rather than trusting the earlier authorization.
                 await asyncio.to_thread(manager.authorize, operator)

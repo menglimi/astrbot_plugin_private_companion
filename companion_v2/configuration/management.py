@@ -268,7 +268,7 @@ class GroupEditor:
                     reset_to_inherit=tuple(self.group + "." + name for name in resets),
                     observed_at=self.app.now()))
             except ConfigurationError as error:
-                raise TaskError(error.code, str(error)) from error
+                raise TaskError(error.code, str(error), details=error.details or None) from error
             result = {"replayed": receipt.replayed, "operation_id": op_id}
             self._after_configure(operator, data, result)
         # Mint the next token after the write transaction has committed, so the
@@ -346,7 +346,7 @@ class GroupEditor:
                     observed_at=now,
                 ))
             except ConfigurationError as error:
-                raise TaskError(error.code, str(error)) from error
+                raise TaskError(error.code, str(error), details=error.details or None) from error
         self.app.notify()
         return {
             "operation_id": op_id,

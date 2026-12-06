@@ -90,7 +90,7 @@ function makeRoot() {
   root.querySelector = selector => {
     if (selector === '.ap-preview') return root.__preview || null;
     if (selector === '.ap-preview-note') return root.__note || null;
-    return null;
+    return (root.__nodes && root.__nodes[selector]) || null;
   };
   root.querySelectorAll = selector => (store.queryAll && store.queryAll[selector]) || [];
   root.fire = (type, target) => { if (handlers[type]) handlers[type]({type, target, preventDefault() {}}); };
@@ -98,8 +98,11 @@ function makeRoot() {
   return root;
 }
 
-function harness({ready = true, largeText = false} = {}) {
+function harness({ready = true, largeText = false, simplePrivate = false} = {}) {
   const calls = [];
+  const toasts = [];
+  const winListeners = new Map();
+  let viewMode = simplePrivate ? 'simple_private' : 'full';
   const appearance = {theme: 'courtyard', density: 'standard', radius: 'standard', typeScale: 'm', motion: 'full'};
   const saved = {};
   const displayPreferences = {
@@ -115,7 +118,20 @@ function harness({ready = true, largeText = false} = {}) {
       THEMES,
       label: id => (THEMES.find(t => t.id === id) || {}).label || id,
     },
+    CompanionShell: {
+      SIMPLE_PRIVATE_HIDDEN_SECTIONS: ['learning', 'phone', 'mobile', 'perception', 'understanding', 'decision', 'action', 'output'],
+    },
     CompanionDisplayPreferences: displayPreferences,
+    CompanionToast: msg => { toasts.push(msg); },
+    addEventListener: (type, fn) => {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener: (type, fn) => { winListeners.get(type)?.delete(fn); },
+    dispatchEvent: evt => {
+      for (const fn of winListeners.get(evt?.type) || []) fn(evt);
+      return true;
+    },
     matchMedia: () => ({matches: false}),
     localStorage: {getItem: k => saved[k] ?? null, setItem: (k, v) => { saved[k] = v; }},
     setTimeout, clearTimeout,
@@ -136,11 +152,18 @@ function harness({ready = true, largeText = false} = {}) {
     },
     followLight: () => false,
     setFollowLight: on => { calls.push({op: 'followLight', value: on}); return !!on; },
+    viewMode: () => viewMode,
+    setViewMode: mode => {
+      viewMode = mode === 'simple_private' ? 'simple_private' : 'full';
+      calls.push({op: 'viewMode', value: viewMode});
+      window.dispatchEvent({type: 'companion:view-mode-changed', detail: {mode: viewMode}});
+      return Promise.resolve(true);
+    },
   };
   const context = vm.createContext({window, localStorage: window.localStorage,
     matchMedia: window.matchMedia, setTimeout, clearTimeout, console, CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } }});
   vm.runInContext(source, context);
-  return {page: context.window.CompanionAppearancePage, calls, appearance, displayPreferences, root: makeRoot()};
+  return {page: context.window.CompanionAppearancePage, window, calls, toasts, appearance, displayPreferences, root: makeRoot()};
 }
 
 test('the page renders the live preview plus every theme and dimension', () => {
@@ -266,4 +289,64 @@ test('unmount detaches listeners and stops the late read', () => {
     assert.equal(root.store.renders, renders, '卸载后不应再渲染');
     resolve();
   }, 460));
+});
+
+test('the dedicated view-mode section updates in place without re-rendering and emits gentle toast feedback', () => {
+  const {page, window, calls, toasts, root} = harness({simplePrivate: false});
+  page.mount(root);
+
+  // Dedicated 视图与界面简洁度 section card, status pill, and truthful per-browser note.
+  assert.match(root.innerHTML, /视图与界面简洁度/);
+  assert.match(root.innerHTML, /按当前浏览器保存/);
+  assert.match(root.innerHTML, /data-ap-view-mode-card/);
+  assert.match(root.innerHTML, /data-ap-view-mode-status/);
+  assert.match(root.innerHTML, /当前：完整视图/);
+  assert.match(root.innerHTML, /data-ap-simple-private/);
+
+  // Readability section must stay symmetrical with 2 items (no simple-private squeezed into it).
+  const assistStart = root.innerHTML.indexOf('aria-label="可读性"');
+  const assistEnd = root.innerHTML.indexOf('</section>', assistStart);
+  const assistHtml = root.innerHTML.slice(assistStart, assistEnd);
+  assert.ok(!assistHtml.includes('data-ap-simple-private'), '精简私聊开关不应再挤在可读性网格里');
+  assert.match(assistHtml, /data-ap-large/);
+  assert.match(assistHtml, /尊重系统减少动态效果/);
+
+  // Wire in-place DOM nodes for zero-rerender sync assertions.
+  const switcher = node('span', {'data-ap-simple-private': '', 'aria-checked': 'false'});
+  const card = node('section', {'data-ap-view-mode-card': ''});
+  const pill = node('span', {'data-ap-view-mode-status': ''});
+  const statusText = node('span', {'data-ap-view-mode-status-text': ''});
+  const meta = node('p', {'data-ap-view-mode-meta': ''});
+  root.__nodes = {
+    '[data-ap-simple-private]': switcher,
+    '[data-ap-view-mode-card]': card,
+    '[data-ap-view-mode-status]': pill,
+    '[data-ap-view-mode-status-text]': statusText,
+    '[data-ap-view-mode-meta]': meta,
+  };
+
+  const renders = root.store.renders;
+  root.fire('click', switcher);
+
+  assert.equal(root.store.renders, renders, '切换精简私聊视图必须原地轻刷新，不得整页重绘');
+  assert.deepEqual(calls.find(c => c.op === 'viewMode'), {op: 'viewMode', value: 'simple_private'});
+  assert.equal(switcher.getAttribute('aria-checked'), 'true');
+  assert.equal(card.classList.contains('is-active'), true);
+  assert.equal(pill.classList.contains('on'), true);
+  assert.equal(statusText.textContent, '精简私聊已开启');
+  assert.match(meta.textContent, /已折叠 8 个群聊与高阶分区/);
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0], /已开启精简私聊视图/);
+
+  // External toggle back to full view syncs card in place with 0 re-renders and 0 duplicate toast.
+  window.CompanionProduct.setViewMode('full');
+  assert.equal(root.store.renders, renders, '外部事件同步视图模式也不应整页重绘');
+  assert.equal(switcher.getAttribute('aria-checked'), 'false');
+  assert.equal(card.classList.contains('is-active'), false);
+  assert.equal(pill.classList.contains('on'), false);
+  assert.equal(statusText.textContent, '当前：完整视图');
+  assert.match(meta.textContent, /当前展示全部配置分区/);
+  assert.equal(toasts.length, 1);
+
+  page.unmount();
 });

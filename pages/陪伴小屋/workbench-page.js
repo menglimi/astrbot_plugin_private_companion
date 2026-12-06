@@ -235,7 +235,7 @@ window.CompanionWorkbench = (() => {
 
   const e = value => String(value ?? "").replace(/[&<>"']/g, c =>
     ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-  const error = (code, confirmed = false) => Object.assign(new Error(code), {code, confirmed});
+  const error = (code, confirmed = false, details = null) => Object.assign(new Error(code), {code, confirmed, ...(details ? {details} : {})});
   function relative(path) {
     if (typeof path !== "string" || !path.startsWith(PREFIX)) throw error("invalid_response");
     const route = path.slice(PREFIX.length);
@@ -1031,7 +1031,7 @@ window.CompanionWorkbench = (() => {
       const field = item.chipOptions?.hideInput
         ? `<input type="hidden" data-wb-field="${e(item.name)}" value="${e(value)}">`
         : `<input type="text" data-wb-field="${e(item.name)}" value="${e(value)}"`
-          + ` aria-label="${e(item.label || item.name)}" placeholder="${e(item.chipOptions?.placeholder || "自定义…")}"${dis}>`;
+          + ` aria-label="${e(item.label || item.name)}" placeholder="${e(item.chipOptions?.placeholder || item.placeholder || "自定义…")}"${dis}>`;
       return `<div class="wb-chipset" data-wb-chipset="${e(item.name)}">`
         + (chips ? `<div class="wb-chip-opts">${chips}</div>` : "") + field + `</div>`;
     }
@@ -1083,18 +1083,20 @@ window.CompanionWorkbench = (() => {
         return `<input type="time" data-wb-field="${e(item.name)}" value="${e(value)}"${dis}>`;
       }
       if (item.input === "line") {
+        const placeholderAttr = item.placeholder ? ` placeholder="${e(item.placeholder)}"` : "";
         if (container?.presentation === "journal" && !item.suggestions && item.name !== "avatar_data_url" && item.name !== "name") {
-          return `<textarea class="wb-line-grow" data-wb-field="${e(item.name)}" data-wb-autogrow="line" rows="1"${dis}>${e(value)}</textarea>`;
+          return `<textarea class="wb-line-grow" data-wb-field="${e(item.name)}" data-wb-autogrow="line" rows="1"${placeholderAttr}${dis}>${e(value)}</textarea>`;
         }
         const list = item.suggestions ? ` list="wb-list-${e(item.name)}"` : "";
         const options = item.suggestions
           ? `<datalist id="wb-list-${e(item.name)}">${item.suggestions.map(option =>
               `<option value="${e(option)}"></option>`).join("")}</datalist>` : "";
-        return `<input type="text" data-wb-field="${e(item.name)}" value="${e(value)}"${list}${dis}>${options}`;
+        return `<input type="text" data-wb-field="${e(item.name)}" value="${e(value)}"${placeholderAttr}${list}${dis}>${options}`;
       }
       const rows = item.rows || 3;
       const autogrow = container?.presentation === "journal" ? ` data-wb-autogrow="area"` : "";
-      const textarea = `<textarea data-wb-field="${e(item.name)}"${autogrow} rows="${rows}"${dis}>${e(value)}</textarea>`;
+      const placeholderAttr = item.placeholder ? ` placeholder="${e(item.placeholder)}"` : "";
+      const textarea = `<textarea data-wb-field="${e(item.name)}"${autogrow} rows="${rows}"${placeholderAttr}${dis}>${e(value)}</textarea>`;
       if (item.maximumChars == null) return textarea;
       const count = Array.from(String(value ?? "")).length;
       return `<div class="wb-textarea-wrap">${textarea}<span class="wb-text-length${count > item.maximumChars ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(item.maximumChars)} 字</span></div>`;
@@ -1484,7 +1486,7 @@ window.CompanionWorkbench = (() => {
   /* === 实例 === */
   function create(spec) {
     const {
-      group, title, note = "", labels = {}, helps = {}, choices = {}, sections = null,
+      group, title, note = "", labels = {}, helps = {}, placeholders = {}, choices = {}, sections = null,
       catalogs = {}, fieldNotes = {}, rows = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
       visibility = {}, listFields = {}, chipOptions = {}, navigationLimit = 8,
       presentation = "", embedded = false, sectionTabPrefix = "", initialSection = null,
@@ -1535,7 +1537,7 @@ window.CompanionWorkbench = (() => {
       notice: "", bad: false, ok: false, savedState: "", ticket: 0,
       drawRails: true, container: null, timer: null, restrictionCode: "",
       instanceId: `wb-${++instanceSequence}`, activeGroupId: initialSection, resetFields: [],
-      visibleGroupIds: null, navigationLimit,
+      visibleGroupIds: null, navigationLimit, serverFieldErrors: {},
     };
     /* 被显式「恢复继承」的字段：保存时要作为 reset_to_inherit 发出去，
        而不是留一份与继承值相同的显式副本。 */
@@ -1650,6 +1652,7 @@ window.CompanionWorkbench = (() => {
         fields[name] = contract(name, definitions[name], choices[name] || null);
         fields[name].label = labels[name] || name;
         fields[name].help = helps[name] || "";
+        if (placeholders[name]) fields[name].placeholder = placeholders[name];
         fields[name].writeLayer = definitions[name].write_layer || "";
         /* 目录型控件（选项来自读取结果，如 TTS 扩展）与多行文本框行数。 */
         if (typeof catalogs[name] === "function") fields[name].catalog = catalogs[name];
@@ -1731,7 +1734,11 @@ window.CompanionWorkbench = (() => {
           new Promise((_, reject) => {timer = setTimeout(() => reject(error("bridge_timeout")), 15000);}),
         ]);
         const wrapped = isEnvelope(response) ? response : isEnvelope(response?.data) ? response.data : null;
-        if (wrapped?.status === "error") throw error(codeOf(wrapped) || "invalid_response", true);
+        if (wrapped?.status === "error") {
+          const details = wrapped.data && typeof wrapped.data === "object" && !Array.isArray(wrapped.data)
+            ? wrapped.data : null;
+          throw error(codeOf(wrapped) || "invalid_response", true, details);
+        }
         let value = wrapped ? wrapped.data : response;
         /* Some Dashboard bridge versions leave one anonymous {data: ...} wrapper. */
         if (!wrapped && response && typeof response === "object" && !Array.isArray(response)
@@ -1753,7 +1760,7 @@ window.CompanionWorkbench = (() => {
            code 与 confirmed 都没有。认识的域内码说明服务端确实回过话，补上
            confirmed，保存循环才会按「明确回绝」结束，而不是无限核对。 */
         const routed = !problem?.code && isCode(problem?.message) ? problem.message : "";
-        if (routed && errors[routed] && !isUncertainCode(routed)) throw error(routed, true);
+        if (routed && errors[routed] && !isUncertainCode(routed)) throw error(routed, true, problem?.details || null);
         throw problem;
       } finally { clearTimeout(timer); }
     }
@@ -1827,6 +1834,9 @@ window.CompanionWorkbench = (() => {
     }
 
     function clearInvalid(name) {
+      if (state.serverFieldErrors && Object.hasOwn(state.serverFieldErrors, name)) {
+        delete state.serverFieldErrors[name];
+      }
       const row = fieldRow(name);
       if (!row || !row.classList.contains("is-invalid")) return;
       row.classList.remove("is-invalid");
@@ -1867,6 +1877,11 @@ window.CompanionWorkbench = (() => {
       growAutoFields(root);
       /* 半选只能靠 DOM 属性设置，刚插入的元素要补一次。 */
       syncSourceIndeterminate(root);
+      if (state.serverFieldErrors) {
+        for (const [fieldName, message] of Object.entries(state.serverFieldErrors)) {
+          if (message) markInvalid(fieldName, message, {jump: false});
+        }
+      }
       emitState();
     }
 
@@ -3205,10 +3220,11 @@ window.CompanionWorkbench = (() => {
         if (!freshValues) state.base = {...state.draft};
         /* 幂等重放：勾画两遍，视觉上区分「新写入」与「复用旧请求确认」。 */
         state.savedState = receipt.replayed ? " is-saved is-replayed" : " is-saved";
+        state.serverFieldErrors = {};
         state.ok = true;
         state.notice = receipt.replayed
-          ? "原保存已确认：这次沿用同一个操作标识，没有重复写入。"
-          : "已保存。按该分区的作用范围生效。";
+          ? "已确认之前的保存结果，没有重复写入。"
+          : "已保存，新对话会按当前设置生效。";
         paint();
         /* 有的分区不回带新快照（记忆分区的保存确认只有操作结果），
            但写入后 edit_token 已经轮换：不重新读一次，下一次保存会拿着旧令牌
@@ -3231,13 +3247,37 @@ window.CompanionWorkbench = (() => {
            那两种情况写入可能已经落库，重发会变成第二次写。 */
         const refused = problem.confirmed || conflict
           || (!!problemCode && !isUncertainCode(problemCode));
+        let firstInvalidField = "";
         if (refused) {
            state.pending = null; state.pendingReason = ""; savePending();
            clearAutoRecovery(request.operation_key);
            state.stale = conflict || fenced;
-           state.notice = conflict
-             ? localized(problem, "配置已经更新。草稿已保留，读取新版本后再核对。")
-             : refusalNotice(problem, problemCode);
+           const rawFieldErrors = problem?.details?.field_errors;
+           const mappedErrors = {};
+           if (rawFieldErrors && typeof rawFieldErrors === "object" && !Array.isArray(rawFieldErrors)) {
+             for (const [rawKey, rawMsg] of Object.entries(rawFieldErrors)) {
+               const fieldKey = state.container?.fields?.[rawKey]
+                 ? rawKey
+                 : (rawKey.includes(".") && state.container?.fields?.[rawKey.split(".").pop()]
+                   ? rawKey.split(".").pop() : rawKey);
+               if (rawMsg) mappedErrors[fieldKey] = String(rawMsg);
+             }
+           }
+           state.serverFieldErrors = mappedErrors;
+           const invalidEntries = Object.entries(mappedErrors);
+           if (invalidEntries.length) {
+             firstInvalidField = invalidEntries[0][0];
+             const ownerGroup = state.container?.groups?.find(g => g.fields.includes(firstInvalidField));
+             if (ownerGroup && state.activeGroupId !== ownerGroup.id) {
+               state.activeGroupId = ownerGroup.id;
+             }
+             const preview = invalidEntries.slice(0, 2).map(([, msg]) => msg).join("；");
+             state.notice = `有 ${invalidEntries.length} 项内容需要调整：${preview}${invalidEntries.length > 2 ? "…" : ""}。其余已填内容均已保留。`;
+           } else {
+             state.notice = conflict
+               ? localized(problem, "配置已经更新。草稿已保留，读取新版本后再核对。")
+               : refusalNotice(problem, problemCode);
+           }
         } else {
            state.pendingReason = localized(problem, "连接没有返回保存确认。");
            state.pending.pending_reason = state.pendingReason.slice(0, 512);
@@ -3249,6 +3289,9 @@ window.CompanionWorkbench = (() => {
            state.bad = false;
          }
         paint();
+        if (firstInvalidField && state.serverFieldErrors[firstInvalidField]) {
+          markInvalid(firstInvalidField, state.serverFieldErrors[firstInvalidField], {jump: true});
+        }
         if (fenced && refused && dirty()) await refresh({force: true});
       }
     }

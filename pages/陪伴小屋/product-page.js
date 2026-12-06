@@ -57,6 +57,10 @@ window.CompanionProduct = (() => {
        后者要做的才是去确认已经发出去的那条。少了这一行，新码会落进
        fail() 的兜底「暂不可读取，请刷新核对。」——用户会以为页面读不到数据。 */
     setup_steps_incomplete:"还有引导步骤没有完成，请先完成（或跳过）剩下的步骤，再做这次测试。",
+    setup_profile_empty:"角色档案还没有保存任何有效内容，请先填写并保存至少一项设定，或点「暂时跳过」。",
+    setup_relationship_empty:"熟人卡还没有保存任何有效内容，请先填写称呼或关系并保存，或点「暂时跳过」。",
+    role_profile_configuration_invalid:"角色档案有部分内容格式或长度超出限制，请按标红提示修改后再保存。",
+    relationship_profile_configuration_invalid:"熟人卡有部分内容格式或长度超出限制，请按标红提示修改后再保存。",
     staging_delivery_not_enabled:"这个运行实例没有可用的 OneBot 私聊通道。请核对绑定的 Bot 账号、私聊对象和人格。",
     staging_delivery_window_invalid:"当前 OneBot 投递通道配置无效，请核对账号与目标。",
     staging_delivery_profile_required:"这个窗口的角色配置尚未就绪，请重新读取账号与会话。",
@@ -299,6 +303,36 @@ window.CompanionProduct = (() => {
   let browserPreferenceIdentity = null, browserPreferenceNotice = "";
   let browserPreferenceValues = {selection:null, room_card_position:null};
   const loadedBrowserPreferences = new Set();
+  const VIEW_MODE_KEY = "companion-v2-view-mode";
+  let viewModeValue = (() => {
+    try { return localStorage.getItem(VIEW_MODE_KEY) === "simple_private" ? "simple_private" : "full"; }
+    catch { return "full"; }
+  })();
+  function applyViewModeDom(mode) {
+    try {
+      if (typeof document !== "undefined" && document.documentElement) {
+        document.documentElement.dataset.viewMode = mode === "simple_private" ? "simple_private" : "full";
+      }
+    } catch {}
+  }
+  applyViewModeDom(viewModeValue);
+  function notifyViewMode(mode) {
+    if (typeof window.dispatchEvent === "function" && typeof window.CustomEvent === "function")
+      window.dispatchEvent(new window.CustomEvent("companion:view-mode-changed", {detail:{mode}}));
+    changed({kind:"view-mode", mode});
+  }
+  function setViewMode(mode) {
+    const next = mode === "simple_private" ? "simple_private" : "full";
+    const changedValue = viewModeValue !== next;
+    viewModeValue = next;
+    applyViewModeDom(next);
+    try { localStorage.setItem(VIEW_MODE_KEY, next); } catch {}
+    if (changedValue) notifyViewMode(next);
+    if (browserPreferenceIdentity) {
+      return saveBrowserPreferences({view_mode: next === "simple_private" ? {mode: "simple_private"} : null});
+    }
+    return Promise.resolve(true);
+  }
   let browserPreferenceWrites = Promise.resolve();
   let browserPreferenceRevision = 0;
   const unsavedBrowserPreferences = new Map();
@@ -540,6 +574,17 @@ window.CompanionProduct = (() => {
       browserPreferenceValues[name] = preferences?.[name] ?? null;
       loadedBrowserPreferences.add(name);
     }
+    if (!loadedBrowserPreferences.has("view_mode") && preferences && Object.prototype.hasOwnProperty.call(preferences, "view_mode")) {
+      const restoredMode = preferences.view_mode?.mode === "simple_private" ? "simple_private" : "full";
+      browserPreferenceValues.view_mode = restoredMode === "simple_private" ? {mode: "simple_private"} : null;
+      loadedBrowserPreferences.add("view_mode");
+      if (viewModeValue !== restoredMode) {
+        viewModeValue = restoredMode;
+        applyViewModeDom(restoredMode);
+        try { localStorage.setItem(VIEW_MODE_KEY, restoredMode); } catch {}
+        notifyViewMode(restoredMode);
+      }
+    }
   }
   function saveBrowserPreferences(patch) {
     const identity = browserPreferenceIdentity;
@@ -562,7 +607,7 @@ window.CompanionProduct = (() => {
         const result = await api("GET", "page/browser-preferences");
         const saved = result?.preferences;
         const matches = Object.entries(snapshot).every(([name, value]) => value === null
-          ? saved?.[name] === null
+          ? (saved?.[name] ?? null) === null
           : saved?.[name] && Object.entries(value).every(([key, item]) => saved[name][key] === item));
         if (!matches) throw fail("browser_preferences_not_saved");
         if (identity === browserPreferenceIdentity) {
@@ -1836,7 +1881,12 @@ window.CompanionProduct = (() => {
   const unavailableReason = name => unavailable(name);
   return {hosted,unwrap,connect,refreshSummary,refreshIntegrations,manageExtension,choose,clearWindow,chooseRole,chooseRoleKey,setSelectionGuard,selection:()=>({...selected}),
     roleSelection,windowRole,roleChoiceKey,selectionNotice:()=>selectionNotice,
-    browserPreferences:()=>JSON.parse(JSON.stringify(browserPreferenceValues)),saveBrowserPreferences,
+    browserPreferences:()=>JSON.parse(JSON.stringify(
+      browserPreferenceValues.view_mode == null
+        ? {selection:browserPreferenceValues.selection, room_card_position:browserPreferenceValues.room_card_position}
+        : browserPreferenceValues
+    )),saveBrowserPreferences,
+    viewMode:()=>viewModeValue,setViewMode,
     browserPreferencesIdentity:()=>browserPreferenceIdentity,browserPreferencesNotice:()=>browserPreferenceNotice,
     scopeKey,roomLayoutScope,role,target,roleTarget,roleChoices,identity,connection,renderScope,scopeVisible,
     /* 首次使用引导走同一套桥接与错误翻译，别让它自己再实现一遍超时与判据。 */

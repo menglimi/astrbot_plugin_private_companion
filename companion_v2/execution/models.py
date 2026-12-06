@@ -41,7 +41,7 @@ class TaskDeferred(TaskError):
 
 def require(result: Outcome):
     if result.failure:
-        raise TaskError(result.failure.code, result.failure.reason)
+        raise TaskError(result.failure.code, result.failure.reason, details=result.failure.details)
     return result.unwrap()
 
 

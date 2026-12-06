@@ -84,7 +84,18 @@ class StateWebAPI:
                 def execute():
                     operator = dashboard_operator(runtime, resolved_username, at=observed_at)
                     manager = StateManagement(session.application, session.profile.target)
-                    return manager.status(operator, **query)
+                    result = manager.status(operator, **query)
+                    if result.is_success and isinstance(result.value, dict):
+                        try:
+                            from .capability_health import build_capability_health_matrix
+                            payload = dict(result.value)
+                            payload["capability_health"] = build_capability_health_matrix(
+                                controller, session=session, operator=operator,
+                            )
+                            return Outcome.success(payload)
+                        except Exception:
+                            return result
+                    return result
 
                 return outcome_response(await asyncio.to_thread(execute))
             async with controller._control_lock:

@@ -42,33 +42,33 @@ window.CompanionSetup = (() => {
     },
     knowledge: {
       tag: "第 3 步 · 可选",
-      body: "从 AstrBot 当前人格整理角色稳定档案。草稿会先给你核对，确认后才写入；想先跑通聊天可以跳过，之后随时回来补。",
-      checks: ["确认人格来源", "按需补充已确认的角色事实", "不覆盖已有档案内容"],
+      body: "把伴侣「是谁、怎么说话、有什么习惯」写成角色档案，聊起天来会更有灵魂。可以一键从当前人格生成草稿，也可以只填几项就保存；想先聊天可点「暂时跳过」。",
+      checks: ["先从当前人格生成草稿或补充你想写的设定", "勾选后点保存，确认至少保存 1 项设定再标记完成", "不想现在写可直接点「暂时跳过」，随时能回来补"],
     },
     relationships: {
       tag: "第 4 步 · 可选",
-      body: "整理对主要陪伴对象的称呼、关系和相处方式，只保存到这段私聊的熟人卡，不会带到其他用户或群聊。",
-      checks: ["确认对用户的称呼", "按需补充关系与相处方式", "已有内容默认保留，需要时再勾选覆盖"],
+      body: "告诉伴侣「平时怎么称呼你、你们是什么关系、相处氛围怎样」，比如叫你小名、像老朋友一样互损。只对当前私聊生效，不会带给别人或群聊。",
+      checks: ["确认伴侣平时怎么称呼你", "按需写一两句你们的相处方式", "确认保存后再点完成，或直接点「暂时跳过」"],
     },
     proactive: {
       tag: "第 5 步 · 约 2 分钟",
-      body: "只选主动能力的大开关和私聊强度：要不要主动开口、多久一次、哪些时段安静。更细的契机、新闻与空间素材不在这里，避免一次堆太多。",
-      checks: ["选择是否开启私聊主动", "选择主动强度与每日上限", "确认免打扰时段仍然生效"],
+      body: "决定伴侣要不要主动找你聊天、大概多久发一次、晚上几点之后安静不打扰。更细的新闻和空间提醒可以以后再慢慢调。",
+      checks: ["选择是否开启私聊主动问候", "选择聊天频率和每天最多主动几次", "确认睡眠免打扰时段符合你的作息"],
     },
     life: {
       tag: "第 6 步 · 可选",
-      body: "给角色安排一天的生活节奏，主动联系才有真实由头。日程是增强项，不影响基础聊天与保存；想先跑通可以先跳过。",
-      checks: ["按需填写日常作息与固定安排", "确认日程不会写成任务汇报", "跳过也不影响回复与主动开关"],
+      body: "给伴侣安排一点日常作息（比如几点起床、午休或看书），主动找你聊天时就有自然的生活话题，不会生硬尬聊；想先跑通可跳过。",
+      checks: ["按需填写日常作息与固定安排", "不用写得很细，几行生活节奏就够用", "跳过也不影响正常聊天和主动问候"],
     },
     group: {
       tag: "第 7 步 · 可选",
-      body: "如果角色也进群，这里决定它在群里的参与方式：被叫到时怎么接、平时是否观察、要不要主动插话。私聊配置不受影响。",
-      checks: ["选择群聊参与方式", "按需设置唤醒与插话", "只在需要的群里生效"],
+      body: "如果伴侣也会进群，这里决定被 @ 怎么答、平时要不要看群里聊什么、能不能偶尔接话。只玩一对一私聊可以直接跳过这一步。",
+      checks: ["选择群聊里的回应和旁听方式", "按需设置唤醒与插话频率", "只玩私聊可直接跳过，完全不影响私聊体验"],
     },
     proactive_test: {
       tag: "第 8 步 · 约 1 分钟",
-      body: "最后向已绑定的管理员私聊发一条主动测试消息，把主动联系模型、策略检查与真实投递完整跑通一次；只有你勾选同意后才会发送。",
-      checks: ["勾选同意后向管理员私聊发送一次测试消息", "核对模型生成、策略检查与平台投递回执", "收到后即可进入陪伴小屋日常使用"],
+      body: "最后向你绑定的私聊发一条测试问候，确认伴侣真的能把消息送到你的聊天窗口里；只有你亲自勾选同意后才会发出。",
+      checks: ["勾选同意后，向管理员私聊发送 1 条测试问候", "在聊天软件里确认能正常收到消息", "点「确认收到」就能正式进入陪伴小屋"],
     },
   };
   const stepMeta = step => STEP_META[step] || STEP_META.binding;
@@ -202,6 +202,10 @@ window.CompanionSetup = (() => {
       setup_model_required: "请先选择一个可用的插件通用模型。",
       setup_binding_confirmation_required: "请先确认核心管理员私聊窗口。",
       setup_steps_incomplete: "请完成或跳过前面的配置步骤，再运行主动联系测试。",
+      setup_profile_empty: "角色档案还没有保存任何有效内容，请先保存至少一项设定，或点「暂时跳过」。",
+      setup_relationship_empty: "熟人卡还没有保存任何有效内容，请先保存称呼或关系，或点「暂时跳过」。",
+      role_profile_configuration_invalid: "角色档案里有部分内容格式或长度超出限制，请按标红提示修改后再保存。",
+      relationship_profile_configuration_invalid: "熟人卡里有部分内容格式或长度超出限制，请按标红提示修改后再保存。",
       setup_finish_failed: "完成引导检查未通过，请核对上方缺项后重试。",
       model_route_unavailable: "当前小屋角色没有可编辑的模型路由，请切换到已关联私聊的人格。",
       model_route_scope_changed: "小屋角色已经切换，请重新读取当前角色的模型路由后再保存。",
@@ -271,10 +275,27 @@ window.CompanionSetup = (() => {
   let modelTasksPromise = null;
   let modelTasksScopeKey = null;
   let modelTaskDrafts = {};
+  const PROFILE_CONTROL_FIELDS = new Set([
+    "main_companion_subject",
+    "expression_private_source_mode",
+    "expression_private_source_subject_ids",
+    "expression_private_application_mode",
+    "expression_private_application_subject_ids",
+    "avatar_data_url",
+  ]);
+  function countPersistedProfileFields(target, settings) {
+    if (!settings || typeof settings !== "object") return 0;
+    return Object.entries(settings).filter(([key, value]) => {
+      if (target === "role_profile" && PROFILE_CONTROL_FIELDS.has(key)) return false;
+      return String(value ?? "").trim().length > 0;
+    }).length;
+  }
   let profileState = null;
   let profileDraft = null;
   let profileDraftTarget = "role_profile";
   let profileFieldDrafts = {};
+  let profileFieldErrors = {};
+  let missingStepGuidance = null;
   let profileSelected = new Set();
   let profileSupplement = {role_profile: "", relationship_profile: ""};
   let profileOverwrite = false;
@@ -3229,20 +3250,30 @@ window.CompanionSetup = (() => {
     const draft = profileDraftTarget === target ? profileDraft : null;
     const fields = draft?.fields || {};
     const currentValues = current?.settings || {};
+    const savedCount = countPersistedProfileFields(target, currentValues);
     const draftFields = Object.keys(fields).filter(name => profileSelected.has(name)
       || String(profileFieldDrafts[name] ?? fields[name] ?? "").trim());
     const fieldMarkup = draftFields.map(name => {
       const value = profileFieldDrafts[name] ?? fields[name] ?? "";
       const limit = Number(draft?.limits?.[name] || 0);
       const exists = Boolean(String(currentValues[name] || "").trim());
-      return `<label class="setup-profile-field"><span><input type="checkbox" data-profile-select="${escape(name)}" ${profileSelected.has(name) ? "checked" : ""} ${busy ? "disabled" : ""}><strong>${escape(PROFILE_LABELS[name] || name)}</strong>${exists ? `<small>已有内容</small>` : ""}</span><textarea data-profile-field="${escape(name)}" rows="${value.length > 180 ? 5 : 3}" maxlength="${limit || 6000}" ${busy ? "disabled" : ""}>${escape(value)}</textarea><small class="setup-profile-count">${value.length}${limit ? ` / ${limit}` : ""}</small></label>`;
+      const fieldErr = profileFieldErrors?.[name] || "";
+      return `<label class="setup-profile-field${fieldErr ? " is-invalid" : ""}"><span><input type="checkbox" data-profile-select="${escape(name)}" ${profileSelected.has(name) ? "checked" : ""} ${busy ? "disabled" : ""}><strong>${escape(PROFILE_LABELS[name] || name)}</strong>${exists ? `<small>已有内容</small>` : ""}</span><textarea data-profile-field="${escape(name)}" rows="${value.length > 180 ? 5 : 3}" maxlength="${limit || 6000}"${fieldErr ? ' aria-invalid="true"' : ""} ${busy ? "disabled" : ""}>${escape(value)}</textarea><small class="setup-profile-count">${value.length}${limit ? ` / ${limit}` : ""}</small>${fieldErr ? `<small class="setup-profile-field-error" role="alert">${escape(fieldErr)}</small>` : ""}</label>`;
     }).join("");
+    const missingBox = missingStepGuidance && missingStepGuidance.step === step
+      ? `<div class="setup-missing-guidance" role="alert">
+          <strong>还没保存真实内容，暂时不能标为「已完成」</strong>
+          <ul>${(missingStepGuidance.missing || []).map(item => `<li>${escape(item)}</li>`).join("")}</ul>
+          <div class="setup-actions">${button("generate-profile", draft ? "重新生成草稿" : "先从人格生成草稿", {primary: true, disabled: !current})}${button("skip-step", "改为暂时跳过")}</div>
+        </div>`
+      : "";
     return `<section class="setup-stage">
       <p class="setup-kicker">${definitions.number}</p><h3>${definitions.title}</h3>
       ${step === "knowledge" ? memoryCompanionCardMarkup("setup-step-3") : ""}
-      <p>${target === "role_profile" ? "读取当前 AstrBot 人格，结合已导入的当前版本世界资料生成角色档案草稿。检查后直接保存为当前版本角色设定。" : "从当前人格整理对管理员的称呼、关系和相处方式；仅保存到当前私聊的熟人卡。"}</p>
+      <p>${target === "role_profile" ? "系统可以先读取你当前人格和世界资料生成一份草稿，你改好满意的几项就能直接保存；不想填满全部，只填姓名和性格也可以。" : "整理伴侣平时怎么称呼你、你们的关系和相处习惯，只保存在你们这段私聊里；只填称呼和关系就能直接保存。"}</p>
       <label class="setup-profile-supplement"><span>${target === "role_profile" ? "补充已确认的角色事实" : "补充已确认的关系资料"}</span><textarea data-profile-supplement rows="3" maxlength="4000" ${busy ? "disabled" : ""} placeholder="${target === "role_profile" ? "例如：她是人造人，生日是第一次醒来的那天；表达担心时会比较含蓄。" : "例如：希望称呼我为小舟；我是角色的搭档，我们会直接提醒彼此休息。"}">${escape(profileSupplement[target] || "")}</textarea></label>
-      ${current ? `<p class="setup-profile-source">当前角色：${escape(state?.binding?.persona_id === "[%None]" ? "默认人格" : state?.binding?.persona_id || "已绑定人格")} · 已保存 ${Object.values(currentValues).filter(value => String(value || "").trim()).length} 项</p>` : ""}
+      ${current ? `<p class="setup-profile-source">当前角色：${escape(state?.binding?.persona_id === "[%None]" ? "默认人格" : state?.binding?.persona_id || "已绑定人格")} · 已保存 <b>${savedCount}</b> 项${savedCount === 0 ? "（保存至少 1 项后再点完成，或直接选择「暂时跳过」）" : ""}</p>` : ""}
+      ${missingBox}
       ${profileNotes.length ? `<ul class="setup-profile-notes">${profileNotes.map(note => `<li>${escape(note)}</li>`).join("")}</ul>` : ""}
       ${draft ? `<section class="setup-profile-preview" aria-label="生成的资料草稿"><header><strong>${target === "role_profile" ? "角色档案草稿" : "熟人卡草稿"}</strong><span>${escape(draft.source?.name || "当前人格")}</span></header>${draft.source?.source_preview ? `<p>${escape(draft.source.source_preview)}</p>` : ""}${target === "role_profile" && draft.knowledge?.length ? `<details><summary>本次参考的世界资料 · ${draft.knowledge.length}</summary><ul>${draft.knowledge.map(item => `<li><strong>${escape(item.title)}</strong><span>${escape(item.source)}</span></li>`).join("")}</ul></details>` : ""}<div class="setup-profile-fields">${fieldMarkup || `<p>没有生成可审阅内容，请补充事实后重新生成。</p>`}</div><label class="setup-overwrite"><input type="checkbox" data-profile-overwrite ${profileOverwrite ? "checked" : ""} ${busy ? "disabled" : ""}><span>覆盖已有字段</span></label><div class="setup-actions">${button("save-profile", target === "role_profile" ? "保存所选角色设定" : "保存所选熟人卡", {primary: true, disabled: !draftFields.length || !current})}${button("generate-profile", "重新生成草稿")}</div></section>` : ""}
       ${!current && !notice ? `<p class="setup-loading">正在读取当前角色设定…</p>` : ""}
@@ -3852,9 +3883,17 @@ window.CompanionSetup = (() => {
     if (!Object.keys(changes).length) throw new Error(profileOverwrite ? "先选择至少一个有内容的字段。" : "所选字段已有内容；打开“覆盖已有字段”后再保存。");
     const post = token => api("POST", "/profile/save", {target, operation_key: operationKey("setup-profile"),
       edit_token: token, changes});
+    profileFieldErrors = {};
     try {
       await post(current.edit_token);
     } catch (error) {
+      if (error?.details?.field_errors && typeof error.details.field_errors === "object") {
+        profileFieldErrors = Object.fromEntries(
+          Object.entries(error.details.field_errors).map(([k, v]) => [k.includes(".") ? k.split(".").pop() : k, String(v)])
+        );
+        const list = Object.values(profileFieldErrors);
+        throw new Error(`有 ${list.length} 项内容需要调整：${list.slice(0, 2).join("；")}。其余内容已保留。`);
+      }
       /* 向导前面几步会重启宿主，页面上的 edit_token 属于上一代 supervisor；
          直接保存会被 check_generation 判为 supervisor_fenced。重新读取一次
          档案拿到新 token 后重试一次，避免用户对着“操作未完成”反复点。 */
@@ -3865,7 +3904,9 @@ window.CompanionSetup = (() => {
     }
     profileState = await api("GET", "/profile");
     profileSelected = new Set();
-    notice = `已保存 ${Object.keys(changes).length} 项${target === "role_profile" ? "角色设定" : "熟人卡资料"}。`;
+    profileFieldErrors = {};
+    missingStepGuidance = null;
+    notice = `已保存 ${Object.keys(changes).length} 项${target === "role_profile" ? "角色设定" : "熟人卡资料"}，现在可以点「已完成这部分」继续。`;
   }
 
   async function saveModelTask(kind) {
@@ -4546,14 +4587,35 @@ window.CompanionSetup = (() => {
         await saveProfileDraft();
       } else if (action === "complete-step" || action === "skip-step") {
         const step = currentStep();
-        if (step === "model" && action === "complete-step" && isModelDirty()) {
+        let skipped = action === "skip-step";
+        missingStepGuidance = null;
+        if (!skipped && (step === "knowledge" || step === "relationships")) {
+          const target = step === "relationships" ? "relationship_profile" : "role_profile";
+          const savedCount = countPersistedProfileFields(target, profileState?.[target]?.settings);
+          if (savedCount === 0 && typeof window.CompanionConfirm === "function") {
+            const label = target === "role_profile" ? "角色设定" : "熟人卡";
+            const useSkip = await window.CompanionConfirm({
+              title: `还没有保存${label}`,
+              message: `当前${label}仍是空的，直接标记「已完成」会让伴侣缺少这些资料。你可以先留在本步填写保存，或者明确选择「暂时跳过」稍后再补。`,
+              confirmText: "改为暂时跳过",
+              cancelText: "留在本步填写",
+            });
+            if (!useSkip) {
+              notice = `请先保存至少 1 项${label}，再标记已完成；或者直接点「暂时跳过」。`;
+              root?.querySelector?.("[data-profile-supplement]")?.focus?.();
+              return;
+            }
+            skipped = true;
+          }
+        }
+        if (step === "model" && !skipped && isModelDirty()) {
           const saved = await saveSelectedModel({silentNotice: true});
           if (saved?.init_deferred) {
             notice = `陪伴通用模型已保存。${saved.init_reason || "Bot 上线后，请重新应用模型。"}`;
             return;
           }
         }
-        if (action === "complete-step" && STEP_EDITORS[step]) {
+        if (!skipped && STEP_EDITORS[step]) {
           if (!stepEditor?.state?.instances?.length) throw new Error("请先读取这一步的设置，或选择暂时跳过。");
           for (const instance of stepEditor.state.instances) {
             if (instance.dirty() || instance.state.pending) {
@@ -4564,7 +4626,7 @@ window.CompanionSetup = (() => {
             }
           }
         }
-        const completed = await api("POST", "/complete", {step, skipped: action === "skip-step"});
+        const completed = await api("POST", "/complete", {step, skipped});
         if (completed?.init_deferred) {
           notice = `陪伴通用模型已保存。${completed.init_reason || "Bot 上线后，请重新应用模型。"}`;
           return;
@@ -4595,7 +4657,7 @@ window.CompanionSetup = (() => {
         state = {...state, ready: result.ready, proactive_test: {...state?.proactive_test,
           state: result.state, ...(result.attempt_id ? {attempt_id: result.attempt_id} : {})}};
         proactiveOptIn = false;
-        notice = "主动联系已启动，正在等待模型生成、策略检查和投递回执。";
+        notice = "测试问候已发出，正在生成并发送到你的私聊窗口，稍候即可查收。";
         render();
         if (!result.ready && result.state === "started") void watchProactive();
         return;
@@ -4663,6 +4725,15 @@ window.CompanionSetup = (() => {
           legacyError = message;
         }
         if (action === "legacy-apply") legacyPlan = null;
+      }
+      if ((error?.code === "setup_profile_empty" || error?.code === "setup_relationship_empty")
+          && Array.isArray(error?.details?.missing)) {
+        missingStepGuidance = {
+          step: error.details.step || currentStep(),
+          target: error.details.target || "",
+          missing: error.details.missing,
+          code: error.code,
+        };
       }
       notice = action.startsWith("legacy-")
         ? legacyDisplayText(errorText(error, "操作未完成，请重新读取状态。"))
@@ -5545,6 +5616,13 @@ window.CompanionSetup = (() => {
     }
     if (input?.dataset?.profileField) {
       profileFieldDrafts[input.dataset.profileField] = input.value;
+      if (profileFieldErrors[input.dataset.profileField]) {
+        delete profileFieldErrors[input.dataset.profileField];
+        const fieldBox = input.closest?.(".setup-profile-field");
+        fieldBox?.classList?.remove("is-invalid");
+        fieldBox?.querySelector?.(".setup-profile-field-error")?.remove?.();
+        input.removeAttribute?.("aria-invalid");
+      }
     }
     if (input?.dataset?.profileSelect) {
       if (input.checked) profileSelected.add(input.dataset.profileSelect);
@@ -5611,6 +5689,8 @@ window.CompanionSetup = (() => {
     profileDraft = null;
     profileDraftTarget = "role_profile";
     profileFieldDrafts = {};
+    profileFieldErrors = {};
+    missingStepGuidance = null;
     profileSelected = new Set();
     profileSupplement = {role_profile: "", relationship_profile: ""};
     profileOverwrite = false;

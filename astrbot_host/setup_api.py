@@ -1382,19 +1382,29 @@ class SetupWebAPI:
 
     async def complete(self):
         try:
-            self._admin()
+            username = self._admin()
             data = await self._body({"step", "skipped"})
             step, skipped = data["step"], data["skipped"]
             if step not in SETUP_STEPS or type(skipped) is not bool:
                 raise ValueError("invalid setup step")
             if step == "model" and skipped:
-                raise TaskError("setup_model_required", "choose a V2 text provider before continuing")
+                raise TaskError(
+                    "setup_model_required",
+                    "choose a V2 text provider before continuing",
+                    details={"step": "model", "missing": [{"step": "model", "label": "插件通用模型",
+                                                           "hint": "请先在「模型配置」步骤选定一个可用的文本模型"}]},
+                )
 
             def validate_complete_sync():
                 state = self.progress.read()
                 binding = self._binding()
                 if not binding.get("bound") or binding.get("pending"):
-                    raise TaskError("setup_binding_confirmation_required", "confirm the core administrator private window first")
+                    raise TaskError(
+                        "setup_binding_confirmation_required",
+                        "confirm the core administrator private window first",
+                        details={"step": "binding", "missing": [{"step": "binding", "label": "核心管理员私聊窗口",
+                                                                 "hint": "请先回到第 1 步确认管理员私聊窗口"}]},
+                    )
                 prepared = bool(getattr(self.controller, "runtime", None)
                                 and (getattr(self.controller, "session", None)
                                      or getattr(self.controller, "last_session", None)))
@@ -1417,7 +1427,12 @@ class SetupWebAPI:
                     settings = getattr(self.controller, "settings", None)
                     model_settings = getattr(settings, "common", settings)
                     if not getattr(model_settings, "provider_id", ""):
-                        raise TaskError("setup_model_required", "choose a V2 text provider in Model and connections first")
+                        raise TaskError(
+                            "setup_model_required",
+                            "choose a V2 text provider in Model and connections first",
+                            details={"step": "model", "missing": [{"step": "model", "label": "插件通用模型",
+                                                                   "hint": "请先选定并保存一个可用的文本模型后再继续"}]},
+                        )
                     if not prepared:
                         need_init = True
                 return need_init
@@ -1430,6 +1445,8 @@ class SetupWebAPI:
                     if deferred is not None:
                         return self._response(Outcome.success(deferred))
                     raise TaskError(result.failure.code, result.failure.reason)
+            if not skipped and step in ("knowledge", "relationships"):
+                await self._verify_step_persisted(username, step)
             state = await asyncio.to_thread(self.progress.complete, step, skipped=skipped)
             return self._response(Outcome.success({"completed": state["completed"],
                 "skipped": state["skipped"], "step": step, "skipped_this_step": skipped,
@@ -1437,9 +1454,70 @@ class SetupWebAPI:
                                   and (getattr(self.controller, "session", None)
                                        or getattr(self.controller, "last_session", None)))}))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_request_invalid", "finish or skip the current setup section")
+
+    async def _verify_step_persisted(self, username: str, step: str) -> None:
+        """Prevent fake green completion: ensure profile content is genuinely persisted."""
+        from companion_v2.configuration.management import (
+            RelationshipProfileManagement,
+            RoleProfileManagement,
+        )
+        from companion_v2.role_profile.configuration import CONTROL_FIELDS
+
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        binding = await asyncio.to_thread(self._binding)
+        context = await asyncio.to_thread(self._readonly_health_context, session, binding)
+        if context is None:
+            session, context, _instruction = await self._setup_context()
+
+        def check_sync():
+            operator = self._operator(self.controller, username)
+            if step == "knowledge":
+                status = require(RoleProfileManagement(session.application, context).status(operator))
+                settings = status.get("settings") or {}
+                has_content = any(
+                    isinstance(val, str) and val.strip()
+                    for key, val in settings.items()
+                    if key not in CONTROL_FIELDS
+                )
+                if not has_content:
+                    raise TaskError(
+                        "setup_profile_empty",
+                        "当前还没有保存角色档案内容，请先保存至少一项设定，或点「暂时跳过」先跑通聊天。",
+                        details={
+                            "step": "knowledge",
+                            "target": "role_profile",
+                            "missing": [{
+                                "step": "knowledge",
+                                "target": "role_profile",
+                                "label": "角色稳定档案",
+                                "hint": "先点「从人格生成角色设定」并保存，或点「暂时跳过」稍后再补",
+                            }],
+                        },
+                    )
+            elif step == "relationships":
+                status = require(RelationshipProfileManagement(session.application, context).status(operator))
+                settings = status.get("settings") or {}
+                has_content = any(isinstance(val, str) and val.strip() for val in settings.values())
+                if not has_content:
+                    raise TaskError(
+                        "setup_relationship_empty",
+                        "当前还没有保存熟人卡资料，请先保存称呼或关系定位，或点「暂时跳过」稍后再补。",
+                        details={
+                            "step": "relationships",
+                            "target": "relationship_profile",
+                            "missing": [{
+                                "step": "relationships",
+                                "target": "relationship_profile",
+                                "label": "熟人卡资料",
+                                "hint": "先点「从人格生成熟人卡」并保存，或点「暂时跳过」稍后再补",
+                            }],
+                        },
+                    )
+
+        await asyncio.to_thread(check_sync)
 
     def _readonly_health_context(self, session, binding: dict):
         """Resolve the confirmed private TaskContext strictly read-only (zero DB writes)."""

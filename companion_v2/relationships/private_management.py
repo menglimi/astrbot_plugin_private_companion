@@ -159,7 +159,7 @@ class PrivateReplyManagement:
                     reset_to_inherit=tuple(REPLY_GROUP + "." + name for name in resets),
                     observed_at=self.app.now()))
             except ConfigurationError as error:
-                raise TaskError(error.code, str(error)) from error
+                raise TaskError(error.code, str(error), details=error.details or None) from error
             result = {"replayed": receipt.replayed, "operation_id": op_id,
                       "status": require(self.status(operator))}
         self.app.notify()

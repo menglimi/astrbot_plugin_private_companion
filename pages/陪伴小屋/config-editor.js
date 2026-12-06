@@ -796,7 +796,7 @@ window.CompanionConfigEditors = (() => {
     },
     role_profile: {
       title: "角色稳定档案",
-      note: "按角色保存；姓名、外貌、性格与世界设定会进入新对话，并在该角色的窗口共享。",
+      note: "这里写下伴侣「是谁、怎么说话、平时喜欢什么」，只填几项就能直接保存，没填的都可以先留空以后再补。保存后会自动带进新对话。",
       labels: {
         name: "姓名",
         avatar_data_url: "角色头像",
@@ -891,6 +891,28 @@ window.CompanionConfigEditors = (() => {
       },
       choices: {expression_private_source_mode: {owner: "主要陪伴对象", selected: "指定对象", all: "所有获准私聊"},
         expression_private_application_mode: {owner: "主要陪伴对象", selected: "指定对象", all: "所有私聊"}},
+      placeholders: {
+        name: "例如：林小满 / 沈清弦（填你希望伴侣用的名字）",
+        age: "例如：22岁左右、清爽利落的大学毕业生感觉",
+        occupation: "例如：自由插画师 / 深夜电台主播 / 咖啡店店长",
+        hair: "例如：齐肩栗棕色微卷发，常别一枚银色小发夹",
+        eyes: "例如：偏暖的琥珀色，笑起来会弯成月牙",
+        clothing: "例如：米白色宽松针织衫配帆布包，偏舒适日常风",
+        appearance_points: "例如：左眼角有一颗小泪痣，左手腕常戴编织手绳",
+        personality: "例如：平时温和体贴、带一点俏皮吐槽，熟了以后会很护短",
+        speech_style: "例如：自然短句、不用官腔，偶尔带点轻松玩笑和语气词",
+        emotional_style: "例如：开心时会分享小事，担心对方熬夜时会先唠叨再轻声哄",
+        social_distance: "例如：对生人礼貌克制，对熟悉的人很放松、愿意接梗和撒娇",
+        reaction_patterns: "例如：被夸奖会有点不好意思地转移话题；对方低落时先听完再安慰",
+        daily_habits: "例如：早上爱喝冰美式，晚上十点后喜欢窝在沙发听歌看书",
+        core_values: "例如：重视真诚与约定，讨厌敷衍和冷暴力",
+        desire: "例如：希望陪对方把平淡的每一天过得热腾腾的",
+        boundaries: "例如：不替用户做重大现实决定，不强迫对方聊不想提的事",
+        taboos: "例如：讨厌被当成冰冷工具命令，不喜欢拿真挚感情开恶意玩笑",
+        world_name: "例如：现代海滨小城 / 轻奇幻浮空城（日常陪伴可留空）",
+        era: "例如：现代都市 2020s",
+        tone: "例如：温暖治愈、松弛有烟火气",
+      },
       rows: {identity: 4, appearance: 4, personality: 5, first_person: 2, speech_style: 3, motivations: 4, boundaries: 4,
              world: 5, image_identity_hint: 3, network: 3, world_extra: 3,
              key_lore: 3, character_extra: 3, emotional_style: 3, social_distance: 3,
@@ -936,7 +958,7 @@ window.CompanionConfigEditors = (() => {
     },
     relationship_profile: {
       title: "当前关系资料",
-      note: "按当前角色和私聊对象保存；仅用于这段关系的对话，不会带到其他用户或群聊。",
+      note: "告诉伴侣「怎么称呼你、你们是什么关系、平时怎么相处」，只填称呼和关系就能保存。只对当前这位私聊对象生效，不会串到别人或群里。",
       labels: {
         default_nickname: "对用户的称呼",
         user_gender: "用户性别",
@@ -962,6 +984,13 @@ window.CompanionConfigEditors = (() => {
       chipOptions: {
         user_gender: {mode: "single", options: ["女", "男", "未说明"]},
         role_relation: {mode: "single", options: ["朋友", "搭档", "家人", "恋人", "同事", "同学"]},
+      },
+      placeholders: {
+        default_nickname: "例如：阿明 / 小鱼 / 宝贝（角色平时怎么叫你）",
+        user_occupation: "例如：大学生 / 程序员 / 设计师（选填）",
+        role_relation: "例如：好朋友 / 恋人 / 合租搭档",
+        interaction: "例如：平时像老朋友一样互损拌嘴，加班累了会互相安慰打卡",
+        extra: "例如：对海鲜过敏、周末喜欢睡懒觉，希望早上别太早吵醒",
       },
       order: ["default_nickname", "user_gender", "user_birthday", "user_occupation",
         "role_relation", "interaction", "extra"],
@@ -1292,7 +1321,7 @@ window.CompanionConfigEditors = (() => {
     },
     group_participation: {
       title: "群聊参与",
-      note: "决定角色在群里怎么旁听、何时接话，以及复读跟读的尺度。话题线只为当前群聊回复提供参考，不会单独唤醒或主动发言。",
+      note: "决定伴侣在群聊里怎么旁听、什么时候自然插话或跟读。若你只玩私聊、不想让伴侣在任何群里说话，可直接打开「精简私聊视图」或在「账号与会话」取消勾选群聊窗口（话题线只辅助本群回复，不会自己发消息）。",
       labels: {
         mention_force_reply_enabled: "被 @ 或命中唤醒词时直接应答",
         enable_group_social_context: "启用群聊氛围参考",

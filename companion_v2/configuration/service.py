@@ -155,7 +155,7 @@ class ConfigurationService:
                 result = self._snapshot(actor, target, group_id, observed_at)
             return Outcome.success(result)
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None)
 
     def patch(
         self, actor: ResolvedIdentity, *, target: ConfigTarget, group_id: str,
@@ -189,7 +189,8 @@ class ConfigurationService:
                     if (operation.owner not in legacy_ids or not existing.is_success
                             or existing.unwrap().operation != operation):
                         raise ConfigurationError("operation_scope_mismatch", "operation is not owned by this configuration target")
-                normalized = self._normalize_patch(target, definitions, changes, reset_to_inherit)
+                normalized = self._normalize_patch(target, definitions, changes, reset_to_inherit,
+                                                   owner=owner, snapshot=snapshot)
                 parameter_hash = fingerprint({
                     "target": target.document(), "group": group_id, "schema": self.registry.fingerprint,
                     "actor": [actor.principal.host_id, actor.principal.platform, actor.principal.native_account_id,
@@ -226,20 +227,25 @@ class ConfigurationService:
                 ))
             return Outcome.success(self._receipt(result, replayed=False))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None)
 
     @staticmethod
-    def _normalize_patch(target, definitions, changes, reset_to_inherit=()):
+    def _normalize_patch(target, definitions, changes, reset_to_inherit=(), *, owner=None, snapshot=None):
         fields = {field.field_id: field for field in definitions}
         if len(set(reset_to_inherit)) != len(reset_to_inherit) or set(changes).intersection(reset_to_inherit):
             raise ConfigurationError("invalid_configuration_patch", "set and reset must be disjoint and unique")
-        normalized = {}
         for key in set(changes).union(reset_to_inherit):
             field = fields.get(key)
             if field is None:
                 raise ConfigurationError("unknown_configuration_field", "field is not registered in the requested group")
             if target.layer not in field.layers:
                 raise ConfigurationError("configuration_scope_not_supported", "field does not support this configuration layer")
+        validator = getattr(owner, "validate_patch_values", None)
+        if callable(validator) and snapshot is not None:
+            validator(snapshot, definitions, changes, reset_to_inherit)
+        normalized = {}
+        for key in set(changes).union(reset_to_inherit):
+            field = fields[key]
             if key in changes:
                 normalized[key] = field.validate(changes[key])
         return normalized
@@ -251,12 +257,12 @@ class ConfigurationService:
             with self.store.read_snapshot():
                 snapshot = self._snapshot(actor, target, group_id, observed_at, "configuration.write")
                 definitions = self.registry.group(group_id)
-                normalized = self._normalize_patch(target, definitions, changes)
                 owner = self._owners[definitions[0].owner_id]
+                normalized = self._normalize_patch(target, definitions, changes, owner=owner, snapshot=snapshot)
                 preview = owner.preview_set(target, definitions, changes=normalized)
                 return Outcome.success(ConfigurationPreview(snapshot, normalized, preview, owner.supports_reset))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None)
 
     def changes_since(
         self, actor: ResolvedIdentity, *, target: ConfigTarget, group_id: str,
@@ -282,7 +288,7 @@ class ConfigurationService:
                     target, group_id, sequences, sequences[-1] if sequences else after, len(rows) > limit,
                 ))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None)
 
     @staticmethod
     def _receipt(data: dict, *, replayed: bool) -> ConfigurationReceipt:
@@ -323,7 +329,7 @@ class ConfigurationService:
                                 core_only=self.registry.group(row["group_id"])[0].core_only)
                 return Outcome.success(self._receipt(json.loads(row["result_json"]), replayed=True))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None)
 
     def report_application(
         self, actor: ResolvedIdentity, *, snapshot: ConfigurationSnapshot, generation: int,
@@ -357,7 +363,7 @@ class ConfigurationService:
                 )
                 return Outcome.success(self._status(current))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None)
 
     def _status(self, snapshot: ConfigurationSnapshot) -> ApplicationStatus:
         consumer = self.store.read_one("SELECT generation FROM configuration_consumers WHERE consumer_id = ?", (snapshot.consumer_id,))
@@ -382,4 +388,4 @@ class ConfigurationService:
             with self.store.read_snapshot():
                 return Outcome.success(self._status(self._snapshot(actor, target, group_id, observed_at)))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None)

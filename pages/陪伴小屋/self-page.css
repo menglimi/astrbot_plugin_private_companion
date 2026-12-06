@@ -221,6 +221,9 @@
 .self-relationship-field textarea{min-height:152px;max-height:320px;field-sizing:content;padding:var(--sp-3);overflow-y:auto}
 .self-relationship-field :is(input,textarea):focus-visible{outline:none;border-color:var(--t-accent);box-shadow:var(--focus-ring)}
 .self-relationship-field :is(input,textarea):disabled{opacity:.68}
+.self-relationship-field.is-invalid>span{color:var(--t-risk-ink)}
+.self-relationship-field.is-invalid :is(input,textarea){border-color:var(--t-risk);background:color-mix(in srgb,var(--t-risk-quiet) 35%,var(--t-surface-raised))}
+.self-relationship-field-error{display:block;color:var(--t-risk-ink);font-size:var(--fs-micro);font-weight:500;line-height:1.45}
 .self-relationship-actions{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);min-width:0;padding-top:var(--sp-3);
   border-top:1px solid var(--t-line);color:var(--t-text-faint);font-size:var(--fs-micro)}
 .self-relationship-actions>span{min-width:0;overflow-wrap:anywhere}

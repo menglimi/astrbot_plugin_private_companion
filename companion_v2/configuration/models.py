@@ -25,9 +25,10 @@ def fingerprint(value: object) -> str:
 
 
 class ConfigurationError(ValueError):
-    def __init__(self, code: str, reason: str) -> None:
+    def __init__(self, code: str, reason: str, *, details: dict | None = None) -> None:
         super().__init__(reason)
         self.code = code
+        self.details = dict(details) if details else {}
 
 
 class ConfigLayer(str, Enum):

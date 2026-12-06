@@ -1236,7 +1236,7 @@ class AcquaintanceWebAPI:
             result = await asyncio.to_thread(run_member_settings)
             return outcome_response(result)
         except TaskError as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
+            return outcome_response(Outcome.failed(error.code, str(error), details=getattr(error, "details", None) or None))
         except (ValueError, TypeError, UnicodeError, RecursionError):
             return outcome_response(Outcome.failed("private_member_command_invalid", "invalid private member settings"))
         finally:

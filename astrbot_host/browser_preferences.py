@@ -7,7 +7,9 @@ import json
 import math
 
 
-BROWSER_PREFERENCE_KEYS = ("selection", "room_card_position")
+CORE_BROWSER_PREFERENCE_KEYS = ("selection", "room_card_position")
+OPTIONAL_BROWSER_PREFERENCE_KEYS = ("view_mode",)
+BROWSER_PREFERENCE_KEYS = (*CORE_BROWSER_PREFERENCE_KEYS, *OPTIONAL_BROWSER_PREFERENCE_KEYS)
 BROWSER_PREFERENCE_MAX_AGE = 365 * 24 * 60 * 60
 MAX_BROWSER_PREFERENCES_BYTES = 8192
 MAX_BROWSER_PREFERENCE_COOKIE_BYTES = 3500
@@ -36,7 +38,17 @@ def valid_browser_preference(key, value):
         return set(value) in ({"left", "bottom"}, {"right", "bottom"}, {"left", "top"}) and all(
             type(coordinate) in (int, float) and math.isfinite(coordinate) and coordinate >= 0
             for coordinate in value.values())
+    if key == "view_mode":
+        return set(value) == {"mode"} and value["mode"] in ("simple_private", "full")
     return False
+
+
+def normalize_browser_preferences(preferences):
+    normalized = {key: preferences.get(key) for key in CORE_BROWSER_PREFERENCE_KEYS}
+    for key in OPTIONAL_BROWSER_PREFERENCE_KEYS:
+        if preferences.get(key) is not None:
+            normalized[key] = preferences[key]
+    return normalized
 
 
 def encode_browser_preferences(preferences):
@@ -49,7 +61,7 @@ def encode_browser_preferences(preferences):
 
 
 def read_browser_preferences(cookies, name):
-    empty = dict.fromkeys(BROWSER_PREFERENCE_KEYS)
+    empty = dict.fromkeys(CORE_BROWSER_PREFERENCE_KEYS)
     encoded = cookies.get(name)
     if type(encoded) is not str or len(encoded) > MAX_BROWSER_PREFERENCE_COOKIE_BYTES:
         return empty
@@ -59,9 +71,10 @@ def read_browser_preferences(cookies, name):
         if type(document) is not dict or document.get("version") != 1:
             return empty
         preferences = document.get("preferences")
-        if (type(preferences) is dict and set(preferences) == set(BROWSER_PREFERENCE_KEYS)
+        if (type(preferences) is dict
+                and set(CORE_BROWSER_PREFERENCE_KEYS) <= set(preferences) <= set(BROWSER_PREFERENCE_KEYS)
                 and all(valid_browser_preference(key, value) for key, value in preferences.items())):
-            return preferences
+            return normalize_browser_preferences(preferences)
     except (ValueError, UnicodeError, TypeError, OverflowError, RecursionError, binascii.Error):
         pass
     return empty
