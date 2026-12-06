@@ -2,6 +2,7 @@
 import asyncio
 import io
 from pathlib import Path
+import random
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -97,6 +98,32 @@ class LocalUpscaleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(metadata["images"][0]["status"], "applied")
             self.assertNotIn(temporary, str(metadata))
 
+    async def test_ncnn_intermediate_uses_artifact_limit_and_final_image_uses_message_limit(self):
+        width, height = 64, 32
+        pixels = random.Random(1102).randbytes(width * height * 3)
+        output = io.BytesIO()
+        Image.frombytes("RGB", (width, height), pixels).save(output, "PNG")
+        intermediate = output.getvalue()
+        original = png()
+        self.assertGreater(len(intermediate), 2400)
+
+        async def spawn(*args, **kwargs):
+            Path(args[args.index("-o") + 1]).write_bytes(intermediate)
+            return SimpleNamespace(wait=AsyncMock(return_value=0), returncode=0)
+
+        with TemporaryDirectory() as temporary, patch.object(up.asyncio, "create_subprocess_exec", side_effect=spawn):
+            config = self.ncnn_config(Path(temporary))
+            with patch.object(up, "MAX_IMAGE_BYTES", 2400):
+                result, metadata = await up.postprocess((original,), "generate", config)
+            info = inspect_image(result[0])
+            self.assertEqual((info["width"], info["height"]), (32, 16))
+            self.assertLessEqual(len(result[0]), 2400)
+            self.assertEqual(metadata["images"][0]["status"], "applied")
+            with patch.object(up, "MAX_IMAGE_BYTES", len(original)):
+                result, metadata = await up.postprocess((original,), "generate", config)
+            self.assertEqual(result, (original,))
+            self.assertEqual(metadata["images"][0]["status"], "output_budget")
+
     async def test_missing_resources_and_failed_gpu_preserve_original(self):
         raw = png()
         with TemporaryDirectory() as temporary:
@@ -110,6 +137,28 @@ class LocalUpscaleTests(unittest.IsolatedAsyncioTestCase):
             result, metadata = await up.postprocess((raw,), "generate", config)
             self.assertEqual(result, (raw,))
             self.assertEqual(metadata["images"][0]["status"], "resources_missing")
+
+    async def test_ncnn_downsamples_a_large_intermediate_before_enforcing_delivery_pixels(self):
+        original = png((1024, 1280))
+        intermediate = png((4096, 5120))
+
+        async def spawn(*args, **kwargs):
+            Path(args[args.index("-o") + 1]).write_bytes(intermediate)
+            return SimpleNamespace(wait=AsyncMock(return_value=0), returncode=0)
+
+        with TemporaryDirectory() as temporary, patch.object(up.asyncio, "create_subprocess_exec", side_effect=spawn) as launch:
+            config = self.ncnn_config(Path(temporary)) | {"target_long_edge": 1536}
+            result, metadata = await up.postprocess((original,), "generate", config)
+            info = inspect_image(result[0])
+            self.assertEqual((info["width"], info["height"]), (1229, 1536))
+            self.assertEqual(metadata["images"][0]["status"], "applied")
+            launch.assert_awaited_once()
+
+            with patch.object(up, "MAX_NCNN_INTERMEDIATE_PIXELS", 20_000_000):
+                result, metadata = await up.postprocess((original,), "generate", config)
+            self.assertEqual(result, (original,))
+            self.assertEqual(metadata["images"][0]["status"], "output_budget")
+            launch.assert_awaited_once()
 
     async def test_timeout_and_cancellation_kill_and_wait(self):
         with TemporaryDirectory() as temporary:

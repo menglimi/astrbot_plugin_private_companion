@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,9 +17,12 @@ from PIL import Image
 from companion_v2.conversation.media.models import (
     MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_TURN_BYTES, MAX_TURN_IMAGES,
 )
-from .types import NativeImageError, inspect_image
+from .types import MAX_ARTIFACT_BYTES, NativeImageError, inspect_image
 
+logger = logging.getLogger(__name__)
 MODELS = ("realesrgan-x4plus", "realesrgan-x4plus-anime")
+NCNN_SCALE = 4
+MAX_NCNN_INTERMEDIATE_PIXELS = 64_000_000
 DEFAULTS = {"mode": "off", "target_long_edge": 2048, "timeout_seconds": 60,
             "executable": "", "models_dir": "", "model": MODELS[0]}
 
@@ -49,7 +53,9 @@ def _resize(raw: bytes, size: tuple[int, int]) -> bytes:
     with Image.open(io.BytesIO(raw)) as image:
         image.load()
         has_alpha = "A" in image.getbands() or "transparency" in image.info
-        image = image.convert("RGBA" if has_alpha else "RGB")
+        resize_mode = "RGBA" if has_alpha else "RGB"
+        if image.mode != resize_mode:
+            image = image.convert(resize_mode)
         image = image.resize(size, Image.Resampling.LANCZOS)
         output = io.BytesIO()
         image.save(output, format="PNG")
@@ -62,6 +68,16 @@ def _ncnn_resources(config):
             and all((models / (config["model"] + suffix)).is_file() for suffix in (".param", ".bin")))
 
 
+def _read_ncnn_output(path):
+    if not path.is_file():
+        return None, "output_invalid"
+    with path.open("rb") as stream:
+        candidate = stream.read(MAX_ARTIFACT_BYTES + 1)
+    if len(candidate) > MAX_ARTIFACT_BYTES:
+        return None, "output_budget"
+    return candidate, "applied"
+
+
 async def _run_ncnn(raw, size, config):
     if not await asyncio.to_thread(_ncnn_resources, config):
         return None, "resources_missing"
@@ -71,7 +87,7 @@ async def _run_ncnn(raw, size, config):
         # Fixed argv only; no shell, user arguments, GPU override or model download.
         spawning = asyncio.ensure_future(asyncio.create_subprocess_exec(
             config["executable"], "-i", str(source), "-o", str(target),
-            "-m", config["models_dir"], "-n", config["model"], "-s", "4",
+            "-m", config["models_dir"], "-n", config["model"], "-s", str(NCNN_SCALE),
             "-t", "128", "-j", "1:1:1", "-f", "png",
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         try:
@@ -103,12 +119,13 @@ async def _run_ncnn(raw, size, config):
             return None, "timeout"
         if process.returncode != 0:
             return None, "process_failed"
-        # Bound reads before decoding even a malformed CLI output.
-        if not target.is_file() or target.stat().st_size > MAX_IMAGE_BYTES:
-            return None, "output_budget"
-        candidate = await asyncio.to_thread(target.read_bytes)
-        info = await asyncio.to_thread(inspect_image, candidate)
-        if info["frame_count"] != 1 or info["width"] * info["height"] > MAX_IMAGE_PIXELS:
+        # The x4 PNG is an intermediate artifact. Apply the message byte budget
+        # after resizing it to the requested dimensions.
+        candidate, status = await asyncio.to_thread(_read_ncnn_output, target)
+        if candidate is None:
+            return None, status
+        info = await asyncio.to_thread(inspect_image, candidate, max_pixels=MAX_NCNN_INTERMEDIATE_PIXELS)
+        if info["frame_count"] != 1:
             return None, "output_budget"
         if info["width"] < size[0] or info["height"] < size[1]:
             return None, "output_invalid"
@@ -149,7 +166,7 @@ async def postprocess(images: tuple[bytes, ...], operation: str, value=None):
                 max(1, round(height * edge / max(width, height))))
         if (len(images) > MAX_TURN_IMAGES or total > MAX_TURN_BYTES
                 or size[0] * size[1] > MAX_IMAGE_PIXELS
-                or (config["mode"] == "ncnn" and width * height * 16 > MAX_IMAGE_PIXELS)):
+                or (config["mode"] == "ncnn" and width * height * NCNN_SCALE ** 2 > MAX_NCNN_INTERMEDIATE_PIXELS)):
             record["status"] = "output_budget"
             continue
         try:
@@ -176,4 +193,10 @@ async def postprocess(images: tuple[bytes, ...], operation: str, value=None):
         except Exception:
             # Do not expose paths, subprocess output, image contents or exception text.
             record["status"] = "processing_failed"
+    failures = {item["status"] for item in records if item["status"] in {
+        "output_budget", "output_invalid", "resources_missing", "process_failed", "timeout", "processing_failed",
+    }}
+    if failures:
+        logger.warning("[CompanionV2] 本地放大保留原图 mode=%s reasons=%s",
+                       config["mode"], ",".join(sorted(failures)))
     return tuple(outputs), {"version": 1, "images": records}

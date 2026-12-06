@@ -328,6 +328,24 @@ class ReplyTextProcessingTests(unittest.TestCase):
             self.assertEqual(len(scoped_logs.output), 1)
             self.assertIn("skipping cleanup", scoped_logs.output[0])
 
+    def test_regex_cleanup_timeout_degrades_across_scopes_and_shared_budget(self):
+        # Simulated wall-clock stall before matching starts must preserve original text
+        # (including surrounding whitespace) and never raise ValueError.
+        for scope in ("all", "leading", "middle", "trailing"):
+            with self.subTest(scope=scope):
+                presentation = policy(
+                    content_cleanup_enabled=True,
+                    content_cleanup_mode="regex",
+                    content_cleanup_scope=scope,
+                    content_cleanup_rule=r"[。\s]",
+                )
+                with patch.object(text_processing, "monotonic", side_effect=[10.0, 11.0]):
+                    with self.assertLogs("companion_v2.conversation.text_processing", level="WARNING") as logs:
+                        cleaned = presentation.clean_parts(("  这是一段普通回复。  ", "第二段。"))
+                self.assertEqual(cleaned, ("  这是一段普通回复。  ", "第二段。"))
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("skipping cleanup", logs.output[0])
+
     def test_empty_parts_are_removed_without_moving_authored_speech_to_another_part(self):
         presentation = policy(content_cleanup_enabled=True, content_cleanup_scope="leading",
                               content_cleanup_words='["删", "\\n"]',

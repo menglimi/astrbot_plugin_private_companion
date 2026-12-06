@@ -92,15 +92,33 @@ window.CompanionLearningPage = (() => {
     growth_request_invalid:"请求与当前接口不匹配，请更新页面后重试。",
     growth_configuration_invalid:"权限开关只接受布尔值。",
     growth_record_unavailable:"这条记录已不在当前授权范围。",
+    growth_management_invalid:"对应的成长目标标识无效。",
     growth_revision_conflict:"记录已有新版本，已读取最新值。",
+    growth_progress_receipt_changed:"这条进展对应的原始经历记录已变更或撤回，无法再采纳。",
+    growth_progress_review_unavailable:"这条进展审阅记录已失效，请刷新列表或清理。",
     growth_operation_conflict:"这个操作标识已经用于另一份内容，未重复写入。",
     growth_scope_changed:"成长记录归属已变化，请重新读取。",
     growth_transition_invalid:"当前状态不接受这个动作，已刷新可用动作。",
     growth_source_unavailable:"这条记录的原来源已不可读取，内容暂不展示。",
     growth_source_expired:"原来源已过期。",
     growth_source_revoked:"原来源已撤回。",
+    source_scope_mismatch:"原始依据所属会话范围与当前视图不一致。",
     source_unavailable:"原来源不可读取。", source_expired:"原来源已过期。", source_revoked:"原来源已撤回。",
+    source_not_found:"原来源已不存在。", source_not_active:"原来源尚未生效。",
+    source_reference_mismatch:"原来源版本已变化。", source_reference_invalid:"原来源标识无效。",
+    source_audience_denied:"当前对象无权读取原来源。", source_content_changed:"原来源内容已变更。",
+    source_dependency_unavailable:"原来源的上游依据已不可读取。",
     source_dependency_expired:"原来源的依赖已过期。",
+    source_dependency_cycle:"原来源的依据链存在异常循环。",
+    source_owner_unavailable:"原来源提供方暂不可用。", source_owner_invalid:"原来源校验未通过。",
+    memory_activity_receipt_invalid:"原始活动记录无效。",
+    memory_activity_receipt_unavailable:"原始活动记录已不可读取。",
+    memory_activity_receipt_unconfirmed:"原始活动尚未确认完成。",
+    memory_activity_receipt_changed:"原始活动记录已变更。",
+    journal_dependency_changed:"关联的日记记录已修改或撤回。",
+    journal_unavailable:"关联的日记记录已不可读取。",
+    life_context_scope:"原始经历记录所属会话范围与当前视图不一致。",
+    life_context_not_active:"原始经历记录当前尚未生效。",
     growth_review_unavailable:"这条审阅依据已不可读取，只能不采纳。",
     growth_review_conflict:"这条审阅已有结论，已刷新。",
     growth_view_stale:"记录视图已变化，已重新读取。",
@@ -118,6 +136,40 @@ window.CompanionLearningPage = (() => {
   const e = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const problem = code => Object.assign(new Error(errors[code] || "当前状态未能确认，请刷新核对。"), {code});
   const reason = code => errors[code] || (code ? "当前状态未能确认，请刷新核对。" : "暂无具体原因");
+  const positiveInt = value => Number.isInteger(value) && value > 0 ? value : null;
+  function reviewNotice(row) {
+    const code = typeof row?.unavailable_reason === "string" ? row.unavailable_reason.trim() : "";
+    if (code === "growth_revision_conflict") {
+      const base = positiveInt(row?.base_revision);
+      const current = positiveInt(row?.current_revision);
+      const state = typeof row?.current_state === "string" ? row.current_state.trim() : "";
+      const fromBase = base ? `这条基于第 ${base} 版的进展建议已过期，直接不采纳清理即可。`
+        : "这条基于旧版本的进展建议已过期，直接不采纳清理即可。";
+      if (state === "achieved") {
+        return `${current ? `该成长目标已达成（当前第 ${current} 版）` : "该成长目标已达成"}，${fromBase}`;
+      }
+      if (state === "retired") {
+        return `${current ? `该成长目标已归档（当前第 ${current} 版）` : "该成长目标已归档"}，${fromBase}`;
+      }
+      if (state === "proposed") {
+        return `${current ? `该成长目标已修订至第 ${current} 版（待重新确认）` : "该成长目标已修订并等待重新确认"}，${fromBase}`;
+      }
+      if (current && (!base || current !== base)) {
+        return `该成长目标已更新至第 ${current} 版，${fromBase}`;
+      }
+      return "该成长目标已更新至新版本，这条基于旧版本的进展建议已过期，直接不采纳清理即可。";
+    }
+    const text = reason(code).replace(/[。！？]+$/, "");
+    return `${text}，只能不采纳。`;
+  }
+  function reviewRejectHint(row) {
+    const code = typeof row?.unavailable_reason === "string" ? row.unavailable_reason.trim() : "";
+    if (code === "growth_revision_conflict") return "目标已更新至新版本，这条旧进展建议无法采纳。";
+    if (code === "growth_progress_receipt_changed") return "原始经历记录已变更或撤回，无法采纳。";
+    if (code === "growth_progress_review_unavailable") return "进展审阅记录已失效，无法采纳。";
+    if (code === "source_scope_mismatch" || code === "life_context_scope") return "原始依据与当前会话范围不一致，无法采纳。";
+    return "依据不可读取，无法采纳。";
+  }
   const actorLabel = id => window.CompanionProduct?.actorLabel?.(id) || (id?.startsWith("dashboard:") ? "管理员" : "授权操作者");
   const when = value => {
     if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) return "时间未知";
@@ -1043,7 +1095,8 @@ window.CompanionLearningPage = (() => {
       <p class="lea-reviews-sum"><strong>${data.reviews.length}</strong> 条待审阅</p>
       ${data.reviews.map((row, index) => {
         const blind = !!row.unavailable_reason;
-        return `<article class="lea-review${blind ? " is-blind" : ""}" style="--i:${index}"
+        const stale = row.unavailable_reason === "growth_revision_conflict";
+        return `<article class="lea-review${blind && !stale ? " is-blind" : ""}" style="--i:${index}"
           data-view-key="${e(row._rowKey||row.review_id)}">
           <header>
             <span class="lea-review-target">${e(row.growth_title || "目标已不可读取")}</span>
@@ -1051,7 +1104,7 @@ window.CompanionLearningPage = (() => {
             <span class="lea-rev">依据 v${e(row.base_revision)}</span>
             <span class="lea-review-time">${e(when(row.created_at))}</span>
           </header>
-          ${blind ? `<p class="lea-card-why">${ICON.sourceKey}<span>${e(reason(row.unavailable_reason))}——只能不采纳。</span></p>`
+          ${blind ? `<p class="lea-card-why">${ICON.sourceKey}<span>${e(reviewNotice(row))}</span></p>`
             : row.progress_note ? `<p class="lea-review-note">${e(row.progress_note)}</p>`
             : ``}
           <footer>
@@ -1061,7 +1114,7 @@ window.CompanionLearningPage = (() => {
               <span>${e(REVIEW_ACTIONS[a]?.label || "审阅记录")}</span></button>`).join("")}
           </footer>
           ${(row.actions || []).length === 1 && row.actions[0] === "reject"
-            ? `<p class="lea-review-warn">依据不可读取，无法采纳。</p>` : ""}
+            ? `<p class="lea-review-warn">${e(reviewRejectHint(row))}</p>` : ""}
         </article>`;
       }).join("")}
       ${window.CompanionAutoScroll

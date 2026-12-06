@@ -51,12 +51,14 @@ from .astrbot_host.core_reply import (
     finish_core_reply_presence,
     inject_core_reply_prompt,
     is_core_sendable_message,
+    is_task_error,
     prepare_core_reply_event,
     register_active_core_reply,
     repair_tool_call_history,
     restore_core_reply_event,
     restore_core_reply_prepared,
     suppress_recalled_turn_history,
+    task_error_code,
     unregister_active_core_reply,
 )
 from .astrbot_host.core_reply_tools import (
@@ -134,6 +136,7 @@ from companion_v2.conversation.group_llm_block import GroupLLMBlock
 from companion_v2.conversation.group_timing import SELF_MENTION
 from companion_v2.conversation import debounce_log
 from .astrbot_host.private_debounce import PrivateDebounce, PrivateDeliveryDedup
+from .astrbot_host.private_reply_decision import PrivateReplyDecision, log_decision as log_private_reply_decision
 from .astrbot_host.group_debounce import GroupDebounce, group_plain_text, replace_group_plain_text
 from companion_v2.adapters.astrbot.group import group_event_route
 from companion_v2.adapters.astrbot.voice_stt import has_external_stt_extra, read_stt_extra
@@ -145,6 +148,7 @@ from .astrbot_host.event_routing import (
 from .astrbot_host.shared_host_migration import migrate_single_target_config
 from .astrbot_host.storage_location import prepare_storage_root, resolve_data_root
 from companion_v2.product import PRODUCT_VERSION
+from companion_v2.execution.models import TaskError
 from companion_v2.diagnostics.inbound import InboundNoReplyLedger, SUPPRESSED, UNMET
 from companion_v2.conversation.private_reply_context import merged_input_sequence
 from .astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
@@ -200,6 +204,7 @@ CORE_REPLY_SEND_DENIAL_HINTS = {
     "host_not_running": "共享宿主未在运行，本条回复作废",
     "host_terminated": "共享宿主正在停止，本条回复作废",
     "host_target_mismatch": "本轮回复的目标在生成期间改变，本条回复作废",
+    "host_connection_changed": "该账号的原生连接在热重载前后已被替换，本条回复作废（不会补发）",
     "core_reply_target_changed": "本轮回复的目标在准入之后改变，本条回复作废",
     "core_reply_event_changed": "原生事件在准入之后改变，本条回复作废",
     "core_reply_context_changed": "身份、路由或角色在准入之后改变，本条回复作废",
@@ -326,13 +331,14 @@ class PrivateCompanionV2StagingPlugin(Star):
         try:
             super().__init__(context, config)
             self._host_start_task = None
-            self._core_reply_owner = object()
+            self._core_reply_owner = None
             self._startup_failure_key = None
             self._startup_failure_at = 0.0
             self._session_settings_warm_task = None
             self._qzone_life_publisher = None
             self._qzone_credential_watch = None
             self._dsh_tasks = None
+            self._kv_prefix_drift_guard = None
             self.config = config if config is not None else {}
             default_data_root = resolve_data_root(Path(StarTools.get_data_dir(PLUGIN_NAME)).resolve())
             data_root = prepare_storage_root(default_data_root, self.config)
@@ -378,6 +384,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         global _ACTIVE_EXTENSION_API
         if _ACTIVE_EXTENSION_API is getattr(self, "extension_api", None):
             _ACTIVE_EXTENSION_API = None
+        kv_guard = getattr(self, "_kv_prefix_drift_guard", None)
+        self._kv_prefix_drift_guard = None
+        if kv_guard is not None:
+            try:
+                kv_guard.clear()
+            except Exception:
+                pass
         retire_reset_marker = getattr(self, "_retire_context_reset_marker", None)
         if callable(retire_reset_marker):
             try:
@@ -531,6 +544,29 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._private_debounce = manager
         return manager
 
+    def _private_reply_decider(self):
+        decider = getattr(self, "_private_reply_decision", None)
+        if decider is None:
+            decider = self._private_reply_decision = PrivateReplyDecision()
+        return decider
+
+    async def _assess_private_reply(self, manager, reservation, event, plan, *, event_ref):
+        pending = reservation.pending
+        pending.waiting_for_reply_input = True
+        try:
+            application = getattr(getattr(self.staging, "session", None), "application", None)
+            assessment = await self._private_reply_decider().assess(event, plan, application, event_ref=event_ref)
+            if pending.force_ready:
+                return "ready", None
+            if assessment.action != "wait":
+                return "ready", assessment
+            log_private_reply_decision(event_ref, "wait", assessment.reason)
+            status = await manager.wait_for_reply_input(
+                reservation, event, seconds=plan.private_reply_decision.wait_seconds)
+            return status, assessment
+        finally:
+            pending.waiting_for_reply_input = False
+
     def _group_debounce_manager(self):
         manager = getattr(self, "_group_debounce", None)
         if manager is None:
@@ -575,7 +611,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     def _core_reply_followup_guard(self):
         guard = getattr(self, "_core_followup_guard", None)
         if guard is None:
-            guard = CoreReplyFollowUpGuard()
+            guard = CoreReplyFollowUpGuard(host_context=getattr(self, "context", None))
             self._core_followup_guard = guard
         return guard
 
@@ -1346,22 +1382,54 @@ class PrivateCompanionV2StagingPlugin(Star):
         await handle_command(self, event)
 
     def _core_reply_owner_token(self):
-        token = getattr(self, "_core_reply_owner", None)
-        if token is None:
-            token = object()
-            self._core_reply_owner = token
+        # The token captures the running shared host session as well as this
+        # plugin instance. A reload that keeps the instance but rebuilds
+        # ``staging.session`` swaps the delivery callbacks (application, lease
+        # and connection watcher) without changing the instance, so an in-flight
+        # reply must be able to notice that handover too.
+        session = getattr(getattr(self, "staging", None), "session", None)
+        cached = getattr(self, "_core_reply_owner", None)
+        if cached is not None and cached[0] is session:
+            return cached[1]
+        token = object()
+        self._core_reply_owner = (session, token)
         return token
 
     def _core_reply_delivery_callbacks(self, event, prepared, *, target):
         event_ref = prepared.get("event_ref")
         origin_key = prepared.get("origin_key")
         channel = prepared.get("channel")
-        session = getattr(self.staging, "session", None)
+
+        def current_session():
+            return getattr(self.staging, "session", None)
+
+        def assert_current_connection():
+            session = current_session()
+            if session is None:
+                raise TaskError("host_not_running", "the shared host is not running")
+            session.assert_connection_current(prepared)
+
+        install_session = current_session()
+
+        async def wait_current_connection_changed():
+            # Only installed while a session exists, so the fallback is never
+            # None here: prefer the session running now (a rebuilt session inside
+            # the same instance must be watched too) and never return early --
+            # returning would cancel a healthy turn.
+            session = current_session() or install_session
+            await session.wait_connection_changed(prepared)
+
         connection_callbacks = {}
         if prepared.get("connection_lease") is not None:
+            # Without a running session there is nothing to watch yet. Leaving
+            # ``wait_connection_changed`` as None keeps the guard from cancelling
+            # this turn immediately or from waiting forever; ``_adopt_core_reply_delivery``
+            # re-installs a real watcher as soon as a session takes over.
             connection_callbacks = {
-                "assert_connection_current": lambda: session.assert_connection_current(prepared),
-                "wait_connection_changed": lambda: session.wait_connection_changed(prepared),
+                "assert_connection_current": assert_current_connection,
+                "wait_connection_changed": (
+                    wait_current_connection_changed if install_session is not None else None
+                ),
             }
 
         async def authorize_core_send(current):
@@ -1386,7 +1454,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             dsh = getattr(self, "_dsh_tasks", None)
             if dsh is not None:
                 dsh.confirm_sent(event, text)
-            observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
+            observer = getattr(current_session(), "core_reply_observations", None)
             if observer is not None:
                 observer.output(current, text, state="send_returned")
 
@@ -1397,10 +1465,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 observe_core_reply_delivery(event, stage)
                 if stage in {"started", "stream_started", "returned"}:
                     presence_stage = "returned" if stage == "returned" else "delivering"
-                    observe_native_reply_presence(getattr(session, "application", None), prepared, presence_stage)
+                    observe_native_reply_presence(getattr(current_session(), "application", None), prepared, presence_stage)
 
         def finish_core_reply_end():
-            application = getattr(getattr(self.staging, "session", None), "application", None)
+            application = getattr(current_session(), "application", None)
             observe_native_reply_presence(application, prepared, "finished")
 
         def release_followups_on_recall(aborted_event):
@@ -1438,7 +1506,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             from .astrbot_host.core_reply_voice import prepare_core_reply_voice_message
             from .astrbot_host.core_reply_reaction_delivery import prepare_core_reaction_message
             from .astrbot_host.core_reply_outbound import prepare_core_reply_outbound_message
-            session = getattr(self.staging, "session", None)
+            session = current_session()
             message = await prepare_core_reaction_message(
                 event, message, authorize=authorize,
                 segment_index=segment_index, segment_count=segment_count)
@@ -1453,8 +1521,17 @@ class PrivateCompanionV2StagingPlugin(Star):
             return prepare_core_reply_outbound_message(
                 event, current, message, segment_index=segment_index)
 
-        observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
-        application = getattr(getattr(self.staging, "session", None), "application", None)
+        def submit_core_media(work):
+            session = current_session()
+            observer = getattr(session, "core_reply_observations", None)
+            submit = getattr(observer, "submit", None)
+            if callable(submit):
+                return submit(work)
+            if session is None or getattr(session, "application", None) is None:
+                raise RuntimeError("shared host session is not running")
+            return work()
+
+        application = getattr(current_session(), "application", None)
         return {
             **connection_callbacks,
             "authorize": authorize_core_send,
@@ -1465,7 +1542,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             "on_recall_abort": release_followups_on_recall,
             "has_surviving_followups": has_surviving_followups,
             "prepare_send": prepare_core_voice,
-            "media_submit": getattr(observer, "submit", None),
+            "media_submit": submit_core_media,
             "application": application,
             "astrbot_context": getattr(self, "context", None),
         }
@@ -1484,22 +1561,79 @@ class PrivateCompanionV2StagingPlugin(Star):
             target = None
         owner = self._core_reply_owner_token()
         changed_owner = state.get("owner") is not owner
+        # A denial outlives this call. ``on_decorating_result`` re-enters adoption
+        # under the same owner, and a second hot reload can hand the turn to yet
+        # another instance; reading the denial back keeps both passes from
+        # re-installing the watcher and washing the guard away.
+        rebind_denied_error = state.get("_rebind_denied_error")
         if changed_owner:
             prepared = restore_core_reply_prepared(prepared)
+            # A half-started replacement must never take ownership: switching the
+            # owner before its shared host session can authorize would fence this
+            # turn behind an instance that cannot deliver it.
+            session = getattr(self.staging, "session", None)
+            application = getattr(session, "application", None)
+            if session is None or application is None:
+                return False
+            require_running = getattr(application, "require_running", None)
+            if callable(require_running):
+                try:
+                    require_running()
+                except BaseException as error:
+                    if is_task_error(error):
+                        return False
+                    raise
+            if rebind_denied_error is None and prepared.get("connection_lease") is not None:
+                rebind = getattr(session, "rebind_connection_lease", None)
+                if callable(rebind):
+                    try:
+                        prepared = rebind(prepared)
+                    except BaseException as error:
+                        code = task_error_code(error)
+                        if code in {"host_not_running", "host_account_offline"}:
+                            # Transient: the account may still come online under
+                            # this very connection.  Keep the previous owner so a
+                            # later attempt can rebind; a send attempted while the
+                            # account stays offline is refused before delivery.
+                            return False
+                        if code == "host_connection_changed":
+                            # Irreversible: the underlying connection was replaced.
+                            # Adopt the owner so the new instance records the
+                            # denial, but never let a background watcher cancel
+                            # this turn around authorize_delivery / on_denied.
+                            rebind_denied_error = error
+                        else:
+                            raise
         callbacks = self._core_reply_delivery_callbacks(event, prepared, target=target)
+        if rebind_denied_error is not None:
+            denied = rebind_denied_error
+
+            def refuse_rebind_denied():
+                raise denied
+
+            callbacks["wait_connection_changed"] = None
+            callbacks["assert_connection_current"] = refuse_rebind_denied
         if not adopt_core_reply_event(event, owner=owner, prepared=prepared, **callbacks):
             return False
+        if rebind_denied_error is not None:
+            # Keep the denial on the turn itself so every later adoption -- the
+            # same owner in ``on_decorating_result`` or a newer instance after
+            # another reload -- still refuses to send and never re-arms a watcher.
+            state["_rebind_denied_error"] = rebind_denied_error
         if prepared.get("channel") == "group":
             try:
                 application = getattr(getattr(self.staging, "session", None), "application", None)
                 participation = getattr(getattr(application, "tools", None), "group_participation", None)
                 admission = getattr(participation, "admission", None)
-                observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
                 if admission is not None:
                     adopt_core_reply_tracking(
                         event, admission=admission, now=self.staging.now,
-                        submit=getattr(observer, "submit", None), prepared=prepared,
-                        reopen=changed_owner)
+                        submit=callbacks.get("media_submit"), prepared=prepared,
+                        # A rebind denial is irreversible: the turn is already
+                        # fenced for this delivery, so reopening the group
+                        # tracking as in-flight would promise a send that can
+                        # never happen.
+                        reopen=changed_owner and rebind_denied_error is None)
             except Exception:
                 logger.warning("[CompanionV2] 核心群回复跟踪接管失败", exc_info=True)
         return True
@@ -1719,6 +1853,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 debounce_pending = candidate_manager.reserve(target_key, event, caption, attachments=attachments)
                 if debounce_pending is not None:
                     debounce_manager = candidate_manager
+        if channel == "private" and debounce_pending is None:
+            existing_debounce = getattr(self, "_private_debounce", None)
+            if isinstance(existing_debounce, PrivateDebounce):
+                existing_debounce.release_reply_wait(target_key)
         forward_parse_task = None
         if event_has_forward:
             if debounce_pending is not None:
@@ -1873,6 +2011,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             suppress_default_reply(event)
         core_reply_plan = None
         debounced_entries = None
+        private_assessment = None
+        private_decision_settings = None
         if debounce_pending is not None:
             try:
                 prepare_context = getattr(self.staging, "prepare_core_reply_context", None)
@@ -1886,6 +2026,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 if context_result is not None and context_result.failure is None:
                     core_reply_plan = context_result.unwrap()
                     policy = getattr(core_reply_plan, "debounce", None)
+                    private_decision_settings = getattr(core_reply_plan, "private_reply_decision", None)
                 else:
                     policy = None
                 burst_has_forwards = event_has_forward or any(
@@ -1894,6 +2035,11 @@ class PrivateCompanionV2StagingPlugin(Star):
                 )
                 effective_policy = forward_burst_debounce_policy(
                     policy, has_forwards=burst_has_forwards)
+                judge_private_text = (private_decision_settings is not None and private_decision_settings.enabled
+                                      and plain_text is not None and not burst_has_forwards)
+                if judge_private_text and (effective_policy is None or not effective_policy.enabled):
+                    from companion_v2.conversation.private_debounce import Policy
+                    effective_policy = Policy(min_seconds=0.01, max_seconds=0.01, total_seconds=0.01)
                 status = await debounce_manager.configure(
                     debounce_pending, event, effective_policy,
                     context=getattr(core_reply_plan, "context", None),
@@ -1903,6 +2049,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                     status = await debounce_manager.wait_for_resolution(debounce_pending, event)
                 if status == "active":
                     status = await debounce_manager.wait_for_quiet(debounce_pending, event)
+                    if (status == "ready" and judge_private_text and len(debounce_pending.pending.entries) == 1
+                            and not debounce_pending.pending.force_ready):
+                        status, private_assessment = await self._assess_private_reply(
+                            debounce_manager, debounce_pending, event, core_reply_plan, event_ref=event_ref)
                     if status == "ready":
                         debounced_entries = await debounce_manager.finish(debounce_pending, event)
                         if debounced_entries is None:
@@ -2019,10 +2169,22 @@ class PrivateCompanionV2StagingPlugin(Star):
         application = getattr(getattr(self.staging, "session", None), "application", None)
         decision = await prepare_core_reply_decision(event, prepared, application=application, now=self.staging.now)
         closing = {"suppress_reply": False, "action": "reply", "reason": "not_private"}
+        private_silent = False
         if channel == "private":
+            context_key = getattr(prepared.get("context"), "key", None)
+            if private_assessment is not None and private_assessment.context_key != context_key:
+                private_assessment = None
             try:
-                closing = await prepare_private_closing_decision_async(
-                    event, prepared, application=application, now=self.staging.now)
+                if private_assessment is None or private_assessment.closing is None:
+                    closing = await prepare_private_closing_decision_async(
+                        event, prepared, application=application, now=self.staging.now)
+                else:
+                    closing = private_assessment.closing
+                    prepared["private_closing"] = closing
+                    if closing.get("instruction"):
+                        prepared["prompt_instruction"] = (
+                            str(prepared.get("prompt_instruction") or "") + "\n\n" + closing["instruction"]
+                        ).strip()
                 if (not closing.get("suppress_reply") and closing.get("categories")
                         and closing.get("status") == "ok"):
                     from companion_v2.conversation.private_closing import CLOSING_TAG_INSTRUCTION
@@ -2032,6 +2194,19 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception as error:
                 logger.warning("[CompanionV2] 私聊收尾判断暂不可用，继续核心回复 event_ref=%s error_type=%s",
                                event_ref, type(error).__name__)
+            if private_assessment is not None and not closing.get("suppress_reply"):
+                action, reason = private_assessment.action, private_assessment.reason
+                if action == "silent":
+                    private_silent = self._private_reply_decider().allow_silent(
+                        context_key, max_per_hour=private_decision_settings.max_silent_per_hour)
+                    if not private_silent:
+                        action, reason = "reply", "silence_limit"
+                elif action == "wait":
+                    action, reason = "reply", "wait_ended"
+                log_private_reply_decision(event_ref, action, reason)
+            decider = getattr(self, "_private_reply_decision", None)
+            if decider is not None and not private_silent and not closing.get("suppress_reply"):
+                decider.note_reply(context_key)
             try:
                 model_tag_note = self._harassment_guard().model_tag_instruction(self.staging.runtime)
                 if model_tag_note:
@@ -2040,7 +2215,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                     ).strip()
             except Exception:
                 pass
-        suppress_reply = bool(decision.get("suppress_reply") or closing.get("suppress_reply"))
+        suppress_reply = bool(decision.get("suppress_reply") or closing.get("suppress_reply") or private_silent)
 
         if (channel == "group" and group_admission is not None and group_admission.get("reason") == "repeat"
                 and not suppress_reply):
@@ -2064,9 +2239,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 self._observe_core_phase(prepared, "completed")
             return
 
+        delivery_callbacks = self._core_reply_delivery_callbacks(event, prepared, target=target)
         prepare_core_reply_event(
             event, prepared, owner=self._core_reply_owner_token(),
-            **self._core_reply_delivery_callbacks(event, prepared, target=target))
+            **delivery_callbacks)
         observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
         media = getattr(observer, "media", None)
         if callable(media):
@@ -2082,12 +2258,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         if channel == "group" and group_admission is not None:
             application = getattr(getattr(self.staging, "session", None), "application", None)
             participation = getattr(getattr(application, "tools", None), "group_participation", None)
-            observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
             if participation is not None:
                 prepare_core_reply_tracking(
                     event, prepared, admission=participation.admission, now=self.staging.now,
                     reason=group_admission.get("reason", ""), mentioned=group_admission.get("mentioned", False),
-                    submit=getattr(observer, "submit", None))
+                    submit=delivery_callbacks.get("media_submit"))
         prepare_core_reply_segmentation(event)
         self._observe_session(event)
         if suppress_reply:
@@ -2098,6 +2273,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                     "mode": "skip", "reason": "Laya 判断本轮行动为 " + action,
                     "act": "", "signature": "", "source": "laya", "decision_action": action})
                 reason_code, stage = "laya_" + action, "decision"
+            elif private_silent:
+                reason_code, stage = "private_reply_decision_silent", "decision"
             else:
                 action = str(closing.get("action") or "silent")
                 reason_code = "private_closing_" + str(closing.get("reason") or "closing")
@@ -2107,12 +2284,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                 submit=getattr(observer, "submit", None), now=self.staging.now)
             self._observe_core_phase(prepared, "completed")
             self._record_no_reply(event, reason_code, origin_key=origin_key,
-                channel=channel, event_ref=event_ref, stage=stage, turn=prepared.get("turn_id"), expected=False)
+                channel=channel, event_ref=event_ref, stage=stage, turn=prepared.get("turn_id"), expected=private_silent)
             restore_core_reply_event(event)
             if decision.get("suppress_reply"):
                 logger.info("[CompanionV2] Laya 决策跳过主模型 event_ref=%s turn_id=%s action=%s",
                             event_ref, prepared.get("turn_id"), action)
-            else:
+            elif not private_silent:
                 logger.info("[CompanionV2] 私聊收尾判断跳过主模型 event_ref=%s turn_id=%s action=%s reason=%s",
                             event_ref, prepared.get("turn_id"), action, closing.get("reason"))
             return
@@ -2805,7 +2982,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         # the point where withheld text goes back before the tool runs. Neither
         # install raises; a host that cannot host the gate keeps today's delivery,
         # and the send-side net still applies.
-        observe_core_tool_dispatch_begin(event, run_context)
+        observe_core_tool_dispatch_begin(event, run_context, on_failure=lambda: self._observe_core_failure(event))
         install_core_reply_turn(event, run_context)
         # Outside the turn gate on purpose: a turn V2 declined has no gate, and it
         # is the turn where the model can still ask for a tool this request never
@@ -2852,7 +3029,10 @@ class PrivateCompanionV2StagingPlugin(Star):
             from .astrbot_host.qq_pre_reply_reaction import clear_pre_reply_reaction
             await clear_pre_reply_reaction(event, reason="recall_aborted")
             unregister_active_core_reply(event)
-        self._observe_core_phase(prepared, "completed" if getattr(response, "role", None) == "assistant" else "failed")
+        if getattr(response, "role", None) == "assistant":
+            self._observe_core_phase(prepared, "completed")
+        else:
+            self._observe_core_failure(event)
         # Empty/error results can end the runner without a final send hook.
         # A subsequent native delivery reopens the observation phase itself.
         finish_core_reply_tracking(event, log_completion=False)
@@ -2943,6 +3123,29 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.telegram_request import protect_telegram_request
         protect_telegram_request(event, req)
 
+    def _kv_prefix_guard(self):
+        guard = getattr(self, "_kv_prefix_drift_guard", None)
+        if guard is None:
+            from .astrbot_host.kv_prefix_drift_guard import KVPrefixDriftGuard
+            guard = KVPrefixDriftGuard()
+            self._kv_prefix_drift_guard = guard
+        return guard
+
+    # Purely read-only observation after every request hook (including third-party
+    # hooks and canonical tool sorting). Never mutates req and never touches SQLite.
+    @filter.on_llm_request(priority=-1000002)
+    async def observe_companion_kv_prefix_drift(self, event: AstrMessageEvent, req):
+        try:
+            from .astrbot_host.dsh.provenance import is_internal
+            if is_internal(event):
+                return
+            from .astrbot_host.kv_prefix_drift_guard import observe_core_request_kv_prefix_drift
+            staging_now = getattr(getattr(self, "staging", None), "now", None)
+            clock = (lambda: staging_now().astimezone()) if callable(staging_now) else None
+            observe_core_request_kv_prefix_drift(self._kv_prefix_guard(), event, req, now=clock)
+        except Exception:
+            pass
+
     # AstrBot rebuilds image notices after the request hooks; the assembled messages get the same pass.
     @filter.on_agent_begin(priority=-1000001)
     async def protect_companion_telegram_messages(self, event: AstrMessageEvent, run_context):
@@ -2968,11 +3171,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         await close_core_reply_turn(event)
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         if isinstance(state, dict):
+            getter = getattr(event, "get_result", None)
+            result = getter() if callable(getter) else None
+            runner_error = getattr(getattr(result, "result_content_type", None), "name", None) == "AGENT_RUNNER_ERROR"
+            if runner_error:
+                self._observe_core_failure(event)
             if not state.get("delivery_guard_active"):
-                getter = getattr(event, "get_result", None)
-                result = getter() if callable(getter) else None
-                if getattr(getattr(result, "result_content_type", None), "name", None) == "AGENT_RUNNER_ERROR":
-                    self._observe_core_phase(state.get("prepared"), "failed")
+                if runner_error:
                     restore_core_tool_dispatch(event)
                     finish_core_reply_tracking(event)
                     finish_core_reply_telemetry(event, delivery=state)
@@ -3085,6 +3290,16 @@ class PrivateCompanionV2StagingPlugin(Star):
                 phase(prepared, state)
             except Exception:
                 pass
+
+    def _observe_core_failure(self, event):
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepared = state.get("prepared") if isinstance(state, dict) else None
+        if not isinstance(prepared, dict) or state.get("_generation_failure_observed"):
+            return
+        state["_generation_failure_observed"] = True
+        self._observe_core_phase(prepared, "failed")
+        logger.info("[CompanionV2] AstrBot 核心回复阶段结束 event_ref=%s generation_state=failed",
+                    prepared.get("event_ref", "unknown"))
 
     def _finalize_trailing_user_feedback(self, prepared_meta, trailing_meta):
         """Finalize deferred style/sticker feedback post-LLM.
@@ -3376,6 +3591,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                 await automatic_backup.close()
             except Exception as error:
                 logger.warning("[CompanionV2] 自动滚动备份停机清理失败 error_type=%s", type(error).__name__)
+        kv_guard = getattr(self, "_kv_prefix_drift_guard", None)
+        self._kv_prefix_drift_guard = None
+        if kv_guard is not None:
+            try:
+                kv_guard.clear()
+            except Exception:
+                pass
         retire_reset_marker = getattr(self, "_retire_context_reset_marker", None)
         if retire_reset_marker is not None:
             retire_reset_marker()

@@ -1,6 +1,7 @@
 """V2 live speech services."""
 from __future__ import annotations
 from .common import *
+from companion_v2.runtime.windows_job_object import run_subprocess_in_host_job
 
 class LiveSpeechMethods:
 
@@ -275,7 +276,7 @@ class LiveSpeechMethods:
         if not ffplay:
             return False
         try:
-            result = subprocess.run([ffplay, '-nodisp', '-autoexit', '-loglevel', 'error', audio_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='ignore', check=False, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0)
+            result = run_subprocess_in_host_job([ffplay, '-nodisp', '-autoexit', '-loglevel', 'error', audio_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='ignore', check=False, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0)
         except Exception as e:
             logger.debug('[B站直播] ffplay 播放 TTS 失败: %s', e)
             return False
@@ -294,7 +295,7 @@ class LiveSpeechMethods:
         env = dict(os.environ)
         env['BILI_LIVE_TTS_AUDIO_PATH'] = audio_path
         try:
-            result = subprocess.run([powershell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='ignore', check=False, env=env, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            result = run_subprocess_in_host_job([powershell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='ignore', check=False, env=env, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except Exception as e:
             logger.debug('[B站直播] PowerShell MediaPlayer 播放 TTS 失败: %s', e)
             return False

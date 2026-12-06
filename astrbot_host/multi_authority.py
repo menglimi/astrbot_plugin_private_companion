@@ -31,6 +31,9 @@ VERIFIED_RUNTIME = "astrbot.multi.verified_runtime.v1"
 HOST_ID = "astrbot-native"
 DELIVERY = "message.delivery"
 _AUTHORITY_METADATA_TABLES = frozenset({"runtime_metadata"})
+_AUTHORITY_CONTEXT_TABLES = frozenset({
+    "runtime_metadata", "conversation_routes", "persona_binding_events",
+})
 
 
 class MultiAuthority:
@@ -40,10 +43,6 @@ class MultiAuthority:
         self.private_session_lookup = private_session_lookup
         self.identities, self.personas = PersistentIdentityDirectory(runtime), PersonaDirectory(runtime)
         self.core_target_id = None
-        # Page handlers re-resolve the same target context on every request.
-        # Entries carry the metadata write epoch so any committed mutation
-        # invalidates them; bounded below to keep a large directory flat.
-        self._context_cache = {}
         # 私聊权限默认值的读取器；由会话在应用装配好之后挂上。没挂上时保持旧行为
         # （配置能力表里有的就签发），不让"没挂"变成"新用户全都没权限"。
         self.private_access = None
@@ -518,19 +517,17 @@ class MultiAuthority:
     def context(self, target_id, role_id):
         target = self.target(target_id)
         role_id = self.settings.canonical_role_id(role_id)
-        cache_key = (target.target_id, role_id, getattr(self.settings, "fingerprint", ""))
-        epoch = getattr(self.runtime, "write_epoch", 0)
-        cached = self._context_cache.get(cache_key)
-        if cached is not None and cached[0] == epoch:
-            return cached[1]
-        context = self._context_uncached(target, role_id)
-        # Never cache a context resolved inside an uncommitted write; its rows
-        # may still change when the outer transaction commits.
-        if getattr(self.runtime, "_write_depth", 0) == 0:
-            if len(self._context_cache) >= 2048:
-                self._context_cache.clear()
-            self._context_cache[cache_key] = (epoch, context)
-        return context
+        # Route through the shared revision cache: it already bypasses on an
+        # active write transaction or a read snapshot that trails the writer,
+        # so a context updated inside a transaction is never served from a
+        # previously warmed entry.
+        return cached_read(
+            self.runtime,
+            ("multi_authority.context", target.target_id, role_id,
+             getattr(self.settings, "fingerprint", "")),
+            _AUTHORITY_CONTEXT_TABLES,
+            lambda: self._context_uncached(target, role_id),
+        )
 
     def _context_uncached(self, target, role_id):
         if isinstance(target, GroupTarget):

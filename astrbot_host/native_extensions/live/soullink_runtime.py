@@ -12,6 +12,7 @@ import time
 from typing import Any, Callable
 
 from astrbot.api import logger
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 
 
 class SoullinkRuntimeBridge:
@@ -74,6 +75,7 @@ class SoullinkRuntimeBridge:
                 stderr=asyncio.subprocess.PIPE,
                 creationflags=creationflags,
             )
+            attach_process_to_host_job(self.process)
             self.started_at = time.time()
             self._reader_task = asyncio.create_task(self._read_stdout())
             self._stderr_task = asyncio.create_task(self._read_stderr())

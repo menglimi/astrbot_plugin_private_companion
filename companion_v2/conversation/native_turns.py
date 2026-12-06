@@ -6,7 +6,7 @@ reply batches or platform receipts, and do not run a model or send a message.
 
 import asyncio
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import threading
 import time
@@ -372,34 +372,35 @@ def latest_role_contexts(runtime, *, kind, limit=8):
     return resolve_rows_context(runtime, rows)
 
 
-def has_open_turn(runtime, context_key, *, scope_kind=None):
-    """True when any admitted turn for this context is still prepared or running."""
+def has_open_turn(runtime, context_key, *, scope_kind=None, after=None):
+    """True when an open turn for this context advanced after the given cutoff."""
     if not turns_available(runtime):
         return False
 
-    def _load() -> bool:
+    def _load():
         if scope_kind:
-            return runtime.read_one(
-                """SELECT 1 FROM conversation_native_turns
+            row = runtime.read_one(
+                """SELECT MAX(phase_at) AS active_at FROM conversation_native_turns
                    WHERE scope_kind = ? AND context_key = ?
-                     AND generation_state IN ('prepared', 'running')
-                   LIMIT 1""",
+                     AND generation_state IN ('prepared', 'running')""",
                 (scope_kind, context_key),
-            ) is not None
-        return runtime.read_one(
-            """SELECT 1 FROM conversation_native_turns
+            )
+        else:
+            row = runtime.read_one(
+                """SELECT MAX(phase_at) AS active_at FROM conversation_native_turns
                WHERE context_key = ?
-                 AND generation_state IN ('prepared', 'running')
-               LIMIT 1""",
-            (context_key,),
-        ) is not None
+                 AND generation_state IN ('prepared', 'running')""",
+                (context_key,),
+            )
+        return row["active_at"] if row is not None else None
 
-    return cached_read(
+    active_at = cached_read(
         runtime,
         ("native_turns.has_open_turn", scope_kind or "", context_key),
         _NATIVE_TURN_TABLES,
         _load,
     )
+    return bool(active_at and (after is None or active_at > after))
 
 
 def latest_turn_activity(runtime, context_key, *, end=None, after=None):
@@ -450,13 +451,19 @@ def latest_assistant_reply_at(runtime, context_key, *, end=None):
         return None
 
 
-def foreground_busy(runtime, context):
+def open_turn_cutoff(at):
+    return stamp(at - timedelta(seconds=_INFLIGHT_TTL_SECONDS))
+
+
+def foreground_busy(runtime, context, *, at=None):
     if has_inflight_turn(runtime, context.key):
         return True
-    if has_open_turn(runtime, context.key, scope_kind=context.scope.kind.value):
+    cutoff = open_turn_cutoff(at) if at is not None else None
+    if has_open_turn(runtime, context.key, scope_kind=context.scope.kind.value, after=cutoff):
         return True
     row = latest_scope(runtime, context.scope)
-    return row is not None and row["generation_state"] in ("prepared", "running")
+    return bool(row is not None and row["generation_state"] in OPEN_TURN_STATES
+                and (cutoff is None or row["phase_at"] > cutoff))
 
 
 def input_event(messages, row, at):

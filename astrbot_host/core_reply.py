@@ -22,6 +22,7 @@ from companion_v2.foundation.outcome import Outcome
 logger = logging.getLogger(__name__)
 
 CORE_REPLY_CONTEXT_EXTRA = "_companion_v2_core_reply_context"
+_COMPANION_PLUGIN_NAME = "astrbot_plugin_private_companion"
 # Pre-send verification rejections that intentionally silence an outbound reply
 # rather than representing a transport or authorization fault. Suppressing them
 # cleanly at the send boundary avoids bubbling unhandled TaskError tracebacks
@@ -72,8 +73,42 @@ def is_core_delivery_guard_active(event: Any, state: Mapping[str, Any] | None = 
     return bool(isinstance(state, Mapping) and state.get("delivery_guard_active"))
 
 
+def is_task_error(error: Any) -> bool:
+    """Recognize a TaskError even when hot reload produced a second class object.
+
+    A plugin reload re-executes ``companion_v2.execution.models``, so an error
+    raised by the previous instance is an instance of a different class object
+    with the same qualified name. ``isinstance`` alone would miss it and let a
+    retained send wrapper bypass its own denial accounting.
+    """
+    if isinstance(error, TaskError):
+        return True
+    return _foreign_task_error_code(error) is not None
+
+
+def task_error_code(error: Any) -> str | None:
+    """Return the stable diagnostic code of *error*, or ``None`` when it is not a TaskError."""
+    if isinstance(error, TaskError):
+        code = getattr(error, "code", None)
+        return code if isinstance(code, str) else None
+    return _foreign_task_error_code(error)
+
+
+def _foreign_task_error_code(error: Any) -> str | None:
+    if not isinstance(error, Exception):
+        return None
+    error_type = type(error)
+    if error_type.__name__ != "TaskError":
+        return None
+    if not str(getattr(error_type, "__module__", "")).endswith("companion_v2.execution.models"):
+        return None
+    code = getattr(error, "code", None)
+    return code if isinstance(code, str) else None
+
+
 def _is_silent_send_denial(error: BaseException) -> bool:
-    return isinstance(error, TaskError) and error.code in SILENT_SEND_DENIAL_CODES
+    code = task_error_code(error)
+    return code is not None and code in SILENT_SEND_DENIAL_CODES
 
 
 def _clear_suppressed_result_chain(event: Any) -> None:
@@ -478,35 +513,98 @@ def _require_authorization_result(result: Any) -> None:
     require(result)
 
 
+def _adopt_reloaded_owner(event: Any) -> bool:
+    """Hand off an in-flight core reply to a newly activated plugin instance after hot reload."""
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    if not isinstance(state, dict):
+        return False
+    if state.get("send_unknown") or state.get("recall_aborted"):
+        return False
+    context = state.get("astrbot_context")
+    star_getter = getattr(context, "get_registered_star", None)
+    if not callable(star_getter):
+        return False
+    try:
+        metadata = star_getter(_COMPANION_PLUGIN_NAME)
+        if metadata is None or not getattr(metadata, "activated", True):
+            return False
+        plugin = getattr(metadata, "star_cls", None)
+        if plugin is None:
+            return False
+        staging = getattr(plugin, "staging", None)
+        if getattr(staging, "_terminated", False):
+            return False
+        owner_token = getattr(plugin, "_core_reply_owner_token", None)
+        adopt = getattr(plugin, "_adopt_core_reply_delivery", None)
+        if not callable(owner_token) or not callable(adopt):
+            return False
+        if owner_token() is state.get("owner"):
+            return False
+        return bool(adopt(event))
+    except Exception:
+        logger.warning("[CompanionV2] 热重载后自动接管在途核心回复失败", exc_info=True)
+        return False
+
+
 def assert_core_reply_connection(event: Any) -> None:
     """Keep a native turn on the account connection it was admitted with."""
+    _adopt_reloaded_owner(event)
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     guard = state.get("assert_connection_current") if isinstance(state, dict) else None
     if guard is not None:
         guard()
 
 
+def _cancel_connection_watcher(state: dict) -> None:
+    """Stop any watcher a previous plugin instance left attached to this turn."""
+    old_task = state.pop("_connection_owner_task", None)
+    old_done = state.pop("_connection_owner_done", None)
+    if old_task is not None and old_done is not None:
+        try:
+            old_task.remove_done_callback(old_done)
+        except (ValueError, RuntimeError):
+            pass
+    previous = state.pop("_connection_waiter", None)
+    if previous is not None:
+        previous.cancel()
+    state.pop("_connection_prepared", None)
+
+
 def watch_core_reply_connection(event: Any) -> None:
     """Cancel only this turn when its admitted account connection is replaced."""
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     waiter = state.get("wait_connection_changed") if isinstance(state, dict) else None
+    if not isinstance(state, dict):
+        return
     if waiter is None:
+        # A reloaded owner refused to keep watching (for example an
+        # irreversible rebind denial).  A watcher installed by the previous
+        # instance must never cancel this turn behind authorize_delivery.
+        _cancel_connection_watcher(state)
+        state["wait_connection_changed"] = None
         return
     task = asyncio.current_task()
     if task is None or (state.get("_connection_owner_task") is task
                         and state.get("_connection_prepared") is state["prepared"]):
         return
-    old_task = state.pop("_connection_owner_task", None)
-    old_done = state.pop("_connection_owner_done", None)
-    if old_task is not None and old_done is not None:
-        old_task.remove_done_callback(old_done)
-    previous = state.pop("_connection_waiter", None)
-    if previous is not None:
-        previous.cancel()
+    _cancel_connection_watcher(state)
     prepared = state["prepared"]
 
     async def changed():
-        await waiter()
+        try:
+            await waiter()
+        except BaseException as error:
+            # A reload can leave a previous instance's ``TaskError`` class object
+            # here.  Recognised or not, it reports the same fact as a normal
+            # return: the admitted connection is gone.  The turn is cancelled
+            # below, exactly like any other connection change; anything that is
+            # not a TaskError is a real bug and must surface instead of hiding
+            # behind a quiet cancel.
+            if not is_task_error(error):
+                raise
+            # A recognised TaskError deliberately falls through: the watcher ends
+            # here without re-raising, and the turn is cancelled once below.
         if (event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is state
                 and state.get("prepared") is prepared and not task.done()):
             task.cancel()
@@ -622,6 +720,10 @@ def _watch_delivery_turn_end(event: Any, state: dict) -> None:
         old_task.remove_done_callback(old_callback)
 
     def delivery_net_done(_task):
+        from .core_reply_reaction_delivery import cancel_core_reaction_prefetch
+        from .core_reply_voice import cancel_pending_core_voice_segment_prefetch
+        cancel_pending_core_voice_segment_prefetch(state)
+        cancel_core_reaction_prefetch(state)
         if event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is state:
             from .core_reply_idempotency import finish_core_reply_delivery_turn
             finish_core_reply_delivery_turn(event)
@@ -749,7 +851,7 @@ def prepare_core_reply_event(
             "_original_send_streaming": getattr(event, "send_streaming", None),
         }
 
-        async def authorize_delivery() -> None:
+        async def authorize_delivery(*, notify_denial: bool = True) -> None:
             try:
                 assert_core_reply_connection(event)
                 result = await state["authorize"](state["prepared"])
@@ -758,6 +860,8 @@ def prepare_core_reply_event(
                 # that owner's authorization callback through this state.
                 state["_require_authorization_result"](result)
             except BaseException as error:
+                if not notify_denial:
+                    raise
                 callback = state.get("on_denied")
                 if not state.get("denial_notified"):
                     state["denial_notified"] = True
@@ -770,6 +874,8 @@ def prepare_core_reply_event(
                             pass
                 notify_delivery("denied")
                 raise
+
+        state["_authorize_media_prefetch"] = lambda: authorize_delivery(notify_denial=False)
 
         async def authorized_send(message: Any, *args: Any, **kwargs: Any) -> Any:
             active_req = state.get("_active_provider_request")
@@ -821,14 +927,18 @@ def prepare_core_reply_event(
 
         async def deliver_deferred_reaction(*args: Any, **kwargs: Any) -> tuple[bool, Any]:
             """Retrieve and deliver an optional separate-after reaction sticker."""
+            from .core_reply_reaction_delivery import (
+                cancel_core_reaction_prefetch,
+                prepare_deferred_core_reaction_image,
+            )
             signal = state.get("_private_input_signal")
             if signal is not None and signal.is_set():
+                cancel_core_reaction_prefetch(state)
                 return False, None
             from astrbot.core.message.components import Record
             from .core_reply_media_delivery import native_wire_message
             from .core_reply_voice import release_pending_voice_claim
             from .core_reply_idempotency import record_core_reply_delivery
-            from .core_reply_reaction_delivery import prepare_deferred_core_reaction_image
             attachment = await prepare_deferred_core_reaction_image(
                 event, authorize=authorize_delivery)
             if attachment is None:
@@ -845,7 +955,8 @@ def prepare_core_reply_event(
             except BaseException:
                 release_pending_voice_claim(event)
                 raise
-            if private_reply_interrupted(state, has_media=True):
+            if ((signal is not None and signal.is_set())
+                    or private_reply_interrupted(state, has_media=True)):
                 release_pending_voice_claim(event)
                 return False, None
             arm_private_reply_interrupt()
@@ -914,6 +1025,12 @@ def prepare_core_reply_event(
                     except Exception:
                         pass
                 return send_result
+            # Hand the turn over before anything reads or rewrites per-turn
+            # state. Adoption updates this same dict in place, so the silent /
+            # participation / interruption checks below already see the new
+            # owner, and presentation bookkeeping written further down belongs
+            # to that owner instead of being cleared by a late adoption.
+            _adopt_reloaded_owner(event)
             if state.get("silent_suppressed") or state.get("group_participation", {}).get("mode") == "skip":
                 suppress_recalled_turn_history(event)
                 return None
@@ -941,6 +1058,9 @@ def prepare_core_reply_event(
                 object.__setattr__(message, "_companion_v2_voice_source", voice_source)
             if not native_tool_checked and should_drop_native_tool_response(event, message):
                 return None
+            if sent_core_text(message).strip():
+                from .core_reply_reaction_delivery import prefetch_core_reaction_image
+                prefetch_core_reaction_image(event, message, authorize=state["_authorize_media_prefetch"])
             callback = state.get("prepare_send")
             if callback is not None:
                 message = callback(state["prepared"], message, authorize_delivery,
@@ -1025,10 +1145,7 @@ def prepare_core_reply_event(
                     observe_core_reaction_returned(event, part, submit=state.get("media_submit"))
                 except Exception:
                     pass
-            # In the default separate-after mode, the text has already been
-            # accepted by the platform.  Retrieve the optional image only now,
-            # then deliver it as its own native message so retrieval latency
-            # cannot delay the final text segment.
+            # Consume the optional image only after the primary output is sent.
             if any(sent_core_text(part).strip() for part in outbound_parts):
                 delivered_attachment, attachment_result = await deliver_deferred_reaction(*args, **kwargs)
                 if delivered_attachment:
@@ -1110,6 +1227,7 @@ def prepare_core_reply_event(
                 notify_delivery("finished")
                 restore_core_reply_event(event)
                 return None
+            _adopt_reloaded_owner(event)
             state["_presence_stream_active"] = True
             attempts_before = state["send_attempts"]
             returned_before = state["send_returns"]
@@ -1344,7 +1462,8 @@ def adopt_core_reply_event(
         # unknown or already-attempted sends stay fenced by guarded_send.
         if not state.get("send_unknown") and not state.get("send_attempts"):
             state["denial_notified"] = False
-            state["silent_suppressed"] = False
+            if not state.get("recall_aborted"):
+                state["silent_suppressed"] = False
             state["_presence_finished"] = False
             state.pop("_text_presentation", None)
             state.pop("_text_presentation_removed", None)
@@ -1375,10 +1494,7 @@ def adopt_core_reply_event(
         wait_connection_changed=wait_connection_changed,
     )
     if changed_owner:
-        previous_task = state.pop("_connection_owner_task", None)
-        previous_done = state.pop("_connection_owner_done", None)
-        if previous_task is not None and previous_done is not None:
-            previous_task.remove_done_callback(previous_done)
+        _cancel_connection_watcher(state)
     register_active_core_reply(event, prepared)
     watch_core_reply_connection(event)
     if changed_owner and on_reply_end is not None:
@@ -1442,6 +1558,10 @@ def finish_core_reply_presence(event: Any, *, force=False) -> None:
     if not force and (state.get("_presence_agent_running") or state.get("_presence_stream_active")):
         return
     state["_presence_finished"] = True
+    from .core_reply_reaction_delivery import cancel_core_reaction_prefetch
+    from .core_reply_voice import cancel_pending_core_voice_segment_prefetch
+    cancel_pending_core_voice_segment_prefetch(state)
+    cancel_core_reaction_prefetch(state)
     task, done = state.pop("_presence_owner_task", None), state.pop("_presence_task_done", None)
     if task is not None and done is not None:
         task.remove_done_callback(done)

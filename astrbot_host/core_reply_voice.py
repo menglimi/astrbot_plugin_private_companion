@@ -996,12 +996,22 @@ async def _synthesize_chunks(
     return records, last_language
 
 
-def init_core_voice_segment_prefetch(core, prepared, parts):
+def init_core_voice_segment_prefetch(core, prepared, parts, *, event=None, native_parts=False):
     """Prepare bounded concurrent TTS pre-synthesis state for multi-segment replies."""
     if not isinstance(core, dict) or not isinstance(prepared, Mapping) or len(parts) <= 1:
         return None
     policy = prepared.get("voice_reply_policy")
-    if not isinstance(policy, VoiceReplyPolicy) or policy.segment_mode != "each":
+    if not isinstance(policy, VoiceReplyPolicy):
+        return None
+    if policy.segment_mode == "whole":
+        platform = getattr(event, "get_platform_name", None)
+        get_result = getattr(event, "get_result", None)
+        result = get_result() if callable(get_result) else None
+        if (prepared.get("channel") != "private" or not callable(platform) or platform() != "aiocqhttp"
+                or policy.delivery_mode != "voice_and_text" or policy.cooldown("private")
+                or getattr(getattr(result, "result_content_type", None), "name", None) != "LLM_RESULT"):
+            return None
+    elif native_parts or policy.segment_mode != "each":
         return None
     state = {
         "parts": tuple(parts),
@@ -1014,22 +1024,90 @@ def init_core_voice_segment_prefetch(core, prepared, parts):
     return state
 
 
-async def cancel_core_voice_segment_prefetch(core):
-    """Cancel and await any unconsumed segment TTS pre-synthesis tasks."""
+def cancel_pending_core_voice_segment_prefetch(core):
+    """Detach and cancel TTS tasks when their reply ends."""
     if not isinstance(core, dict):
-        return
+        return ()
     prefetch = core.pop("_voice_segment_prefetch", None)
     if not isinstance(prefetch, dict):
-        return
+        return ()
     tasks = list(prefetch.get("tasks", {}).values())
     prefetch["tasks"] = {}
     prefetch["plans"] = {}
-    if not tasks:
-        return
     for task in tasks:
         if not task.done():
             task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+        else:
+            _observe_voice_prefetch_completion(task)
+    return tasks
+
+
+async def cancel_core_voice_segment_prefetch(core):
+    tasks = cancel_pending_core_voice_segment_prefetch(core)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _observe_voice_prefetch_completion(task):
+    if not task.cancelled():
+        task.exception()
+
+
+def _schedule_whole_reply_prefetch(
+    prefetch, event, core, prepared, policy, *, bucket, singsing, renderer, authorize,
+):
+    """Synthesize a preview of the complete turn without moving its send position."""
+    preview = core.copy()
+    authored = core.get("_voice_authored")
+    if isinstance(authored, dict):
+        if authored.get("singing"):
+            return
+        preview["_voice_authored"] = dict(authored, used=authored["used"].copy())
+    speech_parts = list(bucket["speech"])
+    parts = prefetch["parts"]
+    for part in parts[1:]:
+        extracted = _extract_segment_speech(
+            preview, part, policy, singsing=singsing, whole=True, prepared=prepared,
+        )
+        if extracted["skip_state"] is not None or extracted["singing"]:
+            return
+        if extracted["segment_speech"]:
+            speech_parts.append(extracted["segment_speech"])
+    speech = "\n".join(speech_parts).strip()
+    if singsing:
+        speech = strip_singing_provider_cue(speech)
+    chunks = speech_chunks(speech, policy.max_speech_chars, max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS)
+    if not chunks:
+        return
+    context = prepared.get("context")
+    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    report = {}
+    prefetch["whole_speech"] = speech
+    prefetch["whole_report"] = report
+    task = asyncio.create_task(
+        _synthesize_chunks(
+            event, context, chunks, policy, kind=kind, singing=False, renderer=renderer,
+            segment_index=len(parts) - 1, segment_count=len(parts), whole=True,
+            authorize=authorize, report=report,
+        ),
+        name="companion:whole-reply-voice-prefetch",
+    )
+    prefetch["tasks"][len(parts) - 1] = task
+    task.add_done_callback(_observe_voice_prefetch_completion)
+    logger.info("[CompanionV2][media] stage=prefetch event_ref=%s media=voice mode=whole",
+                prepared.get("event_ref", "unknown"))
+
+
+async def _wait_for_whole_reply_prefetch(task, signal):
+    if signal is None:
+        return await task
+    interrupted = asyncio.create_task(signal.wait())
+    try:
+        await asyncio.wait((task, interrupted), return_when=asyncio.FIRST_COMPLETED)
+        return None if signal.is_set() else await task
+    finally:
+        interrupted.cancel()
+        await asyncio.gather(interrupted, return_exceptions=True)
 
 
 def _schedule_remaining_segment_prefetch(
@@ -1238,6 +1316,13 @@ async def prepare_core_reply_voice_message(
             bucket["speech"].append(segment_speech)
             bucket["singing"] = bucket.get("singing", False) and singing
         if segment_index < segment_count - 1:
+            if (segment_index == 0 and isinstance(prefetch, dict)
+                    and segment_count == len(prefetch["parts"])):
+                _schedule_whole_reply_prefetch(
+                    prefetch, event, core, prepared, policy, bucket=bucket,
+                    singsing=singsing, renderer=renderer,
+                    authorize=core.get("_authorize_media_prefetch", authorize),
+                )
             note["state"] = "segment_deferred"
             return cleaned_message
         visible = "\n".join(bucket["visible"]).strip()
@@ -1324,12 +1409,28 @@ async def prepare_core_reply_voice_message(
                     singsing=singsing, context=context, kind=kind, renderer=renderer,
                     start_index=segment_index + 1, segment_count=segment_count,
                 )
-        records, language = await _synthesize_chunks(
-            event, context, chunks, policy,
-            kind=kind, singing=singing, renderer=renderer,
-            segment_index=segment_index, segment_count=segment_count, whole=whole,
-            authorize=None, semaphore=semaphore, report=chunk_report,
-        )
+        whole_task = prefetch["tasks"].get(segment_index) if whole and isinstance(prefetch, dict) else None
+        if whole_task is not None and not singing and prefetch["whole_speech"] == speech:
+            from .core_reply import _private_interrupt_mode
+            signal = core.get("_private_input_signal") if _private_interrupt_mode(core) == "all" else None
+            result = await _wait_for_whole_reply_prefetch(whole_task, signal)
+            if result is None:
+                note["state"] = "interrupted"
+                return cleaned_message
+            records, language = result
+            chunk_report = prefetch["whole_report"]
+            logger.info("[CompanionV2][media] stage=consume_prefetch event_ref=%s media=voice mode=whole",
+                        prepared.get("event_ref", "unknown"))
+        else:
+            if whole_task is not None:
+                whole_task.cancel()
+                await asyncio.gather(whole_task, return_exceptions=True)
+            records, language = await _synthesize_chunks(
+                event, context, chunks, policy,
+                kind=kind, singing=singing, renderer=renderer,
+                segment_index=segment_index, segment_count=segment_count, whole=whole,
+                authorize=None, semaphore=semaphore, report=chunk_report,
+            )
         note["language"] = language
     except asyncio.CancelledError:
         if claim is not None:

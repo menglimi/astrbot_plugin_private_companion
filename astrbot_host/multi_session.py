@@ -41,6 +41,9 @@ from companion_v2.conversation.reply_settings import (
 from companion_v2.conversation.private_debounce import (
     DEFAULTS as PRIVATE_DEBOUNCE_DEFAULTS, Policy as PrivateDebouncePolicy,
 )
+from companion_v2.conversation.private_reply_decision import (
+    DEFAULTS as PRIVATE_REPLY_DECISION_DEFAULTS, Settings as PrivateReplyDecisionSettings,
+)
 from companion_v2.conversation.media.review_service import image_review_profile
 from companion_v2.conversation.media.context_caption import context_caption_profile
 from companion_v2.conversation.media.image_narration import image_narration_profile
@@ -472,6 +475,7 @@ class CoreReplyPlan:
     context: TaskContext
     debounce: PrivateDebouncePolicy | None = None
     connection_lease: object = None
+    private_reply_decision: PrivateReplyDecisionSettings | None = None
 
 
 class PrivateDialogueDenied(TaskError):
@@ -820,6 +824,14 @@ class MultiHostSession:
         lease = prepared.get("connection_lease")
         if lease is not None:
             self.bridge.connections.assert_current(lease)
+
+    def rebind_connection_lease(self, prepared):
+        lease = prepared.get("connection_lease")
+        if lease is None:
+            return prepared
+        self.application.require_running()
+        rebound = self.bridge.connections.rebind_lease(lease)
+        return {**prepared, "connection_lease": rebound}
 
     async def wait_connection_changed(self, prepared):
         lease = prepared.get("connection_lease")
@@ -1351,16 +1363,22 @@ class MultiHostSession:
             context = self._select_core_reply_context(target, captured)
             self._validate_core_group_admission(group_admission, context, captured)
             debounce = None
+            private_reply_decision = None
             try:
                 snapshot = self.application.reply_settings.snapshot(
                     context.actor, context, self.now())
                 values = {name: snapshot.values[GROUP + "." + name]
                           for name in PRIVATE_DEBOUNCE_DEFAULTS}
                 debounce = private_debounce_settings(values)
+                if context.scope.kind is ScopeKind.PRIVATE:
+                    decision_values = {name: snapshot.values.get(GROUP + "." + name, default)
+                                       for name, default in PRIVATE_REPLY_DECISION_DEFAULTS.items()}
+                    private_reply_decision = PrivateReplyDecisionSettings.from_values(decision_values)
             except Exception as error:
                 logger.warning("[CompanionV2] 私聊防抖设置暂不可读，保留普通回复 error_type=%s",
                                type(error).__name__)
-            return CoreReplyOutcome.success(CoreReplyPlan(captured, context, debounce, connection_lease))
+            return CoreReplyOutcome.success(CoreReplyPlan(
+                captured, context, debounce, connection_lease, private_reply_decision))
         except TaskError as error:
             return CoreReplyOutcome.from_failure(error)
         except Exception as error:
@@ -2068,23 +2086,33 @@ class MultiHostSession:
                              target.target_id, type(error).__name__)
                 return Outcome.failed("host_core_reply_authorize_failed", "core reply authorization failed")
 
-    async def plan_calendar(self, event, target, *, mode, refresh=False):
-        from companion_v2.foundation.refs import ScopeKind
+    async def _calendar_context(self, event, target):
+        self.application.require_running()
+        captured = require(await self.bridge.capture(event))
+        if (captured.route.scope.kind is not ScopeKind.PRIVATE
+                or self.bridge.target_for_scope(captured.route.scope) != target):
+            raise TaskError("host_target_mismatch", "calendar commands require their configured private target")
+        context = self.authority.select(target, captured.route.scope, captured.role)
+        if self.application.private_access_gate.denied(context, at=self.now()):
+            raise TaskError("private_access_dialogue_denied", "this private user has no dialogue permission")
+        return captured, context
 
+    async def plan_calendar(self, event, target, *, mode, refresh=False):
         async with self._intake[target.target_id]:
-            self.application.require_running()
-            captured = require(await self.bridge.capture(event))
-            if (captured.route.scope.kind is not ScopeKind.PRIVATE
-                    or self.bridge.target_for_scope(captured.route.scope) != target):
-                raise TaskError("host_target_mismatch", "calendar generation requires its configured private target")
-            context = self.authority.select(target, captured.route.scope, captured.role)
-            if self.application.private_access_gate.denied(context, at=self.now()):
-                raise TaskError("private_access_dialogue_denied", "this private user has no dialogue permission")
+            captured, context = await self._calendar_context(event, target)
             binding = self.application.state_maintenance.bindings.get(context.key)
             if binding is None:
                 raise TaskError("planning_role_changed", "original role binding is unavailable")
             return await self.application.calendar_planning.run(context, binding[1], mode=mode,
                 slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh)
+
+    async def accept_calendar_commitment(self, event, target, *, identifier, expected_revision):
+        async with self._intake[target.target_id]:
+            captured, context = await self._calendar_context(event, target)
+            result = await asyncio.to_thread(self.application.calendar.accept_private_commitment, context,
+                identifier=identifier, expected_revision=expected_revision, event_id=captured.event_id)
+            self.application.notify()
+            return result
 
     def _record_platform_names(self, event, context):
         """Record platform display names from the already authenticated native

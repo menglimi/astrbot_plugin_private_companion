@@ -16,6 +16,7 @@ from companion_v2.storage.repositories import (
     NamespaceRepository,
     OperationRepository,
 )
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.storage.runtime import (
     SCHEMA_VERSION, StorageOpenError, StoragePathError, StorageReaderBusyError, StorageRuntime,
 )
@@ -739,6 +740,97 @@ class SlowOperationLogRateLimitTests(unittest.TestCase):
 
         self.assertTrue(observed, "the limiter never touched its state")
         self.assertTrue(all(observed), "state was read or written outside the lock")
+
+    def test_close_drain_timeout_defers_active_snapshot_to_lease(self) -> None:
+        with TemporaryDirectory(prefix="companion-v2-storage-") as temporary:
+            runtime = StorageRuntime.open(data_root=Path(temporary) / "v2-data",
+                                          installation_id=INSTALLATION_ID)
+            runtime.CLOSE_DRAIN_TIMEOUT_SECONDS = 0.02
+            runtime._reader_pool_size = 1
+            entered, closed = threading.Event(), threading.Event()
+            outcome = {}
+            runtime_closed = False
+
+            def hold_snapshot():
+                try:
+                    with runtime.read_snapshot() as connection:
+                        entered.set()
+                        closed.wait(2)
+                        outcome["value"] = connection.execute("SELECT 42").fetchone()[0]
+                    try:
+                        connection.execute("SELECT 1")
+                        outcome["after_release"] = "open"
+                    except sqlite3.ProgrammingError:
+                        outcome["after_release"] = "closed"
+                except BaseException as error:  # noqa: BLE001 - surface regressions
+                    outcome["error"] = error
+
+            worker = threading.Thread(target=hold_snapshot)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                with self.assertLogs("companion_v2.storage.runtime", level="WARNING") as captured:
+                    runtime.close()
+                runtime_closed = True
+                self.assertIn("close drain timed out", captured.output[0])
+                closed.set()
+                worker.join(2)
+                self.assertNotIn("error", outcome)
+                self.assertEqual(outcome["value"], 42)
+                self.assertEqual(outcome["after_release"], "closed")
+                self.assertEqual(runtime._active_readers, 0)
+                self.assertEqual(len(runtime._all_readers), 0)
+            finally:
+                closed.set()
+                worker.join(2)
+                if not runtime_closed:
+                    runtime.close()
+
+    def test_revision_cache_observes_writes_and_keeps_snapshot_view(self) -> None:
+        tables = frozenset({"runtime_metadata"})
+        with TemporaryDirectory(prefix="companion-v2-storage-") as temporary:
+            runtime = StorageRuntime.open(data_root=Path(temporary) / "v2-data",
+                                          installation_id=INSTALLATION_ID)
+            try:
+                with runtime.transaction() as connection:
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS runtime_metadata (key TEXT PRIMARY KEY, value TEXT)")
+                    connection.execute("INSERT INTO runtime_metadata VALUES ('probe', 'old')")
+
+                def load():
+                    return cached_read(
+                        runtime, ("probe",), tables,
+                        lambda: runtime.read_one(
+                            "SELECT value FROM runtime_metadata WHERE key = 'probe'", ())["value"],
+                    )
+
+                self.assertEqual(load(), "old")
+                with self.assertRaises(RuntimeError):
+                    with runtime.transaction() as connection:
+                        connection.execute("UPDATE runtime_metadata SET value = 'dirty' WHERE key = 'probe'")
+                        self.assertEqual(load(), "dirty")
+                        raise RuntimeError("rollback")
+                with runtime.transaction() as connection:
+                    connection.execute("UPDATE runtime_metadata SET value = 'new' WHERE key = 'probe'")
+                self.assertEqual(load(), "new")
+
+                with runtime.read_snapshot():
+                    self.assertEqual(load(), "new")
+                    done = threading.Event()
+
+                    def write_ahead():
+                        with runtime.transaction() as connection:
+                            connection.execute("UPDATE runtime_metadata SET value = 'ahead' WHERE key = 'probe'")
+                        done.set()
+
+                    worker = threading.Thread(target=write_ahead)
+                    worker.start()
+                    self.assertTrue(done.wait(2))
+                    worker.join(2)
+                    self.assertEqual(load(), "new")
+                self.assertEqual(load(), "ahead")
+            finally:
+                runtime.close()
 
     def test_checkpoint_warning_path_is_unchanged(self) -> None:
         with TemporaryDirectory(prefix="companion-v2-storage-") as temporary:

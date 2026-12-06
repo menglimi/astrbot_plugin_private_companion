@@ -12,6 +12,8 @@ from typing import Any
 
 import aiohttp
 
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
+
 
 QUICK_TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 
@@ -83,6 +85,7 @@ class CloudflareQuickTunnel:
                     stderr=asyncio.subprocess.STDOUT,
                     creationflags=creationflags,
                 )
+                attach_process_to_host_job(self._process)
             except OSError as exc:
                 self._process = None
                 raise RuntimeError(f"无法启动 cloudflared：{exc}") from exc

@@ -13,6 +13,7 @@ from companion_v2.adapters.astrbot.native import NativeVideoLocator
 from companion_v2.conversation.media.models import CapturedImage, MAX_TURN_BYTES
 from companion_v2.conversation.media.video.models import CapturedVideo, VideoDescriptor, MAX_VIDEO_BYTES
 from companion_v2.execution.models import TaskError
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 from ..media import fetch_attachment
 
 
@@ -36,6 +37,7 @@ async def _decode(content, position, scratch):
         cwd=str(Path(__file__).resolve().parents[2]), stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    attach_process_to_host_job(process)
     try:
         output, _ = await asyncio.wait_for(process.communicate(content), DECODE_TIMEOUT)
         if len(output) > MAX_TURN_BYTES + 8192:

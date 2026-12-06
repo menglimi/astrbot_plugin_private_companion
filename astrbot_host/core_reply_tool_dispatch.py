@@ -1,6 +1,7 @@
 """Bind native tool dispatch independently of optional usage statistics."""
 
 import asyncio
+from contextlib import aclosing
 import logging
 import time
 
@@ -21,14 +22,36 @@ def is_core_tool_batch_active(event) -> bool:
 
 
 def active_core_runner(event, run_context):
+    def _matches(candidate):
+        return (
+            candidate is not None
+            and getattr(candidate, "run_context", None) is run_context
+            and getattr(getattr(run_context, "context", None), "event", None) is event
+        )
+
     try:
         from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
         runner = _ACTIVE_AGENT_RUNNERS.get(event.unified_msg_origin)
-        if (runner is not None and getattr(runner, "run_context", None) is run_context
-                and getattr(getattr(run_context, "context", None), "event", None) is event):
+        if _matches(runner):
             return runner
     except (ImportError, AttributeError):
         pass
+
+    ctx = getattr(run_context, "context", None)
+    runner = getattr(getattr(getattr(ctx, "_output_turn", None), "session", None), "_runner", None)
+    if _matches(runner):
+        return runner
+    rt = getattr(ctx, "_runtime", None)
+    umo = getattr(event, "unified_msg_origin", None)
+    active_turn = getattr(rt, "active_turn", None)
+    if callable(active_turn) and umo is not None:
+        try:
+            turn = active_turn(umo)
+        except Exception:
+            return None
+        runner = getattr(getattr(turn, "session", None), "_runner", None)
+        if _matches(runner):
+            return runner
     return None
 
 
@@ -52,7 +75,7 @@ def restore_core_tool_dispatch(event, run_context=None):
     state["restored"] = True
 
 
-def observe_core_tool_dispatch_begin(event, run_context):
+def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
     """Capture authentic call IDs at the SDK dispatch point, before execution."""
     from .core_reply import CORE_REPLY_CONTEXT_EXTRA, assert_core_reply_connection, watch_core_reply_connection
     if not isinstance(event.get_extra(CORE_REPLY_CONTEXT_EXTRA), dict):
@@ -63,11 +86,14 @@ def observe_core_tool_dispatch_begin(event, run_context):
     watch_core_reply_connection(event)
     state = event.get_extra(CORE_TOOL_DISPATCH_EXTRA)
     if isinstance(state, dict) and state["runner"] is runner and not state["restored"]:
+        if on_failure is not None:
+            state["on_failure"] = on_failure
         return state
     original_tools, original_step = getattr(runner, "_handle_function_tools", None), getattr(runner, "step", None)
     if not callable(original_tools) or not callable(original_step):
         return None
     state = {"runner": runner, "run_context": run_context, "methods": {}, "finished": [],
+             "on_failure": on_failure,
              "restored": False, "batch_active": False, "silent_pending": False}
     original_consume = getattr(runner, "_consume_follow_up_notice", None)
 
@@ -199,6 +225,26 @@ def observe_core_tool_dispatch_begin(event, run_context):
             cleanup_dispatch()
         logger.info("[CompanionV2] 群聊旁听已静默结束原生 Agent")
 
+    def observe_failure():
+        callback = state.pop("on_failure", None)
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                logger.debug("[CompanionV2] 核心回复失败观察未能登记", exc_info=True)
+
+    # The first step is already running when on_agent_begin installs this
+    # observer. The iterator is entered later and yields only the final error
+    # after the host has exhausted provider fallbacks.
+    original_fallback = getattr(runner, "_iter_llm_responses_with_fallback", None)
+
+    async def observed_fallback(*args, **kwargs):
+        async with aclosing(original_fallback(*args, **kwargs)) as responses:
+            async for response in responses:
+                if getattr(response, "role", None) == "err" and not getattr(response, "is_chunk", False):
+                    observe_failure()
+                yield response
+
     async def observed_step(*args, **kwargs):
         failed = False
         try:
@@ -210,8 +256,10 @@ def observe_core_tool_dispatch_begin(event, run_context):
                     yield item
             if state["silent_pending"]:
                 await complete_skipped_turn()
-        except BaseException:
+        except BaseException as error:
             failed = True
+            if isinstance(error, Exception):
+                observe_failure()
             cleanup_dispatch()
             raise
         finally:
@@ -230,6 +278,8 @@ def observe_core_tool_dispatch_begin(event, run_context):
     event.set_extra(CORE_TOOL_DISPATCH_EXTRA, state)
     try:
         wrappers = [("_handle_function_tools", bound_tools), ("step", observed_step)]
+        if callable(original_fallback):
+            wrappers.append(("_iter_llm_responses_with_fallback", observed_fallback))
         if callable(original_consume):
             wrappers.append(("_consume_follow_up_notice", consume_follow_up))
         for name, wrapper in wrappers:

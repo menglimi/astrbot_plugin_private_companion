@@ -3,6 +3,34 @@
 import html
 import re
 
+try:
+    from markdown_it import MarkdownIt as _MarkdownIt
+except ImportError:  # pragma: no cover - exercised explicitly via use_ast=False / mock
+    _MarkdownIt = None
+
+
+_MD_PARSER = None
+_AST_ATOMIC_BLOCK_TYPES = frozenset({
+    "fence",
+    "code_block",
+    "table_open",
+    "bullet_list_open",
+    "ordered_list_open",
+    "blockquote_open",
+    "heading_open",
+    "hr",
+    "html_block",
+})
+_AST_PROTECTED_INLINE_TYPES = frozenset({
+    "code_inline",
+    "link_open",
+    "image",
+    "strong_open",
+    "em_open",
+    "s_open",
+    "html_inline",
+})
+
 
 LLM_SEGMENT_MARKER = "<<PRIVATE_COMPANION_SPLIT>>"
 _FUZZY_MARKER_MAX_DISTANCE = 2
@@ -18,9 +46,18 @@ _TOKENS = re.compile(
 # be within a very small edit distance of the reserved marker.
 _FUZZY_CANDIDATE = re.compile(
     r"(?:<\s*){0,2}<(?P<body>[^<>]{1,96}?)(?:>(?:\s*>)?(?:\s*>)?)", re.DOTALL)
+_PAIRED_STRIKETHROUGH_PATTERN = r"~~(?:[^\s~](?:[^~]|~[^~])*?[^\s~]|[^\s~])~~"
+_PAIRED_STRONG_PATTERN = r"\*\*(?:[^\s*](?:[^*]|\*[^*])*?[^\s*]|[^\s*])\*\*"
+# CommonMark flanking rules do not close `~~`/`**` when CJK punctuation sits
+# right before the closing delimiter followed by a CJK character (e.g. `！~~下`).
+# Supplement AST inline tokens with paired non-empty `~~…~~` / `**…**` checks.
+_PAIRED_INLINE_MARKUP_RE = re.compile(
+    rf"{_PAIRED_STRIKETHROUGH_PATTERN}|{_PAIRED_STRONG_PATTERN}"
+)
 _MARKDOWN = re.compile(
     r"(?m)^ {0,3}(?:>|[-+*] |\d+[.)] |#{1,6} |\||<[a-zA-Z!/])|^(?: {4}|\t)\S"
-    r"|`|[*_|]|!?\[[^\n]*\]\(|<[a-zA-Z!/][^>\n]*>|(?m:^ {0,3}(?:[-*_] *){3,}$)"
+    rf"|`|[*_|]|{_PAIRED_STRIKETHROUGH_PATTERN}"
+    r"|!?\[[^\n]*\]\(|<[a-zA-Z!/][^>\n]*>|(?m:^ {0,3}(?:[-*_] *){3,}$)"
 )
 _QUOTED = re.compile(r" {0,3}>")
 
@@ -112,44 +149,61 @@ def _has_markdown(text):
     return _MARKDOWN.search(clean_tokens(text)) is not None
 
 
-def protected_ranges(text, *, explicit=False):
-    """Conservatively keep Markdown paragraphs and variable-width fences atomic.
+def markdown_ast_available() -> bool:
+    """Return whether ``markdown_it`` CommonMark + table + strikethrough AST parsing is available."""
+    return _MarkdownIt is not None
 
-    A whole paragraph is retained for lists, quotes, tables and inline markup,
-    including lazy continuation lines. No Markdown parser or placeholder tokens
-    are inserted into the user's reply.
 
-    A bare explicit boundary line may sit inside one Markdown block. Its own line
-    is never protected, but the block it splits is offered as one range up to that
-    line and a second range after it, with no gap. A gap here would leave the
-    position between the two ranges unprotected, and a delimiter on that edge --
-    exactly the newline that ends an indented continuation line -- would split a
-    block the reader asked to keep atomic.
+def _markdown_parser():
+    global _MD_PARSER
+    if not markdown_ast_available():
+        return None
+    if _MD_PARSER is None:
+        _MD_PARSER = _MarkdownIt("commonmark").enable(["table", "strikethrough"])
+    return _MD_PARSER
 
-    Whether a bare boundary line is stray content inside such a block is decided
-    in ``_inside_markdown_block``; this function only reports the ranges, so the
-    boundary line stays out of them and can be removed without moving text.
+
+def _mask_tokens_preserving_lines(text: str) -> str:
+    """Replace reserved split-marker spans with same-length non-markdown placeholders.
+
+    Preserves exact line indices and character offsets so CommonMark AST line
+    maps align 1-to-1 with ``text`` while underscores inside
+    ``<<PRIVATE_COMPANION_SPLIT>>`` never trigger false emphasis tokens.
     """
+    matches = _token_matches(text)
+    if not matches:
+        return text
+    chars = list(text)
+    for match in matches:
+        for idx in range(match.start(), match.end()):
+            if chars[idx] not in ("\r", "\n"):
+                chars[idx] = "X"
+    return "".join(chars)
+
+
+def _merge_spans(spans):
+    merged = []
+    for start, end in sorted(spans):
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged)
+
+
+def _regex_protected_ranges(text, *, explicit=False):
+    """Fallback regex/fence atomic guard used when ``markdown_it`` is unavailable."""
     ranges = []
     fence = None
     start = offset = paragraph = 0
     for line in text.splitlines(keepends=True):
         body = line.rstrip("\r\n")
         marker_line = False
-        # An explicit boundary can separate prose from a Markdown block in the
-        # same paragraph. Inside a fence or a Markdown block it is stray content.
-        # V1's rule, kept verbatim: a marker that occupies its own line is a
-        # boundary unless it is inside a code fence or the line is quoted. An
-        # indented marker is still a boundary -- indentation belongs to the list
-        # item being written, and V1 never treated it as a reason to ignore the
-        # marker. Lists, tables and inline markup are therefore splittable, while
-        # fences and quotes keep the marker as literal text.
         if (explicit and fence is None and not _QUOTED.match(body)
                 and _standalone_marker(body)):
             marker_line = True
-            # The block the boundary splits is kept as one range up to the marker
-            # line's start; the continuation after it is picked up by the tail
-            # check, so the two ranges meet without a gap.
             if _has_markdown(text[paragraph:offset]):
                 ranges.append((paragraph, offset))
             paragraph = offset + len(line)
@@ -163,8 +217,6 @@ def protected_ranges(text, *, explicit=False):
                 fence = (opening[1][0], len(opening[1]))
                 start = offset
         if marker_line:
-            # The marker line keeps its own protocol status: it is never inside a
-            # protected range, and it never opens a paragraph of its own.
             offset += len(line)
             continue
         if not body.strip():
@@ -177,6 +229,125 @@ def protected_ranges(text, *, explicit=False):
     if _has_markdown(text[paragraph:]):
         ranges.append((paragraph, len(text)))
     return tuple(ranges)
+
+
+def _split_range_around_explicit_markers(ranges, marker_spans):
+    """Carve standalone non-fenced/non-quoted explicit marker lines out of ranges without gaps."""
+    if not marker_spans or not ranges:
+        return tuple(ranges)
+    current = list(ranges)
+    for m_start, m_end in marker_spans:
+        next_ranges = []
+        for start, end in current:
+            if m_end <= start or m_start >= end:
+                next_ranges.append((start, end))
+            else:
+                if start < m_start:
+                    next_ranges.append((start, m_start))
+                if m_end < end:
+                    next_ranges.append((m_end, end))
+        current = next_ranges
+    return tuple(current)
+
+
+def _ast_protected_ranges(text, *, explicit=False):
+    """Use MarkdownIt CommonMark + table + strikethrough AST tokens to keep Markdown atomic."""
+    parser = _markdown_parser()
+    if parser is None or not text:
+        return None
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return ()
+    line_starts = []
+    pos = 0
+    for line in lines:
+        line_starts.append(pos)
+        pos += len(line)
+    line_starts.append(len(text))
+
+    # Identify standalone explicit boundary lines outside code fences and quotes
+    # (V1's exact rule: fences and `>`-quoted lines keep markers literal; bare
+    # standalone marker lines outside fences/quotes act as explicit boundaries).
+    marker_line_indices = set()
+    marker_spans = []
+    if explicit:
+        fence = None
+        offset = 0
+        for line_idx, line in enumerate(lines):
+            body = line.rstrip("\r\n")
+            if fence:
+                if re.fullmatch(r" {0,3}" + re.escape(fence[0]) + "{" + str(fence[1]) + r",}[ \t]*", body):
+                    fence = None
+            else:
+                opening = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", body)
+                if opening and not (opening[1][0] == "`" and "`" in opening[2]):
+                    fence = (opening[1][0], len(opening[1]))
+                elif not _QUOTED.match(body) and _standalone_marker(body):
+                    marker_line_indices.add(line_idx)
+                    marker_spans.append((offset, offset + len(line)))
+            offset += len(line)
+
+    # Mask reserved split-marker tokens so underscores never trigger false
+    # emphasis, and replace non-fenced/non-quoted explicit boundary lines with
+    # blank lines so CommonMark lazy continuation does not absorb the boundary
+    # or following prose into a preceding blockquote/list.
+    masked_lines = []
+    for line_idx, line in enumerate(lines):
+        if line_idx in marker_line_indices:
+            body = line.rstrip("\r\n")
+            ending = line[len(body):]
+            masked_lines.append((" " * len(body)) + ending)
+        else:
+            masked_lines.append(_mask_tokens_preserving_lines(line))
+    masked = "".join(masked_lines)
+    tokens = parser.parse(masked)
+
+    atomic_spans = []
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        token = tokens[idx]
+        t_type = token.type
+        t_map = token.map
+        if token.level == 0 and t_map and len(t_map) == 2:
+            l0 = max(0, min(t_map[0], len(lines)))
+            l1 = max(l0, min(t_map[1], len(lines)))
+            c_start, c_end = line_starts[l0], line_starts[l1]
+            if t_type in _AST_ATOMIC_BLOCK_TYPES:
+                atomic_spans.append((c_start, c_end))
+            elif t_type == "paragraph_open":
+                inline = tokens[idx + 1] if idx + 1 < total else None
+                children = getattr(inline, "children", None) or ()
+                if (any(child.type in _AST_PROTECTED_INLINE_TYPES for child in children)
+                        or _PAIRED_INLINE_MARKUP_RE.search(masked[c_start:c_end]) is not None):
+                    atomic_spans.append((c_start, c_end))
+        idx += 1
+
+    merged = _merge_spans(atomic_spans)
+    if explicit and marker_spans:
+        return _split_range_around_explicit_markers(merged, marker_spans)
+    return merged
+
+
+def protected_ranges(text, *, explicit=False, use_ast=True):
+    """Keep Markdown tables, lists, code blocks, blockquotes, and structured inline spans atomic.
+
+    Prefers ``MarkdownIt("commonmark").enable(["table", "strikethrough"])`` AST
+    tokenization when installed, falling back cleanly to the conservative
+    regex/fence scanner when ``markdown_it`` is unavailable or ``use_ast=False``.
+
+    A bare explicit boundary line outside fences and blockquotes stays out of
+    the returned ranges so V1's explicit boundary rule stays intact without
+    leaving unprotected gaps.
+    """
+    if use_ast:
+        try:
+            ast_ranges = _ast_protected_ranges(text, explicit=explicit)
+            if ast_ranges is not None:
+                return ast_ranges
+        except Exception:
+            pass
+    return _regex_protected_ranges(text, explicit=explicit)
 
 
 def clean_tokens(text):

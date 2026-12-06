@@ -367,6 +367,7 @@ class CoreReplyFollowUpGuard:
         clock: Callable[[], float] = time.monotonic,
         active_runners_getter: Callable[[], Mapping[str, Any] | None] = _default_active_runners,
         host_serializes_media: bool | Callable[[], bool] | None = None,
+        host_context: Any = None,
     ) -> None:
         if type(wait_timeout_seconds) not in (int, float) or wait_timeout_seconds <= 0:
             raise ValueError("follow-up media wait timeout must be positive")
@@ -376,6 +377,7 @@ class CoreReplyFollowUpGuard:
         self._host_poll_interval_seconds = float(host_poll_interval_seconds)
         self._clock = clock
         self._active_runners_getter = active_runners_getter
+        self._host_context = host_context
         if host_serializes_media is None:
             self._host_serializes_media_getter = (
                 _default_host_serializes_media
@@ -490,14 +492,24 @@ class CoreReplyFollowUpGuard:
         *,
         exclude_event: Any = None,
     ) -> bool:
+        agent = getattr(self._host_context, "agent", None)
+        runtimes = getattr(agent, "_runtimes", None)
+        runtime = runtimes.get("astrbot") if isinstance(runtimes, Mapping) else None
+        active_turn = getattr(runtime, "active_turn", None)
         try:
-            runners = self._active_runners_getter()
+            if callable(active_turn):
+                turn = active_turn(umo)
+                runner = getattr(getattr(turn, "session", None), "_runner", None)
+                execution = getattr(getattr(runner, "run_context", None), "context", None)
+                if getattr(execution, "event", None) is not getattr(getattr(turn, "input", None), "event", None):
+                    return False
+            else:
+                runners = self._active_runners_getter()
+                runner = runners.get(umo) if isinstance(runners, Mapping) else None
         except Exception:
             return False
-        if not isinstance(runners, Mapping):
-            return False
         return runner_can_capture_followup(
-            runners.get(umo),
+            runner,
             sender_id,
             exclude_event=exclude_event,
         )

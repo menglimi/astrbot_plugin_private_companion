@@ -355,7 +355,7 @@ def _public_scope_info(scope_meta: dict | None, *, request_doc=None, source=None
     if not kind:
         if source == "probe":
             kind = "test"
-        elif source in ("role_intervention", "private_debounce", "state_background_gate"):
+        elif source in ("role_intervention", "private_debounce", "private_reply_decision", "state_background_gate"):
             kind = "private"
     info = {}
     if kind:

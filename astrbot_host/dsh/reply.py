@@ -157,7 +157,7 @@ async def deliver_report(service, session, report):
         request.prompt = REPORT_INSTRUCTION + "\n\n外部事件数据：\n" + json.dumps(
             {"task_id": session["externalSessionId"], "title": session.get("title"),
              "event": report["payload"], "progress": progress}, ensure_ascii=False)
-        config = MainAgentBuildConfig(tool_call_timeout=15, streaming_response=False,
+        config = MainAgentBuildConfig(tool_call_timeout=45, streaming_response=True,
                                       computer_use_runtime="none", add_cron_tools=False,
                                       provider_settings={}, subagent_orchestrator={})
         from .report_gate import logger as gate_logger

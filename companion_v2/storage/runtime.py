@@ -632,6 +632,26 @@ class StorageRuntime:
             "json_extract(value, '$.task_id')) "
             "WHERE key >= 'astrbot.core-tool.' AND key < 'astrbot.core-tool/' AND json_valid(value)",
         ),
+        (
+            "execution_tasks",
+            "idx_execution_tasks_origin_kind_created",
+            "CREATE INDEX IF NOT EXISTS idx_execution_tasks_origin_kind_created "
+            "ON execution_tasks(origin_key, kind, created_at DESC, task_id)",
+        ),
+        (
+            "proactive_contacts",
+            "idx_proactive_contacts_origin_voice_recent",
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_voice_recent "
+            "ON proactive_contacts(origin_key, created_at DESC) "
+            "WHERE json_extract(record_json, '$.voice') IS NOT NULL",
+        ),
+        (
+            "proactive_contacts",
+            "idx_proactive_contacts_origin_poke_recent",
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_poke_recent "
+            "ON proactive_contacts(origin_key, created_at DESC) "
+            "WHERE json_extract(record_json, '$.poke') IS NOT NULL",
+        ),
     )
 
     _STARTUP_WAL_TRUNCATE_MIN_BYTES = 8 * 1024 * 1024
@@ -1159,7 +1179,8 @@ class StorageRuntime:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     logger.warning(
-                        "V2 SQLite close drain timed out active=%d creating=%d; closing pooled readers",
+                        "V2 SQLite close drain timed out active=%d creating=%d; "
+                        "active snapshot readers will close when their lease returns",
                         self._active_readers, self._creating_readers,
                     )
                     break
@@ -1172,11 +1193,24 @@ class StorageRuntime:
         lock_acquired = time.perf_counter()
         try:
             with self._reader_condition:
-                readers = tuple(self._all_readers)
-                self._all_readers.clear()
+                # Only idle connections may be closed here. An active snapshot
+                # may still be executing queries on its lease; closing it would
+                # turn the next query into sqlite3.ProgrammingError. Bump the
+                # reader generation instead so the lease return retires and
+                # closes its own connection after the snapshot ends.
+                idle_ids = {id(reader) for reader in self._idle_readers}
+                closing_now = [reader for reader in self._all_readers if id(reader) in idle_ids]
+                deferred = [reader for reader in self._all_readers if id(reader) not in idle_ids]
+                for reader in closing_now:
+                    try:
+                        self._all_readers.remove(reader)
+                    except ValueError:
+                        pass
+                    self._reader_generations.pop(id(reader), None)
                 self._idle_readers.clear()
-                self._reader_generations.clear()
-            for reader in readers:
+                if deferred:
+                    self._reader_generation += 1
+            for reader in closing_now:
                 reader.close()
             if self._connection is not None:
                 self._run_pragma_optimize(self._connection)
@@ -1532,6 +1566,11 @@ class StorageRuntime:
             yield connection
             return
         connection.execute("BEGIN")
+        # A deferred BEGIN does not pin the WAL snapshot until the first real
+        # read. Pin it explicitly so a cache hit served before that read cannot
+        # let a later query in this snapshot observe frames committed after
+        # entry.
+        connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         try:
             yield connection
             connection.execute("COMMIT")
@@ -2638,7 +2677,11 @@ class StorageRuntime:
         for table_name, name, statement in StorageRuntime._PERFORMANCE_INDEX_STATEMENTS:
             if table_name in tables and name not in existing:
                 connection.execute(statement)
+                existing.add(name)
                 changed = True
+        from .hot_indexes import ensure_hot_table_indexes
+        if ensure_hot_table_indexes(connection, tables=tables, existing_indexes=existing):
+            changed = True
         if "conversation_native_turns" in tables or "conversation_native_observations" in tables:
             from .native_conversation_schema import ensure_native_conversation_migrations
             if ensure_native_conversation_migrations(connection):

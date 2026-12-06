@@ -22,7 +22,7 @@ from companion_v2.role_work.state.cycle_prompts import (
     PHASE_HINTS,
     maintenance_instruction as cycle_maintenance_instruction,
 )
-from companion_v2.role_work.state.maintenance import _maintenance_settings
+from companion_v2.role_work.state.maintenance import _maintenance_settings, _schedule_at
 from companion_v2.role_work.state.ownership import role_schedule_key
 from companion_v2.system_prompts.background_rules import STATE_CYCLE_GUIDANCE
 from tests.test_management_access import NOW
@@ -72,6 +72,27 @@ class CyclePromptPruningTests(unittest.TestCase):
         disabled = _maintenance_settings(dict(full, cycle_enabled=False))
         self.assertFalse(disabled["cycle_enabled"])
         self.assertEqual([k for k in disabled if k.startswith("cycle_")], ["cycle_enabled"])
+
+
+class ScheduleProjectionTests(unittest.TestCase):
+    def test_current_and_upcoming_plans_use_local_time_and_exclude_tentative_commitments(self):
+        at = datetime(2026, 12, 4, 2, 24, tzinfo=timezone.utc)
+        def event(title, start, end, *, kind="role_plan", state="accepted"):
+            return {"title": title, "kind": kind, "state": state,
+                    "start": f"2026-12-04T{start}:00+00:00", "end": f"2026-12-04T{end}:00+00:00"}
+        calendar = {"items": [
+            event("上一节课", "00:00", "02:00"),
+            event("当前课程", "02:00", "03:40"),
+            event("待定约会", "02:30", "03:00", kind="commitment", state="proposed"),
+            event("午饭", "03:40", "06:00"),
+        ]}
+        projection = _schedule_at(calendar, at, "Asia/Shanghai")
+        self.assertEqual(projection["now_local"], "2026-12-04T10:24+08:00")
+        self.assertEqual([event["title"] for event in projection["current"]], ["当前课程"])
+        self.assertEqual([event["title"] for event in projection["next"]], ["午饭"])
+        self.assertEqual(projection["next"][0]["start"], "2026-12-04T11:40+08:00")
+        transition = _schedule_at(calendar, at.replace(hour=3, minute=40), "Asia/Shanghai")
+        self.assertEqual([event["title"] for event in transition["current"]], ["午饭"])
 
 
 class StateBoardAndOffloadTests(StateFixture, unittest.IsolatedAsyncioTestCase):

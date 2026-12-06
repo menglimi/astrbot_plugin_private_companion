@@ -1,5 +1,6 @@
 """Native reaction attachments use owned originals and actual SDK wire formats."""
 
+import asyncio
 import json
 import unittest
 
@@ -173,6 +174,73 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(core["_reaction_reply"]["reason"], "intent_authored")
         self.assertFalse(core["_reaction_reply"].get("attempted", False))
 
+    async def test_final_reply_prefetch_runs_during_primary_send_and_is_used_once(self):
+        event, message = await self.prepare()
+        event.get_result = lambda: NS(result_content_type=NS(name="LLM_RESULT"), chain=message.chain)
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        primary_send = core["_original_send"]
+        search_native = self.semantic.reactions.search_native
+        began, allow_search = asyncio.Event(), asyncio.Event()
+        searched = []
+
+        async def search(*args, **kwargs):
+            searched.append(len(event.sent))
+            began.set()
+            await allow_search.wait()
+            return await search_native(*args, **kwargs)
+
+        async def send(chain):
+            if not event.sent:
+                await asyncio.wait_for(began.wait(), 2)
+                self.assertFalse(core["_reaction_reply"].get("attempted", False))
+                allow_search.set()
+            return await primary_send(chain)
+
+        self.semantic.reactions.search_native = search
+        core["_original_send"] = send
+        await event.send(message)
+        self.assertEqual(searched, [0])
+        self.assertEqual(len(event.sent), 2)
+        self.assertEqual(event.sent[0].get_plain_text(), "你好！")
+        wire = await AiocqhttpMessageEvent._parse_onebot_json(event.sent[1])
+        self.assertEqual(wire[0]["type"], "image")
+        self.assertEqual(wire[0]["data"]["sub_type"], 1)
+        self.assertEqual(len(self.queued), 1)
+        self.assertNotIn("prefetch_task", core["_reaction_reply"])
+
+    async def test_private_input_cancels_pending_reaction_prefetch(self):
+        event, message = await self.prepare()
+        event.get_result = lambda: NS(result_content_type=NS(name="LLM_RESULT"), chain=message.chain)
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        began, cancelled, interrupt = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        primary_sent = asyncio.Event()
+        primary_send = core["_original_send"]
+        core["_private_input_signal"] = interrupt
+
+        async def search(*args, **kwargs):
+            began.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        async def send_primary(chain):
+            result = await primary_send(chain)
+            primary_sent.set()
+            return result
+
+        self.semantic.reactions.search_native = search
+        core["_original_send"] = send_primary
+        send = asyncio.create_task(event.send(message))
+        await asyncio.wait_for(began.wait(), 2)
+        await asyncio.wait_for(primary_sent.wait(), 2)
+        interrupt.set()
+        await asyncio.wait_for(send, 2)
+        await asyncio.wait_for(cancelled.wait(), 2)
+        self.assertEqual([type(item.chain[0]) for item in event.sent], [Plain])
+        self.assertEqual(self.queued, [])
+        self.assertNotIn("prefetch_task", core["_reaction_reply"])
+
     async def test_before_and_same_message_delivery_modes_keep_caption_once(self):
         for mode in ("separate_before", "same_message"):
             event, message = await self.prepare(mode=mode)
@@ -222,21 +290,46 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(len(sent), 2)
 
     async def test_voice_and_sticker_share_the_native_reply_without_duplicate_text(self):
+        from astrbot_host.core_reply_segmentation import prepare_core_reply_segmentation
         from astrbot_host.core_reply_voice import prepare_core_reply_voice_message
         event, message = await self.prepare()
+        parts = [message.chain[0], Plain("再见！")]
+        event.get_result = lambda: NS(result_content_type=NS(name="LLM_RESULT"), chain=parts)
         core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-        core["prepared"]["voice_reply_policy"] = VoiceReplyPolicy(position="after_text")
+        search_started, voice_started = asyncio.Event(), asyncio.Event()
+        search_native = self.semantic.reactions.search_native
+
+        async def search(*args, **kwargs):
+            search_started.set()
+            return await search_native(*args, **kwargs)
+
+        self.semantic.reactions.search_native = search
+        core["prepared"]["voice_reply_policy"] = VoiceReplyPolicy(position="after_text", segment_mode="whole")
+        core["prepared"].setdefault("segmentation_settings", {})
+        rendered = []
+
         async def prepare(current, message, authorize, index, count):
-            message = await prepare_core_reaction_message(event, message, authorize=authorize)
-            async def render(*_, **__):
+            message = await prepare_core_reaction_message(event, message, authorize=authorize,
+                                                          segment_index=index, segment_count=count)
+            async def render(_context, text, **_options):
+                rendered.append(text)
+                voice_started.set()
+                await asyncio.wait_for(search_started.wait(), 2)
                 return {"type": "record", "data": {"file": "base64://YQ=="}}
             return await prepare_core_reply_voice_message(event, current, message,
-                renderer=render, delivery=None, authorize=authorize)
+                renderer=render, delivery=None, authorize=authorize,
+                segment_index=index, segment_count=count)
         core["prepare_send"] = prepare
-        await event.send(message)
-        self.assertEqual(len(event.sent), 3)
-        self.assertEqual([type(chain.chain[0]) for chain in event.sent[:2]], [Plain, Record])
-        self.assertEqual("".join(chain.get_plain_text() for chain in event.sent), "你好！")
+        prepare_core_reply_segmentation(event)
+        await event.send(MessageChain(chain=[parts[0]]))
+        await asyncio.wait_for(voice_started.wait(), 2)
+        await asyncio.wait_for(search_started.wait(), 2)
+        self.assertEqual([chain.get_plain_text() for chain in event.sent], ["你好！"])
+        await event.send(MessageChain(chain=[parts[1]]))
+        self.assertEqual(len(event.sent), 4)
+        self.assertEqual([type(chain.chain[0]) for chain in event.sent[:3]], [Plain, Plain, Record])
+        self.assertEqual("".join(chain.get_plain_text() for chain in event.sent), "你好！再见！")
+        self.assertEqual(rendered, ["你好！\n再见！"])
         self.assertEqual(len(self.queued), 1)
         wire = await AiocqhttpMessageEvent._parse_onebot_json(event.sent[-1])
         self.assertEqual(wire[0]["data"]["sub_type"], 1)

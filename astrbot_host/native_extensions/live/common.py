@@ -30,6 +30,7 @@ from astrbot.api.message_components import Plain, Record
 from astrbot.api.provider import ProviderRequest
 from astrbot.core.agent.message import AssistantMessageSegment
 from astrbot_host.astrbot_compat import MainAgentBuildConfig, build_main_agent
+from companion_v2.runtime.windows_job_object import run_subprocess_in_host_job
 from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.message_type import MessageType
@@ -141,7 +142,7 @@ class LiveNativeExtensionAPI:
                         logger.debug('[嘴型] Together 音频不是 wav 且未找到 ffmpeg，跳过嘴型联动')
                         return
                     cleanup_path = str(Path(path).with_name(f'{Path(path).stem}.mouth-{uuid.uuid4().hex[:8]}.wav'))
-                    result = await asyncio.to_thread(subprocess.run, [ffmpeg, '-y', '-loglevel', 'error', '-i', path, '-ac', '1', '-ar', '24000', cleanup_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0)
+                    result = await asyncio.to_thread(run_subprocess_in_host_job, [ffmpeg, '-y', '-loglevel', 'error', '-i', path, '-ac', '1', '-ar', '24000', cleanup_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0)
                     if result.returncode != 0 or not os.path.isfile(cleanup_path):
                         return
                     prepared_path = cleanup_path

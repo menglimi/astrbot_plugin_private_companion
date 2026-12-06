@@ -3,6 +3,8 @@ from __future__ import annotations
 from .common import *
 from ..usage import tracked_text_chat
 
+GAME_LLM_TIMEOUT_SECONDS = 90
+
 class GameActivityMethods:
 
     def mobile_status(self, *, via_mobile_gateway: bool=False) -> dict[str, Any]:
@@ -359,7 +361,7 @@ class GameActivityMethods:
                     task='game_room_model',
                     prompt=prompt,
                     system_prompt=system_prompt,
-                    timeout=25,
+                    timeout=GAME_LLM_TIMEOUT_SECONDS,
                 )
                 raw = str(getattr(response, 'completion_text', '') or '').strip()
                 data = extract_json_object(raw)
@@ -375,7 +377,7 @@ class GameActivityMethods:
                     task='game_room_model',
                     prompt=check_prompt,
                     system_prompt=check_system,
-                    timeout=20,
+                    timeout=GAME_LLM_TIMEOUT_SECONDS,
                 )
                 check_raw = str(getattr(check_response, 'completion_text', '') or '').strip()
                 if not validation_passed(check_raw):
@@ -409,7 +411,7 @@ class GameActivityMethods:
                 prompt=prompt,
                 system_prompt=system_prompt,
                 image_urls=[safe_image],
-                timeout=45,
+                timeout=GAME_LLM_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError as exc:
             raise RuntimeError('视觉模型看图超时，请稍后再试') from exc
@@ -438,7 +440,7 @@ class GameActivityMethods:
         system_prompt = '你是本局“你画我猜”的猜图玩家。只依据画面中实际可见的线索，不补充隐藏答案或其他信息。回答一个简短中文名词或成语。'
         try:
             response = await tracked_text_chat(self, provider, task='game_draw_guess', prompt=prompt,
-                                              system_prompt=system_prompt, image_urls=[image_data_url], timeout=45)
+                                              system_prompt=system_prompt, image_urls=[image_data_url], timeout=GAME_LLM_TIMEOUT_SECONDS)
         except asyncio.TimeoutError as exc:
             raise RuntimeError('视觉模型看图超时，请稍后再试') from exc
         except Exception as exc:
@@ -500,7 +502,7 @@ class GameActivityMethods:
                   f'动作只能从 {choices} 中选择，只输出一个动作名。\n'
                   + json.dumps(materials, ensure_ascii=False))
         try:
-            raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=15)
+            raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=GAME_LLM_TIMEOUT_SECONDS)
         except RuntimeError:
             return proposed_action
         normalized = raw.strip().lower().strip('`\'" 。')
@@ -615,7 +617,7 @@ class GameActivityMethods:
                 system_prompt, prompt = generation_prompt(difficulty=room.difficulty, content_level=game.content_level, recent_signatures=recent)
                 if persona:
                     system_prompt = f'{persona}\n\n{system_prompt}\n人格只影响叙事气质，不得把真实用户、私人记忆或生活场景写进题目。'
-                raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=35)
+                raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=GAME_LLM_TIMEOUT_SECONDS)
                 data = extract_json_object(raw)
                 if data is None:
                     raise ValueError('出题结果不是有效 JSON')
@@ -623,7 +625,7 @@ class GameActivityMethods:
                 if puzzle.signature in set(recent):
                     raise ValueError('题目与本房间最近的主题重复')
                 check_system, check_prompt = validation_prompt(puzzle)
-                check = await self._call_room_model(room, system_prompt=check_system, prompt=check_prompt, timeout=30)
+                check = await self._call_room_model(room, system_prompt=check_system, prompt=check_prompt, timeout=GAME_LLM_TIMEOUT_SECONDS)
                 if not validation_passed(check):
                     raise ValueError('题目未通过独立自洽性校验')
                 if await self.manager.complete_turtle_soup_generation(room, game, puzzle):
@@ -643,7 +645,7 @@ class GameActivityMethods:
             if game.puzzle is None:
                 raise RuntimeError('题目尚未准备完成')
             system_prompt, prompt = question_judge_prompt(game.puzzle, question=question, public_history=public_judge_history(game.entries))
-            raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=30)
+            raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=GAME_LLM_TIMEOUT_SECONDS)
             verdict, matched_facts = parse_question_judgment(raw, fact_count=len(game.puzzle.key_facts))
             if verdict == 'compound':
                 matched_facts.clear()
@@ -663,7 +665,7 @@ class GameActivityMethods:
             if game.puzzle is None:
                 raise RuntimeError('题目尚未准备完成')
             system_prompt, prompt = answer_judge_prompt(game.puzzle, answer=answer, discovered_facts=game.discovered_facts)
-            raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=30)
+            raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=GAME_LLM_TIMEOUT_SECONDS)
             solved, coverage, matched_facts = parse_answer_judgment(raw, fact_count=len(game.puzzle.key_facts))
             applied = await self.manager.resolve_turtle_soup_answer(room, game, answer, solved=solved, source=source, matched_facts=matched_facts)
             if not applied:
@@ -684,7 +686,7 @@ class GameActivityMethods:
             if game.mode != 'player_host':
                 raise ValueError('当前不是玩家出题、Bot 猜的玩法')
             system_prompt, prompt = reverse_turn_prompt(player_text=player_text, public_history=reverse_public_history(game.entries), persona=await self._persona_prompt(room))
-            raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=30)
+            raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=GAME_LLM_TIMEOUT_SECONDS)
             bot_action, bot_text = parse_reverse_turn(raw)
             applied = await self.manager.resolve_reverse_turtle_soup_turn(room, game, player_text, bot_action=bot_action, bot_text=bot_text, source=source)
             if not applied:

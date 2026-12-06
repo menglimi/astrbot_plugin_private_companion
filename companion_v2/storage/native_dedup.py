@@ -30,7 +30,12 @@ import sqlite3
 import threading
 from typing import Any
 
-from companion_v2.storage.runtime import table_exists
+from companion_v2.storage.read_cache import (
+    _TransientReadError,
+    cached_read,
+    transient_read_error,
+)
+from companion_v2.storage.runtime import StorageOpenError, table_exists
 
 ROLE_BLOB_PREFIX = "blob:"
 ROLE_BLOB_MIN_BYTES = 128
@@ -54,6 +59,7 @@ _UNHASHED_ALLOWED_TABLES = frozenset((
     "conversation_native_observations",
     "astrbot_core_reply_observations",
 ))
+_CONTEXT_HASH_TABLES = frozenset(("conversation_contexts",))
 
 DEDUP_TABLE_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS role_instruction_blobs (
@@ -373,8 +379,21 @@ def store_context_json(
     return make_context_ref(digest_hex), digest_hex
 
 
-def _batch_warm_context_cache(runtime_or_conn: Any, hashes: list[str]) -> None:
-    if not hashes or not _has_table(runtime_or_conn, "conversation_contexts"):
+def _batch_warm_context_cache(
+    runtime_or_conn: Any,
+    hashes: list[str],
+    *,
+    raise_on_transient: bool = False,
+) -> None:
+    if not hashes:
+        return
+    try:
+        if not _has_table(runtime_or_conn, "conversation_contexts"):
+            return
+    except (sqlite3.OperationalError, StorageOpenError) as error:
+        transient = transient_read_error(error)
+        if transient is not None and raise_on_transient:
+            raise transient from error
         return
     missing = [h for h in dict.fromkeys(hashes) if _cache_get(_CONTEXT_CACHE, h) is None]
     if not missing:
@@ -389,13 +408,39 @@ def _batch_warm_context_cache(runtime_or_conn: Any, hashes: list[str]) -> None:
                 f"SELECT context_hash, context_json FROM conversation_contexts WHERE context_hash IN ({marks})",
                 tuple(chunk),
             )
-        except sqlite3.OperationalError:
+        except (sqlite3.OperationalError, StorageOpenError) as error:
+            transient = transient_read_error(error)
+            if transient is not None and raise_on_transient:
+                raise transient from error
             return
         for row in rows:
             ch = row["context_hash"] if hasattr(row, "keys") else row[0]
             cj = row["context_json"] if hasattr(row, "keys") else row[1]
             if type(ch) is str and type(cj) is str:
                 _cache_put(_CONTEXT_CACHE, ch, cj, _CONTEXT_CACHE_MAX)
+
+
+def warm_context_cache(
+    runtime_or_conn: Any,
+    hashes: Any,
+    *,
+    raise_on_transient: bool = False,
+) -> None:
+    """Prefetch resolved context JSON for *hashes* into the process cache.
+
+    Default behavior stays fail-open so existing callers never observe a new
+    exception: a busy or locked reader simply leaves ``resolve_context_json`` to
+    fetch the row on demand. Cache loaders pass ``raise_on_transient=True`` so a
+    short-lived read failure cannot be mistaken for a complete warm result.
+    """
+    if not hashes:
+        return
+    try:
+        _batch_warm_context_cache(
+            runtime_or_conn, list(hashes), raise_on_transient=raise_on_transient)
+    except _TransientReadError:
+        if raise_on_transient:
+            raise
 
 
 def resolve_context_json(runtime_or_conn: Any, raw: Any) -> Any:
@@ -482,28 +527,55 @@ def matching_context_hashes(
     runtime_or_conn: Any,
     where_sql: str,
     parameters: tuple[Any, ...] = (),
+    *,
+    raise_on_transient: bool = False,
 ) -> tuple[str, ...]:
     """Return all ``context_hash`` values in ``conversation_contexts`` matching ``where_sql``.
 
     Because ``conversation_contexts`` holds only one row per distinct window
     context (typically dozens of rows), evaluating ``json_extract(context_json, ...)``
     filters against it takes microseconds and avoids scanning large tables.
+
+    Results are revision-cached on a runtime whose write epochs are tracked, so
+    repeated scans in one tick are free. A transient read failure never enters the
+    cache; by default it fails open to an empty tuple, while a cache loader may
+    pass ``raise_on_transient=True`` to propagate ``_TransientReadError``.
     """
-    if not _has_table(runtime_or_conn, "conversation_contexts"):
-        return ()
     try:
-        rows = _read_all(
-            runtime_or_conn,
-            f"SELECT context_hash FROM conversation_contexts WHERE {where_sql}",
-            parameters,
-        )
-    except sqlite3.OperationalError:
+        if not _has_table(runtime_or_conn, "conversation_contexts"):
+            return ()
+    except (sqlite3.OperationalError, StorageOpenError) as error:
+        transient = transient_read_error(error)
+        if transient is not None and raise_on_transient:
+            raise transient from error
         return ()
-    return tuple(
-        (row["context_hash"] if hasattr(row, "keys") else row[0])
-        for row in rows
-        if (row["context_hash"] if hasattr(row, "keys") else row[0])
-    )
+
+    def load() -> tuple[str, ...]:
+        try:
+            rows = _read_all(
+                runtime_or_conn,
+                f"SELECT context_hash FROM conversation_contexts WHERE {where_sql}",
+                parameters,
+            )
+        except (sqlite3.OperationalError, StorageOpenError) as error:
+            transient = transient_read_error(error)
+            if transient is not None:
+                # Never cache a transient result: ``get_or_load`` only stores returns.
+                raise transient from error
+            return ()
+        return tuple(
+            (row["context_hash"] if hasattr(row, "keys") else row[0])
+            for row in rows
+            if (row["context_hash"] if hasattr(row, "keys") else row[0])
+        )
+
+    cache_key = ("native_dedup.matching_context_hashes", where_sql, parameters)
+    try:
+        return cached_read(runtime_or_conn, cache_key, _CONTEXT_HASH_TABLES, load)
+    except _TransientReadError:
+        if raise_on_transient:
+            raise
+        return ()
 
 
 def has_unhashed_context_rows(
@@ -511,6 +583,7 @@ def has_unhashed_context_rows(
     table: str,
     *,
     kind: str | None = None,
+    raise_on_transient: bool = False,
 ) -> bool:
     """Return whether *table* still contains legacy rows without ``context_hash``.
 
@@ -519,6 +592,10 @@ def has_unhashed_context_rows(
     skip full-table ``json_extract(context_json, ...)`` fallback scans once all
     historical rows have been deduplicated. Fails open (returns ``True``) when
     the dedup schema or ``context_hash`` column is absent.
+
+    A transient read failure (busy/locked reader, unopenable storage) also fails
+    open by default. Cache loaders pass ``raise_on_transient=True`` so such a
+    probe cannot be mistaken for a complete scan and poison the read cache.
     """
     if table not in _UNHASHED_ALLOWED_TABLES:
         raise ValueError(f"unsupported table for context_hash probe: {table}")
@@ -603,7 +680,10 @@ def has_unhashed_context_rows(
                 )
                 is not None
             )
-    except sqlite3.OperationalError:
+    except (sqlite3.OperationalError, StorageOpenError) as error:
+        transient = transient_read_error(error)
+        if transient is not None and raise_on_transient:
+            raise transient from error
         return True
 
     if instance_cache is not None and epoch_pair is not None:

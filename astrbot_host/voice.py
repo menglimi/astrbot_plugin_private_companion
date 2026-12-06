@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 import inspect
 import io
 import os
@@ -12,7 +14,6 @@ import shutil
 import struct
 import subprocess
 import wave
-from dataclasses import replace
 
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_temp_path
 
@@ -24,9 +25,13 @@ from companion_v2.conversation.voice_reply import (
     VoiceReplyPolicy, requested_voice_language, with_voice_override,
 )
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.runtime.windows_job_object import run_subprocess_in_host_job
 
 from .breeze_audio import is_breeze
-from .fish_audio import S3ProHTTPError, s3_pro_model, supports_singsing, synthesize_s3_pro
+from .fish_audio import (
+    S3ProHTTPError, fish_provider_model, normalize_fish_emotion_cues,
+    s3_pro_model, supports_singsing, synthesize_s3_pro,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -78,7 +83,61 @@ def _mimo_plugin_from_handler(handler):
     return None
 
 
-def _find_mimo_voice_clone(context, scope):
+@dataclass(frozen=True)
+class MimoVoiceConfig:
+    """Optional configuration for the MiMo Voice Clone tool bridge."""
+
+    tool_name: str = DEFAULT_MIMO_TOOL_NAME
+    voice_name: str = ""
+    style_prompt: str = ""
+
+    @classmethod
+    def from_mapping(cls, values: Mapping | None) -> "MimoVoiceConfig":
+        if not isinstance(values, Mapping):
+            return cls()
+        nested = values.get("mimo") if isinstance(values.get("mimo"), Mapping) else {}
+        tool = str(
+            values.get("tts_mimo_tool_name")
+            or nested.get("tool_name")
+            or values.get("mimo_tool_name")
+            or DEFAULT_MIMO_TOOL_NAME
+        ).strip() or DEFAULT_MIMO_TOOL_NAME
+        voice = str(
+            values.get("tts_mimo_voice_name")
+            or nested.get("voice_name")
+            or values.get("mimo_voice_name")
+            or ""
+        ).strip()[:160]
+        style = str(
+            values.get("tts_mimo_style_prompt")
+            or nested.get("style_prompt")
+            or values.get("mimo_style_prompt")
+            or ""
+        ).strip()[:500]
+        return cls(tool_name=tool, voice_name=voice, style_prompt=style)
+
+    @classmethod
+    def from_context(cls, context, umo: str = "") -> "MimoVoiceConfig":
+        getter = getattr(context, "get_config", None)
+        if not callable(getter):
+            return cls()
+        try:
+            cfg = getter(umo) if umo else getter()
+        except Exception:
+            try:
+                cfg = getter()
+            except Exception:
+                return cls()
+        if not isinstance(cfg, Mapping):
+            return cls()
+        tts_section = cfg.get("provider_tts_settings")
+        merged = dict(cfg)
+        if isinstance(tts_section, Mapping):
+            merged.update(tts_section)
+        return cls.from_mapping(merged)
+
+
+def _find_mimo_voice_clone(context, scope, *, tool_name=None, voice_name=None, style_prompt=None):
     """Resolve the V1-style MiMo Voice Clone tool bridge without importing it."""
     getter = getattr(context, "get_llm_tool_manager", None)
     if not callable(getter):
@@ -89,13 +148,14 @@ def _find_mimo_voice_clone(context, scope):
         return None
     if manager is None:
         return None
+    target_tool = str(tool_name or DEFAULT_MIMO_TOOL_NAME).strip() or DEFAULT_MIMO_TOOL_NAME
     tool = None
     for name in ("get_tool", "get_func"):
         method = getattr(manager, name, None)
         if not callable(method):
             continue
         try:
-            tool = method(DEFAULT_MIMO_TOOL_NAME)
+            tool = method(target_tool)
         except Exception:
             tool = None
         if tool is not None:
@@ -105,7 +165,12 @@ def _find_mimo_voice_clone(context, scope):
     plugin = _mimo_plugin_from_handler(getattr(tool, "handler", None))
     if plugin is None:
         return None
-    return _MimoVoiceCloneAdapter(plugin, scope)
+    return _MimoVoiceCloneAdapter(
+        plugin,
+        scope,
+        voice_name=voice_name,
+        style_prompt=style_prompt,
+    )
 
 
 class _MimoVoiceCloneAdapter:
@@ -115,9 +180,12 @@ class _MimoVoiceCloneAdapter:
     provider_type = "tts"
     model_name = "mimo-v2.5-tts-voiceclone"
 
-    def __init__(self, plugin, scope):
+    def __init__(self, plugin, scope, *, voice_name=None, style_prompt=None):
         self.plugin = plugin
         self.scope = scope
+        cleaned_voice = str(voice_name or "").strip() if voice_name is not None else ""
+        self.voice_name = cleaned_voice or None
+        self.style_prompt = str(style_prompt or "").strip()
 
     def get_model(self):
         return self.model_name
@@ -165,23 +233,29 @@ class _MimoVoiceCloneAdapter:
     async def get_audio(self, text):
         synthesize = getattr(self.plugin, "synthesize_text", None)
         if callable(synthesize):
-            kwargs = self._supported_kwargs(synthesize, {
-                "voice_name": None,
-                "context": "",
+            payload_kwargs = {
+                "voice_name": self.voice_name,
+                "context": self.style_prompt,
                 "user_id": self._event_user_id(),
                 "group_id": self._event_session_id(),
                 "split": False,
-            })
+            }
+            if self.style_prompt:
+                payload_kwargs["style_prompt"] = self.style_prompt
+            kwargs = self._supported_kwargs(synthesize, payload_kwargs)
             result = await self._await_result(synthesize(str(text or ""), **kwargs))
             return self._audio_path_from_result(result)
         compatibility = getattr(self.plugin, "text_to_speech", None)
         if callable(compatibility):
-            kwargs = self._supported_kwargs(compatibility, {
-                "voice_name": "",
-                "context": "",
+            payload_kwargs = {
+                "voice_name": self.voice_name or "",
+                "context": self.style_prompt,
                 "target_umo": self._event_session_id(),
                 "session_id": self._event_session_id(),
-            })
+            }
+            if self.style_prompt:
+                payload_kwargs["style_prompt"] = self.style_prompt
+            kwargs = self._supported_kwargs(compatibility, payload_kwargs)
             result = await self._await_result(compatibility(str(text or ""), **kwargs))
             return self._audio_path_from_result(result)
         return ""
@@ -519,7 +593,7 @@ def _compress_wav_to_mp3_ffmpeg(audio, bitrate):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return None
-    result = subprocess.run(
+    result = run_subprocess_in_host_job(
         [
             ffmpeg, "-hide_banner", "-loglevel", "error",
             "-f", "wav", "-i", "pipe:0",
@@ -660,7 +734,8 @@ def _read_audio(path_value, *, allow_data=False):
 
 
 async def _s3_pro_audio(provider, text, *, model):
-    speech = prepare_s3_pro_speech(text.strip())
+    normalized = normalize_fish_emotion_cues(text.strip(), model)
+    speech = prepare_s3_pro_speech(normalized)
     if not speech:
         return None
     audio = await synthesize_s3_pro(provider, speech, model=model, language=getattr(text, "lang", ""),
@@ -726,8 +801,23 @@ async def singsing_route_available(context, umo, provider_id, *, config_umo=None
 
 
 class NativeVoiceReply:
-    def __init__(self, context):
+    def __init__(self, context, *, mimo_config: MimoVoiceConfig | Mapping | None = None):
         self.context = context
+        if isinstance(mimo_config, MimoVoiceConfig):
+            self.mimo_config = mimo_config
+        elif isinstance(mimo_config, Mapping):
+            self.mimo_config = MimoVoiceConfig.from_mapping(mimo_config)
+        else:
+            self.mimo_config = None
+
+    def _resolve_mimo_settings(self, umo: str, *, voice_override: str = "", instructions: str = "",
+                               mimo_voice_name: str = "", mimo_style_prompt: str = "",
+                               mimo_tool_name: str = "") -> MimoVoiceConfig:
+        base = self.mimo_config if self.mimo_config is not None else MimoVoiceConfig.from_context(self.context, umo)
+        tool = str(mimo_tool_name or base.tool_name or DEFAULT_MIMO_TOOL_NAME).strip() or DEFAULT_MIMO_TOOL_NAME
+        voice = str(mimo_voice_name or voice_override or base.voice_name or "").strip()
+        style = str(mimo_style_prompt or instructions or base.style_prompt or "").strip()
+        return MimoVoiceConfig(tool_name=tool, voice_name=voice, style_prompt=style)
 
     async def _synthesize(self, provider, text, timeout_seconds, *, allow_data=False):
         if provider is None:
@@ -746,7 +836,7 @@ class NativeVoiceReply:
 
     async def render(self, task_context, text, *, provider_id="", timeout_seconds=120,
                      model_override="", voice_override="", singing=False, singing_umo="", singing_config_umo=None,
-                     instructions=None):
+                     instructions=None, mimo_voice_name="", mimo_style_prompt="", mimo_tool_name=""):
         scope = task_context.scope
         kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
         umo = singing_umo if singing and singing_umo else f"{scope.platform}:{kind}:{scope.session_id}"
@@ -786,11 +876,27 @@ class NativeVoiceReply:
             if model and callable(getattr(provider, "_generate_request", None)):
                 audio = await asyncio.wait_for(_s3_pro_audio(provider, text, model=model), timeout=timeout_seconds)
             else:
-                audio = await self._synthesize(provider, text, timeout_seconds)
+                fish_model = fish_provider_model(provider) if provider is not None and not singing else ""
+                spoken = normalize_fish_emotion_cues(text, fish_model) if fish_model else text
+                audio = await self._synthesize(provider, spoken, timeout_seconds)
                 if audio is None and not singing:
                     # V2 normally uses AstrBot's TTS provider. The V1 MiMo
                     # tool bridge remains a fallback for the native path.
-                    mimo = _find_mimo_voice_clone(self.context, scope)
+                    mimo_cfg = self._resolve_mimo_settings(
+                        umo,
+                        voice_override=voice_override,
+                        instructions=instructions,
+                        mimo_voice_name=mimo_voice_name,
+                        mimo_style_prompt=mimo_style_prompt,
+                        mimo_tool_name=mimo_tool_name,
+                    )
+                    mimo = _find_mimo_voice_clone(
+                        self.context,
+                        scope,
+                        tool_name=mimo_cfg.tool_name,
+                        voice_name=mimo_cfg.voice_name or None,
+                        style_prompt=mimo_cfg.style_prompt,
+                    )
                     if mimo is not None:
                         logger.info("[CompanionV2] AstrBot TTS 不可用，尝试 MiMo Voice Clone 工具桥")
                         audio = await self._synthesize(mimo, text, timeout_seconds, allow_data=True)
