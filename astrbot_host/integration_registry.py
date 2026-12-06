@@ -419,6 +419,11 @@ class UnifiedCompanionExtensionAPI:
         return await self._mobile_game.create(session_token, request_id, game_type,
                                              via_mobile_gateway=via_mobile_gateway)
 
+    async def companion_v2_mobile_game_rematch(self, session_token, room_id, *, force=False,
+                                               via_mobile_gateway=False):
+        return await self._mobile_game.rematch(session_token, room_id, force=force,
+                                               via_mobile_gateway=via_mobile_gateway)
+
     def companion_v2_mobile_session_user(self, session_token: str) -> dict[str, str]:
         return self._mobile_together.mobile_session_user(session_token)
 

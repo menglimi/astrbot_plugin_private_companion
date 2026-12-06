@@ -340,6 +340,7 @@ class GameActivityMethods:
         content_level: str = 'normal',
         recent_signatures: list[str] | None = None,
         session_id: str = '',
+        timeout_seconds: float = 12.0,
     ) -> Any | None:
         """Generate and validate a fresh Turtle Soup puzzle via the host LLM; return None on fallback."""
         provider = self._resolve_native_text_provider(session_id)
@@ -348,20 +349,30 @@ class GameActivityMethods:
         level = normalize_content_level(content_level)
         recent = list(recent_signatures or [])
         recent_set = set(recent)
+        budget = max(1.0, min(40.0, float(timeout_seconds or 12.0)))
+        deadline = time.monotonic() + budget
         for attempt in range(1, 3):
+            remaining = deadline - time.monotonic()
+            if remaining < 1.5:
+                logger.info('[GameCompanion] V2 海龟汤动态出题预算已耗尽，回落内置题库')
+                return None
             try:
                 system_prompt, prompt = generation_prompt(
                     difficulty=difficulty,
                     content_level=level,
                     recent_signatures=recent,
                 )
-                response = await tracked_text_chat(
-                    self,
-                    provider,
-                    task='game_room_model',
-                    prompt=prompt,
-                    system_prompt=system_prompt,
-                    timeout=GAME_LLM_TIMEOUT_SECONDS,
+                gen_timeout = max(1.0, min(8.0, remaining))
+                response = await asyncio.wait_for(
+                    tracked_text_chat(
+                        self,
+                        provider,
+                        task='game_room_model',
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                        timeout=GAME_LLM_TIMEOUT_SECONDS,
+                    ),
+                    timeout=gen_timeout,
                 )
                 raw = str(getattr(response, 'completion_text', '') or '').strip()
                 data = extract_json_object(raw)
@@ -370,14 +381,21 @@ class GameActivityMethods:
                 puzzle = puzzle_from_mapping(data, content_level=level)
                 if puzzle.signature in recent_set:
                     raise ValueError('题目与本会话近期主题重复')
+                check_remaining = deadline - time.monotonic()
+                if check_remaining < 1.0:
+                    logger.info('[GameCompanion] V2 海龟汤动态出题校验预算不足，回落内置题库')
+                    return None
                 check_system, check_prompt = validation_prompt(puzzle)
-                check_response = await tracked_text_chat(
-                    self,
-                    provider,
-                    task='game_room_model',
-                    prompt=check_prompt,
-                    system_prompt=check_system,
-                    timeout=GAME_LLM_TIMEOUT_SECONDS,
+                check_response = await asyncio.wait_for(
+                    tracked_text_chat(
+                        self,
+                        provider,
+                        task='game_room_model',
+                        prompt=check_prompt,
+                        system_prompt=check_system,
+                        timeout=GAME_LLM_TIMEOUT_SECONDS,
+                    ),
+                    timeout=max(1.0, min(5.0, check_remaining)),
                 )
                 check_raw = str(getattr(check_response, 'completion_text', '') or '').strip()
                 if not validation_passed(check_raw):
@@ -399,7 +417,7 @@ class GameActivityMethods:
         safe_image = self._validated_drawing_image(image_data_url)
         provider = self._resolve_vision_provider(user_id=user_id, session_id=session_id)
         if provider is None or not callable(getattr(provider, 'text_chat', None)):
-            raise RuntimeError('当前未配置可用的视觉模型，可将画作发到聊天让陪伴者猜，或在模型路线中配置视觉模型')
+            raise RuntimeError('当前未配置可用的视觉模型，可将画作发到聊天让伙伴猜，或在模型路线中配置视觉模型')
         previous = '、'.join((str(item.get('guess') or '') for item in game.guesses if item.get('guess'))) or '暂无'
         prompt = f'看画布上的简笔画，给出你认为最可能的一个中文答案。看不清时选最接近的猜测，不列候选，也不解释。此前猜错的答案：{previous}。请换一个判断。'
         system_prompt = '你是本局“你画我猜”的猜图玩家。只依据画面中实际可见的线索，不补充隐藏答案或其他信息。回答一个简短中文名词或成语。'
