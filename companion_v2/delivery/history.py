@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 import json
+import logging
 
 from companion_v2.execution.models import TaskContext, TaskError, digest, require, stamp
 from companion_v2.execution.service import outcome
@@ -16,8 +17,9 @@ from .service import DeliveryRequest
 from .media import manifest_hash, payload_hash
 
 
+logger = logging.getLogger(__name__)
 VERSION = "delivery.history.v1"
-_NATIVE_HISTORY_SYNC_OWNERS = frozenset({"proactive.contact", "agenda.reminder"})
+_NATIVE_HISTORY_SYNC_OWNERS = frozenset({"proactive.contact", "agenda.reminder", "phone.notice", "device.notice"})
 DEFAULT_ITEMS = 8
 MAX_ITEMS = 64
 MAX_REFERENCES = MAX_ITEMS * 64
@@ -41,6 +43,9 @@ class HistoricalText:
     text: str
     dependencies: tuple[dict, ...] = ()
     image_manifests: tuple[dict, ...] = ()
+    voice_speech: str = ""
+    voice_delivery_mode: str = ""
+    image_caption: str = ""
 
 
 class BackgroundHistory:
@@ -103,53 +108,53 @@ class BackgroundHistory:
 
     def _body_with_request(self, reference, context, at, *, historical=False, round_metadata=False,
                            validated_records=None):
-        # Iterative traversal also checks inherited evidence without a recursive
-        # history chain or copying an ancestor's private text into another table.
+        # Validate this confirmed delivery directly on its own trusted receipt,
+        # payload hash, recall boundary, and window-reset check without walking
+        # ancestor ``body.dependencies`` (preventing recursive domino collapse
+        # where one older expired/revoked delivery erases newer confirmed chat).
         if validated_records is None:
             scope = self._validation.get()
             if scope is not None:
                 validated_records = scope["records"]
-        pending, seen, root = [reference], {}, None
-        root_request = None
-        while pending:
-            ref = pending.pop()
-            self._references((ref,))
-            identifier = ref["delivery_id"]
-            if identifier in seen:
-                if seen[identifier] != ref:
-                    raise TaskError("delivery_history_changed", "history ancestry changed")
-                continue
-            if len(seen) == MAX_ANCESTORS:
-                raise TaskError("delivery_history_unavailable", "history ancestry exceeds this bounded context read")
-            seen[identifier] = ref
-            cache_key = (identifier, context.key, stamp(at), historical)
-            cached = validated_records.get(cache_key) if validated_records is not None else None
-            if cached is None:
-                row, request, body = self._validated_history_record(ref, context, at, historical=historical)
-                if validated_records is not None:
-                    validated_records[cache_key] = (dict(ref), row, request, body)
-            else:
-                cached_ref, row, request, body = cached
-                if cached_ref != ref:
-                    raise TaskError("delivery_history_changed", "history ancestry changed")
-            self._references(body.dependencies)
-            pending.extend(body.dependencies)
-            if root is None:
-                root = {"owner": request.owner, "delivered_at": row["delivered_at"],
-                        "recipient_read": "unknown", "text": body.text}
-                if round_metadata:
-                    root["_history_round"] = "delivery:" + digest([request.owner, request.logical_key])
-                    root["_history_part"] = {"sequence": request.sequence + 1,
-                                             "part_count": request.part_count}
-                    if body.image_manifests:
-                        root["_history_image_count"] = len(body.image_manifests)
-                    if request.owner in _NATIVE_HISTORY_SYNC_OWNERS:
-                        router = getattr(self.delivery, "private_account_router", None)
-                        actual = router.actual_context(identifier) if router is not None else None
-                        if actual is None or actual.key == context.key:
-                            root["_history_same_window"] = True
-                root_request = request
-        return root, root_request
+        self._references((reference,))
+        identifier = reference["delivery_id"]
+        cache_key = (identifier, context.key, stamp(at), historical)
+        cached = validated_records.get(cache_key) if validated_records is not None else None
+        if cached is None:
+            row, request, body = self._validated_history_record(reference, context, at, historical=historical)
+            if validated_records is not None:
+                validated_records[cache_key] = (dict(reference), row, request, body)
+        else:
+            cached_ref, row, request, body = cached
+            if cached_ref != reference:
+                raise TaskError("delivery_history_changed", "history ancestry changed")
+        self._references(body.dependencies)
+        root = {
+            "role": "assistant",
+            "origin": "proactive_self" if request.owner == "proactive.contact" else request.owner,
+            "owner": request.owner,
+            "delivered_at": row["delivered_at"],
+            "recipient_read": "unknown",
+            "text": body.text,
+        }
+        if round_metadata:
+            root["_history_round"] = "delivery:" + digest([request.owner, request.logical_key])
+            root["_history_part"] = {"sequence": request.sequence + 1,
+                                     "part_count": request.part_count}
+            if body.image_manifests:
+                root["_history_image_count"] = len(body.image_manifests)
+            if body.image_caption:
+                root["_history_image_caption"] = body.image_caption
+            if body.voice_speech:
+                root["_history_voice_speech"] = body.voice_speech
+            if body.voice_delivery_mode:
+                root["_history_voice_mode"] = body.voice_delivery_mode
+            if request.owner in _NATIVE_HISTORY_SYNC_OWNERS:
+                router = getattr(self.delivery, "private_account_router", None)
+                actual = router.actual_context(identifier) if router is not None else None
+                if actual is None or actual.key == context.key:
+                    root["_history_same_window"] = True
+        return root, request
 
     def _validated_history_record(self, ref, context, at, *, historical):
         identifier = ref["delivery_id"]
@@ -234,7 +239,11 @@ class BackgroundHistory:
                 ref = self.reference(row)
                 try:
                     item = self._body(ref, context, at, validated_records=validated_records)
-                except TaskError:
+                except TaskError as error:
+                    logger.warning(
+                        "delivery_history_item_skipped code=%s owner=%s delivery_id=%s",
+                        error.code, row["owner"], row["delivery_id"],
+                    )
                     continue  # Optional history unavailable before sealing does not block a new conversation.
                 group_refs.append(ref)
                 group_size += len(json.dumps(item, ensure_ascii=False))

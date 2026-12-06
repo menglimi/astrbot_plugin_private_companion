@@ -72,7 +72,34 @@ class AgendaBackground:
 
     @outcome
     def history_text(self, request, at):
-        return HistoricalText(require(self.delivery_text(request, at)))
+        """Read immutable sealed preparation for an already-delivered reminder.
+
+        Completed, dismissed, or rescheduled reminders retain their sealed
+        ``prepared_json`` snapshot while explicitly deleted memos erase it;
+        live active/calendar state must never retroactively erase delivered history.
+        """
+        with self.runtime.read_snapshot():
+            if request.owner != OWNER:
+                raise TaskError("reminder_preparation_changed", "delivery must retain its original reminder owner")
+            row = self.agenda.repository.occurrence(request.logical_key)
+            if row is None or not row["prepared_json"]:
+                raise TaskError("reminder_preparation_unavailable", "original reminder preparation is unavailable")
+            try:
+                preparation = self.agenda._preparation(row["prepared_json"])
+                source_parts = json.loads(request.source_ref)
+            except (TypeError, ValueError, KeyError) as error:
+                raise TaskError("reminder_preparation_changed", "original reminder preparation metadata is invalid") from error
+            reminder = self.agenda.repository.reminder(preparation.reminder_id)
+            if reminder is None or request.context != self._context(reminder):
+                raise TaskError("reminder_preparation_changed", "delivery must retain its original reminder recipient")
+            if (not isinstance(source_parts, list) or len(source_parts) != 3
+                    or source_parts[0] != row["occurrence_id"]
+                    or type(source_parts[1]) is not int
+                    or not 1 <= source_parts[1] <= row["revision"]
+                    or source_parts[2] != digest(preparation)
+                    or request.payload_hash != digest(preparation.message)):
+                raise TaskError("reminder_preparation_changed", "delivery must retain its exact original reminder preparation")
+            return HistoricalText(preparation.message)
 
     def _record(self, row, state, reason, *, delivery_id=None, next_sequence=None):
         with self.runtime.transaction() as connection:

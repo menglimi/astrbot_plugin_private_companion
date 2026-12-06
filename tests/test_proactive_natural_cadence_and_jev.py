@@ -534,7 +534,7 @@ class ProactiveCadenceEndToEndPipelineTests(ContactFixture, unittest.IsolatedAsy
         req2 = self.called[1].original
         # KV-cache invariant: system prompt (`instruction`) MUST be byte-for-byte identical!
         self.assertEqual(req1.instruction, req2.instruction)
-        self.assertIn("5–25", req1.instruction)
+        self.assertIn("5–25", req1.user_instruction)
         self.assertNotIn("禁止以问号", req2.instruction)
         self.assertNotIn("极短碎碎念", req2.instruction)
 

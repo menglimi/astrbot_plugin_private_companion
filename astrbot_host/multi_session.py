@@ -708,6 +708,12 @@ class MultiHostSession:
         self.application.proactive.attach_external_memory(
             background_external_memory_reader(native_context, self.application)
         )
+        from .core_reply_perception import eager_append_background_delivery_to_conversation
+        self.application.on_background_delivery_confirmed = (
+            lambda delivery: eager_append_background_delivery_to_conversation(
+                native_context, delivery, runtime=self.runtime,
+            )
+        )
         from .account_recovery import AccountExecutionGuard
         connection_guard = AccountExecutionGuard(self.bridge.connections, self.runtime)
         self.application.tasks.bind_execution_guard(connection_guard)

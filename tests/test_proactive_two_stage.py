@@ -52,7 +52,8 @@ class TwoStageContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.original.output_format for call in self.called],
                          ["proactive_plan", "proactive_contact"])
         self.assertIn("contact_brief", [item.purpose for item in self.called[1].original.context.materials])
-        self.assertIn("新回合", self.called[1].original.instruction)
+        self.assertEqual(self.called[0].original.instruction, self.called[1].original.instruction)
+        self.assertIn("新回合", self.called[1].original.user_instruction)
         self.assertEqual([message.text for message in self.sent], ["刚想起一个有趣的读书问题，想听听你的看法。"])
         observation = app.proactive.observe(self.contact_context(), task.task_id).unwrap()
         self.assertEqual((observation["generation_mode"], observation["plan_decision"]),

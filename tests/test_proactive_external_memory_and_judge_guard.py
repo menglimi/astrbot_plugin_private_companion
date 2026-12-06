@@ -138,8 +138,9 @@ class ProactiveExternalMemoryAndJudgeTests(JudgeFixture, unittest.IsolatedAsynci
         judge_memory = [m for m in judge_req.context.materials if m.owner == "memory" and m.purpose == "external_memory"]
         self.assertEqual(len(judge_memory), 1)
         self.assertIn("2026-12-04 休息一天，不上班", judge_memory[0].payload)
-        self.assertIn("owner 为 memory 的材料", judge_req.instruction)
-        self.assertIn("minutes_since_latest_dialogue", judge_req.instruction)
+        self.assertEqual(compose_req.instruction, judge_req.instruction)
+        self.assertIn("owner 为 memory 的材料", judge_req.user_instruction)
+        self.assertIn("minutes_since_latest_dialogue", judge_req.user_instruction)
 
         draft = json.loads(next(
             m.payload for m in judge_req.context.materials if m.purpose == persona_judge.DRAFT_PURPOSE
@@ -241,7 +242,7 @@ class ProactiveExternalMemoryAndJudgeTests(JudgeFixture, unittest.IsolatedAsynci
         ]
         self.assertTrue(any("2026-12-04 休息一天" in item.get("representation", "") for item in compose_memory))
         self.assertTrue(any("2026-12-04 休息一天" in item.get("representation", "") for item in judge_memory))
-        self.assertIn("owner 为 memory 的材料", self.judge_calls[-1].original.instruction)
+        self.assertIn("owner 为 memory 的材料", self.judge_calls[-1].original.user_instruction)
 
     async def test_external_memory_failure_and_timeout_fail_open_for_compose_and_judge(self):
         host, _ = await self._judged_host_with_options(

@@ -1056,6 +1056,12 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 image_count = item.get("_history_image_count")
                 if type(image_count) is int and image_count > 0:
                     visible["image_count"] = image_count
+                if isinstance(item.get("_history_image_caption"), str) and item["_history_image_caption"]:
+                    visible["image_caption"] = item["_history_image_caption"]
+                if isinstance(item.get("_history_voice_speech"), str) and item["_history_voice_speech"]:
+                    visible["voice_speech"] = item["_history_voice_speech"]
+                if isinstance(item.get("_history_voice_mode"), str) and item["_history_voice_mode"]:
+                    visible["voice_delivery_mode"] = item["_history_voice_mode"]
                 round_key = item.get("_history_round")
                 if isinstance(round_key, str) and round_key:
                     ref = sent_round_refs.setdefault(round_key, "sent_" + str(len(sent_round_refs) + 1))

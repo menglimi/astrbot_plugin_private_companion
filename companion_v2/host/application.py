@@ -66,15 +66,16 @@ from companion_v2.conversation.media.fallback import ImageReviewFallback, OWNER 
 from companion_v2.conversation.messages import ConversationMessages, DELIVERY_KIND, REPLY_ACTION, REPLY_KIND
 from companion_v2.conversation.tool_loop import LocalRoleTools
 from companion_v2.diagnostics.service import DiagnosticService
-from companion_v2.delivery.service import DeliveryOwner, OutboundDelivery
+from companion_v2.delivery.service import DeliveryOwner, DeliveryRequest, OutboundDelivery
 from companion_v2.delivery.history import BackgroundHistory
-from companion_v2.execution.models import Lane, SideEffect, SupervisorLimits, TaskDefinition, TaskError, TaskRegistration, require
+from companion_v2.execution.models import Lane, SideEffect, SupervisorLimits, TaskDefinition, TaskError, TaskRegistration, require, stamp
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.waiting import BackgroundTaskQueue
 from companion_v2.execution.service import TaskSupervisor, outcome
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
 from companion_v2.foundation.worker_reaping import reap_done_workers
+from companion_v2.conversation.reset import boundary as reset_boundary
 from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.model_gateway.budget import BudgetLedger, configuration_fields as budget_configuration_fields
 from companion_v2.model_gateway.routing import CONSUMER, ModelRouter
@@ -238,6 +239,9 @@ class CompanionApplication:
     TELEMETRY_RETENTION_VACUUM_PAGES = 512
     CONTACT_SCHEDULE_INTERVAL_SECONDS = 2.0
     CONTACT_DELIVERY_INTERVAL_SECONDS = 1.0
+    _RECONCILE_CONTACT_WINDOW = timedelta(hours=24)
+    _RECONCILE_WATERMARK_KEY = "reconcile.contact_reactions.watermark.v1"
+    _LIVE_DELIVERY_MAX_AGE = timedelta(hours=2)
     # How long one drive pass may occupy the loop before the rest of the
     # maintenance rotation moves to the next pass. The units are small reads, so a
     # healthy pass finishes well inside this; a pass that reaches it already has a
@@ -405,7 +409,8 @@ class CompanionApplication:
                 lambda request, at: self.agenda_background.history_text(request, at)),
             DeliveryOwner(CONTACT_GROUP, CONTACT_GROUP, self.proactive.delivery_text, self.proactive.history_text),
             DeliveryOwner(FALLBACK_OWNER, "conversation.reply", lambda request, at: self.image_fallback.read(request, at)),
-            DeliveryOwner(PHONE_NOTICE_OWNER, PHONE_KIND, self.phone_actions.delivery_content),
+            DeliveryOwner(PHONE_NOTICE_OWNER, PHONE_KIND, self.phone_actions.delivery_content,
+                self.phone_actions.history_text),
         ), concurrency=limits.background_slots)
         self.outbound.on_delivered = self._mark_contact_sent
         self.outbound.on_receipt = self._record_contact_delivery_receipt
@@ -662,6 +667,9 @@ class CompanionApplication:
         self._maintenance = None
         self._next_contact_delivery_check = 0.0
         self._workers = {}
+        self._post_delivery_tasks = set()
+        self._last_reconcile_contact_stats = {"confirmed_scanned": 0, "reactions_scanned": 0}
+        self.on_background_delivery_confirmed = None
         self._storage_closed = False
         self._image_migration_task = None
         self._closing = asyncio.Lock()
@@ -971,7 +979,7 @@ class CompanionApplication:
         result = require(self.outbound.reconcile_task(context, part_id) if self.outbound.contains(part_id)
                          else self.flow.reconcile_delivery(context, part_id))
         if self.outbound.contains(part_id):
-            self._mark_contact_sent(part_id)
+            self._mark_contact_sent(part_id, live_delivery=(getattr(result, "state", None) == "succeeded"))
         else:
             self._mark_reaction_sent(part_id)
         self.notify()
@@ -987,22 +995,251 @@ class CompanionApplication:
             # A confirmed platform receipt remains valid if accounting fails.
             self.semantics.errors["reaction_usage"] = getattr(exc, "code", type(exc).__name__)
 
-    def _mark_contact_sent(self, delivery_id):
+    def _spawn_post_delivery_task(self, coro, *, label="post_delivery"):
+        """Track a bounded async side-channel task on the active loop without leaking."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._driver.get_loop() if self._driver is not None else None
+        if loop is None or loop.is_closed():
+            if hasattr(coro, "close"):
+                coro.close()
+            return None
+
+        def _attach():
+            task = loop.create_task(coro)
+            self._post_delivery_tasks.add(task)
+
+            def _done(done_task):
+                self._post_delivery_tasks.discard(done_task)
+                if done_task.cancelled():
+                    return
+                try:
+                    done_task.result()
+                except Exception as exc:
+                    logger.warning(
+                        "[CompanionV2] 投递后回调异常 label=%s error_type=%s",
+                        label, type(exc).__name__,
+                    )
+
+            task.add_done_callback(_done)
+            return task
+
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if current_loop is loop:
+            return _attach()
+        try:
+            loop.call_soon_threadsafe(_attach)
+        except RuntimeError:
+            if hasattr(coro, "close"):
+                coro.close()
+        return None
+
+    def _extract_confirmed_background_delivery(self, delivery_id, *, check_freshness: bool = True):
+        """Extract immutable confirmed-delivery display metadata for host sync & continuity.
+
+        Enforces both ``/reset`` (``background_sequence`` + ``reset_at``) and live freshness
+        (``<= 2h``) guardrails so stale or pre-reset historical deliveries never leak into
+        active conversations or continuity buffers.
+        """
+        row = self.runtime.read_one(
+            "SELECT rowid AS _rowid, * FROM background_deliveries WHERE delivery_id = ?",
+            (delivery_id,),
+        )
+        if row is None or row["state"] != "delivered" or not row["delivered_at"]:
+            return None
+        owner = row["owner"]
+        if owner not in (CONTACT_GROUP, AGENDA_OWNER, PHONE_NOTICE_OWNER, "device.notice"):
+            return None
+        try:
+            request = DeliveryRequest.restore(row["request_json"])
+            delivered_at = datetime.fromisoformat(row["delivered_at"])
+            delivered_utc = normalize_utc(delivered_at, field="delivered_at")
+            now_utc = normalize_utc(self.now(), field="live delivery clock")
+        except (TypeError, ValueError, KeyError):
+            return None
+        if check_freshness and (now_utc - delivered_utc) > self._LIVE_DELIVERY_MAX_AGE:
+            return None
+        router = getattr(self.outbound, "private_account_router", None)
+        actual_context = router.actual_context(delivery_id) if router is not None else None
+        latest_reset_at = None
+        seen_scopes = []
+        for candidate_ctx in (request.context, actual_context):
+            scope = getattr(candidate_ctx, "scope", None)
+            if scope is None or scope in seen_scopes:
+                continue
+            seen_scopes.append(scope)
+            try:
+                saved_reset = reset_boundary(self.runtime, scope)
+            except TaskError:
+                return None
+            if saved_reset is not None:
+                if row["_rowid"] <= saved_reset["background_sequence"]:
+                    return None
+                try:
+                    reset_utc = normalize_utc(datetime.fromisoformat(saved_reset["reset_at"]), field="reset_at")
+                except (TypeError, ValueError, KeyError):
+                    return None
+                if delivered_utc <= reset_utc:
+                    return None
+                if latest_reset_at is None or saved_reset["reset_at"] > latest_reset_at:
+                    latest_reset_at = saved_reset["reset_at"]
+        owner_spec = self.outbound.owners.get(owner)
+        if owner_spec is None or owner_spec.history_read is None:
+            return None
+        read_result = owner_spec.history_read(request, delivered_at)
+        if not read_result.is_success:
+            return None
+        body = read_result.unwrap()
+        return {
+            "delivery_id": delivery_id,
+            "owner": owner,
+            "context": request.context,
+            "actual_context": actual_context or request.context,
+            "delivered_at": row["delivered_at"],
+            "observed_at": stamp(now_utc),
+            "reset_at": latest_reset_at,
+            "text": body.text,
+            "image_count": len(body.image_manifests),
+            "image_caption": getattr(body, "image_caption", "") or "",
+            "voice_speech": getattr(body, "voice_speech", "") or "",
+            "voice_delivery_mode": getattr(body, "voice_delivery_mode", "") or "",
+            "sequence": request.sequence + 1,
+            "part_count": request.part_count,
+        }
+
+    def _record_proactive_self_utterance(self, confirmed):
+        """Record confirmed background utterance into role-state self-utterance continuity."""
+        if not isinstance(confirmed, dict):
+            return ()
+        text = (confirmed.get("text") or "").strip()
+        if not text:
+            text = (confirmed.get("voice_speech") or "").strip()
+        if not text:
+            return ()
+        context = confirmed.get("actual_context") or confirmed.get("context")
+        if context is None:
+            return ()
+        from companion_v2.role_work.state import continuity
+        try:
+            delivered_at = datetime.fromisoformat(confirmed["delivered_at"])
+        except (TypeError, ValueError, KeyError):
+            delivered_at = self.now()
+        return continuity.record_self_utterance(
+            self.runtime,
+            context,
+            text,
+            at=delivered_at,
+            scope_kind=context.scope.kind.value,
+        )
+
+    def _record_reaction_sent(self, delivery_id) -> bool:
+        if self.semantics is None:
+            return True
+        try:
+            if self.semantics.reactions.mark_contact_sent(delivery_id):
+                self.semantics.errors.pop("reaction_usage", None)
+            return True
+        except Exception as exc:
+            self.semantics.errors["reaction_usage"] = getattr(exc, "code", type(exc).__name__)
+            return False
+
+    async def _run_live_delivery_post_hooks(self, delivery_id):
+        """Run off-loop post-delivery hooks (state stale, memory push, self-utterance, host sync)."""
+        if self._storage_closed:
+            return
+        try:
+            confirmed = await asyncio.to_thread(self._extract_confirmed_background_delivery, delivery_id)
+        except Exception as exc:
+            logger.debug("[CompanionV2] 主动投递元数据读取跳过 delivery=%s error_type=%s",
+                         delivery_id, type(exc).__name__)
+            return
+        if confirmed is None or self._storage_closed:
+            return
+        if confirmed["owner"] == CONTACT_GROUP:
+            mark_delivered = getattr(self.state_maintenance, "mark_proactive_delivered", None)
+            if callable(mark_delivered):
+                try:
+                    await asyncio.to_thread(mark_delivered, delivery_id)
+                except Exception as exc:
+                    logger.debug("[CompanionV2] 主动投递状态刷新回调跳过 delivery=%s error_type=%s",
+                                 delivery_id, type(exc).__name__)
+            if not self._storage_closed:
+                try:
+                    await self.proactive.push_delivered_contact(delivery_id)
+                except Exception as exc:
+                    logger.warning("[CompanionV2] 主动投递记忆推送异常 delivery=%s error_type=%s",
+                                   delivery_id, type(exc).__name__)
+        if not self._storage_closed:
+            try:
+                await asyncio.to_thread(self._record_proactive_self_utterance, confirmed)
+            except Exception as exc:
+                logger.warning("[CompanionV2] 主动自述连续性写入失败 delivery=%s error_type=%s",
+                               delivery_id, type(exc).__name__)
+        callback = self.on_background_delivery_confirmed
+        if callable(callback):
+            try:
+                outcome_cb = callback(confirmed)
+                if asyncio.iscoroutine(outcome_cb):
+                    await outcome_cb
+            except Exception as exc:
+                logger.warning(
+                    "[CompanionV2] 主动投递宿主同步回调失败 delivery=%s error_type=%s",
+                    delivery_id, type(exc).__name__,
+                )
+
+    def _run_live_delivery_post_hooks_sync(self, delivery_id):
+        """Fallback live post-delivery hooks when invoked synchronously without a running event loop."""
+        if self._storage_closed:
+            return
+        try:
+            confirmed = self._extract_confirmed_background_delivery(delivery_id)
+        except Exception as exc:
+            logger.debug("[CompanionV2] 主动投递元数据读取跳过 delivery=%s error_type=%s",
+                         delivery_id, type(exc).__name__)
+            return
+        if confirmed is None:
+            return
+        if confirmed["owner"] == CONTACT_GROUP:
+            mark_delivered = getattr(self.state_maintenance, "mark_proactive_delivered", None)
+            if callable(mark_delivered):
+                try:
+                    mark_delivered(delivery_id)
+                except Exception as exc:
+                    logger.debug("[CompanionV2] 主动投递状态刷新回调跳过 delivery=%s error_type=%s",
+                                 delivery_id, type(exc).__name__)
+        try:
+            self._record_proactive_self_utterance(confirmed)
+        except Exception as exc:
+            logger.warning("[CompanionV2] 主动自述连续性写入失败 delivery=%s error_type=%s",
+                           delivery_id, type(exc).__name__)
+        callback = self.on_background_delivery_confirmed
+        if callable(callback):
+            try:
+                outcome_cb = callback(confirmed)
+                if asyncio.iscoroutine(outcome_cb):
+                    outcome_cb.close()
+            except Exception as exc:
+                logger.warning(
+                    "[CompanionV2] 主动投递宿主同步回调失败 delivery=%s error_type=%s",
+                    delivery_id, type(exc).__name__,
+                )
+
+    def _mark_contact_sent(self, delivery_id, *, live_delivery: bool = True):
         self.proactive.delivery_confirmed(delivery_id)
-        if self.semantics is not None:
-            try:
-                if self.semantics.reactions.mark_contact_sent(delivery_id):
-                    self.semantics.errors.pop("reaction_usage", None)
-            except Exception as exc:
-                self.semantics.errors["reaction_usage"] = getattr(exc, "code", type(exc).__name__)
-        mark_delivered = getattr(self.state_maintenance, "mark_proactive_delivered", None)
-        if callable(mark_delivered):
-            try:
-                mark_delivered(delivery_id)
-            except Exception as exc:
-                logger.debug("[CompanionV2] 主动投递状态刷新回调跳过 delivery=%s error_type=%s",
-                             delivery_id, type(exc).__name__)
+        reaction_ok = self._record_reaction_sent(delivery_id)
+        if not live_delivery:
+            return reaction_ok
+        if self._spawn_post_delivery_task(
+            self._run_live_delivery_post_hooks(delivery_id),
+            label="live_delivery_post_hooks",
+        ) is None:
+            self._run_live_delivery_post_hooks_sync(delivery_id)
         self.notify()
+        return reaction_ok
 
     def _record_contact_delivery_receipt(self, request, receipt):
         if request.owner == CONTACT_GROUP:
@@ -1120,19 +1357,125 @@ class CompanionApplication:
                 type(error).__name__,
             )
 
+    def _load_reconcile_watermark(self) -> dict[str, str]:
+        row = self.runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (self._RECONCILE_WATERMARK_KEY,),
+        )
+        if row is None or not row["value"]:
+            return {}
+        try:
+            saved = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(saved, dict):
+            return {}
+        return {
+            key: str(value)
+            for key, value in saved.items()
+            if isinstance(key, str) and isinstance(value, str)
+        }
+
+    def _save_reconcile_watermark(self, watermark: dict[str, str]) -> None:
+        with self.runtime.transaction() as connection:
+            connection.execute(
+                """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (self._RECONCILE_WATERMARK_KEY, json.dumps(watermark, ensure_ascii=False, sort_keys=True)),
+            )
+
+    def _query_reconcile_deliveries(self, *, cutoff: str, cursor_at: str, cursor_id: str):
+        return self.runtime.read_all(
+            """SELECT delivery_id, delivered_at FROM background_deliveries
+               WHERE owner = ? AND state = 'delivered'
+                 AND delivered_at IS NOT NULL AND delivered_at >= ?
+                 AND (delivered_at > ? OR (delivered_at = ? AND delivery_id > ?))
+               ORDER BY delivered_at ASC, delivery_id ASC LIMIT 32""",
+            (CONTACT_GROUP, cutoff, cursor_at, cursor_at, cursor_id),
+        )
+
     def _reconcile_contact_reactions(self):
-        last = ""
-        while True:
-            rows = self.runtime.read_all("""SELECT delivery_id FROM background_deliveries
-                WHERE owner = ? AND state = 'delivered' AND delivery_id > ?
-                ORDER BY delivery_id LIMIT 32""", (CONTACT_GROUP, last))
-            for row in rows:
-                self.proactive.delivery_confirmed(row["delivery_id"])
-                if self.semantics is not None:
-                    self._mark_contact_sent(row["delivery_id"])
-            if len(rows) < 32:
-                break
-            last = rows[-1]["delivery_id"]
+        """Idempotently reconcile recent (<=24h) delivery & reaction accounting on startup/attach.
+
+        Strictly uses ``live_delivery=False`` so restarts NEVER replay historical proactive
+        messages into native conversations, external memory push, or self-utterance continuity.
+        """
+        watermark = self._load_reconcile_watermark()
+        initial_watermark = dict(watermark)
+        cutoff = stamp(normalize_utc(self.now(), field="reconcile clock") - self._RECONCILE_CONTACT_WINDOW)
+
+        conf_at = watermark.get("confirmed_at", "")
+        conf_id = watermark.get("confirmed_id", "")
+        react_at = watermark.get("reactions_at", "")
+        react_id = watermark.get("reactions_id", "")
+
+        confirmed_scanned = 0
+        reactions_scanned = 0
+
+        if self.semantics is not None and (conf_at, conf_id) == (react_at, react_id):
+            cur_at, cur_id = conf_at, conf_id
+            reactions_ok = True
+            while True:
+                rows = self._query_reconcile_deliveries(cutoff=cutoff, cursor_at=cur_at, cursor_id=cur_id)
+                if not rows:
+                    break
+                for row in rows:
+                    delivery_id = row["delivery_id"]
+                    delivered_at = row["delivered_at"]
+                    confirmed_scanned += 1
+                    reactions_scanned += 1
+                    ok = self._mark_contact_sent(delivery_id, live_delivery=False)
+                    cur_at, cur_id = delivered_at, delivery_id
+                    watermark["confirmed_at"] = cur_at
+                    watermark["confirmed_id"] = cur_id
+                    if reactions_ok and ok:
+                        watermark["reactions_at"] = cur_at
+                        watermark["reactions_id"] = cur_id
+                    elif not ok:
+                        reactions_ok = False
+                if len(rows) < 32:
+                    break
+        else:
+            cur_at, cur_id = conf_at, conf_id
+            while True:
+                rows = self._query_reconcile_deliveries(cutoff=cutoff, cursor_at=cur_at, cursor_id=cur_id)
+                if not rows:
+                    break
+                for row in rows:
+                    confirmed_scanned += 1
+                    self.proactive.delivery_confirmed(row["delivery_id"])
+                    cur_at, cur_id = row["delivered_at"], row["delivery_id"]
+                    watermark["confirmed_at"] = cur_at
+                    watermark["confirmed_id"] = cur_id
+                if len(rows) < 32:
+                    break
+
+            if self.semantics is not None:
+                cur_at, cur_id = react_at, react_id
+                reactions_ok = True
+                while True:
+                    rows = self._query_reconcile_deliveries(cutoff=cutoff, cursor_at=cur_at, cursor_id=cur_id)
+                    if not rows:
+                        break
+                    for row in rows:
+                        reactions_scanned += 1
+                        ok = self._record_reaction_sent(row["delivery_id"])
+                        cur_at, cur_id = row["delivered_at"], row["delivery_id"]
+                        if reactions_ok and ok:
+                            watermark["reactions_at"] = cur_at
+                            watermark["reactions_id"] = cur_id
+                        elif not ok:
+                            reactions_ok = False
+                    if len(rows) < 32:
+                        break
+
+        if watermark != initial_watermark:
+            self._save_reconcile_watermark(watermark)
+        self._last_reconcile_contact_stats = {
+            "confirmed_scanned": confirmed_scanned,
+            "reactions_scanned": reactions_scanned,
+        }
+        return self._last_reconcile_contact_stats
 
     def notify(self):
         """Wake the owning loop after a committed change, including worker writes."""
@@ -1669,6 +2012,12 @@ class CompanionApplication:
             await self.runner.close()
             if self.poke_context_tasks:
                 await asyncio.wait(tuple(self.poke_context_tasks), timeout=1.0)
+            if self._post_delivery_tasks:
+                _, pending_post = await asyncio.wait(tuple(self._post_delivery_tasks), timeout=1.0)
+                for post_task in pending_post:
+                    post_task.cancel()
+                if pending_post:
+                    await asyncio.wait(pending_post, timeout=0.25)
             await self.poke_reply_model.close()
             await self.authoring.close()
             await self.background.close(grace_seconds=grace_seconds)
