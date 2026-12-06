@@ -835,13 +835,16 @@ class AffectDynamicsStore:
         at: datetime,
         bot_id: str = "",
     ) -> tuple[InteractionDynamics, InteractionSignal]:
-        settings = self.read_settings(role_id, user_key, bot_id=bot_id)
-        current = self.read_state(role_id, user_key, bot_id=bot_id)
         resolved = signal if isinstance(signal, InteractionSignal) else classify_interaction_signal(text)
-        if not settings.enabled:
-            return decay_dynamics(current, at=at, settings=settings), resolved
-        updated = apply_interaction_turn(current, resolved, at=at, settings=settings)
-        self.save_state(updated, bot_id=bot_id)
+        with self.runtime.transaction():
+            settings = self.read_settings(role_id, user_key, bot_id=bot_id)
+            current = self.read_state(role_id, user_key, bot_id=bot_id)
+            if not settings.enabled:
+                return decay_dynamics(current, at=at, settings=settings), resolved
+            if current.updated_at is not None:
+                at = max(at, current.updated_at)
+            updated = apply_interaction_turn(current, resolved, at=at, settings=settings)
+            self.save_state(updated, bot_id=bot_id)
         return updated, resolved
 
     def reset_state(
