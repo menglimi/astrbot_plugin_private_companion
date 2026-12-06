@@ -1959,6 +1959,25 @@ class AstrBotMultiController:
             logger.error("[CompanionV2] 核心回复上下文解析失败 error_type=%s", type(error).__name__)
             return Outcome.failed("host_core_reply_prepare_failed", "core reply admission could not be prepared")
 
+    async def prewarm_core_reply_static(self, plan):
+        """Proxy read-only debounce pre-warming to the active multi-host session."""
+        session = self.session
+        if plan is None or not self._accepting or self._terminated or session is None:
+            return None
+        application = getattr(session, "application", None)
+        if application is not None and getattr(application, "state", "running") != "running":
+            return None
+        prewarm = getattr(session, "prewarm_core_reply_static", None)
+        if not callable(prewarm):
+            return None
+        try:
+            return await prewarm(plan)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2] 核心回复投机预热降级 error_type=%s", type(error).__name__)
+            return None
+
     async def prepare_core_reply(self, event, target=None, *, group_admission=None, plan=None):
         try:
             session = self.session

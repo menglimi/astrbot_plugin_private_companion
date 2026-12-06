@@ -1200,6 +1200,24 @@ class AstrBotStagingController:
             logger.warning("[CompanionV2] 单宿主 Laya 单次意图路由准备降级 error_type=%s", type(error).__name__)
             return None
 
+    async def prewarm_core_reply_static(self, plan):
+        """Proxy read-only debounce pre-warming when the active staging session supports it."""
+        session = self.session
+        if plan is None or not self._accepting or self._terminated or session is None:
+            return None
+        application = getattr(session, "application", None)
+        if application is not None and getattr(application, "state", "running") != "running":
+            return None
+        prewarm = getattr(session, "prewarm_core_reply_static", None)
+        if not callable(prewarm):
+            return None
+        try:
+            return await prewarm(plan)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2] 单宿主投机预热降级 error_type=%s", type(error).__name__)
+            return None
     async def receive_claimed(self, event: object, *, on_refusal=None) -> Outcome[str]:
         session = self.session
         if not self.claims(event) or session is None:

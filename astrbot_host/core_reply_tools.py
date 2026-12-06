@@ -1393,7 +1393,9 @@ async def inject_core_reply_tools_async(event, req, *, application):
     profile = session.private_tool_profile
     custom_groups = session.private_tool_groups if profile == "custom" else frozenset()
     media_enabled = not private_chat or profile == "full" or "media" in custom_groups
-    if media_enabled:
+    if media_enabled and not (
+        isinstance(session.prepared, Mapping) and session.prepared.get("_prewarm_image_access_warmed") is True
+    ):
         from .image_access import ensure_image_access_async
         await ensure_image_access_async(application.runtime, session.context, observed_at=application.tasks.now())
     if any(item.spec.action in IMAGE_ACTIONS for item in session.catalog()):

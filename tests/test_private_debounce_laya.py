@@ -46,6 +46,10 @@ class SemanticDebounceModeCompatibilityTests(unittest.TestCase):
     def test_resolve_mode_derives_from_legacy_boolean_and_rejects_invalid(self):
         self.assertEqual(resolve_semantic_mode(semantic_mode=None, semantic_enabled=False), "off")
         self.assertEqual(resolve_semantic_mode(semantic_mode=None, semantic_enabled=True), "onnx")
+        self.assertEqual(resolve_semantic_mode(semantic_mode="laya"), "laya")
+        # Canonical semantic_mode is the single source of truth: v7.5.3 rows carrying
+        # mode="laya" beside legacy semantic_enabled=False must preserve Laya, while
+        # explicit mode="off" overrides stale legacy semantic_enabled=True.
         self.assertEqual(resolve_semantic_mode(semantic_mode="laya", semantic_enabled=False), "laya")
         self.assertEqual(resolve_semantic_mode(semantic_mode="off", semantic_enabled=True), "off")
         with self.assertRaises(ValueError):
@@ -101,7 +105,7 @@ class SemanticDebounceModeCompatibilityTests(unittest.TestCase):
                 self.assertEqual(snap.fields[GROUP + ".private_debounce_semantic_mode"].value, "onnx")
                 self.assertTrue(snap.fields[GROUP + ".private_debounce_semantic_mode"].explicit)
 
-                # Switching to laya writes explicit mode="laya" and keeps legacy bool False (safe rollback).
+                # Switching to laya writes explicit mode="laya" and syncs legacy bool True (no conflicting pair).
                 owner.write(
                     win_target, fields,
                     changes={GROUP + ".private_debounce_semantic_mode": "laya"},
@@ -109,7 +113,7 @@ class SemanticDebounceModeCompatibilityTests(unittest.TestCase):
                 )
                 snap2 = owner.read(win_target, fields)
                 self.assertEqual(snap2.fields[GROUP + ".private_debounce_semantic_mode"].value, "laya")
-                self.assertFalse(snap2.fields[GROUP + ".private_debounce_semantic_enabled"].value)
+                self.assertTrue(snap2.fields[GROUP + ".private_debounce_semantic_enabled"].value)
 
                 # Resetting mode clears both mode and legacy boolean override.
                 owner.write(
@@ -191,11 +195,18 @@ class FastPathTests(unittest.TestCase):
         self.assertEqual(fast_path_complete_reason("   ", 5.0), "empty")
         self.assertEqual(fast_path_complete_reason("明天几点出门？", 5.0), "terminal_punctuation")
         self.assertEqual(fast_path_complete_reason("好啦我先睡了。", 5.0), "terminal_punctuation")
-        self.assertEqual(fast_path_complete_reason("收到!", 5.0), "terminal_punctuation")
+        self.assertEqual(fast_path_complete_reason("好啦我收到啦!", 5.0), "terminal_punctuation")
         long_text = "这是一段已经表达非常完整而且字数超过四十个可见字符的普通私聊内容不需要再问决策模型"
         self.assertEqual(fast_path_complete_reason(long_text, 5.0), "long_complete")
 
-        # Must NOT fast-path: short open fragments or hesitant trailing punctuation.
+        # Must NOT fast-path: bare punctuation, <=4 visible chars, deferral/media cues, or hesitant suffixes.
+        self.assertIsNone(fast_path_complete_reason("？", 5.0))
+        self.assertIsNone(fast_path_complete_reason("啊？", 5.0))
+        self.assertIsNone(fast_path_complete_reason("嗯！", 5.0))
+        self.assertIsNone(fast_path_complete_reason("收到!", 5.0))
+        self.assertIsNone(fast_path_complete_reason("等一下！", 5.0))
+        self.assertIsNone(fast_path_complete_reason("等一下我发张图。", 5.0))
+        self.assertIsNone(fast_path_complete_reason("我发个图给你看！", 5.0))
         self.assertIsNone(fast_path_complete_reason("跟你说个事", 5.0))
         self.assertIsNone(fast_path_complete_reason("等一下……", 5.0))
         self.assertIsNone(fast_path_complete_reason("等一下...", 5.0))
@@ -521,7 +532,7 @@ class SemanticDebounceStatusAndReplyAPITests(MultiFixture, unittest.IsolatedAsyn
         })
         self.assertEqual(saved["status"], "ok", saved)
         self.assertEqual(saved["data"]["status"]["settings"]["private_debounce_semantic_mode"], "laya")
-        self.assertEqual(saved["data"]["status"]["settings"]["private_debounce_semantic_enabled"], False)
+        self.assertEqual(saved["data"]["status"]["settings"]["private_debounce_semantic_enabled"], True)
         self.assertTrue(saved["data"]["status"]["private_debounce_semantic_status"]["laya"]["ready"])
 
 

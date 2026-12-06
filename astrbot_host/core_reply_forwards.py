@@ -1431,7 +1431,8 @@ def apply_debounced_private_merge(
                 insert_at = 1 if (output and component_kind(output[0]) == "At"
                                   and getattr(output[0], "qq", None) == "qq_official") else 0
                 output.insert(insert_at, plain_part)
-            message_obj.message = [*output, *attachments]
+            output.extend(attachments)
+            message_obj.message = output
             message_obj.message_str = merged_text
             event.message_str = merged_text
         else:

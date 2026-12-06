@@ -686,6 +686,7 @@ class CoreReplyFollowUpGuard:
         event_ref: str = "",
         channel: str = "",
         on_turn_done: Callable[[Any, asyncio.Task[Any]], Any] | None = None,
+        defer_text_behind_active: bool = False,
     ) -> dict[str, Any]:
         """Serialize media follow-ups behind active turns and keep arrival order."""
         if self._closed:
@@ -710,7 +711,8 @@ class CoreReplyFollowUpGuard:
             }
 
         current_task = self._current_task()
-        if self._host_serializes_media():
+        serialize_behind_active = is_media or bool(defer_text_behind_active)
+        if self._host_serializes_media() and not defer_text_behind_active:
             had_active = self._has_live_host_runner(umo, sender_id, exclude_event=event)
             self._attach_done_callback(event, current_task, on_turn_done)
             return {
@@ -735,7 +737,7 @@ class CoreReplyFollowUpGuard:
         )
         should_wait = (
             (has_queued or bool(other_turns) or host_live)
-            if is_media
+            if serialize_behind_active
             else (has_queued or has_unstarted_media)
         )
 
@@ -763,7 +765,7 @@ class CoreReplyFollowUpGuard:
             seq=self._seq,
             event=event,
             owner_task=current_task,
-            is_media=is_media,
+            is_media=serialize_behind_active,
             media_kinds=media_kinds,
         )
         state.waiters.append(waiter)
@@ -811,7 +813,7 @@ class CoreReplyFollowUpGuard:
                 )
                 host_live = False
                 if is_head:
-                    if is_media:
+                    if serialize_behind_active:
                         host_live = self._has_live_host_runner(
                             umo,
                             sender_id,
@@ -834,7 +836,7 @@ class CoreReplyFollowUpGuard:
                     reason = "timeout"
                     break
 
-                if is_media and is_head and not other_turns and host_live:
+                if serialize_behind_active and is_head and not other_turns and host_live:
                     step_timeout = min(remaining, self._host_poll_interval_seconds)
                 else:
                     step_timeout = remaining
