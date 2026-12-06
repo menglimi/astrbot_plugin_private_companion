@@ -271,6 +271,7 @@ ORIGIN_INSTRUCTIONS = {
     "news_event": "新闻按来源标题、摘要与发布时间分享，不表示亲历、读完全文或独立核实。正文只聊内容和感受，出处与链接留给追问。",
     "screen_event": "屏幕内容仅以本次授权分析明确支持的观察为准，只提一项相关细节；不暴露无关隐私或断言用户意图、身份和行为。",
     "reality_location_event": "手机陪伴终端上报的当前地点标签只代表经授权共享的地点线索，不是用户行为、心情、行程意图或安全状态的证明；只在自然适合关心时轻声提起，不追问行踪、不表现出监控感，没有自然话头就 skip。",
+    "reality_travel_event": "手机陪伴终端上报的经授权出行节点线索（如到达机场、航班落地、深夜或长途到家、跨城抵达目的地或计划行程出发），不含经纬度坐标；只用熟人般自然简短的语气送上一句恰当的关心或接话，不追问行踪、不表现出监控感，没有自然话头就 skip。",
     "reminder_voice_event": "这是用户明确设定的私聊提醒（reminder_due）或未回复后的温和追催（reminder_followup）。围绕来源中的原提醒事项（reason）与到期时间（due_at），结合近期聊天语境用角色自然口吻开口，不照搬机械通知模板、不暴露内部字段。reminder_due 应主动发出提醒（优先 decision=send，不无故 skip）；reminder_followup 时参考已发送背景中此前发过的提醒与 followup_index / max_followups（是否为最后一次追催），温和自然地换一种说法轻轻提一句，不逐字重复上一句、不指责施压、不假设对方已读或故意不回；若近期对话里对方已明确回应或办妥，选择 skip。",
 }
 SOURCE_ORIGINS = {
@@ -285,6 +286,7 @@ SOURCE_ORIGINS = {
     NEWS_SOURCE_OWNER: "news_event",
     REMINDER_SOURCE_OWNER: "reminder_voice_event",
     "reality.location": "reality_location_event",
+    "reality.travel": "reality_travel_event",
 }
 DEDUP_INSTRUCTION = (
     "标为 dedup_candidate 的主动消息和标为 last_confirmed_reply 的角色回复是已确认送达、落在配置时间窗内的去重参考，时间窗为 0 时不限时。"

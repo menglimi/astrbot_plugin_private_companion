@@ -335,6 +335,10 @@
     ["技能", "内置技能", "部署技能", "技能成长", "自定义技能域", "skill", "skills", "agent skill", "companion-deployment"],
     ["gemini decision", "gemini-decision-1", "gemini_decision", "laya", "决策模型", "多模态预审"],
     ["laya", "jev", "控制中心", "决策中心", "决策控制中心", "统一配置", "laya 控制中心", "laya 决策控制中心", "一键预设"],
+    ["精确地址", "位置精度", "位置地址精度", "街道商圈", "POI 级", "逆地理编码精度", "location_address_precision"],
+    ["出行关怀", "出行主动关怀", "出行提醒", "安静低打扰", "温暖同行关心", "proactive_travel_mode"],
+    ["扫码配对", "二维码配对", "手机扫码配对", "配对二维码", "生成二维码", "一次性二维码", "Tailscale", "局域网直连", "手机访问地址", "mobile_qr_pairing"],
+    ["已配对设备", "已连接设备", "手机设备管理", "吊销设备", "断开手机", "30天刷新令牌", "mobile_paired_devices"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */
@@ -1825,6 +1829,29 @@
         aliases: ["能力开关", "QQ 空间能力开关", "空间能力开关", "空间总闸", "空间开关"],
         location: { next: "manage", tab: "action", root: "#qzoneConfigWorkspace", selector: '[data-wb-field="enabled"], #qzoneConfigWorkspace' },
       },
+      /* 4j. 手机端连接 · Gateway v2 扫码配对与已配对设备管理 */
+      {
+        group: "mobile.gateway",
+        groupTitle: "手机端连接",
+        section: "qr_pairing",
+        sectionTitle: "手机扫码配对",
+        field: "mobile_qr_pairing",
+        label: "手机扫码配对（120 秒一次性二维码与配对链接）",
+        help: "在本地生成 120 秒一次性配对二维码与 companion://pair 链接，手机扫码安全配对且不暴露主配对令牌。",
+        aliases: ["扫码配对", "二维码配对", "手机扫码配对", "配对二维码", "生成二维码", "一次性二维码", "companion://pair"],
+        location: { next: "manage", tab: "mobile", root: "#mobileConnectionWorkspace", selector: "[data-mobile-qr-section], #mobileQrPairingTitle" },
+      },
+      {
+        group: "mobile.gateway",
+        groupTitle: "手机端连接",
+        section: "paired_devices",
+        sectionTitle: "已配对设备",
+        field: "mobile_paired_devices",
+        label: "已配对设备与 30 天持久会话管理（一键吊销）",
+        help: "查看已连接的手机终端、心跳状态与 30 天滑动刷新令牌有效期，支持按设备单独吊销。",
+        aliases: ["已配对设备", "已连接设备", "手机设备管理", "吊销设备", "断开手机", "30天刷新令牌", "持久会话"],
+        location: { next: "manage", tab: "mobile", root: "#mobileConnectionWorkspace", selector: "[data-mobile-devices-section], #mobilePairedDevicesTitle" },
+      },
       {
         group: "qzone.section",
         groupTitle: "行动",
@@ -2015,7 +2042,11 @@
       }
     }
 
-    /* 3. Native extension schemas (game / live / reality / together — all 309 fields) */
+    /* 3. Native extension schemas (game / live / reality / together — all visible fields) */
+    const NATIVE_EXT_EXTRA_ALIASES = {
+      "reality.mobile.location_address_precision": ["精确地址", "位置精度", "位置地址精度", "街道商圈", "POI 级", "地址精度", "逆地理编码精度"],
+      "reality.mobile.proactive_travel_mode": ["出行关怀", "出行主动关怀", "出行提醒", "安静低打扰", "温暖同行关心"],
+    };
     if (Array.isArray(catalog.native_extensions)) {
       for (const ext of catalog.native_extensions) {
         if (!ext?.id || !Array.isArray(ext.items)) continue;
@@ -2042,7 +2073,13 @@
             field: item.path,
             label: item.label || item.path,
             help: item.hint || `${extName}扩展设置项`,
-            aliases: [extName, ext.id, `${ext.id}.${item.path}`, item.group_title].filter(Boolean),
+            aliases: [
+              extName,
+              ext.id,
+              `${ext.id}.${item.path}`,
+              item.group_title,
+              ...(NATIVE_EXT_EXTRA_ALIASES[`${ext.id}.${item.path}`] || []),
+            ].filter(Boolean),
             location,
           });
         }

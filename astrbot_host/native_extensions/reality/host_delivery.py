@@ -8,18 +8,51 @@ from datetime import datetime, timedelta, timezone
 import json
 import math
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from astrbot.api.message_components import Plain
 from astrbot.core.message.message_event_result import MessageChain
 
+from companion_v2.capabilities.memory_push import (
+    PUSH_SHARED_EXPERIENCE,
+    MemoryPushRecord,
+    push_memory,
+    push_memory_id,
+    resolve_push_user_name,
+    sanitize_memory_push_id,
+)
 from companion_v2.conversation.location_context import sanitize_activity_note
 from companion_v2.conversation.text_processing import strip_internal_expression_protocol
-from companion_v2.execution.models import TaskError, digest, encode, require
-from companion_v2.foundation.refs import OperationRef, SourceRef, VersionRef
+from companion_v2.execution.models import TaskError, digest, encode, require, stamp
+from companion_v2.foundation.refs import OperationRef, ScopeKind, SourceRef, VersionRef
+from companion_v2.proactive.service import (
+    FLIGHT_SHIELD_MAX_HOURS,
+    flight_quiet_shield_state,
+    set_flight_quiet_shield,
+)
 from companion_v2.sources.models import SourceRecord
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
 
+TRAVEL_PHASE_COOLDOWN_MINUTES = {
+    "departed": 120,
+    "arrived_airport": 180,
+    "landed_flight": 120,
+    "arrived_home": 120,
+    "arrived_destination": 90,
+}
+TRAVEL_MODE_LABELS = {
+    "walk": "步行",
+    "bike": "骑行",
+    "car": "驾车",
+    "transit": "公共交通",
+    "rail": "高铁/火车",
+    "flight": "航班",
+    "unknown": "出行",
+}
+_TRAVEL_MOVING_TYPES = frozenset({"departed", "commuting", "flight_offline"})
+DEPARTURE_PLAN_TIME_WINDOW_SECONDS = 2 * 60 * 60
+DEPARTURE_PLAN_MIN_DISTANCE_KM = 5.0
 LOCATION_FALLBACK_DWELL_SECONDS = 180.0
 LOCATION_FALLBACK_MIN_DISPLACEMENT_M = 500.0
 LOCATION_FALLBACK_DRIFT_MARGIN_M = 150.0
@@ -32,6 +65,139 @@ def _finite_float(value):
         return None
     numeric = float(value)
     return numeric if math.isfinite(numeric) else None
+
+
+def _safe_travel_num(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _safe_place_dict(value):
+    if not isinstance(value, Mapping):
+        return {}
+    out = {}
+    for key, limit in (("name", 60), ("kind", 24), ("city", 40)):
+        raw = value.get(key)
+        if isinstance(raw, str):
+            cleaned = " ".join(raw.replace("\x00", " ").replace("<", " ").replace(">", " ").split())[:limit]
+            if cleaned:
+                out[key] = cleaned
+    return out
+
+
+def _is_cross_city_travel(event, from_place, to_place):
+    from_city = from_place.get("city", "")
+    to_city = to_place.get("city", "")
+    if from_city and to_city and from_city.casefold() != to_city.casefold():
+        return True
+    dist = _safe_travel_num(event.get("distance_km"))
+    if dist is not None and dist >= 20.0:
+        return True
+    mode = str(event.get("mode") or "").strip().lower()
+    return mode in {"flight", "rail"}
+
+
+def _parse_epoch_seconds(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    numeric = _safe_travel_num(value)
+    if numeric is not None and numeric > 0:
+        return numeric / 1000.0 if numeric > 10_000_000_000 else numeric
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_trip_plan_departure_ts(event, runtime, user_id, trip_plan_id):
+    """Resolve scheduled departure timestamp (epoch seconds) for a trip-plan departure gate."""
+    for key in ("departure_at", "trip_departure_at", "scheduled_departure_at"):
+        ts = _parse_epoch_seconds(event.get(key))
+        if ts is not None:
+            return ts
+    getter = getattr(runtime, "mobile_active_trip_plan", None)
+    if callable(getter):
+        try:
+            plan = getter(user_id)
+        except Exception:
+            plan = None
+        if isinstance(plan, Mapping):
+            plan_id = str(plan.get("trip_plan_id") or plan.get("id") or "").strip()
+            if not trip_plan_id or not plan_id or plan_id == trip_plan_id:
+                ts = _parse_epoch_seconds(plan.get("departure_at"))
+                if ts is not None:
+                    return ts
+    return None
+
+
+def _travel_memory_content(event_type, mode, from_place, to_place, event):
+    """Compose one concise, coordinate-free factual travel memory line."""
+    mode_label = TRAVEL_MODE_LABELS.get(mode, "出行")
+    origin_label = from_place.get("city") or from_place.get("name") or ""
+    dest_label = to_place.get("city") or to_place.get("name") or ""
+    flight_no = str(event.get("flight_no") or "").strip()[:24]
+    dur = _safe_travel_num(event.get("duration_min"))
+    dist = _safe_travel_num(event.get("distance_km"))
+
+    if event_type == "landed_flight":
+        if origin_label and dest_label and origin_label != dest_label:
+            base = f"用户乘航班从{origin_label}抵达{dest_label}"
+        elif dest_label:
+            base = f"用户乘航班抵达{dest_label}"
+        else:
+            base = "用户完成了一次航班飞行并顺利落地"
+    elif event_type == "arrived_home":
+        if origin_label and origin_label != dest_label:
+            base = f"用户结束从{origin_label}出发的行程顺利到家"
+        else:
+            base = "用户结束行程顺利到家"
+    else:
+        if origin_label and dest_label and origin_label != dest_label:
+            base = f"用户{mode_label}从{origin_label}抵达{dest_label}"
+        elif dest_label:
+            base = f"用户{mode_label}抵达{dest_label}"
+        else:
+            base = f"用户完成了一次跨城{mode_label}行程"
+
+    details = []
+    if flight_no:
+        details.append(f"班次 {flight_no}")
+    if dur is not None and dur > 0:
+        details.append(f"历时约 {int(round(dur))} 分钟")
+    if dist is not None and dist >= 1.0:
+        details.append(f"行程约 {round(dist, 1)} 公里")
+    if details:
+        return f"{base}（{'，'.join(details)}）。"
+    return f"{base}。"
+
+
+def _within_phase_cooldown(runtime, key, *, at, cooldown_minutes):
+    row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
+    if row is None or not row["value"]:
+        return False
+    try:
+        last_at = datetime.fromisoformat(row["value"])
+        if last_at.tzinfo is None:
+            last_at = last_at.replace(tzinfo=timezone.utc)
+        return (at - last_at) < timedelta(minutes=cooldown_minutes)
+    except (TypeError, ValueError):
+        return False
 
 
 def _finite_coord(value, low, high):
@@ -495,3 +661,553 @@ class RealityHostDelivery:
             _write_location_state(application.runtime, "reality.location.last:" + context.key, stored_value)
         return {"accepted": result.is_success,
                 "reason": None if result.is_success else result.failure.code}
+
+    async def _record_travel_memory(
+        self,
+        application,
+        context,
+        event,
+        *,
+        event_id,
+        event_type,
+        mode,
+        from_place,
+        to_place,
+        at,
+        post_trip=False,
+        cooldown_min=120,
+    ):
+        """Emit 1 concise, coordinate-free factual travel memory after cooldown checks."""
+        eligible = (
+            event_type == "landed_flight"
+            or (event_type == "arrived_destination" and _is_cross_city_travel(event, from_place, to_place))
+            or (event_type == "arrived_home" and post_trip)
+        )
+        if not eligible:
+            return False
+        mem_key = f"reality.travel.memory:{context.key}:{event_id}"
+        existing = application.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (mem_key,))
+        if existing is not None:
+            return False
+        mem_phase_key = f"reality.travel.memory_phase_last:{context.key}:{event_type}"
+        if _within_phase_cooldown(application.runtime, mem_phase_key, at=at, cooldown_minutes=cooldown_min):
+            return False
+        memory_port = getattr(application, "memory_push", None)
+        if memory_port is None:
+            return False
+        content = _travel_memory_content(event_type, mode, from_place, to_place, event)
+        scope = context.scope
+        if scope.kind is not ScopeKind.PRIVATE:
+            return False
+        user_id = sanitize_memory_push_id(scope.native_scope_id)
+        owner_bot_id = sanitize_memory_push_id(scope.account_id or scope.bot_id)
+        bot_id = sanitize_memory_push_id(scope.bot_id)
+        role_id = sanitize_memory_push_id(getattr(getattr(context.role_binding, "role", None), "subject_id", None))
+        user_name = resolve_push_user_name(application.runtime, context, at=at)
+        metadata = [
+            ("event_type", "travel_milestone"),
+            ("travel_event_type", event_type),
+            ("travel_event_id", event_id),
+            ("travel_mode", mode),
+            ("memory_type", "travel_milestone"),
+            ("source", "reality_travel"),
+            ("visibility", "private_owner"),
+        ]
+        if owner_bot_id:
+            metadata.append(("owner_bot_id", owner_bot_id))
+        if bot_id:
+            metadata.append(("bot_id", bot_id))
+        if role_id:
+            metadata.append(("role_id", role_id))
+        if user_id:
+            metadata.append(("user_id", user_id))
+        if user_name:
+            metadata.append(("user_name", user_name))
+        if from_place.get("city"):
+            metadata.append(("from_city", from_place["city"]))
+        if to_place.get("city"):
+            metadata.append(("to_city", to_place["city"]))
+        if event.get("flight_no"):
+            metadata.append(("flight_no", str(event["flight_no"])[:24]))
+
+        record = MemoryPushRecord(
+            memory_id=push_memory_id(PUSH_SHARED_EXPERIENCE, "travel", context.key, event_id),
+            content=content,
+            kind=PUSH_SHARED_EXPERIENCE,
+            scope="private",
+            session_id="private_companion_v2:travel:" + (scope.native_scope_id or scope.conversation_id or "private"),
+            platform=sanitize_memory_push_id(scope.platform, limit=80),
+            occurred_at=stamp(at),
+            tags=("travel", event_type, mode),
+            metadata=tuple(metadata),
+            confidence=0.9,
+            importance=0.75 if event_type == "landed_flight" else 0.65,
+            context=context,
+            visibility="private_pair",
+        )
+        await push_memory(memory_port, record)
+        with application.runtime.transaction() as connection:
+            connection.execute(
+                "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (mem_key, stamp(at)),
+            )
+            connection.execute(
+                "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (mem_phase_key, stamp(at)),
+            )
+        return True
+
+    async def travel_event(self, user_id, event):
+        """Process one mobile travel event through flight shield, cooldown dedup, memory bridge, and proactive gate."""
+        from companion_v2.proactive.contact_models import ContactIntent
+        from companion_v2.proactive.models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
+
+        if not isinstance(event, Mapping):
+            return {"accepted": False, "reason": "travel_event_invalid"}
+        event_id = str(event.get("event_id") or "").strip()[:80]
+        event_type = str(event.get("event_type") or event.get("type") or "").strip().lower()
+        mode = str(event.get("mode") or "unknown").strip().lower() or "unknown"
+        reaction_mode = str(event.get("reaction_mode") or "milestones").strip().lower() or "milestones"
+        if not event_id or not event_type:
+            return {"accepted": False, "reason": "travel_event_invalid"}
+
+        original = self.contexts.target(user_id)
+        _session, application, context, _runtime = original
+        if context.scope.kind is not ScopeKind.PRIVATE:
+            return {"accepted": False, "reason": "reality_location_not_authorized"}
+        catalog = application.external.catalog_for(context) if application.external is not None else ()
+        if "reality.snapshot.read" not in {tool.action for tool in catalog}:
+            return {"accepted": False, "reason": "reality_location_not_authorized"}
+
+        at = application.now()
+        occurred_ts = _safe_travel_num(event.get("occurred_at"))
+        occurred_dt = (
+            datetime.fromtimestamp(occurred_ts, timezone.utc)
+            if occurred_ts is not None and occurred_ts > 0
+            else at
+        )
+        from_place = _safe_place_dict(event.get("from_place"))
+        to_place = _safe_place_dict(event.get("to_place"))
+
+        # 1. Automatic Flight Quiet-Shield lifecycle.
+        if event_type == "flight_offline":
+            until_dt = occurred_dt + timedelta(hours=FLIGHT_SHIELD_MAX_HOURS)
+            set_flight_quiet_shield(
+                application.runtime,
+                context,
+                active=True,
+                at=occurred_dt,
+                event_id=event_id,
+                until=until_dt,
+                flight_no=str(event.get("flight_no") or ""),
+            )
+            return {
+                "accepted": False,
+                "reason": "flight_quiet_shield_engaged",
+                "flight_shield_active": True,
+            }
+
+        shield_lifted = False
+        if event_type in {"landed_flight", "arrived_home", "arrived_destination"}:
+            if flight_quiet_shield_state(application.runtime, context, at) is not None:
+                set_flight_quiet_shield(
+                    application.runtime,
+                    context,
+                    active=False,
+                    at=at,
+                    event_id=event_id,
+                )
+                shield_lifted = True
+
+        # 2. Context-only commuting ticks never emit memories or proactive messages.
+        if event_type == "commuting":
+            return {
+                "accepted": False,
+                "reason": "travel_commuting_context_only",
+                "memory_recorded": False,
+            }
+
+        from .mobile_life_signals import (
+            DEFAULT_PROACTIVE_TRAVEL_MODE,
+            normalize_proactive_travel_mode,
+        )
+
+        # Resolve proactive travel care mode (default = "minimal_quiet", 1-click "warm_check_in").
+        proactive_travel_mode = DEFAULT_PROACTIVE_TRAVEL_MODE
+        if event.get("proactive_travel_mode"):
+            proactive_travel_mode = normalize_proactive_travel_mode(event.get("proactive_travel_mode"))
+        else:
+            mode_getter = getattr(_runtime, "mobile_proactive_travel_mode", None)
+            if callable(mode_getter):
+                try:
+                    proactive_travel_mode = normalize_proactive_travel_mode(mode_getter(user_id))
+                except Exception:
+                    proactive_travel_mode = DEFAULT_PROACTIVE_TRAVEL_MODE
+
+        # 3. Strict event_id deduplication + per-phase cooldown BEFORE recording travel memory
+        #    so duplicate arrivals or rapid retries never double-write travel/home memories.
+        seen_key = f"reality.travel.seen_event:{context.key}:{event_id}"
+        if application.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (seen_key,)) is not None:
+            return {
+                "accepted": False,
+                "reason": "travel_event_duplicate",
+                "proactive_travel_mode": proactive_travel_mode,
+                "memory_recorded": False,
+                "flight_shield_lifted": shield_lifted,
+            }
+        phase_key = f"reality.travel.phase_last:{context.key}:{event_type}"
+        mem_phase_key = f"reality.travel.memory_phase_last:{context.key}:{event_type}"
+        cooldown_min = TRAVEL_PHASE_COOLDOWN_MINUTES.get(event_type, 90)
+        if reaction_mode == "active":
+            cooldown_min = min(cooldown_min, 60)
+        if (
+            _within_phase_cooldown(application.runtime, phase_key, at=at, cooldown_minutes=cooldown_min)
+            or _within_phase_cooldown(application.runtime, mem_phase_key, at=at, cooldown_minutes=cooldown_min)
+        ):
+            return {
+                "accepted": False,
+                "reason": "travel_phase_cooldown",
+                "proactive_travel_mode": proactive_travel_mode,
+                "memory_recorded": False,
+                "flight_shield_lifted": shield_lifted,
+            }
+
+        # 4. Human-rhythm milestone & trip-plan departure eligibility gates (evaluated before memory write).
+        dist_km = _safe_travel_num(event.get("distance_km")) or 0.0
+        duration_min = _safe_travel_num(event.get("duration_min")) or 0.0
+        offline_gap_min = _safe_travel_num(event.get("offline_gap_min")) or 0.0
+        trip_plan_id = str(event.get("trip_plan_id") or "").strip()
+        is_cross_city = _is_cross_city_travel(event, from_place, to_place)
+
+        tz_name = "Asia/Shanghai"
+        try:
+            pref_snapshot = application.proactive.preferences.read(context, observed_at=at)
+            pref_vals = getattr(getattr(pref_snapshot, "value", None), "values", None)
+            if isinstance(pref_vals, Mapping) and pref_vals.get("quiet_timezone"):
+                tz_name = str(pref_vals["quiet_timezone"])
+        except Exception:
+            pass
+        try:
+            local_hour = at.astimezone(ZoneInfo(tz_name)).hour
+        except Exception:
+            local_hour = at.hour
+        is_late_night = local_hour >= 22 or local_hour < 5
+
+        warm_mode = proactive_travel_mode == "warm_check_in"
+        post_trip = bool(
+            dist_km >= 10.0 or duration_min >= 30.0 or offline_gap_min >= 30.0
+            or trip_plan_id or mode in {"flight", "rail"} or shield_lifted
+            or str(event.get("source") or "").strip().lower() == "wifi_anchor"
+        )
+        if event_type == "arrived_home":
+            if not (warm_mode or is_late_night or post_trip or reaction_mode == "active"):
+                return {
+                    "accepted": False,
+                    "reason": "travel_home_routine_skipped",
+                    "proactive_travel_mode": proactive_travel_mode,
+                    "memory_recorded": False,
+                    "flight_shield_lifted": shield_lifted,
+                }
+        elif event_type == "arrived_destination":
+            eligible = bool(
+                warm_mode
+                or is_cross_city or dist_km >= 20.0 or trip_plan_id
+                or (reaction_mode == "active" and dist_km >= 5.0)
+            )
+            if not eligible:
+                return {
+                    "accepted": False,
+                    "reason": "travel_destination_short_skipped",
+                    "proactive_travel_mode": proactive_travel_mode,
+                    "memory_recorded": False,
+                    "flight_shield_lifted": shield_lifted,
+                }
+        elif event_type == "departed":
+            is_plan_triggered = bool(
+                trip_plan_id or str(event.get("source") or "").strip().lower() == "life_signal_auto"
+            )
+            if is_plan_triggered and to_place.get("kind") != "airport":
+                plan_departure_ts = _resolve_trip_plan_departure_ts(event, _runtime, user_id, trip_plan_id)
+                within_time_window = (
+                    plan_departure_ts is not None
+                    and abs(occurred_dt.timestamp() - plan_departure_ts) <= DEPARTURE_PLAN_TIME_WINDOW_SECONDS
+                )
+                meets_distance = dist_km >= DEPARTURE_PLAN_MIN_DISTANCE_KM
+                if not (within_time_window or meets_distance):
+                    return {
+                        "accepted": False,
+                        "reason": "travel_departure_plan_gate_blocked",
+                        "proactive_travel_mode": proactive_travel_mode,
+                        "memory_recorded": False,
+                        "flight_shield_lifted": shield_lifted,
+                    }
+            planned_or_long = bool(
+                warm_mode
+                or is_plan_triggered or dist_km >= 20.0 or mode in {"flight", "rail"}
+                or to_place.get("kind") == "airport" or reaction_mode == "active"
+            )
+            if not planned_or_long:
+                return {
+                    "accepted": False,
+                    "reason": "travel_departure_routine_skipped",
+                    "proactive_travel_mode": proactive_travel_mode,
+                    "memory_recorded": False,
+                    "flight_shield_lifted": shield_lifted,
+                }
+        elif event_type not in {"arrived_airport", "landed_flight"}:
+            return {
+                "accepted": False,
+                "reason": "travel_event_type_unsupported",
+                "proactive_travel_mode": proactive_travel_mode,
+                "memory_recorded": False,
+            }
+
+        # 5. Concise, coordinate-free factual travel memory (strictly after dedup, cooldown, and gates).
+        memory_recorded = await self._record_travel_memory(
+            application,
+            context,
+            event,
+            event_id=event_id,
+            event_type=event_type,
+            mode=mode,
+            from_place=from_place,
+            to_place=to_place,
+            at=occurred_dt,
+            post_trip=post_trip,
+            cooldown_min=cooldown_min,
+        )
+
+        # 6. Silent reaction / Car-Bluetooth quiet queue guards.
+        if reaction_mode == "silent":
+            return {
+                "accepted": False,
+                "reason": "travel_reaction_silent",
+                "proactive_travel_mode": proactive_travel_mode,
+                "memory_recorded": memory_recorded,
+                "flight_shield_lifted": shield_lifted,
+            }
+
+        car_bt_checker = getattr(_runtime, "is_car_bluetooth_active", None)
+        car_bt_active = bool(event.get("car_bluetooth_connected") or event.get("driving_quiet_shield"))
+        if not car_bt_active and callable(car_bt_checker):
+            try:
+                car_bt_active = bool(car_bt_checker(user_id))
+            except Exception:
+                car_bt_active = False
+        is_urgent_safety = bool(event.get("urgent"))
+        if car_bt_active and not is_urgent_safety and not event.get("_flushed_from_car_queue"):
+            enqueuer = getattr(_runtime, "enqueue_car_quiet_travel_event", None)
+            queued = False
+            if callable(enqueuer):
+                try:
+                    queued = bool(enqueuer(user_id, dict(event)))
+                except Exception:
+                    queued = False
+            return {
+                "accepted": False,
+                "queued": queued,
+                "reason": "car_bluetooth_quiet_queue",
+                "proactive_travel_mode": proactive_travel_mode,
+                "memory_recorded": memory_recorded,
+                "flight_shield_lifted": shield_lifted,
+            }
+
+        # 7. Bind context & verify proactive authorization + preferences.
+        application.contact_schedule.bind_context(context)
+        application.notify()
+        if application.proactive.proactive_denied(context):
+            return {
+                "accepted": False,
+                "reason": "proactive_contact_not_authorized",
+                "memory_recorded": memory_recorded,
+                "flight_shield_lifted": shield_lifted,
+            }
+        preferences = require(application.proactive.preferences.read(context, observed_at=at))
+        env_reason = preferences.reason("environment")
+        if env_reason:
+            return {
+                "accepted": False,
+                "reason": env_reason,
+                "memory_recorded": memory_recorded,
+                "flight_shield_lifted": shield_lifted,
+            }
+        values = getattr(preferences, "values", None)
+        if isinstance(values, Mapping) and values.get("automatic_enabled") is False:
+            return {
+                "accepted": False,
+                "reason": "contact_automatic_disabled",
+                "memory_recorded": memory_recorded,
+                "flight_shield_lifted": shield_lifted,
+            }
+
+        # 8. Verify persona & recheck capability before publishing source.
+        await self.contexts.verified_persona(original, user_id)
+        self.contexts.recheck(original, user_id)
+        if "reality.snapshot.read" not in {tool.action for tool in application.external.catalog_for(context)}:
+            return {"accepted": False, "reason": "reality_location_not_authorized"}
+
+        at = application.now()
+        reference = SourceRef(
+            "reality-travel-" + uuid4().hex,
+            "reality.travel",
+            context.scope,
+            VersionRef("travel-" + uuid4().hex, 1),
+            at,
+            at + timedelta(minutes=10),
+        )
+        schedule = getattr(application, "contact_schedule", None)
+        if schedule is None:
+            return {"accepted": False, "reason": "contact_schedule_unavailable"}
+        is_moving = event_type in _TRAVEL_MOVING_TYPES
+        try:
+            automatic_origin, batch, _event = schedule.reality_travel_origin(
+                context,
+                at,
+                event_id=event_id,
+                event_type=event_type,
+                occurred_at=occurred_dt.timestamp(),
+                source_id=reference.source_id,
+                is_moving=is_moving,
+                mode=mode,
+                reaction_mode=reaction_mode,
+            )
+        except TaskError as error:
+            return {
+                "accepted": False,
+                "reason": error.code,
+                "memory_recorded": memory_recorded,
+                "flight_shield_lifted": shield_lifted,
+            }
+
+        # Strictly coordinate-free source evidence payload.
+        payload_data = {
+            "event": "authorized_mobile_travel_milestone",
+            "event_id": event_id,
+            "event_type": event_type,
+            "mode": mode,
+            "mode_label": TRAVEL_MODE_LABELS.get(mode, "出行"),
+            "is_moving": is_moving,
+            "occurred_at": occurred_dt.timestamp(),
+            "source": "android_travel_event",
+            "meaning": "手机经授权上报的出行节点线索（不含坐标），仅供自然贴心关心参考；不要表现出监控或盘问行踪。",
+        }
+        if from_place:
+            payload_data["from_place"] = from_place
+        if to_place:
+            payload_data["to_place"] = to_place
+        if dist_km > 0:
+            payload_data["distance_km"] = round(dist_km, 1)
+        if duration_min > 0:
+            payload_data["duration_min"] = round(duration_min, 1)
+        if offline_gap_min > 0:
+            payload_data["offline_gap_min"] = round(offline_gap_min, 1)
+        if event.get("flight_no"):
+            payload_data["flight_no"] = str(event["flight_no"])[:24]
+        if trip_plan_id:
+            payload_data["trip_plan_id"] = trip_plan_id[:80]
+
+        payload = encode(payload_data)
+        require(application.proactive.sources.publish(
+            SourceRecord(reference, context.audience, digest(payload), payload),
+            observed_at=at,
+        ))
+        opportunity = Opportunity(
+            "reality-travel-" + digest([context.key, event_id, reference.source_id]),
+            context.scope,
+            at,
+            at + timedelta(minutes=10),
+        )
+        thought_prompts = {
+            "arrived_airport": "对方刚抵达机场准备出行，判断是否适合自然轻声叮嘱一路顺利或候机休息；不追问细节，没有合适话头就留白。",
+            "landed_flight": "对方的航班刚刚落地恢复在线，判断是否适合自然温柔地问候一声落地辛苦；不表现出监控感，没有合适话头就留白。",
+            "arrived_home": "对方刚刚到家，判断是否适合结合时间或旅途自然说一句回来歇一歇；不要盘问行踪，没有合适话头就留白。",
+            "arrived_destination": "对方刚跨城抵达新的目的地，判断是否适合自然轻声问候安顿与休息；不追问行踪，没有合适话头就留白。",
+            "departed": "对方刚踏上计划中的长途出行，判断是否适合简单自然地祝一路顺风；不要啰嗦催促，没有合适话头就留白。",
+        }
+        thought = Thought(
+            "reality-travel-thought-" + digest([event_id, reference]),
+            opportunity,
+            ThoughtKind.CONVERSATION,
+            thought_prompts.get(event_type, "手机陪伴终端上报了一条出行节点，判断是否值得自然关心一句。"),
+            EvidenceSnapshot(context.scope, at, (reference,)),
+            1.0,
+        )
+        result = await application.proactive.contact(
+            context,
+            opportunity,
+            (ContactIntent("environment", thought),),
+            role_instruction=batch["role_instruction"],
+            selection_seed=opportunity.opportunity_id,
+            automatic_origin=automatic_origin,
+        )
+        if result.is_success:
+            with application.runtime.transaction() as connection:
+                connection.execute(
+                    "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (seen_key, stamp(at)),
+                )
+                connection.execute(
+                    "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (phase_key, stamp(at)),
+                )
+        return {
+            "accepted": result.is_success,
+            "reason": None if result.is_success else result.failure.code,
+            "proactive_travel_mode": proactive_travel_mode,
+            "memory_recorded": memory_recorded,
+            "flight_shield_lifted": shield_lifted,
+        }
+
+    async def route_phone_weather_alert(self, user_id, alert_card):
+        """Route a phone extreme weather alert card into ``weather_alert_port`` with deduplication."""
+        from .mobile_life_signals import attach_phone_weather_alert_port
+
+        if not isinstance(alert_card, Mapping):
+            return {"accepted": False, "reason": "weather_alert_invalid"}
+        try:
+            original = self.contexts.target(user_id)
+        except Exception as exc:
+            return {"accepted": False, "reason": getattr(exc, "code", "target_unavailable")}
+        _session, application, context, _runtime = original
+        if context.scope.kind is not ScopeKind.PRIVATE:
+            return {"accepted": False, "reason": "weather_alert_private_only"}
+        catalog = application.external.catalog_for(context) if application.external is not None else ()
+        if "reality.snapshot.read" not in {tool.action for tool in catalog}:
+            return {"accepted": False, "reason": "reality_location_not_authorized"}
+
+        clock = getattr(application, "now", None)
+        port = attach_phone_weather_alert_port(application, now=clock if callable(clock) else None)
+        if port is None:
+            return {"accepted": False, "reason": "weather_alert_port_unavailable"}
+
+        stage = str(alert_card.get("stage") or "").strip().lower()
+        if stage == "cleared":
+            cleared = port.clear_phone_alert(alert_card)
+            return {
+                "accepted": True,
+                "cleared": cleared,
+                "deduplicated": False,
+            }
+
+        city_hint = str(alert_card.get("weather_city") or alert_card.get("destination") or "").strip()
+        alert, inserted_new = port.ingest_phone_alert(alert_card, city_hint=city_hint)
+        if inserted_new:
+            schedule = getattr(application, "contact_schedule", None)
+            events = getattr(schedule, "official_alert_events", None) if schedule is not None else None
+            if events is not None and isinstance(getattr(events, "retry_at", None), dict):
+                events.retry_at.pop(context.key, None)
+            try:
+                application.notify()
+            except Exception:
+                pass
+        return {
+            "accepted": True,
+            "deduplicated": not inserted_new,
+            "alert_id": alert.identifier,
+            "severity": alert.severity,
+            "event_name": alert.event_name,
+        }

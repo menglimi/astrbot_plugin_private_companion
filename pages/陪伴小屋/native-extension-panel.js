@@ -12,10 +12,162 @@ window.CompanionNativeExtensionPanel = (() => {
   const MOBILE_SETTING_GROUPS = [
     {id:"gateway", title:"网关与访问", summary:"监听地址、端口、外部地址", keys:["enabled","host","port","public_base_url"]},
     {id:"pairing", title:"配对与身份", summary:"配对令牌、绑定用户与会话有效期", keys:["pairing_token","allowed_user_id","session_ttl_hours"]},
-    {id:"location", title:"位置与地图", summary:"位置有效期、高德逆地理编码与请求参数", keys:["location_ttl_seconds","amap_reverse_geocode_enabled","amap_api_key","amap_cache_ttl_seconds","amap_request_timeout_seconds"]},
+    {id:"location", title:"位置与出行", summary:"位置有效期、地址精度、高德逆地理编码与出行关怀", keys:["location_ttl_seconds","amap_reverse_geocode_enabled","amap_api_key","location_address_precision","allow_prompt_coordinates","proactive_travel_mode","amap_cache_ttl_seconds","amap_request_timeout_seconds"]},
     {id:"activity", title:"身体数据与活动摘要", summary:"健康数据、前台活动上报与缓存时效", keys:["telemetry_enabled","telemetry_ttl_seconds","activity_enabled","activity_ttl_seconds"]},
     {id:"rooms", title:"房间与屏幕", summary:"统一房间代理与屏幕共享状态", keys:["proxy_rooms","screen_upload_enabled"]},
   ];
+  const LOCATION_PRECISION_NOTES = {
+    district: "当前为默认隐私档：仅提供省/市/城区级区域（约 100 米缓存），不含街道、门牌或 POI。",
+    street: "已启用街道/商圈级：使用约 20 米细粒度缓存并附加街道与商圈名称；仅对本人私聊生效，所有群聊强制脱敏。",
+    precise: "已启用精确地址与 POI 级：使用约 20 米细粒度缓存并附加详细地址与附近地标；仅限本人私聊，群聊与运行日志严格剥离拦截。",
+  };
+  const ASTRBOT_DEFAULT_DASHBOARD_PORT = 6185;
+  function parseMobileGatewayUrl(raw) {
+    const trimmed = String(raw || "").trim().replace(/\/+$/, "");
+    if (!trimmed) return null;
+    const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`;
+    const match = /^(https?):\/\/(\[[^\]]+\]|[^/:?#\s]+)(?::(\d{1,5}))?(\/[^?#\s]*)?$/i.exec(withScheme);
+    if (!match) return null;
+    const scheme = match[1].toLowerCase();
+    const host = match[2].replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+    if (!host) return null;
+    const explicitPort = match[3] ? Number(match[3]) : null;
+    if (explicitPort !== null && (!Number.isInteger(explicitPort) || explicitPort < 1 || explicitPort > 65535)) return null;
+    const port = explicitPort ?? (scheme === "https" ? 443 : 80);
+    const path = (match[4] || "").replace(/\/+$/, "");
+    const hostNetloc = host.includes(":") ? `[${host}]` : host;
+    const normalized = `${scheme}://${hostNetloc}${explicitPort !== null ? `:${explicitPort}` : ""}${path}`;
+    return {scheme, host, port, explicitPort, path, normalized};
+  }
+  function isLoopbackGatewayHost(host) {
+    const clean = String(host || "").trim().replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+    if (!clean) return false;
+    if (clean === "localhost" || clean.endsWith(".localhost") || clean === "::1" || clean === "0:0:0:0:0:0:0:1") return true;
+    return /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(clean);
+  }
+  function isUnusableSuggestedHost(host) {
+    const clean = String(host || "").trim().replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+    if (!clean || clean === "0.0.0.0" || clean === "::" || clean === "*") return true;
+    if (isLoopbackGatewayHost(clean)) return true;
+    if (/^169\.254\.(?:\d{1,3})\.(?:\d{1,3})$/.test(clean)) return true;
+    if (/^198\.1[89]\.(?:\d{1,3})\.(?:\d{1,3})$/.test(clean)) return true;
+    return false;
+  }
+  function browserDashboardPort() {
+    try {
+      const raw = typeof window !== "undefined" ? String(window.location?.port || "").trim() : "";
+      const parsed = raw ? Number(raw) : NaN;
+      return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function isDashboardPortMismatch(parsed, gatewayPort, configuredPublicUrl) {
+    if (!parsed || parsed.explicitPort === null) return false;
+    if (configuredPublicUrl && parsed.normalized.toLowerCase() === configuredPublicUrl.toLowerCase()) return false;
+    if (parsed.explicitPort === gatewayPort) return false;
+    const panelPort = browserDashboardPort();
+    if (parsed.explicitPort === ASTRBOT_DEFAULT_DASHBOARD_PORT) return true;
+    return Boolean(panelPort && parsed.explicitPort === panelPort && panelPort !== 80 && panelPort !== 443);
+  }
+  function classifyGatewayKind(host) {
+    const clean = String(host || "").trim().toLowerCase();
+    const parts = clean.split(".").map(Number);
+    if (parts.length === 4 && parts.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return "tailscale";
+      if (parts[0] === 192 && parts[1] === 168) return "lan";
+      if (parts[0] === 10) return "lan";
+      if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return "lan";
+    }
+    return "public";
+  }
+  function resolveMobileGatewayNetworkInfo(statusMobile) {
+    const gatewayPort = Math.max(1, Math.min(65535, Number(statusMobile?.gateway_port || statusMobile?.bound_port || statusMobile?.port || 6322) || 6322));
+    const bindHost = String(statusMobile?.gateway_bind_host || statusMobile?.host || "0.0.0.0").trim() || "0.0.0.0";
+    const bindHostIsLoopback = statusMobile?.bind_host_is_loopback === true || isLoopbackGatewayHost(bindHost);
+    const parsedPublic = parseMobileGatewayUrl(statusMobile?.public_base_url || "");
+    const configuredPublicUrl = parsedPublic && !isUnusableSuggestedHost(parsedPublic.host) ? parsedPublic.normalized : "";
+    const suggestedUrls = [];
+    const seen = new Set();
+    const pushCandidate = item => {
+      const parsed = parseMobileGatewayUrl(item?.url);
+      if (!parsed || isUnusableSuggestedHost(parsed.host)) return;
+      if (isDashboardPortMismatch(parsed, gatewayPort, configuredPublicUrl)) return;
+      const key = parsed.normalized.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      const kind = ["public", "tailscale", "lan"].includes(item?.kind) ? item.kind : classifyGatewayKind(parsed.host);
+      const fallbackLabel = kind === "tailscale" ? "Tailscale 异地直连（推荐）"
+        : kind === "lan" ? "局域网 Wi-Fi 直连" : "外部 / 反向代理地址（已配置）";
+      suggestedUrls.push({
+        url: parsed.normalized,
+        kind,
+        label: String(item?.label || fallbackLabel).trim() || fallbackLabel,
+        recommended: item?.recommended === true,
+        virtual: item?.virtual === true,
+      });
+    };
+    if (Array.isArray(statusMobile?.suggested_urls)) {
+      statusMobile.suggested_urls.forEach(pushCandidate);
+    }
+    if (!suggestedUrls.length) {
+      if (configuredPublicUrl) pushCandidate({url: configuredPublicUrl, kind: "public", label: "外部 / 反向代理地址（已配置）", recommended: true});
+      const fallbackDefault = String(statusMobile?.default_url || statusMobile?.suggested_gateway_url || "").trim();
+      if (fallbackDefault) pushCandidate({url: fallbackDefault});
+      if (bindHost && bindHost !== "0.0.0.0" && bindHost !== "::" && !isUnusableSuggestedHost(bindHost)) {
+        const netloc = bindHost.includes(":") ? `[${bindHost}]` : bindHost;
+        pushCandidate({url: `http://${netloc}:${gatewayPort}`});
+      }
+    }
+    if (suggestedUrls.length && !suggestedUrls.some(item => item.recommended)) {
+      suggestedUrls[0].recommended = true;
+    }
+    const rawDefault = parseMobileGatewayUrl(statusMobile?.default_url || statusMobile?.suggested_gateway_url || "");
+    const safeDefault = rawDefault && !isUnusableSuggestedHost(rawDefault.host) && !isDashboardPortMismatch(rawDefault, gatewayPort, configuredPublicUrl)
+      ? rawDefault.normalized : "";
+    const defaultUrl = safeDefault || suggestedUrls[0]?.url || "";
+    return {gatewayPort, bindHost, bindHostIsLoopback, configuredPublicUrl, suggestedUrls, defaultUrl};
+  }
+  function evaluateMobileQrUrlWarning(rawUrl, netInfo) {
+    const text = String(rawUrl || "").trim();
+    if (!text) return null;
+    const parsed = parseMobileGatewayUrl(text);
+    if (!parsed) {
+      if (/(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|::1)/i.test(text)) {
+        return {
+          kind: "loopback",
+          blocksGenerate: true,
+          message: "⚠️ 当前填写的是电脑本机地址（127.0.0.1），手机扫码无法直接访问，请点上方「Tailscale」或「局域网」按钮切换！",
+        };
+      }
+      return {
+        kind: "invalid",
+        blocksGenerate: false,
+        message: `⚠️ 地址格式无效，请填写完整地址（例如 http://100.x.x.x:${netInfo.gatewayPort}）。`,
+      };
+    }
+    if (isLoopbackGatewayHost(parsed.host) || parsed.host === "0.0.0.0" || parsed.host === "::") {
+      const displayHost = parsed.host === "localhost" || parsed.host.endsWith(".localhost") ? `${parsed.host} / 127.0.0.1` : parsed.host;
+      return {
+        kind: "loopback",
+        blocksGenerate: true,
+        message: `⚠️ 当前填写的是电脑本机地址（${displayHost}），手机扫码无法直接访问，请点上方「Tailscale」或「局域网」按钮切换！`,
+      };
+    }
+    if (isDashboardPortMismatch(parsed, netInfo.gatewayPort, netInfo.configuredPublicUrl)) {
+      return {
+        kind: "dashboard_port",
+        blocksGenerate: false,
+        message: `⚠️ 当前端口（${parsed.explicitPort}）是 AstrBot 面板端口，而不是手机网关端口（${netInfo.gatewayPort}）。若未使用反向代理，请改为端口 ${netInfo.gatewayPort} 或点上方「Tailscale」/「局域网」按钮切换！`,
+      };
+    }
+    return null;
+  }
+  function mobileQrChipCaption(item) {
+    if (item.kind === "tailscale") return "Tailscale 异地直连";
+    if (item.kind === "lan") return item.virtual ? "虚拟网卡 / 局域网" : "同一 Wi-Fi 局域网";
+    return "外部反代地址";
+  }
   function mobileSettingGroups(field) {
     const entries = Object.entries(field?.items || {});
     const used = new Set();
@@ -126,6 +278,13 @@ window.CompanionNativeExtensionPanel = (() => {
       this.root = root; this.name = name; this.options = options;
       this.alive = true; this.ticket = 0; this.busy = false; this.dirty = false;
       this.mobileTokenNotice = "";
+      this.mobileQr = null;
+      this.mobileQrNotice = "";
+      this.mobileQrTimer = null;
+      this.mobileQrBaseUrl = "";
+      this.mobileQrUrlTouched = false;
+      this.mobileQrCustomMode = false;
+      this.mobileDeviceNotice = "";
       this.mobileOpen = new Set(["gateway", "pairing"]);
       this.group = ""; this.query = ""; this.record = null; this.fields = [];
       this.composing = false; this.searchTimer = null; this.preparedSearch = null;
@@ -167,6 +326,7 @@ window.CompanionNativeExtensionPanel = (() => {
       this.management?.stop();
       clearTimeout(this.statusTimer); this.statusTimer = null;
       clearTimeout(this.searchTimer); this.searchTimer = null;
+      clearTimeout(this.mobileQrTimer); this.mobileQrTimer = null;
       this.root.removeEventListener("click", this.click);
       this.root.removeEventListener("input", this.input);
       this.root.removeEventListener("change", this.input);
@@ -226,7 +386,10 @@ window.CompanionNativeExtensionPanel = (() => {
         control = `<input type="number" ${attrs} value="${escape(resolved ?? "")}" step="${escape(bounds.step ?? (kind === "int" ? 1 : "any"))}"${Number.isFinite(bounds.min) ? ` min="${bounds.min}"` : ""}${Number.isFinite(bounds.max) ? ` max="${bounds.max}"` : ""}>`;
       } else control = `<input type="${isSecret ? "password" : "text"}" ${attrs} value="${isSecret ? "" : escape(resolved || "")}" ${isSecret ? `autocomplete="new-password" placeholder="${this.isConfigured(path, resolved) ? "已配置，留空保持不变" : "尚未配置"}"` : (field.placeholder ? `placeholder="${escape(field.placeholder)}"` : "")} spellcheck="false">`;
       const notes = [hint, kind === "list" ? "每行一项；清空可移除所有条目。" : "", isSecret ? "留空保留已有密钥，填写新值才会替换。" : ""].filter(Boolean).join(" ");
-      return `<div class="native-extension-field ${kind === "bool" ? "is-switch" : ""}" data-native-field-label="${escape(title)}" data-field="${escape(path.join("."))}"><label for="${id}">${escape(title)}</label>${kind === "bool" ? `<label class="native-extension-switch" for="${id}" aria-label="${escape(title)}">${control}</label>` : control}<small id="${id}-hint">${escape(notes)}</small></div>`;
+      const precisionNote = key === "location_address_precision"
+        ? `<p class="native-extension-hint" data-location-precision-note>${escape(LOCATION_PRECISION_NOTES[resolved] || LOCATION_PRECISION_NOTES.district)}</p>`
+        : "";
+      return `<div class="native-extension-field ${kind === "bool" ? "is-switch" : ""}" data-native-field-label="${escape(title)}" data-field="${escape(path.join("."))}"><label for="${id}">${escape(title)}</label>${kind === "bool" ? `<label class="native-extension-switch" for="${id}" aria-label="${escape(title)}">${control}</label>` : control}<small id="${id}-hint">${escape(notes)}</small>${precisionNote}</div>`;
     }
     isConfigured(path, value) {
       return at(this.record.settings, [...path.slice(0, -1), path.at(-1) + "_configured"]) === true || Boolean(value);
@@ -267,13 +430,14 @@ window.CompanionNativeExtensionPanel = (() => {
         : `<label class="native-extension-search"><input type="search" placeholder="查找设置项" aria-label="${escape(searchLabel)}" data-native-search value="${escape(this.query)}"></label>`;
       const navigation = this.onlyGroup ? "" : `<nav class="native-extension-nav" aria-label="${escape(names[this.name])}设置分组">${this.groups.map(group => `<button type="button" data-native-group="${escape(group.id)}" aria-pressed="${group.id === this.group}">${escape(group.title)}</button>`).join("")}</nav>`;
       this.root.innerHTML = `<div class="native-extension-panel${mobileOnly ? " is-mobile-connection" : ""}">
-        ${mobile?.overview || ""}${heading}${mobileLink}${management}
+        ${mobile?.overview || ""}${mobile?.qrAndDevices || ""}${heading}${mobileLink}${management}
         <form data-native-form>
           ${mobileOnly ? `<header class="mobile-config-heading"><div class="mobile-config-heading-copy"><h3>连接设置</h3></div>${search}</header>` : search}
           <div class="native-extension-workspace${this.onlyGroup ? " is-single" : ""}">${navigation}<div class="native-extension-settings">${controls}<p class="native-extension-no-results" hidden>没有匹配的设置项，换个关键词试试。</p></div></div>
           <footer class="native-extension-savebar"><p role="status" aria-live="polite" data-native-notice></p><div><button class="button small" type="button" data-native-reload>重新读取</button><button class="button small primary" type="submit" data-native-save ${this.dirty ? "" : "disabled"}>保存并应用</button></div></footer>
         </form>${mobile?.reports || ""}</div>`;
       window.lucide?.createIcons({nodes:this.root.querySelectorAll("[data-lucide]")});
+      if (mobileOnly) this.syncMobileQrCountdown();
       const managementRoot = this.root.querySelector("[data-native-management]");
       this.management = managementRoot ? window.CompanionNativeExtensionManagement?.mount(managementRoot, {
         extensionId:this.name, record:this.record, instance:this.instance,
@@ -449,9 +613,13 @@ window.CompanionNativeExtensionPanel = (() => {
       const port = Number(statusMobile.port || 6322);
       const configured = statusMobile.pairing_token_configured === true;
       const running = statusMobile.running === true;
-      const bound = Number(statusMobile.bound_port || port);
+      const netInfo = resolveMobileGatewayNetworkInfo(statusMobile);
+      const bound = Number(statusMobile.bound_port || netInfo.gatewayPort || port);
       const activeSessions = Math.max(0, Number(statusMobile.active_sessions) || 0);
-      const address = String(statusMobile.public_base_url || "").trim() || (host && host !== "0.0.0.0" ? `http://${host}:${bound}` : "填写电脑内网或组网地址");
+      const address = netInfo.configuredPublicUrl
+        || (host && host !== "0.0.0.0" && !isLoopbackGatewayHost(host) ? `http://${host}:${bound}` : "")
+        || netInfo.defaultUrl
+        || "填写电脑内网或组网地址";
       const state = !statusMobile.enabled ? ["未启用", "idle"] : !configured ? ["缺少配对令牌", "error"]
         : !running ? ["等待启动", "pending"]
         : latestConnection ? [latestConnection.online ? "手机已配对" : "手机已配对 · 暂无心跳", latestConnection.online ? "ready" : "pending"]
@@ -524,8 +692,130 @@ window.CompanionNativeExtensionPanel = (() => {
           <div class="mobile-gateway-lifecycle" data-native-lifecycle></div>
         </section>
       </div>`;
+      const suggestedQrUrl = this.mobileQrUrlTouched
+        ? String(this.mobileQrBaseUrl || "")
+        : netInfo.defaultUrl;
+      const normalizedSelectedUrl = parseMobileGatewayUrl(suggestedQrUrl)?.normalized?.toLowerCase() || "";
+      const matchedChip = !this.mobileQrCustomMode && netInfo.suggestedUrls.some(item => item.url.toLowerCase() === normalizedSelectedUrl);
+      const urlWarning = evaluateMobileQrUrlWarning(suggestedQrUrl, netInfo);
+      const bindWarningMarkup = netInfo.bindHostIsLoopback && !netInfo.configuredPublicUrl
+        ? `<p class="mobile-qr-inline-warning is-bind-warning" role="alert" data-mobile-qr-bind-warning>⚠️ 手机网关当前仅监听电脑本机回环地址（${escape(netInfo.bindHost)}），外部手机无法直连。若未使用反向代理，请将下方「网关与访问 → 移动端网关监听地址」改为 0.0.0.0（或电脑的 Tailscale 100.x 地址）并保存。</p>`
+        : "";
+      const urlChipsMarkup = `<div class="mobile-qr-url-chips" role="group" aria-label="快速切换手机访问地址" data-mobile-qr-chips>${netInfo.suggestedUrls.map(item => {
+        const isActive = !this.mobileQrCustomMode && item.url.toLowerCase() === normalizedSelectedUrl;
+        const iconName = item.kind === "lan" ? "wifi" : "globe";
+        const chipCaption = mobileQrChipCaption(item);
+        return `<button class="mobile-qr-chip${isActive ? " is-active" : ""}${item.recommended ? " is-recommended" : ""}" type="button" aria-pressed="${isActive ? "true" : "false"}" data-mobile-qr-chip-url="${escape(item.url)}" data-mobile-qr-chip-kind="${escape(item.kind)}"><i data-lucide="${iconName}" aria-hidden="true"></i><span class="mobile-qr-chip-label">${escape(chipCaption)}</span><span class="mobile-qr-chip-sep" aria-hidden="true">·</span><span class="mobile-qr-chip-url">${escape(item.url)}</span>${item.recommended ? `<span class="mobile-qr-chip-badge">推荐</span>` : ""}</button>`;
+      }).join("")}<button class="mobile-qr-chip is-custom${this.mobileQrCustomMode || (suggestedQrUrl && !matchedChip) ? " is-active" : ""}" type="button" aria-pressed="${this.mobileQrCustomMode || (suggestedQrUrl && !matchedChip) ? "true" : "false"}" data-mobile-qr-chip-custom><i data-lucide="pencil" aria-hidden="true"></i><span class="mobile-qr-chip-label">自定义地址</span></button></div>`;
+      const urlWarningMarkup = `<p class="mobile-qr-inline-warning" role="alert" data-mobile-qr-warning-box data-mobile-qr-warning="${escape(urlWarning?.kind || "")}"${urlWarning ? "" : " hidden"}>${escape(urlWarning?.message || "")}</p>`;
+      const qrActive = this.mobileQr && typeof this.mobileQr === "object" && this.mobileQr.uri;
+      const qrNowSec = Date.now() / 1000;
+      const qrTtl = Math.max(1, Number(this.mobileQr?.ttl_seconds) || 120);
+      const qrRemain = qrActive ? Math.max(0, Math.ceil(Number(this.mobileQr.expires_at || 0) - qrNowSec)) : 0;
+      const qrExpired = Boolean(qrActive && qrRemain <= 0);
+      const qrPercent = qrActive ? Math.max(0, Math.min(100, Math.round((qrRemain / qrTtl) * 100))) : 0;
+      const qrEndpointCount = Array.isArray(this.mobileQr?.gateway_urls) ? this.mobileQr.gateway_urls.length : 0;
+      let qrSvgMarkup = "";
+      if (qrActive) {
+        try {
+          qrSvgMarkup = window.CompanionLocalQr?.renderSvg?.(this.mobileQr.uri, {
+            ariaLabel: "手机扫码配对一次性二维码",
+          }) || "";
+        } catch (_) {
+          qrSvgMarkup = "";
+        }
+      }
+      const qrStageMarkup = qrActive
+        ? `<div class="mobile-qr-stage${qrExpired ? " is-expired" : ""}" data-mobile-qr-stage>
+            <div class="mobile-qr-plate${qrExpired ? " is-expired" : ""}" data-mobile-qr-plate>
+              ${qrSvgMarkup || `<div class="mobile-qr-fallback-box"><i data-lucide="qr-code" aria-hidden="true"></i><span>请复制下方配对链接</span></div>`}
+              ${qrExpired ? `<div class="mobile-qr-expired-mask"><span>已过期</span></div>` : ""}
+            </div>
+            <div class="mobile-qr-meta">
+              <div class="mobile-qr-countdown-row">
+                <span class="mobile-qr-countdown-badge${qrExpired ? " is-expired" : ""}" data-mobile-qr-countdown-label>${qrExpired ? "二维码已过期，请重新生成" : `单次有效 · 剩余 ${qrRemain} 秒`}</span>
+                ${qrEndpointCount > 1 ? `<span class="mobile-scope-pill">含 ${qrEndpointCount} 路自动切换</span>` : ""}
+                ${this.mobileQr.role_name ? `<span class="mobile-scope-pill">${escape(this.mobileQr.role_name)}</span>` : ""}
+              </div>
+              <div class="mobile-qr-countdown-track" aria-hidden="true"><span class="mobile-qr-countdown-fill" data-mobile-qr-countdown-bar style="width:${qrPercent}%"></span></div>
+              <div class="mobile-qr-uri-row">
+                <input type="text" readonly aria-label="手机扫码配对链接" data-mobile-qr-uri-input value="${escape(this.mobileQr.uri)}">
+                <button class="button small" type="button" data-mobile-copy-qr-uri><i data-lucide="copy" aria-hidden="true"></i>复制配对链接</button>
+              </div>
+            </div>
+          </div>`
+        : `<div class="mobile-qr-empty" data-mobile-qr-stage>
+            <span class="mobile-qr-empty-icon" aria-hidden="true"><i data-lucide="qr-code"></i></span>
+            <div>
+              <strong>一键生成 120 秒一次性配对二维码</strong>
+              <p>${configured && running
+                ? "打开手机端「陪伴空间」扫码即可完成配对，二维码仅含临时一次性码（不含主配对令牌），配对后自动保持 30 天免重配。"
+                : "请先在上方生成配对令牌并启动移动端网关，即可生成扫码配对二维码。"}</p>
+            </div>
+          </div>`;
+      const deviceRows = connections.map(item => {
+        const devId = String(item?.device_id || "").trim();
+        const devName = String(item?.device_name || "Android 设备").trim() || "Android 设备";
+        const online = item?.online === true;
+        const hasRefresh = item?.has_refresh_token === true;
+        const statusTone = online ? "ready" : hasRefresh ? "pending" : "idle";
+        const statusText = online ? "在线" : hasRefresh ? "30 天持久" : "离线";
+        const refreshText = item?.refresh_expires_at ? ` · 免重配至 ${formatTime(item.refresh_expires_at)}` : "";
+        const revokeBtn = devId
+          ? `<button class="button small mobile-device-revoke" type="button" data-mobile-revoke-device="${escape(devId)}" data-mobile-revoke-name="${escape(devName)}"><i data-lucide="unlink" aria-hidden="true"></i>吊销</button>`
+          : "";
+        return `<li class="mobile-device-row" data-mobile-device-id="${escape(devId)}">
+          <span class="mobile-device-icon" aria-hidden="true"><i data-lucide="smartphone"></i></span>
+          <div class="mobile-device-copy">
+            <div class="mobile-device-title"><strong>${escape(devName)}</strong><span class="native-extension-status ${statusTone}">${escape(statusText)}</span></div>
+            <small>最近心跳 ${escape(formatTime(item?.last_seen_at))} · 配对于 ${escape(formatTime(item?.paired_at || item?.created_at))}${escape(refreshText)}</small>
+          </div>
+          ${revokeBtn}
+        </li>`;
+      }).join("");
+      const devicesListMarkup = connections.length
+        ? `<ul class="mobile-device-list" data-mobile-devices-list>${deviceRows}</ul>`
+        : `<p class="mobile-recent-empty" data-mobile-devices-list>还没有已配对的手机设备。点击左侧「生成配对二维码」后用手机扫码即可连接。</p>`;
+      const qrGenerateDisabled = !(configured && running) || Boolean(urlWarning?.blocksGenerate);
+      const qrAndDevices = `<section class="mobile-qr-devices-card" aria-labelledby="mobileQrPairingTitle" data-mobile-qr-devices>
+        <header class="mobile-qr-devices-head">
+          <div class="mobile-qr-devices-head-copy">
+            <h3 id="mobileQrPairingTitle">手机扫码配对 &amp; 已连接设备</h3>
+            <p>纯本地离线生成二维码，无需外部网络；已配对设备支持 30 天滑动续期与按设备独立吊销。</p>
+          </div>
+          <span class="mobile-scope-pill">Gateway v2</span>
+        </header>
+        <div class="mobile-qr-devices-grid">
+          <div class="mobile-qr-pane" data-mobile-qr-section>
+            <div class="mobile-qr-pane-head">
+              <h4>扫码配对</h4>
+              <span class="mobile-config-count">${qrActive && !qrExpired ? "待扫码" : "120 秒单次码"}</span>
+            </div>
+            ${bindWarningMarkup}
+            <div class="mobile-qr-controls">
+              <label class="mobile-qr-url-field">
+                <span>手机访问地址（写入二维码）</span>
+                <input type="text" class="${urlWarning ? "is-warning" : ""}" data-mobile-qr-url value="${escape(suggestedQrUrl)}" placeholder="例如 http://100.x.x.x:${escape(String(netInfo.gatewayPort))}" spellcheck="false">
+              </label>
+              <button class="button small primary" type="button" data-mobile-qr-generate ${qrGenerateDisabled ? "disabled" : ""}><i data-lucide="${qrActive ? "refresh-cw" : "qr-code"}" aria-hidden="true"></i>${qrActive ? "重新生成二维码" : "生成配对二维码"}</button>
+            </div>
+            ${urlChipsMarkup}
+            ${urlWarningMarkup}
+            ${qrStageMarkup}
+            <p class="mobile-gateway-feedback" role="status" aria-live="polite" data-mobile-qr-notice>${escape(this.mobileQrNotice || "")}</p>
+          </div>
+          <div class="mobile-devices-pane" data-mobile-devices-section>
+            <div class="mobile-qr-pane-head">
+              <h4 id="mobilePairedDevicesTitle">已连接设备</h4>
+              <span class="mobile-config-count">${connections.length} 台</span>
+            </div>
+            ${devicesListMarkup}
+            <p class="mobile-gateway-feedback" role="status" aria-live="polite" data-mobile-device-notice>${escape(this.mobileDeviceNotice || "")}</p>
+          </div>
+        </div>
+      </section>`;
       const reports = `<section class="mobile-recent-card" aria-labelledby="mobileRecentTitle"><header class="mobile-recent-head"><h3 id="mobileRecentTitle">最近上报</h3>${recentItems.length ? `<span class="mobile-config-count">${recentItems.length} 项</span>` : ""}</header>${recentMarkup}</section>`;
-      return {overview, reports};
+      return {overview, qrAndDevices, reports};
     }
     async refreshMobileStatus(button) {
       if (this.busy || this.actionBusy || !this.record) return;
@@ -770,6 +1060,11 @@ window.CompanionNativeExtensionPanel = (() => {
       if (button.dataset.mobileTokenAction) { this.mobileToken(button.dataset.mobileTokenAction); return; }
       if (button.hasAttribute("data-mobile-refresh")) { this.refreshMobileStatus(button); return; }
       if (button.hasAttribute("data-mobile-copy-token")) { this.copyMobileToken(); return; }
+      if (button.dataset.mobileQrChipUrl) { this.selectMobileQrUrlChip(button.dataset.mobileQrChipUrl); return; }
+      if (button.hasAttribute("data-mobile-qr-chip-custom")) { this.focusCustomMobileQrUrl(); return; }
+      if (button.hasAttribute("data-mobile-qr-generate")) { this.generateMobileQr(); return; }
+      if (button.hasAttribute("data-mobile-copy-qr-uri")) { this.copyMobileQrUri(); return; }
+      if (button.dataset.mobileRevokeDevice) { this.revokeMobileDevice(button.dataset.mobileRevokeDevice, button.dataset.mobileRevokeName || ""); return; }
       if (button.hasAttribute("data-mobile-search-clear")) {
         this.query = "";
         const searchInput = this.root.querySelector("[data-native-search]");
@@ -844,6 +1139,224 @@ window.CompanionNativeExtensionPanel = (() => {
         if (notice) notice.textContent = "令牌已选中，请复制后粘贴到 Android 配对页面。";
       }
     }
+    syncMobileQrCountdown() {
+      clearTimeout(this.mobileQrTimer);
+      this.mobileQrTimer = null;
+      if (!this.mobileQr?.uri || !this.alive) return;
+      const tick = () => {
+        this.mobileQrTimer = null;
+        if (!this.alive || !this.mobileQr?.uri) return;
+        const ttl = Math.max(1, Number(this.mobileQr.ttl_seconds) || 120);
+        const remain = Math.max(0, Math.ceil(Number(this.mobileQr.expires_at || 0) - Date.now() / 1000));
+        const pct = Math.max(0, Math.min(100, Math.round((remain / ttl) * 100)));
+        const labelNode = this.root.querySelector("[data-mobile-qr-countdown-label]");
+        const barNode = this.root.querySelector("[data-mobile-qr-countdown-bar]");
+        const stageNode = this.root.querySelector("[data-mobile-qr-stage]");
+        const plateNode = this.root.querySelector("[data-mobile-qr-plate]");
+        if (labelNode) {
+          labelNode.textContent = remain > 0 ? `单次有效 · 剩余 ${remain} 秒` : "二维码已过期，请重新生成";
+          labelNode.classList?.toggle?.("is-expired", remain <= 0);
+        }
+        if (barNode?.style) barNode.style.width = `${pct}%`;
+        stageNode?.classList?.toggle?.("is-expired", remain <= 0);
+        plateNode?.classList?.toggle?.("is-expired", remain <= 0);
+        if (remain > 0) {
+          this.mobileQrTimer = setTimeout(tick, 1000);
+          this.mobileQrTimer?.unref?.();
+        }
+      };
+      const remainNow = Math.max(0, Math.ceil(Number(this.mobileQr.expires_at || 0) - Date.now() / 1000));
+      if (remainNow > 0) {
+        this.mobileQrTimer = setTimeout(tick, 1000);
+        this.mobileQrTimer?.unref?.();
+      }
+    }
+    currentMobileStatus() {
+      const mobile = this.record?.settings?.mobile || {};
+      const runtimeMobile = this.record?.management?.configuration?.mobile || {};
+      return {...mobile, ...runtimeMobile};
+    }
+    syncMobileQrUrlUi() {
+      const statusMobile = this.currentMobileStatus();
+      const netInfo = resolveMobileGatewayNetworkInfo(statusMobile);
+      const urlInput = this.root.querySelector("[data-mobile-qr-url]");
+      const currentUrl = String(urlInput?.value ?? this.mobileQrBaseUrl ?? "").trim();
+      const warning = evaluateMobileQrUrlWarning(currentUrl, netInfo);
+      const warnNode = this.root.querySelector("[data-mobile-qr-warning-box]");
+      if (warnNode) {
+        warnNode.textContent = warning ? warning.message : "";
+        warnNode.hidden = !warning;
+        if (warnNode.dataset) warnNode.dataset.mobileQrWarning = warning?.kind || "";
+      }
+      urlInput?.classList?.toggle?.("is-warning", Boolean(warning));
+      const configured = statusMobile.pairing_token_configured === true;
+      const running = statusMobile.running === true;
+      const genButton = this.root.querySelector("[data-mobile-qr-generate]");
+      if (genButton) genButton.disabled = !(configured && running) || Boolean(warning?.blocksGenerate) || this.busy || this.actionBusy;
+      const normalized = parseMobileGatewayUrl(currentUrl)?.normalized?.toLowerCase() || "";
+      let matchedChip = false;
+      for (const chip of this.root.querySelectorAll("[data-mobile-qr-chip-url]")) {
+        const chipVal = String(chip.dataset?.mobileQrChipUrl || "").toLowerCase();
+        const active = !this.mobileQrCustomMode && Boolean(normalized && chipVal && chipVal === normalized);
+        if (active) matchedChip = true;
+        chip.classList?.toggle?.("is-active", active);
+        chip.setAttribute?.("aria-pressed", String(active));
+      }
+      const customChip = this.root.querySelector("[data-mobile-qr-chip-custom]");
+      if (customChip) {
+        const customActive = this.mobileQrCustomMode || Boolean(currentUrl && !matchedChip);
+        customChip.classList?.toggle?.("is-active", customActive);
+        customChip.setAttribute?.("aria-pressed", String(customActive));
+      }
+      return {statusMobile, netInfo, warning, currentUrl};
+    }
+    async selectMobileQrUrlChip(chipUrl) {
+      const nextUrl = String(chipUrl || "").trim();
+      if (!nextUrl || this.busy || this.actionBusy || this.name !== "reality") return;
+      this.mobileQrBaseUrl = nextUrl;
+      this.mobileQrUrlTouched = true;
+      this.mobileQrCustomMode = false;
+      const urlInput = this.root.querySelector("[data-mobile-qr-url]");
+      if (urlInput) urlInput.value = nextUrl;
+      const {statusMobile} = this.syncMobileQrUrlUi();
+      if (statusMobile.pairing_token_configured === true && statusMobile.running === true) {
+        await this.generateMobileQr(nextUrl);
+      } else {
+        this.render();
+      }
+    }
+    focusCustomMobileQrUrl() {
+      this.mobileQrCustomMode = true;
+      this.mobileQrUrlTouched = true;
+      this.syncMobileQrUrlUi();
+      const urlInput = this.root.querySelector("[data-mobile-qr-url]");
+      if (urlInput) {
+        urlInput.focus?.();
+        urlInput.select?.();
+      }
+    }
+    async generateMobileQr(overrideBaseUrl = null) {
+      if (this.busy || this.actionBusy || this.name !== "reality") return;
+      const ticket = this.ticket;
+      const urlInput = this.root.querySelector("[data-mobile-qr-url]");
+      const statusMobile = this.currentMobileStatus();
+      const netInfo = resolveMobileGatewayNetworkInfo(statusMobile);
+      const rawInput = overrideBaseUrl !== null ? overrideBaseUrl : (urlInput?.value ?? (this.mobileQrUrlTouched ? this.mobileQrBaseUrl : netInfo.defaultUrl));
+      const baseUrl = String(rawInput ?? "").trim();
+      this.mobileQrBaseUrl = baseUrl;
+      this.mobileQrUrlTouched = true;
+      const warning = evaluateMobileQrUrlWarning(baseUrl, netInfo);
+      if (warning?.blocksGenerate) {
+        this.mobileQrNotice = warning.message;
+        this.syncMobileQrUrlUi();
+        const noticeNode = this.root.querySelector("[data-mobile-qr-notice]");
+        if (noticeNode) noticeNode.textContent = this.mobileQrNotice;
+        urlInput?.focus?.();
+        return;
+      }
+      this.actionBusy = true;
+      this.mobileQrNotice = "正在生成一次性配对二维码…";
+      const noticeNode = this.root.querySelector("[data-mobile-qr-notice]");
+      if (noticeNode) noticeNode.textContent = this.mobileQrNotice;
+      this.updateStatus();
+      try {
+        const response = await window.CompanionProduct.request("POST", "extensions/action", {
+          extension_id: "reality",
+          action: "mobile_qr_code",
+          payload: { base_url: baseUrl, ttl_seconds: 120 },
+        }, { timeoutMs: 30000 });
+        if (!this.current(ticket)) return;
+        const issued = response?.result;
+        if (!issued || !issued.uri) throw { code: "native_management_failed" };
+        this.mobileQr = issued;
+        if (issued.gateway_url) this.mobileQrBaseUrl = String(issued.gateway_url);
+        this.mobileQrNotice = warning
+          ? `二维码已生成，但请注意：${warning.message}`
+          : "二维码已就绪，请用手机端「陪伴空间」在 120 秒内扫码。";
+        if (validRecord(response)) {
+          let edits = {};
+          try { edits = this.changes(this.collect()); } catch (_) {}
+          this.record = response;
+          this.draft = merge(clone(response.settings), edits);
+        }
+        this.render();
+      } catch (error) {
+        if (this.current(ticket)) {
+          this.mobileQrNotice = errorText(error);
+          const node = this.root.querySelector("[data-mobile-qr-notice]");
+          if (node) node.textContent = this.mobileQrNotice;
+        }
+      } finally {
+        if (this.current(ticket)) {
+          this.actionBusy = false;
+          this.updateStatus();
+        }
+      }
+    }
+    async copyMobileQrUri() {
+      const input = this.root.querySelector("[data-mobile-qr-uri-input]");
+      const value = String(input?.value || this.mobileQr?.uri || "").trim();
+      if (!value) return;
+      input?.select?.();
+      input?.setSelectionRange?.(0, value.length);
+      const node = this.root.querySelector("[data-mobile-qr-notice]");
+      try {
+        await navigator.clipboard.writeText(value);
+        this.mobileQrNotice = "配对链接已复制，可在手机端手动粘贴完成配对。";
+      } catch (_) {
+        this.mobileQrNotice = "配对链接已选中，请复制后粘贴到手机端。";
+      }
+      if (node) node.textContent = this.mobileQrNotice;
+    }
+    async revokeMobileDevice(deviceId, deviceName) {
+      if (this.busy || this.actionBusy || this.name !== "reality" || !deviceId) return;
+      const ticket = this.ticket;
+      if (typeof window.CompanionConfirm === "function") {
+        const confirmed = await window.CompanionConfirm({
+          title: "吊销此手机设备的连接？",
+          message: `吊销「${deviceName || deviceId}」后，该设备的当前会话与 30 天刷新令牌将立即失效，需要重新扫码配对。`,
+          confirmText: "确认吊销",
+          danger: true,
+        });
+        if (!confirmed || !this.current(ticket)) return;
+      }
+      this.actionBusy = true;
+      this.mobileDeviceNotice = `正在吊销 ${deviceName || deviceId}…`;
+      const node = this.root.querySelector("[data-mobile-device-notice]");
+      if (node) node.textContent = this.mobileDeviceNotice;
+      this.updateStatus();
+      try {
+        const response = await window.CompanionProduct.request("POST", "extensions/action", {
+          extension_id: "reality",
+          action: "mobile_revoke_device",
+          payload: { device_id: deviceId },
+        }, { timeoutMs: 30000 });
+        if (!this.current(ticket)) return;
+        this.mobileDeviceNotice = response?.result?.revoked
+          ? `已吊销「${deviceName || deviceId}」并清除其持久刷新令牌。`
+          : "该设备已失效或已被移除。";
+        if (validRecord(response)) {
+          let edits = {};
+          try { edits = this.changes(this.collect()); } catch (_) {}
+          this.record = response;
+          this.draft = merge(clone(response.settings), edits);
+          this.render();
+        } else {
+          await this.load();
+        }
+      } catch (error) {
+        if (this.current(ticket)) {
+          this.mobileDeviceNotice = errorText(error);
+          const errNode = this.root.querySelector("[data-mobile-device-notice]");
+          if (errNode) errNode.textContent = this.mobileDeviceNotice;
+        }
+      } finally {
+        if (this.current(ticket)) {
+          this.actionBusy = false;
+          this.updateStatus();
+        }
+      }
+    }
     onKeydown(event) {
       if (!event.target?.hasAttribute?.("data-native-search")) return;
       if (event.isComposing || event.keyCode === 229 || this.composing) return;
@@ -873,14 +1386,28 @@ window.CompanionNativeExtensionPanel = (() => {
       this.filter();
     }
     onInput(event) {
+      if (event.target.hasAttribute?.("data-mobile-qr-url")) {
+        this.mobileQrBaseUrl = event.target.value;
+        this.mobileQrUrlTouched = true;
+        this.mobileQrCustomMode = false;
+        this.syncMobileQrUrlUi();
+        return;
+      }
       if (event.target.hasAttribute?.("data-native-search")) {
         this.query = event.target.value;
+        const clearButton = this.root.querySelector("[data-mobile-search-clear]");
+        if (clearButton) clearButton.hidden = !this.query.trim();
         if (event.isComposing || this.composing) return;
         this.scheduleSearchFilter();
         return;
       }
       if (event.target.hasAttribute?.("data-native-field")) {
         const item = this.fields[Number(event.target.dataset.nativeField)];
+        if (item?.key === "location_address_precision" && Array.isArray(item.field?.options)) {
+          const chosen = item.field.options[Number(event.target.value)] || "district";
+          const noteNode = this.root.querySelector("[data-location-precision-note]");
+          if (noteNode) noteNode.textContent = LOCATION_PRECISION_NOTES[chosen] || LOCATION_PRECISION_NOTES.district;
+        }
         if (item?.field?.type === "bool" && this.onlyGroup === "mobile") {
           const pathKey = keyOf(item.path);
           const checked = event.target.checked;

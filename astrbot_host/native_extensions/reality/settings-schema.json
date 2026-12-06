@@ -372,7 +372,7 @@
           "step": 1
         },
         "default": 168,
-        "hint": "会话只存在于内存，插件或 AstrBot 重启后仍需重新配对。",
+        "hint": "访问令牌到期后支持 30 天滑动刷新自动续期；仅持久化哈希会话元数据，不保存明文令牌。",
         "condition": {
           "enabled": true
         }
@@ -408,6 +408,52 @@
         "condition": {
           "enabled": true,
           "amap_reverse_geocode_enabled": true
+        }
+      },
+      "location_address_precision": {
+        "description": "逆地理地址写入精度",
+        "type": "string",
+        "default": "district",
+        "options": [
+          "district",
+          "street",
+          "precise"
+        ],
+        "labels": [
+          "城市/城区级（默认隐私）",
+          "街道/商圈级",
+          "精确地址与 POI 级"
+        ],
+        "hint": "控制进入私聊陪伴提示词的位置细致度：district 仅城市/城区（默认最稳妥），street 含街道/商圈，precise 含具体建筑/POI。",
+        "condition": {
+          "enabled": true,
+          "amap_reverse_geocode_enabled": true
+        }
+      },
+      "allow_prompt_coordinates": {
+        "description": "私聊允许注入脱敏坐标",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭，不向模型暴露经纬度数值；开启后仅在单主人私聊中生效，群聊始终严格过滤。",
+        "condition": {
+          "enabled": true
+        }
+      },
+      "proactive_travel_mode": {
+        "description": "出行主动关怀模式",
+        "type": "string",
+        "default": "minimal_quiet",
+        "options": [
+          "minimal_quiet",
+          "warm_check_in"
+        ],
+        "labels": [
+          "安静低打扰（默认）",
+          "温暖同行关心"
+        ],
+        "hint": "minimal_quiet（默认）仅在落地、远途出发或到家等重要里程碑低打扰提醒；warm_check_in 在跨城出发、到站、落地与到家节点提供更温暖的主动问候。",
+        "condition": {
+          "enabled": true
         }
       },
       "amap_cache_ttl_seconds": {

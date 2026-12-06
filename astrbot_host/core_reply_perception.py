@@ -1339,9 +1339,12 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             request.extra_user_content_parts = parts
         except Exception:
             return
+    from .native_extensions.reality.mobile_life_signals import EPHEMERAL_PREFIX as _LIFE_SIGNALS_PREFIX
+
     parts[:] = [part for part in parts
                 if not (isinstance(_part_text(part), str)
-                        and _part_text(part).startswith(_CONTEXT_PREFIX))]
+                        and (_part_text(part).startswith(_CONTEXT_PREFIX)
+                             or _part_text(part).startswith(_LIFE_SIGNALS_PREFIX)))]
 
     details = {}
     original = prepared.get("native_input")
@@ -1596,21 +1599,24 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         request._companion_v2_injected_sections = injected_sections
     except Exception:
         pass
-    if not details:
-        return
-    try:
-        text = _CONTEXT_PREFIX + json.dumps(details, ensure_ascii=False, sort_keys=True,
-                                            separators=(",", ":"), allow_nan=False) + _CONTEXT_SUFFIX
-    except (TypeError, ValueError):
-        return
-    from astrbot.core.agent.message import TextPart
+    if details:
+        try:
+            text = _CONTEXT_PREFIX + json.dumps(details, ensure_ascii=False, sort_keys=True,
+                                                separators=(",", ":"), allow_nan=False) + _CONTEXT_SUFFIX
+        except (TypeError, ValueError):
+            text = ""
+        if text:
+            from astrbot.core.agent.message import TextPart
 
-    parts.append(TextPart(text=text).mark_as_temp())
-    state["_perception_background_injected"] = bool(details.get("companion_background"))
-    state["_perception_material_injected"] = bool(
-        details.get("conversation") or details.get("expression_guidance")
-        or details.get("image_reference_material") or details.get("private_reply_context")
-        or details.get("astrbot_animated_image_understanding"))
+            parts.append(TextPart(text=text).mark_as_temp())
+            state["_perception_background_injected"] = bool(details.get("companion_background"))
+            state["_perception_material_injected"] = bool(
+                details.get("conversation") or details.get("expression_guidance")
+                or details.get("image_reference_material") or details.get("private_reply_context")
+                or details.get("astrbot_animated_image_understanding"))
+    # Append compact trailing ephemeral phone life signals (0 tokens when idle, <=150 tokens active, never in system_prompt).
+    from .native_extensions.reality.mobile_life_signals import inject_life_signals_temp_part
+    inject_life_signals_temp_part(application, prepared.get("context"), details, parts)
 
 
 def _trusted_external_stt_text(event):

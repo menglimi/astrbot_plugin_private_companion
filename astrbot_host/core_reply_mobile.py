@@ -36,30 +36,55 @@ def phone_scene_snapshot(application, context, at):
     """Return the phone's recent foreground summary, or None when unusable.
 
     The snapshot is read through the same private-window consent gate as health
-    material, so an unauthorized or disabled Reality capability never reaches
-    the prompt.
+    material, so an unauthorized or disabled Reality capability (or any group
+    chat) never reaches the prompt.
     """
+    scope_kind = getattr(getattr(context, "scope", None), "kind", None)
+    scope_name = getattr(scope_kind, "value", str(scope_kind or ""))
+    if str(scope_name).strip().casefold() != "private":
+        return None
     snapshot = authorized_mobile_snapshot(application, context)
     if snapshot is None:
         return None
     try:
-        return project_phone_context(snapshot, observed_at=at)
+        return project_phone_context(snapshot, observed_at=at, scope_kind="private")
     except Exception as error:
         logger.warning("[CompanionV2] 核心回复手机场景降级 error_type=%s", type(error).__name__)
         return None
 
 
+_FORBIDDEN_PROMPT_COORD_KEYS = frozenset({
+    "lat", "lng", "latitude", "longitude",
+    "exact_latitude", "exact_longitude",
+    "origin_lat", "origin_lng", "dest_lat", "dest_lng",
+    "trail_points", "user_trail", "flight_arc",
+})
+
+
+def _strip_prompt_coords(value):
+    if isinstance(value, dict):
+        return {k: _strip_prompt_coords(v) for k, v in value.items() if k not in _FORBIDDEN_PROMPT_COORD_KEYS}
+    if isinstance(value, list):
+        return [_strip_prompt_coords(item) for item in value]
+    return value
+
+
 def location_scene_snapshot(application, context, at):
-    """Return a bounded, desensitized mobile location summary for private chat only.
+    """Return a bounded, desensitized mobile location & travel summary for private chat only.
 
     Shares the exact private-window, role-enablement and capability-consent gate
     used by health and foreground phone activity; group chats always get None.
     """
+    scope_kind = getattr(getattr(context, "scope", None), "kind", None)
+    scope_name = getattr(scope_kind, "value", str(scope_kind or ""))
+    if str(scope_name).strip().casefold() != "private":
+        return None
     snapshot = authorized_mobile_snapshot(application, context)
     if snapshot is None:
         return None
     try:
-        return project_location_context(snapshot, observed_at=at)
+        projected = project_location_context(snapshot, observed_at=at, scope_kind="private")
+        return _strip_prompt_coords(projected) if isinstance(projected, dict) else projected
     except Exception as error:
         logger.warning("[CompanionV2] 核心回复手机位置降级 error_type=%s", type(error).__name__)
         return None

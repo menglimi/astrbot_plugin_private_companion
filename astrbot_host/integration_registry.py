@@ -350,6 +350,12 @@ class UnifiedCompanionExtensionAPI:
     async def notify_mobile_location_update(self, user_id):
         return await self._reality_delivery.location(user_id)
 
+    async def notify_mobile_travel_event(self, user_id, event):
+        return await self._reality_delivery.travel_event(user_id, event)
+
+    async def notify_mobile_weather_alert(self, user_id, alert_card):
+        return await self._reality_delivery.route_phone_weather_alert(user_id, alert_card)
+
     async def mobile_location_diagnostic_candidate(self, user_id, *, test_id, diagnostic_origin):
         return await self._reality_delivery.location_diagnostic_candidate(user_id,
             test_id=test_id, diagnostic_origin=diagnostic_origin)
