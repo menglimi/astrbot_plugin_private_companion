@@ -1,9 +1,9 @@
 {
   "schema": "companion.native-capability-baseline.v1",
-  "package_version": "7.5.6",
+  "package_version": "7.5.7",
   "artifact_hashes": {
     "content": "667caad4526e0a4f8e0ccbae4887e2325bf0dfd4fe755475353cd69588e2ad06",
-    "game": "2d8fc505d83eb4d0f7365d3d4d3e23e2abe2cad25e2047bc19e35d7292c107b7",
+    "game": "454a12adcaa14d6e6eb3f5016bc90b02eb6545a0bc2ec52a6e6b5c6614b1a81e",
     "image": "30ca60a622193aad382359f8a4d481f294110527c46b48485d1c98213af979b5",
     "live": "223ff54b48dab26232027e4763c2a6999a944e254e48f0cb215d2ce235238c92",
     "reality": "b5b108962cd88d31a2eea4aeaaad107cf2d7b5998739406e52e6e576d943f37d",

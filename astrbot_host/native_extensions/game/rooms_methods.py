@@ -6,6 +6,104 @@ from .native_context import current_room_context, resolve_room_context, room_bac
 
 class GameRoomsMethods:
 
+    @staticmethod
+    def _clean_partner_label(value: Any, limit: int = 24) -> str:
+        if not isinstance(value, str):
+            return ''
+        cleaned = ' '.join(''.join(' ' if ord(ch) < 32 or ord(ch) == 127 else ch for ch in value).split())
+        if len(cleaned) > limit:
+            for delimiter in ('（', '(', '【', '[', '/', '｜', '|', '—', '–'):
+                head, sep, _rest = cleaned.partition(delimiter)
+                primary = head.strip()
+                if sep and primary and len(primary) <= limit:
+                    cleaned = primary
+                    break
+            else:
+                cleaned = cleaned[:limit].rstrip(' \t（([【/|·、-:：—–') or cleaned[:limit]
+        return '' if cleaned in {'', '陪伴者', 'Bot', 'bot'} else cleaned
+
+    def native_partner_metadata(self, context: Any, *, ticket: str = '') -> dict[str, str]:
+        """Resolve the synced companion display name and avatar URL for a native game room."""
+        name = ''
+        avatar_url = ''
+        controller = getattr(self, 'controller', None)
+        session = getattr(controller, 'session', None) if controller is not None else None
+        application = getattr(session, 'application', None) if session is not None else None
+        registry = getattr(controller, 'native_extensions', None) if controller is not None else None
+        user_id = str(getattr(getattr(getattr(context, 'actor', None), 'principal', None), 'native_account_id', '') or '').strip()
+        if not name and registry is not None and user_id:
+            try:
+                reality = registry.active_service('reality')
+                user_getter = getattr(reality, '_user', None)
+                if callable(user_getter):
+                    user_record = user_getter(user_id, create=False) or {}
+                    name = self._clean_partner_label(user_record.get('mobile_bot_name'))
+            except Exception:
+                pass
+        if not name and application is not None and context is not None:
+            try:
+                from companion_v2.role_profile.context import ConversationRoleProfileContext
+                now_fn = getattr(controller, 'now', None)
+                if callable(now_fn):
+                    profile = ConversationRoleProfileContext(application.runtime).capture(context, now_fn())
+                    if isinstance(profile, dict):
+                        fields = profile.get('fields') if isinstance(profile.get('fields'), dict) else {}
+                        name = self._clean_partner_label(fields.get('name'))
+            except Exception:
+                pass
+        if not name and session is not None and context is not None:
+            try:
+                role = getattr(getattr(context, 'role_binding', None), 'role', None)
+                personas = getattr(getattr(session, 'bridge', None), 'personas', ())
+                personas = personas.values() if isinstance(personas, dict) else personas
+                if role is not None:
+                    persona = next((item for item in personas if getattr(item, 'role', None) == role), None)
+                    if persona is not None:
+                        name = self._clean_partner_label(getattr(persona, 'persona_id', ''))
+            except Exception:
+                pass
+        if ticket and registry is not None:
+            try:
+                together = registry.active_service('together')
+                if together is not None and callable(getattr(together, 'resolve_avatar_path', None)):
+                    avatar_url = f"/api/native/{quote(str(ticket), safe='')}/avatar"
+            except Exception:
+                pass
+        return {'name': name, 'avatar_url': avatar_url}
+
+    async def resolve_native_avatar_path(self, context: Any) -> Path | None:
+        """Resolve the companion avatar file via the active Together extension when available."""
+        controller = getattr(self, 'controller', None)
+        registry = getattr(controller, 'native_extensions', None) if controller is not None else None
+        if registry is None:
+            return None
+        try:
+            together = registry.active_service('together')
+        except Exception:
+            together = None
+        resolver = getattr(together, 'resolve_avatar_path', None) if together is not None else None
+        if not callable(resolver):
+            return None
+        account_id = str(getattr(getattr(context, 'scope', None), 'account_id', '') or '').strip()
+        try:
+            path = await resolver(account_id)
+            return path if isinstance(path, Path) and path.is_file() else None
+        except Exception:
+            return None
+
+    def room_partner_metadata(self, room: GameRoom) -> dict[str, str]:
+        """Resolve companion metadata for a legacy /room/ session when a V2 private context matches."""
+        try:
+            from .native_context import current_room_context
+            resolved = current_room_context(self, room)
+            if resolved is not None:
+                meta = self.native_partner_metadata(resolved.context, ticket='')
+                if meta.get('name'):
+                    return meta
+        except Exception:
+            pass
+        return {'name': '', 'avatar_url': ''}
+
     async def native_game_room_access(self, game_id: str, *, before_dispatch) -> dict[str, Any]:
         """Publish the actual chat game's browser view to its authorized caller."""
         before_dispatch()

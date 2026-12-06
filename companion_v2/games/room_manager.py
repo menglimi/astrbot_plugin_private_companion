@@ -2101,6 +2101,8 @@ class RoomManager:
             else:
                 room.bot_wins += 1
                 result = "bot_win"
+            room.last_result = result
+            room.last_finished_at = time.time()
             room.touch()
         await self._emit("game_finished", room, {"result": result})
 
