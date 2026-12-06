@@ -13,7 +13,7 @@
 .learning-hub:has(.learning-policy-workspaces){max-width:1480px;margin-inline:auto;width:100%}
 .learning-policy-workspaces{
   display:flex;flex-direction:column;gap:var(--sp-4);min-width:0;
-  padding-bottom:96px;container:learning-policy / inline-size;
+  padding-bottom:calc(var(--sp-4) * 6);container:learning-policy / inline-size;
 }
 
 /* 政策主卡片：清晰边界、温润层次与舒展内边距 */
@@ -48,7 +48,7 @@
   font-size:var(--fs-micro);line-height:1.35;white-space:nowrap;
 }
 .learning-policy-workspaces .wb-policy-inherit-all{
-  display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:2px var(--sp-2);
+  display:inline-flex;align-items:center;gap:var(--sp-1);min-height:28px;padding:2px var(--sp-2);
   border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface);
   color:var(--t-text-soft);font:inherit;font-size:var(--fs-micro);font-weight:550;cursor:pointer;
   white-space:nowrap;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease,color var(--dur-fast) ease;
@@ -135,7 +135,7 @@
 
 /* 单字段轻量「恢复继承」文字按钮：内嵌于标题行右侧，零多余占位 */
 .learning-policy-workspaces .wb-policy .wb-policy-reset{
-  flex:none;display:inline-flex;align-items:center;gap:4px;margin-left:auto;
+  flex:none;display:inline-flex;align-items:center;gap:var(--sp-1);margin-left:auto;
   padding:2px var(--sp-2);border:1px solid transparent;border-radius:var(--r-pill);
   background:transparent;color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);
   font-weight:550;line-height:1.4;opacity:.86;cursor:pointer;white-space:nowrap;

@@ -485,8 +485,15 @@ class ConfigurationWebAPI:
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError) as error:
             logger.warning("[CompanionV2] 配置接口请求无效 action=%s error_type=%s",
                            action, type(error).__name__)
-            return outcome_response(Outcome.failed("configuration_request_invalid",
-                                                   "invalid UTF-8 configuration request"))
+            detail = str(error).strip() if isinstance(error, ValueError) else ""
+            reason = detail if detail in {
+                "configuration request is too large",
+                "duplicate field",
+                "nonfinite value",
+                "unexpected or missing configuration fields",
+                "provide a stable operation key, edit token and explicit changes",
+            } else "invalid UTF-8 configuration request"
+            return outcome_response(Outcome.failed("configuration_request_invalid", reason))
 
     def _requested(self, query):
         raw = query.get("sections", "") or ""

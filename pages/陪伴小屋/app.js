@@ -557,10 +557,17 @@ function updateRailBrand(){
   if(brand.dataset.outfitSource===(src||''))return;
   brand.dataset.outfitSource=src||'';
   if(src===null){
+    const wasOutfit=brand.classList.contains('rail-outfit');
     brand.classList.remove('rail-outfit');
-    brand.innerHTML=`<span class="brand-symbol">${I('house')}</span><span>陪伴小屋</span>`;
-    icons();
-    window.CompanionBrandIcon?.applyToDom?.();
+    if(wasOutfit||!brand.querySelector('.brand-symbol')){
+      const brandState=window.CompanionBrandIcon?.state?.();
+      const hasCustom=Boolean(brandState?.custom&&brandState?.data_url);
+      brand.innerHTML=hasCustom
+        ?'<span class="brand-symbol has-custom-icon"></span><span>陪伴小屋</span>'
+        :`<span class="brand-symbol">${I('house')}</span><span>陪伴小屋</span>`;
+      if(!hasCustom)icons();
+    }
+    window.CompanionBrandIcon?.applyToDom?.({skipIfUnchanged:true});
     return;
   }
   brand.classList.add('rail-outfit');

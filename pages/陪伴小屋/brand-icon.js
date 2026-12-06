@@ -2,6 +2,8 @@
 "use strict";
 window.CompanionBrandIcon = (() => {
   const MAX_BYTES = 2 * 1024 * 1024;
+  const MAX_CACHE_DATA_URL_CHARS = 262144;
+  const CACHE_KEY = "companion-v2-brand-icon-cache";
   const EXPORT_SIZE = 256;
   const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
   const HOUSE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
@@ -14,6 +16,7 @@ window.CompanionBrandIcon = (() => {
   const subscribers = new Set();
   let state = {
     loaded: false,
+    hydratedFromCache: false,
     custom: false,
     updated_at: "",
     mime: "",
@@ -25,6 +28,8 @@ window.CompanionBrandIcon = (() => {
   let dialogEl = null;
   let returnFocusEl = null;
   let boundBrandEl = null;
+  let lastRenderedKey = "";
+  let decodeTicket = 0;
 
   /* 裁剪工作台状态 */
   let draft = {
@@ -70,6 +75,93 @@ window.CompanionBrandIcon = (() => {
     return /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(raw) ? raw : "";
   }
 
+  function readCachedMeta() {
+    try {
+      const preloaded = typeof window !== "undefined" ? window.__companionBrandIconCache : null;
+      if (preloaded && typeof preloaded === "object") return preloaded;
+    } catch (_) {}
+    try {
+      const raw = typeof localStorage !== "undefined" ? localStorage.getItem(CACHE_KEY) : null;
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function writeCachedMeta(metaState) {
+    const payload = metaState.custom && metaState.data_url && metaState.data_url.length <= MAX_CACHE_DATA_URL_CHARS
+      ? {
+          state: "custom",
+          src: metaState.data_url,
+          version: metaState.updated_at || metaState.url || "",
+          updatedAt: metaState.updated_at || "",
+        }
+      : {
+          state: metaState.custom ? "loading" : "default",
+          src: "",
+          version: metaState.updated_at || "",
+          updatedAt: metaState.updated_at || "",
+        };
+    try {
+      if (typeof window !== "undefined") window.__companionBrandIconCache = payload;
+    } catch (_) {}
+    try {
+      if (typeof localStorage !== "undefined") {
+        if (payload.state === "loading") localStorage.removeItem(CACHE_KEY);
+        else localStorage.setItem(CACHE_KEY, JSON.stringify(payload));
+      }
+    } catch (_) {}
+  }
+
+  function clearCachedMeta() {
+    try { if (typeof window !== "undefined") window.__companionBrandIconCache = null; } catch (_) {}
+    try { if (typeof localStorage !== "undefined") localStorage.removeItem(CACHE_KEY); } catch (_) {}
+  }
+
+  function setRootBrandIconState(nextState) {
+    if (typeof document === "undefined" || !document.documentElement?.dataset) return;
+    document.documentElement.dataset.brandIconState = nextState;
+  }
+
+  function hydrateFromCache() {
+    const cached = readCachedMeta();
+    if (!cached) {
+      setRootBrandIconState("loading");
+      return;
+    }
+    if (cached.state === "custom") {
+      const dataUrl = safeImageDataUrl(cached.src);
+      if (dataUrl) {
+        state = {
+          loaded: false,
+          hydratedFromCache: true,
+          custom: true,
+          updated_at: typeof cached.updatedAt === "string" ? cached.updatedAt : "",
+          mime: "",
+          size: 0,
+          url: "",
+          data_url: dataUrl,
+        };
+        setRootBrandIconState("custom");
+        return;
+      }
+      clearCachedMeta();
+    } else if (cached.state === "default") {
+      state = {
+        ...state,
+        loaded: false,
+        hydratedFromCache: true,
+        custom: false,
+        data_url: "",
+      };
+      setRootBrandIconState("default");
+      return;
+    }
+    setRootBrandIconState("loading");
+  }
+
   function formatSize(bytes) {
     const n = Number(bytes) || 0;
     if (n <= 0) return "";
@@ -112,15 +204,31 @@ window.CompanionBrandIcon = (() => {
   function applyMeta(payload) {
     const custom = payload?.custom === true;
     const dataUrl = custom ? safeImageDataUrl(payload?.data_url) : "";
+    const resolvedCustom = Boolean(custom && dataUrl);
+    const unchanged = state.custom === resolvedCustom
+      && state.data_url === dataUrl
+      && state.updated_at === (resolvedCustom && typeof payload?.updated_at === "string" ? payload.updated_at : "");
     state = {
       loaded: true,
-      custom: Boolean(custom && dataUrl),
-      updated_at: custom && typeof payload?.updated_at === "string" ? payload.updated_at : "",
-      mime: custom && typeof payload?.mime === "string" ? payload.mime : "",
-      size: custom && Number.isFinite(Number(payload?.size)) ? Number(payload.size) : 0,
-      url: custom && typeof payload?.url === "string" ? payload.url : "",
+      hydratedFromCache: false,
+      custom: resolvedCustom,
+      updated_at: resolvedCustom && typeof payload?.updated_at === "string" ? payload.updated_at : "",
+      mime: resolvedCustom && typeof payload?.mime === "string" ? payload.mime : "",
+      size: resolvedCustom && Number.isFinite(Number(payload?.size)) ? Number(payload.size) : 0,
+      url: resolvedCustom && typeof payload?.url === "string" ? payload.url : "",
       data_url: dataUrl,
     };
+    writeCachedMeta(state);
+    setRootBrandIconState(resolvedCustom ? "custom" : "default");
+    if (unchanged && lastRenderedKey) {
+      /* 缓存命中且服务端版本完全一致：跳过 DOM 变更，零闪烁、零重绘。 */
+      applyToDom({ skipIfUnchanged: true });
+      const snap = snapshot();
+      for (const fn of subscribers) {
+        try { fn(snap); } catch (_) {}
+      }
+      return snap;
+    }
     emit();
     return snapshot();
   }
@@ -150,7 +258,8 @@ window.CompanionBrandIcon = (() => {
     loadPromise = apiCall("GET", "brand-icon/meta")
       .then(data => applyMeta(data || {}))
       .catch(() => {
-        state = { ...state, loaded: true };
+        state = { ...state, loaded: true, hydratedFromCache: false };
+        setRootBrandIconState(state.custom && state.data_url ? "custom" : "default");
         emit();
         return snapshot();
       })
@@ -179,18 +288,93 @@ window.CompanionBrandIcon = (() => {
     });
   }
 
-  function applyToDom() {
+  function mountCustomImage(symbol, dataUrl, { fade = false } = {}) {
+    symbol.classList.remove("is-brand-loading");
+    symbol.classList.add("has-custom-icon");
+    symbol.dataset.brandRenderedSrc = dataUrl;
+    const imgState = fade ? "entering" : "ready";
+    symbol.innerHTML = `<img class="brand-symbol-img" data-brand-img-state="${imgState}" src="${esc(dataUrl)}" alt="陪伴小屋图标"><span class="brand-symbol-edit" aria-hidden="true">${CAMERA_SVG}</span>`;
+    const imgEl = symbol.querySelector?.(".brand-symbol-img");
+    if (imgEl) {
+      imgEl.onerror = () => {
+        clearCachedMeta();
+        state = { ...state, loaded: true, custom: false, data_url: "", updated_at: "", url: "" };
+        setRootBrandIconState("default");
+        lastRenderedKey = "";
+        applyToDom();
+      };
+      if (fade && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (imgEl.dataset) imgEl.dataset.brandImgState = "ready";
+        });
+      }
+    }
+  }
+
+  function applyToDom({ skipIfUnchanged = false } = {}) {
     if (typeof document === "undefined") return;
+    const isColdLoading = !state.loaded && !state.hydratedFromCache;
+    const desiredKey = isColdLoading
+      ? "loading"
+      : (state.custom && state.data_url ? `custom|${state.data_url}` : "default");
+
     const brand = document.getElementById("railBrand");
     if (brand && !brand.classList.contains("rail-outfit")) {
       const symbol = brand.querySelector(".brand-symbol");
       if (symbol) {
         bindBrandSymbol(symbol);
-        if (state.custom && state.data_url) {
-          symbol.classList.add("has-custom-icon");
-          symbol.innerHTML = `<img class="brand-symbol-img" src="${esc(state.data_url)}" alt="陪伴小屋图标"><span class="brand-symbol-edit" aria-hidden="true">${CAMERA_SVG}</span>`;
-        } else {
+        const alreadySameCustom = Boolean(
+          state.custom && state.data_url
+          && symbol.classList.contains("has-custom-icon")
+          && symbol.dataset?.brandRenderedSrc === state.data_url
+        );
+        if (isColdLoading) {
+          setRootBrandIconState("loading");
           symbol.classList.remove("has-custom-icon");
+          symbol.classList.add("is-brand-loading");
+          lastRenderedKey = "loading";
+        } else if (state.custom && state.data_url) {
+          setRootBrandIconState("custom");
+          if (alreadySameCustom) {
+            /* 首帧脚本已注入完全一致的自定义图，仅补齐悬停相机遮罩，绝不重设 img.src。 */
+            if (!symbol.querySelector?.(".brand-symbol-edit") && typeof document.createElement === "function") {
+              const overlay = document.createElement("span");
+              overlay.className = "brand-symbol-edit";
+              overlay.setAttribute?.("aria-hidden", "true");
+              overlay.innerHTML = CAMERA_SVG;
+              symbol.appendChild?.(overlay);
+            }
+            symbol.classList.remove("is-brand-loading");
+          } else if (!(skipIfUnchanged && lastRenderedKey === desiredKey)) {
+            const shouldFade = lastRenderedKey === "loading" || Boolean(lastRenderedKey);
+            const canOffscreenDecode = typeof Image === "function" && typeof window?.requestAnimationFrame === "function";
+            if (canOffscreenDecode && shouldFade) {
+              const ticket = ++decodeTicket;
+              const expectedSrc = state.data_url;
+              const preloader = new Image();
+              const commit = () => {
+                if (ticket !== decodeTicket) return;
+                if (!state.custom || state.data_url !== expectedSrc) return;
+                mountCustomImage(symbol, expectedSrc, { fade: true });
+                lastRenderedKey = desiredKey;
+              };
+              preloader.src = expectedSrc;
+              if (typeof preloader.decode === "function") {
+                preloader.decode().then(commit, commit);
+              } else {
+                preloader.onload = commit;
+                preloader.onerror = commit;
+              }
+            } else {
+              mountCustomImage(symbol, state.data_url, { fade: false });
+            }
+          }
+          lastRenderedKey = desiredKey;
+        } else if (!(skipIfUnchanged && lastRenderedKey === "default")) {
+          setRootBrandIconState("default");
+          symbol.classList.remove("has-custom-icon");
+          symbol.classList.remove("is-brand-loading");
+          if (symbol.dataset) delete symbol.dataset.brandRenderedSrc;
           symbol.innerHTML = `<i data-lucide="house" aria-hidden="true"></i><span class="brand-symbol-edit" aria-hidden="true">${CAMERA_SVG}</span>`;
           if (typeof window.lucide?.createIcons === "function") {
             window.lucide.createIcons({ attrs: { "aria-hidden": "true" } });
@@ -198,17 +382,28 @@ window.CompanionBrandIcon = (() => {
             const iconSlot = symbol.querySelector('[data-lucide="house"]');
             if (iconSlot) iconSlot.outerHTML = HOUSE_SVG;
           }
+          lastRenderedKey = "default";
         }
       }
     }
     /* 同步「外观与设置」内嵌预览窗中的小屋微图标 */
     for (const mark of document.querySelectorAll?.(".apv-brand-mark") || []) {
-      if (state.custom && state.data_url) {
-        mark.classList.add("has-custom");
-        mark.innerHTML = `<img src="${esc(state.data_url)}" alt="">`;
-      } else {
+      if (isColdLoading) {
         mark.classList.remove("has-custom");
-        mark.textContent = "屋";
+        mark.classList.add("is-brand-loading");
+      } else if (state.custom && state.data_url) {
+        mark.classList.remove("is-brand-loading");
+        const existingImg = mark.querySelector?.("img");
+        if (!mark.classList.contains("has-custom") || existingImg?.getAttribute?.("src") !== state.data_url) {
+          mark.classList.add("has-custom");
+          mark.innerHTML = `<img src="${esc(state.data_url)}" alt="">`;
+        }
+      } else {
+        mark.classList.remove("is-brand-loading");
+        if (mark.classList.contains("has-custom") || mark.textContent !== "屋") {
+          mark.classList.remove("has-custom");
+          mark.textContent = "屋";
+        }
       }
     }
   }
@@ -670,6 +865,7 @@ window.CompanionBrandIcon = (() => {
   }
 
   function init() {
+    hydrateFromCache();
     applyToDom();
     void load();
   }
@@ -693,6 +889,16 @@ window.CompanionBrandIcon = (() => {
     state: snapshot,
     formatLocalTime,
     formatSize,
-    _internals: { safeImageDataUrl, clampPan, detectAnimatedGif, getDraft: () => draft, setDraftForTest: next => Object.assign(draft, next) },
+    _internals: {
+      CACHE_KEY,
+      safeImageDataUrl,
+      readCachedMeta,
+      writeCachedMeta,
+      clearCachedMeta,
+      clampPan,
+      detectAnimatedGif,
+      getDraft: () => draft,
+      setDraftForTest: next => Object.assign(draft, next),
+    },
   };
 })();

@@ -221,10 +221,13 @@ window.CompanionAppearancePage = (() => {
 
   function hintsSection() {
     const showHint = !state.memoryCompanionHintDismissed;
-    return `<section class="ap-surface ap-assist-panel" aria-label="提示与引导">
-      <header class="ap-panel-head"><div class="ap-panel-title"><h2>提示与引导</h2>
-        <p>关闭「不再提示」后可随时在这里找回；同样按当前 Dashboard 账号保存到插件数据。</p></div></header>
+    return `<div class="ap-surface ap-guidance-panel" aria-label="导览与提醒">
       <div class="ap-assist-grid">
+      <div class="ap-switch-row static">
+        <span><b>新手交互导览</b>
+          <small>30 秒高光带你熟悉陪伴小屋、全局搜索与三层配置范围。</small></span>
+        <button type="button" class="button small" data-ap-start-tour>重新观看导览</button>
+      </div>
       <label class="ap-switch-row">
         <span><b>显示「我会牢牢记住你」记忆搭档安装提醒</b>
           <small>未安装或未启用配合记忆插件时，在陪伴小屋首页顶部提醒你补齐长期记忆。</small></span>
@@ -232,7 +235,7 @@ window.CompanionAppearancePage = (() => {
           aria-checked="${showHint}" data-ap-hint="memoryCompanion" aria-label="显示「我会牢牢记住你」记忆搭档安装提醒"></span>
       </label>
       </div>
-    </section>`;
+    </div>`;
   }
 
   function previewSection() {
@@ -264,8 +267,10 @@ window.CompanionAppearancePage = (() => {
 
   function brandIconRow() {
     const api = window.CompanionBrandIcon;
-    const info = api?.state?.() || { custom: false, updated_at: "", size: 0, data_url: "" };
+    const info = api?.state?.() || { loaded: true, hydratedFromCache: false, custom: false, updated_at: "", size: 0, data_url: "" };
+    const isColdLoading = Boolean(api && !info.loaded && !info.hydratedFromCache && !info.custom);
     const hasCustom = Boolean(info.custom && info.data_url);
+    const thumbClass = hasCustom ? " has-custom" : isColdLoading ? " is-brand-loading" : "";
     const thumbHtml = hasCustom
       ? `<img src="${esc(info.data_url)}" alt="当前自定义图标">`
       : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
@@ -275,10 +280,12 @@ window.CompanionAppearancePage = (() => {
       ? ` · ${api.formatSize(info.size)}` : "";
     const desc = hasCustom
       ? `已启用自定义品牌图标${updatedText}${sizeText}；也可以直接点击左上角图标更换。`
-      : "当前使用默认陪伴小屋图标；支持上传 PNG / JPG / WebP / GIF 并自由平移缩放裁剪。";
+      : isColdLoading
+        ? "正在读取已保存的品牌图标状态…"
+        : "当前使用默认陪伴小屋图标；支持上传 PNG / JPG / WebP / GIF 并自由平移缩放裁剪。";
     return `<div class="ap-brand-row" id="apBrandIconCard" data-ap-brand-card>
       <div class="ap-brand-row-lead">
-        <span class="ap-brand-thumb${hasCustom ? " has-custom" : ""}" aria-hidden="true">${thumbHtml}</span>
+        <span class="ap-brand-thumb${thumbClass}" aria-hidden="true">${thumbHtml}</span>
         <span class="ap-brand-copy"><b>自定义左上角图标</b><small>${esc(desc)}</small></span>
       </div>
       <div class="ap-brand-actions">
@@ -322,7 +329,7 @@ window.CompanionAppearancePage = (() => {
         <header class="ap-section-head">
           <span class="ap-section-number">03</span>
           <span class="ap-section-copy"><h2 id="ap-section-hints-title">提示与引导</h2>
-            <small>管理可关闭的友好提示，随时找回曾隐藏的建议卡片。</small></span>
+            <small>随时重看新手交互导览，或管理可关闭的首页友好提醒。</small></span>
           <span class="ap-section-badge">按账号保存</span>
         </header>
         ${hintsSection()}
@@ -452,6 +459,10 @@ window.CompanionAppearancePage = (() => {
         }
       }
       setSwitch(lite3dSwitch, state.liteRoom3D);
+      return;
+    }
+    if (target.closest("[data-ap-start-tour]")) {
+      window.CompanionTour?.start?.(0);
       return;
     }
     const hintSwitch = target.closest("[data-ap-hint]");

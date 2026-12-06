@@ -7,6 +7,25 @@
   cursor: pointer;
   transition: transform var(--dur-fast) ease, box-shadow var(--dur-fast) ease, border-color var(--dur-fast) ease;
 }
+html[data-brand-icon-state="loading"] #homeShell .rail-brand .brand-symbol,
+#homeShell .rail-brand .brand-symbol.is-brand-loading {
+  border-radius: var(--r-md);
+  border: 1px solid var(--t-line);
+  background: var(--t-surface-soft);
+  color: transparent;
+  box-shadow: none;
+}
+html[data-brand-icon-state="loading"] #homeShell .rail-brand .brand-symbol > svg,
+html[data-brand-icon-state="loading"] #homeShell .rail-brand .brand-symbol > [data-lucide],
+#homeShell .rail-brand .brand-symbol.is-brand-loading > svg,
+#homeShell .rail-brand .brand-symbol.is-brand-loading > [data-lucide] {
+  opacity: 0;
+  pointer-events: none;
+}
+html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > svg,
+html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [data-lucide] {
+  display: none;
+}
 #homeShell .rail-brand .brand-symbol.has-custom-icon {
   border-radius: var(--r-md);
   border: 1px solid var(--t-line-firm);
@@ -20,7 +39,14 @@
   height: 100%;
   object-fit: cover;
   border-radius: inherit;
+  opacity: 1;
   transition: opacity var(--dur-fast) ease, transform var(--dur-fast) ease;
+}
+#homeShell .rail-brand .brand-symbol-img[data-brand-img-state="entering"] {
+  opacity: 0;
+}
+#homeShell .rail-brand .brand-symbol-img[data-brand-img-state="ready"] {
+  opacity: 1;
 }
 #homeShell .rail-brand .brand-symbol-edit {
   position: absolute;
@@ -84,6 +110,16 @@
 }
 .ap-brand-thumb.has-custom {
   background: var(--t-surface-soft);
+}
+.ap-brand-thumb.is-brand-loading,
+.apv-brand-mark.is-brand-loading {
+  background: var(--t-surface-soft);
+  border-color: var(--t-line);
+  color: transparent;
+  box-shadow: none;
+}
+.ap-brand-thumb.is-brand-loading > svg {
+  opacity: 0;
 }
 .ap-brand-thumb img {
   width: 100%;

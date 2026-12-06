@@ -3124,7 +3124,11 @@ window.CompanionModelsPage = (() => {
           <div class="model-laya-decision-grid">${LAYA_DECISION_FIELDS.map(([key, label, hint]) => `<label class="model-laya-option"><span><strong>${label}</strong><small>${hint}</small></span><span class="model-switch"><input type="checkbox" data-laya-decision="${key}" ${l.draft.decision_fields[key] ? "checked" : ""} ${disabled ? "disabled" : ""}><i></i></span></label>`).join("")}</div>
         </section>
         <div class="model-editor-actions"><button type="button" class="button primary" data-laya-save ${!dirty || disabled || l.stale ? "disabled" : ""}>保存 Laya 配置</button><button type="button" class="button" data-laya-test ${disabled || gpuUnavailable ? "disabled" : ""}>${mode === "local" && installed && !l.data.model_cache_ready ? "下载并验证模型" : "测试 Laya 调用"}</button></div>
-        ${l.stale ? '<div class="model-alert">配置已在别处变化，请刷新后核对。</div>' : ""}${l.notice ? `<div class="model-notice${l.bad ? " error" : ""}">${esc(l.notice)}</div>` : ""}${l.test ? layaResult(l.test) : ""}
+        ${l.stale ? '<div class="model-alert">配置已在别处变化，请刷新后核对。</div>' : ""}${(() => {
+          const testErr = l.test && l.test.status !== "ok" ? layaErrorText(l.test, "Laya 结果未知。") : "";
+          const showNotice = Boolean(l.notice) && !(l.bad && testErr && String(l.notice).trim() === String(testErr).trim());
+          return `${showNotice ? `<div class="model-notice${l.bad ? " error" : ""}">${esc(l.notice)}</div>` : ""}${l.test ? layaResult(l.test) : ""}`;
+        })()}
       </div>
       <div class="model-laya-workbench">
         <div class="model-card model-laya-test-card">

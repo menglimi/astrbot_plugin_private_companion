@@ -404,10 +404,40 @@ window.CompanionProduct = (() => {
     preferencesTouched += 1;
     scheduleDisplayPreferencesSave();
   }
+  const THEME_CANVAS_COLORS = {
+    dawn: "#f4f1ea",
+    light: "#f4f1ea",
+    courtyard: "#eef3ec",
+    dusk: "#faf1e8",
+    night: "#15171f",
+    dark: "#15171f",
+    walnut: "#1d1a16",
+    contrast: "#ffffff",
+  };
+  const DARK_THEME_IDS = new Set(["night", "dark", "walnut"]);
+  function syncThemeColorMeta(themeId = appearance.theme) {
+    const root = document.documentElement;
+    const isDark = DARK_THEME_IDS.has(themeId);
+    let color = THEME_CANVAS_COLORS[themeId] || THEME_CANVAS_COLORS.courtyard;
+    try {
+      if (typeof getComputedStyle === "function" && root) {
+        const computed = getComputedStyle(root).getPropertyValue("--t-canvas").trim();
+        if (computed) color = computed;
+      }
+    } catch (_) {}
+    const updateMeta = (name, value) => {
+      const meta = document.querySelector?.(`meta[name="${name}"]`);
+      meta?.setAttribute?.("content", value);
+    };
+    updateMeta("theme-color", color);
+    updateMeta("color-scheme", isDark ? "dark" : "light");
+    if (root?.style) root.style.colorScheme = isDark ? "dark" : "light";
+  }
   function applyAppearance() {
     const root = document.documentElement;
     for (const [name, spec] of Object.entries(dimensions)) root.dataset[spec.dataset] = appearance[name];
     root.dataset.themeReady = "";
+    syncThemeColorMeta(appearance.theme);
   }
   /* 主题叠化：自定义属性不能插值，所以不逐属性过渡，
      而是盖一层用旧主题渲染的覆层再淡出——视觉上是两个主题叠化。
@@ -426,6 +456,7 @@ window.CompanionProduct = (() => {
     const entering = document.body.classList.contains("is-entrance");
     if (reduced || entering || !previous || previous === next) {
       root.dataset.theme = next;
+      syncThemeColorMeta(next);
       return;
     }
     const veil = document.createElement("div");
@@ -436,6 +467,7 @@ window.CompanionProduct = (() => {
     // 强制一次布局，让覆层带着旧主题的底色完成首次绘制，否则首帧就是透明的。
     void veil.offsetHeight;
     root.dataset.theme = next;
+    syncThemeColorMeta(next);
     veil.classList.add("is-fading");
     veil.addEventListener("transitionend", () => veil.remove(), {once:true});
     // 兜底：动效维度可能在过渡途中被改掉，transitionend 就不再触发。
