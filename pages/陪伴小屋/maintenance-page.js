@@ -1701,7 +1701,12 @@ window.CompanionMaintenancePage = (() => {
   }
 
   function configPath(options) {
-    return configEndpoint(options).slice("/astrbot_plugin_private_companion".length);
+    const endpoint = configEndpoint(options);
+    const product = window.CompanionProduct;
+    const relative = typeof product?.relative === "function"
+      ? product.relative(endpoint)
+      : endpoint.slice("/astrbot_plugin_private_companion/".length);
+    return String(relative || "").replace(/^\/+/, "");
   }
 
   async function configRequest(method, suffix = "", body = null, query = null) {
@@ -1711,18 +1716,20 @@ window.CompanionMaintenancePage = (() => {
        must be shortened before it reaches product.request; otherwise the host
        receives the plugin name twice and rejects it. */
     const path = configPath({windowScoped: suffix === "/live-injection"});
+    const cleanSuffix = suffix ? "/" + String(suffix).replace(/^\/+/, "") : "";
     if (typeof product?.request === "function") {
       return method === "GET"
-        ? product.request("GET", path + suffix, query || undefined)
-        : product.request("POST", path + suffix, body || {});
+        ? product.request("GET", path + cleanSuffix, query || undefined)
+        : product.request("POST", path + cleanSuffix, body || {});
     }
+    const httpPath = "/" + path + cleanSuffix;
     if (method === "GET") {
       const queryText = Object.entries(query || {})
         .map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value)))
         .join("&");
-      return api("GET", path + suffix + (queryText ? "?" + queryText : ""));
+      return api("GET", httpPath + (queryText ? "?" + queryText : ""));
     }
-    return api("POST", path + suffix, body || {});
+    return api("POST", httpPath, body || {});
   }
 
   async function loadLiveInjection() {
@@ -1899,23 +1906,39 @@ window.CompanionMaintenancePage = (() => {
         }).join('');
     }).join('');
     const defaultText = String(field.default || "");
+    const lockedProtocol = String(entry.locked_protocol || field?.prompt?.locked_protocol || "").trim();
+    const dualZoneBanner = lockedProtocol
+      ? '<div class="maint-dual-zone-banner" role="note">' +
+        '<span><strong>双区物理隔离保护</strong>：上方风格区可自由修改或停用，下方输出协议区由程序只读锁定，防止误改关键协议字段。</span>' +
+        '<span class="maint-dual-zone-pills"><span class="maint-zone-pill is-editable">一区 · 风格可编辑</span>' +
+        '<span class="maint-zone-pill is-locked">二区 · 协议只读锁定</span></span></div>'
+      : '';
+    const lockedProtocolBox = lockedProtocol
+      ? '<section class="maint-dual-zone-locked" aria-label="程序锁定输出协议只读区">' +
+        '<div class="maint-dual-zone-locked-head"><strong>二区 · 程序锁定输出协议（只读）</strong>' +
+        '<small>由运行代码自动附加 · 无法编辑 · 保障解析稳定</small></div>' +
+        '<pre class="maint-dual-zone-locked-body" data-dual-zone-locked-protocol>' + escapeHtml(lockedProtocol) + '</pre></section>'
+      : '';
     const canSave = dirty && !state.systemPromptSaving && !overLimit && Boolean(state.systemPromptToken);
     const canReset = !state.systemPromptSaving && (customized || dirty) && Boolean(state.systemPromptToken);
     return '<section class="maint-prompt-section" aria-labelledby="maint-system-prompt-heading">' +
-      '<div class="maint-panel-heading"><div><h3 id="maint-system-prompt-heading">固定规则与默认值</h3>' +
-      '<p class="maint-scope-note"><i data-lucide="shield-check"></i>当前角色</p></div>' +
-      '<div class="maint-prompt-summary"><button type="button" class="maint-text-action" data-system-prompt-reload>重新读取</button></div></div>' +
+      '<div class="maint-panel-heading"><div><h3 id="maint-system-prompt-heading">固定规则与双区提示词</h3>' +
+      '<p class="maint-scope-note"><i data-lucide="shield-check"></i>当前角色 · 共 ' + available.length + ' 项（100% 真实生效）</p></div>' +
+      '<div class="maint-prompt-summary"><a class="maint-text-action" href="#manage/maintenance/soul-sandbox">打开灵性对比沙盒</a>' +
+      '<button type="button" class="maint-text-action" data-system-prompt-reload>重新读取</button></div></div>' +
       '<div class="maint-system-risk" role="note"><i data-lucide="triangle-alert"></i><div><strong>修改风险</strong>' +
       '<p>' + escapeHtml(entry.risk) + '</p></div></div>' +
+      dualZoneBanner +
       '<div class="maint-prompt-workspace"><aside class="maint-prompt-catalog" aria-label="系统提示词目录">' +
       '<nav class="maint-prompt-groups" aria-label="系统提示词分组">' + catalog + '</nav></aside>' +
       '<section class="maint-prompt-editor" aria-label="系统提示词编辑器">' +
       '<div class="maint-prompt-editor-head"><div class="maint-prompt-task-identity"><div class="maint-prompt-task-meta"><span>' +
-      escapeHtml(entry.group) + '</span><code>system.prompts.' + escapeHtml(entry.key) + '</code></div><h4>' +
+      escapeHtml(entry.group) + '</span><code>system.prompts.' + escapeHtml(entry.key) + '</code>' +
+      (lockedProtocol ? '<span class="maint-zone-pill is-locked">双区保护</span>' : '') + '</div><h4>' +
       escapeHtml(entry.label) + '</h4><p>' + escapeHtml(entry.description) + '</p></div>' +
       '<span class="maint-prompt-badge" data-state="' + (customized ? 'custom' : 'default') + '"><i data-lucide="' +
       (customized ? 'circle-check' : 'circle-dot') + '"></i><span>' + (disabled ? '已停用' : customized ? '已修改' : '内置默认') + '</span></span></div>' +
-      '<label class="maint-prompt-field"><span><strong>系统提示词正文</strong><small>最多 ' + SYSTEM_PROMPT_LIMIT +
+      '<label class="maint-prompt-field"><span><strong>' + (lockedProtocol ? '一区 · 可自定义风格与语感正文' : '系统提示词正文') + '</strong><small>最多 ' + SYSTEM_PROMPT_LIMIT +
       (entry.optional ? ' 字 · 留空保存会停用此段' : ' 字 · 留空保存等于恢复默认') + '</small></span>' +
       '<textarea data-system-prompt-draft rows="12" maxlength="' + SYSTEM_PROMPT_LIMIT + '" spellcheck="false"' +
       (state.systemPromptSaving ? ' disabled' : '') + '>' + escapeHtml(state.systemPromptDraft) + '</textarea></label>' +
@@ -1927,6 +1950,7 @@ window.CompanionMaintenancePage = (() => {
         (state.systemPromptSaving ? 'disabled' : '') + '><i data-lucide="circle-minus"></i><span>停用此段</span></button>' : '') +
       '<button type="button" class="maint-prompt-primary" data-system-prompt-save ' + (canSave ? '' : 'disabled') + '><i data-lucide="save"></i><span>' +
       (state.systemPromptSaving ? '正在保存' : '保存提示词') + '</span></button></div></div>' +
+      lockedProtocolBox +
       '<details class="maint-prompt-default"><summary>查看内置默认文本</summary><section class="maint-prompt-preview" aria-label="系统提示词内置默认">' +
       '<div class="maint-prompt-subhead"><strong>内置默认</strong><span>代码内置 · 恢复默认时使用</span></div><pre>' + escapeHtml(defaultText) + '</pre></section></details>' +
       systemPromptPreview(section) + '</section></div></section>';
@@ -4721,6 +4745,7 @@ window.CompanionMaintenancePage = (() => {
     const navMarkup = '<nav class="maint-subnav" aria-label="治理与维护二级导航">' + navItems.map(item =>
       '<button type="button" data-maint-nav="' + item[0] + '" aria-current="' + (state.activeMaintenanceNav === item[0] ? "page" : "false") + '">' + item[1] + '</button>').join("") +
       '<button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="delivery-audit">投递账本</button>' +
+      '<button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="soul-sandbox">灵性沙盒</button>' +
       '</nav>';
     const boardTitles = {overview: "Token 管理", diagnostics: "运行排障", cache: "缓存诊断", efficiency: "近期回复效率",
       recent: "最近调用", prompts: "任务提示词", "system-prompts": "系统提示词", logs: "最近日志"};

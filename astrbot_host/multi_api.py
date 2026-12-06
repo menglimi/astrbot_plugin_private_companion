@@ -48,6 +48,7 @@ from .storage_api import StorageWebAPI
 from .tuning_api import TuningWebAPI
 from .works_api import WorksWebAPI
 from .delivery_audit_api import DeliveryAuditWebAPI
+from .soul_sandbox_api import SoulSandboxWebAPI
 from .display_names import display_names
 from .identity_derivation import resolve_role_profile_name, role_display_name
 from .role_paths import HOST_PREFIX as PREFIX, role_legacy_paths
@@ -365,6 +366,7 @@ class MultiHostWebAPI:
         routes += ConfigPortWebAPI(self.controller).routes()
         routes += WorksWebAPI(self.controller).routes()
         routes += DeliveryAuditWebAPI(self.controller).routes()
+        routes += SoulSandboxWebAPI(self.controller).routes()
         # Installation-owned groups stay on one route, away from selected chats.
         routes += ConfigurationWebAPI(InstallationControllerView(self.controller),
             allowed_sections=INSTALLATION_CONFIGURATION_SECTIONS).routes()
