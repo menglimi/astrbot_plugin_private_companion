@@ -19,6 +19,14 @@ from companion_v2.role_work.journal.models import JournalKind
 
 from .calendar_work import require_window, reserve_routine_slot, routine_for
 from .configuration import GROUP, target_for, values
+from .dream_fragments import (
+    DreamFragmentPool,
+    apply_post_wake_energy_delta,
+    compute_dream_energy_delta,
+    dream_owner_key,
+    read_role_mood_valence,
+    sanitize_fragment_text,
+)
 from .scheduling import (
     next_bedtime,
     next_bedtime_occurrence,
@@ -409,7 +417,98 @@ class RoleLifeRuntime:
             target = self.app.journal_triggers.target(self.context, JournalKind.DREAM,
                 activity.updated_at.astimezone(ZoneInfo(zone)).date().isoformat(), zone)
             await self.derive(target, event)
+            push_items = self._record_post_wake_dream_feedback(activity, target)
+            await self._push_dream_fragments(push_items, local_date=target.key.local_date)
         return result
+
+    async def _push_dream_fragments(self, items, *, local_date: str):
+        """Push grounded post-wake dream derivative snippets to external memory (fail-open)."""
+        if not items:
+            return
+        port = getattr(self.app, "memory_push", None)
+        if port is None:
+            writer = getattr(self.app, "journal_writer", None)
+            port = getattr(writer, "memory_push", None) if writer is not None else None
+        if port is None:
+            return
+        from companion_v2.capabilities.memory_push import build_dream_fragment_push_record, push_memory
+        for item in items:
+            record = build_dream_fragment_push_record(
+                self.context,
+                fragment_id=item["fragment_id"],
+                text=item["text"],
+                local_date=local_date,
+                valence=item["valence"],
+                occurred_at=item["occurred_at"],
+            )
+            if record is not None:
+                await push_memory(port, record)
+
+    def _record_post_wake_dream_feedback(self, activity, target):
+        """Compute bounded post-wake energy_delta (-8..+8) without dream-feeds-dream echo."""
+        push_items = []
+        try:
+            pool = DreamFragmentPool(self.runtime)
+            owner = dream_owner_key(self.context)
+            now = self.app.now()
+            active = pool.list_active(owner, at=now, exclude_dream_echo=True)
+            if active:
+                avg_valence = sum(item.valence for item in active[:4]) / min(4, len(active))
+            else:
+                avg_valence = read_role_mood_valence(self.runtime, self.context)
+            receipt = getattr(activity, "sleep", None)
+            sleep_quality = (
+                (receipt.quality_min + receipt.quality_max) / 2.0
+                if receipt is not None else None
+            )
+            interruptions = receipt.interruptions if receipt is not None else 0
+            afterglow_mode = (self.settings or {}).get("dream_afterglow_mode", "auto")
+            recall_clarity = "partial"
+            try:
+                entry = self.app.role_journal.get(target.key)
+                if entry is not None and entry.draft.recall is not None:
+                    recall_clarity = entry.draft.recall.value
+                derivatives = self.app.role_journal.derivatives(target.key, _validated_entry=entry)
+                if derivatives is not None:
+                    for raw_frag in derivatives.material.dream_fragments:
+                        cleaned = sanitize_fragment_text(raw_frag, reject_cliche=True)
+                        if cleaned:
+                            push_items.append({
+                                "fragment_id": "df-" + digest([owner, target.key.local_date, cleaned.casefold()])[:24],
+                                "text": cleaned,
+                                "valence": round(max(-1.0, min(1.0, float(avg_valence))), 4),
+                                "occurred_at": now.isoformat(),
+                            })
+            except (NameError, UnboundLocalError):
+                raise
+            except Exception:
+                pass
+            effect = compute_dream_energy_delta(
+                sleep_quality=sleep_quality,
+                dream_valence=avg_valence,
+                recall_clarity=recall_clarity,
+                afterglow_mode=afterglow_mode,
+                interruptions=interruptions,
+                at=now,
+            )
+            pool.record_post_wake_effect(owner, effect)
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception:
+            pass
+        return tuple(push_items)
+
+    def post_wake_energy_effect(self):
+        """Read the latest bounded post-wake dream energy_delta (-8..+8) for this role."""
+        if self.context is None:
+            return None
+        return DreamFragmentPool(self.runtime).latest_post_wake_effect(dream_owner_key(self.context))
+
+    def apply_post_wake_energy(self, current_energy: int | None) -> int | None:
+        effect = self.post_wake_energy_effect()
+        if effect is None:
+            return current_energy
+        return apply_post_wake_energy_delta(current_energy, effect.energy_delta)
 
     def launch(self, key, factory, *, timeout_seconds=None):
         if self._closed or key in self._workers:

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 
 from astrbot.api.web import request
 
@@ -28,6 +29,7 @@ PREFIX = "/astrbot_plugin_private_companion/image-materials"
 MAX_BODY = 8192
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 MAX_UPLOAD_BODY = ((MAX_UPLOAD_BYTES + 2) // 3) * 4 + 16 * 1024
+logger = logging.getLogger(__name__)
 
 
 class ImageMaterialsWebAPI:
@@ -124,9 +126,14 @@ class ImageMaterialsWebAPI:
             async with controller._control_lock:
                 session, runtime, context, at = await asyncio.to_thread(self._snapshot)
 
+            resolved_ctx = context
+            resolved_at = at
+
             def execute():
+                nonlocal resolved_ctx, resolved_at
                 operator, ctx, observed_at, manager = self._authorize_material_access(
                     username, session, runtime, context, at)
+                resolved_ctx, resolved_at = ctx, observed_at
                 if action == "inventory":
                     return manager.inventory(operator, ctx, at=observed_at)
                 if action == "album":
@@ -183,6 +190,28 @@ class ImageMaterialsWebAPI:
                 prepared, value = value
                 if prepared is not None:
                     session.application.daily_outfit._launch(*prepared)
+            elif action == "select_daily_outfit" and isinstance(value, dict):
+                try:
+                    from .external_memory import push_daily_outfit_memory
+                    outfit_name = str(value.get("name") or value.get("description") or value.get("item_id") or "").strip()
+                    local_day = str(value.get("local_date") or resolved_at.date().isoformat())
+                    if outfit_name:
+                        await push_daily_outfit_memory(
+                            session.application,
+                            resolved_ctx,
+                            local_date=local_day,
+                            outfit_summary=outfit_name,
+                            image_id=str(value.get("asset_id") or value.get("item_id") or ""),
+                            occurred_at=resolved_at.isoformat(),
+                        )
+                except (NameError, UnboundLocalError):
+                    raise
+                except Exception as error:  # noqa: BLE001 - side-channel memory push never fails selection
+                    logger.warning(
+                        "[ImageMaterialAPI] 推送每日穿搭记忆失败 error_type=%s",
+                        type(error).__name__,
+                        exc_info=True,
+                    )
             return outcome_response(Outcome.success(value))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

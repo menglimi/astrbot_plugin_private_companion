@@ -344,6 +344,23 @@ class QzoneLifePublisher:
                 pass
             self._skipped_worthy_fingerprints.pop(owner, None)
         logger.info("[CompanionV2] 生活说说已发布 status=%s image_count=%s", result.get("status"), len(images))
+        try:
+            from .external_memory import push_qzone_life_post_memory
+            await push_qzone_life_post_memory(
+                application,
+                context,
+                operation_id=str(result.get("operation_id") or op_key),
+                text=publish_text,
+                image_count=len(images),
+                occurred_at=at.isoformat(),
+            )
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception as error:  # noqa: BLE001 - side-channel memory push never fails publish
+            logger.warning(
+                "[CompanionV2] 推送空间生活动态记忆失败 error_type=%s",
+                type(error).__name__,
+            )
         reply = {"reason": "published", "status": result.get("status"),
                  "operation_id": result.get("operation_id")}
         if images:

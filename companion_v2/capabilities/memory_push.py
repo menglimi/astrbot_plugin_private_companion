@@ -237,6 +237,205 @@ async def push_memory(port, record: MemoryPushRecord) -> str | None:
     return result if isinstance(result, str) and result else None
 
 
+def _context_push_identity(context):
+    scope = getattr(context, "scope", None)
+    role = getattr(getattr(context, "role_binding", None), "role", None)
+    platform = sanitize_memory_push_id(getattr(scope, "platform", None), limit=80)
+    owner_bot_id = sanitize_memory_push_id(getattr(scope, "account_id", None) or getattr(scope, "bot_id", None))
+    bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
+    role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
+    meta = []
+    if owner_bot_id:
+        meta.append(("owner_bot_id", owner_bot_id))
+    if bot_id:
+        meta.append(("bot_id", bot_id))
+    if role_id:
+        meta.append(("role_id", role_id))
+    ctx_or_none = context if isinstance(context, TaskContext) else None
+    identity_anchor = role_id or owner_bot_id or getattr(context, "key", "") or "default"
+    return platform, identity_anchor, meta, ctx_or_none
+
+
+def build_daily_outfit_push_record(
+    context,
+    *,
+    local_date: str,
+    outfit_summary: str,
+    image_id: str = "",
+    weather: str = "",
+    occurred_at: str = "",
+) -> MemoryPushRecord | None:
+    """Build an idempotent MemoryPushRecord for a confirmed daily outfit."""
+    summary = " ".join(str(outfit_summary or "").split()).strip()
+    day = str(local_date or "").strip()[:32]
+    if not summary or not day:
+        return None
+    platform, anchor, base_meta, ctx = _context_push_identity(context)
+    weather_note = " ".join(str(weather or "").split()).strip()[:120]
+    content = f"{day} 角色今日穿搭确认：{summary[:800]}"
+    if weather_note:
+        content += f"（天气参考：{weather_note}）"
+    metadata = [
+        *base_meta,
+        ("event_type", "daily_outfit"),
+        ("action_label", "今日穿搭"),
+        ("local_date", day),
+    ]
+    if image_id:
+        metadata.append(("image_id", str(image_id).strip()[:120]))
+    if weather_note:
+        metadata.append(("weather", weather_note))
+    return MemoryPushRecord(
+        memory_id=push_memory_id(PUSH_PERSONA_LIFE, "daily_outfit", anchor, day, str(image_id or "confirmed")),
+        content=content,
+        kind=PUSH_PERSONA_LIFE,
+        scope="unknown",
+        session_id="private_companion_v2:daily_outfit",
+        platform=platform,
+        occurred_at=str(occurred_at or ""),
+        tags=("daily_outfit", "persona_life"),
+        metadata=tuple(metadata),
+        confidence=0.88,
+        importance=0.48,
+        context=ctx,
+        visibility="bot_self",
+    )
+
+
+def build_generated_photo_push_record(
+    context,
+    *,
+    artifact_id: str,
+    caption: str,
+    prompt: str = "",
+    occurred_at: str = "",
+) -> MemoryPushRecord | None:
+    """Build an idempotent MemoryPushRecord for a delivered generated photo caption."""
+    clean_artifact = str(artifact_id or "").strip()[:120]
+    clean_caption = " ".join(str(caption or "").split()).strip()[:800]
+    clean_prompt = " ".join(str(prompt or "").split()).strip()[:400]
+    if not clean_artifact or not (clean_caption or clean_prompt):
+        return None
+    platform, anchor, base_meta, ctx = _context_push_identity(context)
+    scope = getattr(context, "scope", None)
+    is_private = getattr(scope, "kind", None) is ScopeKind.PRIVATE
+    kind = PUSH_SHARED_EXPERIENCE if is_private else PUSH_PERSONA_LIFE
+    visibility = "private_pair" if is_private else "bot_self"
+    content = f"分享了一张生成的照片：{clean_caption or clean_prompt}"
+    metadata = [
+        *base_meta,
+        ("event_type", "generated_photo"),
+        ("action_label", "发送照片"),
+        ("artifact_id", clean_artifact),
+    ]
+    if clean_prompt:
+        metadata.append(("prompt_excerpt", clean_prompt[:240]))
+    scope_anchor = getattr(context, "key", "") or anchor
+    return MemoryPushRecord(
+        memory_id=push_memory_id(kind, "generated_photo", scope_anchor, clean_artifact),
+        content=content,
+        kind=kind,
+        scope="private" if is_private else "unknown",
+        session_id="" if is_private else "private_companion_v2:generated_photo",
+        platform=platform,
+        occurred_at=str(occurred_at or ""),
+        tags=("generated_photo", "visual_memory"),
+        metadata=tuple(metadata),
+        confidence=0.84,
+        importance=0.45,
+        context=ctx,
+        visibility=visibility,
+    )
+
+
+def build_qzone_life_post_push_record(
+    context,
+    *,
+    operation_id: str,
+    text: str,
+    image_count: int = 0,
+    occurred_at: str = "",
+) -> MemoryPushRecord | None:
+    """Build an idempotent MemoryPushRecord for a published QZone life post."""
+    op_id = str(operation_id or "").strip()[:120]
+    clean_text = " ".join(str(text or "").split()).strip()[:1200]
+    count = max(0, int(image_count or 0))
+    if not op_id or (not clean_text and count <= 0):
+        return None
+    platform, anchor, base_meta, ctx = _context_push_identity(context)
+    if clean_text and count > 0:
+        content = f"发布了一条空间生活动态（附 {count} 张图）：{clean_text}"
+    elif clean_text:
+        content = f"发布了一条空间生活动态：{clean_text}"
+    else:
+        content = f"发布了一条纯图空间生活动态（附 {count} 张图）。"
+    metadata = [
+        *base_meta,
+        ("event_type", "qzone_life_post"),
+        ("action_label", "空间动态"),
+        ("operation_id", op_id),
+        ("image_count", count),
+    ]
+    return MemoryPushRecord(
+        memory_id=push_memory_id(PUSH_PERSONA_LIFE, "qzone_life_post", anchor, op_id),
+        content=content,
+        kind=PUSH_PERSONA_LIFE,
+        scope="unknown",
+        session_id="private_companion_v2:qzone_life_post",
+        platform=platform,
+        occurred_at=str(occurred_at or ""),
+        tags=("qzone", "life_post", "persona_life"),
+        metadata=tuple(metadata),
+        confidence=0.88,
+        importance=0.5,
+        context=ctx,
+        visibility="bot_self",
+    )
+
+
+def build_dream_fragment_push_record(
+    context,
+    *,
+    fragment_id: str,
+    text: str,
+    local_date: str = "",
+    valence: float = 0.0,
+    occurred_at: str = "",
+) -> MemoryPushRecord | None:
+    """Build an idempotent MemoryPushRecord for a grounded dream fragment."""
+    fid = str(fragment_id or "").strip()[:120]
+    clean_text = " ".join(str(text or "").split()).strip()[:400]
+    if not fid or not clean_text:
+        return None
+    platform, anchor, base_meta, ctx = _context_push_identity(context)
+    day = str(local_date or "").strip()[:32]
+    prefix = f"{day} 梦境碎片：" if day else "梦境碎片："
+    metadata = [
+        *base_meta,
+        ("event_type", "dream_fragment"),
+        ("action_label", "梦境碎片"),
+        ("fragment_id", fid),
+        ("valence", round(max(-1.0, min(1.0, float(valence))), 3)),
+    ]
+    if day:
+        metadata.append(("local_date", day))
+    return MemoryPushRecord(
+        memory_id=push_memory_id(PUSH_PERSONA_LIFE, "dream_fragment", anchor, fid),
+        content=prefix + clean_text,
+        kind=PUSH_PERSONA_LIFE,
+        scope="unknown",
+        session_id="private_companion_v2:dream_fragment",
+        platform=platform,
+        occurred_at=str(occurred_at or ""),
+        tags=("dream_fragment", "dream", "persona_life"),
+        metadata=tuple(metadata),
+        confidence=0.78,
+        importance=0.42,
+        context=ctx,
+        visibility="bot_self",
+    )
+
+
 __all__ = [
     "DEFAULT_MEMORY_PUSH",
     "MEMORY_ID_LIMIT",
@@ -248,6 +447,10 @@ __all__ = [
     "PUSH_PERSONA_LIFE",
     "PUSH_PROACTIVE_MESSAGE",
     "PUSH_SHARED_EXPERIENCE",
+    "build_daily_outfit_push_record",
+    "build_dream_fragment_push_record",
+    "build_generated_photo_push_record",
+    "build_qzone_life_post_push_record",
     "push_memory",
     "push_memory_id",
     "resolve_push_user_name",
