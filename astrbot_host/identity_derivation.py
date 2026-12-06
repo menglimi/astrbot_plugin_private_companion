@@ -26,6 +26,7 @@ one role, and the same persona under two accounts stays two roles.
 
 from __future__ import annotations
 
+import json
 import re
 
 from companion_v2.execution.models import digest
@@ -43,6 +44,7 @@ _ACCOUNT = re.compile(r"[^\s\x00-\x1f\x7f:]+")
 _ASCII_ACCOUNT = re.compile(r"[0-9A-Za-z._@-]+")
 _SAFE = re.compile(r"[^0-9a-z]+")
 _ROLE_CHANNEL_SUFFIX = re.compile(r"\s*[-_·－]\s*(?:私聊|群聊)\s*$")
+_PROFILE_ALIAS_SUFFIX = re.compile(r"\s*[（(][^（）()]{1,120}[）)]\s*$")
 
 
 def _account(value: object, field: str) -> str:
@@ -146,15 +148,91 @@ def persona_label(persona_id: str) -> str:
     return persona_id or "随会话当前人格"
 
 
-def role_display_name(role_id: object, persona_ids: object = ()) -> str:
+def short_profile_display_name(raw_name: object) -> str:
+    """Extract a concise display name from a stored ``role.profile.name``.
+
+    Profile names often include parenthetical readings or romanizations such as
+    ``青岚（Qinglan / Alias）``.  For compact chrome badges (cottage header,
+    floating PIP card, game modal), strip trailing parenthetical aliases while
+    preserving the primary name cleanly.
+    """
+    if not isinstance(raw_name, str):
+        return ""
+    text = " ".join(part for part in raw_name.replace("\r", " ").replace("\n", " ").split() if part).strip()
+    if not text:
+        return ""
+    stripped = _PROFILE_ALIAS_SUFFIX.sub("", text).strip()
+    candidate = stripped if stripped else text
+    candidate = _ROLE_CHANNEL_SUFFIX.sub("", candidate).strip()
+    return candidate[:48].strip()
+
+
+def resolve_role_profile_name(runtime: object, bot_id: object, role_id: object) -> str:
+    """Resolve a human-friendly display name from ``role.profile.name`` if configured."""
+    if runtime is None:
+        return ""
+    installation_id = str(getattr(runtime, "installation_id", "") or "").strip()
+    role_key = str(role_id or "").strip()
+    bot_key = str(bot_id or "").strip() or None
+    if not installation_id or not role_key:
+        return ""
+    store = getattr(runtime, "configuration_store", None) or runtime
+    read_one = getattr(store, "read_one", None)
+    if not callable(read_one):
+        return ""
+    try:
+        from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+        from companion_v2.foundation.refs import SubjectKind, SubjectRef
+    except Exception:
+        return ""
+    role_subject = SubjectRef(installation_id, SubjectKind.BOT, role_key)
+    candidates = [bot_key] if bot_key else [None]
+    if bot_key is not None:
+        candidates.append(None)
+    for candidate_bot in candidates:
+        try:
+            target = ConfigTarget(
+                installation_id,
+                ConfigLayer.ROLE,
+                role_subject,
+                bot_id=candidate_bot,
+            )
+            row = read_one(
+                """SELECT value_json FROM configuration_values
+                   WHERE target_key = ? AND field_id IN ('role.profile.name', 'role_profile.name', 'role_profile.display_name')
+                   ORDER BY CASE field_id
+                     WHEN 'role.profile.name' THEN 0
+                     WHEN 'role_profile.display_name' THEN 1
+                     ELSE 2
+                   END
+                   LIMIT 1""",
+                (target.key,),
+            )
+        except Exception:
+            continue
+        if not row:
+            continue
+        try:
+            raw_value = json.loads(row["value_json"])
+        except Exception:
+            continue
+        resolved = short_profile_display_name(raw_value)
+        if resolved:
+            return resolved
+    return ""
+
+
+def role_display_name(role_id: object, persona_ids: object = (), *, profile_name: object = "") -> str:
     """Return the human role name without exposing generated storage keys.
 
-    Older mappings often used persona names such as ``星缘-私聊`` and
-    ``星缘-群聊`` as the role key.  The role is the shared character, so those
-    transport suffixes must not leak into the cottage title.  Explicit human
-    role names still win; generated ``role-*`` keys fall back to the loaded
-    persona labels.
+    Explicit role profile display names take priority over internal persona IDs
+    (such as ASCII slugs like ``aurora``).  Older mappings often used persona
+    names such as ``星缘-私聊`` and ``星缘-群聊`` as the role key; transport
+    suffixes are stripped so they never leak into the cottage title.
     """
+    preferred = short_profile_display_name(profile_name)
+    if preferred:
+        return preferred
     role = str(role_id or "").strip()
     if role and not role.startswith(("role-", "staging-", "dashboard:", "onebot-user:")):
         role = _ROLE_CHANNEL_SUFFIX.sub("", role).strip()

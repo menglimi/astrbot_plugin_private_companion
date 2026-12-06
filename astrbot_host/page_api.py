@@ -31,7 +31,7 @@ from .browser_preferences import (
 )
 from .display_names import display_names
 from .group_remarks import GroupRemarks
-from .identity_derivation import role_display_name
+from .identity_derivation import resolve_role_profile_name, role_display_name
 from .search_catalog import build_search_catalog
 from .settings import HostControlError
 
@@ -693,8 +693,11 @@ class PageWebAPI:
                     ("target_id", "scope_kind", "platform_id", "account_id", "bot_id", "participant_id", "group_id",
                      "display_name", "group_name", "account_name")}
                     | {"roles": [{"role_id": role["role_id"],
-                                 "role_name": role.get("role_name") or role_display_name(
-                                     role["role_id"], role.get("persona_ids", [])),
+                                 "role_name": (
+                                     resolve_role_profile_name(runtime, target.get("bot_id"), role["role_id"])
+                                     or role.get("role_name")
+                                     or role_display_name(role["role_id"], role.get("persona_ids", []))
+                                 ),
                                  **({"group_memory_api": role["group_memory_api"]} if role.get("group_memory_api") else {}),
                                  **({"legacy_group_data_api": role["legacy_group_data_api"]}
                                     if role.get("legacy_group_data_api") else {}),

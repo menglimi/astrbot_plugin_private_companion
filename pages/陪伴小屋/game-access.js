@@ -27,19 +27,37 @@ window.CompanionGameAccess = (() => {
     if (!root?.isConnected) return;
     const target = product.target?.(), choices = privateChoices();
     const label = [product.scopeLabel?.(), target && targetLabel(target)].filter(Boolean).join(" · ");
-    root.innerHTML = `<section class="extension-live-panel" aria-label="当前私聊游戏权限">
-      <h3>当前私聊游戏权限</h3><p>${esc(label || "当前私聊窗口")}</p>
-      ${choices.length ? `<label>授权对象 <select data-game-access-target aria-label="选择游戏授权的私聊窗口" ${busy ? "disabled" : ""}>
+    const rows = status ? status.games.map(game => {
+      const title = labels[game.game_type] || esc(game.game_type);
+      const tone = game.invokable ? "is-ready" : game.consented ? "is-warn" : "is-idle";
+      const stateText = game.invokable ? "可调用" : game.consented ? "已允许 · 待就绪" : "未允许";
+      return `<div class="game-access-row">
+        <div class="game-access-row-main">
+          <strong>${title}</strong>
+          <span class="game-access-pill ${tone}">${stateText}</span>
+        </div>
+        ${status.can_manage ? `<button class="button small${game.consented ? "" : " primary"}" type="button" data-game-access="${esc(game.game_type)}"
+          ${busy ? "disabled" : ""}>${pending.has(`${scope}:${game.game_type}`) ? `核对${title}原请求` : `${game.consented ? "撤回" : "允许"}${title}`}</button>` : ""}
+      </div>`;
+    }).join("") : "";
+    root.innerHTML = `<section class="extension-live-panel game-access-card" aria-label="当前私聊游戏权限">
+      <header class="game-access-head">
+        <div>
+          <span class="game-access-kicker">私聊授权范围</span>
+          <h3>当前私聊游戏权限</h3>
+        </div>
+        <span class="game-access-scope">${esc(label || "当前私聊窗口")}</span>
+      </header>
+      ${choices.length ? `<label class="game-access-target"><span>授权对象</span><select data-game-access-target aria-label="选择游戏授权的私聊窗口" ${busy ? "disabled" : ""}>
         ${target?.scope_kind !== "private" ? '<option value="">请选择私聊窗口</option>' : ""}
         ${choices.map(item => `<option value="${esc(item.target_id)}" ${item.target_id === target?.target_id ? "selected" : ""}>${esc(targetLabel(item))}</option>`).join("")}
       </select></label>` : ""}
-      <p>允许后，角色可以创建真实棋局和房间，网页与聊天接续同一局。</p>
-      ${status ? status.games.map(game => `<div class="dialog-actions"><strong>${labels[game.game_type] || esc(game.game_type)}</strong>
-        <span>${game.invokable ? "可调用" : game.consented ? "已允许，功能未就绪" : "未允许"}</span>
-        ${status.can_manage ? `<button class="button small" type="button" data-game-access="${esc(game.game_type)}"
-          ${busy ? "disabled" : ""}>${pending.has(`${scope}:${game.game_type}`) ? `核对${labels[game.game_type] || esc(game.game_type)}原请求` : `${game.consented ? "撤回" : "允许"}${labels[game.game_type] || esc(game.game_type)}`}</button>` : ""}</div>`).join("") : ""}
-      <p role="status" aria-live="polite">${esc(notice || (busy ? "正在读取…" : ""))}</p>
-      <button class="button small" type="button" data-game-access="refresh" ${busy ? "disabled" : ""}>重新读取游戏权限</button>
+      <p class="game-access-desc">允许后，角色可以创建真实棋局和房间，网页与聊天接续同一局。</p>
+      ${rows ? `<div class="game-access-list">${rows}</div>` : ""}
+      <footer class="game-access-foot">
+        <p class="game-access-notice" role="status" aria-live="polite">${esc(notice || (busy ? "正在读取…" : ""))}</p>
+        <button class="button small" type="button" data-game-access="refresh" ${busy ? "disabled" : ""}>重新读取游戏权限</button>
+      </footer>
     </section>`;
   }
   async function load() {

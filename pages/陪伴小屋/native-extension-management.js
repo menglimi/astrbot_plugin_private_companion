@@ -430,24 +430,30 @@ window.CompanionNativeExtensionManagement = (() => {
       const tunnelInstallDisabled = tunnel.allow_download === false ? "data-native-disabled" : "";
       const tunnelStartDisabled = configuredBase || server.enabled === false || tunnel.running === true ? "data-native-disabled" : "";
       const tunnelStopDisabled = tunnel.running === true ? "" : "data-native-disabled";
+      const engineTone = engine.available ? "is-ready" : (engine.configured_missing || engine.error ? "is-warn" : "is-idle");
+      const tunnelTone = configuredBase || (tunnel.ready && tunnel.url) || tunnel.installed
+        ? "is-ready" : (tunnel.configured_missing || tunnel.error ? "is-warn" : "is-idle");
       const activeCount = (Array.isArray(data.native_games) ? data.native_games.length : 0)
         + (Array.isArray(data.rooms) ? data.rooms.length : 0);
-      return `<div class="native-management">
-        <details open data-native-game-xiangqi><summary>中国象棋引擎（Pikafish）<span>${escape(engineState)}</span></summary><div class="native-management-body">
-          <p class="native-management-muted">来源：${escape(engineSource)} · 路径：<code>${escape(enginePath)}</code>${engine.nnue_path ? " · 神经网络文件已就绪" : ""}</p>
+      return `<div class="native-management native-management-game">
+        <details open data-native-game-xiangqi><summary><span class="native-management-summary-title">中国象棋引擎（Pikafish）</span><span class="native-management-badge ${engineTone}">${escape(engineState)}</span></summary><div class="native-management-body">
+          <div class="native-management-meta"><span>来源：${escape(engineSource)}</span>${engine.nnue_path ? '<span class="native-management-meta-tag">神经网络文件已就绪</span>' : ""}</div>
+          <div class="native-management-path" title="${escape(enginePath)}"><span>路径</span><code>${escape(enginePath)}</code></div>
           ${engine.guidance ? `<p class="native-management-muted">${escape(engine.guidance)}</p>` : ""}
           ${engine.error ? `<p class="native-management-login-detail">${escape(engine.error)}</p>` : ""}
           <div class="native-management-actions">${this.button("xiangqi_install", engine.managed && engine.available ? "重新下载 Pikafish 引擎" : "下载 Pikafish 引擎", engineInstallDisabled)}${this.button("xiangqi_check")}</div>
         </div></details>
-        <details open data-native-game-tunnel><summary>网页房间与临时公网（cloudflared）<span>${escape(tunnelState)}</span></summary><div class="native-management-body">
-          <p class="native-management-muted">${escape(serverLine)}${externalLine ? ` · ${escape(externalLine)}` : ""}</p>
-          <p class="native-management-muted">cloudflared 来源：${escape(tunnelSource)} · 路径：<code>${escape(tunnelPath)}</code></p>
+        <details open data-native-game-tunnel><summary><span class="native-management-summary-title">网页房间与临时公网（cloudflared）</span><span class="native-management-badge ${tunnelTone}">${escape(tunnelState)}</span></summary><div class="native-management-body">
+          <div class="native-management-meta"><span>${escape(serverLine)}</span>${externalLine ? `<span>${escape(externalLine)}</span>` : ""}</div>
+          <div class="native-management-path" title="${escape(tunnelPath)}"><span>cloudflared · ${escape(tunnelSource)}</span><code>${escape(tunnelPath)}</code></div>
           ${tunnel.guidance ? `<p class="native-management-muted">${escape(tunnel.guidance)}</p>` : ""}
           ${tunnel.error ? `<p class="native-management-login-detail">${escape(tunnel.error)}</p>` : ""}
           <div class="native-management-actions">${this.button("cloudflared_install", tunnel.installed && tunnel.source === "managed" ? "重新下载 cloudflared" : "下载 cloudflared", tunnelInstallDisabled)}${this.button("cloudflared_check")}${this.button("tunnel_start", undefined, tunnelStartDisabled)}${this.button("tunnel_stop", undefined, tunnelStopDisabled)}</div>
         </div></details>
-        <p class="native-management-muted">当前活动对局：${activeCount} 局</p>
-        <div class="native-management-bottom"><button class="button small" type="button" data-native-management-refresh>刷新管理状态</button><p data-native-action-notice role="status" aria-live="polite"></p></div>
+        <div class="native-management-game-foot">
+          <span class="native-management-stat-pill">当前活动对局：<strong>${activeCount}</strong> 局</span>
+          <div class="native-management-bottom"><button class="button small" type="button" data-native-management-refresh>刷新管理状态</button><p data-native-action-notice role="status" aria-live="polite"></p></div>
+        </div>
       </div>`;
     }
     updateButtons() {
