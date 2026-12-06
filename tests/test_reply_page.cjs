@@ -72,6 +72,7 @@ const DEFAULTS = {
   style_prompt: '', prompt_style_mode: 'free', content_cleanup_enabled: true, content_cleanup_mode: 'words',
   content_cleanup_scope: 'trailing', content_cleanup_rule: '[\\n]', content_cleanup_words: '["\\n"]',
   content_replacement_enabled: false, content_replacements: '[]', framework_error_guard_enabled: true,
+  framework_guard_replacement: '', model_failure_notice: '',
   enable_forbidden_word_recall: false, recall_forbidden_words: '[]', recall_forbidden_scope: 'bot_and_group',
   recall_forbidden_word_case_sensitive: false, forward_message_adaptation_enabled: true,
   component_order: '[]', reply_quote_enabled: false,
@@ -1717,5 +1718,40 @@ test('multimodal_gate_engine exposes 3 choices in voice section, saves cleanly, 
   assert.equal(searchEntry.label, '语音/表情包/配图智能触发门控');
   assert.equal(searchEntry.section, 'voice');
   assert.ok(searchEntry.aliases.includes('多模态门控'));
+  h.page.unmount();
+});
+
+test('custom model_failure_notice and framework_guard_replacement render in checks, save cleanly, and are indexed', async () => {
+  const h = harness();
+  h.page.mount(h.root, {view: 'expression'});
+  await drains();
+  h.requests[0].resolve(status({
+    model_failure_notice: '',
+    framework_guard_replacement: '',
+  }));
+  await drains();
+  const fields = live(h).state.container.fields;
+  assert.equal(fields.model_failure_notice.label, '模型暂时失联兜底文案');
+  assert.equal(fields.framework_guard_replacement.label, '触发安全护栏过渡文案');
+  live(h).state.draft.model_failure_notice = '信号刚断了一下，等我两秒再回你呀。';
+  live(h).state.draft.framework_guard_replacement = '刚刚走神说岔了，我重新理理再说。';
+  const saving = live(h).save(false);
+  await drains();
+  assert.deepEqual(plain(h.requests[1].body.changes), {
+    model_failure_notice: '信号刚断了一下，等我两秒再回你呀。',
+    framework_guard_replacement: '刚刚走神说岔了，我重新理理再说。',
+  });
+  h.requests[1].resolve({
+    result: {operation_id: 'fallback-copy-save', replayed: false},
+    status: status({
+      model_failure_notice: '信号刚断了一下，等我两秒再回你呀。',
+      framework_guard_replacement: '刚刚走神说岔了，我重新理理再说。',
+    }, 'f'.repeat(64)),
+  });
+  await saving;
+  await drains();
+  const entries = h.page.searchEntries();
+  assert.ok(entries.some(item => item.field === 'model_failure_notice' && item.section === 'checks' && item.aliases.includes('防OOC')));
+  assert.ok(entries.some(item => item.field === 'framework_guard_replacement' && item.section === 'checks' && item.aliases.includes('安全护栏文案')));
   h.page.unmount();
 });

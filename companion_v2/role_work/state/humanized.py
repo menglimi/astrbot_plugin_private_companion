@@ -29,6 +29,11 @@ import json
 import zoneinfo
 
 from companion_v2.configuration.models import ConfigurationError
+from companion_v2.conversation.context_budgets import (
+    HARD_CAP_HUMANIZED_CHARS,
+    HARD_CAP_HUMANIZED_FACETS,
+    resolve_budget_value,
+)
 from companion_v2.execution.models import digest, encode, stamp
 from companion_v2.foundation.refs import normalize_utc
 from companion_v2.role_work.state.ownership import role_owner
@@ -36,14 +41,20 @@ from companion_v2.role_work.state.ownership import role_owner
 
 GROUP = "role.state"
 INTENSITY_FIELD = "humanized_state_intensity"
+MAX_HUMANIZED_FACETS = HARD_CAP_HUMANIZED_FACETS
+MAX_HUMANIZED_CHARS = HARD_CAP_HUMANIZED_CHARS
 DEFAULTS = {
     "humanized_state_intensity": 50,
+    "humanized_state_max_facets": 0,
+    "humanized_state_max_chars": 0,
     "daily_state_patrol_enabled": True,
     "daily_state_patrol_time": "04:00",
     "daily_state_patrol_retention_days": 30,
 }
 LIMITS = {
     "humanized_state_intensity": (0, 100),
+    "humanized_state_max_facets": (0, MAX_HUMANIZED_FACETS),
+    "humanized_state_max_chars": (0, MAX_HUMANIZED_CHARS),
     # V1's review-report slider ran from three days to 180.
     "daily_state_patrol_retention_days": (3, 180),
 }
@@ -74,11 +85,25 @@ def band_of(intensity):
     return "strong"
 
 
-def budget(band):
-    """``(facets, characters)`` for one band; the off band allows nothing."""
-    for name, _, facets, characters in BAND_BUDGETS:
+def budget(band, *, max_facets=0, max_chars=0):
+    """``(facets, characters)`` for one band; optional overrides stay bounded by hard caps."""
+    for name, _, default_facets, default_characters in BAND_BUDGETS:
         if name == band:
-            return facets, characters
+            resolved_facets = resolve_budget_value(
+                max_facets,
+                hard_cap=MAX_HUMANIZED_FACETS,
+                minimum=0,
+                default=0,
+                zero_means_auto_value=default_facets,
+            ).effective
+            resolved_chars = resolve_budget_value(
+                max_chars,
+                hard_cap=MAX_HUMANIZED_CHARS,
+                minimum=0,
+                default=0,
+                zero_means_auto_value=default_characters,
+            ).effective
+            return resolved_facets, resolved_chars
     return 0, 0
 
 
@@ -120,9 +145,9 @@ def _mood_text(value):
     return ""
 
 
-def facets(simulation, *, intensity):
+def facets(simulation, *, intensity, max_facets=0):
     """The state facets this band may express, most useful first."""
-    limit, _ = budget(band_of(intensity))
+    limit, _ = budget(band_of(intensity), max_facets=max_facets)
     if limit <= 0 or type(simulation) is not dict:
         return ()
     values = simulation.get("values") if isinstance(simulation.get("values"), dict) else {}
@@ -179,13 +204,13 @@ def is_sleepy(simulation):
     return False
 
 
-def instruction(simulation, *, intensity):
+def instruction(simulation, *, intensity, max_facets=0, max_chars=0):
     """The bounded prompt block; empty when the dial is off or nothing is known."""
     band = band_of(intensity)
-    _, characters = budget(band)
+    _, characters = budget(band, max_facets=max_facets, max_chars=max_chars)
     if characters <= 0:
         return ""
-    texts = facets(simulation, intensity=intensity)
+    texts = facets(simulation, intensity=intensity, max_facets=max_facets)
     if not texts:
         return ""
     line = "、".join(texts)
@@ -218,6 +243,11 @@ def validate_settings(values):
     low, high = LIMITS[INTENSITY_FIELD]
     if type(intensity) is not int or not low <= intensity <= high:
         raise ConfigurationError("role_state_humanized", f"{INTENSITY_FIELD} must be an integer from {low} to {high}")
+    for field_name in ("humanized_state_max_facets", "humanized_state_max_chars"):
+        val = values.get(field_name, DEFAULTS[field_name])
+        low, high = LIMITS[field_name]
+        if type(val) is not int or not low <= val <= high:
+            raise ConfigurationError("role_state_humanized", f"{field_name} must be an integer from {low} to {high}")
     retention = values.get("daily_state_patrol_retention_days", DEFAULTS["daily_state_patrol_retention_days"])
     low, high = LIMITS["daily_state_patrol_retention_days"]
     if type(retention) is not int or not low <= retention <= high:
