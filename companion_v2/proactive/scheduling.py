@@ -283,7 +283,7 @@ class ContactSchedule:
                       "reason_code": "never_evaluated", "purpose": None,
                       "observed_at": None, "next_at": None}
         latest = self.latest_conversation(context)
-        latest_ready = self._conversation_ready(latest)
+        latest_ready = self._conversation_ready(latest, at)
         if window is not None:
             evaluation = {"outcome": window["outcome"], "stage": window["stage"],
                           "reason_code": window["reason_code"],
@@ -305,18 +305,20 @@ class ContactSchedule:
                 "evaluation": evaluation}
 
     @staticmethod
-    def _conversation_ready(row):
-        """Return whether the selected conversation has finished generating.
+    def _conversation_ready(row, at=None):
+        """Return whether the selected input is free of foreground generation.
 
-        Native turns expose ``generation_state``; legacy batches expose
-        ``flow_state``/``state``. An unfinished latest conversation is a wait
-        condition, not a validation failure.
+        A failed native turn can still anchor contact to the authenticated
+        user input. It supplies no assistant reply or delivery evidence.
         """
         if row is None:
             return True
         keys = row.keys() if hasattr(row, "keys") else ()
         if "generation_state" in keys:
-            return row["generation_state"] == "completed"
+            from companion_v2.conversation.native_turns import OPEN_TURN_STATES, open_turn_cutoff
+            return (row["generation_state"] in ("completed", "failed")
+                    or (at is not None and row["generation_state"] in OPEN_TURN_STATES
+                        and row["phase_at"] <= open_turn_cutoff(at)))
         if "flow_state" in keys and "state" in keys:
             return row["flow_state"] == "complete" and row["state"] == "ready"
         if "state" in keys:
@@ -422,7 +424,7 @@ class ContactSchedule:
         """
         from companion_v2.conversation.native_turns import foreground_busy, input_event, latest_input, latest_scope
 
-        if check_foreground and foreground_busy(self.runtime, context):
+        if check_foreground and foreground_busy(self.runtime, context, at=at):
             raise TaskError("contact_conversation_changed", "a foreground reply is currently in flight")
         row = self.runtime.read_one("""SELECT f.state AS flow_state, b.* FROM conversation_flows f
             JOIN conversation_batches b ON b.batch_id = f.batch_id WHERE f.route_key = ?
@@ -430,9 +432,9 @@ class ContactSchedule:
         native = latest_scope(self.runtime, context.scope)
         fallback_input = False
         if native is not None and (row is None or native["observed_at"] >= row["created_at"]):
-            if (native["context_key"] != context.key or native["generation_state"] != "completed"
+            if (native["context_key"] != context.key or not self._conversation_ready(native, at)
                     or not native["role_instruction"].strip()):
-                raise TaskError("contact_conversation_changed", "automatic opportunity requires the latest completed native conversation")
+                raise TaskError("contact_conversation_changed", "automatic opportunity requires the latest settled native input")
             anchor_turn = native
             if not native["input_observation_id"]:
                 # A text-less message (image, sticker, video) admits a native
@@ -761,7 +763,7 @@ class ContactSchedule:
                               next_at=sleep.morning_opened_at)
             return None
         from companion_v2.conversation.native_turns import foreground_busy
-        if foreground_busy(self.runtime, context):
+        if foreground_busy(self.runtime, context, at=at):
             self._note_window(context, row, at, "conversation", "skipped", "foreground_reply_in_flight")
             return None
         origin, batch, event = self._origin(context, row["batch_id"], at, check_foreground=False)
@@ -1928,12 +1930,13 @@ class ContactSchedule:
             AND NOT EXISTS (SELECT 1 FROM conversation_flows newer WHERE newer.route_key = f.route_key AND newer.sequence > f.sequence)
             ORDER BY f.sequence LIMIT 16""", (cursor,))
 
-    def _native_rows(self, native_cursor):
-        """Fetch latest completed private native turns per context via covering index."""
-        from companion_v2.conversation.native_turns import turns_available
+    def _native_rows(self, native_cursor, *, cutoff=None):
+        """Fetch the latest private native inputs free of foreground generation."""
+        from companion_v2.conversation.native_turns import open_turn_cutoff, turns_available
 
         if not turns_available(self.runtime):
             return ()
+        cutoff = cutoff or open_turn_cutoff(self.tasks.now())
         return self.runtime.read_all("""WITH RECURSIVE distinct_ctx(context_key) AS (
                 SELECT MIN(context_key) FROM conversation_native_turns
                 UNION ALL
@@ -1958,19 +1961,19 @@ class ContactSchedule:
             FROM latest_ids l
             JOIN conversation_native_turns n ON n.rowid = l.latest_rowid
             WHERE n.rowid > ? AND n.scope_kind = 'private'
-              AND n.generation_state = 'completed'
+              AND (n.generation_state IN ('completed', 'failed') OR n.phase_at <= ?)
               AND NOT EXISTS (SELECT 1 FROM conversation_native_turns open_t
                   WHERE open_t.scope_kind = 'private' AND open_t.context_key = n.context_key
-                    AND open_t.generation_state IN ('prepared', 'running'))
-            ORDER BY n.rowid ASC LIMIT 16""", (native_cursor,))
+                    AND open_t.generation_state IN ('prepared', 'running') AND open_t.phase_at > ?)
+            ORDER BY n.rowid ASC LIMIT 16""", (native_cursor, cutoff, cutoff))
 
-    def _candidate_page(self, tables, cursor, read):
+    def _candidate_page(self, tables, cursor, read, *, cutoff=None):
         epochs = self.runtime.table_write_epoch_snapshot((tables,))
-        key = (epochs, cursor)
+        key = (epochs, cursor, cutoff)
         cached = self._candidate_pages.get(tables)
         if cached is not None and cached[0] == key:
             return cached[1]
-        page = read(cursor)
+        page = read(cursor, cutoff=cutoff) if cutoff is not None else read(cursor)
         if epochs == self.runtime.table_write_epoch_snapshot((tables,)):
             self._candidate_pages[tables] = (key, page)
         return page
@@ -2040,7 +2043,7 @@ class ContactSchedule:
             if active_count >= self.tasks.limits.retained_tasks:
                 self._note_coordinator(self.tasks.now(), "blocked", "task_storage_full")
                 return None
-        from companion_v2.conversation.native_turns import project
+        from companion_v2.conversation.native_turns import open_turn_cutoff, project
         reminder_rows = (
             tuple(
                 {
@@ -2053,7 +2056,8 @@ class ContactSchedule:
             if self.reminder_events is not None else ()
         )
         legacy_rows = self._candidate_page(LEGACY_CANDIDATE_TABLES, cursor, self._legacy_rows)
-        native_rows = self._candidate_page(NATIVE_CANDIDATE_TABLES, native_cursor, self._native_rows)
+        cutoff = open_turn_cutoff(now.replace(second=0, microsecond=0))
+        native_rows = self._candidate_page(NATIVE_CANDIDATE_TABLES, native_cursor, self._native_rows, cutoff=cutoff)
         bindings = tuple(binding[0] for binding in self.role_bindings().copy().values()
                          if binding[0].scope.kind is ScopeKind.PRIVATE)
         start = self._role_cursor % len(bindings) if bindings else 0

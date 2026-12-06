@@ -1134,7 +1134,7 @@ def _fallback_timeline_from_contacts(contacts, now):
 
 
 def _catchup_confirmed_contacts(application, turn_ctx, original, prepared, existing_contacts, perception_values, now):
-    """Capture confirmed proactive deliveries arriving during sub-second truncation or debounce."""
+    """Re-read receipts when preparation missed history or the input boundary moved."""
     owner = getattr(application, "background_history", None)
     if (owner is None or getattr(getattr(turn_ctx, "scope", None), "kind", None) is not ScopeKind.PRIVATE
             or int(perception_values.get("sent_history_round_limit", 8) or 0) <= 0):
@@ -1152,7 +1152,7 @@ def _catchup_confirmed_contacts(application, turn_ctx, original, prepared, exist
     effective_cutoff = min(latest_input, now)
     if latest_input.microsecond == 0 and effective_cutoff < now:
         effective_cutoff = min(latest_input + timedelta(microseconds=999999), now)
-    if effective_cutoff <= initial_cutoff:
+    if effective_cutoff <= initial_cutoff and prepared.get("native_contact_parts"):
         return existing_contacts, set(prepared.get("native_contact_parts", ()))
 
     from companion_v2.conversation.perception_settings import sent_history_options
@@ -1379,8 +1379,11 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 at=now, merged_inputs=prepared.get("debounced_inputs", ()),
                 confirmed_contacts=contacts, **reply_budget)
             if private_context is not None:
-                _sync_native_contact_history(request, prepared, private_context)
-                synced = True
+                # The prompt timeline can disable only its before-input half.
+                # Keep native history driven by the separate sent-history budget.
+                if reply_budget.get("before_turns") != 0 and reply_budget.get("before_chars") != 0:
+                    _sync_native_contact_history(request, prepared, private_context)
+                    synced = True
                 details["private_reply_context"] = _compact_private_reply_context(private_context, request)
         except Exception as error:
             # Optional chronological evidence must not block the ordinary reply.

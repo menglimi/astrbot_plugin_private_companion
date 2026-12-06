@@ -560,21 +560,33 @@ class AstrBotStagingSession:
         async with self._intake:
             return await self._receive(host_event)
 
+    async def _calendar_context(self, host_event):
+        self.application.require_running()
+        self.require_intake_authorization()
+        self._configuration()
+        captured = require(await self.bridge.capture(host_event))
+        target = self.profile.target
+        if (captured.principal != target.actor.principal or captured.route.scope != target.scope
+                or captured.recipients != target.audience or captured.role != target.role_binding.role):
+            raise TaskError("staging_target_mismatch", "event differs from the explicitly selected staging target")
+        return captured, target
+
     async def plan_calendar(self, host_event, *, mode, refresh=False):
         async with self._intake:
-            self.application.require_running()
-            self.require_intake_authorization()
-            self._configuration()
-            captured = require(await self.bridge.capture(host_event))
-            target = self.profile.target
-            if (captured.principal != target.actor.principal or captured.route.scope != target.scope
-                    or captured.recipients != target.audience or captured.role != target.role_binding.role):
-                raise TaskError("staging_target_mismatch", "event differs from the explicitly selected staging target")
+            captured, target = await self._calendar_context(host_event)
             binding = self.application.state_maintenance.bindings.get(target.key)
             if binding is None:
                 raise TaskError("planning_role_changed", "original role binding is unavailable")
             return await self.application.calendar_planning.run(target, binding[1], mode=mode,
                 slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh)
+
+    async def accept_calendar_commitment(self, host_event, *, identifier, expected_revision):
+        async with self._intake:
+            captured, target = await self._calendar_context(host_event)
+            result = await asyncio.to_thread(self.application.calendar.accept_private_commitment, target,
+                identifier=identifier, expected_revision=expected_revision, event_id=captured.event_id)
+            self.application.notify()
+            return result
 
     async def _receive(self, host_event):
         try:

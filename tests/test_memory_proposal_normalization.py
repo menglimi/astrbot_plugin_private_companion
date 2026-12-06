@@ -6,8 +6,9 @@ unknown / observed。``context_mode`` / ``polarity`` / ``retention`` 早就有�
 归一化，``attribution`` 是漏掉的那一个——于是整条提案被拒，事实一条都没写进去。
 """
 import unittest
+from zoneinfo import ZoneInfo
 
-from companion_v2.memory.reflection_output import normalize_proposal
+from companion_v2.memory.reflection_output import OutputProblem, normalize_proposal
 
 ALLOWED = {
     "attribution": {"user", "third_party", "bot", "unknown", "observed"},
@@ -62,6 +63,33 @@ class ProposalAttributionTests(unittest.TestCase):
     def test_numeric_stability_estimate_is_coerced_to_text(self):
         data = normalize_proposal(proposal(stability_estimate=0.8), {})
         self.assertEqual(data["stability_estimate"], "0.8")
+
+    def test_date_only_validity_uses_the_reflection_zone_and_includes_the_last_day(self):
+        data = normalize_proposal(proposal(valid_from="2026-12-06", valid_to="2026-12-06"), {},
+                                  zone=ZoneInfo("America/New_York"))
+        self.assertEqual(data["valid_from"], "2026-12-06T05:00:00.000000+00:00")
+        self.assertEqual(data["valid_to"], "2026-12-07T05:00:00.000000+00:00")
+
+    def test_naive_time_uses_the_zone_while_an_explicit_offset_is_preserved(self):
+        data = normalize_proposal(
+            proposal(valid_from="2026-12-06T12:00:00", valid_to="2026-12-06T12:00:00+02:00"),
+            {}, zone=ZoneInfo("Asia/Shanghai"))
+        self.assertEqual(data["valid_from"], "2026-12-06T04:00:00.000000+00:00")
+        self.assertEqual(data["valid_to"], "2026-12-06T10:00:00.000000+00:00")
+
+    def test_utc_designator_preserves_the_instant(self):
+        data = normalize_proposal(proposal(valid_to="2026-12-06T12:00:00Z"), {},
+                                  zone=ZoneInfo("Asia/Shanghai"))
+        self.assertEqual(data["valid_to"], "2026-12-06T12:00:00.000000+00:00")
+
+    def test_invalid_date_and_reversed_interval_name_the_field_to_repair(self):
+        for details in ({"valid_to": "2026-02-31"},
+                        {"valid_from": "2026-12-07", "valid_to": "2026-12-06"},
+                        {"valid_from": "2026-12-06T01:00:00+08:00", "valid_to": "2026-12-06T00:00:00+08:00"}):
+            with self.subTest(details=details), self.assertRaises(OutputProblem) as raised:
+                normalize_proposal(proposal(**details), {})
+            self.assertEqual(raised.exception.path, "details.valid_to")
+            self.assertTrue(raised.exception.detail)
 
     def test_no_op_target_is_ignored_instead_of_rejecting_the_batch(self):
         raw = {"operation": "no_op", "target": "f1", "predicate": "观影情况",

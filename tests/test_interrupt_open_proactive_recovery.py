@@ -2,8 +2,9 @@
 
 from datetime import timedelta
 import unittest
+from unittest.mock import patch
 
-from companion_v2.conversation.native_turns import NativeConversationTurns, latest
+from companion_v2.conversation.native_turns import NativeConversationTurns, foreground_busy, latest
 from companion_v2.conversation.reset import ConversationWindow, reset_window
 from companion_v2.execution.models import TaskError, stamp
 from companion_v2.identity_policy.models import AuthorizationTier
@@ -104,7 +105,25 @@ class InterruptOpenProactiveRecoveryTests(MultiFixture, unittest.IsolatedAsyncio
         self.assertEqual(after_none["phase_at"], stamp(interrupted_at))
         self.assertEqual(after_empty["generation_state"], "failed")
         self.assertEqual(after_empty["phase_at"], stamp(interrupted_at))
-        self.assertEqual(self.app.contact_schedule._native_rows(0), ())
+        self.assertEqual({row["turn_id"] for row in self.app.contact_schedule._native_rows(0)},
+                         {prepared_none["turn_id"], running_empty["turn_id"]})
+
+    async def test_incomplete_turn_only_blocks_contact_until_its_foreground_lease_expires(self):
+        prepared = await self.prepared(identifier="stale-runner")
+        context, turn_id = prepared["context"], prepared["turn_id"]
+        await self.observer.phase(prepared, "running")
+        schedule = self.app.contact_schedule
+        self.assertTrue(foreground_busy(self.app.runtime, context, at=self.clock.now()))
+        self.assertEqual(schedule._native_rows(0), ())
+        self.clock.advance(timedelta(minutes=11))
+        with patch("companion_v2.conversation.native_turns.time") as timer:
+            timer.monotonic.return_value = float("inf")
+            self.assertFalse(foreground_busy(self.app.runtime, context, at=self.clock.now()))
+            self.assertEqual([row["turn_id"] for row in schedule._native_rows(0)], [turn_id])
+            origin, row, event = schedule._origin(context, turn_id, self.clock.now())
+        self.assertEqual(origin["batch_id"], turn_id)
+        self.assertEqual(event.event_id, prepared["event_id"])
+        self.assertIsNone(row["last_sent_at"])
 
     async def test_mixed_batch_returns_total_closed_count(self):
         sent_turn = await self.prepared(target="first", identifier="mixed-sent", text="已发送的对话")

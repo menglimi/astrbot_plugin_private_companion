@@ -479,7 +479,6 @@ window.CompanionStateEditor = (() => {
       const showBody=configPanel===null||configPanel==="body";
       const showPresentation=configPanel===null||configPanel==="presentation";
       const showPlanning=configPanel===null||configPanel==="planning";
-      const items=status.calendar?.items||[],plans=items.map((item,index)=>({item,index})).filter(({item})=>item.kind==="role_plan");
       const pendingText=pending?.action==="contact.configure"?Object.entries(pending.changes).map(([key,value])=>contact.label(key,status.contact)+"："+(typeof value==="boolean"?(value?"开启":"关闭"):String(value).slice(0,100))).join("；")
         :["configure","configure_role"].includes(pending?.action)?Object.entries(pending.changes).map(([key,value])=>`${({typing_enabled:"输入提示",typing_refresh_seconds:"刷新秒数",presence_enabled:"自定义短状态",online_status_enabled:"在线状态",presence_priority:"展示优先策略"})[key]||maintenance?.label(key)}：${typeof value==="boolean"?(value?"开启":"关闭"):key==="presence_priority"?(value==="online_first"?"在线状态优先":"自定义短状态优先"):String(value).slice(0,100)}`).join("；")
         :pending?maintenance?.pendingText(pending)||`日程 ${pending.id} · 公开文案：${pending.data.presence||"留空"}`:"";
@@ -505,15 +504,16 @@ window.CompanionStateEditor = (() => {
         ${category==="presentation"?feedback:""}
         ${draft&&category==="presentation"?form():`<button type="button" class="memory-button" data-state-edit="settings" ${locked||typeof (windowSelected()?status.edit_token:status.role_edit_token)!=="string"?"disabled":""}>编辑展示设置</button>`}
         </section>`:"";
-      const calendarMarkup=showPlanning?calendarEditor?.markup({items:plans,locked,escape:e})||"":"";
+      const calendarMarkup=showPlanning?plansMarkup(locked):"";
       const planningMarkup=showPlanning&&maintenance?.planningSummary?`<section id="state-planning" class="panel state-edit-panel state-planning-panel">${maintenance.planningSummary(status,e)}${category==="planning"&&draft?.kind!=="wording"?feedback:""}
         ${draft&&category==="planning"&&draft.kind==="planning"?form():`<button type="button" class="memory-button" data-state-edit="planning" ${locked||typeof status.role_edit_token!=="string"||!maintenance.fields("planning").every(key=>maintenance.validField(key,key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings?.[key]))?"disabled":""}>编辑日程与规划设置</button>`}</section>`:"";
       const wordingMarkup=showPlanning&&draft?.kind==="wording"&&category==="planning"?`<section class="panel state-edit-panel state-wording-panel">${category==="planning"?feedback:""}${form()}</section>`:"";
       return body+presentationMarkup+planningMarkup+calendarMarkup+wordingMarkup+(pending&&category==="contact"?`<section class="panel state-edit-panel"><h3>联系安排请求待核对</h3>${feedback}</section>`:"");
     }
-    function plansMarkup() {
-      const items=status?.calendar?.items||[],plans=items.map((item,index)=>({item,index})).filter(({item})=>item.kind==="role_plan");
-      return calendarEditor?.markup({items:plans,locked:busy||loading||!!pending||draftDirty(),escape:e})||"";
+    function plansMarkup(locked=busy||loading||!!pending||draftDirty()) {
+      const items=(status?.calendar?.items||[]).map((item,index)=>({item,index}))
+        .filter(({item})=>["role_plan","commitment"].includes(item.kind));
+      return calendarEditor?.markup({items,locked,escape:e})||"";
     }
     return {setScope,setStatus,invalidate,open,markup,plansMarkup,click,input,submit,discardIfPristine,
       get requiredFeature(){

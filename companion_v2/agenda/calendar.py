@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 import json
 
 from companion_v2.execution.models import TaskError, digest, encode, require, stamp
-from companion_v2.foundation.refs import OperationRef, VersionRef
+from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.private_domain import source_ref
 from companion_v2.sources.dependencies import active_validation_batch, validation_batch
 from .calendar_access import CalendarAccess
@@ -59,11 +59,12 @@ class CalendarService:
         return record
 
     def command(self, context, *, identifier, action, expected_revision, operation_key,
-                data=None, sources=(), operator=None, planning=None):
+                data=None, sources=(), operator=None, planning=None, _participant_confirmation=False):
         with self.runtime.transaction():
             self.access.check(context, "calendar.write", operator=operator)
             self._evidence(context, sources)
-            actor = operator.subject if operator else context.role_binding.role
+            actor = (context.actor.subject if _participant_confirmation else
+                     operator.subject if operator else context.role_binding.role)
             current_record = self.records.get(context, identifier)
             write_kind = (event_data(data)["kind"] if action == "create" else
                           current_record["kind"] if current_record else "user_report")
@@ -110,9 +111,11 @@ class CalendarService:
                         raise TaskError("calendar_presence_invalid", "provide only the public wording")
                     result["presence"] = text(data["presence"], 8).strip()
                 elif action == "accept":
-                    if operator is None:
+                    if operator is None and not _participant_confirmation:
                         raise TaskError("calendar_confirmation_required", "acceptance needs an explicit authenticated human command")
-                    result.update(state="accepted", accepted_by=[json.loads(encode(operator.subject))])
+                    if _participant_confirmation and (current["kind"], current["state"]) != ("commitment", "proposed"):
+                        raise TaskError("calendar_confirmation_unavailable", "the commitment is no longer awaiting confirmation")
+                    result.update(state="accepted", accepted_by=[json.loads(encode(actor))])
                 elif action == "cancel":
                     result["state"] = "cancelled"
                 elif action == "exception":
@@ -140,6 +143,14 @@ class CalendarService:
             return self.records.change(context, identifier, operation_key=operation_key,
                 expected_revision=expected_revision, parameters=[action, data, sources, actor] + ([planning] if planning is not None else []),
                 transform=transform, at=self.tasks.now(), storage_key=storage_key)
+
+    def accept_private_commitment(self, context, *, identifier, expected_revision, event_id):
+        """Record an explicit confirmation from the authenticated private participant."""
+        if context.scope.kind is not ScopeKind.PRIVATE:
+            raise TaskError("calendar_confirmation_unavailable", "confirmation requires the original private conversation")
+        key = "chat-confirmation:" + digest([context.key, event_id])
+        return self.command(context, identifier=identifier, action="accept", expected_revision=expected_revision,
+                            operation_key=key, _participant_confirmation=True)
 
     def _check_read_cached(self, context, operator, batch):
         at = batch.at if batch is not None else self.tasks.now()

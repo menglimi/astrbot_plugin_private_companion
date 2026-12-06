@@ -3,6 +3,11 @@ window.CompanionCalendarEditor = (() => {
   const frequencies={once:"一次",daily:"每天",weekly:"每周",monthly:"每月",yearly:"每年"};
   const gaps={reject:"要求改选有效时间",shift_forward:"顺延至有效时间"};
   const modes={move:"改到新的时间",skip:"跳过这一次"};
+  const formLabels={
+    create:["创建角色计划","创建角色计划"],revise:["修改整个日程","保存整个日程"],
+    exception:["修改这一次发生","保存这次修改"],remind:["安排日程提醒","安排提醒"],
+    cancel:["取消整组日程","确认取消"],accept:["接受约定","确认接受"],
+  };
   const e=value=>String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const cache=new Map();
   const message={calendar_exists:"这个日程标识已经存在，请重新打开创建表单。",calendar_closed:"日程已取消或不存在。",
@@ -36,7 +41,7 @@ window.CompanionCalendarEditor = (() => {
       &&typeof command.view_token==="string"&&dataShape(command.data);
     if(command.action==="calendar.revise")return exact(command,[...common,"data","sources"])&&command.expected_revision>0&&typeof command.id==="string"
       &&typeof command.view_token==="string"&&Array.isArray(command.sources)&&command.sources.length<=8&&dataShape(command.data);
-    if(command.action==="calendar.cancel")return exact(command,common)&&command.expected_revision>0&&typeof command.id==="string"&&typeof command.view_token==="string";
+    if(["calendar.accept","calendar.cancel"].includes(command.action))return exact(command,common)&&command.expected_revision>0&&typeof command.view_token==="string";
     if(command.action==="calendar.remind")return exact(command,[...common,"sequence"])&&command.expected_revision>0&&typeof command.id==="string"
       &&typeof command.view_token==="string"&&Number.isInteger(command.sequence)&&command.sequence>=0;
     if(command.action==="calendar.exception")return exact(command,[...common,"data"])&&command.expected_revision>0&&typeof command.id==="string"
@@ -97,7 +102,12 @@ window.CompanionCalendarEditor = (() => {
     // A successful state read carries the core operator's view token. Automatic
     // role access is separate from the authenticated manager's calendar access.
     const canManage=()=>typeof status?.create_token==="string"&&!!status.create_token;
-    const usable=item=>item?.kind==="role_plan"&&item.state!=="cancelled"&&typeof item.view_token==="string";
+    function usable(item,action){
+      if(typeof item?.view_token!=="string"||item.state==="cancelled")return false;
+      if(action==="accept")return item.kind==="commitment"&&item.state==="proposed";
+      return item.kind==="role_plan"
+        || (action==="remind"&&item.kind==="commitment"&&item.state==="accepted");
+    }
     function setScope(value){const key=JSON.stringify([value.installation_id,value.operator_id,value.path]);if(scope?.key===key)return;scope={...value,key};status=draft=null;pending=stored(storage(scope));busy=false;messageText="";error=false;}
     function setStatus(value,isLoading=false){status=value;loading=isLoading;}
     function invalidate(){scope=status=draft=pending=null;busy=false;messageText="";error=false;}
@@ -106,11 +116,11 @@ window.CompanionCalendarEditor = (() => {
       if(kind==="create"){
         if(typeof status.create_token!=="string")return;const values=blankValues();draft={kind,base:null,token:status.create_token,values,initial:{...values},stale:false};
       }else{
-        const item=status.calendar?.items?.[index];if(!usable(item))return;const base=structuredClone(item);
+        const item=status.calendar?.items?.[index];if(!usable(item,kind))return;const base=structuredClone(item);
         if(kind==="revise"){const values=blankValues(base);draft={kind,base,values,initial:{...values},stale:false};}
         else if(kind==="exception"){
           if(base.schedule?.frequency==="once")return;const schedule=scheduleValues(base.schedule),values={sequence:1,mode:"move",start:schedule.start,timezone:schedule.timezone};draft={kind,base,values,initial:{...values},stale:false};
-        }else if(kind==="cancel")draft={kind,base,values:{},initial:{},stale:false};
+        }else if(kind==="cancel"||kind==="accept")draft={kind,base,values:{},initial:{},stale:false};
         else if(kind==="remind")draft={kind,base,values:{sequence:1},initial:{sequence:1},stale:false};
       }
       say("");emit();
@@ -149,7 +159,7 @@ window.CompanionCalendarEditor = (() => {
         const sequence=Number(draft.values.sequence)-1;if(!Number.isSafeInteger(sequence)||sequence<0)throw new Error("发生次数请从 1 开始填写。");
         return {action:"calendar.remind",id:draft.base.id,expected_revision:draft.base.revision,view_token:draft.base.view_token,sequence};
       }
-      return {action:"calendar.cancel",id:draft.base.id,expected_revision:draft.base.revision,view_token:draft.base.view_token};
+      return {action:"calendar."+draft.kind,id:draft.base.id,expected_revision:draft.base.revision,view_token:draft.base.view_token};
     }
     async function send(recover=false){
       if(busy||loading||!scope||!status||(!recover&&(!draft||draft.stale||pending)))return;let body;
@@ -158,14 +168,15 @@ window.CompanionCalendarEditor = (() => {
       const original={...scope},request=structuredClone(body);pending=request;remember(storage(original),request);busy=true;say("正在保存…");emit();
       try{const result=await api("POST",original.path+"/command",request);if(typeof result.operation_id!=="string")throw Object.assign(new Error("invalid_response"),{code:"invalid_response"});
         forget(storage(original),request.operation_key);if(!alive||scope?.key!==original.key||pending?.operation_key!==request.operation_key)return;
-        pending=draft=null;busy=false;say(result.replayed?"已核对原请求：日程保存成功。":"日程已保存，请查看最新安排。");emit();await refresh();
+        pending=draft=null;busy=false;say(request.action==="calendar.accept"?"已接受约定。"
+          :result.replayed?"已核对原请求：日程保存成功。":"日程已保存，请查看最新安排。");emit();await refresh();
       }catch(problem){if(problem.confirmed)forget(storage(original),request.operation_key);if(!alive||scope?.key!==original.key||pending?.operation_key!==request.operation_key)return;busy=false;
         if(problem.confirmed){pending=null;if(draft)draft.stale=staleCodes.has(problem.code);say(message[problem.code]||"日程保存未完成，请刷新核对。",true);if(deniedCodes.has(problem.code)){draft=null;failed(problem);return;}}
         else say("日程保存结果尚未确认。可刷新查看，或使用原请求核对确认。",true);emit();}
     }
     async function rebase(){if(!draft||busy||pending)return;const original=scope.key,previous=draft;busy=true;emit();const fresh=await refresh();if(!alive||scope?.key!==original)return;busy=false;
       if(!fresh){emit();return;}if(previous.kind==="create"){draft={...previous,token:fresh.create_token,stale:false};}
-      else{const current=fresh.calendar?.items?.find(item=>item.id===previous.base.id);if(!usable(current)){draft=previous;say("该日程已取消或不可读取，请关闭编辑并重新选择。",true);emit();return;}
+      else{const current=fresh.calendar?.items?.find(item=>item.id===previous.base.id);if(!usable(current,previous.kind)){draft=previous;say("该日程已更新，请关闭编辑并查看最新安排。",true);emit();return;}
         if(previous.kind==="revise"){
           const before=blankValues(previous.base),names=Object.keys(previous.values),touched=names.filter(key=>String(previous.values[key])!==String(before[key]));
           const base=structuredClone(current),freshValues=blankValues(base);draft={...previous,base,values:{...freshValues,...Object.fromEntries(touched.map(key=>[key,previous.values[key]]))},stale:false};
@@ -176,7 +187,7 @@ window.CompanionCalendarEditor = (() => {
       say("已读取当前日程并保留你的修改，请核对后保存。");emit();}
     function discardIfPristine(){if(busy||pending||draftDirty())return false;if(draft){draft=null;say("");emit();}return true;}
     function click(event){const button=event.target.closest("[data-calendar-edit]");if(!button)return false;const action=button.dataset.calendarEdit;
-      if(["create","revise","exception","cancel","remind"].includes(action))open(action,Number(button.dataset.index));
+      if(Object.hasOwn(formLabels,action))open(action,Number(button.dataset.index));
       if(action==="close"&&!busy){draft=null;say("");emit();}
       if(action==="recover")send(true);if(action==="rebase")rebase();
       if(action==="dismiss"&&!busy){forget(storage(scope),pending?.operation_key);pending=draft=null;say("已结束日程核对；已保存的日程不会撤销。");emit();refresh();}return true;}
@@ -200,6 +211,7 @@ window.CompanionCalendarEditor = (() => {
         <label for="calendar-exception-start">新时间（${e(v.timezone)}）<input id="calendar-exception-start" type="datetime-local" data-calendar-field="start" value="${e(v.start)}" ${v.mode==="skip"?"disabled":""}></label></div>`;
       if(draft.kind==="remind")return `<p class="state-edit-help">需提醒授权；再次安排会替换原提醒，改期或取消时会撤销提醒。</p>
         <label for="calendar-reminder-sequence">提醒第几次（从 1 开始）<input id="calendar-reminder-sequence" type="number" min="1" step="1" data-calendar-field="sequence" required value="${e(v.sequence)}"></label>`;
+      if(draft.kind==="accept")return `<p>接受「${e(draft.base.title)}」 · ${e(itemSummary(draft.base))}</p>`;
       return `<p class="state-edit-help">取消整组及全部未来发生、已有提醒。仅取消一次请选择“仅改这次”。</p>`;
     }
     function itemSummary(item){const s=item.schedule||{},unit={daily:"天",weekly:"周",monthly:"个月",yearly:"年"}[s.frequency],
@@ -207,12 +219,20 @@ window.CompanionCalendarEditor = (() => {
       const start=isoToWall(s.anchor,s.timezone_name),exceptions=Object.keys(item.exceptions||{}).length;
       return `${start?start.replace("T"," ")+" · "+s.timezone_name+" · ":""}${repeat}${exceptions?` · 已有 ${exceptions} 次例外`:""}${item.reminder_id?" · 已安排提醒":""}`;}
     function markup({items=[],locked=false,escape=e}={}){if(!status||!scope)return "";const can=canManage(),messageMarkup=messageText?`<p class="memory-notice ${error?"error":""}" role="status" aria-live="polite">${escape(messageText)}</p>`:"";
-      const pendingAction={"calendar.create":"创建计划","calendar.revise":"修改日程","calendar.cancel":"取消日程","calendar.remind":"安排提醒","calendar.exception":"调整本次安排"}[pending?.action]||"保存日程";
+      const pendingAction={"calendar.create":"创建计划","calendar.revise":"修改日程","calendar.cancel":"取消日程","calendar.remind":"安排提醒","calendar.exception":"调整本次安排","calendar.accept":"接受约定"}[pending?.action]||"保存日程";
       const pendingTitle=pending?.data?.title||status.calendar?.items?.find(item=>item.id===pending?.id)?.title||"当前日程";
       const pendingMarkup=pending?`<div class="state-pending" role="status"><strong>${busy?"请求处理中":"有一笔日程保存尚待核对"}</strong><p>待核对：${escape(pendingAction)} · ${escape(pendingTitle)}</p><div class="state-edit-actions"><button type="button" class="memory-button" data-calendar-edit="recover" ${busy||loading?"disabled":""}>用原请求核对</button><button type="button" class="memory-button" data-calendar-edit="dismiss" ${busy?"disabled":""}>结束核对</button></div></div>`:"";
-      const body=draft?`<form id="state-calendar-form"><fieldset ${busy||pending?"disabled":""}><legend>${draft.kind==="create"?"创建角色计划":draft.kind==="revise"?"修改整个日程":draft.kind==="exception"?"修改这一次发生":draft.kind==="remind"?"安排日程提醒":"取消整组日程"}</legend>${form()}</fieldset><div class="state-edit-actions"><button type="submit" class="memory-button" ${busy||pending||draft.stale?"disabled":""}>${busy?"正在保存…":draft.kind==="create"?"创建角色计划":draft.kind==="revise"?"保存整个日程":draft.kind==="exception"?"保存这次修改":draft.kind==="remind"?"安排提醒":"确认取消"}</button>${draft.stale?`<button type="button" class="memory-button" data-calendar-edit="rebase" ${busy||pending?"disabled":""}>读取当前版本继续编辑</button>`:""}<button type="button" class="memory-button" data-calendar-edit="close" ${busy?"disabled":""}>取消编辑</button></div></form>`:
+      const body=draft?`<form id="state-calendar-form"><fieldset ${busy||pending?"disabled":""}><legend>${formLabels[draft.kind][0]}</legend>${form()}</fieldset><div class="state-edit-actions"><button type="submit" class="memory-button" ${busy||pending||draft.stale?"disabled":""}>${busy?"正在保存…":formLabels[draft.kind][1]}</button>${draft.stale?`<button type="button" class="memory-button" data-calendar-edit="rebase" ${busy||pending?"disabled":""}>读取当前版本继续编辑</button>`:""}<button type="button" class="memory-button" data-calendar-edit="close" ${busy?"disabled":""}>取消编辑</button></div></form>`:
         `<div class="state-edit-actions"><button type="button" class="memory-button" data-calendar-edit="create" ${locked||!can?"disabled":""}>创建角色计划</button>${!can?"<span class=\"state-edit-help\">当前日程管理权限尚未确认，请刷新核对。</span>":""}</div>`;
       const itemMarkup=({item,index})=>{
+        if(item.kind==="commitment"){
+          const action=item.state==="proposed"?"accept":"remind";
+          const label=({proposed:"待接受的约定",accepted:"已接受的约定",cancelled:"已取消的约定"})[item.state];
+          const button=item.state==="cancelled"?"":`<button type="button" class="memory-button" data-calendar-edit="${action}" data-index="${index}" ${locked||!can||!usable(item,action)?"disabled":""}>${action==="accept"?"接受约定":"安排提醒"}</button>`;
+          const chat=usable(item,"accept")&&typeof item.id==="string"&&/^\S+$/.test(item.id)&&Number.isSafeInteger(item.revision)
+            ?`<small class="state-calendar-meta">也可在私聊发送 <code>${escape("陪伴 接受约定 "+item.id+" "+item.revision)}</code></small>`:"";
+          return `<li><div><strong>${escape(item.title)}</strong><p>${label||"约定"}</p><small class="state-calendar-meta">${escape(itemSummary(item))}</small>${chat}</div><div class="state-calendar-actions">${button}</div></li>`;
+        }
         const wording=item.state==="cancelled"?"已取消":"公开文案："+escape(item.presence||"留空"),
           recurring=item.schedule?.frequency!=="once",disabled=locked||!can||!usable(item),wordingDisabled=locked||!usable(item);
         return `<li><div><strong>${escape(item.title)}</strong><p>${wording}</p><small class="state-calendar-meta">${escape(itemSummary(item))}</small></div><div class="state-calendar-actions"><button type="button" class="memory-button" data-state-edit="wording" data-index="${index}" ${wordingDisabled?"disabled":""}>编辑文案</button><button type="button" class="memory-button" data-calendar-edit="revise" data-index="${index}" ${disabled?"disabled":""}>修改整个日程</button>${recurring?`<button type="button" class="memory-button" data-calendar-edit="exception" data-index="${index}" ${disabled?"disabled":""}>仅改这次</button>`:""}<button type="button" class="memory-button" data-calendar-edit="remind" data-index="${index}" ${disabled?"disabled":""}>安排提醒</button><button type="button" class="memory-button" data-calendar-edit="cancel" data-index="${index}" ${disabled?"disabled":""}>取消整组</button></div></li>`;

@@ -2046,23 +2046,33 @@ class MultiHostSession:
                              target.target_id, type(error).__name__)
                 return Outcome.failed("host_core_reply_authorize_failed", "core reply authorization failed")
 
-    async def plan_calendar(self, event, target, *, mode, refresh=False):
-        from companion_v2.foundation.refs import ScopeKind
+    async def _calendar_context(self, event, target):
+        self.application.require_running()
+        captured = require(await self.bridge.capture(event))
+        if (captured.route.scope.kind is not ScopeKind.PRIVATE
+                or self.bridge.target_for_scope(captured.route.scope) != target):
+            raise TaskError("host_target_mismatch", "calendar commands require their configured private target")
+        context = self.authority.select(target, captured.route.scope, captured.role)
+        if self.application.private_access_gate.denied(context, at=self.now()):
+            raise TaskError("private_access_dialogue_denied", "this private user has no dialogue permission")
+        return captured, context
 
+    async def plan_calendar(self, event, target, *, mode, refresh=False):
         async with self._intake[target.target_id]:
-            self.application.require_running()
-            captured = require(await self.bridge.capture(event))
-            if (captured.route.scope.kind is not ScopeKind.PRIVATE
-                    or self.bridge.target_for_scope(captured.route.scope) != target):
-                raise TaskError("host_target_mismatch", "calendar generation requires its configured private target")
-            context = self.authority.select(target, captured.route.scope, captured.role)
-            if self.application.private_access_gate.denied(context, at=self.now()):
-                raise TaskError("private_access_dialogue_denied", "this private user has no dialogue permission")
+            captured, context = await self._calendar_context(event, target)
             binding = self.application.state_maintenance.bindings.get(context.key)
             if binding is None:
                 raise TaskError("planning_role_changed", "original role binding is unavailable")
             return await self.application.calendar_planning.run(context, binding[1], mode=mode,
                 slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh)
+
+    async def accept_calendar_commitment(self, event, target, *, identifier, expected_revision):
+        async with self._intake[target.target_id]:
+            captured, context = await self._calendar_context(event, target)
+            result = await asyncio.to_thread(self.application.calendar.accept_private_commitment, context,
+                identifier=identifier, expected_revision=expected_revision, event_id=captured.event_id)
+            self.application.notify()
+            return result
 
     def _record_platform_names(self, event, context):
         """Record platform display names from the already authenticated native
