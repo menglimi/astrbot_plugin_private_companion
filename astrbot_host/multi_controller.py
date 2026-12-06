@@ -1123,7 +1123,7 @@ class AstrBotMultiController:
             if self.runtime is None:
                 self.runtime, self.authority, self.last_restore = opened
             else:
-                opened[0].close()
+                await asyncio.to_thread(opened[0].close)
 
     async def _assemble(self, manifest):
         personas = tuple(HostPersona(item["bot_id"], item["persona_id"],
@@ -1325,7 +1325,7 @@ class AstrBotMultiController:
             path = str(getattr(old_runtime, "database_path", "") or "")
             logger.warning("[CompanionV2] 运行库无法写入，重新打开存储后重试初始化 path=%s", path)
             if old_runtime is not None:
-                old_runtime.close()
+                await asyncio.to_thread(old_runtime.close)
             self.runtime = self.authority = None
             await self._open_async()
             receipt = await asyncio.to_thread(self._initialize_manifest_storage, manifest, conversations)
@@ -1450,23 +1450,31 @@ class AstrBotMultiController:
                         StorageRuntime.open, data_root=root, installation_id=settings.installation_id)
                     self.runtime.backup_directory = backup_directory
                 try:
-                    if self.runtime is not None:
-                        authority = MultiAuthority(self.runtime, settings, now=self.now,
-                            platform_name=self._configured_platform_name,
-                            private_session_lookup=self._configured_private_session)
-                        with self.runtime.transaction():
-                            authority.initialize(manifest, reviewed=True,
-                                                 allow_legacy_staging=adopting_legacy_profile)
-                            self._migrate_role_configuration_layers(
-                                self.runtime, settings, previous_settings=previous_settings)
-                            save(candidate)
-                        self.runtime.close()
+                    runtime = self.runtime
+                    if runtime is not None:
+                        def initialize_reviewed():
+                            # The reviewed mapping commit and its migrations run
+                            # on a worker thread: a busy writer lock must never
+                            # freeze the event loop driving every plugin route.
+                            authority = MultiAuthority(runtime, settings, now=self.now,
+                                platform_name=self._configured_platform_name,
+                                private_session_lookup=self._configured_private_session)
+                            with runtime.transaction():
+                                authority.initialize(manifest, reviewed=True,
+                                                     allow_legacy_staging=adopting_legacy_profile)
+                                self._migrate_role_configuration_layers(
+                                    runtime, settings, previous_settings=previous_settings)
+                                save(candidate)
+                            return authority
+
+                        await asyncio.to_thread(initialize_reviewed)
+                        await asyncio.to_thread(runtime.close)
                         self.runtime = self.authority = None
                     else:
                         save(candidate)
                 except Exception:
                     if opened_here and self.runtime is not None:
-                        self.runtime.close()
+                        await asyncio.to_thread(self.runtime.close)
                         self.runtime = self.authority = None
                     raise
                 if self.native_extensions is not None:
@@ -2263,7 +2271,7 @@ class AstrBotMultiController:
             self.native_extensions = None
         try:
             if runtime is not None:
-                runtime.close()
+                await asyncio.to_thread(runtime.close)
         finally:
             if extensions is not None:
                 await extensions.aclose()

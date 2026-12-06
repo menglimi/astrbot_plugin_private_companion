@@ -1,5 +1,6 @@
 """Review the existing installation before asking an upgrading user to bind again."""
 
+import asyncio
 from collections import Counter
 from copy import deepcopy
 
@@ -16,7 +17,8 @@ class UpgradeSetup:
     def __init__(self, controller):
         self.controller = controller
 
-    async def plan(self):
+    def _read_source(self):
+        """Directory/file probing for the legacy source; called on a worker thread."""
         controller = self.controller
         root = getattr(controller, "default_data_root", None) or controller.data_root
         legacy_root, _ = find_v1_data_root(root)
@@ -25,11 +27,25 @@ class UpgradeSetup:
         present = legacy_root.is_dir() and is_legacy_configuration(source)
         current = controller.config.get("multi_host", {})
         configured = bool(current.get("accounts") or current.get("personas") or current.get("targets"))
+        return legacy_root, source, path, fingerprint, present, configured
+
+    async def plan(self):
+        controller = self.controller
+        # Walking the AstrBot data tree and reading the legacy configuration is
+        # synchronous filesystem IO. Keep it off the event loop so the host page
+        # stays responsive on installations with many data directories.
+        legacy_root, source, path, fingerprint, present, configured = await asyncio.to_thread(
+            self._read_source)
         if not present or configured:
             return {"present": present, "configured": configured, "can_prepare": False}, None
         names = await available_personas(controller.context)
         accounts = await legacy_account_inventory(
             controller, source, controller.session_topology.accounts(), names)
+        return await asyncio.to_thread(
+            self._build_plan, source, accounts, legacy_root, path, fingerprint)
+
+    def _build_plan(self, source, accounts, legacy_root, path, fingerprint):
+        controller = self.controller
         mapping = convert_account_configuration(source, accounts=accounts)
         plugin = convert_plugin_configuration(source)
         candidate = deepcopy(dict(controller.config))

@@ -57,6 +57,7 @@ from .display_names import event_person_names
 from .group_standing import group_sender_standing
 from .huawei_health.service import get_huawei_health_service_for_root
 from companion_v2.conversation.voice_reply import VoiceReplyDelivery
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.execution.models import Lane, ProviderBinding, TaskContext, TaskError, digest, require, stamp
 from companion_v2.foundation.outcome import Failure, Outcome
 from companion_v2.foundation.refs import AudienceRef, ScopeKind, ScopeRef
@@ -93,6 +94,7 @@ from .voice import NativeVoiceReply, singsing_config_origin, singsing_route_avai
 from .relay_tools import RelayToolPort
 
 
+_WILDCARD_TARGET_TABLES = frozenset({"runtime_metadata", "conversation_routes", "persona_binding_events"})
 logger = logging.getLogger(__name__)
 
 
@@ -863,33 +865,42 @@ class MultiHostSession:
         }
         if not wildcard_accounts or self.runtime is None:
             return ()
-        found = {}
-        for row in self.runtime.read_all(
-                "SELECT key, value FROM runtime_metadata WHERE substr(key, 1, ?) = ?",
-                (len(prefix), prefix)):
-            try:
-                scope = ScopeRef.restore(json.loads(row["value"]))
-            except (TypeError, ValueError, KeyError):
-                continue
-            account = (scope.platform, scope.account_id, scope.bot_id)
-            if (scope.kind is not ScopeKind.PRIVATE or scope.native_scope_id == "*"
-                    or account not in wildcard_accounts):
-                continue
-            target = self.settings.private_target(scope.platform, scope.account_id, scope.native_scope_id)
-            if target is None or target.participant_id == "*":
-                continue
-            template = self.settings.template_for(target)
-            if template is None or template.participant_id != "*":
-                continue
-            resolution = self.authority.personas.resolve(scope, observed_at=self.now())
-            if resolution.failure is not None:
-                continue
-            role_id = resolution.unwrap().binding.role.subject_id
-            if not any(persona.bot_id == target.bot_id and persona.role_id == role_id
-                       for persona in self.settings.personas):
-                continue
-            found[target.target_id] = target
-        return tuple(found.values())
+
+        def load():
+            found = {}
+            for row in self.runtime.read_all(
+                    "SELECT key, value FROM runtime_metadata WHERE substr(key, 1, ?) = ?",
+                    (len(prefix), prefix)):
+                try:
+                    scope = ScopeRef.restore(json.loads(row["value"]))
+                except (TypeError, ValueError, KeyError):
+                    continue
+                account = (scope.platform, scope.account_id, scope.bot_id)
+                if (scope.kind is not ScopeKind.PRIVATE or scope.native_scope_id == "*"
+                        or account not in wildcard_accounts):
+                    continue
+                target = self.settings.private_target(scope.platform, scope.account_id, scope.native_scope_id)
+                if target is None or target.participant_id == "*":
+                    continue
+                template = self.settings.template_for(target)
+                if template is None or template.participant_id != "*":
+                    continue
+                resolution = self.authority.personas.resolve(scope, observed_at=self.now())
+                if resolution.failure is not None:
+                    continue
+                role_id = resolution.unwrap().binding.role.subject_id
+                if not any(persona.bot_id == target.bot_id and persona.role_id == role_id
+                           for persona in self.settings.personas):
+                    continue
+                found[target.target_id] = target
+            return tuple(found.values())
+
+        # Wildcard windows are re-read by every background tick and by page
+        # status calls. Keying the projection on the metadata/route/binding
+        # table epochs keeps it correct after any materialization or persona
+        # change while removing the per-tick full-table scan.
+        return cached_read(self.runtime, ("multi_session.wildcard_private_targets",),
+                           _WILDCARD_TARGET_TABLES, load)
 
     async def start(self, *, expected_task_generation, expected_model_generation):
         if self.core_reply_observations is not None and not self._native_turns_recovered:
@@ -923,34 +934,42 @@ class MultiHostSession:
                     raise TaskError("host_target_mismatch", "input changed its configured native route")
                 self.application.require_running()
                 # Admission, active-role fencing and input publication are one
-                # transaction. Rejected inputs cannot change another task's role.
-                with self.runtime.transaction() as connection:
-                    context = (self.authority.groups.select(target, captured) if captured.route.scope.kind is ScopeKind.GROUP
-                               else self.authority.select(target, captured.route.scope, captured.role))
-                    if context.scope.kind is ScopeKind.PRIVATE:
-                        # 私聊：对话权限按人判定。没有权限时不进对话；回话由控制器
-                        # 在事务之外发（那里才有平台客户端），这里把对象随本次失败带出。
-                        if self.application.private_access_gate.denied(context, at=self.now()):
-                            raise PrivateDialogueDenied(context)
-                    else:
-                        require(self.application.tasks.check_context_access(context, action="conversation.reply", observed_at=self.now()))
-                        # Standing must be on record before this turn's prompt is
-                        # composed, otherwise the very message that says "群主"
-                        # is answered with the role still unknown.
-                        self._record_group_standing(event, context, connection=connection)
-                    def admitted(original, batch_id, *, replayed):
-                        if original.scope.kind is ScopeKind.GROUP:
-                            self.authority.group_delivery.admit(target, original, batch_id,
-                                self.sender_binding, replayed=replayed)
-                            if group_admission is not None:
-                                if (group_admission["context_key"] != original.key
-                                        or group_admission["event_id"] != captured.event_id):
-                                    raise TaskError("group_admission_changed", "group reply candidate changed during capture")
-                                self.application.tools.group_participation.admission.record(
-                                    original, batch_id, reason=group_admission["reason"],
-                                    mentioned=group_admission["mentioned"])
-                    result = require(self.host.receive(captured, on_admitted=admitted))
-                self._record_platform_names(event, context)
+                # transaction. It is entirely synchronous, so run it on a worker
+                # thread: a busy writer lock must never freeze the event loop
+                # that is receiving every other chat message.
+                def admit():
+                    with self.runtime.transaction() as connection:
+                        current = (self.authority.groups.select(target, captured)
+                                   if captured.route.scope.kind is ScopeKind.GROUP
+                                   else self.authority.select(target, captured.route.scope, captured.role))
+                        if current.scope.kind is ScopeKind.PRIVATE:
+                            # 私聊：对话权限按人判定。没有权限时不进对话；回话由控制器
+                            # 在事务之外发（那里才有平台客户端），这里把对象随本次失败带出。
+                            if self.application.private_access_gate.denied(current, at=self.now()):
+                                raise PrivateDialogueDenied(current)
+                        else:
+                            require(self.application.tasks.check_context_access(
+                                current, action="conversation.reply", observed_at=self.now()))
+                            # Standing must be on record before this turn's prompt is
+                            # composed, otherwise the very message that says "群主"
+                            # is answered with the role still unknown.
+                            self._record_group_standing(event, current, connection=connection)
+
+                        def admitted(original, batch_id, *, replayed):
+                            if original.scope.kind is ScopeKind.GROUP:
+                                self.authority.group_delivery.admit(target, original, batch_id,
+                                    self.sender_binding, replayed=replayed)
+                                if group_admission is not None:
+                                    if (group_admission["context_key"] != original.key
+                                            or group_admission["event_id"] != captured.event_id):
+                                        raise TaskError("group_admission_changed", "group reply candidate changed during capture")
+                                    self.application.tools.group_participation.admission.record(
+                                        original, batch_id, reason=group_admission["reason"],
+                                        mentioned=group_admission["mentioned"])
+                        return require(self.host.receive(captured, on_admitted=admitted)), current
+
+                result, context = await asyncio.to_thread(admit)
+                await asyncio.to_thread(self._record_platform_names, event, context)
                 if context.scope.kind is ScopeKind.PRIVATE:
                     self.application.life_runtime.bind(context, captured.instruction, guard=self.bridge.verify_role)
                     self.application.state_maintenance.bind(context, captured.instruction, guard=self.bridge.verify_role)
@@ -1168,8 +1187,11 @@ class MultiHostSession:
                                                 else captured.text),
                                   speaker_id=captured.principal.native_account_id,
                                   received_at=captured.at, event_id=captured.event_id)
-                self._record_platform_names(event, context)
-                self._record_group_standing(event, context)
+                def record_group_observation():
+                    self._record_platform_names(event, context)
+                    self._record_group_standing(event, context)
+
+                await asyncio.to_thread(record_group_observation)
                 if reply_candidate:
                     from companion_v2.conversation.reply_settings import GROUP
                     snapshot = (reply_snapshot if reply_snapshot is not None

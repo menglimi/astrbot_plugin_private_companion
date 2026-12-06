@@ -50,7 +50,7 @@ class SqliteTuningProfile:
 
 _LOW_MEMORY_PROFILE = SqliteTuningProfile(
     tier="low",
-    reader_pool_size=2,
+    reader_pool_size=4,
     cache_size_kib=8192,
     reader_cache_size_kib=8192,
     mmap_size=0,
@@ -60,7 +60,7 @@ _LOW_MEMORY_PROFILE = SqliteTuningProfile(
 )
 _MEDIUM_MEMORY_PROFILE = SqliteTuningProfile(
     tier="medium",
-    reader_pool_size=3,
+    reader_pool_size=6,
     cache_size_kib=32768,
     reader_cache_size_kib=16384,
     mmap_size=128 * _MIB,
@@ -70,7 +70,7 @@ _MEDIUM_MEMORY_PROFILE = SqliteTuningProfile(
 )
 _HIGH_MEMORY_PROFILE = SqliteTuningProfile(
     tier="high",
-    reader_pool_size=4,
+    reader_pool_size=8,
     cache_size_kib=65536,
     reader_cache_size_kib=65536,
     mmap_size=256 * _MIB,
@@ -80,7 +80,7 @@ _HIGH_MEMORY_PROFILE = SqliteTuningProfile(
 )
 _ULTRA_MEMORY_PROFILE = SqliteTuningProfile(
     tier="ultra",
-    reader_pool_size=6,
+    reader_pool_size=12,
     cache_size_kib=131072,
     reader_cache_size_kib=65536,
     mmap_size=1024 * _MIB,
@@ -231,7 +231,7 @@ def tuning_profile(
         return _LOW_MEMORY_PROFILE
     cpus = detect_cpu_count() if cpu_count is None else max(1, int(cpu_count))
     if total_memory_bytes < HIGH_MEMORY_THRESHOLD_BYTES:
-        pool_size = 4 if cpus >= 4 else _MEDIUM_MEMORY_PROFILE.reader_pool_size
+        pool_size = (6 if cpus >= 4 else _MEDIUM_MEMORY_PROFILE.reader_pool_size)
         if pool_size == _MEDIUM_MEMORY_PROFILE.reader_pool_size:
             return _MEDIUM_MEMORY_PROFILE
         return SqliteTuningProfile(
@@ -245,7 +245,7 @@ def tuning_profile(
             journal_size_limit=_MEDIUM_MEMORY_PROFILE.journal_size_limit,
         )
     if total_memory_bytes < ULTRA_MEMORY_THRESHOLD_BYTES:
-        pool_size = min(6, max(4, cpus // 2))
+        pool_size = min(10, max(6, cpus))
         if pool_size == _HIGH_MEMORY_PROFILE.reader_pool_size:
             return _HIGH_MEMORY_PROFILE
         return SqliteTuningProfile(
@@ -258,7 +258,7 @@ def tuning_profile(
             sidecar_mmap_size=_HIGH_MEMORY_PROFILE.sidecar_mmap_size,
             journal_size_limit=_HIGH_MEMORY_PROFILE.journal_size_limit,
         )
-    pool_size = min(8, max(6, cpus // 2))
+    pool_size = min(16, max(8, cpus))
     if pool_size == _ULTRA_MEMORY_PROFILE.reader_pool_size:
         return _ULTRA_MEMORY_PROFILE
     return SqliteTuningProfile(

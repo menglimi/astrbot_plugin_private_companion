@@ -5,6 +5,8 @@ import json
 import logging
 import math
 from datetime import date, datetime, time, timedelta, timezone
+from threading import Lock
+from time import monotonic
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -32,6 +34,14 @@ from .management_identity import dashboard_operator
 
 PREFIX = "/astrbot_plugin_private_companion/perception-native"
 logger = logging.getLogger(__name__)
+# Weather and alert sources run concurrently under one budget; the dashboard
+# reads them from several panels and must never stack two serial 7 s waits.
+WEATHER_FETCH_BUDGET_SECONDS = 5.0
+WEATHER_CACHE_SECONDS = 30.0
+# The dashboard loads /perception-native and /perception-native/runtime almost
+# together; both project the same settings. A tiny epoch-keyed cache keeps the
+# second panel from repeating every configuration read.
+PERCEPTION_STATUS_CACHE_SECONDS = 3.0
 ENVIRONMENT_STATUS_FIELDS = frozenset(("planning_timezone", "planning_annual_calendars",
                                        "planning_weather_enabled", "planning_weather_location",
                                        "planning_weather_max_age_minutes"))
@@ -46,6 +56,24 @@ CONTACT_FIELDS = frozenset(("news_share_enabled", "news_check_interval_minutes",
 class NativePerceptionWebAPI:
     def __init__(self, controller):
         self.controller = controller
+        self._weather_cache = None
+        self._weather_lock = asyncio.Lock()
+        self._status_cache = None
+        self._status_cache_lock = Lock()
+
+    def _status_cached(self, app, context, operator, at, *, layer):
+        key = (layer, context.key, str(getattr(operator, "subject", "")),
+               getattr(operator, "binding_id", ""), getattr(operator, "binding_revision", 0),
+               getattr(app.runtime, "write_epoch", 0))
+        now = monotonic()
+        with self._status_cache_lock:
+            cached = self._status_cache
+            if cached is not None and cached[0] == key and cached[1] > now:
+                return cached[2]
+        result = self._status(app, context, operator, at, layer=layer)
+        with self._status_cache_lock:
+            self._status_cache = (key, monotonic() + PERCEPTION_STATUS_CACHE_SECONDS, result)
+        return result
 
     def routes(self):
         return [(PREFIX, self.status, ["GET"], "Read native perception settings"),
@@ -127,9 +155,17 @@ class NativePerceptionWebAPI:
         perception_manager = (PerceptionManagement(app, context) if layer is ConfigLayer.ROLE
                               else PerceptionManagement(app, context, layer=layer))
         model = require(perception_manager.status(operator))
-        state = require(StateManagement(app, context).status(operator))
-        contact = require(ContactManagement(app, context).status(operator))
         at = at or self.controller.now()
+        # Only the five environment settings are projected below. Reading the
+        # complete state status here would build calendar occurrences, planning
+        # state and presence under one long read snapshot on every perception
+        # request, which is what made this dashboard time out on a large host.
+        StateManagement(app, context).life.authorize(operator)
+        state_configuration = require(app.configuration.read(
+            operator, target=state_target_for(context), group_id=STATE_GROUP, observed_at=at))
+        state_settings = {name: state_configuration.values[STATE_GROUP + "." + name]
+                          for name in ENVIRONMENT_STATUS_FIELDS}
+        contact = require(ContactManagement(app, context).status(operator))
         configured_lookahead = int(contact["settings"].get("important_date_lookahead_days") or 0)
         display_lookahead = min(30, max(configured_lookahead, 7))
         try:
@@ -177,7 +213,7 @@ class NativePerceptionWebAPI:
         alerts = app.contact_schedule.official_alert_events
         weather_port = getattr(weather, "port", None) if weather is not None else None
         return {"model": model, "contact": contact,
-                "environment": {"settings": {name: state["settings"][name] for name in ENVIRONMENT_STATUS_FIELDS},
+                "environment": {"settings": state_settings,
                                 "sources": {"weather_ready": weather_port is not None,
                                             "weather_provider": getattr(weather_port, "provider", ""),
                                             "alerts_ready": alerts is not None and alerts.port is not None}},
@@ -235,34 +271,56 @@ class NativePerceptionWebAPI:
         port = getattr(getattr(app, "calendar_planning", None), "weather_port", None)
         if port is None:
             return {"state": "unavailable"}
-        try:
-            snapshot = await asyncio.wait_for(port.fetch(location), timeout=7)
-        except Exception:
-            return {"state": "unavailable"}
-        alerts = []
-        # The current-weather adapter has no warning endpoint; fetch the host's
-        # separate official-alert port (QWeather, or the zero-config NMC fallback).
-        alert_events = getattr(getattr(app, "contact_schedule", None), "official_alert_events", None)
-        alert_port = getattr(alert_events, "port", None)
-        if alert_port is not None:
-            try:
-                observation = await asyncio.wait_for(alert_port.fetch(location), timeout=7)
-                active = active_official_alerts(observation, location, app.now())
-                alerts = [{
-                    "title": str(item.headline)[:160],
-                    "event_name": str(item.event_name)[:80],
-                    "severity": str(item.severity)[:32],
-                    "starts_at": item.effective_at.isoformat(),
-                    "ends_at": item.expires_at.isoformat(),
-                    "description": str(item.description)[:240],
-                } for item in active[:4]]
-            except Exception:
+        cache_key = (location.name, location.latitude, location.longitude)
+        cached = self._weather_cache
+        if cached is not None and cached[0] == cache_key and cached[1] > monotonic():
+            return cached[2]
+        async with self._weather_lock:
+            cached = self._weather_cache
+            if cached is not None and cached[0] == cache_key and cached[1] > monotonic():
+                return cached[2]
+            # The current-weather adapter has no warning endpoint; use the
+            # host's separate official-alert port. Fetch both concurrently so
+            # two slow providers cost one budget instead of two serial waits.
+            alert_events = getattr(getattr(app, "contact_schedule", None), "official_alert_events", None)
+            alert_port = getattr(alert_events, "port", None)
+
+            async def read_weather():
+                return await asyncio.wait_for(port.fetch(location),
+                                              timeout=WEATHER_FETCH_BUDGET_SECONDS)
+
+            async def read_alerts():
+                if alert_port is None:
+                    return None
+                return await asyncio.wait_for(alert_port.fetch(location),
+                                              timeout=WEATHER_FETCH_BUDGET_SECONDS)
+
+            snapshot, observation = await asyncio.gather(
+                read_weather(), read_alerts(), return_exceptions=True)
+            if isinstance(snapshot, BaseException):
+                result = {"state": "unavailable"}
+            else:
                 alerts = []
-        return {"state": "available", "location": snapshot.location,
-                "provider": snapshot.provider, "observed_at": snapshot.observed_at.isoformat(),
-                "condition": snapshot.condition, "temperature_c": snapshot.temperature_c,
-                "humidity_pct": snapshot.humidity_pct, "wind_kph": snapshot.wind_kph,
-                "alert_count": len(alerts), "alerts": alerts}
+                if observation is not None and not isinstance(observation, BaseException):
+                    try:
+                        active = active_official_alerts(observation, location, app.now())
+                        alerts = [{
+                            "title": str(item.headline)[:160],
+                            "event_name": str(item.event_name)[:80],
+                            "severity": str(item.severity)[:32],
+                            "starts_at": item.effective_at.isoformat(),
+                            "ends_at": item.expires_at.isoformat(),
+                            "description": str(item.description)[:240],
+                        } for item in active[:4]]
+                    except Exception:
+                        alerts = []
+                result = {"state": "available", "location": snapshot.location,
+                          "provider": snapshot.provider, "observed_at": snapshot.observed_at.isoformat(),
+                          "condition": snapshot.condition, "temperature_c": snapshot.temperature_c,
+                          "humidity_pct": snapshot.humidity_pct, "wind_kph": snapshot.wind_kph,
+                          "alert_count": len(alerts), "alerts": alerts}
+            self._weather_cache = (cache_key, monotonic() + WEATHER_CACHE_SECONDS, result)
+            return result
 
     @staticmethod
     def _public_mobile_snapshot(snapshot, read_at):
@@ -510,7 +568,8 @@ class NativePerceptionWebAPI:
                     model_settings = require(PerceptionManagement(app, context).status(operator))["settings"]
                     environment_settings = settings
                 else:
-                    status = self._status(app, context, operator)
+                    status = self._status_cached(app, context, operator, observed_at,
+                                                 layer=ConfigLayer.ROLE)
                     model_settings = status["model"]["settings"]
                     environment_settings = status["environment"]["settings"]
                 calendar = {"status": "disabled"}
@@ -647,7 +706,7 @@ class NativePerceptionWebAPI:
             def prepare_probe():
                 operator = dashboard_operator(runtime, username, at=observed_at)
                 # _status performs the same target and dashboard authorization checks used by GET.
-                self._status(app, context, operator)
+                self._status_cached(app, context, operator, observed_at, layer=ConfigLayer.ROLE)
                 contact = require(ContactManagement(app, context).status(operator))
                 return operator, SimpleNamespace(values=contact["settings"])
 
@@ -710,12 +769,13 @@ class NativePerceptionWebAPI:
             def execute():
                 operator = dashboard_operator(runtime, username, at=observed_at)
                 if action == "status":
-                    return self._status(app, context, operator, layer=layer)
+                    return self._status_cached(app, context, operator, observed_at, layer=layer)
                 if action == "reset_window":
                     manager = (PerceptionManagement(app, context) if layer is ConfigLayer.ROLE
                                else PerceptionManagement(app, context, layer=layer))
                     result = require(manager.reset_window_overrides(operator, data))
-                    return {"result": result, "status": self._status(app, context, operator, layer=layer)}
+                    return {"result": result,
+                            "status": self._status_cached(app, context, operator, observed_at, layer=layer)}
                 section = data["section"]
                 if section == "model":
                     manager = (PerceptionManagement(app, context) if layer is ConfigLayer.ROLE
@@ -725,7 +785,8 @@ class NativePerceptionWebAPI:
                     if set(data["command"]["changes"]) - CONTACT_FIELDS:
                         raise TaskError("perception_request_invalid", "unknown news field")
                     result = require(ContactManagement(app, context).configure(operator, data["command"]))
-                return {"result": result, "status": self._status(app, context, operator, layer=layer)}
+                return {"result": result,
+                        "status": self._status_cached(app, context, operator, observed_at, layer=layer)}
 
             return outcome_response(Outcome.success(await asyncio.to_thread(execute)))
         except (TaskError, ConfigurationError) as error:

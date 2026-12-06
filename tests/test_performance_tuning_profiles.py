@@ -69,7 +69,7 @@ class PerformanceTuningConfigTests(unittest.TestCase):
         self.assertEqual(eco.resolved_profile, "eco")
         self.assertEqual(eco.values["cache_size_mb"], 8)
         self.assertEqual(eco.values["mmap_size_mb"], 0)
-        self.assertEqual(eco.values["reader_pool_size"], 2)
+        self.assertEqual(eco.values["reader_pool_size"], 4)
         self.assertEqual(eco.values["background_slots"], 2)
         self.assertEqual(eco.values["tts_max_concurrency"], 1)
         self.assertEqual(eco.values["telemetry_ttl_days"], 7)
@@ -77,13 +77,13 @@ class PerformanceTuningConfigTests(unittest.TestCase):
         balanced = resolve_performance_plan({"profile": "balanced"}, total_memory_bytes=8 * GIB, cpu_count=8, is_32bit=False)
         self.assertEqual(balanced.values["cache_size_mb"], 32)
         self.assertEqual(balanced.values["mmap_size_mb"], 128)
-        self.assertEqual(balanced.values["reader_pool_size"], 4)
+        self.assertEqual(balanced.values["reader_pool_size"], 6)
         self.assertEqual(balanced.values["synchronous"], "NORMAL")
 
         turbo = resolve_performance_plan({"profile": "turbo"}, total_memory_bytes=32 * GIB, cpu_count=16, is_32bit=False)
         self.assertEqual(turbo.values["cache_size_mb"], 128)
         self.assertEqual(turbo.values["mmap_size_mb"], 1024)
-        self.assertEqual(turbo.values["reader_pool_size"], 8)
+        self.assertEqual(turbo.values["reader_pool_size"], 12)
         self.assertEqual(turbo.values["write_batch_window_ms"], 30)
         self.assertEqual(turbo.values["background_slots"], 5)
         self.assertEqual(turbo.values["tts_max_concurrency"], 4)
@@ -93,7 +93,7 @@ class PerformanceTuningConfigTests(unittest.TestCase):
         self.assertEqual(compat.values["mmap_size_mb"], 0)
         self.assertEqual(compat.values["sidecar_mmap_size_mb"], 0)
         self.assertEqual(compat.values["synchronous"], "FULL")
-        self.assertEqual(compat.values["reader_pool_size"], 2)
+        self.assertEqual(compat.values["reader_pool_size"], 4)
         self.assertEqual(compat.values["write_batch_window_ms"], 100)
         self.assertEqual(compat.sqlite_profile.effective_synchronous(), "FULL")
 
@@ -162,8 +162,8 @@ class PerformanceTuningConfigTests(unittest.TestCase):
 
         # Overriding back to baseline gets stripped by compact_sparse_overrides.
         hw = detect_hardware_profile(total_memory_bytes=8 * GIB, cpu_count=4, is_32bit=False)
-        compacted = compact_sparse_overrides("balanced", {"cache_size_mb": 32, "reader_pool_size": 6}, hardware=hw)
-        self.assertEqual(compacted, {"reader_pool_size": 6})
+        compacted = compact_sparse_overrides("balanced", {"cache_size_mb": 32, "reader_pool_size": 8}, hardware=hw)
+        self.assertEqual(compacted, {"reader_pool_size": 8})
 
         with self.assertRaises(ValueError):
             normalize_tuning_config({"profile": "unknown"}, strict=True)
@@ -333,7 +333,7 @@ class HotRefreshRuntimeAndSidecarsTests(unittest.TestCase):
                 write_batch_window_ms=0,
             )
             self.assertEqual(info["synchronous"], "FULL")
-            self.assertEqual(info["reader_pool_size"], 2)
+            self.assertEqual(info["reader_pool_size"], 4)
             self.assertEqual(runtime.batched_write_stats()["window_ms"], 0)
 
             # Let the old active reader finish cleanly and retire.
@@ -498,7 +498,7 @@ class TuningWebAPITests(unittest.IsolatedAsyncioTestCase):
         reset = await self._post({"action": "reset", "profile": "compat"})
         self.assertEqual(reset["status"], "ok")
         self.assertEqual(reset["data"]["overrides"], {})
-        self.assertEqual(self.runtime.reader_pool_size, 2)
+        self.assertEqual(self.runtime.reader_pool_size, 4)
 
         # Toggle lite_page preserves profile & overrides and flags reload_required.
         lite = await self._post({"action": "lite_page", "lite_page_enabled": True})
