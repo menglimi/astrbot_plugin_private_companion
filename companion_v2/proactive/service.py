@@ -2081,6 +2081,7 @@ class ProactiveContacts:
             expression_style = str(
                 preferences.values.get("proactive_expression_style") or DEFAULT_EXPRESSION_STYLE
             )
+            casual_cadence = expression_style == DEFAULT_EXPRESSION_STYLE
             cadence_engine = str(
                 preferences.values.get("proactive_cadence_engine") or DEFAULT_CADENCE_ENGINE
             )
@@ -2106,8 +2107,9 @@ class ProactiveContacts:
                     cadence_history,
                     purpose=job.intent.purpose,
                     official_alert=is_official_alert,
+                    shorten_long_messages=casual_cadence,
                 )
-                if not is_official_alert and (job.plan is None or job.plan["decision"] == "send"):
+                if casual_cadence and not is_official_alert and (job.plan is None or job.plan["decision"] == "send"):
                     if cadence_engine == "auto_jev":
                         laya_service = self._resolve_cadence_laya_service(job.context)
                         decision_provider = self._resolve_cadence_decision_provider()
@@ -2317,7 +2319,7 @@ class ProactiveContacts:
             cadence_flavor_verdict = "skipped"
             cadence_polished = False
             cadence_polish_source = "rules_only"
-            if (body is not None and not job.administrator_test and alert_material is None
+            if (body is not None and casual_cadence and not job.administrator_test and alert_material is None
                     and cadence_telemetry is not None and cadence_engine != "rules_only"):
                 polish_result = await self.cadence_assistant.screen_and_polish_draft(
                     body_without_suffix,

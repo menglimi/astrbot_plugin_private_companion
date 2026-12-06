@@ -69,9 +69,8 @@ LLM_ASSIST_TIMEOUT_SECONDS = 15.0
 FLOAT32_PROB_TOL = 1e-2
 
 CADENCE_INSTRUCTION = (
-    "contact_intent.cadence 记录了近期已送达主动消息的真实节奏统计、本轮开场姿态与防单调约束"
-    "（directives / posture / soft_target_chars）；请严格遵守其中的禁止项（如禁问句结尾、"
-    "禁「刚/刚才/刚刚」起头）与篇幅收紧提示，像真人随手发消息那样自然表达，不要提及任何内部规则。"
+    "contact_intent.cadence 提供近期主动消息的节奏和本轮提示（directives / posture / soft_target_chars）。"
+    "按提示换一种自然的开头和收尾。soft_target_chars 是篇幅参考，情境和动作需要展开时可以说完整。"
 )
 
 _TRAILING_WRAP_RE = re.compile(r'[\s"”\'’）)\]】~～]+$')
@@ -234,6 +233,7 @@ def analyze_recent_cadence(
     max_samples: int = MAX_RECENT_SAMPLES,
     purpose: str | None = None,
     official_alert: bool = False,
+    shorten_long_messages: bool = True,
 ) -> CadenceTelemetry:
     """Tier 1: ~0.05ms local telemetry & anti-monotony directives over recent sends."""
     texts = extract_recent_proactive_texts(history, max_samples=max_samples)
@@ -274,7 +274,7 @@ def analyze_recent_cadence(
     forbid_gang = gang_count >= 1
     soft_target = (
         (SHORT_DROP_MIN_CHARS, SHORT_DROP_MAX_CHARS)
-        if (not official_alert and avg_chars > LONG_MESSAGE_THRESHOLD_CHARS)
+        if shorten_long_messages and not official_alert and avg_chars > LONG_MESSAGE_THRESHOLD_CHARS
         else None
     )
 
@@ -291,9 +291,8 @@ def analyze_recent_cadence(
         )
     if soft_target is not None:
         directives.append(
-            f"本轮目标篇幅收短至 {soft_target[0]}–{soft_target[1]} 字："
-            f"近期主动消息平均约 {avg_chars:g} 字偏长，请发一条轻快随口的短句或碎片，"
-            "不必铺垫起因或补中段解释。"
+            f"如果一个细节就能说清，可以写成 {soft_target[0]}–{soft_target[1]} 字的随口短句。"
+            "有需要交代的情境或动作时，按角色的习惯自然写完整。"
         )
     if len(openers) >= 2:
         joined = " / ".join(openers[-4:])
