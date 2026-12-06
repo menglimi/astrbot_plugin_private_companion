@@ -10,6 +10,12 @@ import logging
 from math import isfinite
 from typing import Any
 
+from companion_v2.conversation.group_debounce_settings import (
+    DEFAULTS as GROUP_DEBOUNCE_DEFAULTS,
+    GroupDebounceSettings,
+    from_legacy_host_config as group_debounce_from_host_config,
+    infer_preset as infer_group_debounce_preset,
+)
 from companion_v2.conversation.private_debounce import MAX_MERGED_CHARS, Policy, merge_texts
 
 from .private_debounce import PrivateDebounce
@@ -99,12 +105,36 @@ class GroupHighIntensityQueueConfig:
             )
             return cls()
 
+    @classmethod
+    def from_settings(cls, settings: GroupDebounceSettings) -> "GroupHighIntensityQueueConfig":
+        """Build high-intensity burst configuration from validated V2 group debounce settings."""
+        if not isinstance(settings, GroupDebounceSettings):
+            raise ValueError("settings must be a GroupDebounceSettings")
+        return cls(
+            enabled=bool(settings.active and settings.burst_enabled),
+            burst_window_seconds=float(settings.burst_window_seconds),
+            burst_rate_threshold=settings.burst_rate_threshold,
+            burst_merge_seconds=float(settings.burst_merge_seconds),
+            burst_max_messages=settings.burst_max_messages,
+            merge_scope=settings.burst_merge_scope,
+        )
+
     def burst_policy(self) -> Policy:
         return Policy(
             min_seconds=self.burst_merge_seconds,
             max_seconds=self.burst_merge_seconds,
             total_seconds=self.burst_merge_seconds + 2.0,
         )
+
+
+@dataclass(frozen=True)
+class ResolvedGroupDebouncePolicy:
+    """Per-target effective debounce policy resolved right before group intake."""
+
+    enabled: bool
+    preset: str
+    policy: Policy | None
+    high_intensity: GroupHighIntensityQueueConfig
 
 
 @dataclass(frozen=True)
@@ -272,6 +302,104 @@ class GroupDebounce(PrivateDebounce):
             raise ValueError("config must be a GroupHighIntensityQueueConfig")
         self._high_intensity = config
 
+    def _default_resolved_policy(self) -> ResolvedGroupDebouncePolicy:
+        base_policy = self.policy if self.policy is not None else GROUP_POLICY
+        if not base_policy.enabled:
+            return ResolvedGroupDebouncePolicy(
+                enabled=False,
+                preset="off",
+                policy=None,
+                high_intensity=GroupHighIntensityQueueConfig(enabled=False),
+            )
+        hi = self._high_intensity
+        inferred = infer_group_debounce_preset(
+            enabled=True,
+            min_ms=int(round(base_policy.min_seconds * 1000)),
+            max_ms=int(round(base_policy.max_seconds * 1000)),
+            total_ms=int(round(base_policy.total_seconds * 1000)),
+            burst_enabled=hi.enabled,
+            burst_merge_scope=hi.merge_scope,
+            burst_window_seconds=int(round(hi.burst_window_seconds)),
+            burst_rate_threshold=hi.burst_rate_threshold,
+            burst_merge_seconds=int(round(hi.burst_merge_seconds)),
+            burst_max_messages=hi.burst_max_messages,
+        )
+        return ResolvedGroupDebouncePolicy(
+            enabled=True,
+            preset=inferred,
+            policy=base_policy,
+            high_intensity=hi,
+        )
+
+    def resolve_target_policy(
+        self,
+        target_id: str,
+        settings: GroupDebounceSettings | Mapping[str, Any] | None = None,
+    ) -> ResolvedGroupDebouncePolicy:
+        """Resolve one group target's live debounce policy without mutating shared defaults.
+
+        Accepts a validated ``GroupDebounceSettings``, a V2 ``conversation.presentation``
+        mapping, a legacy host config containing ``group_high_intensity_queue``, or
+        ``None`` (falls back to instance defaults).
+        """
+        if settings is None:
+            return self._default_resolved_policy()
+        resolved_settings: GroupDebounceSettings | None = None
+        exact_hi: GroupHighIntensityQueueConfig | None = None
+        if isinstance(settings, GroupDebounceSettings):
+            resolved_settings = settings
+        elif isinstance(settings, Mapping):
+            if any(key in GROUP_DEBOUNCE_DEFAULTS for key in settings):
+                try:
+                    resolved_settings = GroupDebounceSettings.from_values(settings)
+                except ValueError as error:
+                    logger.warning(
+                        "[CompanionV2] 群聊防抖设置无效，回退默认策略 target=%s error=%s",
+                        target_id,
+                        error,
+                    )
+                    return self._default_resolved_policy()
+            elif "group_high_intensity_queue" in settings:
+                resolved_settings = group_debounce_from_host_config(settings)
+                exact_hi = GroupHighIntensityQueueConfig.from_host_config(settings)
+            else:
+                return self._default_resolved_policy()
+        else:
+            return self._default_resolved_policy()
+
+        if not resolved_settings.active:
+            return ResolvedGroupDebouncePolicy(
+                enabled=False,
+                preset="off",
+                policy=None,
+                high_intensity=GroupHighIntensityQueueConfig(enabled=False),
+            )
+        high_intensity = (
+            exact_hi
+            if exact_hi is not None
+            else GroupHighIntensityQueueConfig.from_settings(resolved_settings)
+        )
+        return ResolvedGroupDebouncePolicy(
+            enabled=True,
+            preset=resolved_settings.preset,
+            policy=resolved_settings.base_policy(),
+            high_intensity=high_intensity,
+        )
+
+    def flush_target(self, target_id: str) -> None:
+        """Release any lingering pending buckets belonging to ``target_id``."""
+        if not target_id:
+            return
+        prefix = target_id + "\x00"
+        self._active_senders.pop(target_id, None)
+        self._group_activity.pop(target_id, None)
+        for key in tuple(self._pending):
+            if key.startswith(prefix):
+                self.flush(key)
+        stale_obs = [obs_key for obs_key in self._observed_for_reserve if obs_key[0] == target_id]
+        for obs_key in stale_obs:
+            self._observed_for_reserve.pop(obs_key, None)
+
     @staticmethod
     def _group_key(target_id, sender_id):
         return target_id + "\x00" + sender_id
@@ -307,11 +435,17 @@ class GroupDebounce(PrivateDebounce):
             if self._active_senders.get(target_id) == sender_id:
                 self._active_senders.pop(target_id, None)
 
-    def _record_group_activity(self, target_id: str) -> int:
-        if not target_id or not self._high_intensity.enabled:
+    def _record_group_activity(
+        self,
+        target_id: str,
+        *,
+        high_intensity: GroupHighIntensityQueueConfig | None = None,
+    ) -> int:
+        hi = high_intensity if high_intensity is not None else self._high_intensity
+        if not target_id or not hi.enabled:
             return 0
         now = self._clock()
-        cutoff = now - self._high_intensity.burst_window_seconds
+        cutoff = now - hi.burst_window_seconds
         bucket = self._group_activity.pop(target_id, None)
         if bucket is None:
             bucket = deque(maxlen=64)
@@ -322,33 +456,60 @@ class GroupDebounce(PrivateDebounce):
         bucket.append(now)
         return len(bucket)
 
-    def recent_group_rate(self, target_id: str) -> int:
-        if not target_id or not self._high_intensity.enabled:
+    def recent_group_rate(
+        self,
+        target_id: str,
+        *,
+        high_intensity: GroupHighIntensityQueueConfig | None = None,
+    ) -> int:
+        hi = high_intensity if high_intensity is not None else self._high_intensity
+        if not target_id or not hi.enabled:
             return 0
         bucket = self._group_activity.get(target_id)
         if not bucket:
             return 0
-        cutoff = self._clock() - self._high_intensity.burst_window_seconds
+        cutoff = self._clock() - hi.burst_window_seconds
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
         return len(bucket)
 
-    def is_high_intensity(self, target_id: str) -> bool:
+    def is_high_intensity(
+        self,
+        target_id: str,
+        *,
+        high_intensity: GroupHighIntensityQueueConfig | None = None,
+    ) -> bool:
+        hi = high_intensity if high_intensity is not None else self._high_intensity
         return (
-            self._high_intensity.enabled
-            and self.recent_group_rate(target_id) >= self._high_intensity.burst_rate_threshold
+            hi.enabled
+            and self.recent_group_rate(target_id, high_intensity=hi) >= hi.burst_rate_threshold
         )
 
-    def observe(self, target_id, sender_id, *, eligible, event_id: str = ""):
+    def observe(
+        self,
+        target_id,
+        sender_id,
+        *,
+        eligible,
+        event_id: str = "",
+        policy: Policy | None = None,
+        high_intensity: GroupHighIntensityQueueConfig | None = None,
+    ):
         """An intervening member or non-text event ends the prior text window."""
+        effective_policy = policy if policy is not None else self.policy
+        if effective_policy is not None and not effective_policy.enabled:
+            if target_id:
+                self.flush_target(target_id)
+            return
+        hi = high_intensity if high_intensity is not None else self._high_intensity
         now = self._clock()
         self._prune_observed(now)
         obs_token = str(event_id or sender_id or "")
         burst_active = False
-        if target_id and self._high_intensity.enabled:
-            self._record_group_activity(target_id)
-            burst_active = self.is_high_intensity(target_id)
-            if burst_active and self._high_intensity.merge_scope == "group":
+        if target_id and hi.enabled:
+            self._record_group_activity(target_id, high_intensity=hi)
+            burst_active = self.is_high_intensity(target_id, high_intensity=hi)
+            if burst_active and hi.merge_scope == "group":
                 # Flush any lingering per-sender window before entering explicit group burst mode.
                 previous = self._active_senders.pop(target_id, None)
                 if previous:
@@ -361,6 +522,9 @@ class GroupDebounce(PrivateDebounce):
                     self._observed_for_reserve[(target_id, obs_token)] = now
                 return
         if target_id:
+            burst_key = self._burst_group_key(target_id)
+            if burst_key in self._pending:
+                self.flush(burst_key)
             if eligible and sender_id and obs_token:
                 self._observed_for_reserve[(target_id, obs_token)] = now
             elif obs_token:
@@ -375,9 +539,24 @@ class GroupDebounce(PrivateDebounce):
         if eligible and sender_id:
             self._touch_active_sender(target_id, sender_id)
 
-    def reserve_group(self, target_id, sender_id, event, text, *, event_id: str = ""):
+    def reserve_group(
+        self,
+        target_id,
+        sender_id,
+        event,
+        text,
+        *,
+        event_id: str = "",
+        policy: Policy | None = None,
+        high_intensity: GroupHighIntensityQueueConfig | None = None,
+    ):
         if not target_id or not sender_id:
             return None
+        effective_policy = policy if policy is not None else self.policy
+        if effective_policy is not None and not effective_policy.enabled:
+            self.flush_target(target_id)
+            return None
+        hi = high_intensity if high_intensity is not None else self._high_intensity
         now = self._clock()
         obs_token = str(event_id or _event_message_id(event) or sender_id)
         prior_seen = self._observed_for_reserve.pop((target_id, obs_token), None)
@@ -385,12 +564,19 @@ class GroupDebounce(PrivateDebounce):
             prior_seen = self._observed_for_reserve.pop((target_id, sender_id), None)
         already_observed = prior_seen is not None and 0.0 <= (now - prior_seen) <= 0.05
         if not already_observed:
-            self.observe(target_id, sender_id, eligible=True, event_id=obs_token)
+            self.observe(
+                target_id,
+                sender_id,
+                eligible=True,
+                event_id=obs_token,
+                policy=effective_policy,
+                high_intensity=hi,
+            )
             self._observed_for_reserve.pop((target_id, obs_token), None)
-        burst_active = self.is_high_intensity(target_id)
-        use_group_burst_queue = burst_active and self._high_intensity.merge_scope == "group"
+        burst_active = self.is_high_intensity(target_id, high_intensity=hi)
+        use_group_burst_queue = burst_active and hi.merge_scope == "group"
         key = self._burst_group_key(target_id) if use_group_burst_queue else self._group_key(target_id, sender_id)
-        max_inputs = self._high_intensity.burst_max_messages if burst_active else MAX_GROUP_INPUTS
+        max_inputs = hi.burst_max_messages if burst_active else MAX_GROUP_INPUTS
         # Self-healing guard: if no live pending entry remains, clear stale saturation
         # without clearing _active_senders that observe() just armed for this event.
         pending = self._pending.get(key)
@@ -406,12 +592,22 @@ class GroupDebounce(PrivateDebounce):
             self._saturated.add(key)
             self.flush(key)
             return None
-        reservation = self.reserve(key, event, text)
+        if policy is not None and policy.enabled and self.policy is not None and not self.policy.enabled:
+            saved_policy = self.policy
+            self.policy = policy
+            try:
+                reservation = self.reserve(key, event, text)
+            finally:
+                self.policy = saved_policy
+        else:
+            reservation = self.reserve(key, event, text)
         if reservation is None:
             self._release_key_if_inactive(key)
             return None
         if burst_active:
-            reservation.pending.policy = self._high_intensity.burst_policy()
+            reservation.pending.policy = hi.burst_policy()
+        elif effective_policy is not None:
+            reservation.pending.policy = effective_policy
         return reservation
 
     def partition_entries_by_owner(self, entries, owner_event) -> GroupBurstPartition:

@@ -137,6 +137,7 @@ from .astrbot_host.diagnostic_command import receive_diagnostic_command
 from .astrbot_host.reset_command import receive_reset_command
 from .astrbot_host.phone_command import receive_phone_command
 from .astrbot_host.zero_token_commands import receive_zero_token_command
+from companion_v2.conversation.group_debounce_settings import GroupDebounceSettings
 from companion_v2.conversation.group_llm_block import GroupLLMBlock
 from companion_v2.conversation.group_timing import SELF_MENTION
 from companion_v2.conversation import debounce_log
@@ -698,6 +699,27 @@ class PrivateCompanionV2StagingPlugin(Star):
             manager = GroupDebounce(high_intensity=high_intensity)
             self._group_debounce = manager
         return manager
+
+    async def _resolve_group_debounce_settings(self, event, target):
+        """Read this group's live debounce policy (window > role > installation fallback)."""
+        resolver = getattr(self.staging, "group_debounce_settings_for_event", None)
+        if not callable(resolver):
+            return None
+        try:
+            resolved = resolver(event, target)
+            if inspect.isawaitable(resolved):
+                resolved = await resolved
+            if isinstance(resolved, GroupDebounceSettings):
+                return resolved
+            if isinstance(resolved, Mapping):
+                return GroupDebounceSettings.from_values(resolved)
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 群聊防抖设置读取失败，回退默认策略 target=%s error_type=%s",
+                getattr(target, "target_id", ""),
+                type(error).__name__,
+            )
+        return None
 
     def _private_delivery_dedup(self):
         dedup = getattr(self, "_private_delivery_seen", None)
@@ -2386,13 +2408,38 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception:
                 group_sender = ""
                 group_text = None
-            group_debounce_manager = self._group_debounce_manager()
-            group_debounce_manager.observe(group_target, group_sender,
-                                           eligible=group_text is not None and bool(group_sender),
-                                           event_id=event_ref)
-            if group_text is not None:
-                group_pending = group_debounce_manager.reserve_group(
-                    group_target, group_sender, event, group_text, event_id=event_ref)
+            group_debounce_cfg = await self._resolve_group_debounce_settings(event, target)
+            if group_debounce_cfg is not None and not group_debounce_cfg.active:
+                existing_group_debounce = getattr(self, "_group_debounce", None)
+                if existing_group_debounce is not None and group_target:
+                    existing_group_debounce.flush_target(group_target)
+            else:
+                group_debounce_manager = self._group_debounce_manager()
+                resolved_group_policy = group_debounce_manager.resolve_target_policy(
+                    group_target, group_debounce_cfg
+                )
+                if not resolved_group_policy.enabled:
+                    if group_target:
+                        group_debounce_manager.flush_target(group_target)
+                else:
+                    group_debounce_manager.observe(
+                        group_target,
+                        group_sender,
+                        eligible=group_text is not None and bool(group_sender),
+                        event_id=event_ref,
+                        policy=resolved_group_policy.policy,
+                        high_intensity=resolved_group_policy.high_intensity,
+                    )
+                    if group_text is not None:
+                        group_pending = group_debounce_manager.reserve_group(
+                            group_target,
+                            group_sender,
+                            event,
+                            group_text,
+                            event_id=event_ref,
+                            policy=resolved_group_policy.policy,
+                            high_intensity=resolved_group_policy.high_intensity,
+                        )
             if group_pending is not None:
                 try:
                     status = await group_debounce_manager.wait_for_quiet(group_pending, event)
