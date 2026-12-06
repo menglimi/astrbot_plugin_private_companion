@@ -22,6 +22,7 @@
 :root[data-theme="dawn"],
 [data-theme="dawn"],
 :root[data-theme="light"]{
+  color-scheme:light;
   /* 晨雾 · 清晨的浅暖米白，木色点缀 */
   --t-canvas:#f4f1ea;
   --t-surface:#fffdf8;
@@ -459,6 +460,7 @@
 :root[data-theme="walnut"],
 [data-theme="walnut"]{
   --scrim:color-mix(in srgb, var(--t-canvas) 76%, transparent);
+  color-scheme:dark;
 }
 
 /* === 维度作用到既有排版 === */

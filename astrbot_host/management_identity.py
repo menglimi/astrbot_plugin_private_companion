@@ -1,5 +1,6 @@
 """Map a host-authenticated Dashboard administrator to a separate V2 human identity."""
 
+import asyncio
 from datetime import datetime, timezone
 
 from companion_v2.execution.models import TaskError, digest, require
@@ -42,7 +43,7 @@ def _validate_dashboard_username(username, *, allow_api_key=False):
     return username
 
 
-def dashboard_operator(runtime, username, *, at):
+def dashboard_operator(runtime, username, *, at, allow_binding=True):
     # username must come from astrbot.api.web.request, never a query/body/header claim.
     _validate_dashboard_username(username, allow_api_key=True)
     identifier = "dashboard:" + digest([runtime.installation_id, username])
@@ -56,8 +57,8 @@ def dashboard_operator(runtime, username, *, at):
     # 在会话繁忙时这个空事务也要排进 V2 的全局 SQLite 锁，把一次纯读取
     # 变成「等后台写事务」。只有真的缺少绑定时才进入写事务。
     resolved = identities.resolve_authenticated(principal, observed_at=at)
-    if resolved.is_success:
-        return resolved.unwrap()
+    if resolved.is_success or not allow_binding:
+        return require(resolved)
     if resolved.failure is not None and resolved.failure.code != "unbound_identity":
         # A known revoked binding or downgraded tier is never silently restored.
         return require(resolved)
@@ -125,4 +126,32 @@ def require_controller_management_operator(
         scope_id=scope_id,
         action=action,
         allow_api_key=allow_api_key,
+    )
+
+
+async def authorize_dashboard_request(
+    controller,
+    *,
+    username=None,
+    allow_api_key=False,
+    scope_id="page.management",
+    action="memory.manage",
+    require_runtime=False,
+    runtime_missing_code="staging_not_initialized",
+    runtime_missing_reason="load the V2 profile first",
+):
+    """Unified async Dashboard RBAC entry point (runs SQLite checks off the event loop)."""
+    if username is None:
+        from astrbot.api.web import request
+        username = current_request_username(request)
+    return await asyncio.to_thread(
+        require_controller_management_operator,
+        controller,
+        username,
+        scope_id=scope_id,
+        action=action,
+        allow_api_key=allow_api_key,
+        require_runtime=require_runtime,
+        runtime_missing_code=runtime_missing_code,
+        runtime_missing_reason=runtime_missing_reason,
     )

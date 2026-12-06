@@ -116,11 +116,13 @@ class PersonAcquaintance:
                                      (card_id(owner), owner, KIND))
 
     def projection(self, context, document, *, budget, with_contexts=False):
+        is_group = context.scope.kind is ScopeKind.GROUP
         name, basis = display_name(document, context.scope)
-        summary = aggregate(document)
-        legacy = legacy_nickname(document)
+        summary = aggregate(document, scope=context.scope)
+        legacy = None if is_group else legacy_nickname(document)
         events = [entry for entry in (document.get("display_name_events") or ())
-                  if isinstance(entry, dict) and entry.get("new")]
+                  if isinstance(entry, dict) and entry.get("new")
+                  and (not is_group or entry.get("kind") in ("platform_nickname", "group_card"))]
         payload = {"native_account_id": document.get("native_account_id"),
                    "display_name": name, "name_basis": basis,
                    "address_name": legacy, "address_basis": "legacy_private_contact" if legacy else None,
@@ -131,9 +133,12 @@ class PersonAcquaintance:
                    "active_days": summary["active_days"], "first_seen": summary["first_seen"],
                    "last_seen": summary["last_seen"]}
         if with_contexts:
-            payload["contexts"] = {key: {"msg_count": entry["msg_count"], "active_days": entry["active_days"],
-                                         "last_seen": entry["last_seen"]}
-                                   for key, entry in sorted(document["contexts"].items())}
+            payload["contexts"] = {
+                key: {"msg_count": entry["msg_count"], "active_days": entry["active_days"],
+                      "last_seen": entry["last_seen"]}
+                for key, entry in sorted(document["contexts"].items())
+                if not is_group or key != "private"
+            }
         while len(encode(payload).encode("utf-8")) > budget and payload:
             for key in ("contexts", "recent_renames", "known_names", "first_seen", "last_seen",
                         "address_basis", "msg_count", "active_days"):
@@ -240,6 +245,24 @@ class PersonAcquaintance:
         row = self.row(owner_for_subject(context, subject_id))
         if row is None or row["state"] != "active":
             return {"speaker_id": native, "state": "unacquainted"}
+        document = json.loads(row["document_json"])
+        is_group = context.scope.kind is ScopeKind.GROUP
+        cross_member = subject_id != context.actor.subject.subject_id
+        if is_group:
+            public_contexts = {k: v for k, v in (document.get("contexts") or {}).items() if k != "private"}
+            current_group_card = (document.get("group_cards") or {}).get(context.scope.native_scope_id)
+            if cross_member and not public_contexts and current_group_card is None:
+                # Never disclose that another member has a private-only chat with this role.
+                return {"speaker_id": native, "state": "unacquainted"}
         budget = self.settings.read(context)["person.acquaintance_card_chars"] if self.settings is not None else 1024
-        payload = self.projection(context, json.loads(row["document_json"]), budget=budget, with_contexts=True)
+        payload = self.projection(context, document, budget=budget, with_contexts=True)
+        if is_group:
+            if isinstance(payload.get("contexts"), dict):
+                payload["contexts"].pop("private", None)
+                if cross_member:
+                    current_group_key = "group:" + context.scope.native_scope_id
+                    if current_group_key in payload["contexts"]:
+                        payload["contexts"] = {current_group_key: payload["contexts"][current_group_key]}
+            payload["address_name"] = None
+            payload["address_basis"] = None
         return {"speaker_id": native, "state": "known", **payload}

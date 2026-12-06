@@ -220,3 +220,76 @@ test("外观与设置页展示自定义图标入口、全局搜索收录自定�
   expectRuleRadius("\\.brand-icon-rail-mock-badge", /border-radius\s*:\s*var\(--r-md\)/, "侧栏实时预览徽标");
   expectRuleRadius("\\.brand-icon-orb-preview", /border-radius\s*:\s*var\(--r-lg\)/, "大尺寸细节预览框");
 });
+
+test("brand-icon 零闪烁首帧缓存命中时不重设 DOM，冷启动未就绪时隐藏默认图标", async () => {
+  const brandJs = readPage("brand-icon.js");
+  const indexHtml = readPage("index.html");
+  assert.match(indexHtml, /companion-v2-brand-icon-cache/, "index.html 首帧内联脚本应读取品牌图标缓存");
+  assert.match(indexHtml, /dataset\.brandIconState="loading"/, "冷启动无缓存时应设为 loading 隐藏默认图标");
+
+  const storage = new Map([
+    [
+      "companion-v2-brand-icon-cache",
+      JSON.stringify({
+        state: "custom",
+        src: SAMPLE_PNG_DATA_URL,
+        version: "2026-12-01T00:00:00+00:00",
+        updatedAt: "2026-12-01T00:00:00+00:00",
+      }),
+    ],
+  ]);
+  let innerHtmlWrites = 0;
+  let currentHtml = `<img class="brand-symbol-img" data-brand-img-state="ready" src="${SAMPLE_PNG_DATA_URL}" alt="陪伴小屋图标">`;
+  const symbol = {
+    classList: makeClassList(["brand-symbol", "has-custom-icon"]),
+    attrs: {},
+    dataset: { brandRenderedSrc: SAMPLE_PNG_DATA_URL },
+    get innerHTML() { return currentHtml; },
+    set innerHTML(v) { innerHtmlWrites++; currentHtml = v; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    addEventListener() {},
+    appendChild() {},
+    querySelector: sel => (sel === ".brand-symbol-edit" ? {} : null),
+  };
+  const railBrand = {
+    id: "railBrand",
+    classList: makeClassList(["rail-brand"]),
+    querySelector: sel => (sel === ".brand-symbol" ? symbol : null),
+  };
+  const docEl = { dataset: { brandIconState: "custom" } };
+  const document = {
+    readyState: "complete",
+    documentElement: docEl,
+    body: { appendChild() {} },
+    getElementById: id => (id === "railBrand" ? railBrand : null),
+    querySelectorAll: () => [],
+    createElement: () => ({ setAttribute() {}, innerHTML: "" }),
+  };
+  const win = {
+    document,
+    CompanionProduct: {
+      unwrap: v => v,
+      request: async () => ({
+        custom: true,
+        updated_at: "2026-12-01T00:00:00+00:00",
+        mime: "image/png",
+        size: 1024,
+        url: "/astrbot_plugin_private_companion/brand-icon?v=same",
+        data_url: SAMPLE_PNG_DATA_URL,
+      }),
+    },
+  };
+  const localStorage = {
+    getItem: k => storage.get(k) ?? null,
+    setItem: (k, v) => storage.set(k, v),
+    removeItem: k => storage.delete(k),
+  };
+  vm.runInNewContext(brandJs, {
+    window: win, document, localStorage, Date, Intl, Math, Number, String, Array, Object, RegExp, Set, Promise, JSON,
+    setTimeout, clearTimeout,
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(docEl.dataset.brandIconState, "custom");
+  assert.equal(innerHtmlWrites, 0, "服务端返回与缓存完全一致时不应重写 .brand-symbol DOM（零闪烁）");
+});

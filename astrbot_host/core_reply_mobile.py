@@ -27,7 +27,7 @@ from companion_v2.screen.configuration import (
 )
 from companion_v2.screen.models import SCREEN_EXTENSION
 
-from .core_reply_health import REALITY_EXTENSION, _reality_registry, authorized_mobile_snapshot
+from .core_reply_health import authorized_mobile_snapshot
 from .native_extensions.screen_observer import screen_window_consented
 
 
@@ -51,16 +51,6 @@ def phone_scene_snapshot(application, context, at):
         return None
 
 
-def _read_allow_prompt_coordinates_flag(source) -> bool:
-    if isinstance(source, Mapping):
-        if source.get("mobile.allow_prompt_coordinates") is True:
-            return True
-        mobile = source.get("mobile")
-        if isinstance(mobile, Mapping) and mobile.get("allow_prompt_coordinates") is True:
-            return True
-    return False
-
-
 def _is_private_owner_context(application, context) -> bool:
     """Strictly verify private-owner scope; group and non-owner windows fail closed."""
     scope = getattr(context, "scope", None)
@@ -82,33 +72,6 @@ def _is_private_owner_context(application, context) -> bool:
         return False
 
 
-def allow_prompt_coordinates_for(application, context, *, snapshot=None) -> bool:
-    """Return True only for an opted-in private owner chat; strictly False in groups."""
-    if not _is_private_owner_context(application, context):
-        return False
-    if _read_allow_prompt_coordinates_flag(getattr(application, "config", None)):
-        return True
-    if _read_allow_prompt_coordinates_flag(getattr(application, "host_config", None)):
-        return True
-    registry = _reality_registry(application)
-    service = registry.active_service(REALITY_EXTENSION) if registry is not None else None
-    if service is not None:
-        cfg_bool = getattr(service, "_cfg_bool", None)
-        if callable(cfg_bool):
-            try:
-                if cfg_bool("mobile.allow_prompt_coordinates", False) is True:
-                    return True
-            except Exception:
-                pass
-        if _read_allow_prompt_coordinates_flag(getattr(service, "config", None)):
-            return True
-    if isinstance(snapshot, Mapping):
-        privacy = snapshot.get("privacy")
-        if isinstance(privacy, Mapping) and privacy.get("allow_prompt_coordinates") is True:
-            return True
-    return False
-
-
 def location_scene_snapshot(application, context, at):
     """Return a bounded mobile location summary for private chat only.
 
@@ -120,10 +83,14 @@ def location_scene_snapshot(application, context, at):
     scope = getattr(context, "scope", None)
     if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
         return None
-    snapshot = authorized_mobile_snapshot(application, context)
+    precise_location = _is_private_owner_context(application, context)
+    snapshot = authorized_mobile_snapshot(application, context, precise_location=True) if precise_location else (
+        authorized_mobile_snapshot(application, context)
+    )
     if snapshot is None:
         return None
-    allow_coords = allow_prompt_coordinates_for(application, context, snapshot=snapshot)
+    privacy = snapshot.get("privacy") if isinstance(snapshot, Mapping) else None
+    allow_coords = precise_location and isinstance(privacy, Mapping) and privacy.get("allow_prompt_coordinates") is True
     try:
         return project_location_context(
             snapshot,
@@ -348,7 +315,6 @@ def desktop_presence_snapshot(application, context, at):
 
 
 __all__ = [
-    "allow_prompt_coordinates_for",
     "desktop_live_capture_window_capable",
     "desktop_live_capture_window_settings",
     "desktop_presence_snapshot",

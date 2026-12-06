@@ -434,7 +434,8 @@ class CoreReplyObservations:
         should_finalize_feedback = not prepared.get("_user_feedback_scheduled")
         if should_finalize_feedback:
             prepared["_user_feedback_scheduled"] = True
-        should_apply_lease = isinstance(life_lease, dict) and not prepared.get("_life_lease_applied")
+        should_apply_lease = (state == "send_returned" and isinstance(life_lease, dict)
+                              and not prepared.get("_life_lease_applied"))
         if should_apply_lease:
             prepared["_life_lease_applied"] = True
         trailing_meta_active = (
@@ -454,7 +455,6 @@ class CoreReplyObservations:
                     from companion_v2.role_work.state.continuity import apply_life_lease
                     lease_result = apply_life_lease(
                         self.session.runtime, context, life_lease, at=at,
-                        source_scope=context.scope.kind.value,
                     )
                     if isinstance(lease_result, dict) and lease_result.get("done") is True:
                         mark_cont = getattr(self.session.application.state_maintenance, "mark_continuity_changed", None)
@@ -462,15 +462,6 @@ class CoreReplyObservations:
                             mark_cont(context, at=at, reason="life_lease_released")
                 except Exception as error:
                     logger.debug("[CompanionV2] 活动租约写入跳过 error_type=%s", type(error).__name__)
-            if state == "send_returned" and isinstance(text, str) and text.strip():
-                try:
-                    from companion_v2.role_work.state.continuity import record_self_utterance
-                    record_self_utterance(
-                        self.session.runtime, context, text, at=at,
-                        scope_kind=context.scope.kind.value,
-                    )
-                except Exception as error:
-                    logger.debug("[CompanionV2] 跨渠道自述缓冲写入跳过 error_type=%s", type(error).__name__)
             if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE:
                 entry = self._deferred_inputs.get(prepared.get("turn_id"))
                 if entry is not None:

@@ -158,11 +158,13 @@ class NAIImageBackend:
             if not 0 < parameters["denoising_strength"] <= 1:
                 raise NativeImageError("invalid_image_parameter", unconfirmed=False)
             request["strength"] = parameters["denoising_strength"]
+        from ...subprocess_kit import SafeTemporaryDirectory
+
         self.directory.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix="nai-", dir=self.directory) as temporary:
+        with SafeTemporaryDirectory(prefix="nai-", dir=self.directory) as temporary:
             paths = []
             for index, reference in enumerate(references):
-                info = inspect_image(reference.data)
+                info = await asyncio.to_thread(inspect_image, reference.data)
                 path = Path(temporary) / f"reference-{index}.{info['media_type'].split('/')[1]}"
                 await asyncio.to_thread(path.write_bytes, reference.data)
                 paths.append(str(path))
@@ -198,7 +200,7 @@ class NAIImageBackend:
         if not path.is_file() or not 0 < path.stat().st_size <= 50 * 1024 * 1024:
             raise NativeImageError("nai_output_unavailable", diagnostics=self._diagnostic("nai_output_unavailable"))
         image = await asyncio.to_thread(path.read_bytes)
-        inspect_image(image)
+        await asyncio.to_thread(inspect_image, image)
         result_meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
         effective_negative = result_meta.get("effective_negative")
         receipt_negative = effective_negative if isinstance(effective_negative, str) else negative

@@ -456,29 +456,16 @@ def _has_privacy_marker(
     allowlist: tuple[str, ...] = (),
 ) -> bool:
     mode = normalize_presence_privacy_mode(privacy_mode)
-    if mode == "off":
+    if (proc_stem in _CREDENTIAL_PROCESS_EXACT
+            or any(token in proc_stem for token in _CREDENTIAL_PROCESS_SUBSTRINGS)
+            or any(token in title_lower for token in _CREDENTIAL_TITLE_SUBSTRINGS)
+            or _OTP_WORD_RE.search(title_lower) or _DOTENV_RE.search(title_lower)):
+        return True
+    if mode != "strict" or _matches_privacy_allowlist(proc_stem, title_lower, allowlist):
         return False
-    if _matches_privacy_allowlist(proc_stem, title_lower, allowlist):
-        return False
-    if mode == "credentials_only":
-        proc_exact = _CREDENTIAL_PROCESS_EXACT
-        proc_subs = _CREDENTIAL_PROCESS_SUBSTRINGS
-        title_subs = _CREDENTIAL_TITLE_SUBSTRINGS
-    else:
-        proc_exact = _PRIVATE_PROCESS_EXACT
-        proc_subs = _PRIVATE_PROCESS_SUBSTRINGS
-        title_subs = _PRIVATE_TITLE_SUBSTRINGS
-    if proc_stem:
-        if proc_stem in proc_exact:
-            return True
-        if any(token in proc_stem for token in proc_subs):
-            return True
-    if title_lower:
-        if any(token in title_lower for token in title_subs):
-            return True
-        if _OTP_WORD_RE.search(title_lower) or _DOTENV_RE.search(title_lower):
-            return True
-    return False
+    return (proc_stem in _PRIVATE_PROCESS_EXACT
+            or any(token in proc_stem for token in _PRIVATE_PROCESS_SUBSTRINGS)
+            or any(token in title_lower for token in _PRIVATE_TITLE_SUBSTRINGS))
 
 
 def _is_chat_or_mail(process_name: str, window_title: str, app_category: str = "") -> bool:
@@ -531,22 +518,22 @@ def scrub_telemetry_text(
     if not text:
         return None
     mode = normalize_presence_privacy_mode(privacy_mode)
+    if _has_privacy_marker("", text.lower(), privacy_mode=mode, allowlist=allowlist):
+        return None
     if mode != "off":
-        if _has_privacy_marker("", text.lower(), privacy_mode=mode, allowlist=allowlist):
-            return None
         text = _JWT_RE.sub(" ", text)
         text = _KEY_KV_RE.sub(" ", text)
         text = _KEY_PREFIX_RE.sub(" ", text)
         text = _LONG_TOKEN_RE.sub(lambda m: " " if _is_high_entropy_token(m.group(0)) else m.group(0), text)
-        if mode == "strict":
-            text = _URL_RE.sub(" ", text)
-            text = _EMAIL_RE.sub(" ", text)
-            text = _WIN_PATH_RE.sub(" ", text)
-            text = _POSIX_PATH_RE.sub(" ", text)
-            text = _IPV4_RE.sub(" ", text)
-            text = _IPV6_RE.sub(" ", text)
-            text = _QUERY_RE.sub(" ", text)
-            text = _CARD_OR_PHONE_RE.sub(" ", text)
+    if mode == "strict":
+        text = _URL_RE.sub(" ", text)
+        text = _EMAIL_RE.sub(" ", text)
+        text = _WIN_PATH_RE.sub(" ", text)
+        text = _POSIX_PATH_RE.sub(" ", text)
+        text = _IPV4_RE.sub(" ", text)
+        text = _IPV6_RE.sub(" ", text)
+        text = _QUERY_RE.sub(" ", text)
+        text = _CARD_OR_PHONE_RE.sub(" ", text)
     text = " ".join(text.split())
     if is_window_title and text:
         for _ in range(3):
@@ -668,15 +655,14 @@ def _sanitize_media_info(
     raw_artist = raw_media.get("artist") if isinstance(raw_media.get("artist"), str) else ""
 
     source_stem = _normalize_process_stem(raw_source)
-    if mode != "off":
-        for text_val in (raw_source, raw_title, raw_artist):
-            if text_val and _has_privacy_marker(
-                source_stem,
-                _strip_zero_width(text_val).lower(),
-                privacy_mode=mode,
-                allowlist=allowlist,
-            ):
-                return None
+    for text_val in (raw_source, raw_title, raw_artist):
+        if text_val and _has_privacy_marker(
+            source_stem,
+            _strip_zero_width(text_val).lower(),
+            privacy_mode=mode,
+            allowlist=allowlist,
+        ):
+            return None
 
     status = raw_media.get("status", "unknown")
     if type(status) is not str or status not in ALLOWED_MEDIA_STATUSES:

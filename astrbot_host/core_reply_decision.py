@@ -30,6 +30,10 @@ _PRE_GATE_FALLBACK_REASONS = frozenset({
     "laya_resolver_unavailable",
     "laya_no_decision_fields",
     "laya_gpu_unavailable",
+    "laya_circuit_open",
+    "laya_inference_timeout",
+    "laya_http_error",
+    "laya_transport_failed",
 })
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 

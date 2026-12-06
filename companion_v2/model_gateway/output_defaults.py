@@ -12,7 +12,7 @@ instead of a blanket 30000-token reservation:
 - Heavier multi-item or long-form structured tasks (expression learning,
   self-review, memory reflection, diaries, dreams, reading, authoring drafts)
   default to 16384 tokens.
-- Short tasks — replies, pokes, verdicts, ID selection — keep their small budgets.
+- Short tasks — replies, pokes and verdicts — keep their small budgets.
 
 The result is only a registry default: a value the user saved explicitly always
 wins, and routing clamps the default to the selected provider's declared
@@ -41,6 +41,7 @@ COMPACT_STRUCTURED_KINDS = frozenset({
     "proactive.compose",
     "proactive.plan",
     "role.journal.derive",
+    "role.journal.select",
     "role.growth.progress",
     "calendar.plan",
     "screen.interpretation",
@@ -69,8 +70,7 @@ STRUCTURED_TASK_BUDGETS = MappingProxyType({
 # kind -> (thinking factor, absolute floor). Short tasks keep the host default
 # (factor 1, floor 0) unless they need a hard, small ceiling.
 SHORT_TASK_BUDGETS = MappingProxyType({
-    # Nothing but an ID list or a pass/block verdict.
-    "role.journal.select": (1, 0),
+    # Pass/block verdict.
     "proactive.judge": (1, 0),
     # Replies stay deliberately short and low-latency.
     "conversation.reply": (1, 0),

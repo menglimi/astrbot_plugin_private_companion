@@ -168,6 +168,7 @@ class CoreReplyPrompt:
     perception_policy: str | None = None
     native_contact_parts: tuple[tuple[str, int], ...] = ()
     static_contract_features: dict[str, bool] | None = None
+    section_snapshots: tuple[dict, ...] = ()
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
@@ -659,19 +660,32 @@ def _input_received_at(native_input, fallback):
 def build_core_reply_prompt(application, context, native_input, *, at, keyword_materials=(), health_material=None,
                             external_memory=None, private_group_context="", group_trigger=None,
                             official_knowledge_hits=None, include_official_knowledge=None,
-                            laya_decision=None):
+                            laya_decision=None, prewarm=None):
     """Build optional background independently; no failed section blocks reply."""
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
+    section_snapshots = []
     sent_rounds, sent_round_refs, native_contact_parts = {}, {}, []
     measured, started = [], time.monotonic()
     messages = application.messages
     runtime = getattr(application, "runtime", None)
+    valid_prewarm = (
+        prewarm
+        if prewarm is not None
+        and callable(getattr(prewarm, "is_valid_for", None))
+        and prewarm.is_valid_for(getattr(context, "key", ""))
+        else None
+    )
     perception_snapshot = {}
-    try:
-        prompt_overrides = SystemPromptContext(application.runtime).overrides(context)
-    except Exception as error:
-        logger.warning("[CompanionV2] 系统提示词覆盖读取降级 error_type=%s", type(error).__name__)
-        prompt_overrides = {}
+    if valid_prewarm is not None and isinstance(valid_prewarm.perception_settings, dict):
+        perception_snapshot["settings"] = dict(valid_prewarm.perception_settings)
+    if valid_prewarm is not None and isinstance(valid_prewarm.prompt_overrides, dict):
+        prompt_overrides = dict(valid_prewarm.prompt_overrides)
+    else:
+        try:
+            prompt_overrides = SystemPromptContext(application.runtime).overrides(context)
+        except Exception as error:
+            logger.warning("[CompanionV2] 系统提示词覆盖读取降级 error_type=%s", type(error).__name__)
+            prompt_overrides = {}
 
     def system_text(key, default):
         value = str(prompt_overrides.get(key) or "").strip()
@@ -707,6 +721,15 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 blocks.append(rendered)
                 context_blocks.append(block.structured() if isinstance(block, _MaterialSection)
                                       else {"text": rendered.strip()})
+            if stable or include_in_background:
+                material_section = isinstance(block, _MaterialSection)
+                section_snapshots.append({
+                    "section": name,
+                    "title": block.title if material_section else "",
+                    "stable": bool(stable),
+                    "chars": len(rendered),
+                    "item_count": len(block.materials) if material_section else None,
+                })
             sections.append(name)
         return block
 
@@ -729,17 +752,37 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     def role_state():
         from companion_v2.conversation.state_context import ConversationStateContext
+        from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
         from .core_reply_extra_slimmer import window_role_state_schedule
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
         if not materials:
             return ""
+        is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
+        if is_group_scope:
+            sanitized = []
+            for item in materials:
+                if item.purpose == "role_state" and isinstance(item.payload, str):
+                    try:
+                        doc = json.loads(item.payload)
+                        if isinstance(doc, dict) and isinstance(doc.get("simulation"), Mapping):
+                            doc["simulation"] = PrivacyBoundaryEnforcer.strip_private_role_state(
+                                doc["simulation"], scope_kind=ScopeKind.GROUP,
+                            )
+                            item = ContextContribution(
+                                item.contribution_id, item.owner, item.purpose, item.state,
+                                encode(doc), item.source,
+                            )
+                    except (TypeError, ValueError):
+                        pass
+                sanitized.append(item)
+            materials = tuple(sanitized)
         base_instruction = (
             owner.base_instruction(materials)
             if callable(getattr(owner, "base_instruction", None))
             else ConversationStateContext.base_instruction(materials)
         )
-        guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if "reply_cycle" in prompt_overrides else {}
+        guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if ("reply_cycle" in prompt_overrides and not is_group_scope) else {}
         return _material_section(
             "角色当前状态",
             base_instruction + owner.instruction(materials, **guidance),
@@ -748,6 +791,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         )
 
     def expression_preferences():
+        if valid_prewarm is not None and valid_prewarm.expression_preferences_block is not None:
+            return valid_prewarm.expression_preferences_block
         from companion_v2.conversation.reply_settings import GROUP
         from companion_v2.conversation.text_processing import text_policy
         snapshot = application.reply_settings.snapshot(context.actor, context, at)
@@ -760,6 +805,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     optional("expression_preferences", expression_preferences, stable=True)
 
     def task_prompt():
+        if valid_prewarm is not None and valid_prewarm.task_prompt_block is not None:
+            return valid_prewarm.task_prompt_block
         from companion_v2.configuration.models import ConfigLayer, ConfigTarget
         profile = application.router.profiles.get("conversation.reply")
         if profile is None:
@@ -1284,6 +1331,13 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         if keyword_block:
             blocks.append(keyword_block)
             context_blocks.append({"text": keyword_block.strip()})
+            section_snapshots.append({
+                "section": "keyword_materials",
+                "title": "关键词实时材料",
+                "stable": False,
+                "chars": len(keyword_block),
+                "item_count": len(keyword_materials),
+            })
             sections.append("keyword_materials")
             measured.append({"owner": "private_companion.v2", "purpose": "keyword_materials",
                              "state": "ready", "elapsed_ms": 0, "chars": len(keyword_block)})
@@ -1296,11 +1350,14 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             or any(type(value) is not bool for value in options)):
         options = None
     static_contract_features = None
-    try:
-        static_contract_features = _window_static_contract_features(
-            application, context, perception_settings(), at)
-    except Exception:
-        static_contract_features = None
+    if valid_prewarm is not None and isinstance(valid_prewarm.static_contract_features, dict):
+        static_contract_features = dict(valid_prewarm.static_contract_features)
+    else:
+        try:
+            static_contract_features = _window_static_contract_features(
+                application, context, perception_settings(), at)
+        except Exception:
+            static_contract_features = None
     return CoreReplyPrompt(
         instruction=instruction,
         sections=tuple(sections),
@@ -1318,6 +1375,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         perception_policy=prompt_overrides.get("reply_policy"),
         native_contact_parts=tuple(native_contact_parts),
         static_contract_features=static_contract_features,
+        section_snapshots=tuple(section_snapshots),
     )
 
 
@@ -1336,6 +1394,7 @@ async def build_core_reply_prompt_async(
     include_official_knowledge=None,
     laya_decision=None,
     prefetch_readers: Mapping[str, Any] | None = None,
+    prewarm=None,
 ):
     """Async entry point offloading read-only SQLite prefetch and prompt build off the event loop.
 
@@ -1363,4 +1422,5 @@ async def build_core_reply_prompt_async(
         official_knowledge_hits=official_knowledge_hits,
         include_official_knowledge=include_official_knowledge,
         laya_decision=laya_decision,
+        prewarm=prewarm,
     )

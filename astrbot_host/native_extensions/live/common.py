@@ -30,7 +30,7 @@ from astrbot.api.message_components import Plain, Record
 from astrbot.api.provider import ProviderRequest
 from astrbot.core.agent.message import AssistantMessageSegment
 from astrbot_host.astrbot_compat import MainAgentBuildConfig, build_main_agent
-from companion_v2.runtime.windows_job_object import run_subprocess_in_host_job
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.message_type import MessageType
@@ -126,33 +126,59 @@ class LiveNativeExtensionAPI:
         return True
 
     async def start_mouth_sync(self, audio_path: str, *, source: str='native') -> bool:
+        from ...subprocess_kit import resolve_media_binary, run_managed_subprocess_sync, unlink_win_safe
+
         plugin = self._plugin
         path = plugin._normalize_local_audio_path(audio_path)
         if not path or not plugin._is_mouth_sync_enabled():
             return False
         source_key = str(source or 'native').strip()[:80] or 'native'
+        # Copy the audio into a private mouth-sync temp file before returning so
+        # callers (e.g. Together TTS) can immediately clean up their own temp file.
+        owned_copy = ''
+        try:
+            src_path = Path(path)
+            suffix = src_path.suffix or '.bin'
+            owned_copy = str(src_path.with_name(f'{src_path.stem}.msync-{uuid.uuid4().hex[:8]}{suffix}'))
+            await asyncio.to_thread(shutil.copy2, path, owned_copy)
+        except OSError:
+            if owned_copy:
+                unlink_win_safe(owned_copy)
+            owned_copy = ''
+
+        input_path = owned_copy or path
 
         async def run() -> None:
-            prepared_path = path
+            prepared_path = input_path
             cleanup_path = ''
             try:
-                if Path(path).suffix.lower() != '.wav':
-                    ffmpeg = shutil.which('ffmpeg')
+                if Path(input_path).suffix.lower() != '.wav':
+                    ffmpeg = resolve_media_binary('ffmpeg')
                     if not ffmpeg:
                         logger.debug('[嘴型] Together 音频不是 wav 且未找到 ffmpeg，跳过嘴型联动')
                         return
-                    cleanup_path = str(Path(path).with_name(f'{Path(path).stem}.mouth-{uuid.uuid4().hex[:8]}.wav'))
-                    result = await asyncio.to_thread(run_subprocess_in_host_job, [ffmpeg, '-y', '-loglevel', 'error', '-i', path, '-ac', '1', '-ar', '24000', cleanup_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0)
+                    cleanup_path = str(Path(input_path).with_name(f'{Path(input_path).stem}.mouth-{uuid.uuid4().hex[:8]}.wav'))
+                    try:
+                        result = await asyncio.to_thread(
+                            run_managed_subprocess_sync,
+                            [ffmpeg, '-nostdin', '-y', '-loglevel', 'error', '-i', input_path, '-ac', '1', '-ar', '24000', cleanup_path],
+                            timeout=30.0,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE,
+                            host_job_attacher=attach_process_to_host_job,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        logger.warning('[嘴型] ffmpeg 转换嘴型音频超时或失败')
+                        return
                     if result.returncode != 0 or not os.path.isfile(cleanup_path):
                         return
                     prepared_path = cleanup_path
                 await plugin._run_mouth_sync(prepared_path)
             finally:
                 if cleanup_path:
-                    try:
-                        os.remove(cleanup_path)
-                    except OSError:
-                        pass
+                    unlink_win_safe(cleanup_path)
+                if owned_copy:
+                    unlink_win_safe(owned_copy)
         task = asyncio.create_task(run())
         plugin._mouth_sync_tasks.add(task)
         tasks = plugin._external_mouth_sync_tasks.setdefault(source_key, set())

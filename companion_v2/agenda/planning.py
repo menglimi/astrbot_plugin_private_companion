@@ -14,6 +14,7 @@ from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.sap_json_repair import validate_against_schema_hint
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
+from companion_v2.foundation.worker_reaping import reap_done_workers
 from companion_v2.identity_policy.interventions import (CALENDAR_INTERVENTION,
     REST_WAKE_INTERVENTION, require_capability)
 from companion_v2.model_gateway.models import ModelTaskProfile
@@ -28,7 +29,6 @@ from companion_v2.role_work.background_prefix import (
 )
 from companion_v2.role_work.state.continuity import (
     read_active_life_lease,
-    read_recent_self_utterances,
 )
 from companion_v2.role_work.state.ownership import role_schedule_key
 from companion_v2.storage.models import OperationState
@@ -589,7 +589,7 @@ class CalendarPlanning:
         plan_updated = str(series.get("updated_at") or "")
         if not plan_updated:
             return True
-        # Check if role state, active life_lease, or cross-channel self-utterances moved since plan creation.
+        # Revisit detailed entries when the role state or activity timing changes.
         try:
             state_record = self.app.role_state.records.get(context, "current")
             if isinstance(state_record, dict) and str(state_record.get("updated_at") or "") > plan_updated:
@@ -598,9 +598,6 @@ class CalendarPlanning:
             pass
         lease = read_active_life_lease(self.runtime, context, now=at)
         if isinstance(lease, dict) and str(lease.get("updated_at") or "") > plan_updated:
-            return True
-        utterances = read_recent_self_utterances(self.runtime, context, now=at)
-        if any(str(u.get("at") or "") > plan_updated for u in utterances):
             return True
         return False
 
@@ -645,11 +642,14 @@ class CalendarPlanning:
     def advance(self):
         if self.closed:
             return
-        for key, worker in tuple(self.workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.result()
-                del self.workers[key]
+        reap_done_workers(
+            self.workers,
+            on_error=lambda key, _worker, exc: self.results.__setitem__(
+                key,
+                {"state": "failed", "code": getattr(exc, "code", None) or "planning_worker_failed"},
+            ),
+            label="calendar_planning",
+        )
         if self.workers or KIND not in self.gateway.router.profiles:
             return
         groups = self._role_bindings()
@@ -759,6 +759,6 @@ class CalendarPlanning:
             await asyncio.wait(tuple(self.workers.values()), timeout=0.25)
         for key, worker in tuple(self.workers.items()):
             if worker.done():
+                self.workers.pop(key, None)
                 if not worker.cancelled():
                     worker.exception()
-                del self.workers[key]

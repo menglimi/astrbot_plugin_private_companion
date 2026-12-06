@@ -1,13 +1,13 @@
 {
   "schema": "companion.native-capability-baseline.v1",
-  "package_version": "7.5.5",
+  "package_version": "7.5.7",
   "artifact_hashes": {
     "content": "667caad4526e0a4f8e0ccbae4887e2325bf0dfd4fe755475353cd69588e2ad06",
-    "game": "ed1ed83df2da727a80afe904aae9c67851f25f9ba840677fb7558fa1aec3a111",
-    "image": "5dd1b4dee4c02731e5a7401b3bed4eb642123fc5666b50d34bd172668aa60245",
+    "game": "454a12adcaa14d6e6eb3f5016bc90b02eb6545a0bc2ec52a6e6b5c6614b1a81e",
+    "image": "30ca60a622193aad382359f8a4d481f294110527c46b48485d1c98213af979b5",
     "live": "223ff54b48dab26232027e4763c2a6999a944e254e48f0cb215d2ce235238c92",
     "reality": "b5b108962cd88d31a2eea4aeaaad107cf2d7b5998739406e52e6e576d943f37d",
     "screen": "a94791807019e0b2ac94b085361b8ca85965c8cda9a9d4af0ca18500ef8804fd",
-    "together": "19f2f12ecbff989b20314813c438d60ba01c3e590c206fa7d3ae623ec479161b"
+    "together": "91a0b9db2e7cb2e7ebf934438bcddda759eb18db178e490c6d821e523afdffe8"
   }
 }

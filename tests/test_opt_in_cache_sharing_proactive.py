@@ -276,7 +276,9 @@ class SanitizationAndHistoryUnitTests(unittest.TestCase):
         # main.py must never call bare asyncio.create_task(...persist_snapshot...).
         main_src = (REPO_ROOT / "main.py").read_text(encoding="utf-8-sig")
         self.assertNotIn("create_task(asyncio.to_thread(prefix_cache.persist_snapshot", main_src)
-        self.assertIn("prefix_cache.schedule_persist(", main_src)
+        self.assertTrue("application.proactive.record_foreground_prefix(" in main_src)
+        service_src = (REPO_ROOT / "companion_v2/proactive/service.py").read_text(encoding="utf-8")
+        self.assertTrue("cache.schedule_persist(snapshot, submit=submit)" in service_src)
 
 
 class CacheSharingIntegrationTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCase):
@@ -301,6 +303,19 @@ class CacheSharingIntegrationTests(ContactScheduleFixture, unittest.IsolatedAsyn
             ),
             base_ctx.audience,
         )
+
+    async def test_foreground_only_records_prefix_after_opt_in(self):
+        app = await self.enabled()
+        ctx = self.contact_context()
+        persona = "你是安静的讲述者。"
+        await app.proactive.record_foreground_prefix(ctx, role_instruction=persona)
+        self.assertIsNone(app.foreground_prefix_cache.get_cached(ctx, role_instruction=persona))
+
+        self.settings(app, {"cache_sharing_proactive": True}).unwrap()
+        await app.proactive.record_foreground_prefix(ctx, role_instruction=persona)
+        snapshot = app.foreground_prefix_cache.get_cached(ctx, role_instruction=persona)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot.system_prompt, persona)
 
     async def test_default_off_uses_standard_path_and_opt_in_preserves_all_materials_and_alternation(self):
         recorded_wires: list = []

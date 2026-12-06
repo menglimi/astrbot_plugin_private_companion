@@ -138,13 +138,23 @@ def _split_cookie_pairs(text):
         yield fields
 
 
+def _strip_cookie_ctl(value) -> str:
+    return str(value).replace("\r", "").replace("\n", "").replace("\x00", "")
+
+
 def _normalize_name(name):
-    return FIELD_ALIASES.get(str(name).strip().lower(), str(name).strip().lower())
+    cleaned = _strip_cookie_ctl(name).strip().lower()
+    return FIELD_ALIASES.get(cleaned, cleaned)
 
 
 def normalize_cookie_fields(fields):
-    normalized = {_normalize_name(key): str(value).strip().strip('"')
-                  for key, value in dict(fields or {}).items() if str(key).strip()}
+    normalized = {}
+    for key, value in dict(fields or {}).items():
+        clean_key = _normalize_name(key)
+        if not clean_key:
+            continue
+        clean_val = _strip_cookie_ctl(value).strip().strip('"')
+        normalized[clean_key] = clean_val
     if normalized.get("uin") and not normalized.get("p_uin"):
         normalized["p_uin"] = normalized["uin"]
     if normalized.get("p_uin") and not normalized.get("uin"):
@@ -165,7 +175,13 @@ def has_identity_and_secret(fields):
 
 
 def cookie_header(fields):
-    return "; ".join(f"{key}={value}" for key, value in (fields or {}).items() if value)
+    parts = []
+    for key, value in (fields or {}).items():
+        clean_key = _strip_cookie_ctl(key).strip()
+        clean_val = _strip_cookie_ctl(value).strip()
+        if clean_key and clean_val:
+            parts.append(f"{clean_key}={clean_val}")
+    return "; ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -317,7 +333,7 @@ def _js_object_to_json(text):
         if character == ":":
             probe = _skip_ignored(text, index + 1)
             if probe < length and text[probe] in ",}]":
-                out.append("null")
+                out.append(":null")
                 index += 1
                 continue
         word = re.match(r"[A-Za-z_$][A-Za-z0-9_$]*", text[index:])
@@ -326,6 +342,8 @@ def _js_object_to_json(text):
             probe = _skip_ignored(text, index + len(token))
             if probe < length and text[probe] == ":":
                 out.append(json.dumps(token, ensure_ascii=True))
+            elif token in ("true", "false", "null"):
+                out.append(token)
             elif token in ("undefined", "NaN", "Infinity"):
                 out.append("null")
             else:

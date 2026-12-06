@@ -388,16 +388,25 @@ async def attach_v2_relationship_authority_async(
     profile_fields: dict[str, Any] | None = None
 
     if should_read_profile and application is not None:
-        messages = getattr(application, "messages", None)
-        owner = getattr(messages, "relationship_profile_context", None)
-        if callable(getattr(owner, "capture", None)):
-            observed_at = now() if callable(now) else None
-            live_available, profile_fields = await asyncio.to_thread(
-                read_v2_relationship_profile_fields,
-                application,
-                context,
-                at=observed_at,
-            )
+        prewarm_rel = prepared.get("_prewarm_relationship_profile")
+        if (
+            isinstance(prewarm_rel, Mapping)
+            and prewarm_rel.get("context_key") == context.key
+        ):
+            live_available = bool(prewarm_rel.get("live"))
+            raw_fields = prewarm_rel.get("fields")
+            profile_fields = dict(raw_fields) if isinstance(raw_fields, Mapping) else None
+        else:
+            messages = getattr(application, "messages", None)
+            owner = getattr(messages, "relationship_profile_context", None)
+            if callable(getattr(owner, "capture", None)):
+                observed_at = now() if callable(now) else None
+                live_available, profile_fields = await asyncio.to_thread(
+                    read_v2_relationship_profile_fields,
+                    application,
+                    context,
+                    at=observed_at,
+                )
 
     authority = build_v2_relationship_authority(
         prepared,

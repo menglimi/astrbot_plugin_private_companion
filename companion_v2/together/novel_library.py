@@ -14,9 +14,12 @@ import sqlite3
 import threading
 import time
 from typing import Any, Iterator
+from urllib.parse import unquote
 import uuid
 import zipfile
 from xml.etree import ElementTree
+
+MAX_EPUB_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 
 
 _CHAPTER_RE = re.compile(
@@ -229,6 +232,52 @@ class NovelLibrary:
                 """
             )
 
+    def close(self) -> None:
+        """Release cached metadata when this library is evicted from an LRU pool."""
+        with self._lock:
+            self._chapter_list_cache.clear()
+            self._chapter_cache.clear()
+
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        hasher = hashlib.sha256()
+        with path.open("rb") as stream:
+            while chunk := stream.read(65536):
+                hasher.update(chunk)
+        return hasher.hexdigest()
+
+    def import_file(self, filename: str, file_path: Path) -> dict[str, Any]:
+        """Import a novel from an on-disk staged file without double-buffering upload chunks."""
+        source = Path(file_path)
+        safe_name = Path(str(filename or "novel.txt")).name
+        suffix = Path(safe_name).suffix.lower()
+        if suffix not in {".txt", ".md", ".markdown", ".epub"}:
+            raise ValueError("目前仅支持 TXT、Markdown 和 EPUB 小说")
+        size = source.stat().st_size if source.is_file() else 0
+        if size <= 0:
+            raise ValueError("上传的小说文件为空")
+        if size > self.max_upload_bytes:
+            raise ValueError(f"小说文件不能超过 {self.max_upload_bytes // 1024 // 1024} MB")
+        digest = self._sha256_file(source)
+        existing = self.get_book_by_hash(digest)
+        if existing:
+            return {**existing, "duplicate": True}
+        if suffix == ".epub":
+            title, author, chapters = self._parse_epub_source(source, fallback_title=Path(safe_name).stem)
+        else:
+            text = _decode_text(source.read_bytes())
+            title, author = Path(safe_name).stem[:160] or "未命名小说", ""
+            chapters = _split_plain_text(text, markdown=suffix in {".md", ".markdown"})
+        return self._persist_imported_book(
+            suffix=suffix,
+            digest=digest,
+            title=title,
+            author=author,
+            chapters=chapters,
+            source_file=source,
+            source_bytes=None,
+        )
+
     def import_bytes(self, filename: str, data: bytes) -> dict[str, Any]:
         safe_name = Path(str(filename or "novel.txt")).name
         suffix = Path(safe_name).suffix.lower()
@@ -248,6 +297,27 @@ class NovelLibrary:
             text = _decode_text(data)
             title, author = Path(safe_name).stem[:160] or "未命名小说", ""
             chapters = _split_plain_text(text, markdown=suffix in {".md", ".markdown"})
+        return self._persist_imported_book(
+            suffix=suffix,
+            digest=digest,
+            title=title,
+            author=author,
+            chapters=chapters,
+            source_file=None,
+            source_bytes=data,
+        )
+
+    def _persist_imported_book(
+        self,
+        *,
+        suffix: str,
+        digest: str,
+        title: str,
+        author: str,
+        chapters: list[tuple[str, str]],
+        source_file: Path | None,
+        source_bytes: bytes | None,
+    ) -> dict[str, Any]:
         chapters = [(str(title_ or "").strip()[:160], _normalize_text(content)) for title_, content in chapters]
         chapters = [(title_, content) for title_, content in chapters if content]
         if not chapters:
@@ -258,7 +328,11 @@ class NovelLibrary:
         source_dir = self.books_dir / book_id
         source_dir.mkdir(parents=True, exist_ok=False)
         source_path = source_dir / f"source{suffix}"
-        source_path.write_bytes(data)
+        if source_file is not None:
+            import shutil as _shutil
+            _shutil.copyfile(source_file, source_path)
+        else:
+            source_path.write_bytes(source_bytes or b"")
         now = time.time()
         paragraph_count = 0
         try:
@@ -299,30 +373,70 @@ class NovelLibrary:
             raise
         return {**self.get_book(book_id), "duplicate": False}
 
+    @staticmethod
+    def _read_zip_member_bounded(
+        archive: zipfile.ZipFile,
+        member_name: str,
+        budget: list[int],
+    ) -> bytes:
+        """Stream-decompress one ZIP entry enforcing a real byte budget (anti-ZIP-bomb)."""
+        chunks: list[bytes] = []
+        with archive.open(member_name, "r") as stream:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                budget[0] -= len(chunk)
+                if budget[0] < 0:
+                    raise ValueError("EPUB 解压后的内容异常大，已停止导入")
+                chunks.append(chunk)
+        return b"".join(chunks)
+
     def _parse_epub(self, data: bytes, *, fallback_title: str) -> tuple[str, str, list[tuple[str, str]]]:
+        return self._parse_epub_source(io.BytesIO(data), fallback_title=fallback_title)
+
+    def _parse_epub_source(
+        self,
+        source: Path | io.BytesIO,
+        *,
+        fallback_title: str,
+    ) -> tuple[str, str, list[tuple[str, str]]]:
         try:
-            archive = zipfile.ZipFile(io.BytesIO(data))
-        except zipfile.BadZipFile as exc:
+            archive = zipfile.ZipFile(source)
+        except (zipfile.BadZipFile, OSError) as exc:
             raise ValueError("EPUB 文件损坏或不是有效的 EPUB") from exc
         with archive:
             members = archive.infolist()
-            if len(members) > 20000 or sum(item.file_size for item in members) > self.max_upload_bytes * 20:
+            max_decompressed = min(MAX_EPUB_DECOMPRESSED_BYTES, self.max_upload_bytes * 20)
+            if len(members) > 20000 or sum(item.file_size for item in members) > max_decompressed:
                 raise ValueError("EPUB 解压后的内容异常大，已停止导入")
             for item in members:
                 path = Path(item.filename.replace("\\", "/"))
                 if path.is_absolute() or ".." in path.parts:
                     raise ValueError("EPUB 包含不安全的文件路径")
+            remaining_budget = [max_decompressed]
             try:
-                container = ElementTree.fromstring(archive.read("META-INF/container.xml"))
+                container_raw = self._read_zip_member_bounded(archive, "META-INF/container.xml", remaining_budget)
+                container = ElementTree.fromstring(container_raw)
                 rootfile = next(
                     element.attrib.get("full-path", "")
                     for element in container.iter()
                     if element.tag.rsplit("}", 1)[-1] == "rootfile"
                 )
-                package_data = archive.read(rootfile)
+                rootfile_norm = unquote(rootfile).replace("\\", "/")
+                if Path(rootfile_norm).is_absolute() or ".." in Path(rootfile_norm).parts:
+                    raise ValueError("EPUB 包含不安全的文件路径")
+                try:
+                    package_data = self._read_zip_member_bounded(archive, rootfile, remaining_budget)
+                except KeyError:
+                    package_data = self._read_zip_member_bounded(archive, rootfile_norm, remaining_budget)
+                    rootfile = rootfile_norm
             except (KeyError, StopIteration, ElementTree.ParseError) as exc:
                 raise ValueError("EPUB 缺少有效的书籍目录") from exc
-            package = ElementTree.fromstring(package_data)
+            try:
+                package = ElementTree.fromstring(package_data)
+            except ElementTree.ParseError as exc:
+                raise ValueError("EPUB 书籍清单 XML 格式无效") from exc
             title = fallback_title
             author = ""
             manifest: dict[str, str] = {}
@@ -347,10 +461,28 @@ class NovelLibrary:
                 href = manifest.get(identifier)
                 if not href:
                     continue
-                member = (base / href.split("#", 1)[0]).as_posix()
+                raw_href = href.split("#", 1)[0]
+                decoded_href = unquote(raw_href)
+                candidates = []
+                for candidate_href in (decoded_href, raw_href):
+                    candidate_path = Path(candidate_href.replace("\\", "/"))
+                    if candidate_path.is_absolute() or ".." in candidate_path.parts:
+                        continue
+                    member = (base / candidate_path).as_posix()
+                    if member not in candidates:
+                        candidates.append(member)
+                raw_chapter = None
+                for member in candidates:
+                    try:
+                        raw_chapter = self._read_zip_member_bounded(archive, member, remaining_budget)
+                        break
+                    except KeyError:
+                        continue
+                if raw_chapter is None:
+                    continue
                 try:
-                    document = _decode_text(archive.read(member))
-                except (KeyError, ValueError):
+                    document = _decode_text(raw_chapter)
+                except ValueError:
                     continue
                 chapter_text = _html_to_text(document)
                 if not chapter_text:

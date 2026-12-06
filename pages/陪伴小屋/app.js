@@ -38,9 +38,15 @@ const initial = {
   diary:'下午的阳光落在书页上，刚好照亮了那句读了两遍的话。\n\n我把杯子挪到窗边，继续读了几页。没有急着读完，喜欢的句子就留在便签里。\n\n晚一些想出去走走。也许会路过那家还没进去过的小书店。',
   activityPaused:false,
 };
+function safeLocalGet(key){
+  try{const store=typeof localStorage!=='undefined'?localStorage:window.localStorage;return store&&typeof store.getItem==='function'?store.getItem(key):null;}catch{return null;}
+}
+function safeLocalSet(key,value){
+  try{const store=typeof localStorage!=='undefined'?localStorage:window.localStorage;if(!store||typeof store.setItem!=='function')return false;store.setItem(key,String(value));return true;}catch{return false;}
+}
 let state = structuredClone(initial);
 try {
-  const data = JSON.parse(localStorage.getItem(KEY) || localStorage.getItem(LEGACY_KEY) || 'null');
+  const data = JSON.parse(safeLocalGet(KEY) || safeLocalGet(LEGACY_KEY) || 'null');
   if(data) state={...state,...data,configSnapshotVersion:configSnapshot.version,modules:data.configSnapshotVersion===configSnapshot.version?{...state.modules,...data.modules}:state.modules};
 } catch {}
 delete state.preferences;
@@ -69,14 +75,12 @@ let outputTabId='visual';
 let selfProfileSection='identity';
 const PERSONA_MODE_IDS=['questionnaire','create','optimize'];
 function readPersonaRecreationMode(){
-  try{
-    const saved=typeof localStorage!=='undefined'&&localStorage?localStorage.getItem('companion.persona-mode'):null;
-    return PERSONA_MODE_IDS.includes(saved)?saved:'questionnaire';
-  }catch{return 'questionnaire';}
+  const saved=safeLocalGet('companion.persona-mode');
+  return PERSONA_MODE_IDS.includes(saved)?saved:'questionnaire';
 }
 function savePersonaRecreationMode(mode){
   if(!PERSONA_MODE_IDS.includes(mode))return;
-  try{if(typeof localStorage!=='undefined'&&localStorage)localStorage.setItem('companion.persona-mode',mode);}catch{}
+  safeLocalSet('companion.persona-mode',mode);
 }
 let personaRecreationMode=readPersonaRecreationMode();
 let personaGuideOpen=false;
@@ -106,7 +110,7 @@ const HOST='astrbot_plugin_private_companion';
 let hostConnection={state:'checking',label:'陪伴小屋 · 正在连接',detail:'正在读取角色与会话…'};
 let integrationSnapshot=null;
 let hostProbeVersion=0;
-function persist(){try{localStorage.setItem(KEY,JSON.stringify(state));return true;}catch{return false;}}
+function persist(){try{return safeLocalSet(KEY,JSON.stringify(state));}catch{return false;}}
 function saved(message){toast(persist()?message:`${message}；此环境仅保留至页面关闭`);}
 const roomLayoutLoads = new Map();
 function loadRoomLayout(){
@@ -531,7 +535,7 @@ function publishCatalogSnapshot(){
       detail:hostConnection.detail,targets:targets.length,roles:roles.length,
       private_targets:targets.filter(target=>target.scope_kind==='private').length,
       group_targets:targets.filter(target=>target.scope_kind==='group').length};
-    localStorage.setItem('companion-catalog-snapshot',JSON.stringify(snapshot));
+    safeLocalSet('companion-catalog-snapshot',JSON.stringify(snapshot));
   }catch{}
 }
 function updateHostChrome(){
@@ -557,10 +561,17 @@ function updateRailBrand(){
   if(brand.dataset.outfitSource===(src||''))return;
   brand.dataset.outfitSource=src||'';
   if(src===null){
+    const wasOutfit=brand.classList.contains('rail-outfit');
     brand.classList.remove('rail-outfit');
-    brand.innerHTML=`<span class="brand-symbol">${I('house')}</span><span>陪伴小屋</span>`;
-    icons();
-    window.CompanionBrandIcon?.applyToDom?.();
+    if(wasOutfit||!brand.querySelector('.brand-symbol')){
+      const brandState=window.CompanionBrandIcon?.state?.();
+      const hasCustom=Boolean(brandState?.custom&&brandState?.data_url);
+      brand.innerHTML=hasCustom
+        ?'<span class="brand-symbol has-custom-icon"></span><span>陪伴小屋</span>'
+        :`<span class="brand-symbol">${I('house')}</span><span>陪伴小屋</span>`;
+      if(!hasCustom)icons();
+    }
+    window.CompanionBrandIcon?.applyToDom?.({skipIfUnchanged:true});
     return;
   }
   brand.classList.add('rail-outfit');
@@ -852,18 +863,23 @@ function renderShellSide(){
       if(nextAge!==shellSideAge)ageNode.textContent=nextAge;
       if(nextSchedule!==shellSideSchedule&&agendaHost.innerHTML!==nextSchedule){
         const previous=agendaHost.querySelector?.('.home-agenda-scroll');
+        const previousFocusKey=previous?.dataset?.agendaFocusKey||'';
         const scrollTop=previous?.scrollTop||0;
         const restoreFocus=previous?.contains?.(document.activeElement)||false;
         agendaHost.innerHTML=nextSchedule;
         const current=agendaHost.querySelector?.('.home-agenda-scroll');
-        if(current){current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
-        window.CompanionHomeSidebar?.syncScrollFade?.(agendaHost);
+        const sameFocus=Boolean(previous&&current&&previousFocusKey===(current.dataset?.agendaFocusKey||''));
+        if(current){if(sameFocus)current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
+        window.CompanionHomeSidebar?.syncScrollFade?.(agendaHost,{preserveUserScroll:sameFocus});
       }
       shellSideAge=nextAge;
       shellSideSchedule=nextSchedule;
       return;
     }
   }
+  const previousAgenda=host.querySelector?.('.home-agenda-scroll');
+  const previousFocusKey=previousAgenda?.dataset?.agendaFocusKey||'';
+  const previousScrollTop=previousAgenda?.scrollTop||0;
   host.innerHTML=nextHint+homeStateBand()+homeScheduleBand();
   shellSideHost=host;
   shellSideHint=nextHint;
@@ -871,7 +887,10 @@ function renderShellSide(){
   shellSideAge=nextAge;
   shellSideSchedule=nextSchedule;
   icons(host);
-  window.CompanionHomeSidebar?.syncScrollFade?.(host);
+  const currentAgenda=host.querySelector?.('.home-agenda-scroll');
+  const sameFocus=Boolean(previousAgenda&&currentAgenda&&previousFocusKey===(currentAgenda.dataset?.agendaFocusKey||''));
+  if(currentAgenda&&sameFocus)currentAgenda.scrollTop=previousScrollTop;
+  window.CompanionHomeSidebar?.syncScrollFade?.(host,{preserveUserScroll:sameFocus});
 }
 let homeAgendaClockTimer=null;
 function refreshHomeStateAge(){
@@ -892,13 +911,15 @@ async function refreshHomeAgendaClock(refresh=false){
   const next=scheduleCard();
   if(host.innerHTML!==next){
     const previous=host.querySelector('.home-agenda-scroll');
+    const previousFocusKey=previous?.dataset?.agendaFocusKey||'';
     const scrollTop=previous?.scrollTop||0;
     const restoreFocus=previous?.contains(document.activeElement)||false;
     host.innerHTML=next;
     shellSideSchedule=next;
     const current=host.querySelector('.home-agenda-scroll');
-    if(current){current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
-    window.CompanionHomeSidebar?.syncScrollFade?.(host);
+    const sameFocus=Boolean(previous&&current&&previousFocusKey===(current.dataset?.agendaFocusKey||''));
+    if(current){if(sameFocus)current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
+    window.CompanionHomeSidebar?.syncScrollFade?.(host,{preserveUserScroll:sameFocus});
   }
 }
 function armHomeAgendaClock(){
@@ -2516,7 +2537,12 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
 }
 /* 仪表盘与其他页面入口共用配置定位；模型、TTS 与生图也在下方的同一工作区编辑。 */
 /* 地址栏用的公开名是 openPerceptionTab；activate 留着兼容现有调用。 */
-window.CompanionPerceptionTabs={activate:activatePerceptionTab,openPerceptionTab:activatePerceptionTab,closeSingle:closePerceptionSingle};
+function openPerceptionSingleGroup(){
+  const activePage=document.querySelector('[data-perception-page]:not([hidden])');
+  const dest=activePage?.dataset?.perceptionPage;
+  if(dest)activatePerceptionTab(dest,{focus:true,scroll:true});
+}
+window.CompanionPerceptionTabs={activate:activatePerceptionTab,openPerceptionTab:activatePerceptionTab,closeSingle:closePerceptionSingle,openSingleGroup:openPerceptionSingleGroup};
 /* 现实触及页的竖列导航：左侧一条分组栏，右侧只显示当前分组。
    分组用的是页面内已有的挂载点，切换只改可见性，不动各自的读写通道。 */
 function selectRealitySection(section){
@@ -2543,7 +2569,7 @@ function renderPerceptionOriginal(){
   return `<div class="perception-page">
     <div id="perceptionOverviewWorkspace" class="perception-overview-workspace">${consoleLoading('正在读取此刻可用的上下文…')}</div>
     <div id="perceptionConfigEmpty" class="perception-config-empty">
-      ${I('mouse-pointer-click')}<span><strong>点击上方任意条目</strong>，在下方单独展开这一项的配置；不会展开整个分类。</span>
+      ${I('mouse-pointer-click')}<span><strong>点击上方任意感知卡片</strong>，在下方单独展开该项的实况详情与配置；也可点击分区右侧「分区设置」展开整组。</span>
     </div>
     <div id="perceptionConfigWorkspace" class="perception-config-workspace" hidden>
       <nav class="perception-config-nav" role="tablist" aria-label="感知设置">
@@ -2554,13 +2580,16 @@ function renderPerceptionOriginal(){
         <button id="perception-tab-external" type="button" role="tab" aria-selected="false" aria-controls="perception-page-external" data-perception-tab="config-news">${I('layers-3')}外部与记录</button>
       </nav>
       <div id="perceptionSingleItemHead" class="perception-single-item-head" hidden>
-        <button type="button" class="perception-single-back" onclick="window.CompanionPerceptionTabs?.closeSingle?.()">${I('arrow-left')}<span>返回感知总览</span></button>
+        <button type="button" class="perception-single-back" data-perception-close-single>${I('arrow-left')}<span>返回感知总览</span></button>
         <div class="perception-single-crumb" aria-label="当前位置">
           <span id="perceptionSingleItemGroup" class="perception-single-group">单项配置</span>
           <span class="perception-single-sep" aria-hidden="true">/</span>
           <strong id="perceptionSingleItemTitle"></strong>
         </div>
-        <span id="perceptionSingleItemStatus" class="perception-single-status" hidden></span>
+        <div class="perception-single-actions">
+          <span id="perceptionSingleItemStatus" class="perception-single-status" hidden></span>
+          <button type="button" class="perception-single-jump" data-perception-open-group><span>展开整组</span>${I('chevron-right')}</button>
+        </div>
       </div>
       <div id="perceptionSingleItemPreview" class="perception-single-preview" hidden></div>
     <div class="perception-config-panels">
@@ -6744,7 +6773,7 @@ const searchIndex=[
   ['语义目录','全局语义模型策略与观察素材分类','library','manage','learning',{subtab:'semantic',aliases:['全局语义策略','语义素材']}],
   ['每日复盘','角色每日自我复盘开关与历史复盘记录','history','manage','learning',{subtab:'reflection',aliases:['自我复盘','每日反思','插件复盘','self_review']}],
   ['感知','感知仪表盘、时空环境、模型能力、现实触及、外部资讯、健康与撤回记录','scan-eye','manage','perception',{aliases:['感知仪表盘','感知总览','环境','历法','撤回','余额','健康感知','时空与环境']}],
-  ['日期与历法','当前日期时区、节假日、农历、节气与黄历上下文设置','calendar-days','manage','perception',{perceptionTab:'config-environment:perception-detail-calendar',aliases:['历法','日历','节气','黄历','农历','日期设置']}],
+  ['日期与历法','当前日期时区、节假日、调休、农历、节气与黄历上下文设置','calendar-days','manage','perception',{perceptionTab:'config-environment:perception-detail-calendar',aliases:['历法','日历','节气','黄历','农历','日期设置','节假日调休','海外时区','夏令时','本地时间策略']}],
   ['外部资讯','外部资讯来源、网络探索与每日资讯池配置','newspaper','manage','perception',{perceptionTab:'config-news:perception-detail-external',aliases:['资讯来源','AI 资讯','网络探索','外部资讯与检索','每日资讯']}],
   ['现实触及','屏幕读取、手机摄像头授权与米家家居','radio','manage','perception',{perceptionTab:'config-screen',aliases:['屏幕','摄像头','米家','设备授权']}],
   ['理解','图片、视频、文件、网页与合并转发理解','brain-circuit','manage','understanding',{understandingTab:'overview',aliases:['图片理解','视频理解','文件理解','网页理解','合并转发']}],
@@ -6753,35 +6782,42 @@ const searchIndex=[
   ['行动','QQ 空间能力开关、频控与主题策略、发说说与拓展行动能力','play','manage','action',{aliases:['QQ 空间','说说','好友动态','空间','空间能力开关','频控与主题策略']}],
   ['主动联系','主动契机、强度档位、联系节律盘、晨间唤醒与开口闸门','heart-handshake','manage','contact',{contactView:'dial',aliases:['节律盘','免打扰','晨间唤醒','契机','开口闸门','强度档位','主动联系强度','联系节奏']}],
   ['主动检视','查看主动联系素材池、外部素材、历史主动记录与触发诊断','sparkles','manage','contact',{contactView:'materials',aliases:['素材与主动检视','外部素材','主动记录','主动素材池','内部记录']}],
-  ['表达','文字风格与分段、语音朗读、表情配图与平台动作','message-square-more','manage','expression',{subtab:'text',aliases:['文字风格','分段','语音朗读','表情配图','平台动作','戳一戳']}],
+  ['表达','文字风格与分段、语音朗读、表情配图、群聊降噪与平台动作','message-square-more','manage','expression',{subtab:'text',aliases:['文字风格','分段','语音朗读','表情配图','平台动作','戳一戳']}],
+  ['群聊降噪','控制群聊高频刷屏与无效噪音触发的去噪策略','volume-x','manage','expression',{expressionModule:'expression-group',aliases:['群消息降噪','群聊表达去噪','群聊表达']}],
   ['产出','图像生成触发、额度审核与模型路线','shapes','manage','output',{outputTab:'visual',aliases:['生图','图像生成','生图触发']}],
   ['产出图库','查看、筛选、导出与管理当前角色与群聊已生成的图片','images','manage','output',{outputTab:'gallery',aliases:['相册','图库','生图相册','群聊相册','来源筛选','图库导出']}],
   ['参考素材与衣柜','参考图、衣柜穿搭与素材管理','shirt','manage','output',{outputTab:'materials',aliases:['参考图','衣柜','穿搭','素材']}],
   ['创作与作品','Content 作品库、原生创作与作品预览','book-open','manage','output',{outputTab:'creation',aliases:['作品库','创作书架','Content','原稿','小说']}],
-  ['模型与连接','功能任务路由、主备模型与后台任务预算','sliders-horizontal','manage','models',{subtab:'fn',aliases:['任务模型','功能模型','模型路由','模型管理','陪伴通用模型','备用模型']}],
-  ['语音模型','TTS 语音服务、发音人音色与试听','audio-lines','manage','models',{subtab:'voice',aliases:['TTS','发音人','音色','语音服务']}],
+  ['模型与连接','功能任务路由、主备模型、替换策略、失效模型体检与后台任务预算','sliders-horizontal','manage','models',{subtab:'fn',aliases:['任务模型','功能模型','模型路由','模型管理','陪伴通用模型','备用模型','替换策略','高价时段','失效模型替换','模型体检']}],
+  ['语音模型','TTS 语音服务、分渠道覆盖、发音人音色与试听','audio-lines','manage','models',{subtab:'voice',aliases:['TTS','发音人','音色','语音服务','语音渠道覆盖']}],
   ['生图模型','在线生图、ComfyUI 与 SD WebUI 连接','image','manage','models',{subtab:'image',aliases:['ComfyUI','SD WebUI','文生图','改图','画图']}],
   ['联网搜索模型','DeepSeek 与外置联网搜索服务配置','globe','manage','models',{subtab:'search',aliases:['联网搜索','搜索服务','DeepSeek 搜索','网页搜索']}],
-  ['计价与汇率','模型单价配置、币种显示与实时汇率','coins','manage','models',{subtab:'pricing',aliases:['模型单价','单价','汇率','费用','价格','成本']}],
+  ['计价与汇率','模型单价配置、阶梯定价、按次计价、币种显示与实时汇率','coins','manage','models',{subtab:'pricing',aliases:['模型单价','单价','汇率','费用','价格','成本','太费钱','省钱','阶梯定价','按调用轮次计价']}],
   ['额度看板','多站点余额监控、订阅余量与滚动窗口、指定主站、双单位切换与陪伴余额感知联动','wallet-cards','manage','models',{subtab:'quota',aliases:['多站点余额','中转站余额','NewAPI 额度','神人站','余额看板','指定主站','主站','主站点','切换主站','账户余额','订阅余量','订阅窗口','滚动窗口','5小时窗口','quota']}],
-  ['Laya 决策模型','Laya / Gemini Decision 决策接口、连接测试与运行日志','cpu','manage','models',{subtab:'laya',aliases:['Laya','外置决策','Gemini Decision','gemini-decision-1','gemini_decision']}],
-  ['治理与维护','Token 费用统计、运行诊断、投递排障与缓存状态','settings-2','manage','maintenance',{aliases:['运行诊断','运行状态','排障','Token 统计','费用统计']}],
+  ['Laya 决策模型','Laya / Gemini Decision 决策接口、AstrBot 原生判断接入、连接测试与运行日志','cpu','manage','models',{subtab:'laya',aliases:['Laya','外置决策','Gemini Decision','gemini-decision-1','gemini_decision','AstrBot判断','AstrBot判断提供商']}],
+  ['治理与维护','Token 费用统计、阶段观测 P50 延迟、运行诊断、投递排障与缓存状态','settings-2','manage','maintenance',{aliases:['Token 统计','费用统计','维护总览','治理总览']}],
+  ['回复效率与阶段观测','近 7 日阶段耗时分布、P50 / P95 响应延迟、Laya 决策耗时与阶段观测覆盖','gauge','manage','maintenance',{subtab:'efficiency',aliases:['回复效率','阶段观测','阶段耗时','P50','P95','延迟分布','耗时分布','P50 Laya 决策']}],
+  ['缓存诊断','提示词前缀缓存命中率、缓存写入与成本节省诊断','database','manage','maintenance',{subtab:'cache',aliases:['前缀缓存','KV-Cache','缓存命中率','Prompt Cache','缓存分析']}],
+  ['运行诊断与排障','连接状态检测、主动消息试算、内存采样与异常排查','activity','manage','maintenance',{subtab:'diagnostics',aliases:['运行诊断','排障','运行状态','连接测试','内存诊断','为什么不回消息']}],
+  ['最近调用记录','按任务与时间筛选最近模型调用、延迟、Token 与失败记录','history','manage','maintenance',{subtab:'recent',aliases:['最近调用','调用记录','调用明细','模型请求记录']}],
+  ['运行日志','检索与筛选陪伴插件运行期日志与错误堆栈','scroll-text','manage','maintenance',{subtab:'logs',aliases:['插件日志','错误日志','日志检索','logs']}],
   ['任务提示词','查看与自定义各后台模型任务的运行提示词模板','file-code-2','manage','maintenance',{subtab:'prompts',aliases:['提示词模板','任务提示','模型提示词']}],
   ['系统提示词','编辑角色级系统提示词并按场景预览上下文与预算','scroll-text','manage','maintenance',{subtab:'system-prompts',aliases:['提示词预览','场景预览','核心回复策略','reply_policy','proactive_judge','上下文预算','系统提示']}],
   ['每日巡视','每日状态巡视时刻、记录与保留时长','scan-heart','manage','maintenance',{subtab:'patrol',aliases:['巡视','状态巡视']}],
-  ['回复诊断','当前会话最近回复的组成、耗时与诊断详情','stethoscope','manage','maintenance',{subtab:'reply-diagnostics',aliases:['消息诊断','回复排障']}],
-  ['投递状态审计账本','统一查看入站、回复与主动投递的送达状态、跳过原因与耗时','scroll-text','manage','maintenance',{subtab:'delivery-audit',aliases:['投递账本','收发审计','投递统计']}],
+  ['回复诊断','当前会话最近回复的组成、耗时与诊断详情','stethoscope','manage','maintenance',{subtab:'reply-diagnostics',aliases:['消息诊断','回复排障','为什么不回消息']}],
+  ['投递状态审计账本','统一查看入站、回复与主动投递的送达状态、跳过原因与耗时','scroll-text','manage','maintenance',{subtab:'delivery-audit',aliases:['投递账本','收发审计','投递统计','为什么不回消息']}],
   ['资料与维护','插件存储空间占用、数据库体检与一键瘦身','database','manage','data',{subtab:'storage',aliases:['存储管理','插件存储','数据清理','数据库瘦身','数据库体检','一键瘦身','VACUUM']}],
   ['性能调优','五档性能预设（自动/省内存/平衡/高性能/兼容稳妥）与高级微调','gauge','manage','data',{subtab:'tuning',aliases:['性能档位','极简','极简模式','极简网页模式','省内存','低配机','平衡推荐','高性能','兼容稳妥','机械硬盘','HDD','卡顿','防卡顿']}],
   ['备份与还原','创建、校验与还原插件数据备份','archive','manage','data',{subtab:'backup',aliases:['备份','还原','恢复']}],
   ['旧版资料迁入','从旧版数据目录迁入角色与历史资料','folder-input','manage','data',{subtab:'migration',aliases:['迁移','旧版数据']}],
   ['配置导入导出','导出脱敏配置快照或从文件导入','arrow-up-down','manage','data',{subtab:'port',aliases:['导出配置','导入配置']}],
+  ['设置层管理','查看全局/角色/关系/会话覆盖差异，安全删除多余设置层与一键清理空壳层','layers','manage','data',{subtab:'layers',aliases:['删除设置层','设置层','配置层级','空壳层清理','空壳层','幽灵层','恢复继承','清除覆盖','清除窗口覆盖']}],
   ['账号与会话','陪伴通用模型（全局默认）、Bot 账号、角色映射与跨平台共享窗口绑定','power','manage','host',{aliases:['Bot 账号','角色映射','会话','私聊目标','陪伴通用模型','共享启动模型','插件启动模型','全局默认模型','跨平台','跨平台共用','共享角色','微信']}],
   ['开始使用','首次连接、陪伴通用模型、选择对象、内置部署技能与快速配置','rocket','manage','setup',{aliases:['首次连接','引导','新手配置','陪伴通用模型','快速配置','部署指南']}],
   ['内置部署技能','插件内置中文 Agent Skill（companion-deployment），覆盖安装升级、绑定与排障','book-open-text','manage','setup',{aliases:['skill','skills','技能','内置技能','agent skill','companion-deployment','部署技能','SKILL.md']}],
   ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone',{aliases:['ADB','手机操作','安卓']}],
   ['手机端连接','陪伴终端配对、网关与上报','link-2','manage','mobile',{aliases:['陪伴终端','配对','网关','手机上报']}],
-  ['外观与设置','主题、密度、圆角、字号与动效','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式']}],
+  ['外观与设置','主题、密度、圆角、字号、动效与提示引导','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式','放大辅助文字','记忆搭档提醒']}],
   ['自定义左上角图标','上传、裁剪并更换陪伴小屋左上角品牌图标，支持一键恢复默认','image-plus','manage','appearance',{openBrandIcon:true,aliases:['自定义图标','左上角图标','面板图标','陪伴小屋图标','更换图标','brand icon','zdytb','zsjtb']}],
   ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
 ];
@@ -6800,7 +6836,6 @@ const configSearchLocations={
   private_access:{next:'manage',tab:'identity-people',identitySettings:'private-access',root:'#privateAccessWorkspace',scopeRequirement:'private',scopeHint:'私聊访问规则为私聊专属设置；请切换到私聊窗口后编辑。'},
   private_access_installation:{next:'manage',tab:'identity-people',identitySettings:'stranger-access',root:'#identityStrangerAccessSettingsWorkspace'},
   relay:{next:'manage',tab:'identity-access',root:'#relayConfigWorkspace'},
-  role_growth:{next:'manage',tab:'identity-people',identitySettings:'person'},
   'role.growth.skills':{next:'manage',tab:'learning',subtab:'strategy',root:'#growthConfigWorkspace'},
   'expression.learning':{next:'manage',tab:'learning',subtab:'strategy',root:'#expressionLearningConfigWorkspace'},
   role_profile:{next:'manage',tab:'governance',subtab:'profile',root:'#roleProfileConfigWorkspace'},
@@ -6815,7 +6850,7 @@ const configSearchLocations={
   forward_intake:{next:'manage',tab:'understanding',understandingTab:'forwards',root:'#forwardIntakeWorkspace'},
   qzone:{next:'manage',tab:'action',root:'#qzoneConfigWorkspace'},
 };
-const NATIVE_PERCEPTION_CALENDAR_FIELDS=new Set(['calendar_enabled','calendar_timezone','holiday_enabled','holiday_country','lunar_enabled','automatic_solar_terms_enabled','almanac_enabled']);
+const NATIVE_PERCEPTION_CALENDAR_FIELDS=new Set(['calendar_enabled','calendar_timezone','holiday_enabled','holiday_country','lunar_enabled','automatic_solar_terms_enabled','almanac_enabled','current_time_enabled']);
 const ROLE_PROFILE_SECTION_IDS=new Set(['identity','appearance','personality','voice','motivations','boundaries','world','expression_learning']);
 const CONTACT_FIELD_VIEW_OVERRIDES={
   note:'gates',pause_until:'gates',
@@ -6853,7 +6888,8 @@ function configSearchLocation(entry){
   if(entry.group==='memory')return {next:'manage',tab:'memory',subtab:'settings',memoryRoute:'settings',
     root:'#memorySettingsHost',focusSection:entry.section};
   if(entry.group==='conversation.perception'){
-    const isCalendar=entry.section==='environment'||NATIVE_PERCEPTION_CALENDAR_FIELDS.has(entry.field);
+    const dynamicCal=window.CompanionNativePerceptionPage?.CALENDAR_FIELDS;
+    const isCalendar=entry.section==='environment'||NATIVE_PERCEPTION_CALENDAR_FIELDS.has(entry.field)||(Array.isArray(dynamicCal)&&dynamicCal.includes(entry.field));
     return isCalendar
       ?{next:'manage',tab:'perception',perceptionTab:'config-environment:perception-detail-calendar',
         perceptionSection:'environment',perceptionField:entry.field,root:'#nativeCalendarWorkspace',fieldAttr:'data-native-field'}
@@ -6896,7 +6932,7 @@ function configSearchLocation(entry){
 }
 function replySearchLocation(entry){
   const decisionView=['wakeup_direct','wakeup_interest','wakeup_members'].includes(entry.section)?'response'
-    :['group_continuation','private_debounce','wakeup_cold_group','wakeup_fatigue'].includes(entry.section)?'tempo'
+    :['group_continuation','private_debounce','private_reply_decision','wakeup_cold_group','wakeup_fatigue'].includes(entry.section)?'tempo'
       :['silence_policy','private_closing','group_air_guard','group_content_safety'].includes(entry.section)?'safety':'';
   if(decisionView)return {next:'manage',tab:'decision',decisionView,root:'#decisionReplyWorkspace'};
   const understandingTab={media_permissions:'overview',context_image:'image',native_image:'image',image_narration:'image',
@@ -6922,16 +6958,293 @@ function resolveSettingTarget(entry){
 let visibleSearchResults=[];
 let activeSearchResultIndex=0;
 let searchScope='all';
+let searchExpandedAll=false;
+let isSearchComposing=false;
+let lastInlinePreferenceUndo=null;
 let searchEntryCache=null;
 let searchEntryCacheAt=0;
 let searchEntryCacheProviders=[];
 let searchEntryCacheRegistryRef=null;
 let searchPreparedPagesCache=null;
 let searchPreparedSettingsCache=null;
+let searchPreparedActionsCache=null;
+let searchPreparedActionsSig='';
 let searchRenderTimer=0;
 const SEARCH_RESULT_LIMIT=50;
 const SEARCH_ENTRY_CACHE_MS=1500;
 const SEARCH_INPUT_DELAY_MS=90;
+const SEARCH_RECENT_STORAGE_KEY='companion-v2-search-recent';
+const SEARCH_RECENT_MAX=5;
+const SEARCH_SCOPE_ORDER=['all','settings','pages','actions'];
+const SEARCH_QUICK_ACTIONS=[
+  {id:'toggle_simple_private',title:'切换精简私聊视图',desc:'单人私聊一键折叠或展开群聊与高阶分区（不丢配置）',icon:'sparkles',inlineAction:'simple_private',aliases:['精简私聊','单人私聊视图','完整视图','折叠分区','simple_private'],
+   available:()=>{const prod=typeof product!=='undefined'?product:window.CompanionProduct;return typeof prod?.setViewMode==='function'&&Array.isArray(window.CompanionShell?.SIMPLE_PRIVATE_HIDDEN_SECTIONS);}},
+  {id:'cycle_theme',title:'切换深浅配色主题',desc:'在日间庭院与夜间深色主题间一键切换，即时同步工作区',icon:'palette',inlineAction:'theme',aliases:['切换主题','深色模式','浅色模式','夜间模式','配色主题'],
+   available:()=>{const prod=typeof product!=='undefined'?product:window.CompanionProduct;return typeof prod?.setAppearance==='function';}},
+  {id:'toggle_follow_light',title:'开关跟随小屋光照切主题',desc:'小屋进入夜晚时自动切换深色主题，昼夜过渡更自然',icon:'sun-moon',inlineAction:'follow_light',aliases:['跟随光照','自动深色','昼夜主题','follow_light'],
+   available:()=>{const prod=typeof product!=='undefined'?product:window.CompanionProduct;return typeof prod?.setFollowLight==='function';}},
+  {id:'toggle_large_text',title:'开关放大辅助文字',desc:'同步放大陪伴小屋与工作区的辅助说明与详情字号',icon:'a-large-small',inlineAction:'large_text',aliases:['放大辅助文字','大字模式','可读性','large_text'],
+   available:()=>typeof window.CompanionDisplayPreferences?.setLargeText==='function'},
+  {id:'cycle_config_tier',title:'切换 3 档配置视图',desc:'在新手核心 6 项 / 常用进阶 / 专家实验室间快速轮换',icon:'layers',inlineAction:'config_tier',aliases:['配置视图','新手核心','常用进阶','专家实验室','3档配置视图'],
+   available:()=>typeof window.CompanionConfigTiers?.setTier==='function'},
+  {id:'toggle_lite_3d',title:'开关 3D 小屋场景渲染',desc:'仅在当前浏览器关闭或恢复首页 3D 画布，低配流畅不重载',icon:'box',inlineAction:'lite_3d',aliases:['关闭 3D','3D 渲染','轻量文字入口','低配模式','lite_3d'],
+   available:()=>typeof window.CompanionDisplayPreferences?.setLiteRoom3D==='function'},
+  {id:'open_quickstart_wizard',title:'打开 4 步极速开箱向导',desc:'3 分钟完成模型、人设称呼与陪伴性格预设引导',icon:'rocket',inlineAction:'',aliases:['极速向导','极速开箱','4步向导','新手引导'],
+   available:()=>typeof window.CompanionSetup?.openQuickstart==='function'},
+  {id:'open_laya_center',title:'打开 Laya 决策控制中心',desc:'一屏管理全站模块 Laya / JEV 决策引擎与一键预设',icon:'cpu',inlineAction:'',aliases:['Laya 控制中心','决策控制中心','Laya','JEV','一键预设'],
+   available:()=>true},
+  {id:'open_models_fn',title:'打开模型与连接路由',desc:'管理陪伴通用模型、功能任务主备路由与替换策略',icon:'sliders-horizontal',inlineAction:'',aliases:['模型与连接','任务模型','功能模型','模型路由','替换策略'],
+   available:()=>true},
+  {id:'open_maintenance_efficiency',title:'查看回复效率与阶段观测',desc:'查看近 7 日阶段耗时分布、P50 / P95 响应延迟与观测覆盖',icon:'gauge',inlineAction:'',aliases:['回复效率','阶段观测','P50','响应延迟','阶段耗时'],
+   available:()=>true},
+];
+function getAvailableSearchQuickActions(){
+  return SEARCH_QUICK_ACTIONS.filter(action=>{
+    try{return typeof action.available==='function'?Boolean(action.available()):true;}
+    catch{return false;}
+  });
+}
+function readSearchRecent(){
+  try{
+    if(typeof localStorage==='undefined'||typeof localStorage.getItem!=='function')return [];
+    const raw=localStorage.getItem(SEARCH_RECENT_STORAGE_KEY);
+    if(!raw)return [];
+    const parsed=JSON.parse(raw);
+    if(!Array.isArray(parsed))return [];
+    return parsed.filter(item=>item&&typeof item==='object'&&['setting','page','action'].includes(item.kind)&&typeof item.key==='string'&&item.key.length<=160).slice(0,SEARCH_RECENT_MAX);
+  }catch{return [];}
+}
+function writeSearchRecent(list){
+  try{
+    if(typeof localStorage==='undefined'||typeof localStorage.setItem!=='function')return;
+    localStorage.setItem(SEARCH_RECENT_STORAGE_KEY,JSON.stringify(list.slice(0,SEARCH_RECENT_MAX)));
+  }catch{}
+}
+function recordSearchRecent(result){
+  if(!result||!result.kind)return;
+  let key='',label='';
+  if(result.kind==='setting'&&result.entry){
+    key=`${result.entry.group||''}|${result.entry.section||''}|${result.entry.field||''}`;
+    label=String(result.entry.label||result.entry.field||'').slice(0,80);
+  }else if(result.kind==='page'&&Array.isArray(result.data)){
+    key=`${result.data[3]||''}|${result.data[4]||''}|${result.data[0]||''}`;
+    label=String(result.data[0]||'').slice(0,80);
+  }else if(result.kind==='action'&&result.action){
+    key=String(result.action.id||'');
+    label=String(result.action.title||'').slice(0,80);
+  }
+  if(!key||!label)return;
+  const next=[{kind:result.kind,key,label},...readSearchRecent().filter(item=>!(item.kind===result.kind&&item.key===key))].slice(0,SEARCH_RECENT_MAX);
+  writeSearchRecent(next);
+}
+function clearSearchRecent(){
+  try{
+    if(typeof localStorage!=='undefined'&&typeof localStorage.removeItem==='function')localStorage.removeItem(SEARCH_RECENT_STORAGE_KEY);
+  }catch{}
+}
+function resolveSearchRecentResults(){
+  const saved=readSearchRecent();
+  if(!saved.length)return [];
+  const allSettings=searchableConfigEntries();
+  const settingMap=new Map(allSettings.map(r=>[`${r.entry.group||''}|${r.entry.section||''}|${r.entry.field||''}`,r]));
+  const pageMap=new Map(searchIndex.map((d,order)=>[`${d[3]||''}|${d[4]||''}|${d[0]||''}`,{kind:'page',data:d,score:0,order,matchKind:'recent',reason:'',matchedTerms:[]}]));
+  const actionMap=new Map(getAvailableSearchQuickActions().map((a,order)=>[a.id,{kind:'action',action:a,score:0,order,matchKind:'recent',reason:'',matchedTerms:[]}]));
+  const out=[];
+  for(const rec of saved){
+    if(rec.kind==='setting'&&settingMap.has(rec.key))out.push({...settingMap.get(rec.key),matchKind:'recent',reason:'',matchedTerms:[]});
+    else if(rec.kind==='page'&&pageMap.has(rec.key))out.push(pageMap.get(rec.key));
+    else if(rec.kind==='action'&&actionMap.has(rec.key))out.push(actionMap.get(rec.key));
+  }
+  return out;
+}
+function isCollapsedBySimplePrivate(tab){
+  if(!tab)return false;
+  try{
+    const prod=typeof product!=='undefined'?product:window.CompanionProduct;
+    const simple=typeof isSimplePrivateView==='function'?isSimplePrivateView():(prod?.viewMode?.()==='simple_private');
+    if(!simple)return false;
+    const hiddenList=window.CompanionShell?.SIMPLE_PRIVATE_HIDDEN_SECTIONS||[];
+    return hiddenList.includes(tab)||tab==='identity-groups';
+  }catch{return false;}
+}
+function readSafeInlinePreferenceStatus(actionId){
+  try{
+    const prod=typeof product!=='undefined'?product:window.CompanionProduct;
+    if(actionId==='simple_private'){
+      if(typeof prod?.setViewMode!=='function')return null;
+      const on=prod?.viewMode?.()==='simple_private';
+      return {label:on?'已开启':'已关闭',on,inlineAction:'simple_private',toggleLabel:on?'切回完整':'一键开启'};
+    }
+    if(actionId==='lite_3d'){
+      if(typeof window.CompanionDisplayPreferences?.setLiteRoom3D!=='function')return null;
+      const on=Boolean(window.CompanionDisplayPreferences?.liteRoom3D?.()||(typeof document!=='undefined'&&document.documentElement?.dataset?.performanceMode==='lite'));
+      return {label:on?'已关闭 3D':'3D 已开启',on,inlineAction:'lite_3d',toggleLabel:on?'恢复 3D':'关闭 3D'};
+    }
+    if(actionId==='follow_light'){
+      if(typeof prod?.setFollowLight!=='function')return null;
+      const on=Boolean(prod?.followLight?.());
+      return {label:on?'已开启':'已关闭',on,inlineAction:'follow_light',toggleLabel:on?'关闭':'开启'};
+    }
+    if(actionId==='large_text'){
+      if(typeof window.CompanionDisplayPreferences?.setLargeText!=='function')return null;
+      const on=Boolean(window.CompanionDisplayPreferences?.largeText?.());
+      return {label:on?'已开启':'已关闭',on,inlineAction:'large_text',toggleLabel:on?'关闭':'开启'};
+    }
+    if(actionId==='config_tier'){
+      const tiersApi=window.CompanionConfigTiers;
+      if(typeof tiersApi?.setTier!=='function')return null;
+      const cur=tiersApi?.getTier?.()||'expert';
+      const meta=tiersApi?.tierMeta?.(cur);
+      return {label:`当前：${meta?.label||cur}`,on:cur!=='expert',inlineAction:'config_tier',toggleLabel:'切换档位'};
+    }
+    if(actionId==='theme'){
+      if(typeof prod?.setAppearance!=='function')return null;
+      const cur=prod?.appearance?.()?.theme||'courtyard';
+      const info=(window.CompanionTheme?.THEMES||[]).find(t=>t.id===cur);
+      const isDark=info?.mode==='dark'||cur==='night'||cur==='walnut';
+      return {label:`当前：${info?.label||cur}`,on:isDark,inlineAction:'theme',toggleLabel:isDark?'切日间':'切夜间'};
+    }
+  }catch{}
+  return null;
+}
+function readSearchLiveStatus(entry){
+  if(!entry)return null;
+  if(entry.inlineAction)return readSafeInlinePreferenceStatus(entry.inlineAction);
+  if(typeof entry.currentValue==='boolean'){
+    return {label:entry.currentValue?'已开启':'已关闭',on:entry.currentValue,inlineAction:''};
+  }
+  try{
+    if(typeof allFeaturesState!=='undefined'&&allFeaturesState?.saved&&entry.group&&entry.field){
+      const val=allFeaturesState.saved[entry.group]?.[entry.field];
+      if(typeof val==='boolean')return {label:val?'已开启':'已关闭',on:val,inlineAction:''};
+    }
+  }catch{}
+  return null;
+}
+function runSafeInlinePreference(actionId,{isUndo=false}={}){
+  try{
+    const prod=typeof product!=='undefined'?product:window.CompanionProduct;
+    if(actionId==='simple_private'){
+      if(typeof prod?.setViewMode!=='function')return false;
+      const prev=prod?.viewMode?.()==='simple_private'?'simple_private':'full';
+      const next=prev==='simple_private'?'full':'simple_private';
+      void prod.setViewMode(next);
+      if(!isUndo)lastInlinePreferenceUndo={actionId,undo:()=>void prod.setViewMode(prev),label:next==='simple_private'?'精简私聊视图':'完整视图'};
+      if(typeof toast==='function')toast(next==='simple_private'?'已开启精简私聊视图（已保存配置全部保留）':'已切回完整视图，全部功能分区均已展开');
+      return true;
+    }
+    if(actionId==='lite_3d'){
+      if(typeof window.CompanionDisplayPreferences?.setLiteRoom3D!=='function')return false;
+      const prev=Boolean(window.CompanionDisplayPreferences?.liteRoom3D?.());
+      const next=!prev;
+      window.CompanionDisplayPreferences.setLiteRoom3D(next);
+      if(!isUndo)lastInlinePreferenceUndo={actionId,undo:()=>window.CompanionDisplayPreferences.setLiteRoom3D(prev),label:'3D 场景渲染'};
+      if(typeof toast==='function')toast(next?'已关闭首页 3D 场景渲染（仅保留轻量文字入口）':'已恢复首页 3D 小屋场景渲染');
+      return true;
+    }
+    if(actionId==='follow_light'){
+      if(typeof prod?.setFollowLight!=='function')return false;
+      const prev=Boolean(prod?.followLight?.());
+      const next=prod.setFollowLight(!prev);
+      if(!isUndo)lastInlinePreferenceUndo={actionId,undo:()=>prod.setFollowLight(prev),label:'跟随小屋光照'};
+      if(typeof toast==='function')toast(next?'已开启：小屋进入夜晚时自动切深色主题':'已关闭：主题不再自动跟随光照');
+      return true;
+    }
+    if(actionId==='large_text'){
+      if(typeof window.CompanionDisplayPreferences?.setLargeText!=='function')return false;
+      const prev=Boolean(window.CompanionDisplayPreferences?.largeText?.());
+      const next=window.CompanionDisplayPreferences.setLargeText(!prev);
+      if(!isUndo)lastInlinePreferenceUndo={actionId,undo:()=>window.CompanionDisplayPreferences.setLargeText(prev),label:'放大辅助文字'};
+      if(typeof toast==='function')toast(next?'已开启放大辅助文字':'已关闭放大辅助文字');
+      return true;
+    }
+    if(actionId==='config_tier'){
+      const tiersApi=window.CompanionConfigTiers;
+      if(typeof tiersApi?.setTier!=='function')return false;
+      const order=['core','advanced','expert'];
+      const prev=tiersApi.getTier();
+      const next=order[(order.indexOf(prev)+1)%order.length];
+      tiersApi.setTier(next,{reason:'search_inline'});
+      const nextMeta=tiersApi.tierMeta(next);
+      if(!isUndo)lastInlinePreferenceUndo={actionId,undo:()=>tiersApi.setTier(prev,{reason:'search_inline_undo'}),label:'配置视图档位'};
+      if(typeof toast==='function')toast(`配置视图已切换为「${nextMeta?.label||next}」`);
+      return true;
+    }
+    if(actionId==='theme'){
+      if(typeof prod?.setAppearance!=='function')return false;
+      const prev=prod?.appearance?.()?.theme||'courtyard';
+      const info=(window.CompanionTheme?.THEMES||[]).find(t=>t.id===prev);
+      const isDark=info?.mode==='dark'||prev==='night'||prev==='walnut';
+      const next=isDark?'courtyard':'night';
+      prod.setAppearance('theme',next);
+      if(!isUndo)lastInlinePreferenceUndo={actionId,undo:()=>prod.setAppearance('theme',prev),label:'配色主题'};
+      if(typeof toast==='function')toast(next==='night'?'已切换至夜间「夜读」深色主题':'已切换至日间「庭院」浅色主题');
+      return true;
+    }
+  }catch{}
+  return false;
+}
+function runSearchQuickAction(action){
+  if(!action)return false;
+  if(action.inlineAction){
+    const ok=runSafeInlinePreference(action.inlineAction);
+    if(ok&&$('#searchDialog')?.open)renderSearch();
+    return ok;
+  }
+  if(action.id==='open_quickstart_wizard'){
+    if(typeof closeSearch==='function')closeSearch({restoreFocus:false});
+    void openSearchSetting({entry:{group:'setup.guide',section:'quickstart',field:'quickstart_wizard',label:action.title},location:{next:'manage',tab:'setup',openQuickstart:true,root:'#setupGuideHost',selector:'[data-setup-action="open-quickstart"], #setupGuideHost'}});
+    return true;
+  }
+  if(action.id==='open_laya_center'){
+    if(typeof closeSearch==='function')closeSearch({restoreFocus:false});
+    void openSearchPage(['Laya 决策控制中心','','cpu','manage','decision',{subtab:'laya',decisionView:'laya'}]);
+    return true;
+  }
+  if(action.id==='open_models_fn'){
+    if(typeof closeSearch==='function')closeSearch({restoreFocus:false});
+    void openSearchPage(['模型与连接','','sliders-horizontal','manage','models',{subtab:'fn'}]);
+    return true;
+  }
+  if(action.id==='open_maintenance_efficiency'){
+    if(typeof closeSearch==='function')closeSearch({restoreFocus:false});
+    void openSearchPage(['回复效率与阶段观测','','gauge','manage','maintenance',{subtab:'efficiency'}]);
+    return true;
+  }
+  return false;
+}
+function rankedSearchActions(query){
+  const available=getAvailableSearchQuickActions();
+  const terms=searchTerms(query);
+  if(!terms.length)return available.map((action,order)=>({kind:'action',action,score:0,order,matchKind:'empty',reason:'',matchedTerms:[]}));
+  const engine=window.CompanionSearchEngine;
+  if(engine&&typeof engine.prepare==='function'&&typeof engine.search==='function'){
+    const sig=available.map(a=>a.id).join('|');
+    if(!searchPreparedActionsCache||searchPreparedActionsSig!==sig){
+      searchPreparedActionsSig=sig;
+      searchPreparedActionsCache=engine.prepare(available,{
+        getTitle:a=>a.title,getDesc:a=>a.desc,getKey:a=>a.id,
+        getAliases:a=>a.aliases||[],getGroup:()=>'快捷操作',
+      });
+    }
+    return engine.search(searchPreparedActionsCache,query).map(hit=>({
+      kind:'action',action:hit.item,score:hit.score,order:hit.order,
+      matchKind:hit.matchKind,reason:hit.reason,matchedTerms:hit.matchedTerms,
+    }));
+  }
+  const norm=normalizeSearchText(query).trim();
+  return available.map((action,order)=>{
+    let score=0;
+    for(const term of terms){
+      let best=Math.max(textSearchScore(action.title,term,[114,88,64]),textSearchScore(action.desc,term,[24,19,15]));
+      for(const al of (action.aliases||[]))best=Math.max(best,textSearchScore(al,term,[84,64,46]));
+      if(!best)return {kind:'action',action,score:-1,order};
+      score+=best;
+    }
+    if(normalizeSearchText(action.title)===norm)score+=28;
+    return {kind:'action',action,score,order};
+  }).filter(r=>r.score>0);
+}
 const SEARCH_PAGE_LABELS={all:'全部功能',home:'首页与小屋',state:'状态与日程',diary:'日记与生活',identity:'关系网','identity-people':'用户','identity-groups':'群聊','identity-access':'访问规则','identity-feelings':'关系与情感',memory:'事实与经历',understanding:'理解',contact:'主动联系',expression:'表达',governance:'自我',output:'产出',models:'模型与连接',perception:'感知',decision:'决策',action:'行动',learning:'学习与反思',host:'账号与会话',maintenance:'治理与维护',data:'资料与维护',phone:'手机使用',mobile:'手机端连接',setup:'开始使用',persona:'人格处理',appearance:'外观与设置'};
 function normalizeSearchText(text){return String(text??'').normalize('NFKC').toLocaleLowerCase();}
 function searchTerms(query){return normalizeSearchText(query).trim().split(/[\s,，;；、\/|]+/).filter(Boolean);}
@@ -7138,8 +7451,10 @@ function updateSearchSelection(){
   active?.scrollIntoView?.({block:'nearest'});
 }
 function moveSearchSelection(direction){
-  if(!visibleSearchResults.length)return false;
-  activeSearchResultIndex=(activeSearchResultIndex+direction+visibleSearchResults.length)%visibleSearchResults.length;
+  const resultCount=visibleSearchResults.length;
+  if(!resultCount)return false;
+  const nextIndex=(activeSearchResultIndex+direction)%resultCount;
+  activeSearchResultIndex=(nextIndex+resultCount)%resultCount;
   updateSearchSelection();
   return true;
 }
@@ -7150,12 +7465,29 @@ function activateSearchSelection(){
   return true;
 }
 function handleGlobalSearchKeydown(event){
-  if(event.isComposing||event.keyCode===229)return;
+  if(isSearchComposing||event.isComposing||event.keyCode===229)return;
   if(event.key==='Escape'){
-    if(searchRenderTimer){clearTimeout(searchRenderTimer);searchRenderTimer=null;}
+    if(searchRenderTimer){clearTimeout(searchRenderTimer);searchRenderTimer=0;}
+    const input=$('#globalSearch');
+    if(input&&String(input.value||'').length>0){
+      event.preventDefault();
+      input.value='';
+      searchExpandedAll=false;
+      renderSearch();
+      input.focus?.();
+      return;
+    }
     event.preventDefault();
     if(typeof closeSearch==='function')closeSearch({restoreFocus:true});
     else $('#searchDialog')?.close?.();
+    return;
+  }
+  if(event.key==='Tab'&&event.target===$('#globalSearch')){
+    event.preventDefault();
+    const curIdx=SEARCH_SCOPE_ORDER.indexOf(searchScope);
+    const nextIdx=(curIdx+(event.shiftKey?SEARCH_SCOPE_ORDER.length-1:1))%SEARCH_SCOPE_ORDER.length;
+    setSearchScope(SEARCH_SCOPE_ORDER[nextIdx]);
+    $('#globalSearch')?.focus?.();
     return;
   }
   if(event.key==='ArrowDown'||event.key==='ArrowUp'){
@@ -7176,7 +7508,16 @@ function handleGlobalSearchKeydown(event){
     return;
   }
   if(event.key==='Enter'){
-    event.preventDefault();flushSearchRender();activateSearchSelection();
+    event.preventDefault();flushSearchRender();
+    if(event.altKey){
+      const active=visibleSearchResults[activeSearchResultIndex];
+      const inlineAct=active?.kind==='setting'?active.entry?.inlineAction:active?.kind==='action'?active.action?.inlineAction:'';
+      if(inlineAct&&runSafeInlinePreference(inlineAct)){
+        renderSearch();
+        return;
+      }
+    }
+    activateSearchSelection();
   }
 }
 function scheduleSearchRender(){
@@ -7188,20 +7529,162 @@ function flushSearchRender(){
   clearTimeout(searchRenderTimer);searchRenderTimer=0;renderSearch();
 }
 function setSearchScope(scope){
-  if(!['all','settings','pages'].includes(scope))return false;
-  if(searchRenderTimer){clearTimeout(searchRenderTimer);searchRenderTimer=null;}
-  searchScope=scope;activeSearchResultIndex=0;renderSearch();return true;
+  if(!SEARCH_SCOPE_ORDER.includes(scope))return false;
+  if(searchRenderTimer){clearTimeout(searchRenderTimer);searchRenderTimer=0;}
+  searchScope=scope;searchExpandedAll=false;activeSearchResultIndex=0;renderSearch();return true;
+}
+function renderSearchRowMarkup(result,index,terms,selected,options={}){
+  const hlTerms=Array.isArray(result.matchedTerms)&&result.matchedTerms.length?result.matchedTerms:terms;
+  const reasonBadge=result.reason?`<span class="search-reason-badge">${escapeHTML(result.reason)}</span>`:'';
+  const hideActionBadge=Boolean(options&&options.hideActionBadge);
+  const tiersApi=window.CompanionConfigTiers;
+  const currentTier=tiersApi?.getTier?.()||'expert';
+  if(result.kind==='action'){
+    const act=result.action;
+    const live=act.inlineAction?readSafeInlinePreferenceStatus(act.inlineAction):null;
+    const statusPill=live?`<span class="search-live-pill ${live.on?'is-on':'is-off'}">${escapeHTML(live.label)}</span>`:'';
+    const inlineBtn=live&&live.inlineAction
+      ?`<span class="search-inline-action" role="button" tabindex="-1" data-search-inline-toggle="${escapeHTML(live.inlineAction)}" title="Alt+Enter 直接切换（零后端副作用）">${escapeHTML(live.toggleLabel||'切换')}</span>`
+      :'';
+    const metaHtml=(statusPill||inlineBtn)?`<span class="search-result-meta">${statusPill}${inlineBtn}</span>`:'';
+    const actionBadge=hideActionBadge?'':'<span class="search-action-badge">快捷操作</span>';
+    return `<button id="search-option-${index}" class="search-result is-action" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(act.icon||'zap')}</span><span class="search-result-body"><strong><span class="search-result-title">${highlightSearchText(act.title,hlTerms)}</span>${actionBadge}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(act.desc,hlTerms)}</small></span>${metaHtml}<span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
+  }
+  if(result.kind==='setting'){
+    const {entry,location}=result;
+    const pageLabels={all:'全部功能',home:'首页与小屋',state:'状态与日程',diary:'日记与生活',identity:'关系网','identity-people':'用户','identity-groups':'群聊','identity-access':'访问规则','identity-feelings':'关系与情感',memory:'事实与经历',understanding:'理解',contact:'主动联系',expression:'表达',governance:'自我',output:'产出',models:'模型与连接',perception:'感知',decision:'决策',action:'行动',learning:'学习与反思',host:'账号与会话',maintenance:'治理与维护',data:'资料与维护',phone:'手机使用',mobile:'手机端连接',setup:'开始使用',persona:'人格处理',appearance:'外观与设置'};
+    const rootLabel=location.nativeExtension
+      ?(entry.groupTitle||'原生扩展')
+      :(String(entry.group||'').startsWith('plugin_config.')?'插件全局配置':(pageLabels[location.tab]||(typeof manageTabs!=='undefined'&&manageTabs.find(([tab])=>tab===location.tab)?.[2])||location.tab));
+    const breadcrumb=[rootLabel,entry.sectionTitle].filter((part,idx,arr)=>part&&arr.indexOf(part)===idx).join(' › ');
+    const prefix=location.nativeExtension||String(entry.group||'').startsWith('plugin_config.')?'':'配置项 · ';
+    const context=[`${prefix}${breadcrumb}`,entry.field].filter(Boolean).join(' · ');
+    const iconName=location.nativeExtension?'puzzle':location.modelsTab||location.modelsTask?'cpu':location.workspaceFocus?'power':'sliders-horizontal';
+    const helpPreview=entry.help&&terms.length?`<small class="search-result-help">${highlightSearchText(entry.help,hlTerms)}</small>`:'';
+    const itemTier=tiersApi?.classifyField?.({group:entry.group,section:entry.section,field:entry.field,navTab:location.tab});
+    const tierBadge=tiersApi&&itemTier
+      ?tiersApi.renderTierBadge(itemTier,{
+        penetrated:tiersApi.tierRank(itemTier)>tiersApi.tierRank(currentTier),
+        compact:true,
+      })
+      :'';
+    const collapsedBadge=isCollapsedBySimplePrivate(location.tab)?'<span class="search-collapsed-badge">精简视图已折叠</span>':'';
+    const live=readSearchLiveStatus(entry);
+    const statusPill=live?`<span class="search-live-pill ${live.on?'is-on':'is-off'}">${escapeHTML(live.label)}</span>`:'';
+    const inlineBtn=live&&live.inlineAction
+      ?`<span class="search-inline-action" role="button" tabindex="-1" data-search-inline-toggle="${escapeHTML(live.inlineAction)}" title="Alt+Enter 直接切换（零后端副作用）">${escapeHTML(live.toggleLabel||'切换')}</span>`
+      :'';
+    const metaHtml=(statusPill||inlineBtn)?`<span class="search-result-meta">${statusPill}${inlineBtn}</span>`:'';
+    return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(iconName)}</span><span class="search-result-body"><strong><span class="search-result-title">${highlightSearchText(entry.label,hlTerms)}</span>${tierBadge}${collapsedBadge}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(context,hlTerms)}</small>${helpPreview}</span>${metaHtml}<span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
+  }
+  const [title,description,icon,,tab]=result.data;
+  const pageTier=tiersApi?.classifyNavSection?.(tab);
+  const pageTierBadge=tiersApi&&pageTier&&tiersApi.tierRank(pageTier)>tiersApi.tierRank(currentTier)
+    ?tiersApi.renderTierBadge(pageTier,{penetrated:true,compact:true})
+    :'';
+  const collapsedBadge=isCollapsedBySimplePrivate(tab)?'<span class="search-collapsed-badge">精简视图已折叠</span>':'';
+  return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(icon)}</span><span class="search-result-body"><strong><span class="search-result-title">${highlightSearchText(title,hlTerms)}</span>${pageTierBadge}${collapsedBadge}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(`页面 › ${description}`,hlTerms)}</small></span><span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
 }
 function renderSearch(){
   const query=normalizeSearchText($('#globalSearch')?.value||'').trim();
   const terms=searchTerms(query);
-  const allMatches=rankedSearchResults(query);
-  const counts={all:allMatches.length,
+  const clearButton=$('[data-clear-search]');
+  if(clearButton)clearButton.hidden=!query;
+  const undoBtn=$('[data-search-inline-undo]');
+  if(undoBtn)undoBtn.hidden=!lastInlinePreferenceUndo;
+  const syncEl=$('[data-search-catalog-sync]');
+  if(syncEl)syncEl.hidden=!(typeof searchCatalogPromise!=='undefined'&&Boolean(searchCatalogPromise)&&!window.CompanionSearchRegistry?.getCatalog?.());
+
+  if(!terms.length){
+    const pageMatches=rankedSearchResults('');
+    const actionMatches=rankedSearchActions('');
+    const recentMatches=resolveSearchRecentResults();
+    const counts={all:pageMatches.length+actionMatches.length,settings:0,pages:pageMatches.length,actions:actionMatches.length};
+    document.querySelectorAll?.('[data-search-filter]').forEach(button=>{
+      const selected=button.dataset.searchFilter===searchScope;
+      button.setAttribute('aria-pressed',String(selected));
+      const count=button.querySelector?.('[data-search-filter-count]');
+      if(count)count.textContent='';
+    });
+    const searchCount=$('#searchCount');
+    if(searchScope==='settings'){
+      visibleSearchResults=[];
+      activeSearchResultIndex=-1;
+      if(searchCount)searchCount.textContent='输入关键词查找配置项';
+      const resultsEl=$('#searchResults');
+      if(resultsEl)resultsEl.innerHTML=`<div class="search-empty"><p>输入设置名称、别名、拼音或字段键查找全站配置项。</p><div class="search-empty-suggestions">${['陪伴通用模型','备用模型','私聊接话判断','回复效率','Laya 控制中心','pbtymx'].map(s=>`<button type="button" class="search-suggestion-chip" data-search-suggestion="${s}">${s}</button>`).join('')}</div></div>`;
+      updateSearchSelection();
+      icons();
+      return;
+    }
+    if(searchScope==='actions'){
+      visibleSearchResults=actionMatches;
+      activeSearchResultIndex=visibleSearchResults.length?0:-1;
+      if(searchCount)searchCount.textContent=`${actionMatches.length} 项常用快捷操作`;
+      const html=actionMatches.map((r,i)=>renderSearchRowMarkup(r,i,[],i===activeSearchResultIndex,{hideActionBadge:true})).join('');
+      $('#searchResults').innerHTML=html;
+      updateSearchSelection();
+      icons();
+      return;
+    }
+    if(searchScope==='pages'){
+      visibleSearchResults=pageMatches.slice(0,SEARCH_RESULT_LIMIT);
+      activeSearchResultIndex=visibleSearchResults.length?0:-1;
+      if(searchCount)searchCount.textContent=`${pageMatches.length} 个页面入口`;
+      const html=visibleSearchResults.map((r,i)=>renderSearchRowMarkup(r,i,[],i===activeSearchResultIndex)).join('')
+        +(pageMatches.length>SEARCH_RESULT_LIMIT&&!searchExpandedAll?`<button type="button" class="search-expand-more" data-search-show-all>展开剩余 ${pageMatches.length-SEARCH_RESULT_LIMIT} 个页面</button>`:'');
+      if(searchExpandedAll){
+        visibleSearchResults=pageMatches;
+        $('#searchResults').innerHTML=visibleSearchResults.map((r,i)=>renderSearchRowMarkup(r,i,[],i===activeSearchResultIndex)).join('');
+      }else{
+        $('#searchResults').innerHTML=html;
+      }
+      updateSearchSelection();
+      icons();
+      return;
+    }
+    /* Empty-state Command Palette home: Recent Opened + Quick Actions + All Pages */
+    const sections=[];
+    const ordered=[];
+    const pushSection=(title,items,extraHeader='',rowOpts={})=>{
+      if(!items.length)return;
+      const startIdx=ordered.length;
+      for(const it of items)ordered.push(it);
+      const rows=items.map((it,offset)=>renderSearchRowMarkup(it,startIdx+offset,[],startIdx+offset===0,rowOpts)).join('');
+      sections.push(`<div class="search-group"><div class="search-group-head"><span>${escapeHTML(title)}</span>${extraHeader}</div>${rows}</div>`);
+    };
+    if(recentMatches.length){
+      pushSection('最近打开',recentMatches,'<button type="button" class="search-group-clear" data-search-clear-recent>清空</button>');
+    }
+    pushSection('常用快捷操作',actionMatches,'',{hideActionBadge:true});
+    const displayedPages=searchExpandedAll?pageMatches:pageMatches.slice(0,Math.max(12,SEARCH_RESULT_LIMIT-ordered.length));
+    pushSection('全部页面目录',displayedPages);
+    visibleSearchResults=ordered;
+    activeSearchResultIndex=visibleSearchResults.length?0:-1;
+    if(searchCount)searchCount.textContent=`${counts.pages} 个页面 · ${counts.actions} 项快捷操作`;
+    const expandBtn=!searchExpandedAll&&pageMatches.length>displayedPages.length
+      ?`<button type="button" class="search-expand-more" data-search-show-all>展开全部页面（剩余 ${pageMatches.length-displayedPages.length} 项）</button>`:'';
+    $('#searchResults').innerHTML=sections.join('')+expandBtn;
+    updateSearchSelection();
+    icons();
+    return;
+  }
+
+  const baseMatches=rankedSearchResults(query);
+  const actionMatches=rankedSearchActions(query);
+  const allMatches=actionMatches.length
+    ?[...baseMatches,...actionMatches].sort((left,right)=>right.score-left.score||(left.kind===right.kind?left.order-right.order:left.kind==='setting'?-1:1))
+    :baseMatches;
+  const counts={
+    all:allMatches.length,
     settings:allMatches.filter(result=>result.kind==='setting').length,
-    pages:allMatches.filter(result=>result.kind==='page').length};
+    pages:allMatches.filter(result=>result.kind==='page').length,
+    actions:actionMatches.length,
+  };
   const matches=allMatches.filter(result=>searchScope==='all'
-    ||(searchScope==='settings'?result.kind==='setting':result.kind==='page'));
-  visibleSearchResults=matches.slice(0,SEARCH_RESULT_LIMIT);
+    ||(searchScope==='settings'?result.kind==='setting':searchScope==='pages'?result.kind==='page':result.kind==='action'));
+  const cap=searchExpandedAll?matches.length:SEARCH_RESULT_LIMIT;
+  visibleSearchResults=matches.slice(0,cap);
   activeSearchResultIndex=visibleSearchResults.length?0:-1;
   document.querySelectorAll?.('[data-search-filter]').forEach(button=>{
     const selected=button.dataset.searchFilter===searchScope;
@@ -7212,36 +7695,18 @@ function renderSearch(){
   const searchCount=$('#searchCount');
   if(searchCount)searchCount.textContent=!terms.length
     ?(searchScope==='settings'?'输入关键词查找配置项':`${matches.length} 个页面入口`)
-    :matches.length>SEARCH_RESULT_LIMIT?`显示前 ${SEARCH_RESULT_LIMIT} 项，共 ${matches.length} 项`:`${matches.length} 项结果`;
-  const clearButton=$('[data-clear-search]');
-  if(clearButton)clearButton.hidden=!query;
-  const resultMarkup=visibleSearchResults.map((result,index)=>{
-    const selected=index===activeSearchResultIndex;
-    const hlTerms=Array.isArray(result.matchedTerms)&&result.matchedTerms.length?result.matchedTerms:terms;
-    const reasonBadge=result.reason?`<span class="search-reason-badge">${escapeHTML(result.reason)}</span>`:'';
-    if(result.kind==='setting'){
-      const {entry,location}=result;
-      const pageLabels={all:'全部功能',home:'首页与小屋',state:'状态与日程',diary:'日记与生活',identity:'关系网','identity-people':'用户','identity-groups':'群聊','identity-access':'访问规则','identity-feelings':'关系与情感',memory:'事实与经历',understanding:'理解',contact:'主动联系',expression:'表达',governance:'自我',output:'产出',models:'模型与连接',perception:'感知',decision:'决策',action:'行动',learning:'学习与反思',host:'账号与会话',maintenance:'治理与维护',data:'资料与维护',phone:'手机使用',mobile:'手机端连接',setup:'开始使用',persona:'人格处理',appearance:'外观与设置'};
-      const rootLabel=location.nativeExtension
-        ?(entry.groupTitle||'原生扩展')
-        :(String(entry.group||'').startsWith('plugin_config.')?'插件全局配置':(pageLabels[location.tab]||(typeof manageTabs!=='undefined'&&manageTabs.find(([tab])=>tab===location.tab)?.[2])||location.tab));
-      const breadcrumb=[rootLabel,entry.sectionTitle].filter((part,idx,arr)=>part&&arr.indexOf(part)===idx).join(' › ');
-      const prefix=location.nativeExtension||String(entry.group||'').startsWith('plugin_config.')?'':'配置项 · ';
-      const context=[`${prefix}${breadcrumb}`,entry.field].filter(Boolean).join(' · ');
-      const iconName=location.nativeExtension?'puzzle':location.modelsTab||location.modelsTask?'cpu':location.workspaceFocus?'power':'sliders-horizontal';
-      const helpPreview=entry.help&&terms.length?`<small class="search-result-help">${highlightSearchText(entry.help,hlTerms)}</small>`:'';
-      return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(iconName)}</span><span class="search-result-body"><strong>${highlightSearchText(entry.label,hlTerms)}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(context,hlTerms)}</small>${helpPreview}</span><span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
-    }
-    const [title,description,icon]=result.data;
-    return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(icon)}</span><span class="search-result-body"><strong>${highlightSearchText(title,hlTerms)}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(`页面 › ${description}`,hlTerms)}</small></span><span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
-  }).join('');
+    :matches.length>cap?`显示前 ${cap} 项，共 ${matches.length} 项`:`${matches.length} 项结果`;
+  const resultMarkup=visibleSearchResults.map((result,index)=>renderSearchRowMarkup(result,index,terms,index===activeSearchResultIndex,{hideActionBadge:searchScope==='actions'})).join('');
+  const expandMore=matches.length>cap
+    ?`<button type="button" class="search-expand-more" data-search-show-all>展开剩余 ${matches.length-cap} 项结果</button>`
+    :'';
   const emptyMessage=searchScope==='settings'&&!terms.length
     ?'输入设置名称、别名、拼音或字段键查找全站配置项。'
-    :terms.length?'没有找到匹配内容，试试更短的关键词、拼音首字母或常用别名。':'没有可显示的页面入口。';
+    :terms.length?'没有找到匹配内容，试试更短的关键词、大白话、拼音首字母或常用别名。':'没有可显示的页面入口。';
   const suggestions=terms.length
-    ?`<div class="search-empty-suggestions">${['陪伴通用模型','备用模型','免打扰','递话','生图','pbtymx'].map(s=>`<button type="button" class="search-suggestion-chip" data-search-suggestion="${s}">${s}</button>`).join('')}</div>`
+    ?`<div class="search-empty-suggestions">${['陪伴通用模型','备用模型','私聊接话判断','回复效率','为什么不回消息','pbtymx'].map(s=>`<button type="button" class="search-suggestion-chip" data-search-suggestion="${s}">${s}</button>`).join('')}</div>`
     :'';
-  $('#searchResults').innerHTML=resultMarkup?resultMarkup:`<div class="search-empty"><p>${escapeHTML(emptyMessage)}</p>${suggestions}</div>`;
+  $('#searchResults').innerHTML=resultMarkup?(resultMarkup+expandMore):`<div class="search-empty"><p>${escapeHTML(emptyMessage)}</p>${suggestions}</div>`;
   updateSearchSelection();
   icons();
 }
@@ -7289,7 +7754,7 @@ function expandAncestorDetails(node){
 }
 function applySearchHighlight(element){
   if(!element)return;
-  const target=element.closest?.('.wb-field, .wb-row, .host-options-row, .self-relationship-field, .self-contact-switch, .perception-field, .native-perception-field, .ct-src-row, .ct-field, .ct-quota, .ct-purpose, .state-field, .state-edit-field, .setup-model-field, .setup-model-default-editor, .model-fncard, .model-rrow, .native-extension-field, .all-feature-row, label')||element;
+  const target=element.closest?.('.wb-field, .wb-row, .host-options-row, .self-relationship-field, .self-contact-switch, .self-affect-settings, .soul-slider-card, .soul-subbox, .soul-lock-toggle, .ap-switch-row, .maint-efficiency-panel, .perception-field, .native-perception-field, .ct-src-row, .ct-field, .ct-quota, .ct-purpose, .state-field, .state-edit-field, .setup-model-field, .setup-model-default-editor, .model-fncard, .model-rrow, .native-extension-field, .all-feature-row, label')||element;
   if(!target?.classList)return;
   target.classList.remove('is-search-target');
   void target.offsetWidth;
@@ -7299,15 +7764,133 @@ function applySearchHighlight(element){
 }
 window.CompanionSearchHighlight=applySearchHighlight;
 window.CompanionSettingJump=entry=>openSearchSetting({entry});
-function focusTokenTaskElement(element,{highlight=false}={}){
+function showSimplePrivateSearchBanner(tab){
+  if(!isCollapsedBySimplePrivate(tab))return false;
+  const host=$('#shellPanel');
+  if(!host||typeof document==='undefined'||typeof host.querySelector!=='function')return false;
+  host.querySelector('[data-search-simple-private-banner]')?.remove?.();
+  const label=SEARCH_PAGE_LABELS[tab]||(typeof manageTabs!=='undefined'&&manageTabs.find(([t])=>t===tab)?.[2])||tab;
+  const markup=`<aside class="search-simple-private-banner" data-search-simple-private-banner role="status" aria-live="polite">
+    <div class="search-simple-private-copy"><strong>当前为精简私聊视图</strong><span>「${escapeHTML(label)}」分区平时已收起，你的全部已保存配置均完整保留。</span></div>
+    <div class="search-simple-private-actions">
+      <button type="button" class="button small primary" data-search-switch-full-view>切回完整视图</button>
+      <button type="button" class="icon-button" data-search-dismiss-banner aria-label="关闭提示">${I('x')}</button>
+    </div>
+  </aside>`;
+  const body=host.querySelector(':scope > .shell-panel-body')||host.querySelector('.shell-panel-body')||host.querySelector('.role-context')||host.querySelector('.shell-panel-head');
+  if(body&&body.classList?.contains?.('shell-panel-body'))body.insertAdjacentHTML('afterbegin',markup);
+  else if(body)body.insertAdjacentHTML('afterend',markup);
+  else host.insertAdjacentHTML('afterbegin',markup);
+  icons(host.querySelector('[data-search-simple-private-banner]')||host);
+  return true;
+}
+function clearSimplePrivateSearchBanner(){
+  document.querySelector?.('[data-search-simple-private-banner]')?.remove?.();
+}
+function resolveHiddenFieldDependency(element,scopeHost,explicitField=''){
+  const fieldName=explicitField||element?.dataset?.wbField||element?.getAttribute?.('name')||'';
+  if(!fieldName||typeof window.CompanionReplyPage?.dependencyOf!=='function')return null;
+  const root=scopeHost||element?.closest?.('[data-config-host], #replyWorkspace, #decisionReplyWorkspace, #contextImageWorkspace, #shellPanel')||document;
+  let cursor=fieldName;
+  let targetLabel='';
+  let lastBlocker=null;
+  for(let depth=0;depth<5;depth+=1){
+    const dep=window.CompanionReplyPage.dependencyOf(cursor);
+    if(!dep||!Array.isArray(dep.conditions)||!dep.conditions.length)break;
+    if(!targetLabel)targetLabel=dep.label||fieldName;
+    let foundVisible=null;
+    let hiddenParent=null;
+    for(const cond of dep.conditions){
+      const parentEl=matchSearchField(root,cond.field,'data-wb-field');
+      if(parentEl&&!parentEl.closest?.('[hidden]')){
+        foundVisible={cond,parentEl};
+        break;
+      }
+      if(!hiddenParent)hiddenParent={cond,parentEl};
+    }
+    if(foundVisible){
+      const {cond,parentEl}=foundVisible;
+      const hint=cond.expected===true
+        ?`「${targetLabel}」当前已折叠；请先开启「${cond.label}」后再编辑（不会自动改写你的配置）。`
+        :`「${targetLabel}」当前已折叠；请先将「${cond.label}」设为「${cond.expectedLabel}」后再编辑（不会自动改写你的配置）。`;
+      return {parentEl,hint,condition:cond,targetLabel};
+    }
+    if(hiddenParent){
+      lastBlocker={cond:hiddenParent.cond,targetLabel};
+      cursor=hiddenParent.cond.field;
+    }else break;
+  }
+  if(lastBlocker){
+    const {cond}=lastBlocker;
+    const hint=cond.expected===true
+      ?`「${targetLabel}」当前已折叠；请先开启「${cond.label}」后再编辑。`
+      :`「${targetLabel}」当前已折叠；请先将「${cond.label}」设为「${cond.expectedLabel}」后再编辑。`;
+    return {parentEl:null,hint,condition:cond,targetLabel};
+  }
+  return null;
+}
+const CompanionSearchPenetrator={
+  isCollapsedBySimplePrivate,
+  showSimplePrivateBanner:showSimplePrivateSearchBanner,
+  clearSimplePrivateBanner:clearSimplePrivateSearchBanner,
+  revealPage(tab){
+    const tiersApi=window.CompanionConfigTiers;
+    if(tiersApi&&tiersApi.getTier()!=='expert'&&tab){
+      const targetTier=tiersApi.classifyNavSection?.(tab)||tiersApi.classifyField?.({navTab:tab});
+      if(targetTier&&tiersApi.tierRank(targetTier)>tiersApi.tierRank(tiersApi.getTier())){
+        tiersApi.penetrate({tab});
+      }
+    }
+    return {collapsedBySimplePrivate:isCollapsedBySimplePrivate(tab)};
+  },
+  revealSetting(entry,location){
+    const tiersApi=window.CompanionConfigTiers;
+    if(tiersApi&&tiersApi.getTier()!=='expert'&&entry&&location){
+      const targetTier=tiersApi.classifyField({
+        group:entry.group,
+        section:entry.section,
+        field:location.targetField||entry.field,
+        navTab:location.tab,
+      });
+      if(tiersApi.tierRank(targetTier)>tiersApi.tierRank(tiersApi.getTier())){
+        tiersApi.penetrate({
+          group:entry.group,
+          section:location.focusSection!==undefined?location.focusSection:entry.section,
+          field:location.targetField||entry.field,
+          tab:location.tab,
+        });
+      }
+    }
+    return {collapsedBySimplePrivate:isCollapsedBySimplePrivate(location?.tab||'')};
+  },
+  revealElement(element,{scopeHost=null,fieldName='',highlight=false}={}){
+    if(!element)return {revealed:false,redirectedToParent:false};
+    expandAncestorDetails(element);
+    if(element.closest?.('[hidden]')){
+      const resolved=resolveHiddenFieldDependency(element,scopeHost,fieldName);
+      if(resolved){
+        if(resolved.parentEl){
+          focusTokenTaskElement(resolved.parentEl,{highlight,skipHiddenCheck:true});
+        }
+        if(resolved.hint&&typeof toast==='function')toast(resolved.hint);
+        return {revealed:true,redirectedToParent:true,parentElement:resolved.parentEl,hint:resolved.hint};
+      }
+    }
+    return {revealed:false,redirectedToParent:false};
+  },
+};
+window.CompanionSearchPenetrator=CompanionSearchPenetrator;
+function focusTokenTaskElement(element,{highlight=false,scopeHost=null,fieldName='',skipHiddenCheck=false}={}){
   if(!element)return false;
   expandAncestorDetails(element);
+  if(!skipHiddenCheck&&element.closest?.('[hidden]')){
+    const redirected=CompanionSearchPenetrator.revealElement(element,{scopeHost,fieldName,highlight});
+    if(redirected.redirectedToParent)return true;
+  }
   const reduced=Boolean(state.reduceMotion||document.body?.classList?.contains('reduce-motion')
     ||window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
     ||['low','off'].includes(document.documentElement?.dataset?.motion));
   element.scrollIntoView?.({behavior:reduced?'instant':'smooth',block:'center'});
-  const hostDialog=element.closest?.('dialog');
-  if(hostDialog&&hostDialog.classList?.contains('detail-dialog-settings'))hostDialog.scrollTop=0;
   if(element.matches?.('button,input,select,textarea,a'))element.focus?.({preventScroll:true});
   else if(typeof element.focus==='function'){
     if(!element.hasAttribute?.('tabindex'))element.tabIndex=-1;
@@ -7316,8 +7899,8 @@ function focusTokenTaskElement(element,{highlight=false}={}){
   if(highlight)applySearchHighlight(element);
   return true;
 }
-const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-self-affect-field],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field],[data-hw-perception-field],[data-output-native-field],[data-output-scene-field],[data-native-wake-field],[data-qw-field],[data-qw-aw-field],[data-tuning-field],[data-model-field],[data-tts-field],[data-img-config-field],[data-laya-field],[data-laya-decision],[data-calendar-field],[data-profile-field]';
-const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','selfAffectField','nativeField','perceptionField','field','stateField','guardField','balanceField','hwPerceptionField','outputNativeField','outputSceneField','nativeWakeField','qwField','qwAwField','tuningField','modelField','ttsField','imgConfigField','layaField','layaDecision','calendarField','profileField'];
+const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-self-affect-field],[data-soul-slider],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field],[data-hw-perception-field],[data-output-native-field],[data-output-scene-field],[data-native-wake-field],[data-qw-field],[data-qw-aw-field],[data-tuning-field],[data-model-field],[data-tts-field],[data-img-config-field],[data-laya-field],[data-laya-decision],[data-calendar-field],[data-profile-field]';
+const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','selfAffectField','soulSlider','nativeField','perceptionField','field','stateField','guardField','balanceField','hwPerceptionField','outputNativeField','outputSceneField','nativeWakeField','qwField','qwAwField','tuningField','modelField','ttsField','imgConfigField','layaField','layaDecision','calendarField','profileField'];
 function matchSearchField(host,fieldName,fieldAttr=''){
   if(!host||!fieldName)return null;
   const safe=globalThis.CSS?.escape?.(fieldName)||String(fieldName).replace(/["\\]/g,'\\$&');
@@ -7376,11 +7959,24 @@ function waitAndFocusTarget(spec,jump,attempt=0){
     try{directNode=scopeHost.querySelector(spec.selector);}catch(_){directNode=null;}
     if(!directNode&&scopeHost.matches?.(spec.selector))directNode=scopeHost;
     if(directNode){
-      focusTokenTaskElement(directNode,{highlight:Boolean(spec.highlight)});
-      if(spec.conditionalParentHint&&spec.targetField&&directNode.dataset?.balanceField&&directNode.dataset.balanceField!==spec.targetField){
-        toast(spec.conditionalParentHint);
-      }else if(spec.hostConfigHint){
-        toast(spec.hostConfigHint);
+      const focusResult=directNode.closest?.('[hidden]')
+        ?CompanionSearchPenetrator.revealElement(directNode,{scopeHost,fieldName:spec.targetField||spec.field||'',highlight:Boolean(spec.highlight)})
+        :{redirectedToParent:false};
+      if(!focusResult.redirectedToParent){
+        focusTokenTaskElement(directNode,{highlight:Boolean(spec.highlight),scopeHost,fieldName:spec.targetField||spec.field||''});
+        const matchedTargetField=spec.targetField&&(
+          directNode.dataset?.balanceField===spec.targetField
+          ||directNode.dataset?.imgConfigField===spec.targetField
+          ||directNode.dataset?.wbField===spec.targetField
+          ||directNode.dataset?.field===spec.targetField
+          ||directNode.getAttribute?.('data-img-config-field')===spec.targetField
+          ||directNode.getAttribute?.('data-balance-field')===spec.targetField
+        );
+        if(spec.conditionalParentHint&&spec.targetField&&!matchedTargetField){
+          toast(spec.conditionalParentHint);
+        }else if(spec.hostConfigHint){
+          toast(spec.hostConfigHint);
+        }
       }
       return;
     }
@@ -7392,8 +7988,13 @@ function waitAndFocusTarget(spec,jump,attempt=0){
   }
   const field=spec.field?matchSearchField(scopeHost,spec.field,spec.fieldAttr):null;
   if(field){
-    focusTokenTaskElement(field,{highlight:Boolean(spec.highlight)});
-    if(spec.hostConfigHint)toast(spec.hostConfigHint);
+    const redirected=field.closest?.('[hidden]')
+      ?CompanionSearchPenetrator.revealElement(field,{scopeHost,fieldName:spec.targetField||spec.field||'',highlight:Boolean(spec.highlight)})
+      :{redirectedToParent:false};
+    if(!redirected.redirectedToParent){
+      focusTokenTaskElement(field,{highlight:Boolean(spec.highlight),scopeHost,fieldName:spec.targetField||spec.field||''});
+      if(spec.hostConfigHint)toast(spec.hostConfigHint);
+    }
     return;
   }
   if(spec.field&&attempt<maxAttempts){
@@ -7410,8 +8011,14 @@ function focusTokenTaskWorkbench(target,jump,attempt=0){
 async function openSearchPage(data){
   if(!Array.isArray(data))return false;
   const [,,,routeKind,tab,opts={}]=data;
+  if(opts.nativeExtension){
+    window.CompanionNativeExtensionPanel?.focusField?.(opts.nativeExtension.id,opts.nativeExtension.field||'',{onlyGroup:opts.nativeExtension.inline?'mobile':''});
+    showDetail('cap-'+opts.nativeExtension.id);
+    return true;
+  }
   if(routeKind==='home-section'){goHomeSection(tab);return true;}
   if(!routeKind){showDetail(tab);return true;}
+  const penetration=CompanionSearchPenetrator.revealPage(tab);
   const jump=++tokenTaskSettingsJump;
   const subtab=opts.modelsTab||opts.subtab||'';
   const nav=navigate(routeKind,tab,subtab);
@@ -7419,8 +8026,11 @@ async function openSearchPage(data){
   if(allowed===false||jump!==tokenTaskSettingsJump)return false;
   requestAnimationFrame(()=>{
     if(jump!==tokenTaskSettingsJump)return;
+    if(penetration.collapsedBySimplePrivate)showSimplePrivateSearchBanner(tab);
     if(opts.modelsTab)window.CompanionModelsPage?.selectTab?.(opts.modelsTab,{notify:false});
+    if(opts.modelsSub)window.CompanionModelsPage?.selectSub?.(opts.modelsSub,opts.modelsPolMode?{mode:opts.modelsPolMode}:undefined);
     if(opts.outputTab)activateOutputTab(opts.outputTab,{focus:true,scroll:true});
+    if(opts.expressionModule)activateExpressionModule(opts.expressionModule);
     if(opts.perceptionTab)activatePerceptionTab(opts.perceptionTab,{focus:true,scroll:true});
     if(opts.understandingTab)window.CompanionUnderstandingPage?.select?.(opts.understandingTab,{focus:true});
     if(opts.decisionView)window.CompanionDecisionPage?.setView?.(opts.decisionView);
@@ -7434,6 +8044,22 @@ async function openSearchPage(data){
       if(areaBtn){areaBtn.click?.();focusTokenTaskElement(areaBtn,{highlight:true});}
       else waitAndFocusTarget({root:'#memoryWorkspace',selector:`#memory-area-${opts.memoryArea}`,highlight:true},jump);
     }
+    if(opts.maintenancePreviewTab){
+      const applyMaintPagePreview=()=>{
+        if(jump!==tokenTaskSettingsJump)return;
+        window.CompanionMaintenancePage?.setSystemPromptPreviewTab?.(opts.maintenancePreviewTab);
+        waitAndFocusTarget({root:'#maintenanceWorkspace',selector:opts.selector||'#maintenanceWorkspace',highlight:true},jump);
+      };
+      if(!window.CompanionMaintenancePage&&window.CompanionPanelKit?.assets?.ensureLazyGroup){
+        void window.CompanionPanelKit.assets.ensureLazyGroup('maintenance').then(()=>{
+          if(jump!==tokenTaskSettingsJump)return;
+          mountPanelWorkspaces();
+          requestAnimationFrame(applyMaintPagePreview);
+        }).catch(()=>{});
+      }else{
+        applyMaintPagePreview();
+      }
+    }
     if(opts.roomEditor&&typeof openRoomEditor==='function')openRoomEditor();
     if(opts.openBrandIcon)window.CompanionBrandIcon?.openModal?.();
   });
@@ -7444,6 +8070,7 @@ async function openSearchSetting(result){
   const entry=result.entry;
   const location=result.location||resolveSettingTarget(entry);
   if(!location)return false;
+  const penetration=CompanionSearchPenetrator.revealSetting(entry,location);
   /* 原生扩展弹窗项（game/live/reality/together）：直接打开其专属配置弹窗并滚定位字段。 */
   if(location.nativeExtension){
     const {id:extId,field:extField,inline}=location.nativeExtension;
@@ -7451,11 +8078,15 @@ async function openSearchSetting(result){
       const nav=navigate('manage','mobile');
       const allowed=nav&&typeof nav.then==='function'?await nav:nav;
       if(allowed===false)return false;
-      requestAnimationFrame(()=>window.CompanionNativeExtensionPanel?.focusField?.(extId,extField));
+      requestAnimationFrame(()=>{
+        if(penetration.collapsedBySimplePrivate)showSimplePrivateSearchBanner('mobile');
+        window.CompanionNativeExtensionPanel?.focusField?.(extId,extField,{onlyGroup:extId==='reality'?'mobile':''});
+      });
       return true;
     }
-    window.CompanionNativeExtensionPanel?.focusField?.(extId,extField);
+    window.CompanionNativeExtensionPanel?.focusField?.(extId,extField,{onlyGroup:''});
     showDetail('cap-'+extId);
+    if(location.hostConfigHint)toast(location.hostConfigHint);
     return true;
   }
   const jump=++tokenTaskSettingsJump;
@@ -7481,9 +8112,11 @@ async function openSearchSetting(result){
   }
   requestAnimationFrame(()=>{
     if(jump!==tokenTaskSettingsJump)return;
+    if(penetration.collapsedBySimplePrivate)showSimplePrivateSearchBanner(location.tab);
     /* 嵌入工作区 iframe（如账号与会话中的陪伴通用模型 / 备用模型）：发消息滚动高亮。 */
     if(location.workspaceFocus){
       product?.focusWorkspace?.(location.workspaceFocus.workspace,location.workspaceFocus.selector,{highlight:true});
+      if(location.hostConfigHint)toast(location.hostConfigHint);
       return;
     }
     if(location.roomEditor){
@@ -7493,7 +8126,14 @@ async function openSearchSetting(result){
       }
       return;
     }
-    /* 开始使用快速配置分区（如快速配置 → 模型）。 */
+    /* 开始使用快速配置分区（如快速配置 → 模型）或 4 步极速向导。 */
+    if(location.openQuickstart){
+      window.CompanionSetup?.openQuickstart?.();
+      if(location.selector){
+        waitAndFocusTarget({root:location.root||'#setupGuideHost',selector:location.selector,hostConfigHint:location.hostConfigHint||'',highlight:true},jump);
+      }
+      return;
+    }
     if(location.setupQuickBlock){
       window.CompanionSetup?.openQuickBlock?.(location.setupQuickBlock);
       if(location.selector){
@@ -7501,20 +8141,85 @@ async function openSearchSetting(result){
       }
       return;
     }
-    if(location.modelsTab)window.CompanionModelsPage?.selectTab?.(location.modelsTab,{notify:false});
-    if(location.modelsSub)window.CompanionModelsPage?.selectSub?.(location.modelsSub);
-    if(location.quotaFocus){
-      const handled=window.CompanionModelsPage?.focusQuota?.(location.quotaFocus,location.quotaField||'');
-      if(!handled&&location.selector){
-        waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:location.selector,highlight:true},jump);
+    const applyModelJump=()=>{
+      if(jump!==tokenTaskSettingsJump)return true;
+      if(location.modelsTab)window.CompanionModelsPage?.selectTab?.(location.modelsTab,{notify:false});
+      if(location.modelsSub)window.CompanionModelsPage?.selectSub?.(location.modelsSub,location.modelsPolMode?{mode:location.modelsPolMode}:undefined);
+      if(location.quotaFocus){
+        const handled=window.CompanionModelsPage?.focusQuota?.(location.quotaFocus,location.quotaField||'');
+        if(!handled&&location.selector){
+          waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:location.selector,conditionalParentHint:location.conditionalParentHint||'',hostConfigHint:location.hostConfigHint||'',highlight:true},jump);
+        }
+        return true;
       }
+      if(location.modelsTask){
+        if(window.CompanionModelsPage?.focusTask?.(location.modelsTask))return true;
+        const safeTask=globalThis.CSS?.escape?.(location.modelsTask)||String(location.modelsTask).replace(/["\\]/g,'\\$&');
+        const taskSel=`[data-fncard="${safeTask}"], [data-model-open="${safeTask}"], [data-model-kind="${safeTask}"], [data-task-kind="${safeTask}"], [data-model-task="${safeTask}"]`;
+        waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:taskSel,highlight:true},jump);
+        return true;
+      }
+      return false;
+    };
+    const buildModelFocusSpec=()=>location.selector
+      ?{
+        root:location.root||'#modelWorkspace',
+        selector:location.selector,
+        targetField:location.targetField||'',
+        conditionalParentHint:location.conditionalParentHint||'',
+        hostConfigHint:location.hostConfigHint||'',
+        highlight:true,
+      }
+      :{
+        root:location.root||'#modelWorkspace',
+        group:entry.group,
+        section:location.focusSection!==undefined?location.focusSection:(entry.sectionCount>1?entry.section:''),
+        field:location.targetField||entry.field,
+        targetField:location.targetField||'',
+        fieldAttr:location.fieldAttr||'',
+        conditionalParentHint:location.conditionalParentHint||'',
+        hostConfigHint:location.hostConfigHint||'',
+        highlight:true,
+      };
+    const finishModelJump=()=>{
+      if(jump!==tokenTaskSettingsJump)return;
+      if(!applyModelJump())waitAndFocusTarget(buildModelFocusSpec(),jump);
+    };
+    if(location.modelsTab||location.modelsSub||location.quotaFocus||location.modelsTask){
+      if(!window.CompanionModelsPage&&window.CompanionPanelKit?.assets?.ensureLazyGroup){
+        void window.CompanionPanelKit.assets.ensureLazyGroup('models').then(()=>{
+          if(jump!==tokenTaskSettingsJump)return;
+          mountPanelWorkspaces();
+          requestAnimationFrame(()=>{
+            if(jump!==tokenTaskSettingsJump)return;
+            if(!applyModelJump())waitAndFocusTarget(buildModelFocusSpec(),jump);
+          });
+        }).catch(()=>{});
+        return;
+      }
+      finishModelJump();
       return;
     }
-    if(location.modelsTask){
-      if(window.CompanionModelsPage?.focusTask?.(location.modelsTask))return;
-      const safeTask=globalThis.CSS?.escape?.(location.modelsTask)||String(location.modelsTask).replace(/["\\]/g,'\\$&');
-      const taskSel=`[data-fncard="${safeTask}"], [data-model-open="${safeTask}"], [data-model-kind="${safeTask}"], [data-task-kind="${safeTask}"], [data-model-task="${safeTask}"]`;
-      waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:taskSel,highlight:true},jump);
+    if(location.maintenancePreviewTab){
+      const applyMaintPreview=()=>{
+        if(jump!==tokenTaskSettingsJump)return;
+        window.CompanionMaintenancePage?.setSystemPromptPreviewTab?.(location.maintenancePreviewTab);
+        waitAndFocusTarget({
+          root:location.root||'#maintenanceWorkspace',
+          selector:location.selector||'#maintenanceWorkspace',
+          hostConfigHint:location.hostConfigHint||'',
+          highlight:true,
+        },jump);
+      };
+      if(!window.CompanionMaintenancePage&&window.CompanionPanelKit?.assets?.ensureLazyGroup){
+        void window.CompanionPanelKit.assets.ensureLazyGroup('maintenance').then(()=>{
+          if(jump!==tokenTaskSettingsJump)return;
+          mountPanelWorkspaces();
+          requestAnimationFrame(applyMaintPreview);
+        }).catch(()=>{});
+        return;
+      }
+      applyMaintPreview();
       return;
     }
     if(location.outputTab)activateOutputTab(location.outputTab,{scroll:false});
@@ -7636,13 +8341,29 @@ function ensureSearchCatalog(){
       if(data&&typeof data==='object'){
         window.CompanionSearchRegistry?.setCatalog?.(data);
         invalidateSearchCache();
-        if($('#searchDialog')?.open)renderSearch();
       }
       return data||null;
     })
     .catch(()=>null)
-    .finally(()=>{searchCatalogPromise=null;});
+    .finally(()=>{
+      searchCatalogPromise=null;
+      if($('#searchDialog')?.open)renderSearch();
+    });
+  if($('#searchDialog')?.open){
+    const syncEl=$('[data-search-catalog-sync]');
+    if(syncEl)syncEl.hidden=false;
+  }
   return searchCatalogPromise;
+}
+function warmSearchCatalogWhenIdle(){
+  if(window.CompanionSearchRegistry?.getCatalog?.()||searchCatalogPromise)return;
+  const run=()=>{void ensureSearchCatalog();};
+  if(typeof window.requestIdleCallback==='function'){
+    window.requestIdleCallback(run,{timeout:2500});
+  }else{
+    const timer=setTimeout(run,1200);
+    timer?.unref?.();
+  }
 }
 let searchDialogAnimToken=0;
 let searchCloseTimer=0;
@@ -7711,6 +8432,8 @@ function openSearch(initialQuery=''){
   }
   const preset=typeof initialQuery==='string'?initialQuery:'';
   searchScope='all';
+  searchExpandedAll=false;
+  isSearchComposing=false;
   invalidateSearchCache();
   clearTimeout(searchRenderTimer);searchRenderTimer=0;
   const input=$('#globalSearch');
@@ -7723,6 +8446,16 @@ function openSearch(initialQuery=''){
   }
   void ensureSearchCatalog();
 }
+if(typeof activatePerceptionTab==='function')window.CompanionActivatePerceptionTab=activatePerceptionTab;
+window.CompanionOpenSearch=({toggle=false,query=''}={})=>{
+  const dlg=$('#searchDialog');
+  if(toggle&&dlg?.open&&!dlg.classList?.contains?.('is-closing')){
+    closeSearch({restoreFocus:true});
+    return false;
+  }
+  openSearch(typeof query==='string'?query:'');
+  return true;
+};
 function isPopupSandboxed(){
   if(typeof window==='undefined'||window.self===window.top)return false;
   try{
@@ -7957,6 +8690,8 @@ document.addEventListener('click',event=>{
     }
     return;
   }
+  if(el.hasAttribute('data-perception-close-single')){closePerceptionSingle();return;}
+  if(el.hasAttribute('data-perception-open-group')){openPerceptionSingleGroup();return;}
   if(el.dataset.realityTab){selectRealitySection(el.dataset.realityTab);return;}
   if(el.dataset.perceptionFocus || el.dataset.perceptionTab){
     const id=el.dataset.perceptionFocus||el.dataset.perceptionTab;
@@ -8001,7 +8736,34 @@ document.addEventListener('click',event=>{
   if(el.dataset.allFeatureJump){const target=document.getElementById(el.dataset.allFeatureJump);if(target){target.open=true;target.scrollIntoView({behavior:'smooth',block:'start'});}return;}
   if(el.dataset.searchSuggestion){
     const input=$('#globalSearch');
-    if(input){input.value=el.dataset.searchSuggestion;renderSearch();input.focus();}
+    if(input){input.value=el.dataset.searchSuggestion;searchExpandedAll=false;renderSearch();input.focus();}
+    return;
+  }
+  if(el.hasAttribute('data-search-show-all')){
+    searchExpandedAll=true;renderSearch();return;
+  }
+  if(el.hasAttribute('data-search-clear-recent')){
+    clearSearchRecent();renderSearch();$('#globalSearch')?.focus?.();return;
+  }
+  if(el.hasAttribute('data-search-inline-undo')){
+    if(lastInlinePreferenceUndo?.undo){
+      const undoLabel=lastInlinePreferenceUndo.label||'偏好';
+      const fn=lastInlinePreferenceUndo.undo;
+      lastInlinePreferenceUndo=null;
+      fn();
+      toast(`已撤销「${undoLabel}」切换`);
+      if($('#searchDialog')?.open)renderSearch();
+    }
+    return;
+  }
+  if(el.hasAttribute('data-search-switch-full-view')){
+    void product.setViewMode?.('full');
+    clearSimplePrivateSearchBanner();
+    toast('已切回完整视图，全部功能分区均已展开');
+    return;
+  }
+  if(el.hasAttribute('data-search-dismiss-banner')){
+    clearSimplePrivateSearchBanner();
     return;
   }
   if(el.dataset.openSearch!==undefined){openSearch();return;}
@@ -8010,7 +8772,7 @@ document.addEventListener('click',event=>{
   if(el.dataset.navRoute){$('#navigationDialog').close();navigate(el.dataset.navRoute,el.dataset.navTab);return;}
   if(el.dataset.closeDetail!==undefined){closeDetail();return;}
   if(el.dataset.searchFilter){setSearchScope(el.dataset.searchFilter);return;}
-  if(el.dataset.clearSearch!==undefined){$('#globalSearch').value='';renderSearch();$('#globalSearch').focus();return;}
+  if(el.dataset.clearSearch!==undefined){$('#globalSearch').value='';searchExpandedAll=false;renderSearch();$('#globalSearch').focus();return;}
   if(el.dataset.closeSearch!==undefined){closeSearch({restoreFocus:true});return;}
   if(el.dataset.homeSection){goHomeSection(el.dataset.homeSection);return;}
   if(el.dataset.furniture){openFurniture(el.dataset.furniture);return;}
@@ -8110,7 +8872,27 @@ document.addEventListener('click',event=>{
   if(el.dataset.albumPage!==undefined){showDetail('album');return;}
   if(el.dataset.capAction){const [key,action]=el.dataset.capAction.split(':');if(!capabilities.some(c=>c[0]===key)||state.modules[key]==='planned')return;state.modules[key]=({pause:'paused',enable:initial.modules[key],restore:initial.modules[key],remove:'removed'})[action]||state.modules[key];saved('本地预览状态已更新，真实插件配置未改变');refreshHomeCapabilities();showDetail('cap-'+key);return;}
   if(el.dataset.toggleActivity!==undefined){state.activityPaused=!state.activityPaused;saved(state.activityPaused?'示例活动已暂停，阅读位置保留':'示例活动已继续');render();showDetail('activity-reading');return;}
-  if(el.dataset.searchResult!==undefined){const result=visibleSearchResults[Number(el.dataset.searchResult)];const opensDetail=Boolean((result?.kind==='page'&&!result.data?.[3])||(result?.kind==='setting'&&result.location?.nativeExtension&&!result.location.nativeExtension.inline));closeSearch({restoreFocus:false,immediate:opensDetail});if(result?.kind==='setting')void openSearchSetting(result);else if(result?.kind==='page')void openSearchPage(result.data);return;}
+  if(el.dataset.searchResult!==undefined){
+    const inlineToggle=event.target?.closest?.('[data-search-inline-toggle]');
+    if(inlineToggle){
+      event.preventDefault();
+      event.stopPropagation();
+      const actId=inlineToggle.dataset.searchInlineToggle;
+      if(actId&&runSafeInlinePreference(actId))renderSearch();
+      return;
+    }
+    const result=visibleSearchResults[Number(el.dataset.searchResult)];
+    if(result)recordSearchRecent(result);
+    if(result?.kind==='action'){
+      runSearchQuickAction(result.action);
+      return;
+    }
+    const opensDetail=Boolean((result?.kind==='page'&&!result.data?.[3])||(result?.kind==='setting'&&result.location?.nativeExtension&&!result.location.nativeExtension.inline));
+    closeSearch({restoreFocus:false,immediate:opensDetail});
+    if(result?.kind==='setting')void openSearchSetting(result);
+    else if(result?.kind==='page')void openSearchPage(result.data);
+    return;
+  }
   if(el.dataset.confirmReset!==undefined){state=structuredClone(initial);persist();libraryFilter='all';memoryView='list';observationFilter='records';furnitureFilter='all';furnitureQuery='';navigate('life');toast('已恢复初始预览');return;}
   if(el.dataset.export!==undefined){const blob=new Blob([JSON.stringify({kind:'ui-preview-only',version:2,configSnapshotVersion:configSnapshot.version,configSource:configSnapshot.source,settings:state},null,2)],{type:'application/json;charset=utf-8'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='陪伴拓展页V2-脱敏设置.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);toast('已导出预览设置');}
 });
@@ -8217,8 +8999,21 @@ document.addEventListener('submit',event=>{
 });
 $('#detailDialog').addEventListener('close',()=>{identityDialogMount?.unmount?.();identityDialogMount=null;allFeatureDialogMount?.unmount?.();allFeatureDialogMount=null;window.CompanionGameAccess?.unmount();const nativeHost=$('#dialogContent').querySelector('[data-native-extension-host]');if(nativeHost)window.CompanionNativeExtensionPanel?.unmount(nativeHost);const d=$('#detailDialog');const finishClasses=()=>{if(detailCloseTimer){clearTimeout(detailCloseTimer);detailCloseTimer=0;}if(!d.open)d.classList.remove('detail-dialog-settings','detail-dialog-native-extension');};const reduced=document.documentElement?.dataset?.motion==='off'||document.body?.classList?.contains?.('reduce-motion')||window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;if(reduced){finishClasses();}else{if(detailCloseTimer)clearTimeout(detailCloseTimer);d.addEventListener('transitionend',event=>{if(event.target===d&&event.propertyName==='transform'&&!d.open)finishClasses();},{once:true});detailCloseTimer=setTimeout(finishClasses,260);}if(dialogReturnFocus?.isConnected)dialogReturnFocus.focus({preventScroll:true});else if(dialogReturnFurniture)document.querySelector('[data-furniture="'+dialogReturnFurniture+'"]')?.focus({preventScroll:true});else document.querySelector('[data-detail="'+lastDetail+'"]')?.focus({preventScroll:true});});
 $('#detailDialog').addEventListener('click',event=>{if(event.target!==event.currentTarget)return;const r=event.currentTarget.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)closeDetail();});
-$('#searchDialog')?.addEventListener?.('cancel',event=>{event.preventDefault();closeSearch({restoreFocus:true});});
+$('#searchDialog')?.addEventListener?.('cancel',event=>{
+  event.preventDefault();
+  if(isSearchComposing)return;
+  const input=$('#globalSearch');
+  if(input&&String(input.value||'').length>0){
+    input.value='';
+    searchExpandedAll=false;
+    renderSearch();
+    input.focus?.();
+    return;
+  }
+  closeSearch({restoreFocus:true});
+});
 $('#searchDialog')?.addEventListener?.('click',event=>{if(event.target===event.currentTarget){const r=event.currentTarget.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)closeSearch({restoreFocus:true});}});
+$('#searchDialog')?.addEventListener?.('keydown',handleGlobalSearchKeydown);
 $('#searchButton').addEventListener('click',openSearch);
 /* 缩略态下点小屋 = 回到首页。单独绑一个监听而不是靠 document 上的委托：
    委托那层开头会 closest('button,a') 过滤，而小屋区里没有按钮，
@@ -8238,9 +9033,9 @@ $('#stageScene')?.addEventListener('keydown',event=>{
    （详情弹窗里仍会走到）。这里只在按钮存在时才绑，不硬取节点——
    硬取一个不存在的节点会在启动时抛错，整个页面脚本都不再执行。 */
 $('#resetButton')?.addEventListener('click',()=>showDetail('reset'));
-$('#globalSearch').addEventListener('input',event=>{if(event.isComposing)return;scheduleSearchRender();});
-$('#globalSearch').addEventListener('compositionend',scheduleSearchRender);
-$('#globalSearch').addEventListener('keydown',handleGlobalSearchKeydown);
+$('#globalSearch').addEventListener('compositionstart',()=>{isSearchComposing=true;});
+$('#globalSearch').addEventListener('input',event=>{if(isSearchComposing||event.isComposing)return;searchExpandedAll=false;scheduleSearchRender();});
+$('#globalSearch').addEventListener('compositionend',()=>{isSearchComposing=false;clearTimeout(searchRenderTimer);searchRenderTimer=0;searchExpandedAll=false;renderSearch();});
 document.addEventListener('keydown',event=>{
   if(arrangementDraft&&handleRoomEditorKey(event))return;
   const personaTab=event.target.closest?.('[role="tab"][data-persona-recreation]');
@@ -8336,7 +9131,14 @@ document.addEventListener('keydown',event=>{
      &&!$('#searchDialog')?.open&&!$('#detailDialog')?.open&&!$('#navigationDialog')?.open){
     event.preventDefault();backHome();return;
   }
-  if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='k'){event.preventDefault();const dlg=$('#searchDialog');if(!dlg?.open||dlg.classList?.contains?.('is-closing'))openSearch();else closeSearch({restoreFocus:true});}
+  if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='k'){event.preventDefault();const dlg=$('#searchDialog');if(!dlg?.open||dlg.classList?.contains?.('is-closing'))openSearch();else closeSearch({restoreFocus:true});return;}
+  if(event.key==='/'&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!event.isComposing&&event.keyCode!==229
+     &&!document.querySelector('dialog[open]')){
+    const t=event.target;
+    const tag=String(t?.tagName||'').toUpperCase();
+    const editable=tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT'||Boolean(t?.isContentEditable)||Boolean(t?.closest?.('input,textarea,select,[contenteditable=""],[contenteditable="true"]'));
+    if(!editable){event.preventDefault();openSearch();}
+  }
 });
 window.addEventListener('hashchange',syncFromHash);
 window.addEventListener('popstate',syncFromHash);
@@ -8374,6 +9176,8 @@ armHomeAgendaClock();
    optional page modules stay absent and their mount points remain as skeletons. */
 window.addEventListener("companion:modules-ready", () => {
   try { render(); } catch (error) { console.warn("[CompanionV2] 页面模块补载后重绘失败", error); }
+  warmSearchCatalogWhenIdle();
 }, {once: true});
+warmSearchCatalogWhenIdle();
 
 

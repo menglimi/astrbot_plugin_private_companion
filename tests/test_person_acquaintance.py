@@ -315,8 +315,10 @@ class PersonCardModelTests(unittest.TestCase):
         document = empty_document()
         document["platform_nickname"] = "珝环"
         document["legacy_private_contact"] = {"nickname": "比折"}
-        names = known_names(document, group_scope("300"))
-        self.assertIn("比折", names)
+        private_names = known_names(document, NS(kind=ScopeKind.PRIVATE, native_scope_id="200"))
+        self.assertIn("比折", private_names)
+        group_names = known_names(document, group_scope("300"))
+        self.assertNotIn("比折", group_names)
         self.assertEqual(display_name(document, group_scope("300")), ("珝环", "platform"))
 
     def test_memory_group_and_top_level_do_not_import_person(self):

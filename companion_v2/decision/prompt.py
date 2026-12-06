@@ -3,10 +3,30 @@
 from __future__ import annotations
 
 import json
+import math
 from copy import deepcopy
 from typing import Any
 
 from .contract import DECISION_FIELDS
+from .schemas import (
+    FOLLOWUP_RELATION_CHOICES,
+    GROUP_REPEAT_WORTHY_CHOICES,
+    HARASSMENT_TRIAGE_CHOICES,
+    IMAGE_REVIEW_RUBRIC_CHOICES,
+    INTERVENTION_CHOICES,
+    MULTIMODAL_GATE_CHOICES,
+    PASSIVE_POSTURE_CHOICES,
+    POKE_ACTION_CHOICES,
+    POKE_CONTEXT_GATE_CHOICES,
+    PRIVATE_CLOSING_CHOICES,
+    PROACTIVE_JUDGE_PRESCREEN_CHOICES,
+    QQ_REACTION_CHOICES,
+    QZONE_GATE_CHOICES,
+    STATE_DELTA_CHOICES,
+    STICKER_APPROPRIATE_CHOICES,
+    TURN_COMPLETENESS_CHOICES,
+    VISUAL_SCENE_WORTHY_CHOICES,
+)
 
 
 DECISION_QUESTIONS = {
@@ -105,17 +125,6 @@ INTERVENTION_QUESTION = {
     }
 }
 
-INTERVENTION_CHOICES = frozenset({"none", "state", "calendar", "both"})
-
-TURN_COMPLETENESS_CHOICES = frozenset({"complete", "unfinished", "uncertain"})
-
-PASSIVE_POSTURE_CHOICES = frozenset({
-    "casual_banter",
-    "emotional_comfort",
-    "practical_task",
-    "brief_ack",
-})
-
 PASSIVE_POSTURE_QUESTION = {
     "turn_posture": {
         "type": "choice",
@@ -136,14 +145,6 @@ PASSIVE_POSTURE_QUESTION = {
 }
 
 
-
-STICKER_APPROPRIATE_CHOICES = frozenset({"appropriate", "inappropriate"})
-VISUAL_SCENE_WORTHY_CHOICES = frozenset({"worthy", "skip"})
-
-MULTIMODAL_GATE_CHOICES = {
-    "sticker_appropriate": STICKER_APPROPRIATE_CHOICES,
-    "visual_scene_worthy": VISUAL_SCENE_WORTHY_CHOICES,
-}
 
 MULTIMODAL_GATE_QUESTIONS = {
     "sticker_appropriate": {
@@ -215,8 +216,6 @@ def render_multimodal_gate_state(facts, question_key):
     return json.dumps({"facts": model_facts, "decision_fields": [question_key]},
                       ensure_ascii=False, separators=(",", ":"))
 
-STATE_DELTA_CHOICES = frozenset({"yes", "no"})
-
 STATE_DELTA_QUESTION = {
     "state_delta_present": {
         "type": "choice",
@@ -239,20 +238,19 @@ TURN_COMPLETENESS_QUESTION = {
     "turn_state": {
         "type": "choice",
         "instructions": (
-            "判断私聊中用户刚发出的连续输入是否已经说完，只判断表达完整性，不回答消息本身。"
-            "若对方明显只说了悬空起头半句、话没说完、或明确表示马上还要补充，选 unfinished；"
-            "若表达已完整（包括简短完整回应如“好的”“晚安”“在吗”或完整问题），选 complete；"
-            "仅在语意像被截断且无法判断是否还会继续补话时选 uncertain。"
+            "结合最近两轮对话（recent_dialogue）判断私聊中用户刚发出的连续输入是否已经说完，只判断表达完整性，不回答消息本身。"
+            "若对方明显只说了悬空起头半句、话没说完、提示马上要发图/截图/补充（如“等一下我发张图”“先别回”），"
+            "或仅发了孤立标点/极短反问（如“？”“啊？”）且明显还在组织下文，选 unfinished；"
+            "若结合上一轮上下文表达已完整（包括简短完整回应如“好的”“晚安”“在吗”或针对上一句的明确回应/完整问题），选 complete；"
+            "仅在语意像被截断且难以判断是否还会继续补话时选 uncertain。"
         ),
         "criteria": {
-            "complete": "当前消息已表达完整，可以直接回复（含简短完整的问候、应声或提问）。",
-            "unfinished": "明显只说了一半、悬空起头（如“跟你说个事”“刚才我…”）或明确提示等下文补充。",
-            "uncertain": "语意略显截断，难以确定是否会继续补充。",
+            "complete": "结合近期对话，当前消息已表达完整，可以直接回复（含简短完整的问候、应声、明确回应或完整提问）。",
+            "unfinished": "明显只说了一半、悬空起头（如“跟你说个事”“刚才我…”）或明确提示马上发图/补充下文。",
+            "uncertain": "语意略显截断或过于简短（如单标点、短语气词），难以确定是否会继续补充。",
         },
     }
 }
-
-POKE_ACTION_CHOICES = frozenset({"ignore", "poke_back_only", "reply_only", "reply_and_poke_back"})
 
 POKE_ACTION_QUESTION = {
     "poke_action": {
@@ -269,8 +267,6 @@ POKE_ACTION_QUESTION = {
         },
     }
 }
-
-POKE_CONTEXT_GATE_CHOICES = frozenset({"join", "skip"})
 
 POKE_CONTEXT_GATE_QUESTION = {
     "poke_context_join": {
@@ -422,47 +418,46 @@ def render_turn_completeness_state(facts):
     user_text = str(facts.get("user_text", ""))[:2000]
     parts = [str(item).strip()[:600] for item in (facts.get("input_parts") or ())
              if str(item).strip()][-8:]
+    raw_input_count = facts.get("input_count")
+    if isinstance(raw_input_count, int) and not isinstance(raw_input_count, bool) and raw_input_count > 0:
+        input_count = raw_input_count
+    else:
+        input_count = len(parts) if parts else 1
     model_facts = {
         "message_kind": "text",
         "scope_kind": "private",
         "user_text": user_text,
-        "input_count": len(parts) if parts else 1,
+        "input_count": input_count,
     }
     if len(parts) > 1:
         model_facts["input_parts"] = parts
     recent = []
-    for item in (facts.get("recent_dialogue") or ())[-4:]:
+    for item in (facts.get("recent_dialogue") or ())[-2:]:
         if not isinstance(item, dict):
             continue
         speaker = item.get("speaker") or item.get("role")
-        text = str(item.get("text") or item.get("message") or "").strip()[:240]
+        raw_body = item.get("text") if item.get("text") is not None else item.get("message", "")
+        text = str(raw_body).strip()[:150]
         if speaker in {"user", "assistant"} and text:
             recent.append({"speaker": speaker, "text": text})
     if recent:
         model_facts["recent_dialogue"] = recent
-    elapsed_ms = facts.get("elapsed_ms")
-    if (isinstance(elapsed_ms, (int, float)) and not isinstance(elapsed_ms, bool)
-            and elapsed_ms == elapsed_ms and elapsed_ms >= 0):
-        model_facts["elapsed_ms"] = round(float(elapsed_ms))
+    raw_elapsed = facts.get("elapsed_ms")
+    if type(raw_elapsed) in (int, float) and math.isfinite(raw_elapsed) and raw_elapsed >= 0:
+        model_facts["elapsed_ms"] = round(float(raw_elapsed))
     raw_attachments = facts.get("attachment_kinds")
     if isinstance(raw_attachments, (list, tuple)):
         attachments = [str(kind).strip()[:32] for kind in raw_attachments if str(kind).strip()][:8]
         if attachments:
             model_facts["attachment_kinds"] = attachments
     deferral_cue = facts.get("deferral_cue")
-    if isinstance(deferral_cue, bool):
-        model_facts["deferral_cue"] = deferral_cue
+    if deferral_cue is True:
+        model_facts["deferral_cue"] = True
     elif isinstance(deferral_cue, str) and deferral_cue.strip():
         model_facts["deferral_cue"] = deferral_cue.strip()[:64]
     return json.dumps({"facts": model_facts, "decision_fields": ["turn_state"]},
                       ensure_ascii=False, separators=(",", ":"))
 
-
-QZONE_GATE_CHOICES = {
-    "post_worthy": frozenset({"post", "skip"}),
-    "draft_quality": frozenset({"natural_moment", "ai_diary_essay"}),
-    "comment_triage": frozenset({"reply", "like_only", "skip"}),
-}
 
 QZONE_GATE_QUESTIONS = {
     "post_worthy": {
@@ -767,40 +762,39 @@ def render_model_state(state: str) -> str:
         intervention = facts.get("role_intervention_material") or intervention
         if isinstance(intervention, dict):
             model["role_intervention_material"] = intervention
-    if document.get("decision_fields") == ["turn_state"] or any(
-        key in facts for key in ("input_parts", "elapsed_ms", "attachment_kinds", "deferral_cue")
-    ):
-        if isinstance(facts.get("input_count"), int) and facts["input_count"] > 0:
-            model["input_count"] = facts["input_count"]
+    if document.get("decision_fields") == ["turn_state"]:
+        raw_input_count = facts.get("input_count")
+        if isinstance(raw_input_count, int) and not isinstance(raw_input_count, bool) and raw_input_count > 0:
+            model["input_count"] = raw_input_count
         parts = facts.get("input_parts")
         if isinstance(parts, list) and parts:
             model["input_parts"] = [str(item)[:600] for item in parts[-8:] if str(item).strip()]
         recent = facts.get("recent_dialogue")
         if isinstance(recent, list) and recent:
-            cleaned_recent = [
-                {"speaker": item.get("speaker") or item.get("role"),
-                 "text": str(item.get("text") or item.get("message") or "").strip()[:240]}
-                for item in recent[-4:]
-                if isinstance(item, dict)
-                and (item.get("speaker") or item.get("role")) in {"user", "assistant"}
-                and str(item.get("text") or item.get("message") or "").strip()
-            ]
-            if cleaned_recent:
-                model["recent_dialogue"] = cleaned_recent
+            bounded_recent = []
+            for item in recent[-2:]:
+                if not isinstance(item, dict):
+                    continue
+                speaker = item.get("speaker") or item.get("role")
+                raw_body = item.get("text") if item.get("text") is not None else item.get("message", "")
+                body = str(raw_body).strip()[:150]
+                if speaker in {"user", "assistant"} and body:
+                    bounded_recent.append({"speaker": speaker, "text": body})
+            if bounded_recent:
+                model["recent_dialogue"] = bounded_recent
         elif isinstance(recent, str) and recent.strip():
             model["recent_dialogue"] = recent.strip()[:1200]
-        elapsed_ms = facts.get("elapsed_ms")
-        if (isinstance(elapsed_ms, (int, float)) and not isinstance(elapsed_ms, bool)
-                and elapsed_ms == elapsed_ms and elapsed_ms >= 0):
-            model["elapsed_ms"] = round(float(elapsed_ms))
+        raw_elapsed = facts.get("elapsed_ms")
+        if type(raw_elapsed) in (int, float) and math.isfinite(raw_elapsed) and raw_elapsed >= 0:
+            model["elapsed_ms"] = round(float(raw_elapsed))
         raw_attachments = facts.get("attachment_kinds")
-        if isinstance(raw_attachments, list) and raw_attachments:
+        if isinstance(raw_attachments, (list, tuple)) and raw_attachments:
             attachments = [str(kind).strip()[:32] for kind in raw_attachments if str(kind).strip()][:8]
             if attachments:
                 model["attachment_kinds"] = attachments
         deferral_cue = facts.get("deferral_cue")
-        if isinstance(deferral_cue, bool):
-            model["deferral_cue"] = deferral_cue
+        if deferral_cue is True:
+            model["deferral_cue"] = True
         elif isinstance(deferral_cue, str) and deferral_cue.strip():
             model["deferral_cue"] = deferral_cue.strip()[:64]
     if document.get("decision_fields") == ["state_delta_present"] or (
@@ -864,7 +858,6 @@ def render_model_state(state: str) -> str:
 # Ecosystem high-ROI single-head Laya / Gemini Decision gate definitions
 # ---------------------------------------------------------------------------
 
-HARASSMENT_TRIAGE_CHOICES = frozenset({"safe", "playful", "boundary_push", "harassment"})
 HARASSMENT_TRIAGE_QUESTION = {
     "harassment_triage": {
         "type": "choice",
@@ -898,7 +891,6 @@ def render_harassment_triage_state(text: str, *, recent_messages=()) -> str:
                       ensure_ascii=False, separators=(",", ":"))
 
 
-IMAGE_REVIEW_RUBRIC_CHOICES = frozenset({"pass", "reject_artifact", "reject_mismatch", "reject_nsfw"})
 IMAGE_REVIEW_RUBRIC_QUESTION = {
     "image_review_verdict": {
         "type": "choice",
@@ -941,7 +933,6 @@ def render_image_review_rubric_state(*, sensitivity: str = "balanced", prompt_hi
                       ensure_ascii=False, separators=(",", ":"))
 
 
-PROACTIVE_JUDGE_PRESCREEN_CHOICES = frozenset({"send", "drop", "needs_rewrite"})
 PROACTIVE_JUDGE_PRESCREEN_QUESTION = {
     "proactive_judge_triage": {
         "type": "choice",
@@ -1012,7 +1003,6 @@ def render_proactive_judge_prescreen_state(entry: dict) -> str:
                       ensure_ascii=False, separators=(",", ":"))
 
 
-QQ_REACTION_CHOICES = frozenset({"thinking", "ok", "thumbs_up", "celebrate", "surprised", "smile", "skip"})
 QQ_PRE_REPLY_REACTION_QUESTION = {
     "qq_reaction_emoji": {
         "type": "choice",
@@ -1046,7 +1036,6 @@ def render_qq_pre_reply_reaction_state(user_text: str, *, scope_kind: str = "pri
                       ensure_ascii=False, separators=(",", ":"))
 
 
-PRIVATE_CLOSING_CHOICES = frozenset({"continue_chat", "natural_close", "soft_ack_close"})
 PRIVATE_CLOSING_QUESTION = {
     "private_closing_intent": {
         "type": "choice",
@@ -1090,7 +1079,6 @@ def render_private_closing_state(
                       ensure_ascii=False, separators=(",", ":"))
 
 
-FOLLOWUP_RELATION_CHOICES = frozenset({"supplement", "new_topic", "closing_ack"})
 FOLLOWUP_RELATION_QUESTION = {
     "followup_relation": {
         "type": "choice",
@@ -1119,7 +1107,6 @@ def render_followup_relation_state(followup_text: str, *, active_turn_text: str 
                       ensure_ascii=False, separators=(",", ":"))
 
 
-GROUP_REPEAT_WORTHY_CHOICES = frozenset({"join_meme", "interrupt_playful", "skip_serious"})
 GROUP_REPEAT_WORTHY_QUESTION = {
     "group_repeat_worthy": {
         "type": "choice",

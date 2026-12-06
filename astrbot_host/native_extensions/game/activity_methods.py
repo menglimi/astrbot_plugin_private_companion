@@ -235,13 +235,18 @@ class GameActivityMethods:
         """Send one bounded canvas image to a visual provider for a single guess."""
         safe_image = self._validated_drawing_image(image_data_url)
         game = await self.manager.begin_draw_guess(room, visitor_token)
+        completed = False
         try:
             guess = await self._guess_drawing(room, game, safe_image)
             item = await self.manager.complete_draw_guess(room, visitor_token, guess)
-        except Exception:
-            await self.manager.abort_draw_guess(room)
-            raise
-        return {'guess': item['guess'], 'correct': item['correct'], 'number': item['number']}
+            completed = True
+            return {'guess': item['guess'], 'correct': item['correct'], 'number': item['number']}
+        finally:
+            if not completed:
+                try:
+                    await asyncio.shield(self.manager.abort_draw_guess(room))
+                except BaseException:
+                    game.processing = False
 
     @staticmethod
     def _game_image_capable(provider: Any) -> bool:
@@ -340,6 +345,7 @@ class GameActivityMethods:
         content_level: str = 'normal',
         recent_signatures: list[str] | None = None,
         session_id: str = '',
+        timeout_seconds: float = 12.0,
     ) -> Any | None:
         """Generate and validate a fresh Turtle Soup puzzle via the host LLM; return None on fallback."""
         provider = self._resolve_native_text_provider(session_id)
@@ -348,20 +354,30 @@ class GameActivityMethods:
         level = normalize_content_level(content_level)
         recent = list(recent_signatures or [])
         recent_set = set(recent)
+        budget = max(1.0, min(40.0, float(timeout_seconds or 12.0)))
+        deadline = time.monotonic() + budget
         for attempt in range(1, 3):
+            remaining = deadline - time.monotonic()
+            if remaining < 1.5:
+                logger.info('[GameCompanion] V2 海龟汤动态出题预算已耗尽，回落内置题库')
+                return None
             try:
                 system_prompt, prompt = generation_prompt(
                     difficulty=difficulty,
                     content_level=level,
                     recent_signatures=recent,
                 )
-                response = await tracked_text_chat(
-                    self,
-                    provider,
-                    task='game_room_model',
-                    prompt=prompt,
-                    system_prompt=system_prompt,
-                    timeout=GAME_LLM_TIMEOUT_SECONDS,
+                gen_timeout = max(1.0, min(8.0, remaining))
+                response = await asyncio.wait_for(
+                    tracked_text_chat(
+                        self,
+                        provider,
+                        task='game_room_model',
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                        timeout=GAME_LLM_TIMEOUT_SECONDS,
+                    ),
+                    timeout=gen_timeout,
                 )
                 raw = str(getattr(response, 'completion_text', '') or '').strip()
                 data = extract_json_object(raw)
@@ -370,14 +386,21 @@ class GameActivityMethods:
                 puzzle = puzzle_from_mapping(data, content_level=level)
                 if puzzle.signature in recent_set:
                     raise ValueError('题目与本会话近期主题重复')
+                check_remaining = deadline - time.monotonic()
+                if check_remaining < 1.0:
+                    logger.info('[GameCompanion] V2 海龟汤动态出题校验预算不足，回落内置题库')
+                    return None
                 check_system, check_prompt = validation_prompt(puzzle)
-                check_response = await tracked_text_chat(
-                    self,
-                    provider,
-                    task='game_room_model',
-                    prompt=check_prompt,
-                    system_prompt=check_system,
-                    timeout=GAME_LLM_TIMEOUT_SECONDS,
+                check_response = await asyncio.wait_for(
+                    tracked_text_chat(
+                        self,
+                        provider,
+                        task='game_room_model',
+                        prompt=check_prompt,
+                        system_prompt=check_system,
+                        timeout=GAME_LLM_TIMEOUT_SECONDS,
+                    ),
+                    timeout=max(1.0, min(5.0, check_remaining)),
                 )
                 check_raw = str(getattr(check_response, 'completion_text', '') or '').strip()
                 if not validation_passed(check_raw):
@@ -399,7 +422,7 @@ class GameActivityMethods:
         safe_image = self._validated_drawing_image(image_data_url)
         provider = self._resolve_vision_provider(user_id=user_id, session_id=session_id)
         if provider is None or not callable(getattr(provider, 'text_chat', None)):
-            raise RuntimeError('当前未配置可用的视觉模型，可将画作发到聊天让陪伴者猜，或在模型路线中配置视觉模型')
+            raise RuntimeError('当前未配置可用的视觉模型，可将画作发到聊天让伙伴猜，或在模型路线中配置视觉模型')
         previous = '、'.join((str(item.get('guess') or '') for item in game.guesses if item.get('guess'))) or '暂无'
         prompt = f'看画布上的简笔画，给出你认为最可能的一个中文答案。看不清时选最接近的猜测，不列候选，也不解释。此前猜错的答案：{previous}。请换一个判断。'
         system_prompt = '你是本局“你画我猜”的猜图玩家。只依据画面中实际可见的线索，不补充隐藏答案或其他信息。回答一个简短中文名词或成语。'
@@ -584,63 +607,97 @@ class GameActivityMethods:
         return True
 
     async def _decide_rematch(self, room: GameRoom, *, visitor: Visitor | None=None) -> None:
-        raw = await self._generate_persona_text(room, '玩家申请再来一局。按当前语境和原人格自然决定是否接受；接受时可结合刚才的对局调整难度，不必为了变化而调整。只输出 JSON：{"accept":true,"difficulty":"easy","reply":"简短自然回复"}，accept 也可为 false，difficulty 只能是 easy、normal、hard。贪心骰子的难度对应稳健、均衡、大胆的风险倾向；二十一点中 easy/normal 在软 17 停牌，hard 在软 17 继续要牌。回复只表达决定，不声称新局已开始。')
         accept = False
         reply = '这次先不重开，这个房间就先到这里。'
         difficulty: Difficulty = room.difficulty
-        data = extract_json_object(raw or '')
-        if isinstance(data, dict) and isinstance(data.get('accept'), bool):
-            accept = data['accept']
-            candidate_reply = str(data.get('reply') or '').strip()
-            if candidate_reply:
-                reply = re.sub('[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f]', ' ', candidate_reply)
-                reply = re.sub('[\\u200b-\\u200f\\u202a-\\u202e\\u2060\\ufeff]', '', reply)[:300]
-            difficulty = self._difficulty(data.get('difficulty') or room.difficulty)
-        if room.room_id not in self.manager.rooms:
-            return
-        applied = await self.manager.resolve_rematch(room, accepted=accept, message=reply, difficulty=difficulty)
-        if not applied:
-            return
-        if visitor is not None:
-            room.record_chat_memory(visitor, 'bot', reply)
-        if accept and room.status == 'rematch_pending' and room.player_token:
-            await self.manager.restart_finished_game(room, difficulty=difficulty)
+        resolved = False
+        try:
+            try:
+                raw = await self._generate_persona_text(room, '玩家申请再来一局。按当前语境和原人格自然决定是否接受；接受时可结合刚才的对局调整难度，不必为了变化而调整。只输出 JSON：{"accept":true,"difficulty":"easy","reply":"简短自然回复"}，accept 也可为 false，difficulty 只能是 easy、normal、hard。贪心骰子的难度对应稳健、均衡、大胆的风险倾向；二十一点中 easy/normal 在软 17 停牌，hard 在软 17 继续要牌。回复只表达决定，不声称新局已开始。')
+                data = extract_json_object(raw or '')
+                if isinstance(data, dict) and isinstance(data.get('accept'), bool):
+                    accept = data['accept']
+                    candidate_reply = str(data.get('reply') or '').strip()
+                    if candidate_reply:
+                        reply = re.sub('[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f]', ' ', candidate_reply)
+                        reply = re.sub('[\\u200b-\\u200f\\u202a-\\u202e\\u2060\\ufeff]', '', reply)[:300]
+                    difficulty = self._difficulty(data.get('difficulty') or room.difficulty)
+            except Exception as exc:
+                logger.warning('[GameCompanion] 再来一局决策生成失败，按默认拒绝收尾: %s', exc)
+            if room.room_id not in self.manager.rooms:
+                resolved = True
+                return
+            applied = await self.manager.resolve_rematch(room, accepted=accept, message=reply, difficulty=difficulty)
+            resolved = True
+            if not applied:
+                return
+            if visitor is not None:
+                room.record_chat_memory(visitor, 'bot', reply)
+            if accept and room.status == 'rematch_pending' and room.player_token:
+                await self.manager.restart_finished_game(room, difficulty=difficulty)
+        finally:
+            if not resolved and room.room_id in self.manager.rooms and room.status == 'rematch_pending':
+                try:
+                    await asyncio.shield(self.manager.resolve_rematch(room, accepted=False, message=reply, difficulty=room.difficulty))
+                except BaseException:
+                    room.status = 'finished'
 
     async def _prepare_turtle_soup(self, room: GameRoom, game: TurtleSoupGame) -> None:
         if game.mode != 'bot_host':
             return
         recent = list(room.turtle_soup_recent_signatures)
-        persona = await self._persona_prompt(room)
+        published = False
         last_error = ''
-        for attempt in range(1, 4):
+        try:
             try:
-                system_prompt, prompt = generation_prompt(difficulty=room.difficulty, content_level=game.content_level, recent_signatures=recent)
-                if persona:
-                    system_prompt = f'{persona}\n\n{system_prompt}\n人格只影响叙事气质，不得把真实用户、私人记忆或生活场景写进题目。'
-                raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=GAME_LLM_TIMEOUT_SECONDS)
-                data = extract_json_object(raw)
-                if data is None:
-                    raise ValueError('出题结果不是有效 JSON')
-                puzzle = puzzle_from_mapping(data, content_level=game.content_level)
-                if puzzle.signature in set(recent):
-                    raise ValueError('题目与本房间最近的主题重复')
-                check_system, check_prompt = validation_prompt(puzzle)
-                check = await self._call_room_model(room, system_prompt=check_system, prompt=check_prompt, timeout=GAME_LLM_TIMEOUT_SECONDS)
-                if not validation_passed(check):
-                    raise ValueError('题目未通过独立自洽性校验')
-                if await self.manager.complete_turtle_soup_generation(room, game, puzzle):
-                    return
-                return
-            except (RuntimeError, ValueError, OSError) as exc:
+                persona = await self._persona_prompt(room)
+            except Exception as exc:
+                persona = ''
                 last_error = str(exc)
-                logger.info('[GameCompanion] 海龟汤第 %s 次出题未采用: %s', attempt, exc)
-        puzzle = fallback_puzzle(content_level=game.content_level, excluded_signatures=set(recent))
-        applied = await self.manager.complete_turtle_soup_generation(room, game, puzzle)
-        if applied:
-            logger.warning('[GameCompanion] Bot 出题连续失败，当前局使用内置兜底题: %s', last_error or '模型不可用')
+                logger.warning('[GameCompanion] 海龟汤读取人格提示失败，使用默认叙事继续出题: %s', exc)
+            for attempt in range(1, 4):
+                try:
+                    system_prompt, prompt = generation_prompt(difficulty=room.difficulty, content_level=game.content_level, recent_signatures=recent)
+                    if persona:
+                        system_prompt = f'{persona}\n\n{system_prompt}\n人格只影响叙事气质，不得把真实用户、私人记忆或生活场景写进题目。'
+                    raw = await self._call_room_model(room, system_prompt=system_prompt, prompt=prompt, timeout=GAME_LLM_TIMEOUT_SECONDS)
+                    data = extract_json_object(raw)
+                    if data is None:
+                        raise ValueError('出题结果不是有效 JSON')
+                    puzzle = puzzle_from_mapping(data, content_level=game.content_level)
+                    if puzzle.signature in set(recent):
+                        raise ValueError('题目与本房间最近的主题重复')
+                    check_system, check_prompt = validation_prompt(puzzle)
+                    check = await self._call_room_model(room, system_prompt=check_system, prompt=check_prompt, timeout=GAME_LLM_TIMEOUT_SECONDS)
+                    if not validation_passed(check):
+                        raise ValueError('题目未通过独立自洽性校验')
+                    await self.manager.complete_turtle_soup_generation(room, game, puzzle)
+                    published = True
+                    return
+                except Exception as exc:
+                    last_error = str(exc)
+                    logger.info('[GameCompanion] 海龟汤第 %s 次出题未采用: %s', attempt, exc)
+            puzzle = fallback_puzzle(content_level=game.content_level, excluded_signatures=set(recent))
+            applied = await self.manager.complete_turtle_soup_generation(room, game, puzzle)
+            published = True
+            if applied:
+                logger.warning('[GameCompanion] Bot 出题连续失败，当前局使用内置兜底题: %s', last_error or '模型不可用')
+        except BaseException as exc:
+            if not published and game.phase == 'preparing' and room.room_id in self.manager.rooms:
+                try:
+                    puzzle = fallback_puzzle(content_level=game.content_level, excluded_signatures=set(recent))
+                    await asyncio.shield(self.manager.complete_turtle_soup_generation(room, game, puzzle))
+                except BaseException:
+                    game.phase = 'finished'
+                    room.status = 'finished'
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            logger.warning('[GameCompanion] 海龟汤出题异常退出: %s', exc)
 
     async def submit_turtle_soup_question(self, room: GameRoom, text: str, *, source: Literal['web', 'qq'], visitor_token: str='', actor_qq: str='') -> dict[str, Any]:
         game, question = await self.manager.begin_turtle_soup_interaction(room, text, source=source, visitor_token=visitor_token, actor_qq=actor_qq, limit=200)
+        resolved = False
+        failure_reason = ''
         try:
             if game.puzzle is None:
                 raise RuntimeError('题目尚未准备完成')
@@ -652,15 +709,24 @@ class GameActivityMethods:
             applied = await self.manager.resolve_turtle_soup_question(room, game, question, verdict, source=source, matched_facts=matched_facts)
             if not applied:
                 raise RuntimeError('房间状态已经变化，请重新查看当前题目')
+            resolved = True
             return {'verdict': verdict, 'reply': VERDICT_LABELS[verdict], 'question_count': game.question_count}
         except Exception as exc:
-            await self.manager.cancel_turtle_soup_interaction(room, game, str(exc))
+            failure_reason = str(exc)
             if isinstance(exc, (ValueError, RuntimeError, PermissionError, OSError)):
                 raise
             raise RuntimeError('Bot 暂时无法判断这个问题，请稍后重试') from exc
+        finally:
+            if not resolved:
+                try:
+                    await asyncio.shield(self.manager.cancel_turtle_soup_interaction(room, game, failure_reason or 'cancelled'))
+                except BaseException:
+                    game.processing = False
 
     async def submit_turtle_soup_answer(self, room: GameRoom, text: str, *, source: Literal['web', 'qq'], visitor_token: str='', actor_qq: str='') -> dict[str, Any]:
         game, answer = await self.manager.begin_turtle_soup_interaction(room, text, source=source, visitor_token=visitor_token, actor_qq=actor_qq, limit=800)
+        resolved = False
+        failure_reason = ''
         try:
             if game.puzzle is None:
                 raise RuntimeError('题目尚未准备完成')
@@ -670,18 +736,27 @@ class GameActivityMethods:
             applied = await self.manager.resolve_turtle_soup_answer(room, game, answer, solved=solved, source=source, matched_facts=matched_facts)
             if not applied:
                 raise RuntimeError('房间状态已经变化，请重新查看当前题目')
+            resolved = True
             result: dict[str, Any] = {'solved': solved, 'coverage': round(coverage, 2), 'reply': '推理正确，汤底已经揭晓。' if solved else '已经接近了，但还缺少关键环节。'}
             if solved:
                 result['solution'] = game.puzzle.solution
             return result
         except Exception as exc:
-            await self.manager.cancel_turtle_soup_interaction(room, game, str(exc))
+            failure_reason = str(exc)
             if isinstance(exc, (ValueError, RuntimeError, PermissionError, OSError)):
                 raise
             raise RuntimeError('Bot 暂时无法判断这份推理，请稍后重试') from exc
+        finally:
+            if not resolved:
+                try:
+                    await asyncio.shield(self.manager.cancel_turtle_soup_interaction(room, game, failure_reason or 'cancelled'))
+                except BaseException:
+                    game.processing = False
 
     async def submit_reverse_turtle_soup_turn(self, room: GameRoom, text: str, *, source: Literal['web', 'qq'], visitor_token: str='', actor_qq: str='') -> dict[str, Any]:
         game, player_text = await self.manager.begin_turtle_soup_interaction(room, text, source=source, visitor_token=visitor_token, actor_qq=actor_qq, limit=800)
+        resolved = False
+        failure_reason = ''
         try:
             if game.mode != 'player_host':
                 raise ValueError('当前不是玩家出题、Bot 猜的玩法')
@@ -691,12 +766,19 @@ class GameActivityMethods:
             applied = await self.manager.resolve_reverse_turtle_soup_turn(room, game, player_text, bot_action=bot_action, bot_text=bot_text, source=source)
             if not applied:
                 raise RuntimeError('房间状态已经变化，请重新查看当前回合')
+            resolved = True
             return {'bot_action': bot_action, 'reply': bot_text, 'turn_count': game.turn_count}
         except Exception as exc:
-            await self.manager.cancel_turtle_soup_interaction(room, game, str(exc))
+            failure_reason = str(exc)
             if isinstance(exc, (ValueError, RuntimeError, PermissionError, OSError)):
                 raise
             raise RuntimeError('Bot 暂时无法继续推理，请稍后重试') from exc
+        finally:
+            if not resolved:
+                try:
+                    await asyncio.shield(self.manager.cancel_turtle_soup_interaction(room, game, failure_reason or 'cancelled'))
+                except BaseException:
+                    game.processing = False
 
     async def _announce_turtle_soup_hint(self, room: GameRoom, hint: str, *, visitor: Visitor | None=None) -> None:
         if not hint or room.status == 'closed':

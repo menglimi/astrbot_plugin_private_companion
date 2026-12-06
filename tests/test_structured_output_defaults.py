@@ -69,7 +69,7 @@ class OutputDefaultTableTests(unittest.TestCase):
     def test_reply_and_verdict_kinds_keep_the_host_budget(self):
         from companion_v2.model_gateway import output_defaults
 
-        for kind in ("conversation.reply", "proactive.judge", "role.journal.select"):
+        for kind in ("conversation.reply", "proactive.judge"):
             with self.subTest(kind=kind):
                 self.assertEqual(output_defaults.default_output_tokens(kind, 2048), 2048)
         self.assertEqual(output_defaults.default_output_tokens("conversation.poke_reply", 128), 4096)
@@ -109,6 +109,7 @@ class StagingOutputDefaultTests(StagingFixture, unittest.IsolatedAsyncioTestCase
             "memory.reflect": 16384,
             "content.authoring.draft": 16384,
             "role.expression.review": 8192,
+            "role.journal.select": 8192,
             "role.state.maintain": 8192,
             "proactive.compose": 8192,
             "calendar.plan": 8192,
@@ -266,10 +267,12 @@ class OutputCeilingProjectionTests(unittest.TestCase):
                     for name, value in values.items()},
             edit_token="token", apply_mode=SimpleNamespace(value="immediate"), revision=1)
         manager = object.__new__(ModelManagement)
+        providers = {
+            name: SimpleNamespace(maximum_output_tokens=ceiling, capabilities=("text",))
+            for name, ceiling in (capacities or {"primary": 8192, "fallback": 8192, "small": 50}).items()
+        }
         manager.app = SimpleNamespace(
-            router=SimpleNamespace(providers={
-                name: SimpleNamespace(maximum_output_tokens=ceiling, capabilities=("text",))
-                for name, ceiling in (capacities or {"primary": 8192, "fallback": 8192, "small": 50}).items()}),
+            router=SimpleNamespace(providers=providers, provider_for=providers.get),
             configuration=SimpleNamespace(application_status=lambda *a, **k: SimpleNamespace(
                 failure=None, unwrap=lambda: SimpleNamespace(state="applied"))),
             now=lambda: NOW)

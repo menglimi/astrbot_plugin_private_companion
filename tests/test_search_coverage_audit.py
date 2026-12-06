@@ -19,7 +19,11 @@ from starlette.requests import Request
 from astrbot_host.account_session_api import AccountSessionWebAPI
 from astrbot_host.page_api import PREFIX
 from astrbot_host.search_catalog import build_search_catalog
-from tools.audit_search_coverage import run_audit
+from tools.audit_search_coverage import (
+    run_audit,
+    verify_index_html_search_script_order,
+    verify_json_no_duplicate_keys,
+)
 
 
 class SearchCatalogUnitTests(unittest.TestCase):
@@ -39,9 +43,8 @@ class SearchCatalogUnitTests(unittest.TestCase):
         catalog = build_search_catalog(fake_controller)
         self.assertEqual(catalog["version"], 1)
         self.assertGreaterEqual(len(catalog["model_tasks"]), 25)
-        self.assertEqual(len(catalog["plugin_config"]), 119)
-
         by_path = {item["path"]: item for item in catalog["plugin_config"]}
+        self.assertEqual(len(by_path), len(catalog["plugin_config"]))
         self.assertNotIn("performance.enabled", by_path)
         self.assertIs(by_path["storage.auto_backup_enabled"]["current_value"], True)
         self.assertIs(by_path["model.fallback_on_refusal"]["current_value"], True)
@@ -78,13 +81,37 @@ class SearchCatalogUnitTests(unittest.TestCase):
         result = run_audit()
         self.assertTrue(result["ok"], f"Search coverage audit failed: {result['errors']}")
         self.assertEqual(result["errors"], [])
-        self.assertEqual(result["conf_schema_visible_count"], 119)
+        self.assertEqual(result["conf_schema_visible_count"], len(build_search_catalog()["plugin_config"]))
         self.assertGreaterEqual(result["models_page_task_count"], 25)
         self.assertEqual(result["frontend"]["native_extension_fields"], 280)
         self.assertEqual(result["frontend"]["learning_subtabs_count"], 8)
         self.assertGreaterEqual(result["frontend"]["performance_tuning_count"], 13)
-        self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 57)
-        self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1250)
+        self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 65)
+        self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1350)
+        self.assertEqual(result["frontend"]["cold_missing_lazy_count"], 0)
+        self.assertGreaterEqual(len(result["index_html_search_registrants"]), 5)
+
+    def test_duplicate_json_key_gate_catches_silent_overwrite(self):
+        with TemporaryDirectory(prefix="dup-json-") as tmp:
+            bad = Path(tmp) / "dup.json"
+            bad.write_text('{"mobile": {"enabled": false, "enabled": true}}', encoding="utf-8")
+            dups = verify_json_no_duplicate_keys(bad)
+            self.assertTrue(any("enabled" in msg for msg in dups), dups)
+
+    def test_index_html_search_script_order_gate_catches_premature_registration(self):
+        errors, registrants = verify_index_html_search_script_order()
+        self.assertEqual(errors, [])
+        self.assertGreaterEqual(len(registrants), 5)
+        with TemporaryDirectory(prefix="script-order-") as tmp:
+            page_dir = Path(tmp)
+            (page_dir / "search-engine.js").write_text("window.CompanionSearchRegistry = {};", encoding="utf-8")
+            (page_dir / "early-module.js").write_text("window.CompanionSearchRegistry?.register?.('x', () => []);", encoding="utf-8")
+            (page_dir / "index.html").write_text(
+                '<script defer src="early-module.js"></script><script defer src="search-engine.js"></script>',
+                encoding="utf-8",
+            )
+            bad_errors, _ = verify_index_html_search_script_order(page_dir)
+            self.assertTrue(any("early-module.js" in err for err in bad_errors), bad_errors)
 
 
 class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
@@ -126,7 +153,10 @@ class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ok["status"], "ok")
         data = ok["data"]
         self.assertEqual(data["version"], 1)
-        self.assertEqual(len(data["plugin_config"]), 119)
+        self.assertCountEqual(
+            [item["path"] for item in data["plugin_config"]],
+            [item["path"] for item in build_search_catalog(self.controller)["plugin_config"]],
+        )
         self.assertEqual(len(data["native_extensions"]), 4)
         self.assertGreaterEqual(len(data["model_tasks"]), 25)
 

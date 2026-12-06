@@ -74,6 +74,7 @@ from companion_v2.execution.waiting import BackgroundTaskQueue
 from companion_v2.execution.service import TaskSupervisor, outcome
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, normalize_utc
+from companion_v2.foundation.worker_reaping import reap_done_workers
 from companion_v2.conversation.reset import boundary as reset_boundary
 from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.model_gateway.budget import BudgetLedger, configuration_fields as budget_configuration_fields
@@ -1763,11 +1764,24 @@ class CompanionApplication:
 
     async def _advance_foreground(self):
         require(await self._run_in_thread(self.tasks.check_generation))
-        for task_id, (work, worker) in tuple(self._workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    await self._run_in_thread(self.flow.completed, work.batch_id, worker.result())
-                del self._workers[task_id]
+        failed_foreground = []
+        reaped = reap_done_workers(
+            self._workers,
+            extract=lambda pair: pair[1],
+            on_error=lambda _task_id, pair, exc: failed_foreground.append(
+                (pair[0], getattr(exc, "code", None) or "foreground_worker_failed")
+            ),
+            log=logger,
+            label="foreground_worker",
+        )
+        for _task_id, (work, _worker), result in reaped:
+            await self._run_in_thread(self.flow.completed, work.batch_id, result)
+        for work, code in failed_foreground:
+            await self._run_in_thread(
+                self.flow.completed,
+                work.batch_id,
+                Outcome.failed(code, "foreground worker raised an unexpected exception"),
+            )
         available = self.worker_limit - len(self._workers)
         if available > 0:
             active = tuple(work for work, _ in self._workers.values())
@@ -2054,9 +2068,9 @@ class CompanionApplication:
                 await self.external.close()
             for task_id, (_, worker) in tuple(self._workers.items()):
                 if worker.done():
+                    self._workers.pop(task_id, None)
                     if not worker.cancelled():
                         worker.exception()
-                    del self._workers[task_id]
             handles = self.active_handles
             if not handles and not self._workers and not self.background.pending:
                 self.state = "stopped"

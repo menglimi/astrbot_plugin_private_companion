@@ -14,6 +14,7 @@ from uuid import uuid4
 from PIL import Image
 
 from .image_preparation_task import PreparationError, json_bytes
+from ...subprocess_kit import atomic_replace_win_safe, unlink_win_safe
 
 
 TERMINAL = frozenset({"completed", "failed", "cancelled", "partial", "withheld", "expired"})
@@ -42,6 +43,13 @@ class ImageOperationStore:
         self.assets = self.root / "originals"
         self.assets.mkdir(exist_ok=True)
         self.path = self.root / "operations.sqlite3"
+        init_conn = sqlite3.connect(self.path, timeout=5)
+        try:
+            init_conn.execute("PRAGMA busy_timeout = 5000")
+            init_conn.execute("PRAGMA journal_mode = WAL")
+            init_conn.execute("PRAGMA synchronous = NORMAL")
+        finally:
+            init_conn.close()
         with self.db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -72,6 +80,7 @@ class ImageOperationStore:
     def db(self):
         db = sqlite3.connect(self.path, timeout=5)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout = 5000")
         try:
             db.execute("BEGIN IMMEDIATE")
             yield db
@@ -81,6 +90,13 @@ class ImageOperationStore:
             raise
         finally:
             db.close()
+
+    @staticmethod
+    def _total_parts_bytes(db: sqlite3.Connection) -> int:
+        row = db.execute(
+            "SELECT COALESCE(SUM(CAST(json_extract(metadata, '$.size_bytes') AS INTEGER)), 0) FROM parts"
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
 
     def begin(self, access: dict, key: str, task: dict, artifact: dict, plan: dict,
               *, generation: str, daily_limit: int, retention_days: int, max_bytes: int) -> tuple[dict, bool]:
@@ -97,7 +113,7 @@ class ImageOperationStore:
                 return dict(previous), False
             if db.execute("SELECT count(*) FROM jobs WHERE created>=?", (now - 86400,)).fetchone()[0] >= daily_limit:
                 raise PreparationError("daily_budget_exceeded")
-            used = sum(json.loads(r[0])["size_bytes"] for r in db.execute("SELECT metadata FROM parts"))
+            used = self._total_parts_bytes(db)
             if used >= max_bytes:
                 raise PreparationError("storage_capacity")
             job_id = "imageop_" + uuid4().hex
@@ -160,18 +176,18 @@ class ImageOperationStore:
                     raise PreparationError("output_changed")
                 if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == metadata["sha256"]:
                     return stored
-            used = sum(json.loads(r[0])["size_bytes"] for r in db.execute("SELECT metadata FROM parts"))
+            used = self._total_parts_bytes(db)
             if used + (0 if previous else len(raw)) > max_bytes:
                 raise PreparationError("storage_capacity")
-            tmp = path.with_suffix(".part")
+            tmp = path.with_name(f"{path.name}.part.{uuid4().hex}")
             try:
                 with tmp.open("wb") as stream:
                     stream.write(raw)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.replace(tmp, path)
+                atomic_replace_win_safe(tmp, path)
             finally:
-                tmp.unlink(missing_ok=True)
+                unlink_win_safe(tmp)
             db.execute("INSERT OR REPLACE INTO parts(job,part,metadata) VALUES(?,?,?)",
                        (job_id, index, json_bytes(metadata).decode()))
         return metadata

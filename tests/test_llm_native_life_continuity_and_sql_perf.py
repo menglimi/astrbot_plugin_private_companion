@@ -60,8 +60,6 @@ from companion_v2.role_work.state.continuity import (
     apply_life_lease,
     life_lease_guards_external_override,
     read_active_life_lease,
-    read_recent_self_utterances,
-    record_self_utterance,
 )
 from companion_v2.role_work.state.maintenance import (
     CALENDAR_BOUNDARY_CUSHION_SECONDS,
@@ -155,16 +153,15 @@ class Pillar1LifeContinuityUnitTests(unittest.TestCase):
             self.assertIsNone(m.life_lease)
 
     def test_life_lease_storage_shared_across_channels_and_guards_external_override(self):
-        # Lease declared in GROUP chat is visible to PRIVATE anchor for the same role!
+        # The role's timing applies to both windows.
         stored = apply_life_lease(
             self.runtime, self.grp_ctx, {"activity": "边听黑胶边等晚饭", "minutes": 30}, at=NOW,
         )
-        self.assertEqual(stored["source_scope"], "group")
-        self.assertEqual(stored["activity"], "边听黑胶边等晚饭")
+        self.assertEqual(set(stored), {"updated_at", "locked_until"})
 
         active = read_active_life_lease(self.runtime, self.priv_ctx, now=NOW + timedelta(minutes=10))
         self.assertIsNotNone(active)
-        self.assertEqual(active["activity"], "边听黑胶边等晚饭")
+        self.assertNotIn("边听黑胶边等晚饭", encode(active))
         self.assertEqual(active["remaining_minutes"], 20)
         self.assertTrue(life_lease_guards_external_override(self.runtime, self.priv_ctx, now=NOW + timedelta(minutes=10)))
 
@@ -172,27 +169,14 @@ class Pillar1LifeContinuityUnitTests(unittest.TestCase):
         self.assertIsNone(read_active_life_lease(self.runtime, self.priv_ctx, now=NOW + timedelta(minutes=30)))
         self.assertFalse(life_lease_guards_external_override(self.runtime, self.priv_ctx, now=NOW + timedelta(minutes=30)))
 
-        # Explicit release deletes lease immediately.
+        # A release remains authoritative if an earlier send settles afterward.
         apply_life_lease(self.runtime, self.grp_ctx, {"activity": "洗澡", "minutes": 20}, at=NOW)
         self.assertIsNotNone(read_active_life_lease(self.runtime, self.priv_ctx, now=NOW + timedelta(minutes=5)))
         apply_life_lease(self.runtime, self.priv_ctx, {"done": True}, at=NOW + timedelta(minutes=6))
+        self.assertIsNone(apply_life_lease(
+            self.runtime, self.grp_ctx, {"activity": "洗澡", "minutes": 20}, at=NOW + timedelta(minutes=4),
+        ))
         self.assertIsNone(read_active_life_lease(self.runtime, self.priv_ctx, now=NOW + timedelta(minutes=7)))
-
-    def test_cross_channel_self_utterances_ring_buffer_bounded_and_privacy_safe(self):
-        # Record 4 replies across group & private within 20 min; only last 3 kept, zero user/group IDs.
-        record_self_utterance(self.runtime, self.grp_ctx, "算了，我这边还饿着等晚饭呢", at=NOW - timedelta(minutes=25))
-        record_self_utterance(self.runtime, self.grp_ctx, "我正听着唱片等晚饭呢", at=NOW - timedelta(minutes=8))
-        record_self_utterance(self.runtime, self.priv_ctx, "热乎饭还没端上来呢 sk-ABCDEF1234567890ABCDEF123456", at=NOW - timedelta(minutes=4))
-        record_self_utterance(self.runtime, self.grp_ctx, "还是再等等热乎饭吧<pc_meta>{\"closing\":false}</pc_meta>", at=NOW - timedelta(minutes=1))
-
-        items = read_recent_self_utterances(self.runtime, self.priv_ctx, now=NOW)
-        self.assertEqual(len(items), 3)
-        self.assertEqual([it["scope_kind"] for it in items], ["group", "private", "group"])
-        self.assertEqual(items[0]["text"], "我正听着唱片等晚饭呢")
-        self.assertNotIn("sk-ABCDEF", items[1]["text"])
-        self.assertNotIn("pc_meta", items[2]["text"])
-        for it in items:
-            self.assertEqual(set(it.keys()), {"at", "scope_kind", "text"})
 
     def test_cross_channel_foreground_busy_blocks_mid_group_turn(self):
         NativeConversationTurns(self.runtime)
@@ -265,14 +249,13 @@ class Pillar1MaintenanceIntegrationTests(StateFixture, unittest.IsolatedAsyncioT
         await self.start(host)
         return host, app, context, manager
 
-    async def test_maintenance_defers_during_active_life_lease_and_sees_group_self_utterances(self):
+    async def test_maintenance_defers_during_active_lease_with_only_timing_in_shared_state(self):
         _, app, context, _ = await self.ready()
         grp_ctx = _make_context(ScopeKind.GROUP, "g-shared-role")
         grp_ctx = replace(grp_ctx, role_binding=RoleBinding(grp_ctx.scope, context.role_binding.role, 1))
 
-        # Group chat declares a 30-min generic life_lease AND records a sent self-utterance.
+        # This activity label belongs to the group window.
         apply_life_lease(self.runtime, grp_ctx, {"activity": "听唱片等晚饭", "minutes": 30}, at=self.clock.now())
-        record_self_utterance(self.runtime, grp_ctx, "我正听着唱片等晚饭呢", at=self.clock.now())
 
         # Trigger periodic advance: MUST defer to locked_until + 1m (0 LLM calls wasted!).
         with self.runtime.transaction() as conn:
@@ -284,18 +267,19 @@ class Pillar1MaintenanceIntegrationTests(StateFixture, unittest.IsolatedAsyncioT
 
         # RoleStateService.read() exposes active life_lease & active_episode.
         snap = app.role_state.read(context)
-        self.assertEqual(snap["life_lease"]["activity"], "听唱片等晚饭")
-        self.assertEqual(snap["active_episode"]["activity"], "听唱片等晚饭")
+        self.assertEqual(snap["life_lease"]["remaining_minutes"], 30)
+        self.assertEqual(snap["active_episode"], snap["life_lease"])
+        self.assertNotIn("听唱片等晚饭", encode(snap))
 
-        # Manual run sees BOTH active_life_lease and recent_self_utterances from group chat!
+        # The private maintenance job receives the timing for the shared role.
         self.model_behavior = lambda env: asyncio.sleep(0, result=answered(encode(state_data(hunger="还饿着等晚饭"))))
-        res = await app.state_maintenance.run(context, "原角色人格提示", "see-group-utterance")
+        res = await app.state_maintenance.run(context, "原角色人格提示", "see-lease-timing")
         self.assertEqual(res["state"], "succeeded", res)
         basis_raw = next(m.payload for m in self.called[-1].original.context.materials if m.purpose == "maintenance_basis")
         basis = json.loads(basis_raw)
-        self.assertEqual(basis["active_life_lease"]["activity"], "听唱片等晚饭")
-        self.assertEqual(basis["recent_self_utterances"][0]["scope_kind"], "group")
-        self.assertEqual(basis["recent_self_utterances"][0]["text"], "我正听着唱片等晚饭呢")
+        self.assertEqual(basis["active_life_lease"]["remaining_minutes"], 30)
+        self.assertNotIn("听唱片等晚饭", basis_raw)
+        self.assertNotIn("recent_self_utterances", basis)
 
     async def test_maintenance_blocks_commit_when_group_turn_inflight(self):
         _, app, context, _ = await self.ready()
@@ -453,7 +437,8 @@ class Pillar2ScheduleDedupAndSlimmerTests(StateFixture, unittest.IsolatedAsyncio
             base_b,
             role_binding=RoleBinding(base_b.scope, role_b, 1),
         )
-        record_self_utterance(self.runtime, priv_a, "角色A刚泡了一杯茶", at=NOW - timedelta(minutes=2))
+        apply_life_lease(self.runtime, priv_a, {"activity": "角色A刚泡了一杯茶", "minutes": 12},
+                         at=NOW - timedelta(minutes=2))
         app = NS(
             runtime=self.runtime,
             tasks=NS(now=lambda: NOW),
@@ -462,20 +447,20 @@ class Pillar2ScheduleDedupAndSlimmerTests(StateFixture, unittest.IsolatedAsyncio
         registry = object.__new__(UnifiedCompanionExtensionAPI)
         registry.controller = NS(session=NS(application=app), last_session=None, runtime=self.runtime)
 
-        # Multi-role host with context=None MUST NOT leak role A's utterances.
+        # Multi-role hosts require the caller to select the role.
         empty_snap = registry.get_companion_snapshot(context=None, now=NOW)
-        self.assertEqual(empty_snap["recent_self_utterances"], [])
         self.assertIsNone(empty_snap["life_lease"])
+        self.assertIsNone(registry.get_companion_snapshot(context=priv_b, now=NOW)["life_lease"])
 
         # Explicit context returns role A's snapshot accurately.
         explicit_snap = registry.get_companion_snapshot(context=priv_a, now=NOW)
-        self.assertEqual(len(explicit_snap["recent_self_utterances"]), 1)
-        self.assertIn("泡了一杯茶", explicit_snap["recent_self_utterances"][0]["text"])
+        self.assertEqual(explicit_snap["life_lease"]["remaining_minutes"], 10)
+        self.assertNotIn("泡了一杯茶", encode(explicit_snap))
 
         # Single-binding host still permits context=None fallback.
         app.state_maintenance.bindings = {priv_a.key: (priv_a, "A")}
         single_snap = registry.get_companion_snapshot(context=None, now=NOW)
-        self.assertEqual(len(single_snap["recent_self_utterances"]), 1)
+        self.assertEqual(single_snap, explicit_snap)
 
 
 class Pillar3SqliteIndexesAndMaintenanceTests(unittest.TestCase):
@@ -819,7 +804,7 @@ class Pillar4SharedPrefixCoalescingAndConcurrencyTests(StateFixture, unittest.Is
                 hashes.append(sig.system_hash)
             self.assertEqual(len(set(hashes)), 1, f"{chan} system_hash must stay byte-invariant")
 
-    async def test_core_reply_observations_persists_life_lease_and_cross_channel_utterances(self):
+    async def test_core_reply_observations_persists_lease_timing_after_delivery(self):
         from astrbot_host.core_reply_observations import CoreReplyObservations
 
         app, priv_ctx, _ = await self.ready()
@@ -844,7 +829,6 @@ class Pillar4SharedPrefixCoalescingAndConcurrencyTests(StateFixture, unittest.Is
         obs = CoreReplyObservations(session)
         obs.owner = owner
         try:
-            # 1. Group reply with trailing_meta life_lease persists lease + utterance, NO Laya wakeup
             prepared_grp = {
                 "context": grp_ctx,
                 "turn_id": "t-grp-obs-1",
@@ -854,17 +838,25 @@ class Pillar4SharedPrefixCoalescingAndConcurrencyTests(StateFixture, unittest.Is
                     "life_lease": {"activity": "去洗个热水澡", "minutes": 25},
                 },
             }
-            t1 = obs.output(prepared_grp, "我先去洗个澡，等会儿回来", state="send_returned")
+            group_text = "我先去洗个澡，等会儿回来"
+            pending = obs.output(prepared_grp, group_text)
+            if pending is not None:
+                await pending
+            self.assertIsNone(read_active_life_lease(self.runtime, priv_ctx, now=NOW))
+            t1 = obs.output(prepared_grp, group_text, state="send_returned")
             if t1 is not None:
                 await t1
             lease = read_active_life_lease(self.runtime, priv_ctx, now=NOW + timedelta(minutes=2))
             self.assertIsNotNone(lease)
-            self.assertEqual(lease["activity"], "去洗个热水澡")
-            self.assertEqual(lease["source_scope"], "group")
-            utts = read_recent_self_utterances(self.runtime, priv_ctx, now=NOW + timedelta(minutes=2))
-            self.assertEqual(len(utts), 1)
-            self.assertEqual(utts[0]["scope_kind"], "group")
-            self.assertIn("洗个澡", utts[0]["text"])
+            self.assertEqual(lease["remaining_minutes"], 23)
+            self.assertTrue(any(ctx == grp_ctx and row["text"] == group_text for ctx, row in captured_outputs))
+            metadata = self.runtime.read_all(
+                "SELECT value FROM runtime_metadata WHERE key LIKE 'role.state.%'",
+                (),
+            )
+            role_metadata = "".join(row["value"] for row in metadata)
+            self.assertNotIn(group_text, role_metadata)
+            self.assertNotIn("去洗个热水澡", role_metadata)
             self.assertEqual(wakeups, [])
 
             # 2. Reply with trailing_meta_enabled=False schedules async Laya fallback wakeup!

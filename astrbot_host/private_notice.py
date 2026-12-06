@@ -23,6 +23,7 @@ import logging
 
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.refs import ScopeKind
+from .recalls import ONEBOT_RECALL_TIMEOUT_SECONDS, call_onebot_action
 
 
 logger = logging.getLogger(__name__)
@@ -75,8 +76,10 @@ async def send_text_notice(controller, route, *, text, transport=None):
     else:
         action, target = "send_private_msg", {"user_id": int(route.peer)}
     try:
-        result = await api.call_action(action, self_id=route.login, **target,
-                                       message=[{"type": "text", "data": {"text": str(text)}}])
+        result = await call_onebot_action(
+            api, action, timeout=ONEBOT_RECALL_TIMEOUT_SECONDS, self_id=route.login, **target,
+            message=[{"type": "text", "data": {"text": str(text)}}],
+        )
     except Exception as error:  # noqa: BLE001 - 平台调用失败只记状态，不重放
         return _failed_notice_receipt(action, error)
     identifier = result.get("message_id") if isinstance(result, Mapping) else None
@@ -105,8 +108,10 @@ async def send_group_notice(controller, route, *, text, mention_id="", transport
             message = [{"type": "at", "data": {"qq": mention}},
                        {"type": "text", "data": {"text": " "}}, *message]
         try:
-            result = await api.call_action("send_group_msg", self_id=route.login,
-                                           group_id=int(peer), message=message)
+            result = await call_onebot_action(
+                api, "send_group_msg", timeout=ONEBOT_RECALL_TIMEOUT_SECONDS,
+                self_id=route.login, group_id=int(peer), message=message,
+            )
         except Exception as error:  # noqa: BLE001 - platform call failure is not replayed
             return _failed_notice_receipt("send_group_msg", error)
         identifier = result.get("message_id") if isinstance(result, Mapping) else None
@@ -155,9 +160,11 @@ async def send_private_notice(controller, event, *, text, route, transport=None)
         if group_id:
             target["group_id"] = int(group_id)
         try:
-            result = await api.call_action("send_private_msg", self_id=route.login,
-                                          message=[{"type": "text", "data": {"text": str(text)}}],
-                                          **target)
+            result = await call_onebot_action(
+                api, "send_private_msg", timeout=ONEBOT_RECALL_TIMEOUT_SECONDS,
+                self_id=route.login, message=[{"type": "text", "data": {"text": str(text)}}],
+                **target,
+            )
         except Exception as error:  # noqa: BLE001 - platform call failure is not replayed
             return _failed_notice_receipt("send_private_msg", error)
         identifier = result.get("message_id") if isinstance(result, Mapping) else None

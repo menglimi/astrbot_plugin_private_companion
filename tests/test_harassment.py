@@ -131,7 +131,7 @@ class HarassmentGuardTests(unittest.TestCase):
                                    text="这是广告", now=1000)
         self.assertTrue(verdict["blocked"])
         self.assertEqual(verdict["entry"]["kind"], "block")
-        self.assertIn("keyword", verdict["entry"]["reasons"])
+        self.assertIn("keyword_strong", verdict["entry"]["reasons"])
 
     def test_duplicate_and_mention_signals(self):
         harassment.save_settings(self.runtime, {"duplicate_enabled": True, "duplicate_max_repeats": 3,

@@ -43,7 +43,7 @@ GENERATED_CSS: set[str] = {"bundle.css"}
 
 # 已迁移到尺度令牌的页面：这几页必须零写死。
 MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page.css", "contact-page.css",
-            "entrance.css", "appearance-page.css", "setup-guide.css",
+            "entrance.css", "appearance-page.css", "setup-guide.css", "quickstart-wizard.css", "companion-tour.css",
             "reply-page.css", "product-page.css",
             "backup-page.css", "layers-page.css", "console.css",
             # 2026-10-01 这一批：模型与连接、状态、语义、行动、决策。
@@ -85,7 +85,9 @@ MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page
             # Laya 决策控制中心全部使用尺度与主题语义令牌。
             "laya-control-center.css",
             # 投递状态审计账本全部使用尺度与主题语义令牌。
-            "delivery-audit-panel.css")
+            "delivery-audit-panel.css",
+            # 关怀与学习策略页全部使用尺度与主题语义令牌。
+            "care.css", "learning-policy.css")
 # 仍在使用自有尺度的页面：只统计，不判定（逐步迁移）。
 # 2026-10-02：`shell.css` 迁入后这里是空的——`pages/陪伴小屋/*.css` 全部走尺度令牌。
 #

@@ -119,8 +119,6 @@ def _project_trajectory(raw_points, *, max_points=8):
         ts = _iso_epoch(item.get("captured_at") or item.get("at") or item.get("timestamp"))
         if ts:
             point["at"] = ts
-        elif isinstance(item.get("at"), str) and item["at"].strip():
-            point["at"] = _text(item["at"], 40)
         speed = _number(item.get("speed_mps"))
         if speed is not None and speed >= 0:
             point["speed_mps"] = round(float(speed), 1)

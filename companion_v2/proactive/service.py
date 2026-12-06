@@ -481,6 +481,24 @@ class ProactiveContacts:
             and purpose != "news"
         )
 
+    async def record_foreground_prefix(self, context, *, role_instruction, submit=None) -> None:
+        """Cache only the bound private persona text after the window opts in."""
+        cache = self.foreground_prefix_cache
+        if (cache is None or context is None or context.scope.kind is not ScopeKind.PRIVATE
+                or not isinstance(role_instruction, str) or not role_instruction.strip()):
+            return
+        at = self.tasks.now()
+        preferences = await asyncio.to_thread(self.preferences.read, context, observed_at=at)
+        if not preferences.is_success or not preferences.unwrap().values["cache_sharing_proactive"]:
+            return
+
+        previous = cache.get_cached(context, role_instruction=role_instruction)
+        snapshot = cache.record(
+            context, role_instruction, role_instruction=role_instruction, at=at, persist=False,
+        )
+        if snapshot is not None and (previous is None or previous.system_hash != snapshot.system_hash):
+            cache.schedule_persist(snapshot, submit=submit)
+
     async def _foreground_prefix_for_async(self, context, *, role_instruction: str | None) -> str | None:
         cache = self.foreground_prefix_cache
         if cache is None or context is None:
@@ -2228,6 +2246,7 @@ class ProactiveContacts:
             expression_style = str(
                 preferences.values.get("proactive_expression_style") or DEFAULT_EXPRESSION_STYLE
             )
+            casual_cadence = expression_style == DEFAULT_EXPRESSION_STYLE
             cadence_engine = str(
                 preferences.values.get("proactive_cadence_engine") or DEFAULT_CADENCE_ENGINE
             )
@@ -2253,8 +2272,9 @@ class ProactiveContacts:
                     cadence_history,
                     purpose=job.intent.purpose,
                     official_alert=is_official_alert,
+                    shorten_long_messages=casual_cadence,
                 )
-                if not is_official_alert and (job.plan is None or job.plan["decision"] == "send"):
+                if casual_cadence and not is_official_alert and (job.plan is None or job.plan["decision"] == "send"):
                     if cadence_engine == "auto_jev":
                         laya_service = self._resolve_cadence_laya_service(job.context)
                         decision_provider = self._resolve_cadence_decision_provider()
@@ -2497,7 +2517,7 @@ class ProactiveContacts:
             cadence_flavor_verdict = "skipped"
             cadence_polished = False
             cadence_polish_source = "rules_only"
-            if (body is not None and not job.administrator_test and alert_material is None
+            if (body is not None and casual_cadence and not job.administrator_test and alert_material is None
                     and cadence_telemetry is not None and cadence_engine != "rules_only"):
                 polish_result = await self.cadence_assistant.screen_and_polish_draft(
                     body_without_suffix,

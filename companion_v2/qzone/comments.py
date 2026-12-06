@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from companion_v2.execution.models import digest, normalize_utc
+from companion_v2.sources.privacy import DEFAULT_PUBLIC_LEAK_PATTERNS, public_text_guard
 
 
 CONSUMER = "qzone.comment"
@@ -40,10 +41,7 @@ _SPACE = re.compile(r"\s+")
 
 # V1 的护栏词表，加上 V2 对主要用户的称呼（V1 用「主人」，V2 用「老大」）。
 # 回复里出现这些词就说明它把私下的关系或内部机制端到了公开场合。
-DEFAULT_LEAK_PATTERNS = (
-    "私聊", "老大", "主人", "主要用户", "朋友用户", "次要用户",
-    "插件", "模型", "系统提示", "token", "后台", "内部", "记忆注入",
-)
+DEFAULT_LEAK_PATTERNS = DEFAULT_PUBLIC_LEAK_PATTERNS
 
 
 def single_line(value, limit):
@@ -242,12 +240,13 @@ def fuzzy_score(comment_text, hint):
     return len(left & right) / max(1, len(left | right))
 
 
-def leaks_internal(text, *, patterns=DEFAULT_LEAK_PATTERNS):
-    """空回复与夹带内部信息的回复都算不合格（V1 的隐私护栏，词表可注入）。"""
-    compact = str(text or "")
-    if not compact.strip():
-        return True
-    return any(re.search(pattern, compact, flags=re.IGNORECASE) for pattern in patterns)
+def leaks_internal(text, *, patterns=DEFAULT_LEAK_PATTERNS, extra_blocked_terms=()):
+    """空回复与夹带内部/私密信息的回复都算不合格（统一接入 public_text_guard）。"""
+    return public_text_guard(
+        text,
+        extra_blocked_terms=extra_blocked_terms,
+        leak_patterns=patterns,
+    ).blocked
 
 
 @dataclass(frozen=True)

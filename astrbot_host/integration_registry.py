@@ -419,6 +419,11 @@ class UnifiedCompanionExtensionAPI:
         return await self._mobile_game.create(session_token, request_id, game_type,
                                              via_mobile_gateway=via_mobile_gateway)
 
+    async def companion_v2_mobile_game_rematch(self, session_token, room_id, *, force=False,
+                                               via_mobile_gateway=False):
+        return await self._mobile_game.rematch(session_token, room_id, force=force,
+                                               via_mobile_gateway=via_mobile_gateway)
+
     def companion_v2_mobile_session_user(self, session_token: str) -> dict[str, str]:
         return self._mobile_together.mobile_session_user(session_token)
 
@@ -521,7 +526,7 @@ class UnifiedCompanionExtensionAPI:
                 only = next(iter(bindings.values()), None)
                 target_ctx = only[0] if isinstance(only, tuple) and only else None
         if runtime is None or target_ctx is None:
-            return {"life_lease": None, "active_episode": None, "recent_self_utterances": []}
+            return {"life_lease": None, "active_episode": None}
         return continuity_snapshot(runtime, target_ctx, now=observed_at)
 
     def should_guard_external_presence_override(self, *, context=None, now=None) -> bool:

@@ -816,6 +816,52 @@
       }
     }
   },
+  "group_high_intensity_queue": {
+    "description": "群聊高峰合并",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "在群消息密集时合并短时间内的纯文本",
+        "type": "bool",
+        "default": false
+      },
+      "merge_scope": {
+        "description": "群聊高峰合并范围",
+        "hint": "speaker 按发言人合并，group 同时参考其他群员的发言。",
+        "type": "string",
+        "options": ["speaker", "group"],
+        "default": "speaker"
+      },
+      "burst_window_seconds": {
+        "description": "统计群消息频率的时间窗口（秒）",
+        "type": "float",
+        "default": 10.0,
+        "min": 2.0,
+        "max": 60.0
+      },
+      "burst_rate_threshold": {
+        "description": "进入群聊高峰所需的消息数",
+        "type": "int",
+        "default": 4,
+        "min": 2,
+        "max": 30
+      },
+      "burst_merge_seconds": {
+        "description": "群聊高峰合并时间（秒）",
+        "type": "float",
+        "default": 6.0,
+        "min": 4.0,
+        "max": 8.0
+      },
+      "burst_max_messages": {
+        "description": "单次参与合并的消息数上限",
+        "type": "int",
+        "default": 8,
+        "min": 2,
+        "max": 16
+      }
+    }
+  },
   "poke": {
     "description": "互动｜戳一戳",
     "hint": "默认关闭。仅响应已配置目标对当前 Bot 的 OneBot 戳一戳；发送沿用该目标已认证的 OneBot 通道及关系权限。通知按账号、目标、发送者和秒级时间去重；同一秒内重复戳会合并。未知发送结果不会自动重试。",

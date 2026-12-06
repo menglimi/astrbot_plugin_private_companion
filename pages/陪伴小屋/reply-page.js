@@ -16,6 +16,12 @@ window.CompanionReplyPage = (() => {
   const choices = {
     group_tool_profile: {full: "完整工具", standard: "常用工具", lean: "精简工具"},
     private_tool_profile: {full: "完整工具", lean: "精简工具", custom: "按组自选", none: "关闭陪伴工具"},
+    private_debounce_preset: {
+      fast: "疾速 0.9s",
+      balanced: "平衡·推荐 1.2s+预热+首字前合并",
+      patient: "耐心 1.8s+异步语义",
+      custom: "高级自定义",
+    },
     private_debounce_semantic_mode: {
       off: "关闭（仅按静默时间）",
       laya: "复用 Laya 决策模型",
@@ -80,6 +86,8 @@ window.CompanionReplyPage = (() => {
       content_cleanup_rule: "清理正则", content_cleanup_words: "清理词列表",
       content_replacement_enabled: "启用文字替换", content_replacements: "替换规则",
       framework_error_guard_enabled: "清理框架内部标记",
+      framework_guard_replacement: "触发安全护栏过渡文案",
+      model_failure_notice: "模型暂时失联兜底文案",
       enable_forbidden_word_recall: "启用命中词拦截",
       recall_forbidden_words: "拦截词语列表", recall_forbidden_scope: "拦截范围",
       recall_forbidden_word_case_sensitive: "区分大小写",
@@ -123,6 +131,7 @@ window.CompanionReplyPage = (() => {
       private_reply_decision_wait_seconds: "判断未说完后等待（秒）",
       private_reply_decision_max_silent_per_hour: "每窗口一小时至多静默次数",
       private_debounce_enabled: "启用私聊连续输入防抖",
+      private_debounce_preset: "防抖节奏预设",
       private_debounce_semantic_mode: "语义补话判断",
       private_debounce_semantic_enabled: "本地 ONNX 补话判断（旧开关）",
       private_debounce_min_ms: "最短静默（毫秒）",
@@ -226,6 +235,8 @@ window.CompanionReplyPage = (() => {
       content_cleanup_rule: "仅在清理方式选为正则时使用；最多 512 字。",
       content_replacements: "逐项填写原词和替换文本。",
       framework_error_guard_enabled: "清理插件与框架内部标记，避免把内部格式带入回复。",
+      framework_guard_replacement: "当安全护栏拦截到内部框架报错或协议碎片时，改用这段符合角色口吻的自然过渡台词（最多 300 字）；留空沿用系统默认过渡句。",
+      model_failure_notice: "当所有模型通道暂时不可用时发出的角色台词（最多 300 字），避免官腔报错破功；留空沿用系统默认提示，如需附带简短原因可写 {reason}。",
       enable_forbidden_word_recall: "命中时在发送前拦截这条回复，不会删除已发送消息。若只是希望换种表达，优先调整提示词。",
       recall_forbidden_words: "命中后会在发送前拦截整条回复。",
       recall_forbidden_scope: "可只检查私聊、只检查群聊，或两者都检查。",
@@ -306,12 +317,13 @@ window.CompanionReplyPage = (() => {
       private_reply_decision_enabled: "复用 Laya 判断纯文本是否需要接话。等待期间可合并后续文本，到时继续回复。提问、请求、引用、媒体和判断失败时按原流程处理。",
       private_reply_decision_wait_seconds: "判断对方话没说完时可额外等待 1–90 秒。",
       private_reply_decision_max_silent_per_hour: "接话判断连续静默两次后，下次走普通回复流程。",
-      private_debounce_enabled: "仅纯文本私聊生效：第一条消息立即开始准备，短线补充并入同一轮，只触发一次模型请求。图片、语音、视频、文件、引用和命令立即处理。",
-      private_debounce_semantic_mode: "对方把一句话拆成几条连发时，由模型判断“还没说完”并多等几秒收齐再回复。「复用 Laya 决策模型」直接使用「模型与连接 → Laya」里已配好的决策模型，无需额外部署；「本地 ONNX 小模型」独立于 Laya 运行，需在 AstrBot 插件配置「私聊语义防抖」填写模型目录并安装依赖。延长等待仍受「单轮总上限」限制（默认 8 秒，想多等请同步调大）。",
+      private_debounce_enabled: "开启后，短时间内连发的多条文字、引用回复与图片会自然收齐为一轮再回复；首字发出前追发也会自动合并，不拆成两轮答复。语音、视频、文件与命令仍立即处理。",
+      private_debounce_preset: "新手直接选预设即可，默认推荐「平衡·推荐」：兼顾约 1.2 秒快速回应、等待期后台预热与首字前自动合并；只有选「高级自定义」时才需要手动填写下方毫秒数。",
+      private_debounce_semantic_mode: "对方把一句话拆成几条连发时，于收到消息瞬间在后台并行判断是否说完，不额外拖慢完整消息。「复用 Laya 决策模型」结合近两轮对话理解「？」等短回复，无需额外部署；「本地 ONNX 小模型」独立于 Laya 运行，需在 AstrBot 插件配置「私聊语义防抖」填写模型目录并安装依赖。延长等待仍受「单轮总上限」限制（默认 10 秒）。",
       private_debounce_semantic_enabled: "旧版布尔兼容项；请优先通过「语义补话判断」选择关闭、复用 Laya 或本地 ONNX 模型。",
-      private_debounce_min_ms: "长消息靠近这个下限；与最长静默相同时使用固定等待，推荐从 1500 毫秒起调整。",
-      private_debounce_max_ms: "短消息靠近这个上限；实际窗口还受单轮总上限约束，默认 4000 毫秒。",
-      private_debounce_total_ms: "从第一条消息开始计算，达到该时间后不再等待新消息；默认 8000 毫秒，不能小于最长静默。开启语义补话判断时，延长等待也不会超过这个总上限。",
+      private_debounce_min_ms: "完整句子的基础等待时间；与最长静默相同时使用固定等待，推荐 900–1800 毫秒。",
+      private_debounce_max_ms: "极短消息、单标点或未完半句的静默上限；实际窗口还受单轮总上限约束，默认 3000 毫秒。",
+      private_debounce_total_ms: "从第一条消息开始计算，达到该时间后不再等待新消息；默认 10000 毫秒，不能小于最长静默。含发图提示或语义延长也不会超过这个总上限。",
       group_conversation_followup_enabled: "开启后，可由决策模型判断是否回应上一轮互动后的非点名发言；关闭后仅按独立唤醒策略参与。",
       group_conversation_followup_seconds: "距上次实际回复多久内可以续接，默认 120 秒。等待补充或选择旁听不会延长已回复链的有效时间。",
       group_conversation_followup_max_turns: "默认最多自动续接 3 轮，最初唤醒的回复不计入。按宿主发送调用正常返回的回复事件计数，分段与工具循环只算一轮；等待、旁听、失败或结果未知不消耗轮数。到限后停止自动续接及弱触发，明确 @、引用或直呼可重新开启；仅调整窗口时不影响其他群。",
@@ -393,9 +405,9 @@ window.CompanionReplyPage = (() => {
       {id: "group_continuation", title: "连续对话与熔断", help: "续接由模型判断是否需要回应，轮数上限防止无限跟答。",
        fields: ["group_conversation_followup_enabled", "group_conversation_followup_seconds",
                 "group_conversation_followup_max_turns"]},
-      {id: "private_debounce", title: "私聊节奏 · 连续输入", help: "第一条消息到达即开始准备，后续文本并入同一轮；总等待不超过配置上限。",
-       fields: ["private_debounce_enabled", "private_debounce_min_ms", "private_debounce_max_ms",
-                "private_debounce_total_ms", "private_debounce_semantic_mode"]},
+      {id: "private_debounce", title: "私聊节奏 · 连续输入", help: "默认推荐「平衡·推荐」：完整消息约 1.2 秒快速回应，等待期后台预热，首字发出前追发文字、引用或图片自动合并为一轮。",
+       fields: ["private_debounce_enabled", "private_debounce_preset", "private_debounce_semantic_mode",
+                "private_debounce_min_ms", "private_debounce_max_ms", "private_debounce_total_ms"]},
       {id: "private_reply_decision", title: "私聊接话判断",
        fields: ["private_reply_decision_enabled", "private_reply_decision_min_confidence",
                 "private_reply_decision_wait_seconds", "private_reply_decision_max_silent_per_hour"]},
@@ -460,7 +472,8 @@ window.CompanionReplyPage = (() => {
                  "reply_quote_first_part_only", "reply_quote_skip_chars", "reply_mention_speaker_enabled",
                  "image_position"]},
       {id: "checks", title: "发送前检查", help: "",
-       fields: ["framework_error_guard_enabled", "enable_forbidden_word_recall", "recall_forbidden_words",
+       fields: ["framework_error_guard_enabled", "framework_guard_replacement", "model_failure_notice",
+                "enable_forbidden_word_recall", "recall_forbidden_words",
                 "recall_forbidden_scope", "recall_forbidden_word_case_sensitive", "reply_diagnostic_limit"]},
     ],
     segmentedChoices: ["rule_mode", "part_gap_mode", "streaming_mode", "prompt_style_mode", "t2i_segmentation_mode"],
@@ -504,10 +517,11 @@ window.CompanionReplyPage = (() => {
       private_reply_decision_min_confidence: {private_reply_decision_enabled: true},
       private_reply_decision_wait_seconds: {private_reply_decision_enabled: true},
       private_reply_decision_max_silent_per_hour: {private_reply_decision_enabled: true},
-      private_debounce_min_ms: {private_debounce_enabled: true},
+      private_debounce_preset: {private_debounce_enabled: true},
       private_debounce_semantic_mode: {private_debounce_enabled: true},
-      private_debounce_max_ms: {private_debounce_enabled: true},
-      private_debounce_total_ms: {private_debounce_enabled: true},
+      private_debounce_min_ms: {private_debounce_enabled: true, private_debounce_preset: "custom"},
+      private_debounce_max_ms: {private_debounce_enabled: true, private_debounce_preset: "custom"},
+      private_debounce_total_ms: {private_debounce_enabled: true, private_debounce_preset: "custom"},
     },
     listFields: {
       split_words: {maxItems: 80, maxLength: 40, unique: "exact", trim: true,
@@ -528,8 +542,15 @@ window.CompanionReplyPage = (() => {
       rule_regex: 3, content_cleanup_rule: 3, content_replacements: 4, component_order: 3,
       voice_trigger_keywords: 2, voice_extra_prompt: 3, voice_primary_mention_keywords: 2,
       voice_primary_mention_prompt: 3,
-      private_image_self_recognition_hint: 3, video_self_recognition_hint: 3},
+      private_image_self_recognition_hint: 3, video_self_recognition_hint: 3,
+      framework_guard_replacement: 2, model_failure_notice: 2},
     searchAliases: {
+      model_failure_notice: [
+        "兜底文案", "模型失败", "失联回复", "故障兜底", "防OOC", "破功", "model_failure_notice",
+      ],
+      framework_guard_replacement: [
+        "护栏兜底", "安全护栏文案", "过渡文案", "防OOC", "破功", "framework_guard_replacement",
+      ],
       passive_cadence_enabled: [
         "防单调", "防单调节奏", "节奏守卫", "防追问", "反问句连击", "防刚开头", "客服腔", "长文漂移",
         "日常对话防单调", "passive_cadence", "cadence",
@@ -543,14 +564,36 @@ window.CompanionReplyPage = (() => {
         "主动生图门控", "自动优先 Laya JEV", "轻量 LLM 辅助", "仅本地规则",
         "multimodal_gate_engine",
       ],
+      private_debounce_preset: [
+        "防抖预设", "防抖节奏", "疾速", "平衡", "耐心", "高级自定义", "首字前合并", "后台预热",
+        "连续输入防抖", "private_debounce_preset",
+      ],
+      private_debounce_semantic_mode: [
+        "语义防抖", "语义补话判断", "异步语义", "Laya 防抖", "ONNX 防抖",
+        "private_debounce_semantic_mode",
+      ],
+      private_reply_decision_enabled: [
+        "私聊接话判断", "接话判断", "私聊等待静默", "Laya 私聊接话", "自动静默",
+        "private_reply_decision", "private_reply_decision_enabled",
+      ],
+      private_reply_decision_min_confidence: [
+        "私聊接话置信度", "等待静默置信度", "private_reply_decision_min_confidence",
+      ],
+      private_reply_decision_wait_seconds: [
+        "私聊未说完等待", "接话等待秒数", "private_reply_decision_wait_seconds",
+      ],
+      private_reply_decision_max_silent_per_hour: [
+        "每小时静默上限", "私聊静默次数", "private_reply_decision_max_silent_per_hour",
+      ],
     },
   };
   const decisionSectionIds = new Set(["wakeup_direct", "wakeup_interest", "wakeup_members",
     "wakeup_cold_group", "wakeup_fatigue", "group_continuation", "private_debounce",
+    "private_reply_decision",
     "silence_policy", "group_air_guard", "private_closing", "group_content_safety"]);
   const decisionViewSections = {
     response: ["wakeup_direct", "wakeup_interest", "wakeup_members"],
-    tempo: ["group_continuation", "private_debounce", "wakeup_cold_group", "wakeup_fatigue"],
+    tempo: ["group_continuation", "private_debounce", "private_reply_decision", "wakeup_cold_group", "wakeup_fatigue"],
     safety: ["silence_policy", "group_air_guard", "private_closing", "group_content_safety"],
   };
   const decisionSectionViews = Object.fromEntries(Object.entries(decisionViewSections)
@@ -981,7 +1024,69 @@ window.CompanionReplyPage = (() => {
     } finally { clearTimeout(timer); }
   }
 
-  /* 旧版整段清理迁成三项全选；旧版私聊语义防抖布尔值同步推导三档模式，避免无改动也变脏。 */
+  const DEBOUNCE_TIMING_FIELDS = [
+    "private_debounce_min_ms",
+    "private_debounce_max_ms",
+    "private_debounce_total_ms",
+  ];
+  const DEBOUNCE_CHILD_FIELDS = [
+    ...DEBOUNCE_TIMING_FIELDS,
+    "private_debounce_semantic_mode",
+  ];
+  let syncingDebouncePreset = false;
+
+  const DEBOUNCE_PRESETS = {
+    fast: {
+      min_ms: 900, max_ms: 2200, total_ms: 6000, semantic_mode: "off",
+      tone: "muted", iconName: "zap",
+      text: "疾速模式：完整消息约 0.9 秒回应，短句最多等 2.2 秒，总上限 6 秒；关闭语义模型，追求极速反馈。",
+    },
+    balanced: {
+      min_ms: 1200, max_ms: 3000, total_ms: 10000, semantic_mode: "off",
+      tone: "ok", iconName: "sparkles",
+      text: "平衡·推荐：完整消息约 1.2 秒响应，短句/半句自动多等至 3 秒，发图提示自动放宽并在图到后立即放行；等待期后台预热，首字发出前追发文字、引用或图片自动合并为一轮。",
+    },
+    patient: {
+      min_ms: 1800, max_ms: 3800, total_ms: 12000, semantic_mode: "laya",
+      tone: "ok", iconName: "clock-3",
+      text: "耐心模式：基础静默 1.8–3.8 秒，总上限 12 秒，并在收到消息瞬间后台并行调用 Laya 结合近两轮对话判断是否说完，适合多条连发。",
+    },
+    custom: {
+      tone: "muted", iconName: "sliders-horizontal",
+      text: "高级自定义：已在下方展开最短静默、最长静默与单轮总上限，可按需微调。",
+    },
+  };
+
+  function inferDebouncePreset(draft) {
+    if (!draft || typeof draft !== "object") return "balanced";
+    const mode = ["off", "laya", "onnx"].includes(draft.private_debounce_semantic_mode)
+      ? draft.private_debounce_semantic_mode
+      : (draft.private_debounce_semantic_enabled ? "onnx" : "off");
+    for (const [key, cfg] of Object.entries(DEBOUNCE_PRESETS)) {
+      if (cfg.min_ms == null) continue;
+      if (Number(draft.private_debounce_min_ms) === cfg.min_ms
+          && Number(draft.private_debounce_max_ms) === cfg.max_ms
+          && Number(draft.private_debounce_total_ms) === cfg.total_ms
+          && mode === cfg.semantic_mode) {
+        return key;
+      }
+    }
+    return "custom";
+  }
+
+  function debouncePresetStatusMeta(preset) {
+    const resolved = Object.hasOwn(DEBOUNCE_PRESETS, preset) ? preset : "balanced";
+    const cfg = DEBOUNCE_PRESETS[resolved];
+    return {tone: cfg.tone, iconName: cfg.iconName, text: cfg.text};
+  }
+
+  function debouncePresetBadgeMarkup(preset) {
+    const meta = debouncePresetStatusMeta(preset);
+    return `<span class="reply-debounce-badge is-${e(meta.tone)}" data-reply-debounce-preset-badge data-tone="${e(meta.tone)}" role="status" aria-live="polite">`
+      + `${icon(meta.iconName)}<span>${e(meta.text)}</span></span>`;
+  }
+
+  /* 旧版整段清理迁成三项全选；旧版私聊语义防抖布尔值同步推导三档模式与预设，避免无改动也变脏。 */
   function normalizeReplyDraft(draft) {
     if (draft?.content_cleanup_scope === "all") {
       draft.content_cleanup_scope = "leading、middle、trailing";
@@ -989,6 +1094,9 @@ window.CompanionReplyPage = (() => {
     if (draft && !Object.hasOwn(draft, "private_debounce_semantic_mode")
         && Object.hasOwn(draft, "private_debounce_semantic_enabled")) {
       draft.private_debounce_semantic_mode = draft.private_debounce_semantic_enabled ? "onnx" : "off";
+    }
+    if (draft && !Object.hasOwn(draft, "private_debounce_preset")) {
+      draft.private_debounce_preset = inferDebouncePreset(draft);
     }
   }
 
@@ -1099,6 +1207,24 @@ window.CompanionReplyPage = (() => {
       status.settings.rules_enabled = true;
       if (instance?.state?.draft) instance.state.draft.rules_enabled = true;
       if (instance?.state?.base) instance.state.base.rules_enabled = true;
+    }
+    if (status?.settings) {
+      const targetDraft = instance?.state?.draft || status.settings;
+      const inferred = inferDebouncePreset(targetDraft);
+      if (!Object.hasOwn(status.settings, "private_debounce_preset")) {
+        if (instance?.state?.draft) instance.state.draft.private_debounce_preset = inferred;
+        if (instance?.state?.base) instance.state.base.private_debounce_preset = inferred;
+      } else {
+        const savedPreset = status.settings.private_debounce_preset;
+        const savedCfg = DEBOUNCE_PRESETS[savedPreset];
+        if (savedCfg && savedCfg.min_ms != null && inferred !== savedPreset) {
+          status.settings.private_debounce_preset = "custom";
+          if (instance?.state?.draft && instance.state.draft.private_debounce_preset === savedPreset) {
+            instance.state.draft.private_debounce_preset = "custom";
+          }
+          if (instance?.state?.base) instance.state.base.private_debounce_preset = "custom";
+        }
+      }
     }
     const product = window.CompanionProduct;
     state.status = status && product.selection && !product.selection()?.target_id
@@ -1575,6 +1701,122 @@ window.CompanionReplyPage = (() => {
     }
   }
 
+  function syncDebounceWorkbenchBar() {
+    if (typeof instance?.syncFieldState === "function") {
+      instance.syncFieldState();
+    }
+    const settingsRoot = parts()?.settings || root;
+    const isDirty = Boolean(instance?.dirty?.());
+    const actions = settingsRoot?.querySelector?.(".wb-actions");
+    if (actions) {
+      const note = actions.querySelector?.(".wb-actions-note");
+      if (note) note.textContent = isDirty ? "有未保存的改动" : "与已保存一致";
+      const reset = actions.querySelector?.('[data-wb-action="reset"]');
+      if (reset) reset.disabled = !isDirty;
+      actions.classList?.toggle?.(
+        "is-dirty",
+        isDirty
+          || Boolean(instance?.state?.stale)
+          || Object.keys(instance?.state?.conflicts || {}).length > 0
+          || Boolean(instance?.state?.busy),
+      );
+    }
+    const countNode = settingsRoot?.querySelector?.('[data-wb-section-count="private_debounce"]');
+    const container = instance?.state?.container;
+    const draft = instance?.state?.draft;
+    const base = instance?.state?.base;
+    const group = container?.groups?.find?.(item => item.id === "private_debounce");
+    if (countNode && group && draft && base) {
+      const changed = group.fields.filter(name => draft[name] !== base[name]).length;
+      const total = group.fields.filter(name => container.fields?.[name]).length;
+      countNode.textContent = changed ? `${changed} 项已改` : `${total} 项`;
+      countNode.closest?.("[data-wb-section]")?.classList?.toggle?.("has-changes", changed > 0);
+    }
+  }
+
+  function applyDebouncePreset(presetKey) {
+    if (syncingDebouncePreset) return;
+    const presetCfg = DEBOUNCE_PRESETS[presetKey];
+    const draft = instance?.state?.draft;
+    if (!presetCfg || presetCfg.min_ms == null || !draft) return;
+    const updates = {
+      private_debounce_min_ms: presetCfg.min_ms,
+      private_debounce_max_ms: presetCfg.max_ms,
+      private_debounce_total_ms: presetCfg.total_ms,
+      private_debounce_semantic_mode: presetCfg.semantic_mode,
+    };
+    const base = instance?.state?.base;
+    syncingDebouncePreset = true;
+    try {
+      for (const [field, value] of Object.entries(updates)) {
+        draft[field] = value;
+        const control = root?.querySelector?.(`[data-wb-field="${field}"]`);
+        if (control) {
+          control.value = String(value);
+          const row = control.closest?.(".wb-field") || root?.querySelector?.(`[data-wb-row="${field}"]`);
+          if (row?.classList?.toggle && base) {
+            row.classList.toggle("is-dirty", value !== base[field]);
+          }
+          if (field === "private_debounce_semantic_mode") {
+            const semNote = row?.querySelector?.("[data-wb-field-note]");
+            if (semNote) {
+              semNote.innerHTML = debounceSemanticBadgeMarkup(value, instance?.state?.status || state.status);
+              window.lucide?.createIcons?.({nodes: semNote.querySelectorAll?.("[data-lucide]")});
+            }
+          }
+        }
+      }
+      syncDebounceWorkbenchBar();
+    } finally {
+      syncingDebouncePreset = false;
+    }
+  }
+
+  function syncDebouncePresetFromChild(changedField) {
+    if (syncingDebouncePreset) return;
+    const draft = instance?.state?.draft;
+    if (!draft) return;
+    const currentPreset = draft.private_debounce_preset;
+    const isTimingEdit = DEBOUNCE_TIMING_FIELDS.includes(changedField);
+    const presetCfg = DEBOUNCE_PRESETS[currentPreset];
+    const mismatch = !presetCfg || presetCfg.min_ms == null
+      ? false
+      : (Number(draft.private_debounce_min_ms) !== presetCfg.min_ms
+         || Number(draft.private_debounce_max_ms) !== presetCfg.max_ms
+         || Number(draft.private_debounce_total_ms) !== presetCfg.total_ms
+         || draft.private_debounce_semantic_mode !== presetCfg.semantic_mode);
+    if (!isTimingEdit && !mismatch) return;
+    if (currentPreset === "custom") return;
+    const base = instance?.state?.base;
+    syncingDebouncePreset = true;
+    try {
+      draft.private_debounce_preset = "custom";
+      const presetSelect = root?.querySelector?.('[data-wb-field="private_debounce_preset"]');
+      if (presetSelect) {
+        presetSelect.value = "custom";
+        const row = presetSelect.closest?.(".wb-field") || root?.querySelector?.('[data-wb-row="private_debounce_preset"]');
+        if (row?.classList?.toggle && base) {
+          row.classList.toggle("is-dirty", "custom" !== base.private_debounce_preset);
+        }
+        const presetNote = row?.querySelector?.("[data-wb-field-note]");
+        if (presetNote) {
+          presetNote.innerHTML = debouncePresetBadgeMarkup("custom");
+          window.lucide?.createIcons?.({nodes: presetNote.querySelectorAll?.("[data-lucide]")});
+        }
+      }
+      for (const timingField of DEBOUNCE_TIMING_FIELDS) {
+        const timingRow = root?.querySelector?.(`[data-wb-row="${timingField}"]`);
+        if (timingRow) {
+          timingRow.hidden = false;
+          timingRow.removeAttribute?.("hidden");
+        }
+      }
+      syncDebounceWorkbenchBar();
+    } finally {
+      syncingDebouncePreset = false;
+    }
+  }
+
   function onInput(event) {
     const el = event.target;
     const name = el?.dataset?.replyPartInput;
@@ -1596,6 +1838,11 @@ window.CompanionReplyPage = (() => {
       state.previewProtection = Boolean(el.checked);
       renderPreview();
     } else if (el?.dataset?.wbField) {
+      if (el.dataset.wbField === "private_debounce_preset") {
+        applyDebouncePreset(el.value);
+      } else if (DEBOUNCE_CHILD_FIELDS.includes(el.dataset.wbField)) {
+        syncDebouncePresetFromChild(el.dataset.wbField);
+      }
       schedulePreview();
       notifyStatus();
       renderVoiceHero();
@@ -1876,7 +2123,7 @@ window.CompanionReplyPage = (() => {
     const diagnostics = [undefined, "decision"].includes(options.view)
       ? '<div data-reply-part="diagnostics"></div>' : "";
     const scopeNote = options.view === "decision"
-      ? '<aside class="reply-scope-note" role="note"><strong>基础唤醒后才进行决策</strong><p>答疑默认关闭，弱相关词默认留空。角色默认供各群继承；选中具体群时编辑本群覆盖，已单独设置的群字段不随角色默认改变。明确 @、引用或直接呼唤优先，其他候选由 Laya 结合有效开关与近期群历史判断是否旁听。私聊收尾沉默只处理纯道别、致谢或简短应声，且角色上一轮已经收尾；带问题、请求、图片或新内容的消息不受影响。私聊纯文本防抖与合并总窗口在「参与节奏 → 私聊节奏 · 连续输入」中配置；图片、语音、视频、文件、引用和命令不参与合并。</p></aside>'
+      ? '<aside class="reply-scope-note" role="note"><strong>基础唤醒后才进行决策</strong><p>答疑默认关闭，弱相关词默认留空。角色默认供各群继承；选中具体群时编辑本群覆盖，已单独设置的群字段不随角色默认改变。明确 @、引用或直接呼唤优先，其他候选由 Laya 结合有效开关与近期群历史判断是否旁听。私聊收尾沉默只处理纯道别、致谢或简短应声，且角色上一轮已经收尾；带问题、请求、图片或新内容的消息不受影响。私聊连续输入防抖（含预设、后台预热与首字前文字/引用/图片合并）在「参与节奏 → 私聊节奏 · 连续输入」中配置；语音、视频、文件与命令保持立即处理。</p></aside>'
       : options.view === "perception"
       ? `<aside class="reply-scope-note" role="note" data-reply-part="scope">${perceptionScopeNote(options.perceptionModule || "overview")}</aside>`
       : '<aside class="reply-scope-note" role="note" data-reply-part="scope">' +
@@ -1916,6 +2163,7 @@ window.CompanionReplyPage = (() => {
       resetWindowPath: "/reset-window",
       normalizeDraft: normalizeReplyDraft,
       fieldNotes: {
+        private_debounce_preset: value => debouncePresetBadgeMarkup(value),
         private_debounce_semantic_mode: (value, wbState) =>
           debounceSemanticBadgeMarkup(value, wbState?.status || state.status),
         passive_cadence_engine: (value, wbState) =>
@@ -1958,6 +2206,36 @@ window.CompanionReplyPage = (() => {
     return options;
   }
 
+  function dependencyOf(field) {
+    const rule = spec.visibility?.[field];
+    if (!rule || typeof rule !== "object") return null;
+    const conditions = Object.entries(rule).map(([depField, expected]) => {
+      const expectedLabel = expected === true
+        ? "开启"
+        : expected === false
+          ? "关闭"
+          : (choices[depField]?.[String(expected)] || String(expected));
+      return {
+        field: depField,
+        label: spec.labels[depField] || depField,
+        expected,
+        expectedLabel,
+      };
+    });
+    if (!conditions.length) return null;
+    return {
+      field,
+      label: spec.labels[field] || field,
+      conditions,
+    };
+  }
+
+  function visibilityRules() {
+    return Object.fromEntries(
+      Object.keys(spec.visibility || {}).map(field => [field, dependencyOf(field)])
+    );
+  }
+
   function searchEntries() {
     return spec.sections.flatMap(section => (section.fields || []).map(field => ({
       group: GROUP, groupTitle: "回复与表达", field,
@@ -1968,7 +2246,9 @@ window.CompanionReplyPage = (() => {
   }
 
   return {mount, unmount, choices, selectSection, setExpressionModule, setPerceptionModule, setDecisionView,
-    searchEntries, debounceSemanticStatusMeta, debounceSemanticBadgeMarkup,
+    dependencyOf, visibilityRules,
+    searchEntries, debouncePresetStatusMeta, debouncePresetBadgeMarkup,
+    debounceSemanticStatusMeta, debounceSemanticBadgeMarkup,
     passiveCadenceStatusMeta, passiveCadenceBadgeMarkup,
     get state() { return {instance, example: state.example, imageCount: state.imageCount,
       status: state.status, preview: state.preview, notice: state.notice, bad: state.bad}; }};

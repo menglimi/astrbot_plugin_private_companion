@@ -46,9 +46,10 @@ const DEFAULTS = {
   group_air_guard_polite_loop_limit: 2,
   private_closing_guard_enabled: true, private_closing_guard_window_seconds: 1800,
   private_closing_guard_prompt_enabled: true,
-  private_debounce_enabled: true, private_debounce_semantic_enabled: false,
-  private_debounce_semantic_mode: 'off', private_debounce_min_ms: 1500,
-  private_debounce_max_ms: 4000, private_debounce_total_ms: 8000,
+  private_debounce_enabled: true, private_debounce_preset: 'balanced',
+  private_debounce_semantic_enabled: false,
+  private_debounce_semantic_mode: 'off', private_debounce_min_ms: 1200,
+  private_debounce_max_ms: 3000, private_debounce_total_ms: 10000,
   group_conversation_followup_enabled: true, group_conversation_followup_seconds: 120,
   group_conversation_followup_max_turns: 3,
   enable_group_injection_guard: true, enable_group_privacy_guard: true,
@@ -72,6 +73,7 @@ const DEFAULTS = {
   style_prompt: '', prompt_style_mode: 'free', content_cleanup_enabled: true, content_cleanup_mode: 'words',
   content_cleanup_scope: 'trailing', content_cleanup_rule: '[\\n]', content_cleanup_words: '["\\n"]',
   content_replacement_enabled: false, content_replacements: '[]', framework_error_guard_enabled: true,
+  framework_guard_replacement: '', model_failure_notice: '',
   enable_forbidden_word_recall: false, recall_forbidden_words: '[]', recall_forbidden_scope: 'bot_and_group',
   recall_forbidden_word_case_sensitive: false, forward_message_adaptation_enabled: true,
   component_order: '[]', reply_quote_enabled: false,
@@ -132,7 +134,7 @@ const FIELDS = Object.fromEntries(Object.entries(DEFAULTS).map(([name, value]) =
     'passive_cadence_enabled', 'passive_cadence_engine',
     'private_closing_guard_enabled', 'private_closing_guard_window_seconds',
     'private_closing_guard_prompt_enabled', 'recall_silence_enabled',
-    'private_debounce_enabled', 'private_debounce_semantic_enabled',
+    'private_debounce_enabled', 'private_debounce_preset', 'private_debounce_semantic_enabled',
     'private_debounce_semantic_mode', 'private_debounce_min_ms', 'private_debounce_max_ms',
     'private_debounce_total_ms', 'multimodal_gate_engine',
     ...Object.keys(DEFAULTS).filter(name => name.startsWith('group_wakeup_') && !GROUP_SCOPE_FIELDS.has(name)),
@@ -1608,6 +1610,217 @@ test('private debounce semantic mode renders 3 choices, clear copy, live readine
   legacy.page.unmount();
 });
 
+test('private debounce presets expose beginner-friendly modes, sync timing/semantic draft, reveal custom sliders, and index search', async () => {
+  const h = harness();
+  h.page.mount(h.root, {view: 'decision'});
+  await drains();
+  h.requests[0].resolve(status());
+  await drains();
+  assert.equal(h.page.selectSection('private_debounce'), true);
+
+  const html = h.slots.settings.innerHTML;
+  assert.match(html, /防抖节奏预设/);
+  assert.match(html, /疾速 0\.9s/);
+  assert.match(html, /平衡·推荐 1\.2s\+预热\+首字前合并/);
+  assert.match(html, /耐心 1\.8s\+异步语义/);
+  assert.match(html, /高级自定义/);
+  assert.match(html, /data-wb-field-note="private_debounce_preset"/);
+  assert.match(html, /平衡·推荐：完整消息约 1\.2 秒响应/);
+
+  /* Non-custom preset keeps raw millisecond inputs hidden for beginner clarity. */
+  assert.match(html, /data-wb-row="private_debounce_min_ms" hidden/);
+  assert.match(html, /data-wb-row="private_debounce_max_ms" hidden/);
+  assert.match(html, /data-wb-row="private_debounce_total_ms" hidden/);
+
+  /* Switching preset to patient syncs timing & semantic_mode to laya live. */
+  const fakePresetSelect = {
+    tagName: 'SELECT',
+    value: 'patient',
+    dataset: {wbField: 'private_debounce_preset'},
+    closest: () => null,
+  };
+  h.listeners['settings:change']({target: fakePresetSelect});
+  h.listeners['root:change']({target: fakePresetSelect});
+  assert.equal(live(h).state.draft.private_debounce_preset, 'patient');
+  assert.equal(live(h).state.draft.private_debounce_min_ms, 1800);
+  assert.equal(live(h).state.draft.private_debounce_max_ms, 3800);
+  assert.equal(live(h).state.draft.private_debounce_total_ms, 12000);
+  assert.equal(live(h).state.draft.private_debounce_semantic_mode, 'laya');
+
+  /* Switching to fast syncs to 0.9s + semantic off. */
+  fakePresetSelect.value = 'fast';
+  h.listeners['settings:change']({target: fakePresetSelect});
+  h.listeners['root:change']({target: fakePresetSelect});
+  assert.equal(live(h).state.draft.private_debounce_min_ms, 900);
+  assert.equal(live(h).state.draft.private_debounce_max_ms, 2200);
+  assert.equal(live(h).state.draft.private_debounce_total_ms, 6000);
+  assert.equal(live(h).state.draft.private_debounce_semantic_mode, 'off');
+
+  /* Switching to custom reveals millisecond inputs cleanly. */
+  fakePresetSelect.value = 'custom';
+  h.listeners['settings:change']({target: fakePresetSelect});
+  h.listeners['root:change']({target: fakePresetSelect});
+  const customHtml = h.slots.settings.innerHTML;
+  assert.doesNotMatch(customHtml, /data-wb-row="private_debounce_min_ms" hidden/);
+  assert.doesNotMatch(customHtml, /data-wb-row="private_debounce_max_ms" hidden/);
+  assert.doesNotMatch(customHtml, /data-wb-row="private_debounce_total_ms" hidden/);
+
+  /* Search entries index the new preset selector cleanly. */
+  const presetEntry = h.page.searchEntries().find(item => item.field === 'private_debounce_preset');
+  assert.ok(presetEntry);
+  assert.equal(presetEntry.section, 'private_debounce');
+  assert.ok(presetEntry.aliases.includes('防抖预设'));
+
+  /* Legacy payload without private_debounce_preset infers preset without marking dirty. */
+  const legacy = harness();
+  legacy.page.mount(legacy.root, {view: 'decision'});
+  await drains();
+  const oldStatus = status({private_debounce_min_ms: 1500, private_debounce_max_ms: 4000, private_debounce_total_ms: 8000});
+  delete oldStatus.settings.private_debounce_preset;
+  legacy.requests[0].resolve(oldStatus);
+  await drains();
+  assert.equal(live(legacy).state.draft.private_debounce_preset, 'custom');
+  assert.equal(live(legacy).state.dirty(), false);
+
+  h.page.unmount();
+  legacy.page.unmount();
+});
+
+test('private debounce presets bidirectionally sync all 4 DOM controls, badges, row visibility, and dirty bar', async () => {
+  const h = harness();
+  h.page.mount(h.root, {view: 'decision'});
+  await drains();
+  h.requests[0].resolve(status());
+  await drains();
+  assert.equal(h.page.selectSection('private_debounce'), true);
+
+  const makeRow = (name, hidden = false) => {
+    const classes = new Set();
+    const note = {innerHTML: '', querySelectorAll: () => []};
+    const row = {
+      dataset: {wbRow: name},
+      hidden,
+      classes,
+      note,
+      removeAttribute(attr) { if (attr === 'hidden') this.hidden = false; },
+      classList: {
+        toggle(cls, on) { on ? classes.add(cls) : classes.delete(cls); },
+        contains: cls => classes.has(cls),
+      },
+      querySelector: sel => sel === '[data-wb-field-note]' ? note : null,
+    };
+    return row;
+  };
+  const makeControl = (name, tagName, value, row) => ({
+    tagName,
+    value: String(value),
+    get valueAsNumber() { return Number(this.value); },
+    dataset: {wbField: name},
+    closest: sel => sel === '.wb-field' ? row : null,
+  });
+
+  const rows = {
+    private_debounce_preset: makeRow('private_debounce_preset', false),
+    private_debounce_semantic_mode: makeRow('private_debounce_semantic_mode', false),
+    private_debounce_min_ms: makeRow('private_debounce_min_ms', true),
+    private_debounce_max_ms: makeRow('private_debounce_max_ms', true),
+    private_debounce_total_ms: makeRow('private_debounce_total_ms', true),
+  };
+  const controls = {
+    private_debounce_preset: makeControl('private_debounce_preset', 'SELECT', 'balanced', rows.private_debounce_preset),
+    private_debounce_semantic_mode: makeControl('private_debounce_semantic_mode', 'SELECT', 'off', rows.private_debounce_semantic_mode),
+    private_debounce_min_ms: makeControl('private_debounce_min_ms', 'INPUT', 1200, rows.private_debounce_min_ms),
+    private_debounce_max_ms: makeControl('private_debounce_max_ms', 'INPUT', 3000, rows.private_debounce_max_ms),
+    private_debounce_total_ms: makeControl('private_debounce_total_ms', 'INPUT', 10000, rows.private_debounce_total_ms),
+  };
+  const actionsClasses = new Set();
+  const actionsNote = {textContent: '与已保存一致'};
+  const actionsReset = {disabled: true};
+  const actionsBar = {
+    classes: actionsClasses,
+    classList: {toggle(cls, on) { on ? actionsClasses.add(cls) : actionsClasses.delete(cls); }},
+    querySelector: sel => sel === '.wb-actions-note' ? actionsNote
+      : sel === '[data-wb-action="reset"]' ? actionsReset : null,
+  };
+  const sectionTabClasses = new Set();
+  const sectionCount = {
+    textContent: '6 项',
+    closest: sel => sel === '[data-wb-section]' ? {
+      classList: {toggle(cls, on) { on ? sectionTabClasses.add(cls) : sectionTabClasses.delete(cls); }},
+    } : null,
+  };
+
+  const origRootQs = h.root.querySelector;
+  h.root.querySelector = selector => {
+    const fieldMatch = /^\[data-wb-field="(.+)"\]$/.exec(selector);
+    if (fieldMatch && controls[fieldMatch[1]]) return controls[fieldMatch[1]];
+    const rowMatch = /^\[data-wb-row="(.+)"\]$/.exec(selector);
+    if (rowMatch && rows[rowMatch[1]]) return rows[rowMatch[1]];
+    return origRootQs(selector);
+  };
+  const origSettingsQs = h.slots.settings.querySelector;
+  h.slots.settings.querySelector = selector => {
+    if (selector === '.wb-actions') return actionsBar;
+    if (selector === '[data-wb-section-count="private_debounce"]') return sectionCount;
+    return origSettingsQs(selector);
+  };
+
+  /* 1. Switching preset -> patient writes ALL 4 child DOM inputs + semantic badge + dirty bar. */
+  controls.private_debounce_preset.value = 'patient';
+  h.listeners['settings:change']({target: controls.private_debounce_preset});
+  h.listeners['root:change']({target: controls.private_debounce_preset});
+  assert.equal(controls.private_debounce_min_ms.value, '1800');
+  assert.equal(controls.private_debounce_max_ms.value, '3800');
+  assert.equal(controls.private_debounce_total_ms.value, '12000');
+  assert.equal(controls.private_debounce_semantic_mode.value, 'laya');
+  assert.match(rows.private_debounce_semantic_mode.note.innerHTML, /Laya 已就绪/);
+  assert.equal(actionsClasses.has('is-dirty'), true);
+  assert.equal(actionsReset.disabled, false);
+  assert.match(sectionCount.textContent, /5 项已改/);
+
+  /* 2. Switching preset -> fast writes ALL 4 child DOM inputs back to fast timing & off. */
+  controls.private_debounce_preset.value = 'fast';
+  h.listeners['settings:change']({target: controls.private_debounce_preset});
+  h.listeners['root:change']({target: controls.private_debounce_preset});
+  assert.equal(controls.private_debounce_min_ms.value, '900');
+  assert.equal(controls.private_debounce_max_ms.value, '2200');
+  assert.equal(controls.private_debounce_total_ms.value, '6000');
+  assert.equal(controls.private_debounce_semantic_mode.value, 'off');
+
+  /* 3. Manually editing any millisecond input immediately pushes preset dropdown -> custom. */
+  controls.private_debounce_min_ms.value = '1500';
+  h.listeners['settings:input']({target: controls.private_debounce_min_ms});
+  h.listeners['root:input']({target: controls.private_debounce_min_ms});
+  assert.equal(live(h).state.draft.private_debounce_min_ms, 1500);
+  assert.equal(live(h).state.draft.private_debounce_preset, 'custom');
+  assert.equal(controls.private_debounce_preset.value, 'custom');
+  assert.match(rows.private_debounce_preset.note.innerHTML, /高级自定义/);
+  assert.equal(rows.private_debounce_min_ms.hidden, false);
+  assert.equal(rows.private_debounce_max_ms.hidden, false);
+  assert.equal(rows.private_debounce_total_ms.hidden, false);
+
+  /* 4. Switching back to balanced then editing semantic_mode -> laya pushes preset -> custom & unhides ms rows. */
+  controls.private_debounce_preset.value = 'balanced';
+  rows.private_debounce_min_ms.hidden = true;
+  rows.private_debounce_max_ms.hidden = true;
+  rows.private_debounce_total_ms.hidden = true;
+  h.listeners['settings:change']({target: controls.private_debounce_preset});
+  h.listeners['root:change']({target: controls.private_debounce_preset});
+  assert.equal(controls.private_debounce_min_ms.value, '1200');
+  assert.equal(controls.private_debounce_semantic_mode.value, 'off');
+
+  controls.private_debounce_semantic_mode.value = 'laya';
+  h.listeners['settings:change']({target: controls.private_debounce_semantic_mode});
+  h.listeners['root:change']({target: controls.private_debounce_semantic_mode});
+  assert.equal(live(h).state.draft.private_debounce_semantic_mode, 'laya');
+  assert.equal(live(h).state.draft.private_debounce_preset, 'custom');
+  assert.equal(controls.private_debounce_preset.value, 'custom');
+  assert.equal(rows.private_debounce_min_ms.hidden, false);
+  assert.equal(actionsClasses.has('is-dirty'), true);
+
+  h.page.unmount();
+});
+
 test('passive cadence engine renders in expression style section with 3 modes, readiness badges, toggle, save, and search entries', async () => {
   const h = harness();
   h.page.mount(h.root, {view: 'expression', expressionModule: 'expression-text'});
@@ -1717,5 +1930,40 @@ test('multimodal_gate_engine exposes 3 choices in voice section, saves cleanly, 
   assert.equal(searchEntry.label, '语音/表情包/配图智能触发门控');
   assert.equal(searchEntry.section, 'voice');
   assert.ok(searchEntry.aliases.includes('多模态门控'));
+  h.page.unmount();
+});
+
+test('custom model_failure_notice and framework_guard_replacement render in checks, save cleanly, and are indexed', async () => {
+  const h = harness();
+  h.page.mount(h.root, {view: 'expression'});
+  await drains();
+  h.requests[0].resolve(status({
+    model_failure_notice: '',
+    framework_guard_replacement: '',
+  }));
+  await drains();
+  const fields = live(h).state.container.fields;
+  assert.equal(fields.model_failure_notice.label, '模型暂时失联兜底文案');
+  assert.equal(fields.framework_guard_replacement.label, '触发安全护栏过渡文案');
+  live(h).state.draft.model_failure_notice = '信号刚断了一下，等我两秒再回你呀。';
+  live(h).state.draft.framework_guard_replacement = '刚刚走神说岔了，我重新理理再说。';
+  const saving = live(h).save(false);
+  await drains();
+  assert.deepEqual(plain(h.requests[1].body.changes), {
+    model_failure_notice: '信号刚断了一下，等我两秒再回你呀。',
+    framework_guard_replacement: '刚刚走神说岔了，我重新理理再说。',
+  });
+  h.requests[1].resolve({
+    result: {operation_id: 'fallback-copy-save', replayed: false},
+    status: status({
+      model_failure_notice: '信号刚断了一下，等我两秒再回你呀。',
+      framework_guard_replacement: '刚刚走神说岔了，我重新理理再说。',
+    }, 'f'.repeat(64)),
+  });
+  await saving;
+  await drains();
+  const entries = h.page.searchEntries();
+  assert.ok(entries.some(item => item.field === 'model_failure_notice' && item.section === 'checks' && item.aliases.includes('防OOC')));
+  assert.ok(entries.some(item => item.field === 'framework_guard_replacement' && item.section === 'checks' && item.aliases.includes('安全护栏文案')));
   h.page.unmount();
 });

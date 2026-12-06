@@ -17,10 +17,11 @@ import threading
 from time import perf_counter
 from uuid import uuid4
 
-from .client import LayaClientError, LayaDecisionClient
+from .client import LayaClientError, LayaDecisionClient, error_http_status
 from .contract import LayaDecision
 from .store import MODE_MODELS, LayaSettingsStore
 from companion_v2.foundation.refs import ScopeRef
+from companion_v2.sources.privacy import redact_secret_text
 
 
 logger = logging.getLogger(__name__)
@@ -46,14 +47,7 @@ _SAFE_FAILURE_REASONS = {
 }
 
 
-_AUTH_TOKEN_PATTERNS = (
-    (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer <hidden>"),
-    (re.compile(r"(?<![A-Za-z0-9])(?:sk|pk|rk|ak)[_-][A-Za-z0-9._-]{6,}"), "<hidden>"),
-    (re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_|abk_)[A-Za-z0-9_-]{6,}"), "<hidden>"),
-    (re.compile(r"(?i)\b(api[_-]?key|token|secret|password|authorization)\b\s*([:=])\s*([^\s,;'\"]+)"),
-     r"\1\2<hidden>"),
-)
-_HTTP_REASON_RE = re.compile(r"^Laya HTTP ([1-5][0-9]{2})(?:[：:\s·]+(.*))?$", re.DOTALL)
+_HTTP_REASON_RE = re.compile(r"^(?:Laya\s+|AstrBot\s+判断提供商返回\s+)?HTTP\s+([1-5][0-9]{2})(?:[：:\s·]+(.*))?$", re.DOTALL)
 _AUTH_FALLBACK_RE = re.compile(r"^判断服务(?:拒绝访问|鉴权失败)（HTTP ([1-5][0-9]{2})）。$")
 _OBSERVATION_BATCH_CHUNK = 400
 _LEGACY_SCOPE_PAGE_SIZE = 200
@@ -363,12 +357,7 @@ def _onnx_packages_available() -> bool:
 
 def _sanitize_auth_text(text: object, *, api_key: str = "") -> str:
     """Redact credentials/tokens and collapse multi-line whitespace from error text."""
-    cleaned = str(text or "")
-    if api_key:
-        cleaned = cleaned.replace(api_key, "<hidden>")
-    for pattern, replacement in _AUTH_TOKEN_PATTERNS:
-        cleaned = pattern.sub(replacement, cleaned)
-    return " ".join(cleaned.replace("\r", " ").replace("\n", " ").split())
+    return redact_secret_text(text, api_key=api_key, placeholder="<hidden>")
 
 
 def _scalar_code(value: object) -> str:
@@ -420,13 +409,13 @@ def _extract_auth_summary(detail: str, *, api_key: str = "") -> str:
     return _sanitize_auth_text(text, api_key=api_key)
 
 
-def _safe_auth_error_summary(reason: object, *, api_key: str = "") -> str:
+def _safe_auth_error_summary(reason: object, *, api_key: str = "", http_status: int | None = None) -> str:
     """Format a bounded, credential-free HTTP 401/403 summary with whitelisted detail."""
     raw = str(reason or "").strip()
     if _AUTH_FALLBACK_RE.match(raw):
         return raw
     match = _HTTP_REASON_RE.match(raw)
-    status = match.group(1) if match else ""
+    status = str(http_status) if isinstance(http_status, int) and 100 <= http_status <= 599 else (match.group(1) if match else "")
     detail = (match.group(2) or "").strip() if match else ""
     summary = _extract_auth_summary(detail, api_key=api_key) if match else ""
     if summary:
@@ -448,27 +437,32 @@ def safe_laya_client_error_reason(error: object, *, api_key: str = "") -> str:
     """Format a redacted, bridge-safe error reason for live test/preview payloads."""
     code = getattr(error, "code", "")
     raw_reason = str(getattr(error, "reason", error) or "")
+    status_code = error_http_status(error)
     if code == "laya_auth_failed":
-        return _safe_auth_error_summary(raw_reason, api_key=api_key)
+        return _safe_auth_error_summary(raw_reason, api_key=api_key, http_status=status_code)
     if code == "laya_http_error":
         match = _HTTP_REASON_RE.match(raw_reason.strip())
         if match:
-            status = match.group(1)
+            status = str(status_code) if status_code is not None else match.group(1)
             detail = _sanitize_auth_text(match.group(2) or "", api_key=api_key)[:200]
             return f"Laya HTTP {status}：{detail}" if detail else f"Laya HTTP {status}。"
+        if status_code is not None:
+            return f"Laya HTTP {status_code}。"
         return "Laya HTTP 服务返回错误。"
     cleaned = _sanitize_auth_text(raw_reason, api_key=api_key)
-    return cleaned[:240] if cleaned else _safe_log_reason(code, raw_reason)
+    return cleaned[:240] if cleaned else _safe_log_reason(code, raw_reason, http_status=status_code)
 
 
-def _safe_log_reason(reason_code, reason, *, api_key: str = ""):
+def _safe_log_reason(reason_code, reason, *, api_key: str = "", http_status: int | None = None):
     if reason_code == "laya_rule_skip":
         return reason if reason in _SAFE_SKIP_REASONS else "程序规则跳过。"
     if reason_code == "laya_http_error":
-        match = re.match(r"^Laya HTTP ([1-5][0-9]{2})\b", str(reason or ""))
+        if isinstance(http_status, int) and 100 <= http_status <= 599:
+            return f"Laya HTTP {http_status}。"
+        match = _HTTP_REASON_RE.match(str(reason or "").strip())
         return f"Laya HTTP {match.group(1)}。" if match else "Laya HTTP 服务返回错误。"
     if reason_code == "laya_auth_failed":
-        return _safe_auth_error_summary(reason, api_key=api_key)
+        return _safe_auth_error_summary(reason, api_key=api_key, http_status=http_status)
     if reason_code == "laya_disabled":
         return "Laya 当前未启用。"
     if reason_code == "laya_no_decision_fields":
@@ -699,7 +693,7 @@ class LayaDecisionService:
 
     def record_application(self, application):
         event_id = self._last_recorded_event_id
-        if (not self.record_ledger or self.runtime is None or self.origin_key is None
+        if (not getattr(self, "record_ledger", True) or self.runtime is None or self.origin_key is None
                 or not event_id or type(application) is not dict):
             return
         try:
@@ -712,7 +706,7 @@ class LayaDecisionService:
 
     async def record_application_async(self, application):
         event_id = self._last_recorded_event_id
-        if (not self.record_ledger or self.runtime is None or self.origin_key is None
+        if (not getattr(self, "record_ledger", True) or self.runtime is None or self.origin_key is None
                 or not event_id or type(application) is not dict):
             return
         try:
@@ -986,9 +980,11 @@ class LayaDecisionService:
             client = self._client(values)
             result = await client.probe(enabled_fields=test_values["decision_fields"])
         except LayaClientError as error:
+            http_status = error_http_status(error)
             await self._record_async(test_values, "failed", round((perf_counter() - started) * 1000),
                                      reason_code=error.code, reason=error.reason,
-                                     trace=getattr(client, "last_trace", None))
+                                     trace=getattr(client, "last_trace", None),
+                                     http_status=http_status)
             raise
         decision = result.document()
         await self._record_async(test_values, "ok", round((perf_counter() - started) * 1000), decision=decision,
@@ -1031,10 +1027,13 @@ class LayaDecisionService:
                                          reason_code=error.code, reason=_safe_log_reason(error.code, error.reason),
                                          trace=getattr(client, "last_trace", None), enabled_fields=fields)
                 return {"status": "skipped", "reason": error.reason}
+            http_status = error_http_status(error)
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                                      reason_code=error.code,
-                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                                     trace=getattr(client, "last_trace", None), enabled_fields=fields)
+                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
+                                                             http_status=http_status),
+                                     trace=getattr(client, "last_trace", None), enabled_fields=fields,
+                                     http_status=http_status)
             raise
         except Exception as error:
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
@@ -1080,10 +1079,13 @@ class LayaDecisionService:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
+            http_status = error_http_status(error)
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
-                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                trace=_intervention_trace(client))
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
+                                        http_status=http_status),
+                trace=_intervention_trace(client),
+                http_status=http_status)
             raise
         except Exception as error:
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
@@ -1115,10 +1117,13 @@ class LayaDecisionService:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
+            http_status = error_http_status(error)
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
-                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                trace=_intervention_trace(client))
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
+                                        http_status=http_status),
+                trace=_intervention_trace(client),
+                http_status=http_status)
             raise
         except Exception as error:
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
@@ -1160,10 +1165,13 @@ class LayaDecisionService:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
+            http_status = error_http_status(error)
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
-                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                trace=_intervention_trace(client))
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
+                                        http_status=http_status),
+                trace=_intervention_trace(client),
+                http_status=http_status)
             raise
         except Exception as error:
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
@@ -1195,10 +1203,13 @@ class LayaDecisionService:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                                          reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
+            http_status = error_http_status(error)
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                                      reason_code=error.code,
-                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                                     trace=_intervention_trace(client))
+                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
+                                                             http_status=http_status),
+                                     trace=_intervention_trace(client),
+                                     http_status=http_status)
             raise
         except Exception as error:
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
@@ -1238,10 +1249,13 @@ class LayaDecisionService:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
+            http_status = error_http_status(error)
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
-                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                trace=_intervention_trace(client))
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
+                                        http_status=http_status),
+                trace=_intervention_trace(client),
+                http_status=http_status)
             raise
         except Exception as error:
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
@@ -1273,10 +1287,13 @@ class LayaDecisionService:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
+            http_status = error_http_status(error)
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
-                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                trace=_intervention_trace(client))
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
+                                        http_status=http_status),
+                trace=_intervention_trace(client),
+                http_status=http_status)
             raise
         except Exception as error:
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
@@ -1324,10 +1341,13 @@ class LayaDecisionService:
                                          reason_code=error.code, reason=error.reason,
                                          trace=_intervention_trace(client), source=call_source)
                 return {"status": "skipped", "reason": error.code}
+            http_status = error_http_status(error)
             await self._record_async(values, "failed", elapsed_ms,
                                      reason_code=error.code,
-                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                                     trace=_intervention_trace(client), source=call_source)
+                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
+                                                             http_status=http_status),
+                                     trace=_intervention_trace(client), source=call_source,
+                                     http_status=http_status)
             return {"status": "failed", "reason": error.code}
         except Exception as error:
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
@@ -1360,10 +1380,13 @@ class LayaDecisionService:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
+            http_status = error_http_status(error)
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
-                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                trace=_intervention_trace(client))
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
+                                        http_status=http_status),
+                trace=_intervention_trace(client),
+                http_status=http_status)
             raise
         except Exception as error:
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
@@ -1395,10 +1418,13 @@ class LayaDecisionService:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
                 return {"status": "skipped", "reason": error.code}
+            http_status = error_http_status(error)
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=error.code,
-                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                trace=_intervention_trace(client))
+                reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
+                                        http_status=http_status),
+                trace=_intervention_trace(client),
+                http_status=http_status)
             raise
         except Exception as error:
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
@@ -1491,10 +1517,13 @@ class LayaDecisionService:
                                          reason_code=error.code, reason=error.reason,
                                          trace=_intervention_trace(client), source=call_source)
                 return {"status": "skipped", "reason": error.code}
+            http_status = error_http_status(error)
             await self._record_async(values, "failed", elapsed_ms,
                                      reason_code=error.code,
-                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or "")),
-                                     trace=_intervention_trace(client), source=call_source)
+                                     reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
+                                                             http_status=http_status),
+                                     trace=_intervention_trace(client), source=call_source,
+                                     http_status=http_status)
             raise
         except Exception as error:
             elapsed_ms = round((perf_counter() - started) * 1000)
@@ -1753,16 +1782,20 @@ class LayaDecisionService:
         trace=None,
         source: str | None = None,
         enabled_fields=None,
+        http_status: int | None = None,
     ) -> tuple[str, tuple]:
         effective_source = str(source) if source is not None else self.source
         decision_json = _diagnostic_json(decision, 4096) if decision else None
         fields_to_record = enabled_fields if isinstance(enabled_fields, dict) else values["decision_fields"]
         enabled_fields_json = _diagnostic_json(fields_to_record, 2048, sort_keys=True)
-        safe_reason = (_safe_log_reason(reason_code, reason, api_key=str(values.get("api_key") or ""))
+        safe_reason = (_safe_log_reason(reason_code, reason, api_key=str(values.get("api_key") or ""),
+                                        http_status=http_status)
                        if reason_code else None)
         trace = trace if isinstance(trace, dict) else {}
         processing = dict(trace.get("processing") or {})
         processing.update({"status": status, "reason_code": reason_code})
+        if isinstance(http_status, int) and not isinstance(http_status, bool) and 100 <= http_status <= 599:
+            processing["http_status"] = http_status
         if values["mode"] != _ledger_mode(values["mode"]):
             processing["logical_mode"] = str(values["mode"])[:64]
         if values["mode"] == "astrbot":
@@ -1794,14 +1827,15 @@ class LayaDecisionService:
         return event_id, params
 
     def _record(self, values, status, elapsed_ms, *, reason_code=None, reason=None, decision=None, trace=None,
-                source: str | None = None, enabled_fields=None):
-        if not self.record_ledger or self.runtime is None or self.origin_key is None:
+                source: str | None = None, enabled_fields=None, http_status: int | None = None):
+        if not getattr(self, "record_ledger", True) or self.runtime is None or self.origin_key is None:
             return
         try:
             event_id, params = self._build_ledger_params(
                 values, status, elapsed_ms,
                 reason_code=reason_code, reason=reason, decision=decision,
                 trace=trace, source=source, enabled_fields=enabled_fields,
+                http_status=http_status,
             )
             _LEDGER_WRITER.enqueue(self.runtime, self.origin_key, params)
             _LEDGER_WRITER.flush(self.runtime)
@@ -1811,14 +1845,16 @@ class LayaDecisionService:
                            type(error).__name__, _write_failure_detail(error))
 
     async def _record_async(self, values, status, elapsed_ms, *, reason_code=None, reason=None, decision=None,
-                            trace=None, source: str | None = None, enabled_fields=None):
-        if not self.record_ledger or self.runtime is None or self.origin_key is None:
+                            trace=None, source: str | None = None, enabled_fields=None,
+                            http_status: int | None = None):
+        if not getattr(self, "record_ledger", True) or self.runtime is None or self.origin_key is None:
             return
         try:
             event_id, params = self._build_ledger_params(
                 values, status, elapsed_ms,
                 reason_code=reason_code, reason=reason, decision=decision,
                 trace=trace, source=source, enabled_fields=enabled_fields,
+                http_status=http_status,
             )
             self._last_recorded_event_id = event_id
             await _LEDGER_WRITER.enqueue_and_flush_async(self.runtime, self.origin_key, params)

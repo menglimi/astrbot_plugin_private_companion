@@ -13,6 +13,7 @@ from typing import Any
 import aiohttp
 
 from companion_v2.runtime.windows_job_object import attach_process_to_host_job
+from ...subprocess_kit import ManagedAsyncProcess, spawn_managed_subprocess_async, terminate_process_tree_async
 
 
 QUICK_TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
@@ -26,6 +27,7 @@ class CloudflareQuickTunnel:
         self.started_at = 0.0
         self.error = ""
         self._process: asyncio.subprocess.Process | None = None
+        self._managed: ManagedAsyncProcess | None = None
         self._reader_task: asyncio.Task | None = None
         self._probe_task: asyncio.Task | None = None
         self._ready = asyncio.Event()
@@ -73,20 +75,22 @@ class CloudflareQuickTunnel:
             self.started_at = 0.0
             self._reachable = False
             self._ready = asyncio.Event()
-            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             try:
-                self._process = await asyncio.create_subprocess_exec(
+                managed = await spawn_managed_subprocess_async(
                     str(binary),
                     "tunnel",
                     "--no-autoupdate",
                     "--url",
                     self.local_url,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
-                    creationflags=creationflags,
+                    host_job_attacher=attach_process_to_host_job,
                 )
-                attach_process_to_host_job(self._process)
+                self._managed = managed
+                self._process = managed.process
             except OSError as exc:
+                self._managed = None
                 self._process = None
                 raise RuntimeError(f"无法启动 cloudflared：{exc}") from exc
             self._reader_task = asyncio.create_task(self._read_output(self._process))
@@ -96,6 +100,9 @@ class CloudflareQuickTunnel:
                 self.error = "等待 Cloudflare 分配公网地址超时"
                 await self._stop_locked()
                 raise RuntimeError(self.error) from exc
+            except BaseException:
+                await asyncio.shield(self._stop_locked())
+                raise
             if not self.url:
                 message = self.error or "cloudflared 未返回临时公网地址"
                 await self._stop_locked()
@@ -110,23 +117,24 @@ class CloudflareQuickTunnel:
             await self._stop_locked()
 
     async def _stop_locked(self) -> None:
+        managed = self._managed
         process = self._process
         task = self._reader_task
         probe_task = self._probe_task
+        self._managed = None
         self._process = None
         self._reader_task = None
         self._probe_task = None
         self.url = ""
         self.started_at = 0.0
         self._reachable = False
-        if process is not None and process.returncode is None:
-            try:
-                process.terminate()
-                await asyncio.wait_for(process.wait(), timeout=5.0)
-            except (ProcessLookupError, asyncio.TimeoutError):
-                if process.returncode is None:
-                    process.kill()
-                    await process.wait()
+        job = managed.job if managed is not None else None
+        if process is not None:
+            await terminate_process_tree_async(
+                process, job=job, grace_seconds=0.5, wait_timeout=4.0
+            )
+        elif job is not None:
+            job.close()
         if isinstance(task, asyncio.Task) and task is not asyncio.current_task() and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -157,7 +165,7 @@ class CloudflareQuickTunnel:
             ):
                 try:
                     client_timeout = aiohttp.ClientTimeout(total=4.0)
-                    async with aiohttp.ClientSession(timeout=client_timeout) as session:
+                    async with aiohttp.ClientSession(timeout=client_timeout, trust_env=True) as session:
                         async with session.get(health_url, allow_redirects=False) as response:
                             if response.status == 200:
                                 self._reachable = True

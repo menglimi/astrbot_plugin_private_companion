@@ -133,8 +133,12 @@ def install_core_reply_turn(event, run_context):
                 raise
             except BaseException:
                 # A provider that raises ends the turn here.  The draft is the
-                # only thing the turn said, so it goes out before the error.
-                await _send_draft(gate, "provider_error")
+                # only thing the turn said, so it goes out before the error
+                # unless this turn was already discarded (soft barge-in/recall).
+                if _is_turn_discarded(event):
+                    gate["draft"] = None
+                else:
+                    await _send_draft(gate, "provider_error")
                 _finish_gate(gate)
                 raise
             finally:
@@ -148,7 +152,7 @@ def install_core_reply_turn(event, run_context):
                     if observed_protocol is None:
                         observed_protocol = _step_item_protocol(item)
                     if _is_cancelled_step_item(item, runner):
-                        if _is_recall_aborted(event):
+                        if _is_turn_discarded(event):
                             gate["draft"] = None
                         else:
                             # The abort/cancel response is not delivered as text; release the
@@ -163,13 +167,16 @@ def install_core_reply_turn(event, run_context):
             except (GeneratorExit, asyncio.CancelledError):
                 raise
             except BaseException:
-                await _send_draft(gate, "step_error")
+                if _is_turn_discarded(event):
+                    gate["draft"] = None
+                else:
+                    await _send_draft(gate, "step_error")
                 _finish_gate(gate)
                 raise
             if _turn_over(gate):
                 # The step budget ran out (or the runner finished) with no round
                 # left to carry the draft: say it now, once.
-                if _is_recall_aborted(event):
+                if _is_turn_discarded(event):
                     gate["draft"] = None
                 else:
                     reason = "aborted" if _aborted(runner) else "turn_end"
@@ -236,11 +243,9 @@ def _is_skipped(event):
     return isinstance(core, dict) and core.get("group_participation", {}).get("mode") == "skip"
 
 
-def _is_recall_aborted(event):
-    from .core_reply import CORE_REPLY_CONTEXT_EXTRA
-    getter = getattr(event, "get_extra", None)
-    core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
-    return isinstance(core, dict) and bool(core.get("recall_aborted") or core.get("silent_suppressed"))
+def _is_turn_discarded(event):
+    from .core_reply import is_core_reply_turn_discarded
+    return is_core_reply_turn_discarded(event)
 
 
 def _clear_response_text(response):
@@ -328,7 +333,7 @@ async def close_core_reply_turn(event, response=None, *, release=False):
     if not isinstance(gate, dict) or gate.get("closed"):
         return
     if release:
-        if _is_recall_aborted(event):
+        if _is_turn_discarded(event):
             gate["draft"] = None
         elif _should_release_on_close(gate, response):
             await _send_draft(gate, "turn_end")
@@ -462,9 +467,15 @@ async def _turn_round(gate, source):
             final = response
         if final is None:
             # The stream ended without a final response (stop requested, provider
-            # gone).  Show what that round already produced, as it does today.
+            # gone).  Show what that round already produced unless discarded.
+            if _is_turn_discarded(gate.get("event")):
+                gate["draft"] = None
+                return
             for response in (() if discard_skipped_core_reply(gate.get("event")) else fragments):
                 yield response
+            return
+        if _is_turn_discarded(gate.get("event")):
+            gate["draft"] = None
             return
         try:
             pending = (_round_plan(gate, fragments, final, hold_fragments=hold_round)
@@ -671,7 +682,8 @@ def _is_cancelled_step_item(item, runner=None):
 
 def _draft_agent_responses(gate, reason, *, use_runner_events=None):
     """Turn-end release: the draft as agent responses or 4.30 runner events."""
-    if discard_skipped_core_reply(gate.get("event")):
+    if _is_turn_discarded(gate.get("event")) or discard_skipped_core_reply(gate.get("event")):
+        gate["draft"] = None
         return []
     draft = gate.get("draft")
     if not draft:
@@ -780,7 +792,8 @@ def _fragment_chains(fragments):
 
 async def _send_draft(gate, reason):
     """Release the draft through the event when no round is left to carry it."""
-    if discard_skipped_core_reply(gate.get("event")):
+    if _is_turn_discarded(gate.get("event")) or discard_skipped_core_reply(gate.get("event")):
+        gate["draft"] = None
         return False
     draft = gate.get("draft")
     if not draft:

@@ -229,6 +229,7 @@ class TogetherRoomsMethods:
             if isinstance(close_task, asyncio.Task) and (not close_task.done()):
                 close_task.cancel()
             return room
+        self._enforce_room_quota(ticket.user_id)
         room = RoomSession(room_id=uuid.uuid4().hex, ticket_token=ticket.token, mode=room_mode, user_id=ticket.user_id, websocket=websocket, native_v2=ticket.native_v2)
         room.call_tts_language = self._normalize_call_tts_language(getattr(self, 'call_tts_language', CALL_TTS_LANGUAGE_FOLLOW))
         room.resume_token = uuid.uuid4().hex
@@ -238,6 +239,26 @@ class TogetherRoomsMethods:
         await self._prime_astrbot_room_history(room)
         await self._notify_shared_activity_started(room)
         return room
+
+    DEFAULT_MAX_ROOMS_PER_USER = 2
+    DEFAULT_MAX_TOTAL_ROOMS = 16
+
+    def _active_unique_rooms(self) -> list[RoomSession]:
+        seen: dict[str, RoomSession] = {}
+        for mapping in (getattr(self, 'rooms', None) or {}, getattr(self, 'detached_rooms', None) or {}):
+            for room in mapping.values():
+                if not getattr(room, 'integration_closed', False):
+                    seen[room.room_id] = room
+        return list(seen.values())
+
+    def _enforce_room_quota(self, user_id: str) -> None:
+        max_total = int(getattr(self, 'max_total_rooms', self.DEFAULT_MAX_TOTAL_ROOMS))
+        max_per_user = int(getattr(self, 'max_rooms_per_user', self.DEFAULT_MAX_ROOMS_PER_USER))
+        active = self._active_unique_rooms()
+        if max_total > 0 and len(active) >= max_total:
+            raise RoomIdentityError('together_room_quota_exceeded')
+        if max_per_user > 0 and sum(1 for item in active if item.user_id == user_id) >= max_per_user:
+            raise RoomIdentityError('together_user_room_quota_exceeded')
 
     def _ensure_room_members(self, room: RoomSession) -> dict[str, RoomMember]:
         members = getattr(room, 'members', None)
@@ -347,6 +368,9 @@ class TogetherRoomsMethods:
                 return
             if self.detached_rooms.get(room.resume_token) is room and (not any((item.websocket is not None and (not bool(getattr(item.websocket, 'closed', False))) for item in self._ensure_room_members(room).values()))):
                 await self.close_room(room)
+        previous_task = getattr(room, 'detach_close_task', None)
+        if isinstance(previous_task, asyncio.Task) and not previous_task.done():
+            previous_task.cancel()
         room.detach_close_task = asyncio.create_task(close_after_grace())
 
     async def resume_room(self, token: str, websocket: Any) -> RoomSession | None:

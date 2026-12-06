@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskContext, TaskError, encode, require, stamp
 from companion_v2.execution.service import outcome
+from companion_v2.foundation.worker_reaping import reap_done_workers
 
 from .models import owner_key, text, timestamp
 from .configuration import validate_schedule
@@ -222,12 +223,15 @@ class MemorySchedule:
         if self.recovery.state == "running":
             return
         self._schedule_configuration_refresh()
-        for key, worker in tuple(self.workers.items()):
-            if worker.done():
-                del self.workers[key]
-                if not worker.cancelled():
-                    error = worker.exception()
-                    self.results[key] = {"state": "failed", "code": "memory_schedule_failed"} if error else worker.result()
+        reap_done_workers(
+            self.workers,
+            on_result=lambda key, _worker, result: self.results.__setitem__(key, result),
+            on_error=lambda key, _worker, _exc: self.results.__setitem__(
+                key, {"state": "failed", "code": "memory_schedule_failed"}
+            ),
+            log=logger,
+            label="memory_schedule",
+        )
         capacity = self.reflection.tasks.limits.background_slots - len(self.workers)
         self.continuations.advance(capacity)
         capacity -= len(self.continuations.workers)

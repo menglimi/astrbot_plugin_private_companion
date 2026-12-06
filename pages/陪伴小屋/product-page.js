@@ -330,17 +330,43 @@ window.CompanionProduct = (() => {
   const workspaceBundleLoads = new Map();
   let growthPage = null, growthCursor = null, growthBusy = false;
   const pendingGrowth = new Map();
+  function readWebStorage(kind, key) {
+    try {
+      const store = kind === "session"
+        ? (typeof sessionStorage !== "undefined" ? sessionStorage : window.sessionStorage)
+        : (typeof localStorage !== "undefined" ? localStorage : window.localStorage);
+      return store && typeof store.getItem === "function" ? store.getItem(key) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function writeWebStorage(kind, key, value) {
+    try {
+      const store = kind === "session"
+        ? (typeof sessionStorage !== "undefined" ? sessionStorage : window.sessionStorage)
+        : (typeof localStorage !== "undefined" ? localStorage : window.localStorage);
+      if (!store) return false;
+      if (value === null || value === undefined) {
+        if (typeof store.removeItem === "function") store.removeItem(key);
+      } else if (typeof store.setItem === "function") {
+        store.setItem(key, String(value));
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
   const appearance = {};
   for (const [name, spec] of Object.entries(dimensions)) {
     let value = spec.fallback;
-    try { const saved = localStorage.getItem(spec.key); if (spec.values.includes(saved)) value = saved; } catch (_) {}
+    const saved = readWebStorage("local", spec.key);
+    if (spec.values.includes(saved)) value = saved;
     appearance[name] = value;
   }
   const currentTheme = () => appearance.theme;
   /* 「跟随时段」默认关。开了之后界面主题跟着小屋当前光照走，
      但只在时段真的变了才切——每次渲染都切会把用户手选的主题冲掉。 */
-  let followLight = false;
-  try { followLight = localStorage.getItem(themeLightKey) === "on"; } catch (_) {}
+  let followLight = readWebStorage("local", themeLightKey) === "on";
   let lastSceneLight = "";
   /* AstrBot 把插件页放在 sandbox="allow-scripts" 的 iframe 里，没有
      allow-same-origin。这个 iframe 是 opaque origin，localStorage 会直接抛
@@ -404,10 +430,40 @@ window.CompanionProduct = (() => {
     preferencesTouched += 1;
     scheduleDisplayPreferencesSave();
   }
+  const THEME_CANVAS_COLORS = {
+    dawn: "#f4f1ea",
+    light: "#f4f1ea",
+    courtyard: "#eef3ec",
+    dusk: "#faf1e8",
+    night: "#15171f",
+    dark: "#15171f",
+    walnut: "#1d1a16",
+    contrast: "#ffffff",
+  };
+  const DARK_THEME_IDS = new Set(["night", "dark", "walnut"]);
+  function syncThemeColorMeta(themeId = appearance.theme) {
+    const root = document.documentElement;
+    const isDark = DARK_THEME_IDS.has(themeId);
+    let color = THEME_CANVAS_COLORS[themeId] || THEME_CANVAS_COLORS.courtyard;
+    try {
+      if (typeof getComputedStyle === "function" && root) {
+        const computed = getComputedStyle(root).getPropertyValue("--t-canvas").trim();
+        if (computed) color = computed;
+      }
+    } catch (_) {}
+    const updateMeta = (name, value) => {
+      const meta = document.querySelector?.(`meta[name="${name}"]`);
+      meta?.setAttribute?.("content", value);
+    };
+    updateMeta("theme-color", color);
+    updateMeta("color-scheme", isDark ? "dark" : "light");
+    if (root?.style) root.style.colorScheme = isDark ? "dark" : "light";
+  }
   function applyAppearance() {
     const root = document.documentElement;
     for (const [name, spec] of Object.entries(dimensions)) root.dataset[spec.dataset] = appearance[name];
     root.dataset.themeReady = "";
+    syncThemeColorMeta(appearance.theme);
   }
   /* 主题叠化：自定义属性不能插值，所以不逐属性过渡，
      而是盖一层用旧主题渲染的覆层再淡出——视觉上是两个主题叠化。
@@ -426,6 +482,7 @@ window.CompanionProduct = (() => {
     const entering = document.body.classList.contains("is-entrance");
     if (reduced || entering || !previous || previous === next) {
       root.dataset.theme = next;
+      syncThemeColorMeta(next);
       return;
     }
     const veil = document.createElement("div");
@@ -436,6 +493,7 @@ window.CompanionProduct = (() => {
     // 强制一次布局，让覆层带着旧主题的底色完成首次绘制，否则首帧就是透明的。
     void veil.offsetHeight;
     root.dataset.theme = next;
+    syncThemeColorMeta(next);
     veil.classList.add("is-fading");
     veil.addEventListener("transitionend", () => veil.remove(), {once:true});
     // 兜底：动效维度可能在过渡途中被改掉，transitionend 就不再触发。
@@ -447,7 +505,7 @@ window.CompanionProduct = (() => {
     if (name === "theme") crossfadeTheme(value);
     appearance[name] = value;
     if (name !== "theme") applyAppearance();
-    try { localStorage.setItem(spec.key, value); } catch (_) {}
+    writeWebStorage("local", spec.key, value);
     displayPreferencesChanged();
     if (name === "theme") sendWorkspace({kind:"theme",theme:value});
     else sendWorkspace({kind:"appearance",name,value});
@@ -456,7 +514,7 @@ window.CompanionProduct = (() => {
   function setFollowLight(on) {
     const next = !!on, changed = followLight !== next;
     followLight = next;
-    try { localStorage.setItem(themeLightKey, followLight ? "on" : "off"); } catch (_) {}
+    writeWebStorage("local", themeLightKey, followLight ? "on" : "off");
     if (changed) displayPreferencesChanged();
     return followLight;
   }
@@ -674,9 +732,17 @@ window.CompanionProduct = (() => {
     try { return await Promise.race([promise, new Promise((_,reject) => {timer = setTimeout(() => reject(fail("bridge_timeout")),timeoutMs);})]); }
     finally { clearTimeout(timer); }
   }
+  async function validateBridgeIdentity(activeBridge) {
+    const context = await bounded(activeBridge.ready());
+    if (context?.pluginName !== HOST) throw fail("dashboard_identity_required");
+  }
   async function api(method, path, body, options) {
     const timeoutMs = requestTimeout(options), startedAt = Date.now();
-    try { return unwrap(await bounded(method === "GET" ? bridge.apiGet(path,body) : bridge.apiPost(path,body), timeoutMs)); }
+    try {
+      const activeBridge = bridge || await bridgeFor();
+      if (!bridgeReady) await validateBridgeIdentity(activeBridge);
+      return unwrap(await bounded(method === "GET" ? activeBridge.apiGet(path,body) : activeBridge.apiPost(path,body), timeoutMs));
+    }
     catch(error) {
       if (error?.code === "bridge_timeout") {
         console.warn("[CompanionV2] Dashboard request timed out", {
@@ -811,7 +877,7 @@ window.CompanionProduct = (() => {
     const memory = summaryCache.get(key);
     if (memory && Date.now() - memory.at <= SUMMARY_CACHE_MS) return memory;
     try {
-      const all = JSON.parse(window.sessionStorage?.getItem(SUMMARY_CACHE_KEY) || "{}");
+      const all = JSON.parse(readWebStorage("session", SUMMARY_CACHE_KEY) || "{}");
       const value = all?.[key];
       if (value && Date.now() - Number(value.at || 0) <= SUMMARY_CACHE_MS) {
         summaryCache.set(key, value);
@@ -823,10 +889,10 @@ window.CompanionProduct = (() => {
   function writeSummaryCache(key, value) {
     summaryCache.set(key, value);
     try {
-      const all = JSON.parse(window.sessionStorage?.getItem(SUMMARY_CACHE_KEY) || "{}");
+      const all = JSON.parse(readWebStorage("session", SUMMARY_CACHE_KEY) || "{}");
       all[key] = value;
       const entries = Object.entries(all).filter(([, item]) => item && Date.now() - Number(item.at || 0) <= SUMMARY_CACHE_MS).slice(-8);
-      window.sessionStorage?.setItem(SUMMARY_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+      writeWebStorage("session", SUMMARY_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
     } catch {}
   }
   function paintCachedSummary(cached) {
@@ -888,9 +954,8 @@ window.CompanionProduct = (() => {
          宿主注入桥晚于脚本执行是正常时序，旧写法会因此判成「未连接」。 */
       bridge = await whenBridgeReady();
       if (ticket !== generation) return;
-      const context = await bounded(bridge.ready());
+      await validateBridgeIdentity(bridge);
       if (ticket !== generation) return;
-      if (context?.pluginName !== HOST) throw fail("dashboard_identity_required");
       bridgeReady = true;
       // The SDK writes its light/dark alias on every context update. Restore the
       // cottage's browser preference after that write, including future updates.
@@ -1619,7 +1684,7 @@ window.CompanionProduct = (() => {
         host:{tab:"host"},
         setup:{tab:"setup"},
         models:{tab:"models"},
-        perception:{tab:"perception",subtab:"config-screen"},
+        perception:{tab:"perception",subtab:"screen",perceptionTab:"config-screen"},
         selfProfile:{tab:"governance",subtab:"profile"},
       };
       const route=routes[target?.tab];
@@ -1627,7 +1692,22 @@ window.CompanionProduct = (() => {
       // Workspace actions are constrained to known cottage destinations. This
       // keeps an embedded member page from turning a display hint into an
       // arbitrary top-level navigation.
-      if(typeof window.navigate==="function") window.navigate("manage", route.tab, route.subtab || "");
+      if(typeof window.navigate==="function"){
+        const nav=window.navigate("manage", route.tab, route.subtab || "");
+        if(route.perceptionTab){
+          Promise.resolve(nav).then(allowed=>{
+            if(allowed!==false)requestAnimationFrame(()=>window.CompanionActivatePerceptionTab?.(route.perceptionTab,{focus:true,scroll:true}));
+          });
+        }
+      }
+      return;
+    }
+    if(message.kind==="open-search"){
+      if(typeof window.CompanionOpenSearch==="function"){
+        window.CompanionOpenSearch({toggle:Boolean(message.toggle),query:typeof message.query==="string"?message.query:""});
+      }else{
+        document.dispatchEvent(new CustomEvent("companion:open-search",{detail:{toggle:Boolean(message.toggle)}}));
+      }
       return;
     }
     if(message.kind==="open-settings"){

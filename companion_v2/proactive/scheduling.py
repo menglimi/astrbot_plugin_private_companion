@@ -15,6 +15,7 @@ from companion_v2.conversation.messages import event_from_document
 from companion_v2.execution.models import QUEUED, TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.foundation.outcome import Outcome
+from companion_v2.foundation.worker_reaping import reap_done_workers
 from companion_v2.delivery.history import VERSION as HISTORY_VERSION
 from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.life import rest_gate
@@ -2012,16 +2013,8 @@ class ContactSchedule:
         return page
 
     def _reap_completed_workers(self):
-        for key, worker in tuple(self._workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.result()
-                del self._workers[key]
-        for key, worker in tuple(self._judges.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.result()
-                del self._judges[key]
+        reap_done_workers(self._workers, label="proactive_contact_worker")
+        reap_done_workers(self._judges, label="proactive_contact_judge")
 
     def _read_maintenance_preferences(self, contexts, at):
         ready = []

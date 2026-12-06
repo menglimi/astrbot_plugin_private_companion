@@ -22,13 +22,15 @@ class PrivateDebounceConfigurationTests(unittest.TestCase):
         default = private_debounce_settings({})
         self.assertTrue(default.enabled)
         self.assertFalse(default.semantic_enabled)
+        self.assertEqual(default.preset, "balanced")
         self.assertEqual((default.min_seconds, default.max_seconds, default.total_seconds),
-                         (1.5, 4.0, 8.0))
+                         (1.2, 3.0, 10.0))
         custom = private_debounce_settings({
             "private_debounce_min_ms": 2000, "private_debounce_max_ms": 3500,
             "private_debounce_total_ms": 7000})
         self.assertEqual((custom.min_seconds, custom.max_seconds, custom.total_seconds),
                          (2.0, 3.5, 7.0))
+        self.assertEqual(custom.preset, "custom")
         self.assertFalse(private_debounce_settings({"private_debounce_enabled": False}).enabled)
 
     def test_out_of_range_or_inverted_values_are_rejected(self):
@@ -305,7 +307,12 @@ class PrivateDebounceStateTests(unittest.IsolatedAsyncioTestCase):
         later_text_event = object()
         image = SimpleNamespace(type="Image")
 
-        self.assertIsNone(manager.reserve("target", image_event, "", attachments=(image,)))
+        # Standalone image can now start a short debounce window so follow-up captions merge.
+        img_start = manager.reserve("img-only", object(), "", attachments=(image,))
+        self.assertIsNotNone(img_start)
+        self.assertEqual(img_start.pending.attachments, [image])
+        await manager.abort(img_start, event=img_start.pending.owner)
+
         first = manager.reserve("target", text_event, "看这个表情")
         waiter = asyncio.create_task(manager.wait_for_quiet(first, text_event))
         await asyncio.sleep(0)

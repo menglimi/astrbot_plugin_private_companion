@@ -482,6 +482,9 @@ class CoreReplyPlan:
     debounce: PrivateDebouncePolicy | None = None
     connection_lease: object = None
     private_reply_decision: PrivateReplyDecisionSettings | None = None
+    reply_settings_snapshot: object = None
+    recent_dialogue: tuple[dict[str, str], ...] = ()
+    prewarm: object = None
 
 
 class PrivateDialogueDenied(TaskError):
@@ -1015,32 +1018,84 @@ class MultiHostSession:
                 raise
 
     async def _private_group_context(self, context, captured):
-        """Bounded private-dialogue material for the current group speaker only.
+        """Bounded, redacted private-dialogue awareness for the current group speaker only.
 
-        The setting is per relationship and the private conversation is looked up
-        from AstrBot's own conversation manager by the speaker's native account.
-        Other group members and other private contacts are never queried.
+        Strictly verifies ``(platform, account_id, bot_id, role_id)`` alignment before
+        reading AstrBot's private conversation history so multi-bot / multi-persona
+        deployments can never cross-read another role's private chat. All text passes
+        through ``redact_public_text``. Summary mode records whether the two
+        sides interacted recently.
         """
         from companion_v2.foundation.refs import ScopeKind
+        from companion_v2.sources.privacy import redact_public_text
         if context.scope.kind is not ScopeKind.GROUP:
             return ""
-        settings = getattr(getattr(self.application, "messages", None), "acquaintance", None)
-        settings = getattr(settings, "settings", None)
-        if settings is None:
+        settings_owner = getattr(getattr(self.application, "messages", None), "acquaintance", None)
+        settings_owner = getattr(settings_owner, "settings", None)
+        if settings_owner is None:
             return ""
         try:
-            values = settings.read(context)
+            values = settings_owner.read(context)
         except Exception:
             return ""
         mode = str(values.get("person.private_group_context_mode") or "base").strip().lower()
         if mode not in ("summary", "transparent"):
             return ""
         native = str(getattr(context.actor.principal, "native_account_id", "") or "").strip()
-        platform = str(context.scope.platform or "default")
+        platform = str(getattr(context.scope, "platform", "") or "default").strip()
+        account_id = str(getattr(context.scope, "account_id", "") or "").strip()
+        bot_id = str(getattr(context.scope, "bot_id", "") or "").strip()
+        role_id = str(getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or "").strip()
         if not native:
             return ""
-        manager = getattr(getattr(self, "bridge", None), "context", None)
-        manager = getattr(manager, "conversation_manager", None)
+        # Enforce strict (platform, account_id, bot_id, role_id) boundary when host
+        # routing metadata is present, preventing cross-bot / cross-persona reads.
+        host_settings = getattr(self, "settings", None)
+        bridge = getattr(self, "bridge", None)
+        confirmed_scope = None
+        if host_settings is not None:
+            if not platform or not account_id or not bot_id:
+                return ""
+            private_lookup = getattr(host_settings, "private_target", None)
+            if callable(private_lookup):
+                private_target = private_lookup(platform, account_id, native)
+                if private_target is None:
+                    return ""
+                if (str(getattr(private_target, "platform_id", "") or "") != platform
+                        or str(getattr(private_target, "account_id", "") or "") != account_id
+                        or str(getattr(private_target, "bot_id", "") or "") != bot_id):
+                    return ""
+                authority = getattr(self, "authority", None)
+                if authority is not None and role_id:
+                    try:
+                        stored = authority.read("host.multi.active:" + private_target.target_id)
+                        if stored:
+                            doc = json.loads(stored) if isinstance(stored, str) else stored
+                            private_scope = ScopeRef.restore(doc)
+                            if (private_scope.kind is not ScopeKind.PRIVATE
+                                    or private_scope.native_scope_id != native
+                                    or private_scope.platform != platform
+                                    or private_scope.account_id != account_id
+                                    or private_scope.bot_id != bot_id):
+                                return ""
+                            res = authority.personas.resolve(private_scope, observed_at=self.now())
+                            if res.failure is not None:
+                                return ""
+                            active_role = res.unwrap().binding.role.subject_id
+                            canonical = getattr(host_settings, "canonical_role_id", None)
+                            active_norm = canonical(active_role) if callable(canonical) else active_role
+                            current_norm = canonical(role_id) if callable(canonical) else role_id
+                            if not active_norm or active_norm != current_norm:
+                                return ""
+                            confirmed_scope = private_scope
+                    except Exception:
+                        return ""
+        accounts = getattr(bridge, "accounts", None)
+        if isinstance(accounts, Mapping) and account_id and bot_id:
+            account = accounts.get((platform, account_id))
+            if account is not None and str(getattr(account, "bot_id", "") or "") != bot_id:
+                return ""
+        manager = getattr(getattr(bridge, "context", None), "conversation_manager", None)
         if manager is None:
             return ""
         umo = f"{platform}:FriendMessage:{native}"
@@ -1049,9 +1104,57 @@ class MultiHostSession:
                                               operation="private_group_context_conversation")
             if not cid:
                 return ""
+            if mode == "transparent" and (
+                confirmed_scope is None or confirmed_scope.conversation_id != f"astrbot-conversation:{cid}"
+            ):
+                return ""
             conversation = await bounded_native_lookup(manager.get_conversation(umo, cid),
                                                       operation="private_group_context_history")
-            raw = conversation.history if conversation is not None else []
+            if conversation is None:
+                return ""
+            native_user = getattr(conversation, "user_id", None)
+            if (native_user or mode == "transparent") and native_user != umo:
+                return ""
+            # Verify conversation-level persona/bot/account binding when exposed by host.
+            conv_bot = str(getattr(conversation, "bot_id", "") or "").strip()
+            conv_account = str(getattr(conversation, "account_id", "") or "").strip()
+            conv_role = str(getattr(conversation, "role_id", "") or "").strip()
+            if conv_bot and bot_id and conv_bot != bot_id:
+                return ""
+            if conv_account and account_id and conv_account != account_id:
+                return ""
+            if conv_role and role_id and conv_role != role_id:
+                return ""
+            conv_persona = str(getattr(conversation, "persona_id", "") or "").strip()
+            if conv_persona and role_id:
+                if host_settings is not None:
+                    personas = getattr(host_settings, "personas", ()) or ()
+                    bot_mappings = [
+                        item for item in personas
+                        if getattr(item, "bot_id", None) == bot_id
+                    ]
+                    if bot_mappings:
+                        canonical = getattr(host_settings, "canonical_role_id", None)
+                        matched = next(
+                            (item for item in bot_mappings if getattr(item, "persona_id", None) == conv_persona),
+                            None,
+                        )
+                        if matched is None:
+                            return ""
+                        mapped_role = str(getattr(matched, "role_id", "") or "")
+                        mapped_norm = canonical(mapped_role) if callable(canonical) else mapped_role
+                        current_norm = canonical(role_id) if callable(canonical) else role_id
+                        if mapped_norm and current_norm and mapped_norm != current_norm:
+                            return ""
+                else:
+                    bridge_personas = getattr(bridge, "personas", None)
+                    if isinstance(bridge_personas, Mapping) and bot_id:
+                        projection = bridge_personas.get((bot_id, conv_persona))
+                        if projection is not None:
+                            proj_role = str(getattr(getattr(projection, "role", None), "subject_id", "") or "")
+                            if proj_role and proj_role != role_id:
+                                return ""
+            raw = conversation.history
             history = raw if isinstance(raw, list) else json.loads(raw or "[]")
         except Exception:
             return ""
@@ -1087,10 +1190,16 @@ class MultiHostSession:
             text = " ".join(str(content or "").split())
             if not text:
                 continue
-            rows.append(("用户" if role == "user" else "角色", text[:300]))
+            if mode == "summary":
+                return "角色与当前发言者近期有私聊互动。"
+            sanitized = redact_public_text(text)
+            rows.append((role, sanitized[:300]))
+        if not rows:
+            return ""
         lines = []
         used = 0
-        for label, text in reversed(rows):
+        for role, text in reversed(rows):
+            label = "用户" if role == "user" else "角色"
             line = f"{label}：{text}"
             if used + len(line) > limit:
                 break
@@ -1128,6 +1237,24 @@ class MultiHostSession:
                 or self.bridge.target_for_scope(current.route.scope) != target):
             raise TaskError("core_reply_context_changed", "identity or character changed while creating the native conversation")
         return current
+
+    def _observe_group_joke_boundary(self, context, speaker_id: str, text: str, observed_at):
+        """Record per-member group teasing sensitivity under each speaker's own identity."""
+        try:
+            from companion_v2.conversation.group_joke_boundary import (
+                GroupJokeBoundaryStore,
+                joke_boundary_owner_key,
+            )
+
+            group_owner = joke_boundary_owner_key(context)
+            if not group_owner:
+                return
+            if speaker_id and isinstance(text, str) and text.strip():
+                GroupJokeBoundaryStore(self.runtime).observe_message(group_owner, speaker_id, text, at=observed_at)
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception as error:
+            logger.warning("[CompanionV2] 群玩笑边界记录暂不可用 error_type=%s", type(error).__name__)
 
     async def prepare_group(self, event, target, *, reply_candidate=False, merged_event_ids=(),
                             latest_native_text=None):
@@ -1205,9 +1332,16 @@ class MultiHostSession:
                                                 else captured.text),
                                   speaker_id=captured.principal.native_account_id,
                                   received_at=captured.at, event_id=captured.event_id)
+                speaker_text = latest_native_text if isinstance(latest_native_text, str) else captured.text
                 def record_group_observation():
                     self._record_platform_names(event, context)
                     self._record_group_standing(event, context)
+                    self._observe_group_joke_boundary(
+                        context,
+                        captured.principal.native_account_id,
+                        speaker_text,
+                        captured.at,
+                    )
 
                 await asyncio.to_thread(record_group_observation)
                 if reply_candidate:
@@ -1390,21 +1524,36 @@ class MultiHostSession:
             self._validate_core_group_admission(group_admission, context, captured)
             debounce = None
             private_reply_decision = None
+            reply_snapshot = None
+            recent_dialogue: tuple[dict[str, str], ...] = ()
             try:
-                snapshot = self.application.reply_settings.snapshot(
+                reply_snapshot = self.application.reply_settings.snapshot(
                     context.actor, context, self.now())
-                values = {name: snapshot.values[GROUP + "." + name]
-                          for name in PRIVATE_DEBOUNCE_DEFAULTS}
+                values = {name: reply_snapshot.values[GROUP + "." + name]
+                          for name in PRIVATE_DEBOUNCE_DEFAULTS
+                          if (GROUP + "." + name) in reply_snapshot.values}
                 debounce = private_debounce_settings(values)
                 if context.scope.kind is ScopeKind.PRIVATE:
-                    decision_values = {name: snapshot.values.get(GROUP + "." + name, default)
+                    decision_values = {name: reply_snapshot.values.get(GROUP + "." + name, default)
                                        for name, default in PRIVATE_REPLY_DECISION_DEFAULTS.items()}
                     private_reply_decision = PrivateReplyDecisionSettings.from_values(decision_values)
             except Exception as error:
                 logger.warning("[CompanionV2] 私聊防抖设置暂不可读，保留普通回复 error_type=%s",
                                type(error).__name__)
+            if context.scope.kind is ScopeKind.PRIVATE and debounce is not None and debounce.semantic_mode == "laya":
+                try:
+                    from .private_debounce_prewarm import read_recent_private_dialogue
+                    recent_dialogue = await asyncio.to_thread(
+                        read_recent_private_dialogue, self.application, context, at=self.now(), limit=2,
+                    )
+                except Exception:
+                    recent_dialogue = ()
             return CoreReplyOutcome.success(CoreReplyPlan(
-                captured, context, debounce, connection_lease, private_reply_decision))
+                captured, context, debounce, connection_lease,
+                private_reply_decision=private_reply_decision,
+                reply_settings_snapshot=reply_snapshot,
+                recent_dialogue=recent_dialogue,
+            ))
         except TaskError as error:
             return CoreReplyOutcome.from_failure(error)
         except Exception as error:
@@ -1466,6 +1615,21 @@ class MultiHostSession:
                 silence = True
         return bool(silence)
 
+    async def prewarm_core_reply_static(self, plan):
+        """Speculatively pre-warm read-only, user-text-independent state during debounce."""
+        if plan is None:
+            return None
+        context = getattr(plan, "context", None)
+        if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return None
+        from .private_debounce_prewarm import prewarm_private_turn_static
+        return await prewarm_private_turn_static(
+            self.application,
+            context,
+            at=self.now(),
+            reply_snapshot=getattr(plan, "reply_settings_snapshot", None),
+        )
+
     async def prepare_core_reply(self, event, target, *, group_admission=None, plan=None):
         """Prepare only V2 identity and prompt data for AstrBot's normal reply pipeline."""
         async with self._intake[target.target_id]:
@@ -1524,6 +1688,13 @@ class MultiHostSession:
                         and isinstance(getattr(part, "text", None), str))
                     captured = replace(captured, text=raw_text,
                         merged_event_ids=tuple((group_admission or {}).get("debounced_event_ids", ())))
+                prewarm = getattr(plan, "prewarm", None) if plan is not None else None
+                if not (
+                    prewarm is not None
+                    and callable(getattr(prewarm, "is_valid_for", None))
+                    and prewarm.is_valid_for(context.key)
+                ):
+                    prewarm = None
                 segmentation_settings, presentation_settings = None, None
                 group_tool_profile = "full"
                 private_tool_profile = "full"
@@ -1542,9 +1713,14 @@ class MultiHostSession:
                         )
                         from companion_v2.conversation.text_processing import OUTPUT_TEXT_FIELDS
                         from dataclasses import fields
-                        snapshot = self.application.reply_settings.snapshot(context.actor, context, self.now())
+                        snapshot = (
+                            prewarm.reply_settings_snapshot
+                            if prewarm is not None and prewarm.reply_settings_snapshot is not None
+                            else self.application.reply_settings.snapshot(context.actor, context, self.now())
+                        )
                         presentation_settings = {name: snapshot.values[GROUP + "." + name]
-                                                 for name in OUTPUT_TEXT_FIELDS}
+                                                 for name in OUTPUT_TEXT_FIELDS
+                                                 if GROUP + "." + name in snapshot.values}
                         profile = snapshot.values.get(GROUP + ".group_tool_profile", "full")
                         group_tool_profile = profile if profile in ("lean", "standard", "full") else "full"
                         raw_private_profile = snapshot.values.get(
@@ -1582,7 +1758,11 @@ class MultiHostSession:
                         if context.scope.kind is ScopeKind.PRIVATE:
                             try:
                                 from companion_v2.role_work.state import humanized
-                                simulation = self.application.role_state.read(context, at=self.now(), injection=True)
+                                simulation = (
+                                    prewarm.role_state_simulation
+                                    if prewarm is not None and isinstance(prewarm.role_state_simulation, dict)
+                                    else self.application.role_state.read(context, at=self.now(), injection=True)
+                                )
                                 values = simulation.get("values") if isinstance(simulation.get("values"), dict) else {}
                                 if isinstance(values.get("energy"), int):
                                     segmentation_settings.setdefault("role_energy", values["energy"])
@@ -1637,6 +1817,7 @@ class MultiHostSession:
                 laya_bundle_included_group = False
                 prompt_instruction, stable_prompt_instruction = "", ""
                 prompt_context_instruction, prompt_context_blocks = "", ()
+                context_section_snapshots = ()
                 context_sections, expression_signal_ids = (), ()
                 perception_options = None
                 perception_context, perception_instructions, perception_guidance = "", (), ""
@@ -1804,10 +1985,12 @@ class MultiHostSession:
                             group_trigger=group_trigger,
                             private_group_context=private_group_context,
                             official_knowledge_hits=official_knowledge_hits,
-                            laya_decision=presealed_laya_decision)
+                            laya_decision=presealed_laya_decision,
+                            prewarm=prewarm)
                         prompt_instruction = getattr(prompt, "context_instruction", prompt.instruction)
                         prompt_context_instruction = prompt_instruction
                         prompt_context_blocks = getattr(prompt, "context_blocks", ())
+                        context_section_snapshots = getattr(prompt, "section_snapshots", ())
                         stable_prompt_instruction = getattr(prompt, "stable_instruction", "")
                         context_sections = prompt.sections
                         expression_signal_ids = getattr(prompt, "expression_signal_ids", ())
@@ -1973,6 +2156,7 @@ class MultiHostSession:
                     "prompt_instruction": prompt_instruction,
                     "prompt_context_instruction": prompt_context_instruction,
                     "prompt_context_blocks": prompt_context_blocks,
+                    "context_section_snapshots": context_section_snapshots,
                     "native_contact_parts": native_contact_parts,
                     "stable_prompt_instruction": stable_prompt_instruction,
                     "target_id": target.target_id,
@@ -2023,6 +2207,18 @@ class MultiHostSession:
                     **({"_laya_bundle_outcome": laya_bundle_outcome} if laya_bundle_outcome else {}),
                     **({"_laya_bundle_reason": laya_bundle_reason} if laya_bundle_reason else {}),
                     **({"_laya_bundle_included_group_decision": True} if laya_bundle_included_group else {}),
+                    **({
+                        "_prewarm_relationship_profile": {
+                            "context_key": prewarm.context_key,
+                            "live": prewarm.relationship_profile_live,
+                            "fields": prewarm.relationship_profile_fields,
+                        },
+                        "_prewarm_image_access_warmed": prewarm.image_access_warmed,
+                        "debounce_prewarm": {
+                            "reused": True,
+                            "elapsed_ms": prewarm.elapsed_ms,
+                        },
+                    } if prewarm is not None else {}),
                 })
             except TaskError as error:
                 return CoreReplyOutcome.from_failure(error)

@@ -51,12 +51,21 @@ class PrivateClosingHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["channel"], "private")
         return row
 
-    def configure_reply_decision(self, context, *, enabled=True, closing_enabled=False):
+    def configure_reply_decision(self, context, *, enabled=True, closing_enabled=False,
+                                 debounce_enabled=False, debounce_ms=None):
         common = self.controller.settings.common
         fields = configuration_fields(common.segmentation, common.streaming, common.policy.part_gap_seconds)
         owner, target = ReplyConfigurationOwner(self.app.runtime), target_for(context)
-        settings = dict(private_debounce_enabled=False, private_reply_decision_enabled=enabled,
+        settings = dict(private_debounce_enabled=debounce_enabled, private_reply_decision_enabled=enabled,
                         private_reply_decision_wait_seconds=1, private_closing_guard_enabled=closing_enabled)
+        if debounce_ms is not None:
+            min_ms, max_ms, total_ms = debounce_ms
+            settings.update(
+                private_debounce_preset="custom",
+                private_debounce_min_ms=min_ms,
+                private_debounce_max_ms=max_ms,
+                private_debounce_total_ms=total_ms,
+            )
         owner.write(target, fields,
                     changes={"conversation.presentation." + name: value for name, value in settings.items()},
                     reset=(), expected_revision=owner.read(target, fields).revision,
@@ -148,6 +157,63 @@ class PrivateClosingHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         with patch.object(decision_module, "TIMEOUT_SECONDS", 0.25):
             await asyncio.wait_for(self.plugin.receive_companion_message(event), 2)
         self.assertTrue(event.is_at_or_wake_command)
+        classify.assert_awaited_once()
+
+    async def test_adaptive_debounce_hands_off_to_reply_decision_wait_without_barge_in(self):
+        from astrbot_host.private_turn_lifecycle import is_soft_barge_in_aborted
+
+        prior = await self.role_replies("今天的事情都安排好了。", user_text="今天辛苦啦")
+        self.configure_reply_decision(
+            prior["context"], enabled=True, debounce_enabled=True, debounce_ms=(20, 40, 500))
+        classify = self.laya_reply_decision("wait")
+        judging = asyncio.Event()
+
+        async def decide(*_args, **_kwargs):
+            judging.set()
+            return {"status": "ok", "answers": {HEAD: {"choice": "wait", "answer_confidence": 0.95}}}
+
+        classify.side_effect = decide
+        first = self.event(identifier="adaptive-wait-first", text="我刚想到一件事……")
+        second = self.event(identifier="adaptive-wait-second", text="明天一起看电影吧")
+        task = asyncio.create_task(self.plugin.receive_companion_message(first))
+        try:
+            await asyncio.wait_for(judging.wait(), 2)
+            # While private_reply_decision waits, soft barge-in and follow-up folding must stay inactive.
+            self.assertIsNone(self.plugin._private_turn_lifecycle().active_for(first))
+            self.assertIsNone(self.plugin._private_reply_followups().active_for_event(first))
+            await asyncio.wait_for(self.plugin.receive_companion_message(second), 2)
+            await asyncio.wait_for(task, 2)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertFalse(getattr(first, "is_at_or_wake_command", False))
+        self.assertFalse(is_soft_barge_in_aborted(first))
+        self.assertTrue(second.is_at_or_wake_command)
+        self.assertEqual(self.prepared(second)["text"], "我刚想到一件事……\n明天一起看电影吧")
+        classify.assert_awaited_once()
+
+    async def test_adaptive_debounce_with_silent_decision_leaves_no_dangling_lifecycle_or_fold(self):
+        from astrbot_host.private_turn_lifecycle import is_soft_barge_in_aborted
+
+        prior = await self.role_replies("今天的事情都安排好了。", user_text="今天辛苦啦")
+        self.configure_reply_decision(
+            prior["context"], enabled=True, debounce_enabled=True, debounce_ms=(20, 40, 500))
+        classify = self.laya_reply_decision("silent")
+        silenced = await self.intake("嗯", identifier="adaptive-silent-1")
+        self.assertTrue(silenced.call_llm)
+        self.assertFalse(getattr(silenced, "is_at_or_wake_command", False))
+        self.assert_ledger("private_reply_decision_silent")
+        target = self.controller.target_for_event(silenced)
+        target_key = getattr(target, "target_id", "")
+        self.assertIsNone(self.plugin._private_reply_followups().active_for(target_key))
+        self.assertIsNone(self.plugin._private_turn_lifecycle().active_for(silenced, target_key=target_key))
+
+        # A subsequent question must proceed independently without folding or rolling back the silent turn.
+        follow = await self.intake("明天几点出门？", identifier="adaptive-after-silent")
+        self.assertFalse(is_soft_barge_in_aborted(silenced))
+        self.assertTrue(follow.is_at_or_wake_command)
+        self.assertEqual(self.prepared(follow)["text"], "明天几点出门？")
         classify.assert_awaited_once()
 
     async def test_second_goodnight_is_suppressed_before_the_model(self):

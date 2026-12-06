@@ -7,6 +7,7 @@ window.CompanionHomeSidebar = (() => {
   const kinds = {sleep:"睡眠休息", reading:"阅读", diary:"整理日记", dream:"梦境"};
   let schedulePastExpanded = false;
   let scheduleListOpen = true;
+  let lastAutoFocusKey = null;
   const expandedDetailKeys = new Set();
   const DETAIL_CLAMP_CHARS = 44;
 
@@ -18,15 +19,53 @@ window.CompanionHomeSidebar = (() => {
       && (scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 2) ? "true" : "false";
   }
 
-  function syncScrollFade(root) {
+  function focusCurrentAgendaRow(root, {preserveUserScroll = false, force = false} = {}) {
+    const scope = root && typeof root.querySelectorAll === "function" ? root
+      : (typeof document !== "undefined" && typeof document.querySelectorAll === "function" ? document : null);
+    if (!scope) return false;
+    let moved = false;
+    for (const scroller of scope.querySelectorAll(".home-agenda-scroll")) {
+      if (!scroller || typeof scroller.querySelector !== "function") continue;
+      const focusKey = scroller.dataset?.agendaFocusKey ?? "";
+      const keyChanged = lastAutoFocusKey === null || focusKey !== lastAutoFocusKey;
+      if (!force && (preserveUserScroll || !keyChanged)) continue;
+      const target = scroller.querySelector('.home-agenda-row[data-current="true"]')
+        || scroller.querySelector('.home-agenda-row[data-tone="planned"]');
+      const clientHeight = Number(scroller.clientHeight) || 0;
+      const scrollHeight = Number(scroller.scrollHeight) || 0;
+      const maxScroll = Math.max(0, scrollHeight - clientHeight);
+      if (target && maxScroll > 0) {
+        let targetTop = typeof target.offsetTop === "number" ? target.offsetTop : 0;
+        if (typeof target.getBoundingClientRect === "function" && typeof scroller.getBoundingClientRect === "function") {
+          const sRect = scroller.getBoundingClientRect();
+          const tRect = target.getBoundingClientRect();
+          if (Number.isFinite(sRect?.top) && Number.isFinite(tRect?.top)) {
+            targetTop = tRect.top - sRect.top + (Number(scroller.scrollTop) || 0);
+          }
+        }
+        const targetHeight = Number(target.offsetHeight) || 56;
+        const desired = Math.max(0, Math.min(maxScroll, Math.round(targetTop - Math.max(0, (clientHeight - targetHeight) * 0.35))));
+        scroller.scrollTop = desired;
+        moved = true;
+      }
+      if (clientHeight > 0 || target) lastAutoFocusKey = focusKey;
+      updateScrollFade(scroller);
+    }
+    return moved;
+  }
+
+  function syncScrollFade(root, options = {}) {
     const scope = root && typeof root.querySelectorAll === "function" ? root
       : (typeof document !== "undefined" && typeof document.querySelectorAll === "function" ? document : null);
     if (!scope) return;
     const run = () => {
+      focusCurrentAgendaRow(scope, options);
       for (const scroller of scope.querySelectorAll(".home-agenda-scroll")) updateScrollFade(scroller);
     };
     run();
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => {
+      for (const scroller of scope.querySelectorAll(".home-agenda-scroll")) updateScrollFade(scroller);
+    });
   }
 
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
@@ -617,12 +656,13 @@ window.CompanionHomeSidebar = (() => {
         </div>
       </li>`;
     };
-    const sorted = [...items].sort((a, b) => (b.start ?? 0) - (a.start ?? 0)
-      || b.order - a.order || a.key.localeCompare(b.key));
+    const sorted = [...items].sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity)
+      || a.order - b.order || a.key.localeCompare(b.key));
+    const focusKey = currentItem?.key || nextItem?.key || "";
     const signature = `${status.tone}|${items.map(item=>`${item.key}:${item.tone}:${item.start ?? ""}`).join("|")}`;
     const list = items.length ? `<details class="home-agenda-list"${scheduleListOpen ? " open" : ""}>
       <summary class="home-agenda-list-head"><span>已结束 <b>${endedCount}</b> / 共 <b>${items.length}</b></span><span class="home-agenda-list-toggle"><span class="is-open">收起</span><span class="is-closed">展开</span></span></summary>
-      <div class="home-agenda-scroll" tabindex="0" aria-label="今日安排时间轴">
+      <div class="home-agenda-scroll" tabindex="0" aria-label="今日安排时间轴" data-agenda-focus-key="${e(focusKey)}">
         <ol class="home-agenda-rows" aria-label="今日安排">${sorted.map((item,index)=>scheduleRow(item,index)).join("")}</ol>
       </div>
     </details>` : "";
@@ -636,5 +676,5 @@ window.CompanionHomeSidebar = (() => {
       ${runtimeMissing ? `<button class="text-button home-side-action" data-go="manage" data-manage="host">前往账号与会话</button>` : ""}
       <p class="home-side-caption">${planningNote ? `${e(planningNote)} · ` : ""}时间按 ${e(zone)} 显示</p>`;
   }
-  return {renderState, renderSchedule, stateAge, vital, specialState, syncScrollFade};
+  return {renderState, renderSchedule, stateAge, vital, specialState, syncScrollFade, focusCurrentAgendaRow};
 })();

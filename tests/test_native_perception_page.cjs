@@ -246,3 +246,21 @@ test("the overview subscription publishes display fields without exposing config
   assert.doesNotMatch(JSON.stringify(snapshot), /latitude|longitude|113\.75|23\.04/);
   unsubscribe();
 });
+
+test("model budget fields render policy vs hard cap vs effective resolution and parent clamping", async () => {
+  const {requests, model, page} = harness();
+  const data = status();
+  Object.assign(data.model.settings, {
+    life_max_chars: 1200,
+    life_diary_max_chars: 4000,
+    private_reply_before_turns: 24,
+    growth_context_limit: 99,
+    open_items_context_limit: 0,
+  });
+  requests[0].resolve({status:"ok", data});
+  await flush();
+  assert.match(model.innerHTML, /你的设置 <b>99<\/b> 条[\s\S]*安全上限 <b>8<\/b> 条[\s\S]*实际生效 <b>8<\/b> 条[\s\S]*超出安全上限，已收敛/);
+  assert.match(model.innerHTML, /你的设置 <b>4000<\/b> 字[\s\S]*安全上限 <b>12000<\/b> 字[\s\S]*实际生效 <b>1200<\/b> 字[\s\S]*受生活总字符预算约束/);
+  assert.match(model.innerHTML, /你的设置 <b>0<\/b> 条[\s\S]*0 = 省略/);
+  page.unmount();
+});

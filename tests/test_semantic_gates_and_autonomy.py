@@ -15,7 +15,6 @@ from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_cadence import prepare_core_reply_passive_cadence
 from astrbot_host.core_reply_decision import prepare_core_reply_decision
 from astrbot_host.core_reply_mobile import (
-    allow_prompt_coordinates_for,
     location_scene_snapshot,
 )
 from companion_v2.conversation.group_questions import question_signal
@@ -529,47 +528,26 @@ class OwnerOptInCoordinatesTests(unittest.TestCase):
                 self.assertNotIn("coordinates", blocked_proj)
                 self.assertNotIn("trajectory", blocked_proj)
 
-        # Host gate: private owner succeeds when runtime verifies is_core=True; missing runtime/subject or group fail closed!
         private_owner_ctx = NS(
             scope=NS(kind=ScopeKind.PRIVATE, native_scope_id="owner-1"),
-            actor=NS(principal=NS(native_account_id="owner-1"), subject=NS(kind=NS(value="user"), subject_id="sub-owner")),
+            actor=NS(principal=NS(native_account_id="owner-1"), subject=NS(subject_id="sub-owner")),
         )
-        no_subject_ctx = NS(
-            scope=NS(kind=ScopeKind.PRIVATE, native_scope_id="owner-1"),
-            actor=NS(principal=NS(native_account_id="owner-1"), subject=None),
-        )
-        group_ctx = NS(
-            scope=NS(kind=ScopeKind.GROUP, native_scope_id="group-1"),
-            actor=NS(principal=NS(native_account_id="owner-1"), subject=NS(kind=NS(value="user"), subject_id="sub-owner")),
-        )
-        app_no_runtime = NS(config={"mobile": {"allow_prompt_coordinates": True}}, runtime=None)
-        app_optin = NS(
-            config={"mobile": {"allow_prompt_coordinates": True}},
-            runtime=NS(read_one=lambda *_a, **_k: {"tier": "core"}),
-        )
-        app_default = NS(
-            config={"mobile": {"allow_prompt_coordinates": False}},
-            runtime=NS(read_one=lambda *_a, **_k: {"tier": "core"}),
-        )
-
-        # Fail-closed when runtime or subject is None!
-        self.assertFalse(allow_prompt_coordinates_for(app_no_runtime, private_owner_ctx))
-        self.assertFalse(allow_prompt_coordinates_for(app_optin, no_subject_ctx))
-
-        with patch("astrbot_host.core_reply_mobile.is_core", return_value=True):
-            self.assertTrue(allow_prompt_coordinates_for(app_optin, private_owner_ctx))
-            self.assertFalse(allow_prompt_coordinates_for(app_default, private_owner_ctx))
-            self.assertFalse(allow_prompt_coordinates_for(app_optin, group_ctx))
-
-            with patch("astrbot_host.core_reply_mobile.authorized_mobile_snapshot", return_value=snapshot):
-                priv_result = location_scene_snapshot(app_optin, private_owner_ctx, NOW)
-                self.assertIsNotNone(priv_result)
-                self.assertIn("coordinates", priv_result)
-                self.assertIsNone(location_scene_snapshot(app_optin, group_ctx, NOW))
-
-        # Non-owner private user (is_core=False) fails closed even if config flag is True!
-        with patch("astrbot_host.core_reply_mobile.is_core", return_value=False):
-            self.assertFalse(allow_prompt_coordinates_for(app_optin, private_owner_ctx))
+        group_ctx = NS(scope=NS(kind=ScopeKind.GROUP, native_scope_id="group-1"), actor=private_owner_ctx.actor)
+        application = NS(runtime=object())
+        opted_in = {**snapshot, "privacy": {"allow_prompt_coordinates": True}}
+        with patch("astrbot_host.core_reply_mobile.authorized_mobile_snapshot", return_value=opted_in) as read:
+            with patch("astrbot_host.core_reply_mobile.is_core", return_value=True):
+                self.assertIn("coordinates", location_scene_snapshot(application, private_owner_ctx, NOW))
+                read.assert_called_once_with(application, private_owner_ctx, precise_location=True)
+                self.assertIsNone(location_scene_snapshot(application, group_ctx, NOW))
+                read.assert_called_once()
+                read.return_value = snapshot
+                self.assertNotIn("coordinates", location_scene_snapshot(application, private_owner_ctx, NOW))
+            read.reset_mock(return_value=True)
+            read.return_value = opted_in
+            with patch("astrbot_host.core_reply_mobile.is_core", return_value=False):
+                self.assertNotIn("coordinates", location_scene_snapshot(application, private_owner_ctx, NOW))
+                read.assert_called_once_with(application, private_owner_ctx)
 
 
 class RemoteScreenPresencePrivacyTests(unittest.TestCase):
@@ -635,14 +613,15 @@ class RemoteScreenPresencePrivacyTests(unittest.TestCase):
         self.assertTrue(red_env)
         self.assertEqual(cat_env, "private")
 
-        # off mode preserves everything without privacy redaction.
+        # Credential windows stay private even when other window filtering is off.
         cat_off, red_off, app_off, title_off = screen_collector._apply_foreground_privacy(
             "1Password.exe", "Vault", "1Password",
             share_app_name=True, share_window_title=True, privacy_mode="off",
         )
-        self.assertFalse(red_off)
-        self.assertEqual(app_off, "1Password")
-        self.assertEqual(title_off, "Vault")
+        self.assertTrue(red_off)
+        self.assertEqual(cat_off, "private")
+        self.assertIsNone(app_off)
+        self.assertIsNone(title_off)
 
         # Custom allowlist lets explicitly approved app/title pass even in strict mode.
         cat_allow, red_allow, app_allow, title_allow = screen_collector._apply_foreground_privacy(

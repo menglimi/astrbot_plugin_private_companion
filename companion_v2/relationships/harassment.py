@@ -13,9 +13,26 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+import hashlib
 import json
 import re
 from time import time
+from uuid import uuid4
+
+try:
+    import re._parser as _re_parser
+    import re._constants as _re_constants
+except ImportError:  # pragma: no cover - Python <3.11 fallback
+    import sre_parse as _re_parser  # type: ignore[no-redef]
+    import sre_constants as _re_constants  # type: ignore[no-redef]
+
+try:
+    import regex as _regex_engine
+except ImportError:  # pragma: no cover
+    _regex_engine = None
+
+from companion_v2.execution.models import TaskError
 
 SETTINGS_KEY = "relationship.harassment.settings.v1"
 BLACKLIST_KEY = "relationship.harassment.blacklist.v1"
@@ -23,6 +40,9 @@ AUDIT_KEY = "relationship.harassment.audit.v1"
 MAX_ENTRIES = 2000
 MAX_AUDIT = 300
 MAX_KEYWORDS = 4000
+MAX_REGEX_CHARS = 256
+MAX_REGEX_INPUT_CHARS = 2000
+REGEX_MATCH_TIMEOUT_SECONDS = 0.05
 
 DEFAULTS = {
     "enabled": False,
@@ -99,6 +119,8 @@ TEXT_FIELDS = ("keywords_strong", "keywords_weak", "keyword_regex", "notice_text
 
 REASONS = {
     "keyword": "关键词",
+    "keyword_strong": "强关键词",
+    "keyword_weak": "弱关键词",
     "regex": "正则命中",
     "judge": "模型判定",
     "model_tag": "模型标签",
@@ -112,32 +134,148 @@ REASONS = {
     "manual": "手动",
 }
 REASON_GROUP = {
-    "keyword": "骚扰", "regex": "骚扰", "judge": "骚扰", "model_tag": "骚扰", "manual": "骚扰",
+    "keyword": "骚扰", "keyword_strong": "骚扰", "keyword_weak": "骚扰",
+    "regex": "骚扰", "judge": "骚扰", "model_tag": "骚扰", "manual": "骚扰",
     "rate": "刷屏", "burst": "刷屏", "duplicate": "复读", "mention": "刷屏",
     "link": "广告", "media": "刷屏", "split": "刷屏",
 }
 
 _URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_REPEAT_OPS = frozenset((_re_constants.MAX_REPEAT, _re_constants.MIN_REPEAT))
+_POSSESSIVE_OP = getattr(_re_constants, "POSSESSIVE_REPEAT", None)
+if _POSSESSIVE_OP is not None:
+    _REPEAT_OPS = _REPEAT_OPS | frozenset((_POSSESSIVE_OP,))
+
+
+def _node_can_match_empty(subpattern) -> bool:
+    for op, av in subpattern:
+        if op in _REPEAT_OPS:
+            min_rep, _max_rep, _inner = av
+            if min_rep == 0:
+                continue
+            if not _node_can_match_empty(_inner):
+                return False
+        elif op == _re_constants.SUBPATTERN:
+            if not _node_can_match_empty(av[3]):
+                return False
+        elif op == _re_constants.BRANCH:
+            if not any(_node_can_match_empty(branch) for branch in av[1]):
+                return False
+        elif op in (_re_constants.AT, _re_constants.ASSERT, _re_constants.ASSERT_NOT):
+            continue
+        else:
+            return False
+    return True
+
+
+def _branch_has_potential_overlap(branches) -> bool:
+    """Detect overlapping alternatives inside a repeated group (e.g., (a|a)+, (a|aa)+, (\\w|\\d)+)."""
+    seen_prefixes: list[tuple[bool, object]] = []
+    for branch in branches:
+        if not branch or _node_can_match_empty(branch):
+            return True
+        first_op, first_av = branch[0]
+        if first_op in (_re_constants.ANY, _re_constants.CATEGORY, _re_constants.IN,
+                        _re_constants.SUBPATTERN, _re_constants.BRANCH) or first_op in _REPEAT_OPS:
+            # Wildcards/classes/groups inside a repeated alternation easily overlap.
+            if seen_prefixes:
+                return True
+            seen_prefixes.append((True, (first_op, first_av)))
+            continue
+        for is_broad, prev in seen_prefixes:
+            if is_broad or prev == (first_op, first_av):
+                return True
+        seen_prefixes.append((False, (first_op, first_av)))
+    return False
+
+
+def _inspect_regex_ast(subpattern, *, inside_repeat: bool = False) -> None:
+    prev_unbounded = False
+    for op, av in subpattern:
+        if op in (_re_constants.GROUPREF, _re_constants.GROUPREF_EXISTS):
+            raise ValueError("keyword_regex must not use backreferences")
+        if op in _REPEAT_OPS:
+            min_rep, max_rep, inner = av
+            is_multi = (max_rep == _re_constants.MAXREPEAT) or (max_rep > 1)
+            is_unbounded = max_rep == _re_constants.MAXREPEAT
+            if inside_repeat and is_multi:
+                raise ValueError("keyword_regex contains unsafe nested quantifiers")
+            if is_unbounded and prev_unbounded:
+                raise ValueError("keyword_regex contains adjacent unbounded quantifiers")
+            if is_multi and _node_can_match_empty(inner):
+                raise ValueError("keyword_regex repeats a potentially empty expression")
+            _inspect_regex_ast(inner, inside_repeat=inside_repeat or is_multi)
+            prev_unbounded = is_unbounded
+            continue
+        prev_unbounded = False
+        if op == _re_constants.SUBPATTERN:
+            _inspect_regex_ast(av[3], inside_repeat=inside_repeat)
+        elif op == _re_constants.BRANCH:
+            if inside_repeat and _branch_has_potential_overlap(av[1]):
+                raise ValueError("keyword_regex contains overlapping alternation inside a quantifier")
+            for branch in av[1]:
+                _inspect_regex_ast(branch, inside_repeat=inside_repeat)
+        elif op in (_re_constants.ASSERT, _re_constants.ASSERT_NOT):
+            _inspect_regex_ast(av[1], inside_repeat=inside_repeat)
+
+
+def validate_keyword_regex(pattern: str) -> None:
+    """Validate regex length, syntax, and static ReDoS safety before persisting or matching."""
+    if not pattern:
+        return
+    if type(pattern) is not str:
+        raise ValueError("keyword_regex must be text")
+    if len(pattern) > MAX_REGEX_CHARS:
+        raise ValueError(f"keyword_regex must be at most {MAX_REGEX_CHARS} characters")
+    try:
+        parsed = _re_parser.parse(pattern)
+        re.compile(pattern)
+    except re.error as error:
+        raise ValueError(f"keyword_regex is invalid: {error}") from error
+    _inspect_regex_ast(parsed)
+
+
+@lru_cache(maxsize=64)
+def _compiled_safe_regex(pattern: str):
+    validate_keyword_regex(pattern)
+    if _regex_engine is not None:
+        return _regex_engine.compile(pattern)
+    return re.compile(pattern)
+
+
+def _read_in_tx(connection, key, fallback):
+    row = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return dict(fallback) if isinstance(fallback, dict) else fallback
+    try:
+        value = json.loads(row["value"])
+    except (TypeError, ValueError):
+        return dict(fallback) if isinstance(fallback, dict) else fallback
+    return value if isinstance(value, dict) else (dict(fallback) if isinstance(fallback, dict) else fallback)
+
+
+def _write_in_tx(connection, key, value):
+    connection.execute(
+        "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
+    )
 
 
 def _read(runtime, key, fallback):
     row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
     if row is None:
-        return fallback
+        return dict(fallback) if isinstance(fallback, dict) else fallback
     try:
         value = json.loads(row["value"])
     except (TypeError, ValueError):
-        return fallback
-    return value if isinstance(value, dict) else fallback
+        return dict(fallback) if isinstance(fallback, dict) else fallback
+    return value if isinstance(value, dict) else (dict(fallback) if isinstance(fallback, dict) else fallback)
 
 
 def _write(runtime, key, value):
     with runtime.transaction() as connection:
-        connection.execute(
-            "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
-        )
+        _write_in_tx(connection, key, value)
 
 
 def _legacy_map(stored):
@@ -154,8 +292,7 @@ def _legacy_map(stored):
     return mapped
 
 
-def read_settings(runtime):
-    stored = _read(runtime, SETTINGS_KEY, {})
+def _normalize_settings(stored):
     stored = {**_legacy_map(stored), **stored}
     settings = {**DEFAULTS, **{key: stored[key] for key in DEFAULTS if key in stored}}
     for name in BOOLEAN_FIELDS:
@@ -177,27 +314,47 @@ def read_settings(runtime):
     return settings
 
 
-def save_settings(runtime, changes):
+def settings_edit_token(settings) -> str:
+    """Stable optimistic-concurrency token for harassment settings."""
+    canonical = json.dumps(settings, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def read_settings(runtime):
+    return _normalize_settings(_read(runtime, SETTINGS_KEY, {}))
+
+
+def read_settings_with_token(runtime) -> tuple[dict, str]:
+    settings = read_settings(runtime)
+    return settings, settings_edit_token(settings)
+
+
+def save_settings(runtime, changes, *, expected_edit_token: str | None = None):
     if type(changes) is not dict or not changes or set(changes) - set(DEFAULTS):
         raise ValueError("harassment settings have unknown fields")
-    current = read_settings(runtime)
-    updated = {**current, **changes}
-    for name in BOOLEAN_FIELDS:
-        if type(updated[name]) is not bool:
-            raise ValueError(f"{name} must be boolean")
-    for name, (minimum, maximum) in INT_LIMITS.items():
-        value = updated[name]
-        if type(value) is not int or not minimum <= value <= maximum:
-            raise ValueError(f"{name} must be between {minimum} and {maximum}")
-    for name in TEXT_FIELDS:
-        if type(updated[name]) is not str or len(updated[name]) > MAX_KEYWORDS:
-            raise ValueError(f"{name} must be bounded text")
-    threshold = updated["judge_threshold"]
-    if type(threshold) not in (int, float) or not 0.05 <= float(threshold) <= 0.99:
-        raise ValueError("judge_threshold must be between 0.05 and 0.99")
-    if updated["notice_mode"] not in ("silent", "text"):
-        raise ValueError("notice_mode is unsupported")
-    _write(runtime, SETTINGS_KEY, updated)
+    with runtime.transaction() as connection:
+        current = _normalize_settings(_read_in_tx(connection, SETTINGS_KEY, {}))
+        if expected_edit_token is not None:
+            if type(expected_edit_token) is not str or expected_edit_token != settings_edit_token(current):
+                raise TaskError("harassment_settings_conflict", "防骚扰设置已被其他操作修改，请刷新后重试")
+        updated = {**current, **changes}
+        for name in BOOLEAN_FIELDS:
+            if type(updated[name]) is not bool:
+                raise ValueError(f"{name} must be boolean")
+        for name, (minimum, maximum) in INT_LIMITS.items():
+            value = updated[name]
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"{name} must be between {minimum} and {maximum}")
+        for name in TEXT_FIELDS:
+            if type(updated[name]) is not str or len(updated[name]) > MAX_KEYWORDS:
+                raise ValueError(f"{name} must be bounded text")
+        validate_keyword_regex(updated["keyword_regex"])
+        threshold = updated["judge_threshold"]
+        if type(threshold) not in (int, float) or isinstance(threshold, bool) or not 0.05 <= float(threshold) <= 0.99:
+            raise ValueError("judge_threshold must be between 0.05 and 0.99")
+        if updated["notice_mode"] not in ("silent", "text"):
+            raise ValueError("notice_mode is unsupported")
+        _write_in_tx(connection, SETTINGS_KEY, updated)
     return updated
 
 
@@ -218,9 +375,16 @@ def regex_hit(settings, text):
     pattern = settings.get("keyword_regex") or ""
     if not pattern:
         return ""
+    bounded_text = str(text or "")[:MAX_REGEX_INPUT_CHARS]
     try:
-        match = re.search(pattern, text or "")
-    except re.error:
+        compiled = _compiled_safe_regex(pattern)
+        if _regex_engine is not None and isinstance(compiled, _regex_engine.Pattern):
+            match = compiled.search(bounded_text, timeout=REGEX_MATCH_TIMEOUT_SECONDS)
+        else:
+            match = compiled.search(bounded_text)
+    except (ValueError, re.error, TimeoutError):
+        return ""
+    except Exception:
         return ""
     return match.group(0)[:80] if match else ""
 
@@ -244,8 +408,11 @@ def _prune_expired(stored, now):
 def entries(runtime, at=None):
     now = now_value(at)
     stored = _read(runtime, BLACKLIST_KEY, {})
-    if _prune_expired(stored, now):
-        _write(runtime, BLACKLIST_KEY, stored)
+    if any(isinstance(item, dict) and item.get("until") and item["until"] <= now for item in stored.values()):
+        with runtime.transaction() as connection:
+            stored = _read_in_tx(connection, BLACKLIST_KEY, {})
+            if _prune_expired(stored, now):
+                _write_in_tx(connection, BLACKLIST_KEY, stored)
     items = []
     for key, item in stored.items():
         if not isinstance(item, dict) or not isinstance(item.get("user_id"), str):
@@ -263,8 +430,15 @@ def entry_for(runtime, scope, user_id, at=None):
     if not isinstance(item, dict):
         return None
     if item.get("until") and item["until"] <= now:
-        stored.pop(key, None)
-        _write(runtime, BLACKLIST_KEY, stored)
+        with runtime.transaction() as connection:
+            fresh = _read_in_tx(connection, BLACKLIST_KEY, {})
+            current = fresh.get(key)
+            if isinstance(current, dict) and current.get("until") and current["until"] <= now:
+                fresh.pop(key, None)
+                _write_in_tx(connection, BLACKLIST_KEY, fresh)
+                return None
+            if isinstance(current, dict):
+                return {"key": key, **current}
         return None
     return {"key": key, **item}
 
@@ -276,55 +450,58 @@ def add_entry(runtime, *, scope, user_id, kind, reasons, evidence="", strike=1, 
     if kind not in ("cooldown", "block"):
         raise ValueError("harassment entry kind is unsupported")
     now = now_value(at)
-    stored = _read(runtime, BLACKLIST_KEY, {})
-    _prune_expired(stored, now)
     key = f"{scope}|{user_id}"
-    existing = stored.get(key) if isinstance(stored.get(key), dict) else {}
     if seconds:
         until = now + int(seconds)
     else:
         until = 0 if not hours else now + int(hours) * 3600
-    item = {
-        "scope": scope,
-        "user_id": user_id,
-        "kind": kind,
-        "reasons": [reason for reason in reasons if reason in REASONS],
-        "evidence": str(evidence)[:500],
-        "strike": int(strike),
-        "until": until,
-        "created_at": existing.get("created_at") or now,
-        "updated_at": now,
-    }
-    stored[key] = item
-    if len(stored) > MAX_ENTRIES:
-        ordered = sorted(stored.items(), key=lambda pair: pair[1].get("updated_at", 0))
-        for stale, _ in ordered[:len(stored) - MAX_ENTRIES]:
-            stored.pop(stale, None)
-    _write(runtime, BLACKLIST_KEY, stored)
+    with runtime.transaction() as connection:
+        stored = _read_in_tx(connection, BLACKLIST_KEY, {})
+        _prune_expired(stored, now)
+        existing = stored.get(key) if isinstance(stored.get(key), dict) else {}
+        item = {
+            "scope": scope,
+            "user_id": user_id,
+            "kind": kind,
+            "reasons": [reason for reason in reasons if reason in REASONS],
+            "evidence": str(evidence)[:500],
+            "strike": int(strike),
+            "until": until,
+            "created_at": existing.get("created_at") or now,
+            "updated_at": now,
+        }
+        stored[key] = item
+        if len(stored) > MAX_ENTRIES:
+            ordered = sorted(stored.items(), key=lambda pair: pair[1].get("updated_at", 0))
+            for stale, _ in ordered[:len(stored) - MAX_ENTRIES]:
+                stored.pop(stale, None)
+        _write_in_tx(connection, BLACKLIST_KEY, stored)
     return {"key": key, **item}
 
 
 def remove_entry(runtime, *, scope, user_id):
-    stored = _read(runtime, BLACKLIST_KEY, {})
     key = f"{scope}|{user_id}"
-    if key not in stored:
-        return False
-    stored.pop(key, None)
-    _write(runtime, BLACKLIST_KEY, stored)
+    with runtime.transaction() as connection:
+        stored = _read_in_tx(connection, BLACKLIST_KEY, {})
+        if key not in stored:
+            return False
+        stored.pop(key, None)
+        _write_in_tx(connection, BLACKLIST_KEY, stored)
     return True
 
 
 def extend_entry(runtime, *, scope, user_id, hours, at=None):
     now = now_value(at)
-    stored = _read(runtime, BLACKLIST_KEY, {})
     key = f"{scope}|{user_id}"
-    item = stored.get(key)
-    if not isinstance(item, dict):
-        return None
-    item["until"] = 0 if not hours else now + int(hours) * 3600
-    item["updated_at"] = now
-    _write(runtime, BLACKLIST_KEY, stored)
-    return {"key": key, **item}
+    with runtime.transaction() as connection:
+        stored = _read_in_tx(connection, BLACKLIST_KEY, {})
+        item = stored.get(key)
+        if not isinstance(item, dict):
+            return None
+        item["until"] = 0 if not hours else now + int(hours) * 3600
+        item["updated_at"] = now
+        _write_in_tx(connection, BLACKLIST_KEY, stored)
+        return {"key": key, **item}
 
 
 def audit(runtime):
@@ -336,21 +513,22 @@ def audit(runtime):
 
 def record_audit(runtime, *, scope, user_id, action, reasons, evidence="", at=None):
     now = now_value(at)
-    stored = _read(runtime, AUDIT_KEY, {})
-    key = f"{int(now * 1000000)}-{len(stored)}"
-    stored[key] = {
-        "at": now,
-        "scope": scope,
-        "user_id": user_id,
-        "action": action,
-        "reasons": [reason for reason in reasons if reason in REASONS],
-        "evidence": str(evidence)[:300],
-    }
-    if len(stored) > MAX_AUDIT:
-        ordered = sorted(stored.items(), key=lambda pair: pair[1].get("at", 0))
-        for stale, _ in ordered[:len(stored) - MAX_AUDIT]:
-            stored.pop(stale, None)
-    _write(runtime, AUDIT_KEY, stored)
+    with runtime.transaction() as connection:
+        stored = _read_in_tx(connection, AUDIT_KEY, {})
+        key = f"{int(now * 1000000)}-{uuid4().hex[:8]}"
+        stored[key] = {
+            "at": now,
+            "scope": scope,
+            "user_id": user_id,
+            "action": action,
+            "reasons": [reason for reason in reasons if reason in REASONS],
+            "evidence": str(evidence)[:300],
+        }
+        if len(stored) > MAX_AUDIT:
+            ordered = sorted(stored.items(), key=lambda pair: pair[1].get("at", 0))
+            for stale, _ in ordered[:len(stored) - MAX_AUDIT]:
+                stored.pop(stale, None)
+        _write_in_tx(connection, AUDIT_KEY, stored)
 
 
 def strike_for(settings, state, now):

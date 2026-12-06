@@ -240,8 +240,8 @@ class RealityExtensionAPI:
         user = self._plugin._user(user_id)
         await self._plugin._test_wakeup_alarm(user)
 
-    def mobile_context(self, user_id: str='') -> dict[str, Any]:
-        return self._plugin.mobile_context(user_id)
+    def mobile_context(self, user_id: str = "", *, precise_location: bool = False) -> dict[str, Any]:
+        return self._plugin.mobile_context(user_id, precise_location=precise_location)
 
     def wakeup_snapshot(self, user_id: str='') -> dict[str, Any]:
         """Return only the wake session state; never message bodies or feedback text."""

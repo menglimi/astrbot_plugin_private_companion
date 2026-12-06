@@ -544,6 +544,265 @@ class SetupWebAPI:
         section = config.get("model", {}) if isinstance(config, dict) else {}
         return configured_fallback_ids(section) if isinstance(section, dict) else ()
 
+    def _capabilities_summary(self, *, session=None, ctx=None, username: str = "") -> dict:
+        """Read-only, zero-network summary of optional companion capabilities (image/voice/laya)."""
+        image_info = {"ready": False, "state": "off", "label": "未配置（可选）", "detail": ""}
+        voice_info = {"ready": False, "state": "off", "label": "未配置（可选）", "detail": ""}
+        laya_info = {"ready": False, "state": "off", "label": "未配置（可选）", "detail": ""}
+
+        model_api = None
+        try:
+            from .model_api import ModelWebAPI
+            model_api = ModelWebAPI(self.controller)
+        except Exception:
+            model_api = None
+
+        # 1. Image generation / native drawing
+        try:
+            if model_api is not None:
+                image_proj = model_api._image_projection()
+                actions = image_proj.get("actions") or []
+                enabled_rows = [row for row in actions if isinstance(row, dict) and row.get("enabled")]
+                ready_rows = [row for row in enabled_rows if row.get("state") == "ready"]
+                preferred = image_proj.get("preferred") if isinstance(image_proj.get("preferred"), dict) else {}
+                preferred_name = str(preferred.get("name") or preferred.get("model") or "").strip()
+                if ready_rows:
+                    detail = preferred_name or f"{len(ready_rows)} 项生图能力"
+                    image_info = {
+                        "ready": True,
+                        "state": "ok",
+                        "label": f"已就绪 · {detail}",
+                        "detail": detail,
+                    }
+                elif enabled_rows:
+                    image_info = {
+                        "ready": False,
+                        "state": "warn",
+                        "label": "已开启 · 待排查",
+                        "detail": preferred_name,
+                    }
+        except Exception:
+            pass
+
+        # 2. Voice reply (TTS)
+        try:
+            config = getattr(self.controller, "config", None)
+            voice_cfg = (
+                config.get("voice_reply", {})
+                if isinstance(config, dict) and isinstance(config.get("voice_reply"), dict)
+                else {}
+            )
+            cfg_voice_enabled = bool(
+                voice_cfg.get("enabled")
+                or voice_cfg.get("private_enabled")
+                or voice_cfg.get("group_enabled")
+            )
+            role_voice_enabled = False
+            active_provider_id = str(
+                voice_cfg.get("provider_id")
+                or voice_cfg.get("zh_provider_id")
+                or voice_cfg.get("ja_provider_id")
+                or ""
+            ).strip()
+            loaded_tts_names: dict[str, str] = {}
+            if model_api is not None and session is not None and username:
+                try:
+                    operator = self._operator(self.controller, username)
+                    voice_proj = model_api._voice_projection(session, operator)
+                    role_voice_enabled = bool(
+                        voice_proj.get("effective_voice_enabled") or voice_proj.get("voice_enabled")
+                    )
+                    proj_pid = str(voice_proj.get("active_provider_id") or "").strip()
+                    if proj_pid:
+                        active_provider_id = proj_pid
+                    for item in voice_proj.get("providers") or ():
+                        if isinstance(item, dict) and item.get("id"):
+                            pid = str(item["id"]).strip()
+                            loaded_tts_names[pid] = str(item.get("name") or pid).strip()
+                except Exception:
+                    pass
+            if not loaded_tts_names:
+                try:
+                    from .reply_api import ReplyWebAPI
+                    catalog = ReplyWebAPI(self.controller)._tts_catalog()
+                    for item in catalog.get("providers") or ():
+                        if isinstance(item, dict) and item.get("id"):
+                            pid = str(item["id"]).strip()
+                            loaded_tts_names[pid] = str(item.get("name") or pid).strip()
+                except Exception:
+                    pass
+            voice_enabled = cfg_voice_enabled or role_voice_enabled
+            if voice_enabled:
+                if active_provider_id and active_provider_id in loaded_tts_names:
+                    label_name = loaded_tts_names[active_provider_id]
+                    voice_info = {"ready": True, "state": "ok", "label": f"已就绪 · {label_name}", "detail": label_name}
+                elif not active_provider_id and loaded_tts_names:
+                    first_name = next(iter(loaded_tts_names.values()))
+                    voice_info = {"ready": True, "state": "ok", "label": f"已就绪 · {first_name}", "detail": first_name}
+                elif active_provider_id:
+                    voice_info = {"ready": False, "state": "warn", "label": "已开启 · 语音未加载", "detail": active_provider_id}
+                else:
+                    voice_info = {"ready": False, "state": "warn", "label": "已开启 · 待配置语音", "detail": ""}
+        except Exception:
+            pass
+
+        # 3. Laya group semantic decision
+        try:
+            if model_api is not None:
+                laya_status = model_api._laya_service().status()
+                laya_settings = (
+                    laya_status.get("settings")
+                    if isinstance(laya_status, dict) and isinstance(laya_status.get("settings"), dict)
+                    else (laya_status if isinstance(laya_status, dict) else {})
+                )
+                laya_enabled = bool(laya_settings.get("enabled"))
+                if laya_enabled:
+                    mode = str(laya_settings.get("mode") or "local").strip().lower()
+                    if mode == "astrbot":
+                        catalog = laya_status.get("astrbot_decision") if isinstance(laya_status, dict) else None
+                        if not isinstance(catalog, dict):
+                            try:
+                                from .laya_client import astrbot_decision_catalog
+                                catalog = astrbot_decision_catalog(getattr(self.controller, "context", None))
+                            except Exception:
+                                catalog = {}
+                        providers = catalog.get("providers") or []
+                        chosen = str(laya_settings.get("astrbot_provider_id") or "").strip()
+                        provider_ids = {str(item.get("id") or "") for item in providers if isinstance(item, dict)}
+                        ready = bool(catalog.get("supported")) and bool(providers) and (
+                            (not chosen and bool(catalog.get("default_provider_id") or providers))
+                            or (chosen in provider_ids)
+                        )
+                        if ready:
+                            detail = chosen or str(catalog.get("default_provider_id") or "AstrBot 原生").strip()
+                            laya_info = {"ready": True, "state": "ok", "label": f"已就绪 · {detail}", "detail": detail}
+                        else:
+                            laya_info = {"ready": False, "state": "warn", "label": "已开启 · 原生决策不可用", "detail": chosen}
+                    elif mode == "local":
+                        local_bad = (
+                            laya_status.get("package_installed") is False
+                            or laya_status.get("gpu_available") is False
+                        )
+                        if local_bad:
+                            laya_info = {"ready": False, "state": "warn", "label": "已开启 · 本地运行不可用", "detail": "local"}
+                        else:
+                            model_name = str(laya_settings.get("model") or "本地决策").strip()
+                            laya_info = {"ready": True, "state": "ok", "label": f"已就绪 · {model_name}", "detail": model_name}
+                    else:
+                        endpoint = str(laya_settings.get("endpoint") or "").strip()
+                        configured = bool(endpoint) and (
+                            mode != "workers_ai"
+                            or bool(laya_settings.get("api_key_set") or laya_settings.get("api_key_configured"))
+                        )
+                        if configured:
+                            mode_label = str(laya_settings.get("model") or mode or "远端决策").strip()
+                            laya_info = {"ready": True, "state": "ok", "label": f"已就绪 · {mode_label}", "detail": mode_label}
+                        else:
+                            laya_info = {"ready": False, "state": "warn", "label": "已开启 · 配置待完善", "detail": mode}
+        except Exception:
+            pass
+
+        return {
+            "image": image_info,
+            "voice": voice_info,
+            "laya": laya_info,
+            "image_ready": bool(image_info["ready"]),
+            "voice_ready": bool(voice_info["ready"]),
+            "laya_ready": bool(laya_info["ready"]),
+        }
+
+    def _profile_and_preset_summary(self, *, session=None, ctx=None, username: str = "") -> tuple[dict, dict]:
+        """Strictly read-only snapshot of canonical role/user profile and proactive/group presets."""
+        from companion_v2.configuration.management import (
+            GroupParticipationManagement,
+            ProactiveContactManagement,
+            RELATIONSHIP_PROFILE_FIELD_LIMITS,
+            ROLE_PROFILE_FIELD_LIMITS,
+            RelationshipProfileManagement,
+            RoleProfileManagement,
+        )
+
+        profile_summary = {
+            "loaded": False,
+            "role_name": "",
+            "default_nickname": "",
+            "avatar_data_url": "",
+            "has_avatar": False,
+            "role_name_limit": int(ROLE_PROFILE_FIELD_LIMITS.get("name", 80)),
+            "nickname_limit": int(RELATIONSHIP_PROFILE_FIELD_LIMITS.get("default_nickname", 100)),
+        }
+        preset_summary = {
+            "loaded": False,
+            "proactive": {},
+            "group_participation": {},
+        }
+        if session is None or getattr(session, "application", None) is None or not username:
+            return profile_summary, preset_summary
+        try:
+            operator = self._operator(self.controller, username)
+        except Exception:
+            return profile_summary, preset_summary
+
+        app = session.application
+        if ctx is not None:
+            try:
+                role_status = require(RoleProfileManagement(app, ctx).status(operator))
+                role_settings = role_status.get("settings") or {}
+                avatar_url = str(role_settings.get("avatar_data_url") or "")
+                profile_summary["role_name"] = str(role_settings.get("name") or "")
+                profile_summary["avatar_data_url"] = avatar_url
+                profile_summary["has_avatar"] = bool(avatar_url)
+                profile_summary["loaded"] = True
+            except Exception:
+                pass
+            try:
+                rel_status = require(RelationshipProfileManagement(app, ctx).status(operator))
+                rel_settings = rel_status.get("settings") or {}
+                profile_summary["default_nickname"] = str(rel_settings.get("default_nickname") or "")
+                profile_summary["loaded"] = True
+            except Exception:
+                pass
+            try:
+                proactive_status = require(ProactiveContactManagement(app, ctx).status(operator))
+                p_settings = proactive_status.get("settings") or {}
+                preset_summary["proactive"] = {
+                    key: p_settings.get(key)
+                    for key in (
+                        "enabled",
+                        "automatic_enabled",
+                        "proactive_intensity_preset",
+                        "max_contacts_24h",
+                        "quiet_enabled",
+                        "quiet_start",
+                        "quiet_end",
+                        "enable_daily_greetings",
+                        "enable_proactive_burst",
+                    )
+                    if key in p_settings
+                }
+                if preset_summary["proactive"]:
+                    preset_summary["loaded"] = True
+            except Exception:
+                pass
+            try:
+                group_status = require(GroupParticipationManagement(app, ctx).status(operator))
+                g_settings = group_status.get("settings") or {}
+                preset_summary["group_participation"] = {
+                    key: g_settings.get(key)
+                    for key in (
+                        "enable_group_social_context",
+                        "enable_group_interjection",
+                        "mention_force_reply_enabled",
+                    )
+                    if key in g_settings
+                }
+                if preset_summary["group_participation"]:
+                    preset_summary["loaded"] = True
+            except Exception:
+                pass
+
+        return profile_summary, preset_summary
+
     def _status_document(self, *, username: str = "") -> dict:
         state = self.progress.read()
         binding = self._binding()
@@ -563,7 +822,14 @@ class SetupWebAPI:
         selected_entry = next((item for item in catalog if item["id"] == active_provider_id), None)
         vision_providers = [item for item in catalog if "image" in (item.get("capabilities") or ())]
         primary_supports_vision = bool(selected_entry and "image" in (selected_entry.get("capabilities") or ()))
-        backups = self._configured_fallbacks()
+        backups = tuple(item for item in self._configured_fallbacks() if item != active_provider_id)
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        ctx = (self._readonly_health_context(session, binding)
+               if session is not None and confirmed and username else None)
+        capabilities = self._capabilities_summary(session=session, ctx=ctx, username=username)
+        profile_summary, preset_summary = self._profile_and_preset_summary(
+            session=session, ctx=ctx, username=username,
+        )
         if not confirmed:
             step = "binding"
         elif state["ready"]:
@@ -588,6 +854,9 @@ class SetupWebAPI:
                           "effective_chat_model": self._effective_chat_model(),
                           "primary_supports_vision": primary_supports_vision,
                           "vision_providers": vision_providers},
+                "capabilities": capabilities,
+                "profile_summary": profile_summary,
+                "preset_summary": preset_summary,
                 "memory_companion": self._memory_companion_document(username=username),
                 "proactive_test": state["proactive_test"], "ready": state["ready"],
                 "finished_at": state.get("finished_at"),
@@ -1271,7 +1540,7 @@ class SetupWebAPI:
                     requested = requested_fallback_ids(data, model_settings)
                 except ValueError as error:
                     raise TaskError("setup_model_invalid", "choose valid ordered fallback providers") from error
-                if "fallback_provider_id" in data and provider_id and provider_id in requested:
+                if ("fallback_provider_id" in data or "fallback_provider_ids" in data) and provider_id and provider_id in requested:
                     raise TaskError("model_fallback_duplicate",
                                     "fallback model provider must differ from the primary provider")
                 effective_primary = provider_id or effective_auto_id

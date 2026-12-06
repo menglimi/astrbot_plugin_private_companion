@@ -83,6 +83,25 @@ class XiangqiGame:
         await self._apply(engine, move)
         return move
 
+    def commit_precomputed_move(self, move: str, legal: list[str]) -> None:
+        """Apply a move + legal-move set computed outside ``room.lock``."""
+        if self.finished or self.turn != self.bot_side:
+            raise ValueError("当前不是 Bot 的象棋回合")
+        if move not in self.legal_moves:
+            raise RuntimeError("Pikafish 返回了当前局面的非法着法")
+        board_before = self.board()
+        _from_row, _from_column, to_row, to_column = self.iccs_to_coordinates(move)
+        captured = board_before[to_row][to_column] != "."
+        self.moves.append(move)
+        self.legal_moves = list(legal)
+        self.halfmove_clock = 0 if captured else self.halfmove_clock + 1
+        if not self.legal_moves:
+            self.winner = BLACK if self.turn == RED else RED
+            return
+        position_count = self._record_position()
+        if position_count >= 3 or self.halfmove_clock >= 120:
+            self.draw = True
+
     async def place_bot(self, engine: PikafishService) -> str:
         if self.finished or self.turn != self.bot_side:
             raise ValueError("当前不是 Bot 的象棋回合")

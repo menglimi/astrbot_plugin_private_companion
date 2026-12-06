@@ -90,7 +90,7 @@ test("the backup entry is available and its restore preview explains scope", () 
 });
 
 test("迁移始终先选目标与角色，地址来自页面目录", () => {
-  const source = read(path.join(PAGE, "setup-guide.js"));
+  const source = read(path.join(PAGE, "setup-guide.js")) + "\n" + read(path.join(PAGE, "legacy-migration-wizard.js"));
   assert.doesNotMatch(source, /targetsMode|state\.mode\b|setup-mode-badge/);
   /* 路由按角色挂载：地址从页面目录取，并且必须交给页面桥的**插件内相对路径**
      约定（前导斜杠与插件目录名都不能出现）。用哪个 helper 实现不锁死：

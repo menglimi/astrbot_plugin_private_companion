@@ -2,31 +2,54 @@
 
 Ordinary private replies use AstrBot's core pipeline, where every inbound event
 would otherwise become its own model request.  This module owns only the pure
-timing decision: how long to wait after the latest plain-text message before
-letting one merged turn proceed.
+timing decision and preset/mode normalization: how long to wait after the
+latest message in a burst before letting one merged turn proceed.
 
-The window is bounded by the operator's ``min``/``max`` and by a hard total
-ceiling measured from the first message of the burst.  Length is a proxy for
-completeness: a long message is usually a finished thought, while a very short
-one is often the first bubble of a multi-part message.  Terminal punctuation
-nudges the decision in the same direction.  Nothing here reads storage, calls a
-model or sends.
+Timing is signal-tiered so complete turns release quickly while short/ambiguous
+fragments, bare punctuation, active bursts, and explicit deferral/media-coming
+cues get room to complete without bloating single-message latency.  Nothing
+here reads storage, calls a model, or sends.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
+import unicodedata
 
 
 SEMANTIC_MODES = frozenset({"off", "onnx", "laya"})
+PRESET_MODES = frozenset({"fast", "balanced", "patient", "custom"})
+
+PRESET_CONFIGS: dict[str, dict[str, object]] = {
+    "fast": {
+        "private_debounce_min_ms": 900,
+        "private_debounce_max_ms": 2200,
+        "private_debounce_total_ms": 6000,
+        "private_debounce_semantic_mode": "off",
+    },
+    "balanced": {
+        "private_debounce_min_ms": 1200,
+        "private_debounce_max_ms": 3000,
+        "private_debounce_total_ms": 10000,
+        "private_debounce_semantic_mode": "off",
+    },
+    "patient": {
+        "private_debounce_min_ms": 1800,
+        "private_debounce_max_ms": 3800,
+        "private_debounce_total_ms": 12000,
+        "private_debounce_semantic_mode": "laya",
+    },
+}
 
 DEFAULTS = {
     "private_debounce_enabled": True,
+    "private_debounce_preset": "balanced",
     "private_debounce_semantic_enabled": False,
     "private_debounce_semantic_mode": "off",
-    "private_debounce_min_ms": 1500,
-    "private_debounce_max_ms": 4000,
-    "private_debounce_total_ms": 8000,
+    "private_debounce_min_ms": 1200,
+    "private_debounce_max_ms": 3000,
+    "private_debounce_total_ms": 10000,
 }
 # Defaults stay adaptive; the wider range also preserves fixed legacy windows.
 LIMITS = {
@@ -36,13 +59,50 @@ LIMITS = {
 }
 MAX_MERGED_CHARS = 8000
 
+_UNSET = object()
 
-def resolve_semantic_mode(*, semantic_mode=None, semantic_enabled=False):
-    """Resolve the canonical semantic debounce mode with legacy boolean fallback."""
-    if type(semantic_enabled) is not bool:
+_DEFERRAL_OR_MEDIA_CUE_RE = re.compile(
+    r"(?:"
+    r"等一下|等会儿?|稍等一下?|先别回|先别说|先别|别急|先不要回|"
+    r"我发个?图?|发个?图|发张图|发几张图?|发给你看|发你看一下?|"
+    r"截个?图|拍个?照|你看下|你看一下|马上发|等我发|等我一下|"
+    r"我找一下|我翻一下|先听我说|我?还没说完|等我补充"
+    r")"
+)
+_TERMINAL_PUNCTUATION = ("。", "！", "？", "!", "?", "\n")
+_HARD_INCOMPLETE_SUFFIXES = (
+    "...", "……", "…", "，", ",", "、", "；", ";", "：", ":", "—", "--",
+)
+_SOFT_TRAILING_SUFFIXES = ("~", "～")
+_INCOMPLETE_SUFFIXES = _HARD_INCOMPLETE_SUFFIXES + _SOFT_TRAILING_SUFFIXES
+_SOFT_SUFFIX_COMPLETE_MIN_CHARS = 15
+
+
+def infer_preset(min_ms: int, max_ms: int, total_ms: int, semantic_mode: str) -> str:
+    """Return the named preset matching the given values, or ``custom``."""
+    for name, cfg in PRESET_CONFIGS.items():
+        if (
+            cfg["private_debounce_min_ms"] == min_ms
+            and cfg["private_debounce_max_ms"] == max_ms
+            and cfg["private_debounce_total_ms"] == total_ms
+            and cfg["private_debounce_semantic_mode"] == semantic_mode
+        ):
+            return name
+    return "custom"
+
+
+def resolve_semantic_mode(*, semantic_mode=None, semantic_enabled=_UNSET):
+    """Resolve the canonical semantic debounce mode as a single source of truth.
+
+    ``semantic_mode`` (``off | laya | onnx``) is canonical. Legacy
+    ``semantic_enabled`` is consulted only when ``semantic_mode`` is omitted
+    (``None``), so v7.5.3 rows storing ``semantic_mode="laya"`` beside legacy
+    ``semantic_enabled=False`` never silently disable Laya.
+    """
+    if semantic_enabled is not _UNSET and type(semantic_enabled) is not bool:
         raise ValueError("private debounce switch must be boolean")
     if semantic_mode is None:
-        return "onnx" if semantic_enabled else "off"
+        return "onnx" if semantic_enabled is True else "off"
     if type(semantic_mode) is not str or semantic_mode not in SEMANTIC_MODES:
         raise ValueError("private debounce semantic mode is invalid")
     return semantic_mode
@@ -51,21 +111,32 @@ def resolve_semantic_mode(*, semantic_mode=None, semantic_enabled=False):
 @dataclass(frozen=True)
 class Policy:
     enabled: bool = True
-    min_seconds: float = 1.5
-    max_seconds: float = 4.0
-    total_seconds: float = 8.0
-    semantic_enabled: bool = False
-    semantic_mode: str = "off"
+    min_seconds: float = 1.2
+    max_seconds: float = 3.0
+    total_seconds: float = 10.0
+    semantic_enabled: bool = _UNSET  # type: ignore[assignment]
+    semantic_mode: str = _UNSET  # type: ignore[assignment]
+    preset: str = "balanced"
 
     def __post_init__(self):
-        if type(self.enabled) is not bool or type(self.semantic_enabled) is not bool:
+        if type(self.enabled) is not bool:
             raise ValueError("private debounce switch must be boolean")
-        if type(self.semantic_mode) is not str or self.semantic_mode not in SEMANTIC_MODES:
-            raise ValueError("private debounce semantic mode is invalid")
-        if self.semantic_mode == "off" and self.semantic_enabled:
-            object.__setattr__(self, "semantic_mode", "onnx")
-        elif self.semantic_mode != "off" and not self.semantic_enabled:
-            object.__setattr__(self, "semantic_enabled", True)
+        if type(self.preset) is not str or self.preset not in PRESET_MODES:
+            raise ValueError("private debounce preset is invalid")
+        if self.semantic_mode is _UNSET:
+            if self.semantic_enabled is _UNSET:
+                resolved_mode = "off"
+            else:
+                if type(self.semantic_enabled) is not bool:
+                    raise ValueError("private debounce switch must be boolean")
+                resolved_mode = "onnx" if self.semantic_enabled else "off"
+        else:
+            resolved_mode = resolve_semantic_mode(
+                semantic_mode=self.semantic_mode,
+                semantic_enabled=self.semantic_enabled,
+            )
+        object.__setattr__(self, "semantic_mode", resolved_mode)
+        object.__setattr__(self, "semantic_enabled", resolved_mode != "off")
         for name in ("min_seconds", "max_seconds", "total_seconds"):
             value = getattr(self, name)
             if type(value) not in (int, float) or not 0.01 <= value <= 120:
@@ -76,12 +147,35 @@ class Policy:
             raise ValueError("private debounce total is shorter than one window")
 
     @classmethod
-    def from_milliseconds(cls, enabled, minimum, maximum, total, *,
-                          semantic_enabled=False, semantic_mode=None):
-        mode = resolve_semantic_mode(semantic_mode=semantic_mode, semantic_enabled=semantic_enabled)
-        return cls(enabled=enabled, min_seconds=minimum / 1000,
-                   max_seconds=maximum / 1000, total_seconds=total / 1000,
-                   semantic_enabled=mode != "off", semantic_mode=mode)
+    def from_milliseconds(
+        cls,
+        enabled,
+        minimum,
+        maximum,
+        total,
+        *,
+        semantic_enabled=_UNSET,
+        semantic_mode=None,
+        preset=None,
+    ):
+        mode = resolve_semantic_mode(
+            semantic_mode=semantic_mode, semantic_enabled=semantic_enabled
+        )
+        inferred = infer_preset(minimum, maximum, total, mode)
+        resolved_preset = (
+            inferred
+            if preset is None
+            else ("custom" if preset != "custom" and preset != inferred else preset)
+        )
+        return cls(
+            enabled=enabled,
+            min_seconds=minimum / 1000,
+            max_seconds=maximum / 1000,
+            total_seconds=total / 1000,
+            semantic_enabled=mode != "off",
+            semantic_mode=mode,
+            preset=resolved_preset,
+        )
 
 
 def visible_characters(text):
@@ -89,33 +183,160 @@ def visible_characters(text):
     return max(1, sum(1 for char in str(text or "") if not char.isspace()))
 
 
+def content_characters(text) -> int:
+    """Count non-whitespace, non-punctuation content characters."""
+    count = 0
+    for char in str(text or ""):
+        if char.isspace():
+            continue
+        category = unicodedata.category(char)
+        if category and category[0] in ("P", "Z", "C"):
+            continue
+        count += 1
+    return count
+
+
+def has_deferral_or_media_cue(text) -> bool:
+    """Whether the message explicitly signals a pause or upcoming image/attachment."""
+    stripped = str(text or "").strip()
+    if not stripped:
+        return False
+    return bool(_DEFERRAL_OR_MEDIA_CUE_RE.search(stripped))
+
+
+def ends_incomplete(text) -> bool:
+    """Whether ``text`` ends with a continuation marker indicating an unfinished thought.
+
+    Hard continuation suffixes (ellipsis, comma, colon, dash) always signal
+    incompleteness. Soft trailing ``~``/``～`` marks a short playful opener as
+    incomplete (``<= 15`` visible chars), whereas on a ``> 15``-char complete
+    sentence it is a tone-softening particle and must not force ``max_seconds``.
+    """
+    raw = str(text or "").rstrip()
+    if raw.endswith(_HARD_INCOMPLETE_SUFFIXES):
+        return True
+    if raw.endswith(_SOFT_TRAILING_SUFFIXES):
+        body = raw.rstrip("~～").rstrip()
+        if not body or body.endswith(_HARD_INCOMPLETE_SUFFIXES) or content_characters(body) == 0:
+            return True
+        vlen = sum(1 for char in raw if not char.isspace())
+        return vlen <= _SOFT_SUFFIX_COMPLETE_MIN_CHARS
+    return False
+
+
+_ends_incomplete = ends_incomplete
+
+
 def _ends_complete(text):
     raw = str(text or "").rstrip()
-    return raw.endswith(("。", "！", "？", "!", "?", "\n"))
+    if raw.endswith(_TERMINAL_PUNCTUATION):
+        return True
+    if raw.endswith(_SOFT_TRAILING_SUFFIXES) and not ends_incomplete(raw):
+        return True
+    return False
 
 
-def _ends_incomplete(text):
-    raw = str(text or "").rstrip()
-    return raw.endswith(("，", ",", "、", "；", ";", "：", ":", "…", "..."))
+def is_short_or_bare_ambiguous(text) -> bool:
+    """Whether text is empty, bare punctuation, <=4 visible chars, or trailing-incomplete."""
+    stripped = str(text or "").strip()
+    if not stripped:
+        return True
+    if _ends_incomplete(stripped):
+        return True
+    if content_characters(stripped) == 0:
+        return True
+    return sum(1 for char in stripped if not char.isspace()) <= 4
 
 
-def quiet_seconds(text, policy):
-    """Return the adaptive quiet window for the latest message in the burst.
+def classify_turn_signal(
+    text,
+    *,
+    input_count: int = 1,
+    has_attachment: bool = False,
+    deferral_satisfied: bool = False,
+) -> str:
+    """Classify the latest burst input into a signal tier for adaptive endpointing."""
+    stripped = str(text or "").strip()
+    if deferral_satisfied and not has_deferral_or_media_cue(stripped):
+        return "deferral_released"
+    if has_deferral_or_media_cue(stripped):
+        return "deferral_cue"
+    if not stripped:
+        return "attachment_only" if has_attachment else "short_ambiguous"
+    if _ends_incomplete(stripped):
+        return "short_ambiguous"
+    vlen = sum(1 for char in stripped if not char.isspace())
+    if content_characters(stripped) == 0 or vlen <= 4:
+        return "short_ambiguous"
+    if vlen >= 15 or (vlen >= 6 and _ends_complete(stripped)):
+        return "clear_complete"
+    return "medium_open"
 
-    The result is always inside ``policy.min_seconds..policy.max_seconds``; the
-    caller adds the total ceiling measured from the first message.
+
+def quiet_seconds(
+    text,
+    policy,
+    *,
+    input_count: int = 1,
+    has_attachment: bool = False,
+    deferral_satisfied: bool = False,
+    settle_override_seconds: float | None = None,
+):
+    """Return the signal-tiered adaptive quiet window for the latest message in the burst.
+
+    Ordinary utterances stay within ``policy.min_seconds..policy.max_seconds``;
+    explicit deferral/media-coming cues expand up to ``6.0..8.0s`` (bounded by
+    ``policy.total_seconds``) and auto-release rapidly once the attachment arrives.
     """
     if not policy.enabled:
         return 0.0
+
+    signal = classify_turn_signal(
+        text,
+        input_count=input_count,
+        has_attachment=has_attachment,
+        deferral_satisfied=deferral_satisfied,
+    )
+    if signal == "deferral_cue":
+        if policy.total_seconds >= 6.0:
+            cue_wait = min(policy.total_seconds, max(policy.max_seconds, min(7.0, policy.total_seconds * 0.75)))
+            return max(6.0, cue_wait)
+        return min(policy.total_seconds, max(policy.max_seconds, policy.total_seconds * 0.75))
+
+    if settle_override_seconds is not None:
+        if signal == "deferral_released":
+            released = min(policy.min_seconds, 0.6) if policy.min_seconds > 0.6 else policy.min_seconds
+            return min(policy.total_seconds, max(0.01, min(float(settle_override_seconds), released)))
+        return min(policy.total_seconds, max(0.01, float(settle_override_seconds)))
+
     span = max(0.0, policy.max_seconds - policy.min_seconds)
-    ratio = min(1.0, visible_characters(text) / 60.0)
-    quiet = policy.max_seconds - span * ratio
-    if _ends_complete(text):
-        quiet -= 0.2
-    elif _ends_incomplete(text):
-        quiet += 0.3
+
+    if signal == "deferral_released":
+        return min(policy.min_seconds, 0.6) if policy.min_seconds > 0.6 else policy.min_seconds
+
+    if signal == "clear_complete":
+        quiet = (
+            policy.min_seconds
+            if _ends_complete(text)
+            else min(policy.max_seconds, policy.min_seconds + min(0.15, span * 0.12))
+        )
+    elif signal == "short_ambiguous":
+        stripped = str(text or "").strip()
+        if not stripped or _ends_incomplete(stripped) or content_characters(stripped) == 0:
+            quiet = policy.max_seconds
+        else:
+            quiet = policy.min_seconds + span * 0.88
+    elif signal == "attachment_only":
+        quiet = policy.min_seconds + span * 0.30
     else:
-        quiet += 0.2
+        vlen = visible_characters(text)
+        progress = min(1.0, max(0.0, (vlen - 5) / 10.0))
+        quiet = policy.min_seconds + span * (0.58 - 0.36 * progress)
+
+    if input_count >= 2 and span > 0:
+        burst_floor = policy.min_seconds + span * 0.40
+        quiet = max(quiet, burst_floor)
+
     return min(policy.max_seconds, max(policy.min_seconds, quiet))
 
 

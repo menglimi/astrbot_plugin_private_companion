@@ -549,6 +549,45 @@ class ProactiveCadenceEndToEndPipelineTests(ContactFixture, unittest.IsolatedAsy
         self.assertEqual(cadence2["posture"], "drop_fragment")
         self.assertIn(CADENCE_INSTRUCTION, req2.user_instruction)
 
+    async def test_classic_style_keeps_full_writing_after_long_delivered_messages(self):
+        app = await self.enabled()
+        self.settings(app, {
+            "dedup_enabled": False,
+            "max_contacts_24h": 20,
+            "proactive_expression_style": "classic_full",
+            "proactive_cadence_engine": "auto_jev",
+        }).unwrap()
+        laya = _FakeLayaService({
+            "proactive_posture": {"status": "ok", "choice": "drop_fragment"},
+            "proactive_ai_flavor": {"status": "ok", "choice": "ai_formulaic"},
+        })
+        app.attach_laya_decision(lambda _ctx: laya)
+
+        first = "刚才经过旧书店，看见橱窗里好多旅行笔记，纸角被阳光晒成了暖黄色。你还记得那本手绘地图吗？"
+        self.model_behavior = lambda _env: asyncio.sleep(0, result=answered(
+            json.dumps({"decision": "send", "text": first}, ensure_ascii=False)
+        ))
+        first_task = (await self.contact(app, self.opportunity("classic-first"))).unwrap().task
+        await self.delivery_state(app, first_task.task_id, "delivered")
+        self.advance(app, 10)
+
+        draft = "风从窗缝里溜了进来。我倚着窗台，把那几张没来得及寄出的明信片重新排了一遍，最后选出画着灯塔的那一张。"
+        self.model_behavior = lambda _env: asyncio.sleep(0, result=answered(
+            json.dumps({"decision": "send", "text": draft}, ensure_ascii=False)
+        ))
+        next_task = (await self.contact(app, self.opportunity("classic-next"))).unwrap().task
+        await self.delivery_state(app, next_task.task_id, "delivered")
+
+        request = self.called[-1].original
+        intent = json.loads(next(m.payload for m in request.context.materials if m.purpose == "contact_intent"))
+        cadence = intent["cadence"]
+        self.assertGreater(cadence["recent_avg_chars"], 35)
+        self.assertTrue(cadence["forbid_gang_opener"])
+        self.assertNotIn("soft_target_chars", cadence)
+        self.assertNotIn("posture", cadence)
+        self.assertEqual(self.sent[-1].text, draft)
+        self.assertEqual(self.light_judge_calls, [])
+
     async def test_auto_jev_natural_fast_pass_vs_ai_formulaic_single_polish_via_router(self):
         app = await self.enabled()
         self.settings(app, {

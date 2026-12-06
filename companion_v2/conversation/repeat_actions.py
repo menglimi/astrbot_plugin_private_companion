@@ -11,6 +11,8 @@ from .reset import boundary
 
 
 PREFIX = "conversation.group_repeat_actions.v1:"
+EVENT_RETENTION_SECONDS = 7 * 24 * 3600
+MAX_EVENT_RECORDS_PER_GROUP = 200
 
 
 class GroupRepeatActions:
@@ -33,6 +35,32 @@ class GroupRepeatActions:
         connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
             (key, json.dumps(record, ensure_ascii=False, sort_keys=True)))
+
+    @staticmethod
+    def _prune_event_ring(connection, state, current_key, at):
+        """Maintain a bounded 7-day / max-200 sliding ring of repeat event rows."""
+        ring = [
+            item for item in (state.get("event_keys") or [])
+            if isinstance(item, dict) and isinstance(item.get("key"), str) and item["key"]
+        ]
+        ring = [item for item in ring if item["key"] != current_key]
+        ring.append({"key": current_key, "at": stamp(at)})
+        kept = []
+        evict = []
+        for item in ring:
+            recorded = parse_moment(item.get("at"))
+            if (item["key"] != current_key and recorded is not None
+                    and (at - recorded).total_seconds() > EVENT_RETENTION_SECONDS):
+                evict.append(item["key"])
+            else:
+                kept.append(item)
+        if len(kept) > MAX_EVENT_RECORDS_PER_GROUP:
+            overflow = len(kept) - MAX_EVENT_RECORDS_PER_GROUP
+            evict.extend(item["key"] for item in kept[:overflow] if item["key"] != current_key)
+            kept = kept[overflow:]
+        for obsolete in evict:
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (obsolete,))
+        state["event_keys"] = kept
 
     def read(self, context, event_id):
         with self.runtime.transaction() as connection:
@@ -100,9 +128,21 @@ class GroupRepeatActions:
                         operation.update(action=action, state="planned", reason="repeat_" + action,
                             text=settings["group_repeat_interrupt_text"] if action == "interrupt" else text,
                             image_path=settings["group_repeat_interrupt_image_path"] if action == "interrupt" else "")
+            self._prune_event_ring(connection, state, operation_key, at)
             self._save(connection, key, state)
             self._save(connection, operation_key, operation)
             return dict(operation)
+
+    def skip(self, context, event_id, *, reason="laya_repeat_skip_serious") -> bool:
+        """Transition a planned repeat operation cleanly into skipped."""
+        with self.runtime.transaction() as connection:
+            operation_key = self._key(context, event_id)
+            saved = self._load(connection, operation_key)
+            if saved is None or saved.get("state") != "planned":
+                return False
+            saved.update(state="skipped", reason=str(reason or "repeat_skipped"))
+            self._save(connection, operation_key, saved)
+            return True
 
     def begin(self, context, event_id, *, used_today, limit):
         """Claim once and reserve quota; started or unknown sends never replay."""

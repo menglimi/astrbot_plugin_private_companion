@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..xiangqi import XiangqiGame
+from .context import structured_game_result
 
 
 MAX_MOVES = 512
@@ -41,4 +42,5 @@ def view(record: dict[str, Any], game: XiangqiGame) -> dict[str, Any]:
         state["legal_moves"] = []
     return {"game_id": record["game_id"], "game_type": "xiangqi",
             "status": record["status"], "state": state,
-            "moves": list(record["moves"][-24:]), "outcome": record["outcome"]}
+            "moves": list(record["moves"][-24:]), "outcome": record["outcome"],
+            "result": structured_game_result(record, state=state)}

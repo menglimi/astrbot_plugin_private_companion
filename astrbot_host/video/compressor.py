@@ -84,25 +84,9 @@ def video_capabilities_status() -> dict[str, bool]:
 
 def _kill_process_tree(process: subprocess.Popen) -> None:
     """Terminate a child ffmpeg/ffprobe process and any descendants."""
-    if process.poll() is not None:
-        return
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                check=False,
-            )
-        else:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-    except Exception:
-        try:
-            process.kill()
-        except Exception:
-            pass
+    from ..subprocess_kit import terminate_process_tree_sync
+
+    terminate_process_tree_sync(process, wait_timeout=3.0)
 
 
 def _run_subprocess(
@@ -110,26 +94,16 @@ def _run_subprocess(
     *,
     timeout: float,
 ) -> tuple[int, bytes, bytes]:
-    kwargs: dict = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    else:
-        kwargs["start_new_session"] = True
-    process = subprocess.Popen(args, **kwargs)
-    attach_process_to_host_job(process)
+    from ..subprocess_kit import run_managed_subprocess_sync
+
     try:
-        stdout, stderr = process.communicate(timeout=max(0.05, float(timeout)))
-        return process.returncode or 0, stdout or b"", stderr or b""
+        outcome = run_managed_subprocess_sync(
+            args,
+            timeout=max(0.05, float(timeout)),
+            host_job_attacher=attach_process_to_host_job,
+        )
+        return outcome.returncode, outcome.stdout, outcome.stderr
     except subprocess.TimeoutExpired:
-        _kill_process_tree(process)
-        try:
-            process.communicate(timeout=2)
-        except Exception:
-            pass
         raise TaskError("host_video_compress_timeout", "视频处理超时，请稍后重试或缩短视频。") from None
 
 

@@ -57,7 +57,6 @@ from . import humanized
 from . import mood
 from .continuity import (
     read_active_life_lease,
-    read_recent_self_utterances,
 )
 from .cycle_prompts import (
     MAINTENANCE as CYCLE_MAINTENANCE,
@@ -1209,7 +1208,7 @@ class StateMaintenance:
 
     def _idle_fingerprint(self, context, settings, token, now, *, calendar=None, activities=None,
                           sleep_execution=None, cycle_timeline=None, growth_refs=None,
-                          active_life_lease=None, recent_self_utterances=None):
+                          active_life_lease=None):
         if calendar is None:
             calendar = self._calendar(context, now)
         if activities is None:
@@ -1250,18 +1249,10 @@ class StateMaintenance:
         )
         if active_life_lease is None:
             active_life_lease = read_active_life_lease(self.runtime, context, now=now)
-        if recent_self_utterances is None:
-            recent_self_utterances = read_recent_self_utterances(self.runtime, context, now=now)
         lease_node = (
-            (active_life_lease.get("activity"), active_life_lease.get("updated_at"),
-             active_life_lease.get("locked_until"))
+            (active_life_lease["updated_at"], active_life_lease["locked_until"])
             if isinstance(active_life_lease, dict) else None
         )
-        utterance_nodes = [
-            (item.get("at"), item.get("scope_kind"), item.get("text"))
-            for item in (recent_self_utterances or ())
-            if isinstance(item, dict)
-        ]
         return digest({
             "settings_token": token,
             "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings)),
@@ -1271,7 +1262,6 @@ class StateMaintenance:
             "cycle": cycle_node,
             "growth": growth_refs,
             "life_lease": lease_node,
-            "self_utterances": utterance_nodes,
         })
 
     def _save_idle_fingerprint(self, connection, context, *, revision, settled_at, fingerprint):
@@ -1683,7 +1673,6 @@ class StateMaintenance:
         sleep_cfg = self.service.body_clock.sleep_settings(context)
         sleep_enabled = True if sleep_cfg is None else bool(sleep_cfg.get("sleep_enabled", False))
         active_life_lease = read_active_life_lease(self.runtime, context, now=now)
-        recent_self_utterances = read_recent_self_utterances(self.runtime, context, now=now)
         return {"context": context, "instruction": instruction, "request_id": request_id, "at": now,
             "revision": record["revision"] if record else 0, "record_hash": digest(record), "record": record,
             "previous": previous,
@@ -1699,7 +1688,6 @@ class StateMaintenance:
             "recent_dialogue": recent_dialogue, "dialogue_start": dialogue_start,
             "dialogue_stale": None if intervention else self._read_dialogue_stale(context),
             "active_life_lease": active_life_lease,
-            "recent_self_utterances": recent_self_utterances,
             "growth_refs": growth_refs, "skills_partial": skills_partial,
             "intervention": bool(intervention),
             "intervention_dialogue": intervention_dialogue,
@@ -2005,8 +1993,6 @@ class StateMaintenance:
             "simulation_history": job["simulation_history"],
             "recent_dialogue": job["recent_dialogue"],
             **({"active_life_lease": job["active_life_lease"]} if job.get("active_life_lease") else {}),
-            **({"recent_self_utterances": list(job["recent_self_utterances"])}
-               if job.get("recent_self_utterances") else {}),
             **({"dialogue_refresh_reason": "stale_by_dialogue"} if job.get("dialogue_stale") else {}),
             **({"dialogue_state_delta": job["dialogue_stale"]["state_delta"]}
                if isinstance(job.get("dialogue_stale"), dict) and job["dialogue_stale"].get("state_delta") else {}),
@@ -2150,8 +2136,7 @@ class StateMaintenance:
                     calendar=job["calendar"], activities=job["activities"],
                     sleep_execution=job["sleep_execution"],
                     cycle_timeline=job["cycle_timeline"], growth_refs=job["growth_refs"],
-                    active_life_lease=job.get("active_life_lease"),
-                    recent_self_utterances=job.get("recent_self_utterances"))
+                    active_life_lease=job.get("active_life_lease"))
                 committed_revision = receipt.get("revision") if isinstance(receipt, dict) else None
                 if type(committed_revision) is not int:
                     committed_revision = job["revision"] + 1

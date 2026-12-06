@@ -157,30 +157,51 @@ class CompressCache:
             except OSError:
                 self._remove_entry(video_path, meta_path)
 
+    STALE_TMP_SECONDS = 600.0
+
     @staticmethod
     def _atomic_write(target: Path, payload: bytes) -> None:
+        from ..subprocess_kit import atomic_replace_win_safe, unlink_win_safe
+
         fd, tmp_name = tempfile.mkstemp(prefix=".tmp-cv-", dir=str(target.parent))
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(payload)
-            os.replace(tmp_name, target)
+            atomic_replace_win_safe(tmp_name, target, retries=5)
         finally:
-            try:
-                if os.path.exists(tmp_name):
-                    os.remove(tmp_name)
-            except OSError:
-                pass
+            if os.path.exists(tmp_name):
+                unlink_win_safe(tmp_name)
 
     @staticmethod
     def _remove_entry(video_path: Path, meta_path: Path) -> None:
+        from ..subprocess_kit import unlink_win_safe
+
         for path in (video_path, meta_path):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            unlink_win_safe(path)
 
     def _prune_unlocked(self, root: Path) -> None:
+        from ..subprocess_kit import unlink_win_safe
+
         now = time.time()
+        # Reap stale temporary files left behind by interrupted writes.
+        try:
+            for tmp_path in root.glob(".tmp-cv-*"):
+                try:
+                    if now - tmp_path.stat().st_mtime > self.STALE_TMP_SECONDS:
+                        unlink_win_safe(tmp_path)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        # Reap orphan .meta.json files without a companion .mp4 payload.
+        try:
+            for meta_path in root.glob("*.meta.json"):
+                stem = meta_path.name[:-len(".meta.json")]
+                if not (root / f"{stem}.mp4").is_file():
+                    unlink_win_safe(meta_path)
+        except OSError:
+            pass
+
         entries: list[tuple[float, int, Path, Path]] = []
         total = 0
         try:

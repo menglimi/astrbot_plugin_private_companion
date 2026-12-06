@@ -31,10 +31,14 @@ FEELING_ONLY_STATE_INSTRUCTION = (
 _FEELING_ONLY_SLEEP_STATES = frozenset({"awake", "sleeping", "interrupted"})
 
 
-def project_feeling_only_simulation(simulation):
+def project_feeling_only_simulation(simulation, *, scope_kind=None):
     """Project existing maintained state to subjective feeling text only, with zero LLM calls."""
+    from companion_v2.foundation.refs import ScopeKind
+    from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
+
     if not isinstance(simulation, Mapping):
         return {"state": "unknown", "mode": "feeling_only"}
+    is_group = scope_kind is ScopeKind.GROUP
     raw_values = simulation.get("values")
     raw_values = raw_values if isinstance(raw_values, Mapping) else {}
     values = {}
@@ -45,7 +49,8 @@ def project_feeling_only_simulation(simulation):
         desc = mood_val.get("description")
         if isinstance(desc, str) and desc.strip():
             values["mood"] = " ".join(desc.split())[:120]
-    for key in ("sleep", "health", "hunger", "busy", "cycle"):
+    allowed_keys = ("sleep", "hunger", "busy") if is_group else ("sleep", "health", "hunger", "busy", "cycle")
+    for key in allowed_keys:
         val = raw_values.get(key)
         if isinstance(val, str) and val.strip():
             values[key] = " ".join(val.split())[:120]
@@ -53,11 +58,13 @@ def project_feeling_only_simulation(simulation):
     for item in (raw_values.get("conditions") or ()):
         if not isinstance(item, Mapping):
             continue
+        kind = item.get("kind")
+        if is_group and kind in ("cycle", "health"):
+            continue
         text = " ".join(str(item.get("text") or "").split())[:120]
         if not text:
             continue
         entry = {"text": text}
-        kind = item.get("kind")
         if isinstance(kind, str) and kind:
             entry["kind"] = kind
         conditions.append(entry)
@@ -74,6 +81,8 @@ def project_feeling_only_simulation(simulation):
         exec_state = sleep_exec.get("state")
         if isinstance(exec_state, str) and exec_state in _FEELING_ONLY_SLEEP_STATES:
             projected["sleep_execution"] = {"state": exec_state}
+    if is_group:
+        projected = PrivacyBoundaryEnforcer.strip_private_role_state(projected, scope_kind=ScopeKind.GROUP)
     return projected
 
 
@@ -146,6 +155,7 @@ class ConversationStateContext:
                     "schedule_simulation_mode": schedule_mode, "calendar": calendar,
                     **({"schedule_source": schedule_source} if schedule_source is not None else {})}
             activities = self.service.activity_context(context)
+            max_facets, max_chars = self._humanized_budget_overrides(context)
             return {"revision": state["revision"], "hash": digest(state), "activity_hash": digest(activities),
                 "projection_version": 3, "storage": self.service.records.storage(context),
                 "sleep": self.service.body_clock.reference(context),
@@ -155,6 +165,8 @@ class ConversationStateContext:
                 "schedule_simulation_mode": schedule_mode, "calendar": calendar,
                 **({"schedule_source": schedule_source} if schedule_source is not None else {}),
                 "humanized_intensity": self._intensity(context),
+                **({"humanized_max_facets": max_facets} if max_facets else {}),
+                **({"humanized_max_chars": max_chars} if max_chars else {}),
                 "state_injection_mode": self._injection_mode(context),
                 "cycle_hint_mode": self._cycle_hint_mode(context)}
         except TaskError:
@@ -169,6 +181,20 @@ class ConversationStateContext:
         except (TaskError, ValueError, KeyError):
             return None
         return value if type(value) is int and 0 <= value <= 100 else None
+
+    def _humanized_budget_overrides(self, context):
+        """Seal optional facet/char overrides bounded by humanized hard caps."""
+        try:
+            values, _token = self.service.settings(context)
+            raw_facets = values.get("humanized_state_max_facets", 0)
+            raw_chars = values.get("humanized_state_max_chars", 0)
+        except (TaskError, ValueError, KeyError):
+            return 0, 0
+        max_facets = (raw_facets if type(raw_facets) is int
+                      and 0 <= raw_facets <= humanized.MAX_HUMANIZED_FACETS else 0)
+        max_chars = (raw_chars if type(raw_chars) is int
+                     and 0 <= raw_chars <= humanized.MAX_HUMANIZED_CHARS else 0)
+        return max_facets, max_chars
 
     def _injection_mode(self, context):
         """Seal the reply state injection mode alongside the snapshot."""
@@ -213,9 +239,13 @@ class ConversationStateContext:
         # older sealed batches simply omit them and preserve their original semantics.
         sealed_fields = set(snapshot)
         sealed_fields.discard("humanized_intensity")
+        sealed_fields.discard("humanized_max_facets")
+        sealed_fields.discard("humanized_max_chars")
         sealed_fields.discard("state_injection_mode")
         sealed_fields.discard("cycle_hint_mode")
         intensity = snapshot.get("humanized_intensity")
+        humanized_max_facets = snapshot.get("humanized_max_facets", 0)
+        humanized_max_chars = snapshot.get("humanized_max_chars", 0)
         injection_mode = snapshot.get("state_injection_mode", DEFAULT_STATE_INJECTION_MODE)
         cycle_hint_mode = snapshot.get("cycle_hint_mode", DEFAULT_REPLY_CYCLE_HINT_MODE)
         schedule_fields = {"schedule_simulation_mode", "calendar", "schedule_source"}
@@ -225,6 +255,10 @@ class ConversationStateContext:
                 or base_fields not in (old_fields, fields, fields | {"projection_version"},
                     fields | {"projection_version", "storage", "sleep", "source"})
                 or intensity is not None and (type(intensity) is not int or not 0 <= intensity <= 100)
+                or (type(humanized_max_facets) is not int
+                    or not 0 <= humanized_max_facets <= humanized.MAX_HUMANIZED_FACETS)
+                or (type(humanized_max_chars) is not int
+                    or not 0 <= humanized_max_chars <= humanized.MAX_HUMANIZED_CHARS)
                 or (type(injection_mode) is not str or injection_mode not in STATE_INJECTION_MODES)
                 or (type(cycle_hint_mode) is not str or cycle_hint_mode not in REPLY_CYCLE_HINT_MODES)
                 or "projection_version" in snapshot and (type(snapshot["projection_version"]) is not int
@@ -264,9 +298,13 @@ class ConversationStateContext:
         calendar_items = self._calendar_items(calendar)
         if calendar_items:
             self._authorize_calendar_items(calendar_items, context, at)
+        from companion_v2.foundation.refs import ScopeKind
+        from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
+
+        scope_kind = getattr(getattr(context, "scope", None), "kind", None)
         feeling_only = injection_mode == "feeling_only" or intensity == 0
         if feeling_only:
-            projected_simulation = project_feeling_only_simulation(state)
+            projected_simulation = project_feeling_only_simulation(state, scope_kind=scope_kind)
             role_state_payload = {
                 "simulation": projected_simulation,
                 **({"activities": activities} if activities.get("items") else {}),
@@ -279,6 +317,10 @@ class ConversationStateContext:
                 if cycle_hint_mode == "off"
                 else state
             )
+            if scope_kind is ScopeKind.GROUP:
+                projected_simulation = PrivacyBoundaryEnforcer.strip_private_role_state(
+                    projected_simulation, scope_kind=ScopeKind.GROUP,
+                )
             role_state_payload = {
                 "simulation": projected_simulation,
                 "activities": activities,
@@ -286,6 +328,10 @@ class ConversationStateContext:
                    if snapshot.get("projection_version") in (2, 3) else {}),
             }
         dial_payload = {"intensity": intensity}
+        if humanized_max_facets:
+            dial_payload["max_facets"] = humanized_max_facets
+        if humanized_max_chars:
+            dial_payload["max_chars"] = humanized_max_chars
         if cycle_hint_mode != DEFAULT_REPLY_CYCLE_HINT_MODE:
             dial_payload["cycle_hint_mode"] = cycle_hint_mode
         result = (ContextContribution("role-state", "role.state", "role_state", ContributionState.READY,
@@ -410,7 +456,7 @@ class ConversationStateContext:
     @staticmethod
     def instruction(materials, *, cycle_guidance=None):
         blocks, simulations, schedules = [], [], []
-        intensity, cycle_hint_mode = None, DEFAULT_REPLY_CYCLE_HINT_MODE
+        intensity, max_facets, max_chars, cycle_hint_mode = None, 0, 0, DEFAULT_REPLY_CYCLE_HINT_MODE
         for item in materials:
             if item.purpose == "role_state":
                 simulations.append(json.loads(item.payload))
@@ -420,6 +466,12 @@ class ConversationStateContext:
                 try:
                     dial = json.loads(item.payload)
                     intensity = dial["intensity"]
+                    raw_facets = dial.get("max_facets", 0)
+                    raw_chars = dial.get("max_chars", 0)
+                    if type(raw_facets) is int and 0 <= raw_facets <= humanized.MAX_HUMANIZED_FACETS:
+                        max_facets = raw_facets
+                    if type(raw_chars) is int and 0 <= raw_chars <= humanized.MAX_HUMANIZED_CHARS:
+                        max_chars = raw_chars
                     raw_hint_mode = dial.get("cycle_hint_mode", DEFAULT_REPLY_CYCLE_HINT_MODE)
                     if type(raw_hint_mode) is str and raw_hint_mode in REPLY_CYCLE_HINT_MODES:
                         cycle_hint_mode = raw_hint_mode
@@ -444,6 +496,8 @@ class ConversationStateContext:
         blocks.extend(schedule_instruction(item, include_items=False) for item in schedules)
         if intensity:
             # Zero injects nothing at all; a positive dial adds one bounded block.
-            blocks.extend(humanized.instruction(projection["simulation"], intensity=intensity)
-                          for projection in simulations)
+            blocks.extend(humanized.instruction(
+                projection["simulation"], intensity=intensity,
+                max_facets=max_facets, max_chars=max_chars,
+            ) for projection in simulations)
         return "".join(blocks)

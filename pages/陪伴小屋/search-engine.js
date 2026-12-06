@@ -9,7 +9,7 @@
  */
 "use strict";
 (() => {
-  const PINYIN_BY_SYLLABLE = {"a":"啊阿","ai":"哀哎唉埃挨暧爱癌皑矮碍艾蔼隘霭","an":"俺安岸按暗案氨胺鞍","ang":"昂盎肮","ao":"傲凹奥懊敖澳熬翱袄","ba":"八叭吧坝巴扒把拔捌爸疤笆罢耙芭跋霸靶","bai":"佰拜摆柏白百稗败","ban":"伴办半扮扳拌搬斑板版班瓣绊般颁","bang":"傍帮梆棒榜磅绑膀蚌谤邦镑","bao":"保包堡宝报抱暴爆胞苞薄褒豹雹饱鲍","bei":"倍北卑备悲惫杯焙狈碑背被贝辈钡","ben":"奔本笨苯","beng":"崩泵甭绷蹦迸","bi":"壁币庇弊彼必敝比毕毖毙痹碧笔臂蓖蔽逼避鄙闭陛鼻","bian":"便卞变扁编贬辨辩辫边遍鞭","biao":"彪标膘表","bie":"别憋瘪鳖","bin":"宾彬摈斌滨濒","bing":"丙兵冰并柄炳病秉饼","bo":"伯剥勃博卜帛拨搏播波渤玻箔脖膊舶菠钵铂驳","bu":"不哺埠布怖捕步簿补部","ca":"擦","cai":"彩才材猜睬菜蔡裁财踩采","can":"参惨惭掺残灿蚕餐","cang":"仓沧舱苍藏","cao":"操曹槽糙草","ce":"侧册厕测策","ceng":"层曾蹭","cha":"叉察岔差插搽查碴茬茶诧","chai":"拆柴豺","chan":"产搀禅缠蝉谗铲阐颤馋","chang":"倡偿厂唱场尝常敞昌猖畅肠长","chao":"吵嘲巢抄朝潮炒超钞","che":"彻扯掣撤澈车","chen":"尘忱晨沉臣衬趁辰郴陈","cheng":"乘呈城惩成承撑橙澄秤称程诚逞骋","chi":"侈吃尺弛持斥池炽痴翅耻赤迟驰齿","chong":"充冲宠崇虫重","chou":"丑仇愁抽畴瞅稠筹绸臭踌酬","chu":"储出初厨处搐楚橱滁畜矗础触躇锄除雏","chuai":"揣","chuan":"串传喘川椽穿船","chuang":"创幢床疮窗闯","chui":"吹垂捶椎炊锤","chun":"唇春椿淳纯蠢醇","chuo":"戳绰","ci":"伺刺慈次此瓷疵磁茨词赐辞雌","cong":"丛从匆囱聪葱","cou":"凑","cu":"促簇粗醋","cuan":"窜篡蹿","cui":"催崔摧淬瘁粹翠脆","cun":"存寸村","cuo":"挫措搓撮磋错","da":"大打搭瘩答达","dai":"代傣呆带待怠戴歹殆袋贷逮","dan":"丹但单惮担掸旦氮淡耽胆蛋诞郸","dang":"党当挡档荡","dao":"倒刀到导岛悼捣盗祷稻蹈道","de":"得德的","deng":"凳灯登瞪等蹬邓","di":"低地堤嫡帝底弟抵敌涤滴狄笛第缔翟蒂迪递","dian":"佃典垫奠巅店惦掂殿淀滇点电甸碘靛颠","diao":"凋刁叼吊掉碉钓雕","die":"叠爹碟蝶谍跌迭","ding":"丁叮定盯订钉锭顶鼎","diu":"丢","dong":"东侗冬冻动恫懂栋洞董","dou":"兜抖斗痘豆逗都陡","du":"堵妒度杜毒渡犊独督睹肚读赌镀","duan":"断段短端缎锻","dui":"兑堆对队","dun":"吨囤墩敦盾蹲遁钝顿","duo":"剁哆垛堕多夺惰掇朵舵跺躲","e":"俄厄娥峨恶扼蛾讹遏鄂额饿鹅","en":"恩","er":"二儿尔洱而耳贰饵","fa":"乏伐发法珐筏罚阀","fan":"凡反帆樊泛烦犯番矾繁翻范藩贩返钒饭","fang":"仿坊妨房放方纺肪芳访防","fei":"匪吠啡废沸肥肺菲诽费非飞","fen":"份分吩坟奋忿愤氛汾焚粉粪纷芬酚","feng":"丰冯凤奉封峰枫烽疯缝蜂讽逢锋风","fou":"否","fu":"付伏佛俘俯傅副咐复夫妇孵富幅府弗扶抚拂敷斧服氟浮涪父甫福符缚肤腐腑腹袱覆讣负赋赴辅辐釜阜附","ga":"嘎噶","gai":"改概溉盖该钙","gan":"干感敢杆柑甘秆竿肝赣赶","gang":"冈刚岗杠港纲缸肛钢","gao":"告搞皋稿篙糕羔膏镐高","ge":"个個割各咯哥戈搁格歌疙胳葛铬阁隔革鸽","gei":"给","gen":"根跟","geng":"埂庚更梗羹耕耿","gong":"供公共功宫工巩弓恭拱攻汞贡躬龚","gou":"勾垢够构沟狗苟购钩","gu":"估古咕固姑孤故沽箍股菇蛊谷辜雇顾骨鼓","gua":"刮剐寡挂瓜褂","guai":"乖怪拐","guan":"关冠官惯棺灌管罐观贯馆","guang":"光广逛","gui":"傀刽圭归柜桂炔瑰癸硅规诡贵跪轨闺鬼龟","gun":"棍滚辊","guo":"国果裹过郭锅","ha":"哈蛤","hai":"亥孩害氦海骇骸","han":"函含喊寒悍憨憾捍撼旱汉汗涵焊罕翰邯酣韩","hang":"夯杭航","hao":"号嚎壕好毫浩耗號豪貉郝","he":"何合呵和喝核河涸盒禾荷菏褐贺赫阂鹤","hei":"嘿黑","hen":"很恨狠痕","heng":"亨哼恒桁横衡","hong":"哄宏弘洪烘红虹轰鸿","hou":"侯候厚后吼喉猴","hu":"乎互呼唬壶弧忽户护沪湖狐琥瑚糊胡葫虎蝴","hua":"划化华哗滑猾画花话","huai":"坏徊怀槐淮","huan":"唤宦幻患换桓欢涣焕环痪缓豢还","huang":"凰幌恍惶慌晃煌皇磺簧荒蝗谎黄","hui":"会卉回徽恢悔惠慧挥晦毁汇灰烩秽绘蛔讳诲贿辉","hun":"婚昏浑混荤魂","huo":"伙惑或活火祸获豁货霍","ji":"伎冀几击剂即及吉圾基妓姬嫉季寂寄己忌急悸技挤既机极棘汲济激畸疾祭积稽箕籍级纪继绩缉肌脊蓟藉计讥记辑迹际集饥鸡","jia":"价佳假加嘉夹嫁家岬架枷甲稼茄荚贾钾颊驾","jian":"件俭健兼减剑剪坚奸尖建拣捡柬检歼涧渐溅煎监硷碱笺简箭缄肩舰艰茧荐见贱践鉴键间饯","jiang":"僵匠奖姜将桨江浆疆蒋讲酱降","jiao":"交侥剿叫娇搅教校椒浇焦狡矫礁窖绞缴胶脚蕉轿较郊酵铰饺骄","jie":"介借劫姐届戒截捷接揭杰洁界疥皆睫秸竭结节芥街解诫阶","jin":"仅今劲尽巾斤晋津浸烬禁筋紧襟谨近进金锦靳","jing":"井京兢净境径惊敬景晶痉睛竞竟粳精经茎荆警镜阱靖静颈鲸","jiong":"炯窘","jiu":"久九厩咎就揪救旧灸玖疚究纠臼舅舊酒韭","ju":"举俱具剧句咀局居巨惧拒拘据桔橘沮炬狙疽矩聚菊距踞锯鞠驹","juan":"倦卷娟捐眷绢鹃","jue":"倔决嚼抉掘撅攫爵绝觉角诀","jun":"俊军君均峻浚竣菌郡钧骏","ka":"卡咖喀","kai":"凯开慨揩楷","kan":"刊勘坎堪槛看瞰砍","kang":"亢康慷扛抗炕糠","kao":"拷烤考靠","ke":"克刻可咳坷壳客柯棵渴磕科苛课颗","ken":"啃垦恳肯","keng":"吭坑","kong":"孔恐控空","kou":"口寇扣抠","ku":"哭库枯窟苦裤酷","kua":"垮夸挎胯跨","kuai":"侩块快筷","kuan":"宽款","kuang":"况匡旷框狂眶矿筐","kui":"亏奎岿愧溃盔窥葵馈魁","kun":"困坤捆昆","kuo":"廓扩括阔","la":"啦喇垃拉腊蜡辣","lai":"来莱赖","lan":"兰婪懒拦揽栏滥澜烂篮缆蓝览谰阑","lang":"廊朗榔浪狼琅郎","lao":"佬劳姥捞涝潦烙牢老酪","le":"乐了肋","lei":"儡勒垒擂泪磊类累蕾镭雷","leng":"冷棱楞","li":"丽例俐傈利力励历厉厘吏哩曆李栗梨沥漓犁狸理璃痢砾礼离立篱粒荔莉里隶鲤黎","lia":"俩","lian":"帘廉怜恋敛涟炼练联脸莲连链镰","liang":"两亮凉晾梁粮粱良谅辆量","liao":"僚寥廖撂撩料燎疗聊辽镣","lie":"冽列劣烈猎裂","lin":"临凛吝拎林淋琳磷粼赁邻霖鳞","ling":"令伶凌另岭灵玲羚菱铃陵零领龄","liu":"六刘柳榴流浏溜琉留瘤硫馏","long":"咙垄拢窿笼聋胧陇隆龙","lou":"娄搂楼漏篓陋","lu":"卢卤庐录戮掳潞炉碌禄芦虏赂路辘陆露颅鲁鹿麓","luan":"乱卵孪峦挛滦","lun":"仑伦抡沦纶论轮","luo":"洛箩络罗萝落螺裸逻锣骆骡","lv":"侣吕屡履律旅氯滤率绿缕虑铝驴","lve":"掠略","ma":"吗嘛妈玛码蚂马骂麻","mai":"买卖埋脉迈霾麦","man":"慢曼满漫瞒蔓蛮谩馒","mang":"忙氓盲芒茫莽","mao":"冒卯帽毛猫矛茂茅貌贸铆锚","me":"么","mei":"妹媒媚寐昧枚梅每没煤玫眉美酶镁霉","men":"们门闷","meng":"孟朦梦檬猛盟萌蒙锰","mi":"密幂弥泌眯秘米糜蜜觅谜谧迷醚靡","mian":"免冕勉娩棉眠绵缅面","miao":"妙庙描渺瞄秒苗藐","mie":"灭蔑","min":"悯抿敏民皿闽","ming":"名命明螟铭鸣","miu":"谬","mo":"墨寞抹摩摸摹末模沫漠磨膜莫蘑陌魔默","mou":"某牟谋","mu":"亩募墓姆幕慕拇暮木母牡牧目睦穆","n":"嗯","na":"呐哪娜拿纳那钠","nai":"乃奈奶氖耐","nan":"南男难","nang":"囊","nao":"恼挠淖脑闹","ne":"呢","nei":"内馁","nen":"嫩","neng":"能","ni":"你倪匿妮尼拟昵泥溺腻逆霓","nian":"年廿念拈捻撵碾蔫辗","niang":"娘酿","niao":"尿鸟","nie":"啮孽捏涅聂镊镍","nin":"您","ning":"凝宁拧柠泞狞","niu":"扭牛纽钮","nong":"农弄浓脓農","nu":"努奴怒","nuan":"暖","nuo":"懦挪糯诺","nv":"女","nve":"疟虐","o":"哦","ou":"偶呕欧殴沤耦藕鸥","pa":"啪帕怕爬琶趴","pai":"徘拍排派湃牌","pan":"判叛攀潘畔盘盼磐","pang":"乓庞旁耪胖","pao":"刨咆抛泡炮袍跑","pei":"佩呸培沛胚裴赔配陪","pen":"喷盆","peng":"彭抨捧朋棚澎烹砰硼碰篷膨蓬鹏","pi":"僻劈匹啤坯屁批披毗琵疲痞癖皮砒脾譬辟霹","pian":"偏片篇骗","piao":"漂瓢票飘","pie":"撇瞥","pin":"品拼聘贫频","ping":"乒凭坪屏平瓶苹萍评","po":"坡婆泊泼珀破粕迫颇魄","pou":"剖","pu":"仆圃埔扑普曝朴浦瀑脯莆菩葡蒲谱铺","qi":"七乞企其凄启器奇契妻岂崎弃戚旗期柒栖棋欺歧气汽沏泣漆畦砌祁祈脐讫起迄骑齐","qia":"恰掐洽","qian":"乾仟前千堑嵌扦欠歉浅潜牵签谦谴迁遣钎钱钳铅黔","qiang":"呛墙强抢枪羌腔蔷","qiao":"乔侨俏峭巧悄撬敲桥橇瞧窍翘锹鞘","qie":"且切怯窃","qin":"亲侵勤寝擒沁琴禽秦芹钦","qing":"倾卿庆情擎晴氢氰清请轻青顷","qiong":"琼穷","qiu":"丘囚求泅球秋邱酋","qu":"区去取娶屈曲渠蛆趋趣躯驱龋","quan":"全券劝圈拳权泉犬痊醛颧","que":"却榷瘸确缺雀鹊","qun":"群裙","ran":"冉染然燃","rang":"嚷壤攘瓤让","rao":"扰绕饶","re":"惹热","ren":"人仁任刃壬妊忍纫认韧","reng":"仍扔","ri":"日","rong":"冗容戎溶熔绒茸荣蓉融","rou":"揉柔肉","ru":"乳儒入如孺汝茹蠕褥辱","ruan":"软阮","rui":"瑞蕊锐","run":"润閏闰","ruo":"弱若","sa":"卅撒洒萨","sai":"塞腮赛鳃","san":"三伞叁散","sang":"丧嗓桑","sao":"嫂扫搔骚","se":"涩瑟色","sen":"森","seng":"僧","sha":"傻刹厦啥杀沙煞砂纱莎","shai":"晒筛","shan":"删善山扇擅杉汕煽珊缮膳苫衫赡闪陕","shang":"上伤商墒尚晌裳赏","shao":"勺哨少捎梢烧稍绍芍邵韶","she":"奢射慑摄涉社舌舍蛇设赊赦","shen":"什伸呻娠婶审慎沈深渗甚申砷神绅肾身","sheng":"剩升圣声牲生甥盛省绳胜","shi":"世事仕使侍势匙十史嗜噬士失始实室尸屎市师式恃拭拾施时是柿氏湿狮矢石示虱蚀视誓识试诗适逝释食饰驶","shou":"兽受售守寿手授收瘦首","shu":"书叔墅孰属庶恕戍抒数暑曙术束枢树梳殊淑漱熟疏竖署舒蔬薯蜀赎输述黍鼠","shua":"刷耍","shuai":"帅摔甩衰","shuan":"拴栓","shuang":"双爽霜","shui":"水睡税谁","shun":"吮瞬舜顺","shuo":"朔烁硕说","si":"丝似司嗣嘶四寺巳思撕斯死私肆饲","song":"宋怂松耸讼诵送颂","sou":"嗽搜擞艘","su":"俗僳塑宿溯粟素肃苏诉速酥","suan":"算蒜酸","sui":"岁碎祟穗绥虽遂隋随隧髓","sun":"孙损笋","suo":"唆所梭琐索缩蓑锁","ta":"他塌塔她它挞榻獭踏蹋","tai":"台太态抬汰泰胎苔酞","tan":"叹坍坛坦弹探摊檀毯滩潭炭痰瘫碳袒谈谭贪","tang":"倘唐堂塘搪棠汤淌烫糖膛趟躺","tao":"套掏桃涛淘滔绦萄讨逃陶","te":"特","teng":"疼腾藤誊","ti":"体剃剔啼嚏屉惕提替梯涕踢蹄锑题","tian":"填天恬添甜田腆舔","tiao":"挑条眺调跳迢","tie":"帖贴铁","ting":"亭停厅听庭廷挺汀烃艇","tong":"同彤捅桐桶痛瞳童筒统通酮铜","tou":"偷头投透骰","tu":"兔凸吐图土屠徒涂秃突途","tuan":"团湍","tui":"推腿蜕褪退颓","tun":"吞屯臀","tuo":"唾坨妥托拓拖椭脱陀驮驼鸵","wa":"哇娃挖洼瓦蛙袜","wai":"外歪","wan":"万丸婉完宛弯惋挽晚湾烷玩皖碗腕豌顽","wang":"亡妄往忘旺望枉汪王网","wei":"为伟伪位卫危味唯喂围委威尉尾巍微惟慰未桅渭潍畏纬维胃苇萎蔚谓违韦魏","wen":"吻文温瘟稳紊纹蚊问闻","weng":"嗡瓮翁","wo":"卧我挝握斡沃涡窝蜗","wu":"乌五伍侮兀务勿午吴吾呜坞屋巫悟戊捂无晤梧武毋污物舞芜诬误钨雾","xi":"习吸喜嘻夕媳希席息悉惜戏昔晰析檄汐洗溪烯熄熙牺犀矽硒稀系细膝袭西铣锡隙","xia":"下侠匣吓夏峡暇狭瞎虾辖霞","xian":"仙先县咸嫌宪弦掀显涎献现纤线羡腺舷衔贤锨闲限险陷馅鲜","xiang":"乡享像厢向响巷想橡湘相祥箱翔襄详象镶项香","xiao":"哮啸嚣孝宵小效晓消淆硝笑肖萧销霄","xie":"些写协卸屑懈挟携斜械楔歇泄泻胁蝎蟹谐谢邪鞋","xin":"信心忻新欣芯薪衅辛锌","xing":"兴刑型姓幸形性惺星杏猩腥行邢醒","xiong":"兄凶匈汹熊胸雄","xiu":"休修嗅朽秀绣羞袖锈","xu":"叙吁嘘墟婿序徐恤戌旭絮绪续蓄虚许酗需须","xuan":"喧宣悬旋暄渲玄癣眩绚轩选","xue":"削学穴薛血雪靴","xun":"勋寻巡循旬殉汛熏薰训讯询迅逊驯","ya":"丫亚压呀哑崖押涯牙芽蚜衙讶轧雅鸦鸭","yan":"严厌咽唁堰奄宴岩延彦掩檐沿淹演炎烟焉焰燕盐眼研砚艳蜒衍言谚阉阎雁颜验","yang":"仰佯养央扬杨样殃氧洋漾疡痒秧羊阳陽鸯","yao":"咬妖姚尧摇瑶窑耀腰舀药要谣遥邀钥","ye":"业也冶叶噎夜掖曳椰液爷耶腋野页","yi":"一义乙亦亿以仪伊依倚医壹夷姨宜屹已异彝役忆意抑揖易椅毅沂溢漪疑疫益矣移绎翌翼肄胰臆艺蚁衣裔议译诣谊逸遗邑铱颐","yin":"印吟因姻寅尹引殷淫茵荫银阴陰隐音饮","ying":"婴应影映樱盈硬缨英荧莹萤营蝇赢迎颖鹰","yo":"哟","yong":"佣勇咏庸恿拥永泳涌用痈臃蛹踊雍","you":"优佑又友右尤幼幽忧悠有油游犹由诱邮酉釉铀","yu":"与予于余俞喻域娱宇寓屿峪御愈愉愚榆欲浴淤渔渝狱玉盂禹羽育舆芋虞裕誉语豫迂逾遇郁阈隅雨预驭鱼","yuan":"元冤原员园圆垣怨愿援渊源猿缘苑袁辕远院鸳","yue":"岳悦曰月粤约越跃阅","yun":"云允匀孕晕耘蕴运郧酝陨韵","za":"匝咋杂砸","zai":"仔再哉在宰栽灾载","zan":"咱攒暂赞","zang":"脏葬赃","zao":"凿噪早枣澡灶燥皂糟藻蚤躁造遭","ze":"则择泽责","zei":"贼","zen":"怎","zeng":"增憎赠","zha":"乍喳扎札柞栅榨渣炸眨诈铡闸","zhai":"债宅寨摘斋窄","zhan":"占展崭战斩栈毡沾湛盏瞻站粘绽蘸詹","zhang":"丈仗帐张彰掌杖樟涨漳瘴章胀账障","zhao":"兆召找招昭沼照爪罩肇赵","zhe":"哲折浙着者蔗蛰辙这遮锗","zhen":"侦帧振斟枕珍甄疹真砧臻诊贞针镇阵震","zheng":"争征怔拯挣政整正狰症睁蒸证郑","zhi":"之侄值制只吱址峙帜志执指挚掷支旨智枝植止殖汁治滞炙痔直知秩稚窒纸织置职肢脂至致芝蜘质趾","zhong":"中仲众忠盅种终肿衷钟","zhou":"周咒宙州帚昼洲皱粥肘舟诌轴骤","zhu":"主住助嘱拄朱柱株注烛煮猪珠瞩祝竹筑著蛀蛛诛诸贮逐铸驻","zhua":"抓","zhuai":"拽","zhuan":"专撰砖篆赚转","zhuang":"壮妆庄撞桩状装","zhui":"坠缀赘追锥","zhun":"准谆","zhuo":"卓啄拙捉桌浊灼茁酌","zi":"兹咨姿子字孜淄渍滋滓籽紫自资","zong":"宗总棕纵综踪鬃","zou":"奏揍走邹","zu":"卒族祖租组诅足阻","zuan":"纂钻","zui":"嘴最罪醉","zun":"尊遵","zuo":"佐作做坐左座昨琢"};
+  const PINYIN_BY_SYLLABLE = {"a":"啊阿","ai":"哀哎唉埃挨暧爱癌皑矮碍艾蔼隘霭","an":"俺安岸按暗案氨胺鞍","ang":"昂盎肮","ao":"傲凹奥懊敖澳熬翱袄","ba":"八叭吧坝巴扒把拔捌爸疤笆罢耙芭跋霸靶","bai":"佰拜摆柏白百稗败","ban":"伴办半扮扳拌搬斑板版班瓣绊般颁","bang":"傍帮梆棒榜磅绑膀蚌谤邦镑","bao":"保包堡宝报抱暴爆胞苞薄褒豹雹饱鲍","bei":"倍北卑备悲惫杯焙狈碑背被贝辈钡","ben":"奔本笨苯","beng":"崩泵甭绷蹦迸","bi":"壁币庇弊彼必敝比毕毖毙痹碧笔臂蓖蔽逼避鄙闭陛鼻","bian":"便卞变扁编贬辨辩辫边遍鞭","biao":"彪标膘表","bie":"别憋瘪鳖","bin":"宾彬摈斌滨濒","bing":"丙兵冰并柄炳病秉饼","bo":"伯剥勃博卜帛拨搏播波渤玻箔脖膊舶菠钵铂驳","bu":"不哺埠布怖捕步簿补部","ca":"擦","cai":"彩才材猜睬菜蔡裁财踩采","can":"参惨惭掺残灿蚕餐","cang":"仓沧舱苍藏","cao":"操曹槽糙草","ce":"侧册厕测策","ceng":"层曾蹭","cha":"叉察岔差插搽查碴茬茶诧","chai":"拆柴豺","chan":"产搀禅缠蝉谗铲阐颤馋","chang":"倡偿厂唱场尝常敞昌猖畅肠长","chao":"吵嘲巢抄朝潮炒超钞","che":"彻扯掣撤澈车","chen":"尘忱晨沉臣衬趁辰郴陈","cheng":"乘呈城惩成承撑橙澄秤称程诚逞骋","chi":"侈吃尺弛持斥池炽痴翅耻赤迟驰齿","chong":"充冲宠崇虫重","chou":"丑仇愁抽畴瞅稠筹绸臭踌酬","chu":"储出初厨处搐楚橱滁畜矗础触躇锄除雏","chuai":"揣","chuan":"串传喘川椽穿船","chuang":"创幢床疮窗闯","chui":"吹垂捶椎炊锤","chun":"唇春椿淳纯蠢醇","chuo":"戳绰","ci":"伺刺慈次此瓷疵磁茨词赐辞雌","cong":"丛从匆囱聪葱","cou":"凑","cu":"促簇粗醋","cuan":"窜篡蹿","cui":"催崔摧淬瘁粹翠脆","cun":"存寸村","cuo":"挫措搓撮磋错","da":"大打搭瘩答达","dai":"代傣呆带待怠戴歹殆袋贷逮","dan":"丹但单惮担掸旦氮淡耽胆蛋诞郸","dang":"党当挡档荡","dao":"倒刀到导岛悼捣盗祷稻蹈道","de":"得德的","deng":"凳灯登瞪等蹬邓","di":"低地堤嫡帝底弟抵敌涤滴狄笛第缔翟蒂迪递","dian":"佃典垫奠巅店惦掂殿淀滇点电甸碘靛颠","diao":"凋刁叼吊掉碉钓雕","die":"叠爹碟蝶谍跌迭","ding":"丁叮定盯订钉锭顶鼎","diu":"丢","dong":"东侗冬冻动恫懂栋洞董","dou":"兜抖斗痘豆逗都陡","du":"堵妒度杜毒渡犊独督睹肚读赌镀","duan":"断段短端缎锻","dui":"兑堆对队","dun":"吨囤墩敦盾蹲遁钝顿","duo":"剁哆垛堕多夺惰掇朵舵跺躲","e":"俄厄娥峨恶扼蛾讹遏鄂额饿鹅","en":"恩","er":"二儿尔洱而耳贰饵","fa":"乏伐发法珐筏罚阀","fan":"凡反帆樊泛烦犯番矾繁翻范藩贩返钒饭","fang":"仿坊妨房放方纺肪芳访防","fei":"匪吠啡废沸肥肺菲诽费非飞","fen":"份分吩坟奋忿愤氛汾焚粉粪纷芬酚","feng":"丰冯凤奉封峰枫烽疯缝蜂讽逢锋风","fou":"否","fu":"付伏佛俘俯傅副咐复夫妇孵富幅府弗扶抚拂敷斧服氟浮涪父甫福符缚肤腐腑腹袱覆讣负赋赴辅辐釜阜附","ga":"嘎噶","gai":"改概溉盖该钙","gan":"干感敢杆柑甘秆竿肝赣赶","gang":"冈刚岗杠港纲缸肛钢","gao":"告搞皋稿篙糕羔膏镐高","ge":"个個割各咯哥戈搁格歌疙胳葛铬阁隔革鸽","gei":"给","gen":"根跟","geng":"埂庚更梗羹耕耿","gong":"供公共功宫工巩弓恭拱攻汞贡躬龚","gou":"勾垢够构沟狗苟购钩","gu":"估古咕固姑孤故沽箍股菇蛊谷辜雇顾骨鼓","gua":"刮剐寡挂瓜褂","guai":"乖怪拐","guan":"关冠官惯棺灌管罐观贯馆","guang":"光广逛","gui":"傀刽圭归柜桂炔瑰癸硅规诡贵跪轨闺鬼龟","gun":"棍滚辊","guo":"国果裹过郭锅","ha":"哈蛤","hai":"亥孩害氦海骇骸","han":"函含喊寒悍憨憾捍撼旱汉汗涵焊罕翰邯酣韩","hang":"夯杭航","hao":"号嚎壕好毫浩耗號豪貉郝","he":"何合呵和喝核河涸盒禾荷菏褐贺赫阂鹤","hei":"嘿黑","hen":"很恨狠痕","heng":"亨哼恒桁横衡","hong":"哄宏弘洪烘红虹轰鸿","hou":"侯候厚后吼喉猴","hu":"乎互呼唬壶弧忽户护沪湖狐琥瑚糊胡葫虎蝴","hua":"划化华哗滑猾画花话","huai":"坏徊怀槐淮","huan":"唤宦幻患换桓欢涣焕环痪缓豢还","huang":"凰幌恍惶慌晃煌皇磺簧荒蝗谎黄","hui":"会卉回徽恢悔惠慧挥晦毁汇灰烩秽绘蛔讳诲贿辉","hun":"婚昏浑混荤魂","huo":"伙惑或活火祸获豁货霍","ji":"伎冀几击剂即及吉圾基妓姬嫉季寂寄己忌急悸技挤既机极棘汲济激畸疾祭积稽箕籍级纪继绩缉肌脊蓟藉计讥记辑迹际集饥鸡","jia":"价佳假加嘉夹嫁家岬架枷甲稼茄荚贾钾颊驾","jian":"件俭健兼减剑剪坚奸尖建拣捡柬检歼涧渐溅煎监硷碱笺简箭缄肩舰艰茧荐见贱践鉴键间饯","jiang":"僵匠奖姜将桨江浆疆蒋讲酱降","jiao":"交侥剿叫娇搅教校椒浇焦狡矫礁窖绞缴胶脚蕉轿较郊酵铰饺骄","jie":"介借劫姐届戒截捷接揭杰洁界疥皆睫秸竭结节芥街解诫阶","jin":"仅今劲尽巾斤晋津浸烬禁筋紧襟谨近进金锦靳","jing":"井京兢净境径惊敬景晶痉睛竞竟粳精经茎荆警镜阱靖静颈鲸","jiong":"炯窘","jiu":"久九厩咎就揪救旧灸玖疚究纠臼舅舊酒韭","ju":"举俱具剧句咀局居巨惧拒拘据桔橘沮炬狙疽矩聚菊距踞锯鞠驹","juan":"倦卷娟捐眷绢鹃","jue":"倔决嚼抉掘撅攫爵绝觉角诀","jun":"俊军君均峻浚竣菌郡钧骏","ka":"卡咖喀","kai":"凯开慨揩楷","kan":"刊勘坎堪槛看瞰砍","kang":"亢康慷扛抗炕糠","kao":"拷烤考靠","ke":"克刻可咳坷壳客柯棵渴磕科苛课颗","ken":"啃垦恳肯","keng":"吭坑","kong":"孔恐控空","kou":"口寇扣抠","ku":"哭库枯窟苦裤酷","kua":"垮夸挎胯跨","kuai":"侩块快筷","kuan":"宽款","kuang":"况匡旷框狂眶矿筐","kui":"亏奎岿愧溃盔窥葵馈魁","kun":"困坤捆昆","kuo":"廓扩括阔","la":"啦喇垃拉腊蜡辣","lai":"来莱赖","lan":"兰婪懒拦揽栏滥澜烂篮缆蓝览谰阑","lang":"廊朗榔浪狼琅郎","lao":"佬劳姥捞涝潦烙牢老酪","le":"乐了肋","lei":"儡勒垒擂泪磊类累蕾镭雷","leng":"冷棱楞","li":"丽例俐傈利力励历厉厘吏哩曆李栗梨沥漓犁狸理璃痢砾礼离立篱粒荔莉里隶鲤黎","lia":"俩","lian":"帘廉怜恋敛涟炼练联脸莲连链镰","liang":"两亮凉晾梁粮粱良谅辆量","liao":"僚寥廖撂撩料燎疗聊辽镣","lie":"冽列劣烈猎裂","lin":"临凛吝拎林淋琳磷粼赁邻霖鳞","ling":"令伶凌另岭灵玲羚菱铃陵零领龄","liu":"六刘柳榴流浏溜琉留瘤硫馏","long":"咙垄拢窿笼聋胧陇隆龙","lou":"娄搂楼漏篓陋","lu":"卢卤庐录戮掳潞炉碌禄芦虏赂路辘陆露颅鲁鹿麓","luan":"乱卵孪峦挛滦","lun":"仑伦抡沦纶论轮","luo":"洛箩络罗萝落螺裸逻锣骆骡","lv":"侣吕屡履律旅氯滤率绿缕虑铝驴","lve":"掠略","ma":"吗嘛妈玛码蚂马骂麻","mai":"买卖埋脉迈霾麦","man":"慢曼满漫瞒蔓蛮谩馒","mang":"忙氓盲芒茫莽","mao":"冒卯帽毛猫矛茂茅貌贸铆锚","me":"么","mei":"妹媒媚寐昧枚梅每没煤玫眉美酶镁霉","men":"们门闷","meng":"孟朦梦檬猛盟萌蒙锰","mi":"密幂弥泌眯秘米糜蜜觅谜谧迷醚靡","mian":"免冕勉娩棉眠绵缅面","miao":"妙庙描渺瞄秒苗藐","mie":"灭蔑","min":"悯抿敏民皿闽","ming":"名命明螟铭鸣","miu":"谬","mo":"墨寞抹摩摸摹末模沫漠磨膜莫蘑陌魔默","mou":"某牟谋","mu":"亩募墓姆幕慕拇暮木母牡牧目睦穆","n":"嗯","na":"呐哪娜拿纳那钠","nai":"乃奈奶氖耐","nan":"南男难","nang":"囊","nao":"恼挠淖脑闹","ne":"呢","nei":"内馁","nen":"嫩","neng":"能","ni":"你倪匿妮尼拟昵泥溺腻逆霓","nian":"年廿念拈捻撵碾蔫辗黏","niang":"娘酿","niao":"尿鸟","nie":"啮孽捏涅聂镊镍","nin":"您","ning":"凝宁拧柠泞狞","niu":"扭牛纽钮","nong":"农弄浓脓農","nu":"努奴怒","nuan":"暖","nuo":"懦挪糯诺","nv":"女","nve":"疟虐","o":"哦","ou":"偶呕欧殴沤耦藕鸥","pa":"啪帕怕爬琶趴","pai":"徘拍排派湃牌","pan":"判叛攀潘畔盘盼磐","pang":"乓庞旁耪胖","pao":"刨咆抛泡炮袍跑","pei":"佩呸培沛胚裴赔配陪","pen":"喷盆","peng":"彭抨捧朋棚澎烹砰硼碰篷膨蓬鹏","pi":"僻劈匹啤坯屁批披毗琵疲痞癖皮砒脾譬辟霹","pian":"偏片篇骗","piao":"漂瓢票飘","pie":"撇瞥","pin":"品拼聘贫频","ping":"乒凭坪屏平瓶苹萍评","po":"坡婆泊泼珀破粕迫颇魄","pou":"剖","pu":"仆圃埔扑普曝朴浦瀑脯莆菩葡蒲谱铺","qi":"七乞企其凄启器奇契妻岂崎弃戚旗期柒栖棋欺歧气汽沏泣漆畦砌祁祈脐讫起迄骑齐","qia":"恰掐洽","qian":"乾仟前千堑嵌扦欠歉浅潜牵签谦谴迁遣钎钱钳铅黔","qiang":"呛墙强抢枪羌腔蔷","qiao":"乔侨俏峭巧悄撬敲桥橇瞧窍翘锹鞘","qie":"且切怯窃","qin":"亲侵勤寝擒沁琴禽秦芹钦","qing":"倾卿庆情擎晴氢氰清请轻青顷","qiong":"琼穷","qiu":"丘囚求泅球秋邱酋","qu":"区去取娶屈曲渠蛆趋趣躯驱龋","quan":"全券劝圈拳权泉犬痊醛颧","que":"却榷瘸确缺雀鹊","qun":"群裙","ran":"冉染然燃","rang":"嚷壤攘瓤让","rao":"扰绕饶","re":"惹热","ren":"人仁任刃壬妊忍纫认韧","reng":"仍扔","ri":"日","rong":"冗容戎溶熔绒茸荣蓉融","rou":"揉柔肉","ru":"乳儒入如孺汝茹蠕褥辱","ruan":"软阮","rui":"瑞蕊锐","run":"润閏闰","ruo":"弱若","sa":"卅撒洒萨","sai":"塞腮赛鳃","san":"三伞叁散","sang":"丧嗓桑","sao":"嫂扫搔骚","se":"涩瑟色","sen":"森","seng":"僧","sha":"傻刹厦啥杀沙煞砂纱莎","shai":"晒筛","shan":"删善山扇擅杉汕煽珊缮膳苫衫赡闪陕","shang":"上伤商墒尚晌裳赏","shao":"勺哨少捎梢烧稍绍芍邵韶","she":"奢射慑摄涉社舌舍蛇设赊赦","shen":"什伸呻娠婶审慎沈深渗甚申砷神绅肾身","sheng":"剩升圣声牲生甥盛省绳胜","shi":"世事仕使侍势匙十史嗜噬士失始实室尸屎市师式恃拭拾施时是柿氏湿狮矢石示虱蚀视誓识试诗适逝释食饰驶","shou":"兽受售守寿手授收瘦首","shu":"书叔墅孰属庶恕戍抒数暑曙术束枢树梳殊淑漱熟疏竖署舒蔬薯蜀赎输述黍鼠","shua":"刷耍","shuai":"帅摔甩衰","shuan":"拴栓","shuang":"双爽霜","shui":"水睡税谁","shun":"吮瞬舜顺","shuo":"朔烁硕说","si":"丝似司嗣嘶四寺巳思撕斯死私肆饲","song":"宋怂松耸讼诵送颂","sou":"嗽搜擞艘","su":"俗僳塑宿溯粟素肃苏诉速酥","suan":"算蒜酸","sui":"岁碎祟穗绥虽遂隋随隧髓","sun":"孙损笋","suo":"唆所梭琐索缩蓑锁","ta":"他塌塔她它挞榻獭踏蹋","tai":"台太态抬汰泰胎苔酞","tan":"叹坍坛坦弹探摊檀毯滩潭炭痰瘫碳袒谈谭贪","tang":"倘唐堂塘搪棠汤淌烫糖膛趟躺","tao":"套掏桃涛淘滔绦萄讨逃陶","te":"特","teng":"疼腾藤誊","ti":"体剃剔啼嚏屉惕提替梯涕踢蹄锑题","tian":"填天恬添甜田腆舔","tiao":"挑条眺调跳迢","tie":"帖贴铁","ting":"亭停厅听庭廷挺汀烃艇","tong":"同彤捅桐桶痛瞳童筒统通酮铜","tou":"偷头投透骰","tu":"兔凸吐图土屠徒涂秃突途","tuan":"团湍","tui":"推腿蜕褪退颓","tun":"吞屯臀","tuo":"唾坨妥托拓拖椭脱陀驮驼鸵","wa":"哇娃挖洼瓦蛙袜","wai":"外歪","wan":"万丸婉完宛弯惋挽晚湾烷玩皖碗腕豌顽","wang":"亡妄往忘旺望枉汪王网","wei":"为伟伪位卫危味唯喂围委威尉尾巍微惟慰未桅渭潍畏纬维胃苇萎蔚谓违韦魏","wen":"吻文温瘟稳紊纹蚊问闻","weng":"嗡瓮翁","wo":"卧我挝握斡沃涡窝蜗","wu":"乌五伍侮兀务勿午吴吾呜坞屋巫悟戊捂无晤梧武毋污物舞芜诬误钨雾","xi":"习吸喜嘻夕媳希席息悉惜戏昔晰析檄汐洗溪烯熄熙牺犀矽硒稀系细膝袭西铣锡隙","xia":"下侠匣吓夏峡暇狭瞎虾辖霞","xian":"仙先县咸嫌宪弦掀显涎献现纤线羡腺舷衔贤锨闲限险陷馅鲜","xiang":"乡享像厢向响巷想橡湘相祥箱翔襄详象镶项香","xiao":"哮啸嚣孝宵小效晓消淆硝笑肖萧销霄","xie":"些写协卸屑懈挟携斜械楔歇泄泻胁蝎蟹谐谢邪鞋","xin":"信心忻新欣芯薪衅辛锌","xing":"兴刑型姓幸形性惺星杏猩腥行邢醒","xiong":"兄凶匈汹熊胸雄","xiu":"休修嗅朽秀绣羞袖锈","xu":"叙吁嘘墟婿序徐恤戌旭絮绪续蓄虚许酗需须","xuan":"喧宣悬旋暄渲玄癣眩绚轩选","xue":"削学穴薛血雪靴","xun":"勋寻巡循旬殉汛熏薰训讯询迅逊驯","ya":"丫亚压呀哑崖押涯牙芽蚜衙讶轧雅鸦鸭","yan":"严厌咽唁堰奄宴岩延彦掩檐沿淹演炎烟焉焰燕盐眼研砚艳蜒衍言谚阉阎雁颜验","yang":"仰佯养央扬杨样殃氧洋漾疡痒秧羊阳陽鸯","yao":"咬妖姚尧摇瑶窑耀腰舀药要谣遥邀钥","ye":"业也冶叶噎夜掖曳椰液爷耶腋野页","yi":"一义乙亦亿以仪伊依倚医壹夷姨宜屹已异彝役忆意抑揖易椅毅沂溢漪疑疫益矣移绎翌翼肄胰臆艺蚁衣裔议译诣谊逸遗邑铱颐","yin":"印吟因姻寅尹引殷淫茵荫银阴陰隐音饮","ying":"婴应影映樱盈硬缨英荧莹萤营蝇赢迎颖鹰","yo":"哟","yong":"佣勇咏庸恿拥永泳涌用痈臃蛹踊雍","you":"优佑又友右尤幼幽忧悠有油游犹由诱邮酉釉铀","yu":"与予于余俞喻域娱宇寓屿峪御愈愉愚榆欲浴淤渔渝狱玉盂禹羽育舆芋虞裕誉语豫迂逾遇郁阈隅雨预驭鱼","yuan":"元冤原员园圆垣怨愿援渊源猿缘苑袁辕远院鸳","yue":"岳悦曰月粤约越跃阅","yun":"云允匀孕晕耘蕴运郧酝陨韵","za":"匝咋杂砸","zai":"仔再哉在宰栽灾载","zan":"咱攒暂赞","zang":"脏葬赃","zao":"凿噪早枣澡灶燥皂糟藻蚤躁造遭","ze":"则择泽责","zei":"贼","zen":"怎","zeng":"增憎赠","zha":"乍喳扎札柞栅榨渣炸眨诈铡闸","zhai":"债宅寨摘斋窄","zhan":"占展崭战斩栈毡沾湛盏瞻站粘绽蘸詹","zhang":"丈仗帐张彰掌杖樟涨漳瘴章胀账障","zhao":"兆召找招昭沼照爪罩肇赵","zhe":"哲折浙着者蔗蛰辙这遮锗","zhen":"侦帧振斟枕珍甄疹真砧臻诊贞针镇阵震","zheng":"争征怔拯挣政整正狰症睁蒸证郑","zhi":"之侄值制只吱址峙帜志执指挚掷支旨智枝植止殖汁治滞炙痔直知秩稚窒纸织置职肢脂至致芝蜘质趾","zhong":"中仲众忠盅种终肿衷钟","zhou":"周咒宙州帚昼洲皱粥肘舟诌轴骤","zhu":"主住助嘱拄朱柱株注烛煮猪珠瞩祝竹筑著蛀蛛诛诸贮逐铸驻","zhua":"抓","zhuai":"拽","zhuan":"专撰砖篆赚转","zhuang":"壮妆庄撞桩状装","zhui":"坠缀赘追锥","zhun":"准谆","zhuo":"卓啄拙捉桌浊灼茁酌","zi":"兹咨姿子字孜淄渍滋滓籽紫自资","zong":"宗总棕纵综踪鬃","zou":"奏揍走邹","zu":"卒族祖租组诅足阻","zuan":"纂钻","zui":"嘴最罪醉","zun":"尊遵","zuo":"佐作做坐左座昨琢"};
   const POLYPHONES = {
     "角": ["jue", "jiao"],
     "重": ["chong", "zhong"],
@@ -46,6 +46,14 @@
     "得": ["de", "dei"],
     "地": ["di", "de"],
     "度": ["du", "duo"],
+    "粘": ["nian", "zhan"],
+    "圈": ["quan", "juan"],
+    "卡": ["ka", "qia"],
+    "屏": ["ping", "bing"],
+    "削": ["xue", "xiao"],
+    "折": ["zhe", "she"],
+    "提": ["ti", "di"],
+    "攒": ["zan", "cuan"],
   };
 
   let charToPinyin = null;
@@ -339,6 +347,23 @@
     ["世界观时代适配", "世界观适配", "古风架空", "奇幻异世", "现代日常", "worldview", "worldview_adaptation"],
     ["内心独白声线", "内心声线", "日记口吻", "梦境声线", "自省声线", "persona_inner_voice_prompt", "inner_voice"],
     ["互动情绪温度", "回复温度", "关系弧光", "关系里程碑", "情绪外溢", "affect_dynamics", "reply_temperature"],
+    ["投递状态审计账本", "投递账本", "收发审计", "投递统计", "投递回执", "delivery_audit"],
+    ["为什么不回消息", "不回消息", "消息没发出去", "吞消息", "跳过原因", "回复诊断", "开口闸门", "私聊接话判断", "投递账本"],
+    ["太费钱", "省钱", "省流", "降本", "计价与汇率", "高价时段替代", "闲时省钱替代", "每日 Token 软限额", "省Token工具模式", "精简工具", "lean"],
+    ["爆显存", "显存不足", "显存占满", "释放显存", "自动释放显存", "ComfyUI", "生图模型", "comfyui_idle_unload_seconds"],
+    ["多TTS故障转移", "TTS故障转移", "语音备用链", "语音失败备用", "TTS容灾", "fallback_provider_ids", "ja_fallback_provider_ids"],
+    ["语音转文字", "听写", "识别我说话", "语音识别", "stt", "stt_mode", "stt_provider_id"],
+    ["全双工", "随时打断", "边听边说", "实时对讲", "realtime_duplex_enabled"],
+    ["说话时压低电影声音", "避让降音", "播放降音", "duck_video_volume"],
+    ["皮套", "虚拟形象", "嘴型对口型", "面部捕捉", "vts", "vtube", "l2dstudio", "facs", "soullink"],
+    ["醒目留言", "打赏感谢", "superchat", "提词字幕", "透明字幕", "overlay", "推流开播", "obs", "bili_live", "laplace", "twitch"],
+    ["等我说完再回", "连发合并", "语义补话", "防抖", "本地ONNX", "private_debounce", "private_debounce_semantic", "私聊接话判断", "接话判断", "private_reply_decision"],
+    ["法定节假日", "节假日", "节假日调休", "农历", "节气", "holiday_enabled", "holiday_country"],
+    ["海外时区", "夏令时", "角色所在地时间", "本地时间策略", "calendar_timezone"],
+    ["每日穿搭", "今日穿搭", "衣柜", "多槽位衣柜", "参考图库", "wardrobe"],
+    ["前台应用摘要", "屏幕上报", "手机画面上报", "screen_upload_enabled", "activity_enabled"],
+    ["局域网直连", "手机访问地址", "手机连不上", "手机端连接", "配对令牌", "public_base_url"],
+    ["设置层管理", "删除设置层", "配置层级", "空壳层", "幽灵层", "恢复继承", "清除覆盖"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */
@@ -480,13 +505,17 @@
       const map = getCharMap();
       const nPy0 = map[needle[0]] || "";
       const nPy1 = map[needle[1]] || "";
+      let bestHit = 0;
       for (let i = 0; i <= hLen - 2; i += 1) {
         const sub = haystack.slice(i, i + 2);
-        if (sub === needle) return 2;
-        if (sub[0] === needle[0] && nPy1 && map[sub[1]] === nPy1) return 2;
-        if (sub[1] === needle[1] && nPy0 && map[sub[0]] === nPy0) return 2;
+        if (sub === needle) return i === 0 ? 3 : 2;
+        if ((sub[0] === needle[0] && nPy1 && map[sub[1]] === nPy1)
+            || (sub[1] === needle[1] && nPy0 && map[sub[0]] === nPy0)) {
+          if (i === 0) return 3;
+          bestHit = 2;
+        }
       }
-      return 0;
+      return bestHit;
     }
 
     /* Fast O(needle) missing-char prefilter: if >=2 chars of needle are absent from haystack,
@@ -601,13 +630,18 @@
     const normalized = normalize(rawQuery).trim();
     const rawTerms = tokenize(rawQuery);
     const terms = coalesceKnownPhrases(rawTerms);
-    const expandedByTerm = terms.map(term => ({
-      term,
-      isAsciiPinyin: PURE_ASCII_LETTERS.test(term),
-      isCjk: HAS_CJK.test(term),
-      ngrams: HAS_CJK.test(term) && !term.includes(" ") && term.length >= 3 ? cjkNgrams(term) : [],
-      synonyms: term.includes(" ") ? expandExactAliases(term) : expandAliases(term),
-    }));
+    const expandedByTerm = terms.map(term => {
+      const isCjk = HAS_CJK.test(term);
+      const isPureCjkHomophoneTarget = isCjk && !term.includes(" ") && term.length >= 2 && term.length <= 4 && /^[\u3400-\u9fff]+$/.test(term);
+      return {
+        term,
+        isAsciiPinyin: PURE_ASCII_LETTERS.test(term),
+        isCjk,
+        termPinyin: isPureCjkHomophoneTarget ? toPinyin(term) : null,
+        ngrams: isCjk && !term.includes(" ") && term.length >= 3 ? cjkNgrams(term) : [],
+        synonyms: term.includes(" ") ? expandExactAliases(term) : expandAliases(term),
+      };
+    });
     /* Whole-query synonym shortcut ONLY when the entire query is an exact
      * multi-word synonym phrase (e.g. "qq 空间", "sd webui"), never substring-
      * matching longer multi-term queries like "qq 空间 评论". */
@@ -616,7 +650,7 @@
   }
 
   function scoreOneTerm(entry, termInfo) {
-    const { term, isAsciiPinyin, isCjk, ngrams, synonyms } = termInfo;
+    const { term, isAsciiPinyin, isCjk, termPinyin, ngrams, synonyms } = termInfo;
     let best = 0;
     let matchKind = "";
     let reason = "";
@@ -712,12 +746,12 @@
       let typoReason = "容错匹配";
       const titleFuzzy = fuzzyWindowMatch(term, entry.title);
       if (titleFuzzy) {
-        typoScore = titleFuzzy === 2 ? 78 : 68;
+        typoScore = titleFuzzy === 3 ? 82 : titleFuzzy === 2 ? 76 : 68;
       } else {
         for (const al of entry.aliases) {
           const aliasFuzzy = fuzzyWindowMatch(term, al.norm);
           if (aliasFuzzy) {
-            const sc = aliasFuzzy === 2 ? 72 : 62;
+            const sc = aliasFuzzy === 3 ? 76 : aliasFuzzy === 2 ? 72 : 62;
             if (sc > typoScore) { typoScore = sc; typoReason = `容错：${al.raw}`; }
           }
         }
@@ -732,6 +766,41 @@
         best = typoScore;
         matchKind = "fuzzy";
         reason = typoReason;
+      }
+    }
+
+    /* Layer 5a+: 2-4 char CJK homophone pinyin fallback (catches multi-char IME typos
+     * like "声图"→"生图", "语因"→"语音", "防豆"→"防抖", "节加日"→"节假日"). */
+    if (best < 40 && termPinyin && termPinyin.joined) {
+      const qVariants = Array.isArray(termPinyin.variants) && termPinyin.variants.length
+        ? termPinyin.variants.slice(0, 3)
+        : [termPinyin];
+      let homoBest = 0;
+      let homoReason = "同音容错";
+      for (const qv of qVariants) {
+        if (!qv.joined) continue;
+        if (entry.titlePinyin) {
+          const r = matchPinyinMeta(entry.titlePinyin, qv.joined);
+          if (r >= 0.76) homoBest = Math.max(homoBest, Math.round(r * 74));
+        }
+        for (const al of entry.aliases) {
+          if (al.pinyin) {
+            const r = matchPinyinMeta(al.pinyin, qv.joined);
+            if (r >= 0.76) {
+              const sc = Math.round(r * 68);
+              if (sc > homoBest) { homoBest = sc; homoReason = `同音：${al.raw}`; }
+            }
+          }
+        }
+        if (entry.groupPinyin && homoBest < 46) {
+          const r = matchPinyinMeta(entry.groupPinyin, qv.joined);
+          if (r >= 0.76) homoBest = Math.max(homoBest, Math.round(r * 46));
+        }
+      }
+      if (homoBest > best) {
+        best = homoBest;
+        matchKind = "fuzzy";
+        reason = homoReason;
       }
     }
 
@@ -952,6 +1021,9 @@
   const HOST_ONLY_VOICE_COOLDOWN_FIELDS = new Set([
     "private_cooldown_seconds", "group_cooldown_seconds",
   ]);
+  const HOST_ONLY_VOICE_FALLBACK_FIELDS = new Set([
+    "fallback_provider_ids", "ja_fallback_provider_ids",
+  ]);
 
   /* Resolve the canonical in-cottage entry that already edits a given `_conf_schema.json`
    * key, so global search merges schema aliases onto the real workspace entry instead of
@@ -973,10 +1045,10 @@
     }
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) return { group: "voice_reply", field };
-      if (!HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)) {
-        return { group: "conversation.presentation", field: `voice_${field}` };
+      if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field) || HOST_ONLY_VOICE_FALLBACK_FIELDS.has(field)) {
+        return null;
       }
-      return null;
+      return { group: "conversation.presentation", field: `voice_${field}` };
     }
     if (section === "poke") {
       return { group: "poke", field };
@@ -1003,6 +1075,13 @@
     }
     if (path === "model.fallback_provider_id") {
       return { next: "manage", tab: "host", workspaceFocus: { workspace: "host", selector: "#shared-model-fallback" } };
+    }
+    if (path === "model.fallback_provider_ids") {
+      return {
+        next: "manage", tab: "host",
+        workspaceFocus: { workspace: "host", selector: "#shared-model-fallback" },
+        hostConfigHint: "多备选全局模型链可在「账号与会话 → 全局备用模型」或 AstrBot 后台「插件配置 → 模型」中配置。",
+      };
     }
     if (path === "model.streaming") {
       return { next: "manage", tab: "expression", subtab: "segment", expressionModule: "expression-text", root: "#replyWorkspace", targetField: "streaming", selector: '[data-wb-field="streaming"]' };
@@ -1040,6 +1119,13 @@
       if (HOST_OPTION_VOICE_FIELDS.has(field)) {
         return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#voiceReplyPolicyWorkspace", targetField: field };
       }
+      if (HOST_ONLY_VOICE_FALLBACK_FIELDS.has(field)) {
+        return {
+          next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace",
+          selector: "[data-tts-pick], [data-tts-create-toggle], #modelWorkspace",
+          hostConfigHint: "多 TTS 备选故障转移链可在 AstrBot 后台「插件配置 → 回复｜语音强化」中配置，主 TTS 不可用或失败时依次切换；此处可管理与试听各 TTS 语音服务。",
+        };
+      }
       if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)) {
         return {
           next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#replyWorkspace",
@@ -1063,8 +1149,32 @@
       return {
         next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform",
         root: "#expression-panel-expression-platform",
-        selector: "#expressionPlatformReplyHost, #pokePolicyWorkspace, #expression-panel-expression-platform",
-        hostConfigHint: "「QQ 回复前表情」为插件全局配置，请在 AstrBot 后台「插件配置 → QQ 回复前表情」中修改。",
+        targetField: field,
+        selector: `#qqReactionPolicySection [data-wb-field="${field}"], #qqReactionPolicySection, #pokePolicyWorkspace, #expression-panel-expression-platform`,
+        hostConfigHint: "「QQ 回复前表情」可在「表情与平台动作」中直接调整，也可在 AstrBot 后台「插件配置 → QQ 回复前表情」中修改。",
+      };
+    }
+    if (section === "mobile") {
+      return {
+        next: "manage", tab: "mobile",
+        nativeExtension: { id: "reality", field: `mobile.${field}`, inline: true },
+        root: "#mobileConnectionWorkspace",
+        targetField: `mobile.${field}`,
+        selector: "#mobileConnectionWorkspace",
+      };
+    }
+    if (section === "dsh_tasks") {
+      if (field === "summary_provider_id") {
+        return {
+          next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace",
+          selector: ".model-tabs, #modelWorkspace",
+          hostConfigHint: "「DSH 前置摘要模型」为实验性桥接全局配置，请在 AstrBot 后台「插件配置 → DSH 任务桥接」中修改；留空沿用陪伴通用模型。",
+        };
+      }
+      return {
+        next: "manage", tab: "all", root: ".all-functions-head",
+        selector: ".all-functions-head",
+        hostConfigHint: "「DSH 任务桥接（实验性）」为插件全局配置，请在 AstrBot 后台「插件配置 → DSH 任务桥接」中修改并重载插件。",
       };
     }
     if (section === "qzone_credential_watch") {
@@ -1401,6 +1511,178 @@
         aliases: ["生图端点", "生图参数", "生图工作流", "生图 API", "ComfyUI 工作流"],
         location: { next: "manage", tab: "models", modelsTab: "image", root: "#modelWorkspace", selector: "[data-img-config-field], [data-img-route-card], #modelWorkspace" },
       },
+      /* Eager static manifest for page surfaces so cold-start search never misses entries */
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 功能模型",
+        section: "pol",
+        sectionTitle: "替换策略",
+        field: "models_replacement_policy",
+        label: "模型替换策略（关键词换模 / 高价时段替代 / 拒答兜底）",
+        help: "按关键词、高价高峰时段或模型拒答自动切换备选模型路由，保护体验与成本。",
+        aliases: ["替换策略", "关键词换模", "高价时段", "高价时段替代", "拒答兜底", "多备选模型链", "闲时省钱替代"],
+        location: { next: "manage", tab: "models", modelsTab: "fn", modelsSub: "pol", root: "#modelWorkspace", selector: '[data-model-pm="peak"], .model-pol-card, #modelWorkspace' },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 模型体检",
+        section: "stale",
+        sectionTitle: "失效模型体检与一键替换",
+        field: "models_stale_health_replace",
+        label: "失效模型体检与一键全局替换（A → B）",
+        help: "自动检测已下线或失效的模型 Provider 绑定，支持显式选择新模型一键跨层替换，绝不静默降级。",
+        aliases: ["失效模型替换", "失效模型体检", "一键替换失效模型", "模型体检", "失效模型", "一键全局替换", "批量替换模型", "全站模型体检"],
+        location: { next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace", selector: "[data-stale-scan], #modelWorkspace" },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · Laya 决策模型",
+        section: "laya",
+        sectionTitle: "AstrBot 原生判断模型",
+        field: "laya_astrbot_provider_mode",
+        label: "Laya 接入 AstrBot 原生判断提供商（mode=astrbot）",
+        help: "无需独立部署 Laya 服务，直接复用 AstrBot 已配置的轻量判断模型提供方。",
+        aliases: ["AstrBot判断", "AstrBot判断提供商", "AstrBot原生判断", "Laya原生判断", "astrbot_provider_id"],
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="mode"]' },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 语音模型",
+        section: "voice",
+        sectionTitle: "语音分渠道覆盖",
+        field: "voice_channel_overrides",
+        label: "语音分渠道覆盖（私聊 / 群聊按语种独立指定 TTS）",
+        help: "为私聊或群聊场景及不同语种单独指定朗读语音提供方与发音人。",
+        aliases: ["语音渠道覆盖", "语音分渠道覆盖", "分语种语音", "渠道 TTS 覆盖"],
+        location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace" },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 计价与汇率",
+        section: "pricing",
+        sectionTitle: "阶梯定价与按次计价",
+        field: "pricing_tier_and_turn_rules",
+        label: "模型阶梯定价、按调用轮次计价与缓存费率细项",
+        help: "按上下文长度分阶梯单价、固定按次计费以及提示词缓存读写费率精确核算费用。",
+        aliases: ["阶梯定价", "按调用轮次计价", "按次计价", "缓存费率", "阶梯费率"],
+        location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace" },
+      },
+      {
+        group: "materials.surface",
+        groupTitle: "产出 · 参考素材与衣柜",
+        section: "materials",
+        sectionTitle: "每日穿搭与参考图库",
+        field: "materials_daily_outfit",
+        label: "每日穿搭图（多槽位衣柜、生成今日穿搭与查看记录）",
+        help: "为角色生成或查看今日穿搭参考图，支持多槽位衣柜搭配并同步到形象陈设。",
+        aliases: ["每日穿搭", "生成今日穿搭", "今日穿搭", "穿搭图", "多槽位衣柜", "上下装穿搭", "连衣裙槽位"],
+        location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: "#imageMaterialsWorkspace" },
+      },
+      {
+        group: "materials.surface",
+        groupTitle: "产出 · 参考素材与衣柜",
+        section: "materials",
+        sectionTitle: "每日穿搭与参考图库",
+        field: "materials_reference_gallery",
+        label: "参考图库与全屏灯箱预览（4:5 完整构图）",
+        help: "管理角色形象参考图、调整顺序并点击任意参考图全屏缩放查看原图。",
+        aliases: ["参考图库", "形象参考图", "参考图灯箱", "参考图预览"],
+        location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: "#imageMaterialsWorkspace" },
+      },
+      {
+        group: "materials.surface",
+        groupTitle: "产出 · 参考素材与衣柜",
+        section: "materials",
+        sectionTitle: "每日穿搭与参考图库",
+        field: "materials_base_identity_ref",
+        label: "基础身份参考图与多槽位衣柜条目管理",
+        help: "指定角色画图时的基础身份立绘参考，并维护日常多槽位衣柜装扮条目。",
+        aliases: ["基础身份参考", "基础参考图", "衣柜条目", "衣柜条目管理", "多槽位衣柜", "穿搭衣柜"],
+        location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: "#imageMaterialsWorkspace" },
+      },
+      {
+        group: "maintenance.surface",
+        groupTitle: "治理与维护 · 观测与排障",
+        section: "observability",
+        sectionTitle: "阶段观测与延迟分布",
+        field: "maintenance_stage_p50_latency",
+        label: "阶段观测覆盖与 P50 响应延迟分布（含 P50 Laya 决策耗时）",
+        help: "查看每轮消息上下文构建、工具注入、Laya 决策与模型生成的 P50 延迟与观测覆盖率。",
+        aliases: ["阶段观测", "阶段观测覆盖", "阶段耗时", "回复效率", "P50", "P50 延迟", "响应延迟", "耗时分布", "P50 Laya 决策"],
+        location: { next: "manage", tab: "maintenance", subtab: "efficiency", root: "#maintenanceWorkspace", selector: ".maint-efficiency-panel, .maint-efficiency-page, #maintenanceWorkspace" },
+      },
+      {
+        group: "maintenance.surface",
+        groupTitle: "治理与维护 · 投递审计",
+        section: "delivery-audit",
+        sectionTitle: "投递状态审计账本",
+        field: "maintenance_delivery_audit_ledger",
+        label: "投递状态审计账本（入站 / 回复 / 主动投递与跳过原因）",
+        help: "只读统一时间线：集中查看近期入站、回复与主动投递的已送达、已跳过、失败、等待回执、待核实状态与耗时分布。",
+        aliases: ["投递状态审计账本", "投递账本", "投递审计", "收发审计", "投递统计", "投递回执", "跳过原因", "delivery_audit"],
+        location: { next: "manage", tab: "maintenance", subtab: "delivery-audit", root: "#deliveryAuditWorkspace", selector: "#deliveryAuditWorkspace" },
+      },
+      {
+        group: "role_profile.transfer",
+        groupTitle: "自我 · 角色档案",
+        section: "transfer",
+        sectionTitle: "角色档案导入导出",
+        field: "role_profile_import_export",
+        label: "角色档案导入 / 导出与角色档案迁移",
+        help: "将角色完整设定档案导出为 JSON 文件备份，或导入/迁移到另一角色与实例。",
+        aliases: ["角色导出", "导入角色", "角色档案迁移", "角色档案导入导出", "导出角色档案", "导入角色档案"],
+        location: {
+          next: "manage", tab: "governance", subtab: "profile",
+          root: "#roleProfileConfigWorkspace",
+          selector: "[data-role-profile-transfer], #selfProfileOrganizer",
+        },
+      },
+      {
+        group: "appearance.surface",
+        groupTitle: "外观与设置 · 可读性",
+        section: "readability",
+        sectionTitle: "辅助文字放大",
+        field: "appearance_large_text",
+        label: "放大辅助文字（提升说明与详情字号）",
+        help: "开启后同步放大陪伴小屋与嵌入式工作区中的辅助说明与详情文本。",
+        aliases: ["放大辅助文字", "辅助文字", "大字辅助", "可读性"],
+        inlineAction: "large_text",
+        location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-large]" },
+      },
+      {
+        group: "appearance.surface",
+        groupTitle: "外观与设置 · 可读性",
+        section: "readability",
+        sectionTitle: "关闭 3D 场景渲染",
+        field: "appearance_lite_room_3d",
+        label: "关闭 3D 小屋场景渲染（仅保留轻量文字入口）",
+        help: "仅在当前浏览器关闭首页 3D 画布，全部设置页与管理接口照常可用，随时可恢复、无需重载插件。",
+        aliases: ["关闭 3D", "关闭3D", "3D 小屋", "3D 渲染", "轻量文字入口", "轻量模式", "无损 3D 开关", "liteRoom3D", "lite_3d"],
+        inlineAction: "lite_3d",
+        location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-lite-3d]" },
+      },
+      {
+        group: "appearance.surface",
+        groupTitle: "外观与设置 · 可读性",
+        section: "readability",
+        sectionTitle: "系统动效偏好",
+        field: "appearance_system_reduced_motion",
+        label: "尊重系统减少动态效果（无障碍动效偏好）",
+        help: "读取操作系统 prefers-reduced-motion 设置，与页内动效选项取更严格的一项。",
+        aliases: ["尊重系统减少动态效果", "系统减少动效", "无障碍动效", "prefers-reduced-motion"],
+        location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: '.ap-assist-panel, [data-ap-dim="motion"], #appearanceWorkspace' },
+      },
+      {
+        group: "appearance.surface",
+        groupTitle: "外观与设置 · 提示与引导",
+        section: "hints",
+        sectionTitle: "记忆搭档提醒",
+        field: "appearance_memory_hint",
+        label: "显示记忆搭档安装提醒（我会牢牢记住你）",
+        help: "控制是否在记忆与管理面板中展示记忆搭档扩展的引导提示条。",
+        aliases: ["记忆搭档提醒", "我会牢牢记住你", "提示与引导", "memoryCompanion"],
+        location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: '[data-ap-hint="memoryCompanion"]' },
+      },
       {
         group: "models.tab",
         groupTitle: "模型与连接",
@@ -1442,6 +1724,24 @@
           decisionView: "laya",
           root: "#layaControlCenter",
           selector: ".laya-hub-presets, #layaControlCenter",
+        },
+      },
+      {
+        group: "decision.laya",
+        groupTitle: "决策",
+        section: "laya",
+        sectionTitle: "Laya 决策控制中心",
+        field: "laya_health_pulse_and_sandbox",
+        label: "Laya 近 24h 健康脉搏与「试测一句话」无副作用沙盒",
+        help: "查看近 24 小时 P50/P95 延迟、成功率、熔断器状态与 Top 模块占比，并用真实语料零副作用试测 Laya 决策裁决。",
+        aliases: ["试测一句话", "Laya 沙盒", "决策沙盒", "健康脉搏", "24h 健康脉搏", "Laya 健康脉搏", "无副作用试测"],
+        location: {
+          next: "manage",
+          tab: "decision",
+          subtab: "laya",
+          decisionView: "laya",
+          root: "#layaControlCenter",
+          selector: "[data-laya-hub-pulse], [data-laya-sandbox-open], #layaControlCenter",
         },
       },
       {
@@ -1615,6 +1915,7 @@
         label: "小屋配色主题（庭院 / 晨光 / 暮色 / 夜间 / 胡桃 / 高对比）",
         help: "切换陪伴小屋整体配色主题，并与工作区自动同步。",
         aliases: ["主题", "深色模式", "暗色主题", "夜间模式", "鼠尾草绿", "高对比度"],
+        inlineAction: "theme",
         location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-theme]" },
       },
       {
@@ -1626,6 +1927,7 @@
         label: "跟随小屋光照自动切换深浅主题",
         help: "开启后，小屋进入夜晚时自动切换至深色主题。",
         aliases: ["跟随光照", "自动深色", "昼夜主题"],
+        inlineAction: "follow_light",
         location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-follow]" },
       },
       {
@@ -1940,6 +2242,51 @@
         aliases: ["余额联系条件", "低余额提醒条件", "余额提醒触发", "欠费提醒条件"],
         location: { next: "manage", tab: "perception", perceptionTab: "config-balance:perception-detail-balance", root: "#perceptionBalanceConfigWorkspace" },
       },
+      /* 4k. 自我 · 相处资料：互动情绪与关系弧光（#1142 实装字段） */
+      {
+        group: "relationship.affect",
+        groupTitle: "自我 · 相处资料",
+        section: "affect",
+        sectionTitle: "互动情绪与关系弧光",
+        field: "affect_enabled",
+        label: "开启互动情绪温度",
+        help: "随近期对话温和起伏，道歉哄劝会渐进软化；仅作本轮语气底色，不影响聊天前缀缓存。",
+        aliases: ["互动情绪温度", "开启互动情绪温度", "互动情绪", "回复温度", "关系弧光", "affect_dynamics", "reply_temperature"],
+        location: { next: "manage", tab: "governance", subtab: "relationship", root: "#relationshipProfileConfigWorkspace", fieldAttr: "data-self-affect-field", targetField: "enabled", selector: '[data-self-affect-field="enabled"], .self-affect-settings', scopeRequirement: "private", scopeHint: "相处资料为私聊专属设置；请切换到私聊窗口后编辑。" },
+      },
+      {
+        group: "relationship.affect",
+        groupTitle: "自我 · 相处资料",
+        section: "affect",
+        sectionTitle: "互动情绪与关系弧光",
+        field: "show_milestone",
+        label: "展示关系里程碑徽章",
+        help: "记录 9 阶熟稔过程并展示当前关系阶段提示，不设任何功能权限门槛。",
+        aliases: ["关系里程碑", "展示关系里程碑", "关系里程碑徽章", "关系阶段", "show_milestone"],
+        location: { next: "manage", tab: "governance", subtab: "relationship", root: "#relationshipProfileConfigWorkspace", fieldAttr: "data-self-affect-field", targetField: "show_milestone", selector: '[data-self-affect-field="show_milestone"], .self-affect-settings', scopeRequirement: "private", scopeHint: "相处资料为私聊专属设置；请切换到私聊窗口后编辑。" },
+      },
+      {
+        group: "relationship.affect",
+        groupTitle: "自我 · 相处资料",
+        section: "affect",
+        sectionTitle: "互动情绪与关系弧光",
+        field: "emotional_spill_enabled",
+        label: "轻柔情绪外溢",
+        help: "默认关闭；受委屈时可在说说或主动消息中含蓄流露小心情。",
+        aliases: ["情绪外溢", "轻柔情绪外溢", "委屈外溢", "emotional_spill_enabled"],
+        location: { next: "manage", tab: "governance", subtab: "relationship", root: "#relationshipProfileConfigWorkspace", fieldAttr: "data-self-affect-field", targetField: "emotional_spill_enabled", selector: '[data-self-affect-field="emotional_spill_enabled"], .self-affect-settings', scopeRequirement: "private", scopeHint: "相处资料为私聊专属设置；请切换到私聊窗口后编辑。" },
+      },
+      {
+        group: "relationship.affect",
+        groupTitle: "自我 · 相处资料",
+        section: "affect",
+        sectionTitle: "互动情绪与关系弧光",
+        field: "positive_half_life_minutes",
+        label: "情绪自然回落节奏",
+        help: "一段时间不聊后，互动情绪慢慢回到平稳状态的自然半衰时长。",
+        aliases: ["情绪回落", "情绪自然回落节奏", "情绪半衰期", "positive_half_life_minutes"],
+        location: { next: "manage", tab: "governance", subtab: "relationship", root: "#relationshipProfileConfigWorkspace", fieldAttr: "data-self-affect-field", targetField: "positive_half_life_minutes", selector: '[data-self-affect-field="positive_half_life_minutes"], .self-affect-settings', scopeRequirement: "private", scopeHint: "相处资料为私聊专属设置；请切换到私聊窗口后编辑。" },
+      },
     ];
     return entries;
   }
@@ -1971,6 +2318,13 @@
      *    model.provider_id & model.fallback_provider_id are already registered
      *    under host.workspace with identical field keys to avoid duplicate top rows). */
     const PLUGIN_CONFIG_EXTRA_ALIASES = {
+      "model.fallback_provider_ids": ["多备选模型链", "备选模型列表", "全局多备用模型", "fallback_provider_ids"],
+      "voice_reply.fallback_provider_ids": ["多TTS故障转移", "TTS故障转移", "语音备用链", "语音失败备用", "TTS容灾", "备用语音切换"],
+      "voice_reply.ja_fallback_provider_ids": ["日语TTS故障转移", "日语语音备用链", "日语多TTS容灾", "日语语音失败备用"],
+      "dsh_tasks.enabled": ["DSH 桥接", "DSH 任务桥接", "DSH 开关"],
+      "dsh_tasks.endpoint_path": ["DSH endpoint.json", "DSH 桥接地址"],
+      "dsh_tasks.summary_provider_id": ["DSH 摘要模型", "DSH 前置摘要模型"],
+      "dsh_tasks.poll_seconds": ["DSH 轮询间隔", "DSH 检查间隔"],
       "service_balance.url": ["NewAPI 地址", "余额接口地址", "余额服务地址", "NewAPI"],
       "service_balance.api_key": ["余额令牌", "余额管理令牌", "NewAPI 令牌", "NewAPI API Key"],
       "service_balance.advanced_enabled": ["高级余额模式", "余额高级模式", "自定义余额脚本模式"],
@@ -1995,6 +2349,7 @@
           label: item.label || item.description || item.path,
           help: item.hint || item.section_hint || "插件全局配置项（AstrBot 插件配置 / 陪伴小屋联动）",
           aliases,
+          ...(item.type === "bool" && typeof item.current_value === "boolean" ? { currentValue: item.current_value } : {}),
           location: pluginConfigLocation(item),
         });
       }
@@ -2029,7 +2384,20 @@
       }
     }
 
-    /* 3. Native extension schemas (game / live / reality / together — all 309 fields) */
+    /* 3. Native extension schemas (game / live / reality / together) */
+    const NATIVE_EXT_EXTRA_ALIASES = {
+      "reality.mobile.public_base_url": ["局域网直连", "手机访问地址", "手机连不上", "手机外部访问地址"],
+      "reality.mobile.host": ["移动端网关监听地址", "手机连不上", "局域网监听"],
+      "reality.mobile.screen_upload_enabled": ["手机画面上报", "移动端画面", "屏幕上报"],
+      "reality.mobile.activity_enabled": ["前台应用摘要", "手机活动状态"],
+      "together.speech.stt_mode": ["语音转文字", "听写", "识别我说话", "STT 模式"],
+      "together.speech.stt_provider_id": ["语音转文字服务", "听写引擎", "STT 提供方"],
+      "together.speech.realtime_duplex_enabled": ["全双工", "随时打断", "边听边说"],
+      "together.speech.duck_video_volume": ["说话时压低电影声音", "避让降音"],
+      "live.obs_enabled": ["推流开播", "OBS 联动", "直播推流"],
+      "live.soullink_enabled": ["皮套", "虚拟形象", "嘴型对口型", "SoulLink"],
+      "live.bili_live_enabled": ["B站直播", "醒目留言", "打赏感谢", "弹幕互动"],
+    };
     if (Array.isArray(catalog.native_extensions)) {
       for (const ext of catalog.native_extensions) {
         if (!ext?.id || !Array.isArray(ext.items)) continue;
@@ -2048,6 +2416,7 @@
                 tab: "all",
                 nativeExtension: { id: ext.id, field: item.path, inline: false },
               };
+          const extExtraAliases = NATIVE_EXT_EXTRA_ALIASES[`${ext.id}.${item.path}`] || [];
           entries.push({
             group: `native_ext.${ext.id}`,
             groupTitle: `原生扩展 · ${extName}`,
@@ -2056,7 +2425,7 @@
             field: item.path,
             label: item.label || item.path,
             help: item.hint || `${extName}扩展设置项`,
-            aliases: [extName, ext.id, `${ext.id}.${item.path}`, item.group_title].filter(Boolean),
+            aliases: [extName, ext.id, `${ext.id}.${item.path}`, item.group_title, ...extExtraAliases].filter(Boolean),
             location,
           });
         }
@@ -2095,16 +2464,26 @@
 
   function collectSettings() {
     const out = [];
+    const seen = new Set();
+    const pushDedup = list => {
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const key = `${item.group || ""}|${item.section || ""}|${item.field || ""}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(item);
+      }
+    };
     for (const [, fn] of registrySources) {
       try {
         const items = fn();
-        if (Array.isArray(items)) out.push(...items);
+        if (Array.isArray(items)) pushDedup(items);
       } catch (_) {
         /* isolate individual source failures */
       }
     }
     if (backendCatalog) {
-      out.push(...catalogEntries(backendCatalog));
+      pushDedup(catalogEntries(backendCatalog));
     }
     return out;
   }

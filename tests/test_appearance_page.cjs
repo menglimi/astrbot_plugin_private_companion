@@ -267,3 +267,41 @@ test('unmount detaches listeners and stops the late read', () => {
     resolve();
   }, 460));
 });
+
+test('03 提示与引导 renders tour trigger with single header, cold brand loading state, and zero duplicate mode toggle', () => {
+  const tourCalls = [];
+  const appearance = {theme: 'courtyard', density: 'standard', radius: 'standard', typeScale: 'm', motion: 'full'};
+  const window = {
+    CompanionTheme: {THEMES, label: id => (THEMES.find(t => t.id === id) || {}).label || id},
+    CompanionDisplayPreferences: {largeText: () => false, setLargeText: () => false},
+    CompanionTour: {start: idx => tourCalls.push(idx)},
+    CompanionBrandIcon: {
+      state: () => ({loaded: false, hydratedFromCache: false, custom: false, updated_at: '', size: 0, data_url: ''}),
+      applyToDom: () => {},
+    },
+    CompanionProduct: {
+      appearance: () => ({...appearance}),
+      setAppearance: () => {},
+      resetAppearance: () => ({...appearance}),
+      followLight: () => false,
+      setFollowLight: () => false,
+    },
+    matchMedia: () => ({matches: false}),
+    localStorage: {getItem: () => null, setItem() {}},
+    setTimeout, clearTimeout,
+  };
+  const context = vm.createContext({window, localStorage: window.localStorage, matchMedia: window.matchMedia, setTimeout, clearTimeout, console});
+  vm.runInContext(source, context);
+  const root = makeRoot();
+  context.window.CompanionAppearancePage.mount(root);
+
+  assert.doesNotMatch(root.innerHTML, /<header class="ap-panel-head">\s*<h2>提示与引导<\/h2>/);
+  assert.doesNotMatch(root.innerHTML, /data-ap-ui-mode/, '不应渲染与三层配置视图重叠的轻松/专家二档开关');
+  assert.match(root.innerHTML, /data-ap-start-tour/);
+  assert.match(root.innerHTML, /is-brand-loading/);
+  assert.match(root.innerHTML, /正在读取已保存的品牌图标状态/);
+
+  root.fire('click', node('button', {'data-ap-start-tour': ''}));
+  assert.deepEqual(tourCalls, [0]);
+  context.window.CompanionAppearancePage.unmount();
+});

@@ -13,6 +13,7 @@ from companion_v2.conversation.models import InboundConversationEvent
 from companion_v2.execution.models import TaskContext, TaskError
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.outcome import Outcome
+from companion_v2.foundation.worker_reaping import reap_done_workers
 
 
 def next_daily(now, timezone, local_time):
@@ -72,11 +73,18 @@ class JournalScheduleDriver:
         return removed is not None
 
     def advance(self):
-        for key, worker in tuple(self._workers.items()):
-            if worker.done():
-                del self._workers[key]
-                if not worker.cancelled():
-                    self.results[key] = worker.result()
+        reap_done_workers(
+            self._workers,
+            on_result=lambda key, _worker, result: self.results.__setitem__(key, result),
+            on_error=lambda key, _worker, exc: self.results.__setitem__(
+                key,
+                Outcome.failed(
+                    getattr(exc, "code", None) or "journal_schedule_failed",
+                    "daily invocation stopped; no implicit replay is scheduled",
+                ),
+            ),
+            label="journal_schedule",
+        )
         capacity = self.triggers.tasks.limits.background_slots - len(self._workers)
         now = self.triggers.tasks.now()
         for key, schedule in sorted(tuple(self._schedules.items()), key=lambda pair: pair[1].next_at):
