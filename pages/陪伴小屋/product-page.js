@@ -323,10 +323,11 @@ window.CompanionProduct = (() => {
   }
   function setViewMode(mode) {
     const next = mode === "simple_private" ? "simple_private" : "full";
+    const changedValue = viewModeValue !== next;
     viewModeValue = next;
     applyViewModeDom(next);
     try { localStorage.setItem(VIEW_MODE_KEY, next); } catch {}
-    notifyViewMode(next);
+    if (changedValue) notifyViewMode(next);
     if (browserPreferenceIdentity) {
       return saveBrowserPreferences({view_mode: next === "simple_private" ? {mode: "simple_private"} : null});
     }
@@ -580,6 +581,7 @@ window.CompanionProduct = (() => {
       if (viewModeValue !== restoredMode) {
         viewModeValue = restoredMode;
         applyViewModeDom(restoredMode);
+        try { localStorage.setItem(VIEW_MODE_KEY, restoredMode); } catch {}
         notifyViewMode(restoredMode);
       }
     }

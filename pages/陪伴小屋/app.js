@@ -571,6 +571,7 @@ async function probeHost(){
   }
 }
 function onProductChanged(reason){
+  if(reason?.kind==='view-mode'){syncViewModeChrome();return;}
   if(reason?.kind==='browser-preferences'){updateHostChrome();if(reason.message)toast(reason.message);return;}
   if(reason?.kind==='display-preferences-error'){toast(reason.message||'外观偏好没有保存成功，请检查连接后重试。');return;}
   if(reason?.kind!=='state-refresh'&&reason?.kind!=='integration-refresh')void loadRoomLayout();
@@ -1235,8 +1236,41 @@ function updateRoleContext(){
   if(node)node.outerHTML=markup;
   else if(markup&&host&&!host.hidden)insertRoleContext(host,markup);
 }
+function syncViewModeChrome(){
+  const simplePrivate=isSimplePrivateView();
+  const viewModeTag=simplePrivate?'simple_private':'full';
+  const nav=$('#shellNav');
+  let needsIcons=false;
+  if(nav){
+    const shell=window.CompanionShell;
+    if(!nav.querySelector?.('[data-shell-section]')||nav.dataset?.viewMode!==viewModeTag){
+      nav.innerHTML=shell?.railHTML({simplePrivate})||'';
+      if(nav.dataset)nav.dataset.viewMode=viewModeTag;
+      needsIcons=true;
+    }
+    (nav.querySelectorAll?.('[data-shell-section]')||[]).forEach(link=>{
+      const active=link.dataset?.shellSection===shell?.section;
+      link.setAttribute?.('aria-pressed',String(active));
+      if(active)link.setAttribute?.('aria-current','page');
+      else link.removeAttribute?.('aria-current');
+    });
+    window.CompanionPageMotion?.syncNavigation?.(nav);
+  }
+  const navList=$('#navigationList');
+  if(navList&&navList.dataset?.viewMode!==viewModeTag){
+    navList.innerHTML=navigationMarkup();
+    if(navList.dataset)navList.dataset.viewMode=viewModeTag;
+    needsIcons=true;
+  }
+  (document.querySelectorAll?.('.group-master-hint')||[]).forEach(hint=>{
+    if(hint.dataset)hint.dataset.viewMode=viewModeTag;
+    const btn=hint.querySelector?.('[data-toggle-view-mode]');
+    if(btn)btn.textContent=simplePrivate?'切回完整视图':'切换精简私聊视图';
+  });
+  if(needsIcons)icons();
+}
 window.addEventListener('companion:scope-changed',()=>{updateRoleContext();refreshStageForScope();void loadRoomLayout();});
-window.addEventListener('companion:view-mode-changed',()=>{renderShell();});
+window.addEventListener('companion:view-mode-changed',()=>{syncViewModeChrome();});
 function paintPanel(){
   const host=$('#shellPanel');
   if(!host)return;
@@ -1524,7 +1558,13 @@ function syncStageSpace(){
    帧循环与尺寸在这里统一跟随「是否在首页」——放在这里而不是 render()，
    家具选择只调 renderShell()，因此帧循环与页面导航共用这个出口。 */
 function renderShell(){
-  $('#navigationList').innerHTML=navigationMarkup();
+  const simplePrivate=isSimplePrivateView();
+  const viewModeTag=simplePrivate?'simple_private':'full';
+  const navList=$('#navigationList');
+  if(navList){
+    navList.innerHTML=navigationMarkup();
+    if(navList.dataset)navList.dataset.viewMode=viewModeTag;
+  }
   const shell=window.CompanionShell;
   /* 跳转链指的方向要跟着外壳状态走：首页时「主要内容」是右栏与小屋，
      进了配置分区才是下方面板。此前它固定指向 #main，而 #main 从外壳重排起
@@ -1541,18 +1581,6 @@ function renderShell(){
   if(breadcrumb)breadcrumb.innerHTML=`<span>${shell?.section?'插件配置':'小屋'}</span>${I('chevron-right')}<strong>${label}</strong>`;
   document.title='陪伴小屋';
   const nav=$('#shellNav');
-  const simplePrivate=isSimplePrivateView();
-  const viewModeTag=simplePrivate?'simple_private':'full';
-  const viewModeBtn=$('#viewModeButton');
-  if(viewModeBtn){
-    viewModeBtn.setAttribute('aria-pressed',String(simplePrivate));
-    viewModeBtn.classList.toggle('is-active',simplePrivate);
-    const labelSpan=viewModeBtn.querySelector('span');
-    if(labelSpan)labelSpan.textContent=simplePrivate?'完整视图':'精简私聊';
-    viewModeBtn.title=simplePrivate
-      ?'当前为精简私聊视图，点击恢复全部功能分区（配置零丢失）'
-      :'单人私聊一键折叠群聊与高阶分区（不丢失任何已保存配置）';
-  }
   if(nav){
     /* 导航保留同一批按钮，切页时只更新选中态，键盘焦点与悬停不被重绘抹掉；
        切换精简私聊视图 / 完整视图时重绘导航。 */
@@ -2764,7 +2792,7 @@ function groupMasterSwitchHint(){
   const statusText=groupCount
     ?`当前角色已绑定 ${groupCount} 个群聊窗口；若你现在只玩一对一私聊、想暂停伴侣在群里说话，可以直接去「账号与会话」取消勾选对应群窗口。`
     :'当前未绑定任何群聊窗口，伴侣不会主动进群发言；若你只玩一对一私聊，可以直接开启「精简私聊视图」把群聊和高阶入口收起来，页面会更清爽。';
-  return `<aside class="group-master-hint" role="note" aria-label="群聊总开关提示">
+  return `<aside class="group-master-hint" data-view-mode="${simplePrivate?'simple_private':'full'}" role="note" aria-label="群聊总开关提示">
     <div class="group-master-hint-copy">
       <strong>群聊总开关在哪里？</strong>
       <p>${escapeHTML(statusText)}</p>
@@ -6790,7 +6818,8 @@ const searchIndex=[
   ['内置部署技能','插件内置中文 Agent Skill（companion-deployment），覆盖安装升级、绑定与排障','book-open-text','manage','setup',{aliases:['skill','skills','技能','内置技能','agent skill','companion-deployment','部署技能','SKILL.md']}],
   ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone',{aliases:['ADB','手机操作','安卓']}],
   ['手机端连接','陪伴终端配对、网关与上报','link-2','manage','mobile',{aliases:['陪伴终端','配对','网关','手机上报']}],
-  ['外观与设置','主题、密度、圆角、字号与动效','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式']}],
+  ['外观与设置','主题、密度、圆角、字号、动效与精简私聊视图','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式']}],
+  ['精简私聊视图','单人私聊一键折叠群聊与高阶分区，按当前浏览器保存且配置零丢失','sparkles','manage','appearance',{root:'#appearanceWorkspace',selector:'[data-ap-simple-private]',aliases:['精简私聊','视图模式','私聊视图','单人私聊','完整视图','jjsl']}],
   ['自定义左上角图标','上传、裁剪并更换陪伴小屋左上角品牌图标，支持一键恢复默认','image-plus','manage','appearance',{openBrandIcon:true,aliases:['自定义图标','左上角图标','面板图标','陪伴小屋图标','更换图标','brand icon','zdytb','zsjtb']}],
   ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
 ];
@@ -7445,6 +7474,7 @@ async function openSearchPage(data){
     }
     if(opts.roomEditor&&typeof openRoomEditor==='function')openRoomEditor();
     if(opts.openBrandIcon)window.CompanionBrandIcon?.openModal?.();
+    if(opts.selector)waitAndFocusTarget({root:opts.root||'#shellPanel',selector:opts.selector,highlight:true},jump);
   });
   return true;
 }

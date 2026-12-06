@@ -1317,13 +1317,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region[data-role-car
 .stage-role-card-handle:focus-visible { outline:2px solid var(--t-focus);outline-offset:-3px; }
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region[data-role-card-dragging="true"] .stage-role-card-handle { opacity:0;cursor:grabbing; }
 
-/* ---- 精简私聊视图切换与群聊总开关提示 ---- */
-#viewModeButton.is-active {
-  border-color: color-mix(in srgb, var(--t-accent) 44%, var(--t-line));
-  background: var(--t-accent-quiet);
-  color: var(--t-accent-ink);
-  font-weight: 600;
-}
+/* ---- 精简私聊视图提示与群聊总开关提示 ---- */
 .view-mode-banner {
   display: flex;
   align-items: center;

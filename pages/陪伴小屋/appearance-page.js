@@ -192,16 +192,47 @@ window.CompanionAppearancePage = (() => {
     </section>`;
   }
 
+  function hiddenSectionCount() {
+    const list = window.CompanionShell?.SIMPLE_PRIVATE_HIDDEN_SECTIONS;
+    return Array.isArray(list) && list.length ? list.length : 8;
+  }
+
+  function viewModeMetaText(simplePrivate) {
+    return simplePrivate
+      ? `已折叠 ${hiddenSectionCount()} 个群聊与高阶分区，已保存的配置与记忆全部保留；随时关闭即可展开。`
+      : "当前展示全部配置分区，适合需要群聊、学习反思、外设接入或细粒度调节的场景。";
+  }
+
+  function viewModeSection() {
+    const on = state.simplePrivate;
+    return `<section class="ap-surface ap-view-mode-panel${on ? " is-active" : ""}" data-ap-view-mode-card aria-label="视图与界面简洁度">
+      <header class="ap-panel-head">
+        <div class="ap-panel-title">
+          <h2>精简私聊视图</h2>
+          <p>只玩一对一私聊时，把群聊与暂时用不到的高阶入口收起来，左侧栏更清爽。</p>
+        </div>
+        <span class="ap-pill ap-view-mode-pill${on ? " on" : ""}" data-ap-view-mode-status>
+          <span class="ap-status-dot" aria-hidden="true"></span>
+          <span data-ap-view-mode-status-text>${on ? "精简私聊已开启" : "当前：完整视图"}</span>
+        </span>
+      </header>
+      <label class="ap-switch-row ap-view-mode-row">
+        <span>
+          <b>开启精简私聊视图</b>
+          <small>仅在界面中折叠群聊、学习与外设等高阶分区，不会删除或修改任何已保存配置；按当前浏览器保存，切换后立即生效。</small>
+        </span>
+        <span class="ap-switch${on ? " on" : ""}" role="switch" tabindex="0"
+          aria-checked="${on}" data-ap-simple-private aria-label="精简私聊视图"></span>
+      </label>
+      <p class="ap-view-mode-meta" data-ap-view-mode-meta>${esc(viewModeMetaText(on))}</p>
+    </section>`;
+  }
+
   function assistSection() {
     return `<section class="ap-surface ap-assist-panel" aria-label="可读性">
       <header class="ap-panel-head"><div class="ap-panel-title"><h2>可读性</h2>
         <p>辅助说明文字；系统状态只读取，不在这里修改。</p></div></header>
       <div class="ap-assist-grid">
-      <label class="ap-switch-row">
-        <span><b>精简私聊视图</b><small>只玩一对一私聊时，一键折叠群聊与高阶功能入口，界面更清爽；已保存的配置不会丢失，随时可切回完整视图。</small></span>
-        <span class="ap-switch${state.simplePrivate ? " on" : ""}" role="switch" tabindex="0"
-          aria-checked="${state.simplePrivate}" data-ap-simple-private aria-label="精简私聊视图"></span>
-      </label>
       <label class="ap-switch-row">
         <span><b>放大辅助文字</b><small>放大说明与详情文字。</small></span>
         <span class="ap-switch${state.largeText ? " on" : ""}" role="switch" tabindex="0"
@@ -220,7 +251,7 @@ window.CompanionAppearancePage = (() => {
     return `<section class="ap-surface ap-assist-panel" aria-label="提示与引导">
       <header class="ap-panel-head"><div class="ap-panel-title"><h2>提示与引导</h2>
         <p>关闭「不再提示」后可随时在这里找回；同样按当前 Dashboard 账号保存到插件数据。</p></div></header>
-      <div class="ap-assist-grid">
+      <div class="ap-assist-grid ap-assist-grid-single">
       <label class="ap-switch-row">
         <span><b>显示「我会牢牢记住你」记忆搭档安装提醒</b>
           <small>未安装或未启用配合记忆插件时，在陪伴小屋首页顶部提醒你补齐长期记忆。</small></span>
@@ -314,16 +345,25 @@ window.CompanionAppearancePage = (() => {
         ${dimensionSection()}
         ${assistSection()}
       </section>
-      <section class="ap-section" aria-labelledby="ap-section-hints-title">
+      <section class="ap-section" aria-labelledby="ap-section-view-mode-title">
         <header class="ap-section-head">
           <span class="ap-section-number">03</span>
+          <span class="ap-section-copy"><h2 id="ap-section-view-mode-title">视图与界面简洁度</h2>
+            <small>按自己的使用场景决定展示全部功能，还是只保留一对一私聊常用入口。</small></span>
+          <span class="ap-section-badge">按当前浏览器保存</span>
+        </header>
+        ${viewModeSection()}
+      </section>
+      <section class="ap-section" aria-labelledby="ap-section-hints-title">
+        <header class="ap-section-head">
+          <span class="ap-section-number">04</span>
           <span class="ap-section-copy"><h2 id="ap-section-hints-title">提示与引导</h2>
             <small>管理可关闭的友好提示，随时找回曾隐藏的建议卡片。</small></span>
           <span class="ap-section-badge">按账号保存</span>
         </header>
         ${hintsSection()}
       </section>
-      <p class="ap-footer-note">主题、密度、圆角、字号、动效与辅助文字保存在当前 AstrBot 账号下；使用同一 Dashboard 账号登录其他设备时会同步。</p>
+      <p class="ap-footer-note">主题、密度、圆角、字号、动效与辅助文字保存在当前 AstrBot 账号下，同一账号登录其他设备时会同步；精简私聊视图按当前浏览器保存，互不影响。</p>
     </div>${state.notice ? `<div class="ap-notice" role="status">${esc(state.notice)}</div>` : ""}`;
     if (!ticket || ticket !== version) return;
     window.CompanionBrandIcon?.applyToDom?.();
@@ -375,6 +415,21 @@ window.CompanionAppearancePage = (() => {
   function setSwitch(node, on) {
     node.classList.toggle("on", on);
     node.setAttribute("aria-checked", String(on));
+  }
+
+  function syncViewModeCard(switchNode = null) {
+    if (!root || !state) return;
+    const on = Boolean(state.simplePrivate);
+    const node = switchNode || root.querySelector?.("[data-ap-simple-private]");
+    if (node) setSwitch(node, on);
+    const card = root.querySelector?.("[data-ap-view-mode-card]");
+    card?.classList?.toggle?.("is-active", on);
+    const pill = root.querySelector?.("[data-ap-view-mode-status]");
+    pill?.classList?.toggle?.("on", on);
+    const statusText = root.querySelector?.("[data-ap-view-mode-status-text]");
+    if (statusText) statusText.textContent = on ? "精简私聊已开启" : "当前：完整视图";
+    const meta = root.querySelector?.("[data-ap-view-mode-meta]");
+    if (meta) meta.textContent = viewModeMetaText(on);
   }
 
   /* 大字模式。它在外壳里实现为 body 上的一個类（见 app.js 的 state.largeText
@@ -432,8 +487,11 @@ window.CompanionAppearancePage = (() => {
       const api = product();
       const next = !state.simplePrivate;
       state.simplePrivate = next;
-      setSwitch(simpleSwitch, next);
+      syncViewModeCard(simpleSwitch);
       api?.setViewMode?.(next ? "simple_private" : "full");
+      window.CompanionToast?.(next
+        ? "已开启精简私聊视图：群聊与高阶入口已折叠，已保存配置不会丢失"
+        : "已切回完整视图，全部功能分区均已展开");
       return;
     }
     if (target.closest("[data-ap-large]")) {
@@ -507,8 +565,7 @@ window.CompanionAppearancePage = (() => {
     const next = product()?.viewMode?.() === "simple_private";
     if (state.simplePrivate === next) return;
     state.simplePrivate = next;
-    const node = root.querySelector?.("[data-ap-simple-private]");
-    if (node) setSwitch(node, next);
+    syncViewModeCard();
   }
 
   function mount(node) {

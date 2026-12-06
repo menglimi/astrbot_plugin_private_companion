@@ -1624,6 +1624,17 @@
         aliases: ["密度", "圆角", "字号", "大字模式", "减少动效", "动效"],
         location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-dim]" },
       },
+      {
+        group: "appearance.page",
+        groupTitle: "外观与设置",
+        section: "view_mode",
+        sectionTitle: "视图与界面简洁度",
+        field: "appearance_view_mode",
+        label: "精简私聊视图（视图模式）",
+        help: "只玩一对一私聊时一键折叠群聊与高阶分区，已保存配置零丢失；按当前浏览器保存，随时可切回完整视图。",
+        aliases: ["精简私聊", "视图模式", "私聊视图", "精简私聊视图", "单人私聊视图", "完整视图", "jjsl", "view_mode", "simple_private"],
+        location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-simple-private]" },
+      },
       /* 4b. storage-page.js & tuning-page.js */
       {
         group: "storage.page",
