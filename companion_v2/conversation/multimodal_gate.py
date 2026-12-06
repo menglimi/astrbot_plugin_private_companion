@@ -780,7 +780,7 @@ def _laya_service_enabled(service) -> bool:
         return False
     if not values.get("enabled"):
         return False
-    if values.get("mode") != "local" and not str(values.get("endpoint") or "").strip():
+    if values.get("mode") not in {"local", "astrbot", "gemini_decision"} and not str(values.get("endpoint") or "").strip():
         return False
     return True
 

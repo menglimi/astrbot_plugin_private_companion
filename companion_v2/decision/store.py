@@ -10,6 +10,7 @@ import os
 import shlex
 import sys
 import threading
+from time import monotonic
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -69,15 +70,29 @@ DEFAULTS = {
     # 0 disables the host-side gate. Values are percentages because the model
     # page exposes a familiar 0-100 control; Laya reports a 0-1 probability.
     "followup_confidence_threshold": 0,
-    # Opt-in single-pass multi-head turn intent router when Laya is enabled
-    # (exposed in Laya settings UI/API; kept False by default for backward
-    # compatibility with legacy group-only Laya decision setups).
-    "turn_intent_bundle_enabled": False,
+    # Single-pass multi-head turn intent router when Laya is enabled
+    # (ON by default; exposed cleanly in Laya Control Center & settings API).
+    "turn_intent_bundle_enabled": True,
     "decision_fields": DEFAULT_DECISION_FIELDS,
 }
 ALLOWED_CHANGES = frozenset(DEFAULTS)
 MODEL_REPOSITORY = "models--convaiinnovations--laya"
 _SETTINGS_LOCK = threading.RLock()
+_RAW_CACHE: dict[Path, tuple[Path | None, int, int, dict, float]] = {}
+_RAW_FAST_DEFAULT_MAX_AGE_SECONDS = 0.5
+
+
+def clear_laya_settings_cache() -> None:
+    """Clear the process-wide mtime-validated Laya settings cache."""
+    with _SETTINGS_LOCK:
+        _RAW_CACHE.clear()
+
+
+def _copy_settings_values(values: dict) -> dict:
+    return {
+        **values,
+        "decision_fields": dict(values["decision_fields"]),
+    }
 
 
 class LayaSettingsError(ValueError):
@@ -214,13 +229,15 @@ class LayaSettingsStore:
     def _source_path(self):
         if self.path.exists():
             return self.path
-        legacy = tuple((self.directory / "roles").glob("*.json"))
+        roles_dir = self.directory / "roles"
+        if not roles_dir.is_dir():
+            return None
+        legacy = tuple(roles_dir.glob("*.json"))
         # Select the last saved user choice consistently for every caller.
         # Legacy originals are kept intact, including any older overrides.
         return max(legacy, key=lambda path: (path.stat().st_mtime_ns, path.name)) if legacy else None
 
-    def _read(self) -> dict:
-        source = self._source_path()
+    def _read_uncached(self, source: Path | None) -> dict:
         if source is None:
             return {**DEFAULTS, "decision_fields": dict(DEFAULT_DECISION_FIELDS), "revision": "initial"}
         try:
@@ -243,6 +260,52 @@ class LayaSettingsStore:
             json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
         self._validate(values)
         return values
+
+    def _stat_signature(self, source: Path | None) -> tuple[Path | None, int, int]:
+        if source is None:
+            return (None, -1, -1)
+        try:
+            st = source.stat()
+            return (source, int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return (source, -2, -2)
+
+    def _read(self) -> dict:
+        cache_key = self.path
+        try:
+            st = self.path.stat()
+            source: Path | None = self.path
+            sig_source: Path | None = self.path
+            sig_mtime = int(st.st_mtime_ns)
+            sig_size = int(st.st_size)
+        except OSError:
+            source = self._source_path()
+            sig_source, sig_mtime, sig_size = self._stat_signature(source)
+        now = monotonic()
+        with _SETTINGS_LOCK:
+            cached = _RAW_CACHE.get(cache_key)
+            if (cached is not None
+                    and cached[0] == sig_source
+                    and cached[1] == sig_mtime
+                    and cached[2] == sig_size
+                    and sig_mtime >= -1):
+                _RAW_CACHE[cache_key] = (cached[0], cached[1], cached[2], cached[3], now)
+                return _copy_settings_values(cached[3])
+        values = self._read_uncached(source)
+        if sig_mtime >= -1:
+            with _SETTINGS_LOCK:
+                _RAW_CACHE[cache_key] = (sig_source, sig_mtime, sig_size, _copy_settings_values(values), now)
+        return values
+
+    def raw_fast(self, *, max_age_seconds: float = _RAW_FAST_DEFAULT_MAX_AGE_SECONDS) -> dict:
+        """Pure-memory cached read for hot-path readiness checks (0 syscalls on cache hit)."""
+        if max_age_seconds > 0:
+            now = monotonic()
+            with _SETTINGS_LOCK:
+                cached = _RAW_CACHE.get(self.path)
+                if cached is not None and (now - cached[4]) <= max_age_seconds:
+                    return _copy_settings_values(cached[3])
+        return self._read()
 
     @staticmethod
     def _validate(values: dict) -> None:
@@ -384,3 +447,10 @@ class LayaSettingsStore:
             os.replace(temporary, self.path)
         finally:
             temporary.unlink(missing_ok=True)
+        sig_source, sig_mtime, sig_size = self._stat_signature(self.path)
+        now = monotonic()
+        with _SETTINGS_LOCK:
+            if sig_mtime >= 0:
+                _RAW_CACHE[self.path] = (sig_source, sig_mtime, sig_size, _copy_settings_values(values), now)
+            else:
+                _RAW_CACHE.pop(self.path, None)

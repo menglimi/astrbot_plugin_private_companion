@@ -603,6 +603,7 @@ class ModelWebAPI:
             (PREFIX + "/laya/logs", self.laya_logs, ["GET"], "Read recent Laya decision events"),
             (PREFIX + "/laya/test", self.laya_test, ["POST"], "Test the Laya decision model connection"),
             (PREFIX + "/laya/decide", self.laya_decide, ["POST"], "Call Laya for one semantic decision"),
+            (PREFIX + "/laya/dry-run", self.laya_dry_run, ["POST"], "Run zero-side-effect Laya decision sandbox"),
             (PREFIX + "/voice", self.voice, ["GET"], "Read live TTS bindings"),
             (PREFIX + "/voice/save", self.voice_save, ["POST"], "Save live TTS bindings"),
             (PREFIX + "/voice/test", self.voice_test, ["POST"], "Probe one loaded TTS provider"),
@@ -1192,18 +1193,20 @@ class ModelWebAPI:
 
     def _laya_service(self):
         """Use the same global configuration as every live conversation."""
-        from .laya_client import LayaDecisionClient
+        from .laya_client import LayaDecisionClient, build_laya_decision_service
         root = Path(getattr(self.controller, "data_root", Path.cwd())).resolve()
         session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
         application = getattr(session, "application", None)
         target = getattr(getattr(session, "profile", None), "target", None)
         runtime = getattr(application, "runtime", None) or getattr(self.controller, "runtime", None)
-        origin_key = getattr(target, "key", None)
-        scope = getattr(getattr(target, "audience", None), "scope", None) or getattr(target, "scope", None)
-        return LayaDecisionService(LayaSettingsStore(root),
-                                   runtime=runtime, origin_key=origin_key, scope=scope,
-                                   client_factory=LayaDecisionClient,
-                                   astrbot_context=getattr(self.controller, "context", None))
+        return build_laya_decision_service(
+            root,
+            runtime=runtime,
+            context=target,
+            client_factory=LayaDecisionClient,
+            astrbot_context=getattr(self.controller, "context", None),
+            config=lambda: getattr(self.controller, "config", None),
+        )
 
     def _search_settings_store(self):
         return SearchSettingsStore(Path(getattr(self.controller, "data_root", Path.cwd())))
@@ -1888,6 +1891,49 @@ class ModelWebAPI:
             return self._response(Outcome.success(result))
         except LayaClientError as error:
             return self._response(Outcome.success(self._laya_client_failure(error, service)))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (LayaSettingsError, OSError, ValueError, TypeError,
+                KeyError, UnicodeError, RecursionError, OverflowError) as error:
+            code, reason = self._laya_error(error)
+            return self._response(Outcome.failed(code, reason))
+
+    async def laya_dry_run(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"text"},
+                optional=("scope_kind", "compare_bundle"),
+                limit=16000,
+            )
+            text = data["text"]
+            if type(text) is not str or not text.strip() or len(text) > 4000:
+                raise ValueError("试测文本不能为空且不能超过 4000 字")
+            raw_scope = data.get("scope_kind")
+            if raw_scope is not None and (type(raw_scope) is not str or raw_scope not in {"private", "group"}):
+                raise ValueError("scope_kind 必须是 private 或 group")
+            compare_bundle = data.get("compare_bundle", False)
+            if type(compare_bundle) is not bool:
+                raise ValueError("compare_bundle 必须是布尔值")
+
+            def _authorize_and_store(*_args):
+                service = self._laya_service()
+                default_scope = "group" if getattr(getattr(service.scope, "kind", None), "value", "") == "group" else "private"
+                return service.store, raw_scope or default_scope
+
+            store, resolved_scope = await self._run_authorized_read(_authorize_and_store)
+            from .laya_client import LayaDecisionClient
+            from .laya_dry_run import run_laya_dry_run
+            async with self._laya_lock:
+                result = await run_laya_dry_run(
+                    store,
+                    text=text,
+                    scope_kind=resolved_scope,
+                    compare_bundle=compare_bundle,
+                    client_factory=LayaDecisionClient,
+                    astrbot_context=getattr(self.controller, "context", None),
+                )
+            return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
         except (LayaSettingsError, OSError, ValueError, TypeError,

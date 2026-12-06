@@ -64,16 +64,21 @@ TARGET_CONFIGURATION_SECTIONS = tuple(name for name in SECTIONS
 # need a route when the role only exists in a group. Do not expose window or
 # relationship editors through that group path.
 GROUP_CONFIGURATION_SECTIONS = ("system.prompts",)
+GROUP_OPTIONAL_UNAVAILABLE_SECTIONS = ("qzone", "group_participation", "image_review")
 
 
-def configuration_routes(reply_route, view, *, allowed_sections=None):
+def configuration_routes(reply_route, view, *, allowed_sections=None, optional_unavailable_sections=()):
     """Rebuild the shared configuration routes on one role's own path.
 
     ``reply_route`` ends with ``/reply``; the configuration routes keep their own
     ``/config`` suffix, so the prefix is swapped rather than stripped.
     """
     base = reply_route[: -len("/reply")] if reply_route.endswith("/reply") else reply_route
-    api = ConfigurationWebAPI(view, allowed_sections=allowed_sections)
+    api = ConfigurationWebAPI(
+        view,
+        allowed_sections=allowed_sections,
+        optional_unavailable_sections=optional_unavailable_sections,
+    )
     return tuple((path.replace(CONFIGURATION_PREFIX, base + "/config", 1), handler, methods, description)
                  for path, handler, methods, description in api.routes())
 
@@ -403,8 +408,12 @@ class MultiHostWebAPI:
                         role["legacy_group_data_api"]))
                 if role["memory_api"] is None:
                     view = TargetControllerView(self.controller, target["target_id"], role["role_id"])
-                    routes.extend(configuration_routes(role["reply_api"], view,
-                        allowed_sections=GROUP_CONFIGURATION_SECTIONS))
+                    routes.extend(configuration_routes(
+                        role["reply_api"],
+                        view,
+                        allowed_sections=GROUP_CONFIGURATION_SECTIONS,
+                        optional_unavailable_sections=GROUP_OPTIONAL_UNAVAILABLE_SECTIONS,
+                    ))
                     continue
                 source_target_id = getattr(self.controller, "role_source_target_id",
                     lambda _role_id, fallback: fallback)(role["role_id"], target["target_id"])

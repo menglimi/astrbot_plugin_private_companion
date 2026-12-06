@@ -1203,16 +1203,36 @@ class AstrBotMultiController:
         self.session.application.attach_semantics(NativeSemanticModels(self.context, self.settings.common.provider_id,
             configured_slang_search_port(self.context, deepseek_provider_resolver=search_provider_resolver)),
             reaction_role_count=len({(item.bot_id, item.role_id) for item in self.settings.personas}))
-        from companion_v2.decision import LayaDecisionService, LayaSettingsStore
-        from .laya_client import LayaDecisionClient
+        from companion_v2.decision import (
+            LAYA_DECISION_PORT_ATTR,
+            LayaDecisionPort,
+            register_laya_decision_port,
+        )
+        from .laya_client import LayaDecisionClient, build_laya_decision_service
 
         def laya_for_context(context):
-            scope = getattr(getattr(context, "audience", None), "scope", None) or getattr(context, "scope", None)
-            return LayaDecisionService(LayaSettingsStore(self.data_root),
-                runtime=self.session.application.runtime, origin_key=context.key,
-                scope=scope, client_factory=LayaDecisionClient, astrbot_context=self.context)
+            return build_laya_decision_service(
+                self.data_root,
+                runtime=self.session.application.runtime,
+                context=context,
+                client_factory=LayaDecisionClient,
+                astrbot_context=self.context,
+                config=lambda: getattr(self, "config", None),
+            )
 
         self.session.application.attach_laya_decision(laya_for_context)
+        if getattr(self.context, LAYA_DECISION_PORT_ATTR, None) is None:
+            self._laya_decision_port = register_laya_decision_port(
+                LayaDecisionPort(lambda: build_laya_decision_service(
+                    self.data_root,
+                    runtime=getattr(getattr(self.session, "application", None), "runtime", None),
+                    origin_key="external_plugin_bus",
+                    client_factory=LayaDecisionClient,
+                    astrbot_context=self.context,
+                    config=lambda: getattr(self, "config", None),
+                )),
+                host_context=self.context,
+            )
 
         from .decision_provider_adapter import wrap_host_decision_provider
 
@@ -2234,6 +2254,11 @@ class AstrBotMultiController:
                 await close_quota_watch_services(self)
             except Exception as error:
                 logger.warning("[CompanionV2] 多站点额度服务停机清理失败 error_type=%s", type(error).__name__)
+            laya_port = getattr(self, "_laya_decision_port", None)
+            self._laya_decision_port = None
+            if laya_port is not None:
+                from companion_v2.decision import unregister_laya_decision_port
+                unregister_laya_decision_port(laya_port, host_context=self.context)
             from .tuning_api import release_host_performance_tuning
             release_host_performance_tuning(self)
             self.unregister_routes()

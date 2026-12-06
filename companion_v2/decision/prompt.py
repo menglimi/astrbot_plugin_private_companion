@@ -430,6 +430,30 @@ def render_turn_completeness_state(facts):
     }
     if len(parts) > 1:
         model_facts["input_parts"] = parts
+    recent = []
+    for item in (facts.get("recent_dialogue") or ())[-4:]:
+        if not isinstance(item, dict):
+            continue
+        speaker = item.get("speaker") or item.get("role")
+        text = str(item.get("text") or item.get("message") or "").strip()[:240]
+        if speaker in {"user", "assistant"} and text:
+            recent.append({"speaker": speaker, "text": text})
+    if recent:
+        model_facts["recent_dialogue"] = recent
+    elapsed_ms = facts.get("elapsed_ms")
+    if (isinstance(elapsed_ms, (int, float)) and not isinstance(elapsed_ms, bool)
+            and elapsed_ms == elapsed_ms and elapsed_ms >= 0):
+        model_facts["elapsed_ms"] = round(float(elapsed_ms))
+    raw_attachments = facts.get("attachment_kinds")
+    if isinstance(raw_attachments, (list, tuple)):
+        attachments = [str(kind).strip()[:32] for kind in raw_attachments if str(kind).strip()][:8]
+        if attachments:
+            model_facts["attachment_kinds"] = attachments
+    deferral_cue = facts.get("deferral_cue")
+    if isinstance(deferral_cue, bool):
+        model_facts["deferral_cue"] = deferral_cue
+    elif isinstance(deferral_cue, str) and deferral_cue.strip():
+        model_facts["deferral_cue"] = deferral_cue.strip()[:64]
     return json.dumps({"facts": model_facts, "decision_fields": ["turn_state"]},
                       ensure_ascii=False, separators=(",", ":"))
 
@@ -743,12 +767,71 @@ def render_model_state(state: str) -> str:
         intervention = facts.get("role_intervention_material") or intervention
         if isinstance(intervention, dict):
             model["role_intervention_material"] = intervention
-    if document.get("decision_fields") == ["turn_state"]:
+    if document.get("decision_fields") == ["turn_state"] or any(
+        key in facts for key in ("input_parts", "elapsed_ms", "attachment_kinds", "deferral_cue")
+    ):
         if isinstance(facts.get("input_count"), int) and facts["input_count"] > 0:
             model["input_count"] = facts["input_count"]
         parts = facts.get("input_parts")
         if isinstance(parts, list) and parts:
             model["input_parts"] = [str(item)[:600] for item in parts[-8:] if str(item).strip()]
+        recent = facts.get("recent_dialogue")
+        if isinstance(recent, list) and recent:
+            cleaned_recent = [
+                {"speaker": item.get("speaker") or item.get("role"),
+                 "text": str(item.get("text") or item.get("message") or "").strip()[:240]}
+                for item in recent[-4:]
+                if isinstance(item, dict)
+                and (item.get("speaker") or item.get("role")) in {"user", "assistant"}
+                and str(item.get("text") or item.get("message") or "").strip()
+            ]
+            if cleaned_recent:
+                model["recent_dialogue"] = cleaned_recent
+        elif isinstance(recent, str) and recent.strip():
+            model["recent_dialogue"] = recent.strip()[:1200]
+        elapsed_ms = facts.get("elapsed_ms")
+        if (isinstance(elapsed_ms, (int, float)) and not isinstance(elapsed_ms, bool)
+                and elapsed_ms == elapsed_ms and elapsed_ms >= 0):
+            model["elapsed_ms"] = round(float(elapsed_ms))
+        raw_attachments = facts.get("attachment_kinds")
+        if isinstance(raw_attachments, list) and raw_attachments:
+            attachments = [str(kind).strip()[:32] for kind in raw_attachments if str(kind).strip()][:8]
+            if attachments:
+                model["attachment_kinds"] = attachments
+        deferral_cue = facts.get("deferral_cue")
+        if isinstance(deferral_cue, bool):
+            model["deferral_cue"] = deferral_cue
+        elif isinstance(deferral_cue, str) and deferral_cue.strip():
+            model["deferral_cue"] = deferral_cue.strip()[:64]
+    if document.get("decision_fields") == ["state_delta_present"] or (
+        "dialogue" in facts or "previous_state" in facts
+    ):
+        raw_dialogue = facts.get("dialogue")
+        if isinstance(raw_dialogue, list) and raw_dialogue:
+            cleaned_dialogue = []
+            for item in raw_dialogue[-12:]:
+                if not isinstance(item, dict):
+                    continue
+                item_text = str(item.get("text", "")).strip()
+                if not item_text:
+                    continue
+                speaker = str(item.get("speaker") or "user")
+                if speaker not in {"user", "assistant"}:
+                    speaker = "user"
+                cleaned_dialogue.append({
+                    "speaker": speaker,
+                    "at": str(item.get("at", ""))[:64],
+                    "text": item_text[:400],
+                })
+            if cleaned_dialogue:
+                model["dialogue"] = cleaned_dialogue
+        elif isinstance(raw_dialogue, str) and raw_dialogue.strip():
+            model["dialogue"] = raw_dialogue.strip()[:4000]
+        previous_state = facts.get("previous_state")
+        if isinstance(previous_state, dict) and previous_state:
+            model["previous_state"] = _clean(previous_state)
+        elif isinstance(previous_state, str) and previous_state.strip():
+            model["previous_state"] = previous_state.strip()[:2000]
     if document.get("decision_fields") == ["turn_posture"]:
         recent = facts.get("recent_dialogue")
         if isinstance(recent, list) and recent:

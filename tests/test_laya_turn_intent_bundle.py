@@ -920,8 +920,9 @@ class SinglePassRouterAndClientTests(unittest.IsolatedAsyncioTestCase):
                 await prepare_turn_intent_bundle(scope_kind="private", user_text="继续", service=service)
             )
 
-            # 2. Enabled Laya but turn_intent_bundle_enabled=False (default opt-in) -> None, 0 calls
-            store.update(store.raw()["revision"], {"enabled": True})
+            # 2. Enabled Laya defaults to turn_intent_bundle_enabled=True; explicitly disabling opts out -> None, 0 calls
+            self.assertTrue(store.read()["turn_intent_bundle_enabled"])
+            store.update(store.raw()["revision"], {"enabled": True, "turn_intent_bundle_enabled": False})
             self.assertIsNone(
                 await prepare_turn_intent_bundle(scope_kind="private", user_text="继续", service=service)
             )

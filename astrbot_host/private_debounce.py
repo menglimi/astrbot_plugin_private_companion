@@ -466,7 +466,24 @@ class PrivateDebounce:
                     detail = "unfinished" if decision is True else ("complete" if decision is False else "fallback")
                     wait_seconds = getattr(classifier, "wait_seconds", 15.0)
                 else:
-                    score = await classifier.score(text, total_deadline - now)
+                    score_fn = classifier.score
+                    accepts_session_key = False
+                    try:
+                        import inspect
+                        inspect_target = getattr(score_fn, "side_effect", None)
+                        if not callable(inspect_target):
+                            inspect_target = score_fn
+                        params = inspect.signature(inspect_target).parameters
+                        accepts_session_key = (
+                            "session_key" in params
+                            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+                        )
+                    except (TypeError, ValueError):
+                        accepts_session_key = False
+                    if accepts_session_key:
+                        score = await score_fn(text, total_deadline - now, session_key=pending.key)
+                    else:
+                        score = await score_fn(text, total_deadline - now)
                     incomplete = score is not None and score < classifier.threshold
                     detail = score
                     wait_seconds = classifier.wait_seconds
@@ -578,7 +595,11 @@ class PrivateDebounce:
                 item.state = "closed"
                 item.wake.set()
         if self.semantic is not None:
-            self.semantic.close()
+            aclose = getattr(self.semantic, "aclose", None)
+            if callable(aclose):
+                await aclose()
+            else:
+                self.semantic.close()
         if self.laya_semantic is not None:
             self.laya_semantic.close()
 

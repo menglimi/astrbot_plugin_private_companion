@@ -39,6 +39,25 @@ logger = logging.getLogger(__name__)
 TURN_INTENT_BUNDLE_EXTRA = "_companion_v2_laya_turn_bundle"
 DEFAULT_BUNDLE_TIMEOUT_SECONDS = 3.0
 
+_QUOTE_SKIP_KEYS = (
+    "quoted_bot_message",
+    "quotes_bot_message",
+    "has_bot_quote",
+    "referenced_bot_message",
+    "reply_to_bot_message",
+)
+
+
+def _bundle_skip_reason(facts: Mapping[str, Any]) -> str | None:
+    """Allow human replies that quote the bot while still skipping bot/system events."""
+    if not isinstance(facts, dict):
+        return deterministic_skip_reason(facts)
+    sanitized = dict(facts)
+    for key in _QUOTE_SKIP_KEYS:
+        if sanitized.get(key) is True:
+            sanitized[key] = False
+    return deterministic_skip_reason(sanitized)
+
 
 def get_event_turn_intent_bundle(event: Any) -> TurnIntentBundle | None:
     """Read an already-computed ``TurnIntentBundle`` attached to ``event``."""
@@ -354,9 +373,16 @@ async def prepare_turn_intent_bundle(
     Returns ``None`` cleanly whenever Laya is disabled, opted out, in
     ``rules_only`` mode, rule-skipped, or unavailable/timed out.
     """
+    def _mark_outcome(outcome: str, reason: str = "") -> None:
+        if isinstance(prepared, dict):
+            prepared["_laya_bundle_outcome"] = outcome
+            if reason:
+                prepared["_laya_bundle_reason"] = reason
+
     if isinstance(prepared, Mapping):
         existing = coerce_turn_intent_bundle(prepared.get("laya_turn_bundle"))
         if existing is not None and existing.is_laya_bundle:
+            _mark_outcome("ok")
             return existing
 
     if service is None and client is None and application is not None and context is not None:
@@ -366,11 +392,13 @@ async def prepare_turn_intent_bundle(
                 service = resolver(context)
             except Exception as error:
                 logger.debug("[CompanionV2] Laya 意图路由解析降级 error_type=%s", type(error).__name__)
+                _mark_outcome("bundle_failed", type(error).__name__)
                 return None
 
     allowed, store_values, skip_reason = _should_run_bundle(service, client, enabled=enabled)
     if not allowed:
         logger.debug("[CompanionV2] Laya 单次意图包跳过 reason=%s", skip_reason)
+        _mark_outcome(skip_reason, skip_reason)
         return None
 
     now = at if isinstance(at, datetime) else getattr(captured, "at", None) or datetime.now(timezone.utc)
@@ -415,7 +443,8 @@ async def prepare_turn_intent_bundle(
             "has_video": bool(getattr(captured, "videos", ())),
         }
 
-    if deterministic_skip_reason(facts) is not None:
+    if _bundle_skip_reason(facts) is not None:
+        _mark_outcome("rule_skipped", "rule_skipped")
         return None
 
     caps = (
@@ -467,7 +496,12 @@ async def prepare_turn_intent_bundle(
     admission_map = group_admission if isinstance(group_admission, Mapping) else {}
     trigger_map = group_trigger if isinstance(group_trigger, Mapping) else {}
     is_explicit_mention = bool(admission_map.get("mentioned") or trigger_map.get("mentioned"))
-    if include_group_decision and scope_kind == "group" and not is_explicit_mention:
+    if (
+        include_group_decision
+        and scope_kind == "group"
+        and not is_explicit_mention
+        and deterministic_skip_reason(facts) is None
+    ):
         raw_fields = (store_values or {}).get("decision_fields")
         if isinstance(raw_fields, Mapping):
             enabled_fields = {
@@ -478,6 +512,8 @@ async def prepare_turn_intent_bundle(
                 for q_name, q_spec in group_qs.items():
                     questions.setdefault(q_name, q_spec)
                 piggybacked_fields = enabled_fields
+                if isinstance(prepared, dict):
+                    prepared["_laya_bundle_included_group_decision"] = True
 
     bundle_context = {
         "rest_or_busy_active": rest_busy,
@@ -493,6 +529,7 @@ async def prepare_turn_intent_bundle(
         if service is not None:
             classify = getattr(service, "classify_questions", None)
             if not callable(classify):
+                _mark_outcome("laya_custom_questions_unsupported", "laya_custom_questions_unsupported")
                 return None
             trace = getattr(service, "set_trace", None)
             if callable(trace):
@@ -508,12 +545,15 @@ async def prepare_turn_intent_bundle(
                 else coro
             )
             if not isinstance(response, Mapping) or response.get("status") != "ok":
+                reason = str(response.get("reason") or "laya_bundle_failed") if isinstance(response, Mapping) else "laya_response_invalid"
+                _mark_outcome("bundle_failed", reason)
                 return None
             answers = response.get("answers")
             mode = str(response.get("mode") or (store_values or {}).get("mode") or "unknown")
         else:
             classify = getattr(client, "classify_questions", None)
             if not callable(classify):
+                _mark_outcome("laya_custom_questions_unsupported", "laya_custom_questions_unsupported")
                 return None
             coro = classify(model_state, questions, timeout_seconds=timeout_seconds)
             raw = await (
@@ -522,24 +562,34 @@ async def prepare_turn_intent_bundle(
                 else coro
             )
             if not isinstance(raw, Mapping):
+                _mark_outcome("bundle_failed", "laya_response_invalid")
                 return None
             answers = raw.get("answers") if isinstance(raw.get("answers"), Mapping) else raw
             mode = str(getattr(client, "mode", "custom") or "custom")
     except asyncio.CancelledError:
         raise
+    except asyncio.TimeoutError:
+        logger.warning(
+            "[CompanionV2] Laya 单次意图路由降级回退本地规则 error_type=TimeoutError code=laya_inference_timeout",
+        )
+        _mark_outcome("bundle_failed", "laya_inference_timeout")
+        return None
     except Exception as error:
         logger.warning(
             "[CompanionV2] Laya 单次意图路由降级回退本地规则 error_type=%s code=%s",
             type(error).__name__,
             getattr(error, "code", "-"),
         )
+        _mark_outcome("bundle_failed", str(getattr(error, "code", None) or type(error).__name__))
         return None
 
     elapsed_ms = round((perf_counter() - started) * 1000)
     bundle = parse_turn_intent_bundle(answers, asked_questions=questions, scope_kind=scope_kind)
     if not bundle.is_laya_bundle:
+        _mark_outcome("bundle_failed", "laya_response_invalid")
         return None
 
+    _mark_outcome("ok")
     _attach_bundle(prepared, event, bundle)
     if piggybacked_fields is not None and isinstance(prepared, dict) and isinstance(answers, Mapping):
         bundled_decision = _extract_bundled_group_decision(
@@ -552,6 +602,8 @@ async def prepare_turn_intent_bundle(
         )
         if bundled_decision is not None:
             prepared["_laya_bundle_decision"] = bundled_decision
+            if service is not None:
+                prepared["_laya_bundle_service"] = service
 
     logger.info(
         "[CompanionV2] Laya 单次意图路由完成 scope=%s heads=%d posture=%s media=%s tone=%s recall=%s elapsed_ms=%s",

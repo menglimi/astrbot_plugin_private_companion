@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import json
 import logging
 from typing import Any
+from uuid import uuid4
 
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.decision.prompt import QZONE_GATE_CHOICES
@@ -315,7 +316,7 @@ class QzoneHybridGate:
         set_trace = getattr(service, "set_trace", None)
         if callable(set_trace):
             try:
-                set_trace(event_ref=f"qzone-{kind}", source="qzone_gate")
+                set_trace(event_ref=f"qzone-{kind}-{uuid4().hex[:12]}", source="qzone_gate")
             except Exception:
                 pass
         try:
