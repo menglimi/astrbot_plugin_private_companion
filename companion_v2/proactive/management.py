@@ -6,6 +6,7 @@ from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.models import AuthorizationTier, GrantState
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.identity_policy.grants import PERSON_PERMISSION_GRANT_PREFIX
+from companion_v2.role_work.state.watchdog import combined_health_stats
 
 from .configuration import GROUP, PURPOSES, target_for
 from .preferences import ContactPreferences
@@ -52,11 +53,13 @@ class ContactManagement:
         allowed = any(item["allowed"] for item in purposes.values())
         reason = None if allowed else authority_reason or next(iter(purposes.values()))["reason"]
         automatic_reason = reason or access.unwrap().automatic_reason()
+        watchdog_stats = combined_health_stats(self.app, self.context, now=now)
         return {"settings": settings, "edit_token": snapshot.edit_token,
             "effective": {"allowed": allowed, "reason": reason,
                 "automatic_allowed": automatic_reason is None, "automatic_reason": automatic_reason,
                 "model_registered": registered, "readonly_fields": []},
-            "purposes": purposes, "host_state": self.app.state}
+            "purposes": purposes, "host_state": self.app.state, "watchdog_stats": watchdog_stats,
+            **({"failure_code": self.app.failure_code} if self.app.state == "faulted" and self.app.failure_code else {})}
 
     @outcome
     def status(self, operator):

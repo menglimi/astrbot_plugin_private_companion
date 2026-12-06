@@ -178,6 +178,31 @@ window.CompanionStateContact = (() => {
       <p><strong>${e(issue[0])}</strong></p><p class="state-contact-diagnostic-next">${e(issue[1])}</p>
     </section>`;
   }
+  const recoveryReasons={
+    stale_worker_cancelled:"上次状态刷新超时卡住，已自动重启恢复",
+    stale_native_turn_reaped:"上次对话未正常收尾导致阻塞，已自动清理恢复",
+    stale_schedule_nudged:"检测到持续聊天但状态未更新，已自动触发恢复",
+    driver_restart:"后台主循环发生意外异常，已自动退避重启恢复",
+  };
+  function hostHealthSummary(value,e) {
+    const state=value?.host_state;
+    if(state==="faulted") {
+      const code=typeof value?.failure_code==="string"&&value.failure_code.trim()?value.failure_code.trim():"";
+      const hint=code?`后台主循环达到熔断上限（${code}），请查看运行日志后重载插件`:"后台主循环达到熔断上限，请查看运行日志后重载插件";
+      return `<span class="state-host-health is-faulted" title="${e(hint)}">运行异常（已熔断）</span>`;
+    }
+    if(state==="running") {
+      const stats=value?.watchdog_stats;
+      const recovered=Number.isInteger(stats?.recovered_count)?stats.recovered_count:0;
+      if(recovered>0) {
+        const reasonText=recoveryReasons[stats.last_reason]||"后台状态维护检测到停滞并已自动恢复";
+        const atText=stats.last_recovered_at?`（最近一次：${when(stats.last_recovered_at)}）`:"";
+        return `<span class="state-host-health is-recovered" title="${e(reasonText+atText)}">运行中 · 近 24h 自动恢复 ${e(recovered)} 次</span>`;
+      }
+      return `<span class="state-host-health is-running">运行中</span>`;
+    }
+    return e(({new:"角色正在准备",stopped:"插件已停止",closed:"已关闭"})[state]||"运行状态待核对");
+  }
   function summary(value,e) {
     if(!supported(value))return `<header><h3>主动联系偏好</h3><p>联系设置暂未完整读到，请重新读取状态后再查看。</p></header>`;
     const settings=value.settings,effective=value.effective||{};
@@ -189,7 +214,7 @@ window.CompanionStateContact = (() => {
       <div><dt>联系间隔与每日额度</dt><dd>至少间隔 ${e(settings.interval_seconds)} 秒 · 本窗口每日最多联系 ${e(settings.max_contacts_24h)} 条</dd></div>
       <div><dt>行为规划与沉默</dt><dd>开口门槛 ${e(settings.silence_min_confidence)} · 沉默降权 ${e(settings.silence_feedback_penalty)}</dd></div>
       <div><dt>免打扰</dt><dd>${settings.quiet_enabled?`${e(settings.quiet_start)}–${e(settings.quiet_end)} · ${e(settings.quiet_timezone)}`:"未启用"}</dd></div>
-      <div><dt>暂停截止（本地时间）</dt><dd>${e(when(settings.pause_until))}</dd></div><div><dt>运行与模型</dt><dd>${e(({running:"运行中",new:"角色正在准备",stopped:"插件已停止",closed:"已关闭",faulted:"运行异常"})[value.host_state]||"运行状态待核对")} · ${effective.model_registered===true?"联系模型已登记":effective.model_registered===false?"联系模型尚未就绪":"模型状态待核对"}</dd></div></dl>
+      <div><dt>暂停截止（本地时间）</dt><dd>${e(when(settings.pause_until))}</dd></div><div><dt>运行与模型</dt><dd>${hostHealthSummary(value,e)} · ${effective.model_registered===true?"联系模型已登记":effective.model_registered===false?"联系模型尚未就绪":"模型状态待核对"}</dd></div></dl>
       <details class="state-receipt-reference" data-receipt="contact-purposes"><summary id="state-contact-purpose-summary">查看各类联系的当前条件</summary><ul class="state-contact-status">${purposes(value).map(([key,item])=>`<li><strong>${e(item.label)}</strong><span>${item.allowed===true?"当前允许":item.allowed===false?e(reason(item.reason)):"条件待核对"} · 权重 ${e(settings[key+".weight"])}</span></li>`).join("")}</ul></details>${scheduleMarkup(value,e)}`;
   }
   return {fields,purposes,label,validField,supported,normalized,form,summary};
