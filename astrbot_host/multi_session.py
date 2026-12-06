@@ -1126,6 +1126,24 @@ class MultiHostSession:
             raise TaskError("core_reply_context_changed", "identity or character changed while creating the native conversation")
         return current
 
+    def _observe_group_joke_boundary(self, context, speaker_id: str, text: str, observed_at):
+        """Record per-member group teasing sensitivity under each speaker's own identity."""
+        try:
+            from companion_v2.conversation.group_joke_boundary import (
+                GroupJokeBoundaryStore,
+                joke_boundary_owner_key,
+            )
+
+            group_owner = joke_boundary_owner_key(context)
+            if not group_owner:
+                return
+            if speaker_id and isinstance(text, str) and text.strip():
+                GroupJokeBoundaryStore(self.runtime).observe_message(group_owner, speaker_id, text, at=observed_at)
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception as error:
+            logger.warning("[CompanionV2] 群玩笑边界记录暂不可用 error_type=%s", type(error).__name__)
+
     async def prepare_group(self, event, target, *, reply_candidate=False, merged_event_ids=(),
                             latest_native_text=None):
         """Authenticate a group route before the normal inbound pipeline.
@@ -1202,9 +1220,16 @@ class MultiHostSession:
                                                 else captured.text),
                                   speaker_id=captured.principal.native_account_id,
                                   received_at=captured.at, event_id=captured.event_id)
+                speaker_text = latest_native_text if isinstance(latest_native_text, str) else captured.text
                 def record_group_observation():
                     self._record_platform_names(event, context)
                     self._record_group_standing(event, context)
+                    self._observe_group_joke_boundary(
+                        context,
+                        captured.principal.native_account_id,
+                        speaker_text,
+                        captured.at,
+                    )
 
                 await asyncio.to_thread(record_group_observation)
                 if reply_candidate:
