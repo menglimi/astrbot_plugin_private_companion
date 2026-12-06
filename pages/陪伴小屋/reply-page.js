@@ -723,6 +723,20 @@ window.CompanionReplyPage = (() => {
     }
     return null;
   }
+  function debounceConflictGuidance(draft, fields = null, options = {}) {
+    if (typeof window.CompanionWorkbench?.evaluateDebounceConflicts === "function") {
+      return window.CompanionWorkbench.evaluateDebounceConflicts(draft, fields, options);
+    }
+    return [];
+  }
+  function configConflictGuidance(draft, context = {}) {
+    if (!draft || typeof draft !== "object") return [];
+    const results = [];
+    const voice = draft.voice_enabled === true ? voiceConflictGuidance(draft) : null;
+    if (voice) results.push({id: voice.preset || "voice_guidance", ...voice});
+    results.push(...debounceConflictGuidance(draft, context.fields || null, context));
+    return results;
+  }
   function applyVoicePreset(preset) {
     const draft = draftSettings();
     if (!draft) return;
@@ -1722,6 +1736,7 @@ window.CompanionReplyPage = (() => {
       );
     }
     const countNode = settingsRoot?.querySelector?.('[data-wb-section-count="private_debounce"]');
+    instance?.syncConflictGuidance?.();
     const container = instance?.state?.container;
     const draft = instance?.state?.draft;
     const base = instance?.state?.base;
@@ -2047,6 +2062,7 @@ window.CompanionReplyPage = (() => {
     if (root?.dataset?.replyView === "decision" && instance) {
       const sections = decisionViewSections[view] || [];
       instance.setVisibleGroups?.(sections, sections[0] || "");
+      instance.syncConflictGuidance?.();
     }
     return true;
   }
@@ -2162,6 +2178,17 @@ window.CompanionReplyPage = (() => {
       resetKey: "reset_to_inherit",
       resetWindowPath: "/reset-window",
       normalizeDraft: normalizeReplyDraft,
+      conflictGuidance: (draft, ctx) => {
+        if (options.view !== "decision") return [];
+        const visible = Array.isArray(ctx?.visibleGroups) ? ctx.visibleGroups : null;
+        if (visible && visible.length
+            && !visible.includes("private_debounce")
+            && !visible.includes("group_debounce")
+            && activeDecisionView !== "tempo") {
+          return [];
+        }
+        return debounceConflictGuidance(draft, ctx?.fields || null);
+      },
       fieldNotes: {
         private_debounce_preset: value => debouncePresetBadgeMarkup(value),
         private_debounce_semantic_mode: (value, wbState) =>
@@ -2246,7 +2273,7 @@ window.CompanionReplyPage = (() => {
   }
 
   return {mount, unmount, choices, selectSection, setExpressionModule, setPerceptionModule, setDecisionView,
-    dependencyOf, visibilityRules,
+    dependencyOf, visibilityRules, voiceConflictGuidance, debounceConflictGuidance, configConflictGuidance,
     searchEntries, debouncePresetStatusMeta, debouncePresetBadgeMarkup,
     debounceSemanticStatusMeta, debounceSemanticBadgeMarkup,
     passiveCadenceStatusMeta, passiveCadenceBadgeMarkup,

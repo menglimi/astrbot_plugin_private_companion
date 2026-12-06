@@ -114,6 +114,229 @@ window.CompanionWorkbench = (() => {
     boolean: "bool", integer: "int", text: "text", probability: "float", weight: "float",
   };
 
+  /* 声明式配置前置冲突自检规则（延续 voiceConflictGuidance 范式）：
+     所有规则均为纯函数，缺失字段时静默跳过，保证新旧后端字段版本完全向后兼容。 */
+  const DEBOUNCE_CONFLICT_RULES = Object.freeze([
+    {
+      id: "group_debounce_order",
+      label: "群聊防抖",
+      enabledField: "group_debounce_enabled",
+      presetField: "group_debounce_preset",
+      minField: "group_debounce_min_ms",
+      maxField: "group_debounce_max_ms",
+      totalField: "group_debounce_total_ms",
+      minLabel: "最短等待",
+      maxLabel: "最长等待",
+      totalLabel: "总等待上限",
+    },
+    {
+      id: "private_debounce_order",
+      label: "私聊防抖",
+      enabledField: "private_debounce_enabled",
+      presetField: "private_debounce_preset",
+      minField: "private_debounce_min_ms",
+      maxField: "private_debounce_max_ms",
+      totalField: "private_debounce_total_ms",
+      minLabel: "最短静默",
+      maxLabel: "最长静默",
+      totalLabel: "单轮总上限",
+    },
+  ]);
+
+  function finiteNumberValue(value) {
+    if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  function evaluateDebounceConflicts(draft, fields = null, options = {}) {
+    if (!draft || typeof draft !== "object") return [];
+    const ruleFilter = Array.isArray(options?.ruleIds) ? new Set(options.ruleIds) : null;
+    const results = [];
+    for (const rule of DEBOUNCE_CONFLICT_RULES) {
+      if (ruleFilter && !ruleFilter.has(rule.id)) continue;
+      if (draft[rule.enabledField] === false || draft[rule.presetField] === "off") continue;
+      const minMs = finiteNumberValue(draft[rule.minField]);
+      const maxMs = finiteNumberValue(draft[rule.maxField]);
+      const totalMs = finiteNumberValue(draft[rule.totalField]);
+      const present = [
+        {field: rule.minField, value: minMs},
+        {field: rule.maxField, value: maxMs},
+        {field: rule.totalField, value: totalMs},
+      ].filter(entry => entry.value !== null);
+      if (present.length < 2) continue;
+      const minGtMax = minMs !== null && maxMs !== null && minMs > maxMs;
+      const maxGtTotal = maxMs !== null && totalMs !== null && maxMs > totalMs;
+      const minGtTotal = minMs !== null && totalMs !== null && minMs > totalMs;
+      if (!minGtMax && !maxGtTotal && !minGtTotal) continue;
+      const sorted = present.map(entry => entry.value).sort((a, b) => a - b);
+      const fixed = present.map((entry, index) => {
+        const def = fields?.[entry.field];
+        let next = Math.round(sorted[index]);
+        if (def && Number.isFinite(def.minimum)) next = Math.max(def.minimum, next);
+        if (def && Number.isFinite(def.maximum)) next = Math.min(def.maximum, next);
+        return {field: entry.field, value: next, def};
+      });
+      for (let i = 1; i < fixed.length; i++) {
+        if (fixed[i].value < fixed[i - 1].value) {
+          const cap = fixed[i].def && Number.isFinite(fixed[i].def.maximum) ? fixed[i].def.maximum : Infinity;
+          fixed[i].value = Math.min(cap, fixed[i - 1].value);
+        }
+      }
+      for (let i = fixed.length - 2; i >= 0; i--) {
+        if (fixed[i].value > fixed[i + 1].value) {
+          const floor = fixed[i].def && Number.isFinite(fixed[i].def.minimum) ? fixed[i].def.minimum : -Infinity;
+          fixed[i].value = Math.max(floor, fixed[i + 1].value);
+        }
+      }
+      const patch = {};
+      for (const entry of fixed) {
+        if (entry.value !== Number(draft[entry.field])) patch[entry.field] = entry.value;
+      }
+      const reasons = [];
+      if (minGtMax) reasons.push(`${rule.minLabel}（${minMs}ms）大于${rule.maxLabel}（${maxMs}ms）`);
+      if (maxGtTotal) reasons.push(`${rule.maxLabel}（${maxMs}ms）大于${rule.totalLabel}（${totalMs}ms）`);
+      if (!minGtMax && !maxGtTotal && minGtTotal) {
+        reasons.push(`${rule.minLabel}（${minMs}ms）大于${rule.totalLabel}（${totalMs}ms）`);
+      }
+      const preview = fixed.map(entry => `${entry.value}ms`).join(" ≤ ");
+      results.push({
+        id: rule.id,
+        tone: "warn",
+        message: `${rule.label}参数顺序冲突：${reasons.join("，")}；须满足「${rule.minLabel} ≤ ${rule.maxLabel} ≤ ${rule.totalLabel}」（可修正为 ${preview}）。`,
+        patch,
+        actions: Object.keys(patch).length ? [
+          {
+            id: "fix-order",
+            kind: "patch",
+            label: "一键按顺序修正草稿",
+            icon: "sparkles",
+            patch,
+          },
+        ] : [],
+      });
+    }
+    return results;
+  }
+
+  function resolveLiveLifeInstance(instances) {
+    if (!instances) return null;
+    for (const entry of instances) {
+      if (entry?.group === "life" && entry.connected?.() !== false && entry.state?.draft) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  function evaluateSleepMuteConflict(draft, context = {}) {
+    if (!draft || typeof draft !== "object" || draft.sleep_mute_group_enabled !== true) return null;
+    const liveLife = context?.lifeInstance || resolveLiveLifeInstance(context?.liveInstances || LIVE);
+    const productLife = typeof window !== "undefined" ? window.CompanionProduct?.data?.life : null;
+    let routineEnabled;
+    let autoSleepEnabled;
+    let restFallbackEnabled = false;
+    const explicitLife = context?.life && typeof context.life === "object" ? context.life : null;
+    const readLifeSource = source => {
+      if (!source || typeof source !== "object") return;
+      const cfg = source.config && typeof source.config === "object" ? source.config : source;
+      if (routineEnabled === undefined && typeof cfg.enabled === "boolean") routineEnabled = cfg.enabled;
+      if (autoSleepEnabled === undefined) {
+        if (typeof cfg.sleep_enabled === "boolean") autoSleepEnabled = cfg.sleep_enabled;
+        else if (typeof source.sleep_schedule?.enabled === "boolean") autoSleepEnabled = source.sleep_schedule.enabled;
+      }
+      if (cfg.enable_rest_reply_simulation === true) restFallbackEnabled = true;
+    };
+    readLifeSource(explicitLife);
+    if (Object.hasOwn(draft, "sleep_enabled") || Object.hasOwn(draft, "enabled")) readLifeSource(draft);
+    if (typeof context?.status?.life_sleep_enabled === "boolean" && autoSleepEnabled === undefined) {
+      autoSleepEnabled = context.status.life_sleep_enabled;
+    }
+    if (typeof context?.status?.life_enabled === "boolean" && routineEnabled === undefined) {
+      routineEnabled = context.status.life_enabled;
+    }
+    if (liveLife?.state?.draft) readLifeSource(liveLife.state.draft);
+    readLifeSource(productLife);
+    if (routineEnabled === undefined && autoSleepEnabled === undefined) return null;
+    const routineOff = routineEnabled === false;
+    const autoSleepOff = autoSleepEnabled === false;
+    if (!routineOff && !autoSleepOff) return null;
+    let message = "";
+    if (routineOff && autoSleepOff) {
+      message = "已开启「群聊睡眠静默」，但当前角色尚未开启「生活日程总开关」与「按角色作息自动入睡」，睡着后暂不会按作息自动静默群聊。";
+    } else if (autoSleepOff) {
+      message = "已开启「群聊睡眠静默」，但当前角色尚未开启「按角色作息自动入睡」，睡着后暂不会按作息自动静默群聊。";
+    } else {
+      message = "已开启「群聊睡眠静默」，但当前角色的「生活日程总开关」尚未开启，自动入睡暂不会执行。";
+    }
+    if (restFallbackEnabled) {
+      message += "（当前已开启休息时段判定，将暂按休息时段兜底。）";
+    }
+    const actions = [];
+    const canEnableLiveLife = Boolean(
+      typeof context?.onEnableAutoSleep === "function"
+      || (liveLife && typeof liveLife.applyDraftPatch === "function"
+          && (liveLife.state?.container?.fields?.sleep_enabled || liveLife.state?.container?.fields?.enabled))
+    );
+    if (canEnableLiveLife) {
+      actions.push({
+        id: "enable-sleep",
+        kind: "callback",
+        label: "一键开启自动入睡",
+        icon: "sparkles",
+        run: () => {
+          if (typeof context?.onEnableAutoSleep === "function") {
+            context.onEnableAutoSleep();
+            return;
+          }
+          const lifePatch = {};
+          if (liveLife?.state?.container?.fields?.enabled) lifePatch.enabled = true;
+          if (liveLife?.state?.container?.fields?.sleep_enabled) lifePatch.sleep_enabled = true;
+          if (Object.keys(lifePatch).length) liveLife.applyDraftPatch(lifePatch);
+        },
+      });
+    }
+    actions.push({
+      id: "jump-sleep",
+      kind: "navigate",
+      label: "前往睡眠作息",
+      icon: "sliders-horizontal",
+      navigateArgs: ["life", "diary", "sleep"],
+      focusRoot: "#lifeConfigWorkspace",
+      focusSection: "sleep",
+    });
+    return {
+      id: "sleep_mute_requires_auto_sleep",
+      tone: "warn",
+      message,
+      actions,
+    };
+  }
+
+  function normalizeGuidanceItems(raw) {
+    const list = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+    return list.filter(item => item && typeof item === "object"
+      && typeof item.id === "string" && item.id
+      && typeof item.message === "string" && item.message.trim());
+  }
+
+  function formatConflictGuidanceMarkup(items) {
+    const list = normalizeGuidanceItems(items);
+    if (!list.length) return "";
+    return list.map(item => {
+      const actions = Array.isArray(item.actions) ? item.actions : [];
+      const actionsMarkup = actions.length
+        ? `<div class="wb-conflict-actions voice-hero-actions">${actions.map(action =>
+            `<button type="button" class="button small" data-wb-guidance-id="${e(item.id)}" data-wb-guidance-action="${e(action.id || "apply")}">`
+            + `${action.icon ? icon(action.icon) : ""}${e(action.label || "一键修复")}</button>`
+          ).join("")}</div>`
+        : "";
+      return `<aside class="wb-conflict-bar voice-hero-alert" data-wb-conflict-bar="${e(item.id)}" role="note">`
+        + `<div class="wb-conflict-copy">${icon("triangle-alert")}<span>${e(item.message)}</span></div>`
+        + `${actionsMarkup}</aside>`;
+    }).join("");
+  }
+
   /* 活着的工作台实例。宿主要判断「离开这一页会不会丢掉没保存的改动」，
      而实例是由各页面各自 create 出来的，内核是唯一知道它们的地方。 */
   const LIVE = new Set();
@@ -1565,6 +1788,9 @@ window.CompanionWorkbench = (() => {
            + ` title="不再核对这次请求，读取服务端当前值；草稿会保留">放弃核对并重新读取</button>`
            + `</div></div>` : "")
       + layerBannerMarkup(s, container)
+      + (container.conflictGuidance
+        ? `<div class="wb-conflict-stack" data-wb-conflict-stack>${formatConflictGuidanceMarkup(s.activeConflictGuidance)}</div>`
+        : "")
       + legend + body + reviewHint
       + `<div class="wb-actions${actionsDirty ? " is-dirty" : ""}">`
       + `<span class="wb-save-context"><button type="button" class="wb-save${s.busy ? " is-busy" : ""}${s.savedState || ""}"`
@@ -1606,7 +1832,7 @@ window.CompanionWorkbench = (() => {
       quotaNoZero = [], quotaUnits = {},
       mount: mountPoint, endpoint, order = null, pollMs = 0, query = null,
       prefetch = null, unavailable = "", statusRestriction = null,
-      audit = null, onStatus = null, scopeKey: scopeKeyOverride = null,
+      audit = null, conflictGuidance = null, onStatus = null, scopeKey: scopeKeyOverride = null,
       /* 可选补充说明；保存范围始终由后端 scope 和字段 write_layer 确定。 */
       scopeNote = "", scopeObject = null,
       /* 有分区的读取键不是 `settings`、保存端点不是 `/configure`、
@@ -1815,8 +2041,120 @@ window.CompanionWorkbench = (() => {
            没有这条协议的分区点了会写出错误请求。 */
         resettable: Boolean(resetKey),
         resetWindowPath: resetWindowPath || "",
+        conflictGuidance: typeof conflictGuidance === "function" ? conflictGuidance : null,
         drawRails: state.drawRails,
       };
+    }
+
+    function evaluateGuidance() {
+      if (!state.container?.conflictGuidance || !state.draft) return [];
+      try {
+        const raw = state.container.conflictGuidance(state.draft, {
+          status: state.status,
+          fields: state.container.fields,
+          container: state.container,
+          group: state.container.group,
+          visibleGroups: state.visibleGroups,
+          liveInstances: LIVE,
+        });
+        return normalizeGuidanceItems(raw);
+      } catch {
+        return [];
+      }
+    }
+
+    function syncConflictGuidance() {
+      state.activeConflictGuidance = evaluateGuidance();
+      const stack = mountPoint()?.querySelector?.("[data-wb-conflict-stack]");
+      if (!stack) return;
+      stack.innerHTML = formatConflictGuidanceMarkup(state.activeConflictGuidance);
+      window.lucide?.createIcons?.({nodes: stack.querySelectorAll?.("[data-lucide]")});
+    }
+
+    function notifyDependentGuidance() {
+      if (group !== "life") return;
+      for (const entry of LIVE) {
+        if (entry && entry !== handle && entry.group === "group_participation") {
+          entry.syncConflictGuidance?.();
+        }
+      }
+    }
+
+    function applyDraftPatch(patch) {
+      if (!patch || typeof patch !== "object" || !state.draft || !state.container) return false;
+      let changed = false;
+      let affectsVisibility = false;
+      const root = mountPoint();
+      for (const [fieldName, nextValue] of Object.entries(patch)) {
+        if (state.draft[fieldName] === nextValue) continue;
+        state.draft[fieldName] = nextValue;
+        changed = true;
+        if (Object.values(state.container.fields || {})
+            .some(field => field.visibleWhen && Object.hasOwn(field.visibleWhen, fieldName))) {
+          affectsVisibility = true;
+        }
+        const item = state.container.fields?.[fieldName];
+        const control = root?.querySelector?.(`[data-wb-field="${fieldName}"]`);
+        if (control) {
+          if (item?.kind === "bool" || control.type === "checkbox") {
+            control.checked = Boolean(nextValue);
+            const toggle = control.closest?.(".wb-switch")?.querySelector?.(".wb-switch-state");
+            if (toggle) toggle.textContent = nextValue ? "已开启" : "已关闭";
+          } else {
+            control.value = String(item ? toDisplay(item, nextValue) : nextValue);
+          }
+          const row = control.closest?.(".wb-field") || root?.querySelector?.(`[data-wb-row="${fieldName}"]`);
+          if (row) {
+            row.classList?.toggle?.("is-dirty", Boolean(state.base) && nextValue !== state.base[fieldName]);
+            if (item && row.classList?.contains?.("is-invalid") && valid(item, nextValue)) {
+              clearInvalid(fieldName);
+            }
+          }
+        }
+      }
+      if (!changed) {
+        syncConflictGuidance();
+        return false;
+      }
+      state.savedState = "";
+      state.ok = false;
+      if (affectsVisibility) {
+        paint();
+      } else {
+        syncActionsBar();
+      }
+      notifyDependentGuidance();
+      if (onStatus && state.status) onStatus({...state.status, settings: {...state.draft}});
+      return true;
+    }
+
+    function runGuidanceAction(action) {
+      if (!action || typeof action !== "object") return;
+      if (action.kind === "patch" && action.patch && typeof action.patch === "object") {
+        applyDraftPatch(action.patch);
+        return;
+      }
+      if (action.kind === "navigate" && Array.isArray(action.navigateArgs)) {
+        window.navigate?.(...action.navigateArgs);
+        if (action.focusRoot && action.focusSection) {
+          const focusLater = () => {
+            const host = typeof document !== "undefined" ? document.querySelector?.(action.focusRoot) : null;
+            host?.companionConfigEditor?.selectSection?.(action.focusSection);
+          };
+          if (typeof requestAnimationFrame === "function") requestAnimationFrame(focusLater);
+          else setTimeout(focusLater, 0);
+        }
+        return;
+      }
+      if (action.kind === "callback" && typeof action.run === "function") {
+        action.run({
+          state,
+          container: state.container,
+          applyPatch: applyDraftPatch,
+          sync: syncConflictGuidance,
+        });
+        syncConflictGuidance();
+      }
     }
 
     function refreshCatalogs() {
@@ -1970,6 +2308,7 @@ window.CompanionWorkbench = (() => {
       }
       const wasDrawing = state.drawRails;
       state.resetFields = resets_;
+      state.activeConflictGuidance = evaluateGuidance();
       root.innerHTML = `<div class="wb">${noticeMarkup(state)}${conflictMarkup()}${cardMarkup(state, state.container, root.closest?.(".console-section, .decision-stage")?.querySelector?.(":scope > header h2")?.textContent?.trim())}</div>`;
       /* 层轨绘制只做一次：重绘之后不再重播。 */
       if (wasDrawing && state.status) {
@@ -1988,6 +2327,7 @@ window.CompanionWorkbench = (() => {
       growAutoFields(root);
       /* 半选只能靠 DOM 属性设置，刚插入的元素要补一次。 */
       syncSourceIndeterminate(root);
+      notifyDependentGuidance();
       emitState();
     }
 
@@ -2270,6 +2610,8 @@ window.CompanionWorkbench = (() => {
         actions.classList?.toggle?.("is-dirty", dirty() || state.stale || Object.keys(state.conflicts).length > 0 || state.busy);
       }
       updateSectionCounts();
+      syncConflictGuidance();
+      notifyDependentGuidance();
       emitState();
     }
 
@@ -2438,6 +2780,15 @@ window.CompanionWorkbench = (() => {
 
     function onClick(event) {
       if (scopeHintClick(event)) return;
+      const guidanceBtn = event.target.closest("[data-wb-guidance-action]");
+      if (guidanceBtn && !locked()) {
+        const itemId = guidanceBtn.dataset.wbGuidanceId;
+        const actionId = guidanceBtn.dataset.wbGuidanceAction;
+        const item = (state.activeConflictGuidance || []).find(entry => entry.id === itemId);
+        const action = item?.actions?.find(entry => entry.id === actionId);
+        if (action) runGuidanceAction(action);
+        return;
+      }
       const conflict = event.target.closest("[data-wb-conflict]");
       if (conflict) { resolveConflict(conflict.dataset.wbConflict, conflict.dataset.wbChoice); return; }
       const clearDate = event.target.closest("[data-wb-date-clear]");
@@ -3597,11 +3948,13 @@ window.CompanionWorkbench = (() => {
     /* 句柄不能叫 api：同一作用域里已有一个 async function api（桥调用）。 */
     const handle = {group, title, mount, attach, unmount, refresh, state, save, saveField, resetWindowOverrides, stop,
       start: schedule, selectSection, setVisibleGroups, dirty, changedFields, saveBeforeLeave, discard,
+      applyDraftPatch, syncConflictGuidance,
       connected: () => { const root = mountPoint(); return !!root && root.isConnected !== false; }};
     return handle;
   }
 
   return {create, dismissScopeHints, scopeHintMarkup, scopeHintClick, scopeHintKeydown, scopeHintReset, scopeObjectForEndpoint, saveScopeLabel, errors, LAYER_LABELS, contract, valid, toDisplay, fromDisplay, choiceText,
+    DEBOUNCE_CONFLICT_RULES, evaluateDebounceConflicts, evaluateSleepMuteConflict, formatConflictGuidanceMarkup,
     /* 来源清单的点击裁决是纯函数，事件处理器与测试共用它，避免界面与写回值各算一套。 */
     resolveSourceToggle,
     /* 词条解析也对外：配置覆盖自检要拿它验证注册默认值读得懂，避免审计脚本

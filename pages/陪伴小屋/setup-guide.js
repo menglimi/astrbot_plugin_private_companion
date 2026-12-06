@@ -1738,17 +1738,22 @@ window.CompanionSetup = (() => {
     render();
     try {
       if (action === "confirm-binding") {
-        await api("POST", "/binding/confirm", {});
+        const result = await api("POST", "/binding/confirm", {});
         await refreshDirectoryQuietly();
         if (!wizardReopened) activeStep = "";
+        if (Array.isArray(result?.replayed_preset_sections) && result.replayed_preset_sections.length) {
+          notice = "核心管理员窗口已确认，并已自动补齐之前暂存的预设配置。";
+        }
       } else if (action.startsWith("select-window:")) {
         const payload = JSON.parse(action.slice("select-window:".length));
-        await api("POST", "/binding/select", payload);
+        const result = await api("POST", "/binding/select", payload);
         await refreshDirectoryQuietly();
         setupHealth = null;
         if (!wizardReopened) activeStep = "";
         else activeStep = "model";
-        notice = "已直接绑定所选私聊为核心管理员窗口。";
+        notice = Array.isArray(result?.replayed_preset_sections) && result.replayed_preset_sections.length
+          ? "已直接绑定所选私聊为核心管理员窗口，并已自动补齐之前暂存的预设配置。"
+          : "已直接绑定所选私聊为核心管理员窗口。";
       } else if (action === "reset-binding") {
         const accepted = typeof window.CompanionConfirm === "function"
           && await window.CompanionConfirm({

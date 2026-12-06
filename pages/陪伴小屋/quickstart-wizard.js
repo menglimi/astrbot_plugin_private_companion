@@ -168,6 +168,10 @@ window.CompanionQuickstartWizard = (() => {
       matchedPreset: "",
       selectedPreset: "gentle_daily",
       appliedPreset: "",
+      deferredPreset: "",
+      pendingPresetCount: 0,
+      pendingPresetSections: [],
+      replayedPresetSections: [],
       ecosystem: {
         memory: { state: "unknown", label: "检测中", detail: "" },
         image: { state: "unknown", label: "检测中", detail: "" },
@@ -302,6 +306,13 @@ window.CompanionQuickstartWizard = (() => {
       state.matchedPreset = detectMatchedPreset(state.liveProactive, state.liveGroup);
       state.selectedPreset = state.matchedPreset || KEEP_CURRENT_ID;
     }
+    state.pendingPresetCount = Math.max(0, Number(status?.pending_preset_count) || 0);
+    state.pendingPresetSections = Array.isArray(status?.pending_preset_sections)
+      ? status.pending_preset_sections.filter(item => typeof item === "string" && item)
+      : [];
+    state.replayedPresetSections = Array.isArray(status?.replayed_preset_sections)
+      ? status.replayed_preset_sections.filter(item => typeof item === "string" && item)
+      : [];
 
     const mc = status?.memory_companion;
     if (mc?.state === "connected" || mc?.state === "ready") {
@@ -486,6 +497,13 @@ window.CompanionQuickstartWizard = (() => {
     }
   }
 
+  function isBindingConfirmationRequired(err) {
+    const code = err?.code || err?.data?.code || "";
+    const msg = err?.message || err?.reason || "";
+    return code === "setup_binding_confirmation_required"
+      || msg === "setup_binding_confirmation_required";
+  }
+
   async function applyPreset(presetId) {
     if (presetId === KEEP_CURRENT_ID) {
       state.selectedPreset = KEEP_CURRENT_ID;
@@ -508,10 +526,29 @@ window.CompanionQuickstartWizard = (() => {
         ? product().relative(role.config_api)
         : "setup/config";
       let appliedSections = 0;
+      let failedSections = 0;
+      const deferredPatches = [];
       for (const patch of preset.patches) {
-        const readRes = await req("GET", configBase, { sections: patch.section }).catch(() => null);
+        let readRes = null;
+        try {
+          readRes = await req("GET", configBase, { sections: patch.section });
+        } catch (err) {
+          if (isBindingConfirmationRequired(err)) {
+            deferredPatches.push({ section: patch.section, changes: { ...patch.changes } });
+            continue;
+          }
+          failedSections++;
+          continue;
+        }
+        if (readRes?.section_errors?.[patch.section]?.code === "setup_binding_confirmation_required") {
+          deferredPatches.push({ section: patch.section, changes: { ...patch.changes } });
+          continue;
+        }
         const sec = readRes?.sections?.[patch.section];
-        if (!sec?.edit_token) continue;
+        if (!sec?.edit_token) {
+          failedSections++;
+          continue;
+        }
         // Only send fields that exist in this backend's registered contract.
         const allowed = sec.fields ? Object.keys(sec.fields) : Object.keys(patch.changes);
         const filtered = {};
@@ -519,20 +556,68 @@ window.CompanionQuickstartWizard = (() => {
           if (allowed.includes(k)) filtered[k] = v;
         }
         if (!Object.keys(filtered).length) continue;
-        await req("POST", configBase + "/configure", {
-          section: patch.section,
-          operation_key: opKey(`qs-preset-${preset.id}`),
-          edit_token: sec.edit_token,
-          changes: filtered,
-        });
-        appliedSections++;
+        try {
+          await req("POST", configBase + "/configure", {
+            section: patch.section,
+            operation_key: opKey(`qs-preset-${preset.id}`),
+            edit_token: sec.edit_token,
+            changes: filtered,
+          });
+          appliedSections++;
+        } catch (err) {
+          if (isBindingConfirmationRequired(err)) {
+            deferredPatches.push({ section: patch.section, changes: filtered });
+            continue;
+          }
+          throw err;
+        }
       }
-      state.appliedPreset = preset.id;
-      state.matchedPreset = preset.id;
-      state.notice = appliedSections
-        ? `已应用「${preset.title}」预设（未改动任何模型选择）。随时可在对应页面微调。`
-        : `已记录「${preset.title}」偏好；待完成窗口绑定后将自动生效。`;
-      state.step = 4;
+      if (deferredPatches.length > 0) {
+        const deferRes = await req("POST", "setup/preset/defer", {
+          preset_id: preset.id,
+          patches: deferredPatches,
+        });
+        state.pendingPresetCount = Math.max(
+          deferredPatches.length,
+          Number(deferRes?.pending_preset_count) || 0,
+        );
+        state.pendingPresetSections = Array.isArray(deferRes?.pending_preset_sections)
+          ? deferRes.pending_preset_sections
+          : deferredPatches.map(item => item.section);
+        state.replayedPresetSections = [];
+        state.deferredPreset = preset.id;
+        state.appliedPreset = appliedSections === preset.patches.length ? preset.id : "";
+        state.matchedPreset = appliedSections === preset.patches.length ? preset.id : "";
+        const hasDeferredGroup = deferredPatches.some(item => item.section === "group_participation");
+        state.bad = false;
+        if (appliedSections > 0 && hasDeferredGroup) {
+          state.notice = "基础节奏已生效，群聊开关会在你首次绑定窗口后自动补齐";
+        } else if (appliedSections > 0) {
+          state.notice = "基础节奏已生效，其余需要窗口绑定的预设项会在你首次绑定窗口后自动补齐";
+        } else if (hasDeferredGroup) {
+          state.notice = `已暂存「${preset.title}」预设；基础节奏与群聊开关会在你首次绑定窗口后自动补齐`;
+        } else {
+          state.notice = `已暂存「${preset.title}」预设；会在你首次绑定窗口后自动补齐`;
+        }
+        state.step = 4;
+      } else if (appliedSections === preset.patches.length) {
+        state.appliedPreset = preset.id;
+        state.matchedPreset = preset.id;
+        state.deferredPreset = "";
+        state.notice = `已应用「${preset.title}」预设（未改动任何模型选择）。随时可在对应页面微调。`;
+        state.step = 4;
+      } else if (appliedSections > 0) {
+        state.appliedPreset = "";
+        state.deferredPreset = "";
+        state.bad = false;
+        state.notice = `已保存「${preset.title}」基础节奏；有 ${failedSections} 项分区暂不可写，可稍后在对应页面核对。`;
+        state.step = 4;
+      } else {
+        state.appliedPreset = "";
+        state.deferredPreset = "";
+        state.bad = true;
+        state.notice = `未能写入「${preset.title}」预设，请先完成窗口绑定或稍后重试。`;
+      }
     } catch (err) {
       state.bad = true;
       state.notice = err?.reason || err?.message || "应用预设时遇到暂不可写状态，可先进入下一步，稍后在主动联系页微调。";
@@ -650,8 +735,12 @@ window.CompanionQuickstartWizard = (() => {
       const keepSelected = state.selectedPreset === KEEP_CURRENT_ID;
       const active = PRESETS.find(item => item.id === state.selectedPreset) || null;
       const showKeepCard = state.presetLoaded && !state.matchedPreset;
+      const pendingBanner = state.pendingPresetCount > 0
+        ? `<div class="qs-pending-preset-banner" data-qs-pending-presets role="status">已有 ${state.pendingPresetCount} 项预设配置已暂存，会在你首次绑定窗口后自动补齐。</div>`
+        : "";
       return `<div class="qs-step-body">
         <p class="qs-lead">挑一套最合你心意的相处节奏，一键填好日常参数（全部只改节律与开关，绝不动你的模型选择）。</p>
+        ${pendingBanner}
         ${liveConfigSummaryMarkup()}
         ${showKeepCard ? `<button type="button" class="qs-keep-card${keepSelected ? " is-selected" : ""}" data-qs-preset="${KEEP_CURRENT_ID}" role="radio" aria-checked="${keepSelected ? "true" : "false"}">
           <span class="qs-preset-icon" aria-hidden="true">✨</span>
@@ -665,7 +754,8 @@ window.CompanionQuickstartWizard = (() => {
           const picked = p.id === state.selectedPreset;
           const isCurrent = p.id === state.matchedPreset;
           const applied = p.id === state.appliedPreset;
-          const badgeText = applied ? "已应用" : isCurrent ? "当前配置" : p.badge;
+          const deferred = p.id === state.deferredPreset;
+          const badgeText = applied ? "已应用" : deferred ? "待绑定补齐" : isCurrent ? "当前配置" : p.badge;
           return `<button type="button" class="qs-preset-card${picked ? " is-selected" : ""}" data-qs-preset="${esc(p.id)}" role="radio" aria-checked="${picked ? "true" : "false"}">
             <div class="qs-preset-top">
               <span class="qs-preset-icon" aria-hidden="true">${p.icon}</span>

@@ -27,6 +27,12 @@ window.CompanionConfigEditors = (() => {
   const normalizeLifeDraft = draft => {
     draft.rest_reply_mode = normalizedChoice(draft.rest_reply_mode, REST_REPLY_MODE_ALIASES);
   };
+  const sleepMuteConflictGuidance = (draft, context = {}) => {
+    if (typeof window.CompanionWorkbench?.evaluateSleepMuteConflict === "function") {
+      return window.CompanionWorkbench.evaluateSleepMuteConflict(draft, context);
+    }
+    return null;
+  };
   const normalizeContactDraft = draft => {
     draft.proactive_intensity_preset = normalizedChoice(
       draft.proactive_intensity_preset, PROACTIVE_INTENSITY_ALIASES);
@@ -1418,6 +1424,7 @@ window.CompanionConfigEditors = (() => {
         {id: "history", title: "群聊上下文", help: "按消息到达或回复送达时间过滤历史；不改变当前消息准入。",
          fields: ["group_context_max_age_hours"]},
       ],
+      conflictGuidance: sleepMuteConflictGuidance,
     },
     /* 主动联系全局默认，也是最长的一个分区（174 项 / 24 段）。
        它此前四个触点全缺，92 个字段在任何页面上都点不到；段落声明在这里，
@@ -2076,7 +2083,7 @@ window.CompanionConfigEditors = (() => {
           sections, order:sections.flatMap(section => section.fields || [])};
       }
       if (view) {
-        for (const key of ["title", "note", "scopeNote", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "embedded", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft", "quotaNoZero", "quotaUnits"]) {
+        for (const key of ["title", "note", "scopeNote", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "embedded", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft", "conflictGuidance", "quotaNoZero", "quotaUnits"]) {
           if (Object.hasOwn(view, key)) current = {...current, [key]:view[key]};
         }
         for (const key of ["labels", "helps", "rows", "inputs", "catalogs", "listFields"]) {
@@ -2126,6 +2133,7 @@ window.CompanionConfigEditors = (() => {
       listFields: current.listFields || {},
       chipOptions: current.chipOptions || {},
       audit: current.audit || null,
+      conflictGuidance: current.conflictGuidance || null,
       onStatus: current.onStatus || null,
       endpoint,
       scopeKey: endpoint === SETUP_ENDPOINT ? view?.scopeKey : null,
@@ -2263,7 +2271,7 @@ window.CompanionConfigEditors = (() => {
     });
   }
 
-  return {create, spec, searchEntries, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
+  return {create, spec, searchEntries, sleepMuteConflictGuidance, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
 })();
 
 

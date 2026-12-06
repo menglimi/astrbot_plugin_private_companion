@@ -8156,6 +8156,25 @@ body.state-connected{min-width:320px}
   .wb-glossary-btn{transition:none}
 }
 
+/* 配置前置冲突自检 + 一键修复条（延续 voice-hero-alert 视觉体系，全量使用语义令牌） */
+.wb-conflict-stack{display:grid;gap:var(--sp-2);margin:0 0 var(--sp-3);min-width:0}
+.wb-conflict-stack:empty{display:none}
+.wb-conflict-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
+  gap:var(--sp-2) var(--sp-3);padding:var(--sp-2) var(--sp-3);
+  border:1px solid color-mix(in srgb,var(--t-warn-ink) 20%,transparent);
+  border-radius:var(--r-xs);background:var(--t-warn-quiet);color:var(--t-warn-ink);
+  font-size:var(--fs-tiny);line-height:1.6;min-width:0}
+.wb-conflict-copy{display:flex;align-items:flex-start;gap:var(--sp-1);flex:1 1 240px;min-width:0}
+.wb-conflict-copy svg{flex:none;width:14px;height:14px;margin-top:3px}
+.wb-conflict-copy span{min-width:0;overflow-wrap:anywhere}
+.wb-conflict-actions{display:flex;flex-wrap:wrap;gap:var(--sp-2);margin-top:0;flex:none}
+.wb-conflict-actions .button{display:inline-flex;align-items:center;gap:var(--sp-1)}
+.wb-conflict-actions svg{width:14px;height:14px}
+@media (max-width:420px){
+  .wb-conflict-actions{width:100%}
+  .wb-conflict-actions .button{flex:1 1 100%;justify-content:center}
+}
+
 /* console.css */
 /* 配置控制台组件层
    十一个配置页共用的外壳与原子件。全部走 tokens.css 的语义令牌，
@@ -23314,6 +23333,15 @@ body.room-editing .product-scope{display:none}
   border-color:color-mix(in srgb,var(--t-risk) 42%,var(--t-line));
   background:var(--t-risk-quiet);
   color:var(--t-risk-ink);
+}
+.qs-pending-preset-banner{
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid color-mix(in srgb,var(--t-warn-ink) 22%,transparent);
+  border-radius:var(--r-sm);
+  background:var(--t-warn-quiet);
+  color:var(--t-warn-ink);
+  font-size:var(--fs-tiny);
+  line-height:1.55;
 }
 .qs-loading,.qs-hint{margin:0;font-size:var(--fs-tiny);color:var(--t-text-soft)}
 

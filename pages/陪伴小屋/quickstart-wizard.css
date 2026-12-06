@@ -128,6 +128,15 @@
   background:var(--t-risk-quiet);
   color:var(--t-risk-ink);
 }
+.qs-pending-preset-banner{
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid color-mix(in srgb,var(--t-warn-ink) 22%,transparent);
+  border-radius:var(--r-sm);
+  background:var(--t-warn-quiet);
+  color:var(--t-warn-ink);
+  font-size:var(--fs-tiny);
+  line-height:1.55;
+}
 .qs-loading,.qs-hint{margin:0;font-size:var(--fs-tiny);color:var(--t-text-soft)}
 
 .qs-step-body{
