@@ -195,6 +195,32 @@ class ImageOutputSettingsTests(unittest.TestCase):
         with self.assertRaises(TaskError):
             parse_scene_presets("[] " + " " * 4000)
 
+    def test_fixed_prompt_guide_mode_skips_hard_prefix_and_surfaces_tool_reference(self):
+        from astrbot_host.core_reply_image_prompt import core_image_tool_contract
+
+        base_values = {
+            **DEFAULTS,
+            "style": "custom",
+            "text2img_fixed_prompt": "twintails, parted bangs, forehead",
+            "selfie_fixed_prompt": "twintails, selfie framing",
+            "text2img_negative_prompt": "blunt bangs, hime cut",
+        }
+        prepended = apply_prompts({"prompt": "1girl, from behind"}, "image.generate", base_values)
+        self.assertIn("forehead", prepended["prompt"])
+
+        guided_values = {**base_values, "fixed_prompt_mode": "guide"}
+        guided = apply_prompts({"prompt": "1girl, from behind"}, "image.generate", guided_values)
+        self.assertEqual(guided["prompt"], "1girl, from behind")
+
+        _, params = core_image_tool_contract(
+            "image.generate",
+            "",
+            {"properties": {"prompt": {"type": "string"}, "negative_prompt": {"type": "string"}}},
+            image_values=guided_values,
+        )
+        self.assertIn("twintails, parted bangs, forehead", params["properties"]["prompt"]["description"])
+        self.assertIn("blunt bangs, hime cut", params["properties"]["negative_prompt"]["description"])
+
 
 if __name__ == "__main__":
     unittest.main()

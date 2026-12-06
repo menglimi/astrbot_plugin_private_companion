@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
 from companion_v2.conversation.media.output_settings import (
+    DEFAULTS as IMAGE_OUTPUT_DEFAULTS,
     SUBJECT_MODES, effective_settings, image_request_denial, is_rule_image_request, prompt_instruction,
 )
 from companion_v2.execution.models import TaskError
@@ -80,7 +81,42 @@ _COMPACT_TOOL_PURPOSES = {
 }
 
 
-def core_image_tool_contract(action, description, parameters, *, reference_limit=None):
+_DEFAULT_NEG_TOKENS = frozenset(
+    token.strip().casefold()
+    for key in ("text2img_negative_prompt", "selfie_negative_prompt", "edit_negative_prompt")
+    for token in str(IMAGE_OUTPUT_DEFAULTS.get(key) or "").split(",")
+    if token.strip()
+)
+
+
+def _extract_role_negative_guidance(image_values, action):
+    """Collect role-specific negative tags beyond built-in default placeholders."""
+    if not isinstance(image_values, Mapping):
+        return ""
+    keys = (
+        ("negative_prompt", "text2img_negative_prompt", "selfie_negative_prompt")
+        if action == "image.generate"
+        else ("negative_prompt", "edit_negative_prompt")
+    )
+    seen = set()
+    ordered = []
+    for key in keys:
+        raw = str(image_values.get(key) or "").strip()
+        if not raw:
+            continue
+        for chunk in re.split(r"[,，]", raw):
+            token = " ".join(chunk.split()).strip()
+            if not token:
+                continue
+            low = token.casefold()
+            if low in _DEFAULT_NEG_TOKENS or low in seen:
+                continue
+            seen.add(low)
+            ordered.append(token)
+    return ", ".join(ordered)
+
+
+def core_image_tool_contract(action, description, parameters, *, reference_limit=None, image_values=None):
     """Annotate only the request-local schema; leave the provider catalog intact."""
     if action not in _COMPACT_TOOL_PURPOSES:
         return description, parameters
@@ -89,17 +125,48 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
     if has_limit:
         description += f"最多接收 {reference_limit} 张参考图。"
     properties = parameters.get("properties", {})
+    has_values = isinstance(image_values, Mapping)
+    is_guide_mode = bool(
+        has_values and str(image_values.get("fixed_prompt_mode") or "prepend").strip() == "guide"
+    )
     prompt = properties.get("prompt")
     if isinstance(prompt, dict):
         if action == "image.edit":
-            prompt["description"] = (
+            prompt_desc = (
                 "画面或修改描述；多参考图按顺序写明图一、图二等用途；"
                 "模仿附图姿势时实际选择该图并赋予 pose，不能只转述姿势后省略图片。"
             )
         elif action == "image.mask_edit":
-            prompt["description"] = "局部修改描述。"
+            prompt_desc = "局部修改描述。"
         else:
-            prompt["description"] = "画面描述。"
+            prompt_desc = "画面描述。"
+        if is_guide_mode:
+            if action == "image.generate":
+                t2i_fp = str(image_values.get("text2img_fixed_prompt") or "").strip()
+                selfie_fp = str(image_values.get("selfie_fixed_prompt") or "").strip()
+                if t2i_fp and selfie_fp and t2i_fp != selfie_fp:
+                    prompt_desc += (
+                        f"\n角色出镜固定提示词参考：常规={t2i_fp}；自拍={selfie_fp}"
+                        "（角色本人入镜时结合当前视角、穿搭与动作按需取舍，如纯背影省略正脸五官；纯景物或无关人物勿加）。"
+                    )
+                elif t2i_fp or selfie_fp:
+                    fp = t2i_fp or selfie_fp
+                    prompt_desc += (
+                        f"\n角色出镜固定提示词参考：{fp}"
+                        "（角色本人入镜时结合当前视角、穿搭与动作按需取舍，如纯背影省略正脸五官；纯景物或无关人物勿加）。"
+                    )
+            elif action == "image.edit":
+                edit_fp = str(image_values.get("edit_fixed_prompt") or "").strip()
+                if edit_fp:
+                    prompt_desc += f"\n角色改图固定提示词参考：{edit_fp}（按当前改图目标按需选用，保原图时勿强加）。"
+        prompt["description"] = prompt_desc
+    neg_prop = properties.get("negative_prompt")
+    if is_guide_mode and isinstance(neg_prop, dict) and action in ("image.generate", "image.edit"):
+        role_neg = _extract_role_negative_guidance(image_values, action)
+        if role_neg:
+            base_neg_desc = str(neg_prop.get("description") or "").strip()
+            prefix = f"{base_neg_desc}\n" if base_neg_desc else ""
+            neg_prop["description"] = f"{prefix}角色负面排除参考：{role_neg}（按当前画面视角按需选用）。"
     if action == "image.edit" and isinstance(properties.get("reference_indices"), dict):
         properties["reference_indices"]["description"] = (
             "0起附图索引；省则自动回退当前会话最近生成的图；仅用reference_ids传[]。"
