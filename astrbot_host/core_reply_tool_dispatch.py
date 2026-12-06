@@ -3,7 +3,10 @@
 import asyncio
 from contextlib import aclosing
 import logging
+from pathlib import Path
+import re
 import time
+from types import SimpleNamespace
 
 from .core_reply_turn_gate import (
     begin_core_reply_tool_batch, discard_skipped_core_reply, restore_core_turn_text,
@@ -11,6 +14,9 @@ from .core_reply_turn_gate import (
 
 
 CORE_TOOL_DISPATCH_EXTRA = "_companion_v2_core_tool_dispatch"
+_IMAGE_PART_HEADER_RE = re.compile(r"^\[Image from tool '([^']+)', path='(.+)'\]$")
+_DATA_URL_MIME_RE = re.compile(r"^data:([^;,]+);base64,", re.IGNORECASE)
+_INDEXED_STEM_RE = re.compile(r"^(.+)_\d+$")
 logger = logging.getLogger(__name__)
 
 
@@ -54,6 +60,105 @@ def active_core_runner(event, run_context):
     return None
 
 
+def _infer_tool_call_id(tool_name: str, file_path: str, tool_result_index, response) -> str:
+    call_ids = list(getattr(response, "tools_call_ids", None) or ()) if response is not None else []
+    call_names = list(getattr(response, "tools_call_name", None) or ()) if response is not None else []
+    if isinstance(tool_result_index, int) and 0 <= tool_result_index < len(call_ids):
+        candidate = call_ids[tool_result_index]
+        if candidate:
+            return str(candidate)
+    stem = Path(file_path).stem if file_path else ""
+    stem_match = _INDEXED_STEM_RE.match(stem)
+    stem_prefix = stem_match.group(1) if stem_match else ""
+    if stem_prefix and stem_prefix in call_ids:
+        return stem_prefix
+    if tool_name and call_names and call_ids:
+        matches = [str(cid) for name, cid in zip(call_names, call_ids) if name == tool_name and cid]
+        if len(matches) == 1:
+            return matches[0]
+    return stem_prefix
+
+
+def _cached_images_from_image_parts(image_parts, response=None) -> list:
+    """Convert AstrBot 4.30 ``image_parts`` items into cached-image records."""
+    if not image_parts:
+        return []
+    call_names = list(getattr(response, "tools_call_name", None) or ()) if response is not None else []
+    entries = []
+    pending_header = None
+    for part in image_parts:
+        if hasattr(part, "file_path") and hasattr(part, "tool_name"):
+            entries.append(part)
+            pending_header = None
+            continue
+        part_type = getattr(part, "type", None)
+        if part_type == "text" or (part_type is None and isinstance(getattr(part, "text", None), str)):
+            text = getattr(part, "text", "") or ""
+            match = _IMAGE_PART_HEADER_RE.match(text.strip())
+            if match:
+                if pending_header is not None:
+                    prev_tool, prev_path = pending_header
+                    entries.append(SimpleNamespace(
+                        tool_name=prev_tool,
+                        tool_call_id=_infer_tool_call_id(prev_tool, prev_path, None, response),
+                        file_path=prev_path,
+                        mime_type="image/png",
+                    ))
+                pending_header = (match.group(1), match.group(2))
+            continue
+        image_url = getattr(part, "image_url", None)
+        if part_type == "image_url" or image_url is not None:
+            url_str = getattr(image_url, "url", "") if image_url is not None else ""
+            file_path = getattr(image_url, "id", None) if image_url is not None else None
+            tool_result_index = getattr(image_url, "tool_result_index", None) if image_url is not None else None
+            tool_name = ""
+            if pending_header is not None:
+                tool_name, header_path = pending_header
+                if not file_path:
+                    file_path = header_path
+                pending_header = None
+            if not tool_name and isinstance(tool_result_index, int) and 0 <= tool_result_index < len(call_names):
+                tool_name = str(call_names[tool_result_index] or "")
+            if isinstance(file_path, str) and file_path.strip():
+                mime_match = _DATA_URL_MIME_RE.match(url_str) if isinstance(url_str, str) else None
+                mime_type = mime_match.group(1) if mime_match else "image/png"
+                entries.append(SimpleNamespace(
+                    tool_name=tool_name,
+                    tool_call_id=_infer_tool_call_id(tool_name, file_path, tool_result_index, response),
+                    file_path=file_path,
+                    mime_type=mime_type,
+                ))
+    if pending_header is not None:
+        prev_tool, prev_path = pending_header
+        entries.append(SimpleNamespace(
+            tool_name=prev_tool,
+            tool_call_id=_infer_tool_call_id(prev_tool, prev_path, None, response),
+            file_path=prev_path,
+            mime_type="image/png",
+        ))
+    return entries
+
+
+def _observe_cached_image(event, cached_image, *, seen=None) -> None:
+    if cached_image is None:
+        return
+    if isinstance(seen, set):
+        key = (
+            str(getattr(cached_image, "tool_name", "") or ""),
+            str(getattr(cached_image, "tool_call_id", "") or ""),
+            str(getattr(cached_image, "file_path", "") or ""),
+        )
+        if key in seen:
+            return
+        seen.add(key)
+    from .core_reply_image_delivery import observe_generated_image_cache
+    from .core_reply_reactions import observe_core_cached_image
+    from .core_reply_external_images import observe_external_cached_image
+    observe_generated_image_cache(event, cached_image)
+    observe_core_cached_image(event, cached_image)
+    observe_external_cached_image(event, cached_image)
+
+
 def restore_core_tool_dispatch(event, run_context=None):
     state = event.get_extra(CORE_TOOL_DISPATCH_EXTRA)
     if not isinstance(state, dict) or (run_context is not None and state["run_context"] is not run_context):
@@ -93,8 +198,11 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
         return None
     state = {"runner": runner, "run_context": run_context, "methods": {}, "finished": [],
              "on_failure": on_failure,
-             "restored": False, "batch_active": False, "silent_pending": False}
+             "restored": False, "batch_active": False, "silent_pending": False,
+             "deferred_append_follow_ups": False, "batch_seen_images": None}
     original_consume = getattr(runner, "_consume_follow_up_notice", None)
+    original_append_follow_ups = getattr(runner, "_append_pending_follow_ups", None)
+    original_prepare_tool_result = getattr(runner, "prepare_tool_result", None)
 
     def consume_follow_up():
         # A later tool in this batch can still choose to listen. Do not mark new
@@ -102,6 +210,28 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
         if state["batch_active"] or state["silent_pending"]:
             return ""
         return original_consume()
+
+    async def append_pending_follow_ups(*args, **kwargs):
+        # AstrBot 4.30+: pause async follow-up consumption during a tool batch
+        # or after a listening decision declines this turn.
+        if state["silent_pending"]:
+            return None
+        if state["batch_active"]:
+            state["deferred_append_follow_ups"] = True
+            return None
+        return await original_append_follow_ups(*args, **kwargs)
+
+    async def prepared_tool_result(*args, **kwargs):
+        result = await original_prepare_tool_result(*args, **kwargs)
+        if state["batch_active"] and isinstance(result, tuple) and len(result) >= 2:
+            cached_images = result[1]
+            seen = state.get("batch_seen_images")
+            for cached_image in cached_images or ():
+                try:
+                    _observe_cached_image(event, cached_image, seen=seen)
+                except Exception:
+                    pass
+        return result
 
     def cleanup_dispatch():
         # Cancellation or a failed done hook can bypass the normal close sequence.
@@ -125,33 +255,35 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
         # Text the round gate withheld belongs on the response again before the
         # tool runs: the SDK writes the assistant history from it right below.
         restore_core_turn_text(event)
+        response = args[1] if len(args) > 1 else kwargs.get("llm_response")
         # A binding error leaves the tool unavailable; it must never substitute
         # a model-supplied ID or execute an operation under a guessed identity.
         try:
             if active_core_runner(event, run_context) is runner:
                 from .core_reply_tools import observe_core_tool_calls
-                response = args[1] if len(args) > 1 else kwargs.get("llm_response")
                 begin_core_reply_tool_batch(event, response)
                 observe_core_tool_calls(event, response, run_context)
         except Exception as error:
             logger.warning("[CompanionV2] 核心工具调用绑定暂不可用 error_type=%s", type(error).__name__)
         blocks = None
+        seen_images = set()
         state["batch_active"] = True
+        state["batch_seen_images"] = seen_images
+        state["deferred_append_follow_ups"] = False
         try:
             async for item in original_tools(*args, **kwargs):
                 assert_core_reply_connection(event)
-                if getattr(item, "kind", None) == "tool_call_result_blocks":
+                item_kind = getattr(item, "kind", None)
+                if item_kind == "tool_call_result_blocks":
                     blocks = item.tool_call_result_blocks
                 try:
-                    if getattr(item, "kind", None) == "cached_image" and item.cached_image is not None:
-                        from .core_reply_image_delivery import observe_generated_image_cache
-                        from .core_reply_reactions import observe_core_cached_image
-                        observe_generated_image_cache(event, item.cached_image)
-                        observe_core_cached_image(event, item.cached_image)
-                        from .core_reply_external_images import observe_external_cached_image
-                        observe_external_cached_image(event, item.cached_image)
+                    if item_kind == "cached_image" and getattr(item, "cached_image", None) is not None:
+                        _observe_cached_image(event, item.cached_image, seen=seen_images)
+                    elif item_kind == "image_parts" and getattr(item, "image_parts", None):
+                        for cached_image in _cached_images_from_image_parts(item.image_parts, response=response):
+                            _observe_cached_image(event, cached_image, seen=seen_images)
                     if (
-                        getattr(item, "kind", None) == "tool_call_result_blocks"
+                        item_kind == "tool_call_result_blocks"
                         or getattr(getattr(item, "message_chain", None), "type", None) == "tool_call_result"
                     ):
                         from .core_reply_external_images import clear_active_external_tools
@@ -162,6 +294,7 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
                 assert_core_reply_connection(event)
             if discard_skipped_core_reply(event):
                 state["silent_pending"] = True
+                state["deferred_append_follow_ups"] = False
                 state["budget_max"] = getattr(runner, "_step_budget_max", None)
                 state["tool_set"] = runner.req.func_tool
                 # The native step still has to append this batch to both histories.
@@ -176,6 +309,9 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
                         last.content += notice
                     else:
                         last.content = [*(last.content or ()), TextPart(text=notice)]
+            elif state.get("deferred_append_follow_ups") and callable(original_append_follow_ups):
+                state["deferred_append_follow_ups"] = False
+                await original_append_follow_ups()
         except (asyncio.CancelledError, GeneratorExit):
             cleanup_dispatch()
             raise
@@ -192,6 +328,7 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
                 clear_active_external_tools(event)
             except Exception:
                 pass
+            state["batch_seen_images"] = None
             state["batch_active"] = False
 
     async def complete_skipped_turn():
@@ -217,7 +354,10 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
         runner._transition_state(AgentState.DONE)
         runner.stats.end_time = time.time()
         try:
-            await runner.agent_hooks.on_agent_done(run_context, runner.final_llm_resp)
+            if not getattr(runner, "_done_hook_called", False):
+                if hasattr(runner, "_done_hook_called"):
+                    runner._done_hook_called = True
+                await runner.agent_hooks.on_agent_done(run_context, runner.final_llm_resp)
         except Exception:
             logger.exception("[CompanionV2] 群聊旁听结束回调失败")
         finally:
@@ -281,6 +421,10 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
             wrappers.append(("_iter_llm_responses_with_fallback", observed_fallback))
         if callable(original_consume):
             wrappers.append(("_consume_follow_up_notice", consume_follow_up))
+        if callable(original_append_follow_ups):
+            wrappers.append(("_append_pending_follow_ups", append_pending_follow_ups))
+        if callable(original_prepare_tool_result):
+            wrappers.append(("prepare_tool_result", prepared_tool_result))
         for name, wrapper in wrappers:
             local = getattr(runner, "__dict__", {})
             state["methods"][name] = (name in local, local.get(name), wrapper)

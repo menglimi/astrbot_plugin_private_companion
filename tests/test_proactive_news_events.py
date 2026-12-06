@@ -1072,7 +1072,8 @@ class DeepSeekNewsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(astrbot_first, AstrBotWebSearchNewsPort)
         self.assertIsInstance(deepseek_first, DeepSeekSearchNewsPort)
     async def test_v1_astrbot_search_provider_remains_a_fallback(self):
-        from astrbot.core.tools import web_search_tools
+        from tests.astrbot_test_compat import import_web_search_tools
+        web_search_tools = import_web_search_tools()
 
         context = SimpleNamespace(get_config=lambda **kwargs: {"provider_settings": {
             "web_search": True, "websearch_provider": "tavily", "websearch_tavily_key": ["fixture-key"]}})
@@ -1087,7 +1088,8 @@ class DeepSeekNewsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(batch.items[0].published_at.isoformat(), "2026-10-17T03:00:00+00:00")
 
     async def test_exa_and_anonymous_anysearch_providers_are_supported(self):
-        from astrbot.core.tools import web_search_tools
+        from tests.astrbot_test_compat import import_web_search_tools
+        web_search_tools = import_web_search_tools()
 
         async def run(provider, provider_settings, method, expected_payload):
             context = SimpleNamespace(get_config=lambda **kwargs: {"provider_settings": {

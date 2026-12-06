@@ -2,43 +2,99 @@
 
 AstrBot 4.30 reorganizes several host APIs and storage layouts:
 - Main-agent builder moved from ``astrbot.core.astr_main_agent`` to
-  ``astrbot.core.astr_agent_runtime.main_agent``.
+  ``astrbot.core.astr_agent_runtime.main_agent`` (and switched conversation
+  records from JSON ``.history`` to structured ``.content``).
 - Session switches moved from ``sp["session_service_config"]`` to
   ``sp["config_binding"].overrides`` managed by ``astrbot.core.session_overrides``.
 - Native turn usage moved from ``ProviderStat`` to ``ChatRequestStat``.
 - Active agent runners moved out of ``follow_up._ACTIVE_AGENT_RUNNERS`` onto
-  agent sessions and ``active_event_registry``.
+  ``runtime.active_turn(umo)`` / agent sessions and ``active_event_registry``.
+- Built-in web search tools moved from ``astrbot.core.tools.web_search_tools``
+  to ``astrbot.core.astr_agent_runtime.tools.web_search_tools``.
 - Configuration moved from ``cfg["agent_runner"]`` to ``cfg["agent"]``.
 - Provider modality detection moved to ``astrbot.core.provider.capabilities.supports_modality``.
 
 All version-sensitive host lookups stay centralized in this module so business
-modules remain decoupled from internal AstrBot layout changes.
+modules remain decoupled from internal AstrBot layout changes and work across
+both AstrBot 4.28-4.29.x and AstrBot 4.30+.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from copy import deepcopy
+import dataclasses
+import importlib
+import inspect
+import json
 import logging
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
+_MAIN_AGENT_MODULE_CANDIDATES = (
+    # AstrBot 4.30+ public runtime module.
+    "astrbot.core.astr_agent_runtime.main_agent",
+    # AstrBot 4.28-4.29 module, and the 4.3x package with the same API.
+    "astrbot.core.astr_main_agent",
+    # A package layout whose ``__init__`` does not re-export the builder.
+    "astrbot.core.astr_main_agent.builder",
+)
 
-def _main_agent_api():
-    """Return ``(MainAgentBuildConfig, build_main_agent)`` from the first host
-    layout that provides the public builder.
+
+def _session_conv_for_module(module_name: str, module: Any):
+    """Locate ``_get_session_conv`` alongside the matched main-agent module."""
+    candidate = getattr(module, "_get_session_conv", None)
+    if callable(candidate):
+        return candidate
+    base = module_name[:-8] if module_name.endswith(".builder") else module_name
+    for extra_name in (f"{base}.request", base):
+        if extra_name == module_name:
+            continue
+        try:
+            extra_module = __import__(extra_name, fromlist=("_get_session_conv",))
+        except ImportError:
+            continue
+        candidate = getattr(extra_module, "_get_session_conv", None)
+        if callable(candidate):
+            return candidate
+    return None
+
+
+async def _fallback_get_session_conv(*, event: Any, plugin_context: Any):
+    """Fallback session conversation loader when the host does not export ``_get_session_conv``."""
+    conv_mgr = plugin_context.conversation_manager
+    umo = event.unified_msg_origin
+    cid = await conv_mgr.get_curr_conversation_id(umo)
+    if not cid:
+        cid = await conv_mgr.new_conversation(umo, event.get_platform_id())
+    conversation = None
+    db = getattr(conv_mgr, "db", None)
+    get_by_id = getattr(db, "get_conversation_by_id", None)
+    get_legacy = getattr(conv_mgr, "get_conversation", None)
+    if callable(get_by_id):
+        conversation = await get_by_id(cid)
+    elif callable(get_legacy):
+        conversation = await get_legacy(umo, cid)
+    if not conversation:
+        cid = await conv_mgr.new_conversation(umo, event.get_platform_id())
+        if callable(get_by_id):
+            conversation = await get_by_id(cid)
+        elif callable(get_legacy):
+            conversation = await get_legacy(umo, cid)
+    if not conversation:
+        raise RuntimeError("无法创建新的对话。")
+    return conversation
+
+
+def resolve_main_agent_api():
+    """Return ``(MainAgentBuildConfig, build_main_agent, get_session_conv)``.
+
+    Resolves dynamically so both AstrBot 4.30+ (``astr_agent_runtime.main_agent``)
+    and AstrBot 4.28-4.29 (``astr_main_agent``) layouts work seamlessly.
     """
-    attempts = (
-        # AstrBot 4.30+ public runtime module.
-        "astrbot.core.astr_agent_runtime.main_agent",
-        # AstrBot 4.28-4.29 module, and the 4.3x package with the same API.
-        "astrbot.core.astr_main_agent",
-        # A package layout whose ``__init__`` does not re-export the builder.
-        "astrbot.core.astr_main_agent.builder",
-    )
     last_error: ImportError | None = None
-    for module_name in attempts:
+    for module_name in _MAIN_AGENT_MODULE_CANDIDATES:
         try:
             module = __import__(module_name, fromlist=("MainAgentBuildConfig", "build_main_agent"))
             config, builder = module.MainAgentBuildConfig, module.build_main_agent
@@ -46,18 +102,106 @@ def _main_agent_api():
             last_error = error if isinstance(error, ImportError) else ImportError(str(error))
             continue
         if callable(builder):
-            return config, builder
+            session_conv = _session_conv_for_module(module_name, module) or _fallback_get_session_conv
+            return config, builder, session_conv
     raise ImportError("no AstrBot main-agent builder is available") from last_error
 
 
+def _main_agent_api():
+    """Return ``(MainAgentBuildConfig, build_main_agent)`` from the first host
+    layout that provides the public builder.
+    """
+    config, builder, _ = resolve_main_agent_api()
+    return config, builder
+
+
+def callable_accepts_kwarg(func: Any, name: str) -> bool:
+    """Return whether ``func`` accepts keyword argument ``name`` (or ``**kwargs``)."""
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    for param in signature.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def build_main_agent_config(config_cls: Any, **kwargs: Any):
+    """Instantiate ``MainAgentBuildConfig`` filtering fields supported by this AstrBot release."""
+    if dataclasses.is_dataclass(config_cls):
+        allowed = {item.name for item in dataclasses.fields(config_cls) if item.init}
+        filtered = {key: value for key, value in kwargs.items() if key in allowed}
+        return config_cls(**filtered)
+    try:
+        signature = inspect.signature(config_cls)
+    except (TypeError, ValueError):
+        return config_cls(**kwargs)
+    has_var_kw = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in signature.parameters.values()
+    )
+    if has_var_kw:
+        return config_cls(**kwargs)
+    allowed = {
+        param.name
+        for param in signature.parameters.values()
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    return config_cls(**{key: value for key, value in kwargs.items() if key in allowed})
+
+
+async def load_session_conversation(
+    event: Any,
+    plugin_context: Any,
+    *,
+    get_session_conv: Any = None,
+) -> tuple[Any, list[Any]]:
+    """Load the active session conversation and its decoded message contexts.
+
+    Handles both AstrBot <=4.29 ``Conversation`` (JSON string ``.history``) and
+    AstrBot 4.30+ ``ConversationRead`` (structured ``.content`` list converted
+    via ``conversation_manager.to_legacy_conversation`` when available).
+    """
+    loader = get_session_conv
+    if not callable(loader):
+        _, _, loader = resolve_main_agent_api()
+    conversation = await loader(event=event, plugin_context=plugin_context)
+    if hasattr(conversation, "history"):
+        raw_history = getattr(conversation, "history", None)
+        if isinstance(raw_history, str):
+            contexts = json.loads(raw_history) if raw_history else []
+        elif isinstance(raw_history, list):
+            contexts = list(raw_history)
+        else:
+            contexts = []
+        return conversation, contexts
+
+    raw_content = getattr(conversation, "content", None)
+    contexts = list(raw_content) if isinstance(raw_content, (list, tuple)) else []
+    conv_mgr = getattr(plugin_context, "conversation_manager", None)
+    to_legacy = getattr(conv_mgr, "to_legacy_conversation", None)
+    legacy = to_legacy(conversation) if callable(to_legacy) else conversation
+    return legacy, contexts
+
+
 try:
-    MainAgentBuildConfig, build_main_agent = _main_agent_api()
+    MainAgentBuildConfig, build_main_agent, get_session_conv = resolve_main_agent_api()
 except ImportError:
     # Keep the rest of the plugin loadable.  Only the Bilibili live "auto reply
     # through a full main agent" path depends on this builder; it will report a
     # clear runtime warning instead of taking the whole plugin down at import.
     MainAgentBuildConfig = None
     build_main_agent = None
+    get_session_conv = None
     logger.warning(
         "[CompanionV2] 当前 AstrBot 没有兼容的主 Agent 构建入口；B站直播自动回复将不可用。"
     )
@@ -65,6 +209,138 @@ except ImportError:
 
 def has_main_agent_builder() -> bool:
     return callable(build_main_agent)
+
+
+def _runner_from_turn(turn: Any) -> Any:
+    """Extract the underlying native runner from an AstrBot 4.30 ``AgentTurn``."""
+    if turn is None:
+        return None
+    session = getattr(turn, "session", None)
+    runner = getattr(session, "_runner", None)
+    if runner is not None:
+        turn_event = getattr(getattr(turn, "input", None), "event", None)
+        exec_event = getattr(getattr(getattr(runner, "run_context", None), "context", None), "event", None)
+        if turn_event is not None and exec_event is not None and exec_event is not turn_event:
+            return None
+        return runner
+    return getattr(turn, "_runner", None) or getattr(turn, "runner", None)
+
+
+def _runtimes_from_context(star_context: Any) -> list[Any]:
+    """Return registered AstrBot 4.30 ``AgentRuntime`` objects from a Star Context."""
+    if star_context is None:
+        return []
+    agent_service = getattr(star_context, "agent", None)
+    runtimes = getattr(agent_service, "_runtimes", None)
+    if not isinstance(runtimes, Mapping):
+        return []
+    ordered: list[Any] = []
+    primary = runtimes.get("astrbot")
+    if primary is not None:
+        ordered.append(primary)
+    for name, runtime in runtimes.items():
+        if name != "astrbot" and runtime is not None:
+            ordered.append(runtime)
+    return ordered
+
+
+def _runtimes_from_star_registry() -> list[Any]:
+    """Discover registered AstrBot 4.30 ``AgentRuntime`` objects via active Stars."""
+    try:
+        from astrbot.core.star.star import star_map, star_registry
+    except ImportError:
+        return []
+    discovered: list[Any] = []
+    seen_ids: set[int] = set()
+    entries = [*tuple(star_registry or ()), *tuple((star_map or {}).values())]
+    for metadata in entries:
+        plugin = getattr(metadata, "star_cls", None)
+        star_context = getattr(plugin, "context", None)
+        for runtime in _runtimes_from_context(star_context):
+            marker = id(runtime)
+            if marker not in seen_ids:
+                seen_ids.add(marker)
+                discovered.append(runtime)
+    return discovered
+
+
+class _RuntimeActiveRunnersView(Mapping[str, Any]):
+    """Read-only ``Mapping[umo, runner_or_turn]`` adapter over AstrBot 4.30 runtimes."""
+
+    def __init__(self, runtimes: tuple[Any, ...]) -> None:
+        self._runtimes = runtimes
+
+    def __getitem__(self, umo: str) -> Any:
+        if not umo:
+            raise KeyError(umo)
+        for runtime in self._runtimes:
+            active_turn_fn = getattr(runtime, "active_turn", None)
+            if not callable(active_turn_fn):
+                continue
+            try:
+                turn = active_turn_fn(umo)
+            except Exception:
+                continue
+            if turn is not None:
+                session_runner = getattr(getattr(turn, "session", None), "_runner", None)
+                runner = _runner_from_turn(turn)
+                if runner is not None:
+                    return runner
+                if session_runner is not None:
+                    continue
+                return turn
+        raise KeyError(umo)
+
+    def __iter__(self) -> Iterator[str]:
+        seen: set[str] = set()
+        for runtime in self._runtimes:
+            active_main = getattr(runtime, "_active_main", None)
+            if isinstance(active_main, Mapping):
+                for umo in tuple(active_main.keys()):
+                    if isinstance(umo, str) and umo not in seen:
+                        seen.add(umo)
+                        yield umo
+
+    def __len__(self) -> int:
+        return sum(1 for _ in iter(self))
+
+
+def active_host_runners(context: Any = None) -> Mapping[str, Any] | None:
+    """Return a ``Mapping[umo, active_runner_or_turn]`` for AstrBot <=4.29 or 4.30+."""
+    try:
+        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
+    except (ImportError, AttributeError):
+        _ACTIVE_AGENT_RUNNERS = None
+    if isinstance(_ACTIVE_AGENT_RUNNERS, Mapping):
+        return _ACTIVE_AGENT_RUNNERS
+
+    runtimes: list[Any] = []
+    seen_ids: set[int] = set()
+    for runtime in (*_runtimes_from_context(context), *_runtimes_from_star_registry()):
+        if not callable(getattr(runtime, "active_turn", None)):
+            continue
+        marker = id(runtime)
+        if marker not in seen_ids:
+            seen_ids.add(marker)
+            runtimes.append(runtime)
+    if not runtimes:
+        return None
+    return _RuntimeActiveRunnersView(tuple(runtimes))
+
+
+async def is_session_tts_enabled(context: Any, umo: str) -> bool:
+    """Return whether TTS is enabled for ``umo`` across AstrBot <=4.29 and 4.30+."""
+    if not umo:
+        return False
+    return await SessionOverridesCompat.is_tts_enabled(umo, context=context) is True
+
+
+def import_web_search_tools() -> Any:
+    """Import AstrBot's built-in web search module across 4.30+ and <=4.29 layouts."""
+    try:
+        return importlib.import_module("astrbot.core.astr_agent_runtime.tools.web_search_tools")
+    except ImportError:
+        return importlib.import_module("astrbot.core.tools.web_search_tools")
 
 
 def ensure_dashboard_registration(plugin):
@@ -108,7 +384,7 @@ def _host_sp():
 
 def _session_overrides_module():
     try:
-        from astrbot.core import session_overrides
+        session_overrides = importlib.import_module("astrbot.core.session_overrides")
     except ImportError:
         return None
     if callable(getattr(session_overrides, "update_overrides", None)):
@@ -416,15 +692,6 @@ class SessionOverridesCompat:
         return True
 
 
-def active_host_runners() -> Mapping[str, Any] | None:
-    """Return AstrBot's pre-4.30 module-level runner registry when present, else None."""
-    try:
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-    except (ImportError, AttributeError):
-        return None
-    return _ACTIVE_AGENT_RUNNERS if isinstance(_ACTIVE_AGENT_RUNNERS, Mapping) else None
-
-
 def find_active_runners_for_event(event: Any) -> list[Any]:
     """Collect active runner instances bound to ``event`` across AstrBot 4.29 and 4.30+."""
     runners: list[Any] = []
@@ -554,13 +821,20 @@ __all__ = [
     "SessionOverridesCompat",
     "active_host_runners",
     "build_main_agent",
+    "build_main_agent_config",
+    "callable_accepts_kwarg",
     "default_chat_provider_id",
     "ensure_dashboard_registration",
     "fallback_chat_provider_ids",
     "find_active_runners_for_event",
+    "get_session_conv",
     "has_main_agent_builder",
     "host_agent_section",
     "host_usage_models",
+    "import_web_search_tools",
     "is_local_agent_runtime",
+    "is_session_tts_enabled",
+    "load_session_conversation",
     "provider_supports_modality",
+    "resolve_main_agent_api",
 ]

@@ -268,20 +268,30 @@ def _event_stopped_or_suppressed(event: Any) -> bool:
 
 
 def _default_active_runners() -> Mapping[str, Any] | None:
-    from .astrbot_compat import active_host_runners
+    try:
+        from .astrbot_compat import active_host_runners
+    except Exception:
+        return None
     return active_host_runners()
 
 
 def _default_host_serializes_media() -> bool:
     """Whether AstrBot core natively defers media follow-ups in arrival order."""
+    import importlib
+
     try:
-        from astrbot.core.pipeline.process_stage import follow_up
+        follow_up = importlib.import_module("astrbot.core.pipeline.process_stage.follow_up")
     except Exception:
         return False
-    return (
-        callable(getattr(follow_up, "extract_plain_steering_text", None))
-        and hasattr(follow_up, "_FOLLOW_UP_ORDER_STATE")
-    )
+    if not hasattr(follow_up, "_FOLLOW_UP_ORDER_STATE"):
+        return False
+    if callable(getattr(follow_up, "extract_plain_steering_text", None)):
+        return True
+    try:
+        mention_render = importlib.import_module("astrbot.core.message.mention_render")
+    except Exception:
+        return False
+    return callable(getattr(mention_render, "extract_plain_steering_text", None))
 
 
 def runner_can_capture_followup(
@@ -293,13 +303,15 @@ def runner_can_capture_followup(
     """Mirror AstrBot ``try_capture_follow_up`` eligibility without mutating state."""
     if runner is None or not sender_id:
         return False
-    done_check = getattr(runner, "done", None)
-    if callable(done_check):
+    done_attr = getattr(runner, "done", None)
+    if callable(done_attr):
         try:
-            if done_check():
+            if done_attr():
                 return False
         except Exception:
             pass
+    elif isinstance(done_attr, bool) and done_attr:
+        return False
     stop_check = getattr(runner, "_is_stop_requested", None)
     if callable(stop_check):
         try:
@@ -307,9 +319,17 @@ def runner_can_capture_followup(
                 return False
         except Exception:
             pass
+    if (
+        getattr(runner, "cancellation_requested", False)
+        or getattr(runner, "_cancel_requested", False)
+        or getattr(runner, "_stop_task", None) is not None
+    ):
+        return False
     run_context = getattr(runner, "run_context", None)
     context = getattr(run_context, "context", None)
     runner_event = getattr(context, "event", None)
+    if runner_event is None:
+        runner_event = getattr(getattr(runner, "input", None), "event", None)
     if runner_event is None or runner_event is exclude_event:
         return False
     active_sender_id = event_sender_id(runner_event)

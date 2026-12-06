@@ -18,6 +18,7 @@ from astrbot_host.core_reply_followup_guard import (
 )
 from astrbot_host.core_reply_tracking import CORE_REPLY_TRACKING_EXTRA
 from companion_v2.foundation.outcome import Outcome
+from tests.astrbot_test_compat import HostFollowUpTestAdapter
 
 _HAS_ASTRBOT_SDK = importlib.util.find_spec("astrbot") is not None
 
@@ -836,10 +837,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
         multimodal_events_seen: list[str] = []
         runner1 = _FakeRunner(ev1)
         runner2 = _FakeRunner(ev2)
+        host_fu = HostFollowUpTestAdapter()
 
         async def simulate_event1():
             await plugin.receive_companion_message(ev1)
-            follow_up.register_active_runner(umo, runner1)
+            host_fu.register(umo, runner1)
             try:
                 await plugin.observe_companion_core_agent_begin(ev1, runner1.run_context)
                 run1_active.set()
@@ -848,14 +850,14 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner1.consume_tool_followups()
                 runner1.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner1)
+                host_fu.unregister(umo, runner1)
 
         async def simulate_event2():
             await plugin.receive_companion_message(ev2)
-            capture = follow_up.try_capture_follow_up(ev2)
+            capture = host_fu.try_capture(ev2)
             self.assertIsNone(capture, "Image follow-up must NOT be captured by active runner1")
             multimodal_events_seen.append(ev2.message_obj.message_id)
-            follow_up.register_active_runner(umo, runner2)
+            host_fu.register(umo, runner2)
             try:
                 await plugin.observe_companion_core_agent_begin(ev2, runner2.run_context)
                 run2_started.set()
@@ -863,11 +865,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner2.consume_tool_followups()
                 runner2.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner2)
+                host_fu.unregister(umo, runner2)
 
         async def simulate_event3():
             await plugin.receive_companion_message(ev3)
-            capture = follow_up.try_capture_follow_up(ev3)
+            capture = host_fu.try_capture(ev3)
             self.assertIsNotNone(capture, "Plain text after image should attach to runner2 (with image)")
             consumed, activated = await follow_up.prepare_follow_up_capture(capture)
             if consumed:
@@ -935,12 +937,13 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
         run1_active = asyncio.Event()
         run1_consume = asyncio.Event()
         runner1 = _FakeRunner(ev1)
+        host_fu = HostFollowUpTestAdapter()
 
         async def simulate_run1():
             await plugin.receive_companion_message(ev1)
             # Mark first private request started so subsequent text is not folded pre-request.
             plugin._private_reply_followups().for_request(ev1)
-            follow_up.register_active_runner(umo, runner1)
+            host_fu.register(umo, runner1)
             try:
                 await plugin.observe_companion_core_agent_begin(ev1, runner1.run_context)
                 run1_active.set()
@@ -948,11 +951,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner1.consume_tool_followups()
                 runner1.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner1)
+                host_fu.unregister(umo, runner1)
 
         async def simulate_text_followup():
             await plugin.receive_companion_message(ev_text_fu)
-            capture = follow_up.try_capture_follow_up(ev_text_fu)
+            capture = host_fu.try_capture(ev_text_fu)
             self.assertIsNotNone(capture)
             consumed, activated = await follow_up.prepare_follow_up_capture(capture)
             self.assertTrue(consumed)
@@ -965,7 +968,7 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
 
         async def simulate_img_followup():
             await plugin.receive_companion_message(ev_img_fu)
-            capture = follow_up.try_capture_follow_up(ev_img_fu)
+            capture = host_fu.try_capture(ev_img_fu)
             self.assertIsNone(capture, "Private image follow-up must NOT be captured by runner1")
 
         t1 = asyncio.create_task(simulate_run1())
@@ -1019,10 +1022,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
         runner1 = _FakeRunner(ev1)
         run1_active = asyncio.Event()
         run1_consume = asyncio.Event()
+        host_fu = HostFollowUpTestAdapter()
 
         async def simulate_run1():
             await plugin.receive_companion_message(ev1)
-            follow_up.register_active_runner(umo, runner1)
+            host_fu.register(umo, runner1)
             try:
                 await plugin.observe_companion_core_agent_begin(ev1, runner1.run_context)
                 run1_active.set()
@@ -1030,12 +1034,12 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner1.consume_tool_followups()
                 runner1.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner1)
+                host_fu.unregister(umo, runner1)
 
         async def simulate_captured_text():
             await plugin.receive_companion_message(ev2)
             self.assertIn("gc-2", admission.live)
-            capture = follow_up.try_capture_follow_up(ev2)
+            capture = host_fu.try_capture(ev2)
             self.assertIsNotNone(capture)
             consumed, activated = await follow_up.prepare_follow_up_capture(capture)
             self.assertTrue(consumed)
@@ -1245,10 +1249,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
         runner1 = _FakeRunner(ev1)
         run1_active = asyncio.Event()
         run1_release = asyncio.Event()
+        host_fu = HostFollowUpTestAdapter()
 
         async def run1():
             await plugin.receive_companion_message(ev1)
-            follow_up.register_active_runner(umo, runner1)
+            host_fu.register(umo, runner1)
             try:
                 await plugin.observe_companion_core_agent_begin(ev1, runner1.run_context)
                 run1_active.set()
@@ -1256,11 +1261,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner1.consume_tool_followups()
                 runner1.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner1)
+                host_fu.unregister(umo, runner1)
 
         async def run2():
             await plugin.receive_companion_message(ev2)
-            self.assertIsNone(follow_up.try_capture_follow_up(ev2))
+            self.assertIsNone(host_fu.try_capture(ev2))
 
         t1 = asyncio.create_task(run1())
         await run1_active.wait()
@@ -1318,6 +1323,7 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
         runner2 = _FakeRunner(ev2)
         folded_into_run1 = []
         order = []
+        host_fu = HostFollowUpTestAdapter()
 
         async def simulate_run1():
             await plugin.receive_companion_message(ev1)
@@ -1327,20 +1333,20 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
             resolved = plugin._private_reply_followups().for_request(ev1)
             if resolved is not None:
                 folded_into_run1.extend(item[1] for item in resolved[0])
-            follow_up.register_active_runner(umo, runner1)
+            host_fu.register(umo, runner1)
             try:
                 await plugin.observe_companion_core_agent_begin(ev1, runner1.run_context)
                 order.append("run1_done")
                 runner1.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner1)
+                host_fu.unregister(umo, runner1)
                 plugin._private_reply_followups().finish(ev1)
 
         async def simulate_run2():
             await plugin.receive_companion_message(ev2)
-            self.assertIsNone(follow_up.try_capture_follow_up(ev2))
+            self.assertIsNone(host_fu.try_capture(ev2))
             order.append("run2_enter")
-            follow_up.register_active_runner(umo, runner2)
+            host_fu.register(umo, runner2)
             try:
                 await plugin.observe_companion_core_agent_begin(ev2, runner2.run_context)
                 run2_started.set()
@@ -1348,13 +1354,13 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner2.consume_tool_followups()
                 runner2.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner2)
+                host_fu.unregister(umo, runner2)
 
         async def simulate_run3():
             await plugin.receive_companion_message(ev3)
             self.assertFalse(ev3.call_llm, "Txt3 must not be suppressed/folded into pre-request Txt1")
             order.append("run3_enter")
-            capture = follow_up.try_capture_follow_up(ev3)
+            capture = host_fu.try_capture(ev3)
             self.assertIsNotNone(capture)
             consumed, activated = await follow_up.prepare_follow_up_capture(capture)
             if consumed:
