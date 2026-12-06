@@ -48,7 +48,8 @@ class NAIImageBackend:
         result = {"installed": False, "available": False, "reason": "nai_plugin_unavailable",
                   "call_mode": "", "api_profile": "", "default_model": "",
                   "default_style": "", "default_size": "", "prompt_format": "",
-                  "artist_slot_name": "", "reference_mode": "", "operations": []}
+                  "artist_slot_name": "", "reference_mode": "",
+                  "characters_supported": False, "operations": []}
         try:
             metadata = self._metadata()
             if metadata is None:
@@ -89,6 +90,8 @@ class NAIImageBackend:
                                          else "natural" if status.get("prompt_format") else ""),
                           artist_slot_name=str(status.get("artist_slot_name", ""))[:80],
                           reference_mode=str(status.get("reference_mode", ""))[:40],
+                          characters_supported=(bool(status.get("characters_supported"))
+                                                or call_mode in ("openai", "novelai")),
                           operations=operations)
         except Exception:
             result.update(available=False, reason="nai_status_unavailable", operations=[])
@@ -136,6 +139,23 @@ class NAIImageBackend:
         allow_fallback_references = image_intent.get("allow_fallback_references")
         if type(allow_fallback_references) is not bool:
             allow_fallback_references = subject_mode == "character"
+        characters_payload = []
+        raw_characters = arguments.get("characters") if (
+            invocation.operation == "generate" and isinstance(arguments, dict)
+        ) else None
+        if isinstance(raw_characters, list):
+            for entry in raw_characters[:6]:
+                if not isinstance(entry, dict):
+                    continue
+                char_prompt = self._sanitize_nai_prompt(str(entry.get("prompt") or "").strip())
+                if not char_prompt:
+                    continue
+                item = {"prompt": char_prompt}
+                for axis in ("x", "y"):
+                    val = entry.get(axis)
+                    if type(val) in (int, float):
+                        item[axis] = float(val)
+                characters_payload.append(item)
         request = {"prompt_text": prompt, "negative": negative,
                    "negative_mode": negative_mode,
                    "workflow_kind": invocation.operation,
@@ -144,8 +164,13 @@ class NAIImageBackend:
                    "subject_mode": subject_mode,
                    "preserve_source_style": preserve_source_style,
                    "allow_fallback_references": allow_fallback_references}
+        if characters_payload:
+            request["characters"] = characters_payload
         from ..image_prompt_capture import write_submission
-        write_submission("nai", {"prompt_text": prompt, "negative": negative},
+        captured_prompts = {"prompt_text": prompt, "negative": negative}
+        if characters_payload:
+            captured_prompts["characters"] = characters_payload
+        write_submission("nai", captured_prompts,
                          reference_roles=roles, boundary="nai_plugin_input")
         parameters = invocation.parameters
         if "width" in parameters or "height" in parameters:

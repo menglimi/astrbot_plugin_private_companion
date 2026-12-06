@@ -80,7 +80,7 @@ _COMPACT_TOOL_PURPOSES = {
 }
 
 
-def core_image_tool_contract(action, description, parameters, *, reference_limit=None):
+def core_image_tool_contract(action, description, parameters, *, reference_limit=None, image_values=None):
     """Annotate only the request-local schema; leave the provider catalog intact."""
     if action not in _COMPACT_TOOL_PURPOSES:
         return description, parameters
@@ -89,6 +89,15 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
     if has_limit:
         description += f"最多接收 {reference_limit} 张参考图。"
     properties = parameters.get("properties", {})
+    has_values = isinstance(image_values, Mapping)
+    supports_chars = bool(
+        action == "image.generate"
+        and has_values
+        and image_values.get("nai_backend")
+        and image_values.get("nai_characters_supported")
+    )
+    if not supports_chars:
+        properties.pop("characters", None)
     prompt = properties.get("prompt")
     if isinstance(prompt, dict):
         if action == "image.edit":
@@ -98,6 +107,11 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
             )
         elif action == "image.mask_edit":
             prompt["description"] = "局部修改描述。"
+        elif supports_chars:
+            prompt["description"] = (
+                "画面描述；2人及以上同框时可用 characters 数组分区描述各角色并控制站位，"
+                "此时主 prompt 只写全局人数、构图与环境光影。"
+            )
         else:
             prompt["description"] = "画面描述。"
     if action == "image.edit" and isinstance(properties.get("reference_indices"), dict):
@@ -199,8 +213,16 @@ def core_image_tools(session, offered):
             _, routes = model_route_material._image_routes(configuration["settings"], "generate")
             if routes and routes[0] == "nai" and nai.get("available"):
                 mode = nai.get("prompt_format")
+                extra_nai = {
+                    "nai_backend": True,
+                    "nai_characters_supported": (
+                        bool(nai.get("characters_supported"))
+                        or str(nai.get("call_mode") or "").strip().lower() in ("openai", "novelai")
+                    ),
+                }
                 if mode in {"nai", "natural"}:
-                    values = {**values, "prompt_format": mode, "nai_backend": True}
+                    extra_nai["prompt_format"] = mode
+                values = {**values, **extra_nai}
         denial = image_request_denial(session.application.runtime, session.context, values)
     except Exception as error:
         logger.warning("[CompanionV2] 核心生图偏好暂不可用 error_type=%s", type(error).__name__)
@@ -590,6 +612,8 @@ def resolve_identity_reference_call(session, action, arguments):
         if not identifiers or not roles:
             return action, arguments
     if action == "image.generate":
+        if working_args.get("characters"):
+            return action, working_args
         if not any(item.spec.action == "image.edit" for item in session.catalog()):
             return action, working_args
         return "image.edit", {**working_args, "reference_ids": [base],

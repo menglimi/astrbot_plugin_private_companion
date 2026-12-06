@@ -370,7 +370,8 @@ def apply_prompts(arguments, action, values, *, reference_roles=()):
     kind = "edit" if action != "image.generate" else (
         "selfie" if re.search(r"自拍|selfie|self.portrait", original, re.I) else "text2img")
     intent = resolve_image_subject_intent(arguments, action, values, reference_roles=reference_roles)
-    fixed_block = values[kind + "_fixed_prompt"] if intent["inject_fixed_prompt"] else ""
+    has_characters = action == "image.generate" and bool(arguments.get("characters"))
+    fixed_block = values[kind + "_fixed_prompt"] if (intent["inject_fixed_prompt"] and not has_characters) else ""
     if intent["preserve_source_style"]:
         style, style_prompt = "", ""
     else:
