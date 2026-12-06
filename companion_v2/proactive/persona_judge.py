@@ -279,7 +279,10 @@ def judge_output(text):
             raise ValueError("a wording revision requires one bounded body")
         revision = revision.strip()
     elif "text" in data:
-        raise ValueError("only wording revisions may supply body text")
+        if revision is None or (type(revision) is str and not revision.strip()):
+            revision = None
+        else:
+            raise ValueError("only wording revisions may supply body text")
     return decision, data["score"], data["reason"].strip(), category, revision
 
 

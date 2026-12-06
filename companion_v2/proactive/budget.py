@@ -3,6 +3,7 @@
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from companion_v2.delivery.history import UNRESOLVED_LOOKBACK
 from companion_v2.execution.models import TaskError, stamp
 from companion_v2.foundation.refs import normalize_utc
 from companion_v2.model_gateway.models import RELEASE_RECEIPT_PREFIX
@@ -61,41 +62,115 @@ class ContactBudget:
         """Report decision calls and pending work; this count is informational only."""
         return {"session": self._decision_usage(context, preferences, at)}
 
-    def delivery_usage(self, context, preferences, at):
-        """Separate today's delivered contacts from unresolved delivery reservations."""
+    def _session_delivery_counts(self, context, preferences, at, *, exclude_contact_id=""):
+        """Unified delivery quota accounting across direct and cross-account routed deliveries.
+
+        Unresolved wire effects (``dispatched`` / ``accepted`` / ``unknown``) only hold
+        quota within ``UNRESOLVED_LOOKBACK`` (6h) so historical stuck ``unknown`` rows
+        never permanently exhaust future days' allowance.
+        """
         timezone_name = preferences.values["quiet_timezone"]
-        cutoff = stamp(local_day_start(at, timezone_name))
-        base = """SELECT
-                COUNT(DISTINCT CASE WHEN d.state IN ('pending', 'dispatched', 'accepted', 'unknown')
-                    OR (d.state = 'delivered' AND d.delivered_at >= ?) THEN c.contact_id END) AS occupied,
-                COUNT(DISTINCT CASE WHEN d.state = 'delivered' AND d.delivered_at >= ?
+        now_utc = normalize_utc(at, field="contact budget time")
+        cutoff = stamp(local_day_start(now_utc, timezone_name))
+        unresolved_cutoff = stamp(now_utc - UNRESOLVED_LOOKBACK)
+        earliest = min(cutoff, unresolved_cutoff)
+        direct = self.runtime.read_one(
+            """SELECT
+                COUNT(DISTINCT CASE
+                    WHEN (d.state = 'pending' AND c.created_at >= ?)
+                      OR (d.state IN ('dispatched', 'accepted', 'unknown')
+                          AND COALESCE(d.dispatched_at, c.created_at) >= ?)
+                      OR (d.state = 'delivered' AND d.delivered_at >= ?)
+                    THEN c.contact_id END) AS occupied,
+                COUNT(DISTINCT CASE
+                    WHEN d.state = 'delivered' AND d.delivered_at >= ?
                     THEN c.contact_id END) AS delivered,
-                COUNT(DISTINCT CASE WHEN d.state IN ('pending', 'dispatched', 'accepted', 'unknown')
+                COUNT(DISTINCT CASE
+                    WHEN (d.state = 'pending' AND c.created_at >= ?)
+                      OR (d.state IN ('dispatched', 'accepted', 'unknown')
+                          AND COALESCE(d.dispatched_at, c.created_at) >= ?)
                     THEN c.contact_id END) AS unresolved
             FROM proactive_contacts c
             JOIN background_deliveries d ON json_extract(d.request_json, '$.source_ref') = c.contact_id
-            LEFT JOIN execution_tasks t ON t.task_id = c.task_id
-            WHERE d.owner = 'proactive.contact'
+            WHERE c.origin_key = ? AND d.owner = 'proactive.contact' AND c.contact_id != ?
                 AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
-                AND """
+                AND (c.created_at >= ? OR d.delivered_at >= ? OR d.dispatched_at >= ?)""",
+            (
+                cutoff, unresolved_cutoff, cutoff,
+                cutoff,
+                cutoff, unresolved_cutoff,
+                context.key, exclude_contact_id,
+                earliest, cutoff, unresolved_cutoff,
+            ),
+        )
+        routed = self.runtime.read_one(
+            """SELECT
+                COUNT(DISTINCT CASE
+                    WHEN (json_extract(value, '$.state') IN ('dispatching', 'accepted', 'unknown')
+                          AND json_extract(value, '$.at') >= ?)
+                      OR (json_extract(value, '$.state') = 'delivered'
+                          AND json_extract(value, '$.at') >= ?)
+                    THEN json_extract(value, '$.logical_key') END) AS occupied,
+                COUNT(DISTINCT CASE
+                    WHEN json_extract(value, '$.state') = 'delivered'
+                         AND json_extract(value, '$.at') >= ?
+                    THEN json_extract(value, '$.logical_key') END) AS delivered,
+                COUNT(DISTINCT CASE
+                    WHEN json_extract(value, '$.state') IN ('dispatching', 'accepted', 'unknown')
+                         AND json_extract(value, '$.at') >= ?
+                    THEN json_extract(value, '$.logical_key') END) AS unresolved
+            FROM runtime_metadata
+            WHERE key >= 'account-link-delivery:' AND key < 'account-link-delivery;'
+                AND json_valid(value)
+                AND json_extract(value, '$.target_key') = ?
+                AND json_extract(value, '$.at') >= ?
+                AND json_extract(value, '$.source_key') != ?
+                AND json_extract(value, '$.logical_key') != ?
+                AND NOT EXISTS (SELECT 1 FROM proactive_contacts c
+                    WHERE c.contact_id = json_extract(runtime_metadata.value, '$.logical_key')
+                    AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 1)""",
+            (
+                unresolved_cutoff, cutoff,
+                cutoff,
+                unresolved_cutoff,
+                context.key, earliest, context.key, exclude_contact_id,
+            ),
+        )
+        return (
+            int(direct["occupied"] or 0) + int(routed["occupied"] or 0),
+            int(direct["delivered"] or 0) + int(routed["delivered"] or 0),
+            int(direct["unresolved"] or 0) + int(routed["unresolved"] or 0),
+        )
 
-        def read(where, params, limit):
-            row = self.runtime.read_one(base + where, (cutoff, cutoff, *params))
-            return {"used": row["occupied"], "limit": limit, "actual": row["delivered"],
-                    "delivered": row["delivered"],
-                    "reserved": row["unresolved"], "occupied": row["occupied"],
-                    "unresolved": row["unresolved"], "date": normalize_utc(at, field="contact budget time").astimezone(
-                        ZoneInfo(timezone_name)).date().isoformat(), "timezone": timezone_name}
-
-        return {"session": read("c.origin_key = ?", (context.key,), preferences.values["max_contacts_24h"])}
+    def delivery_usage(self, context, preferences, at):
+        """Separate today's delivered contacts from unresolved delivery reservations."""
+        timezone_name = preferences.values["quiet_timezone"]
+        occupied, delivered, unresolved = self._session_delivery_counts(context, preferences, at)
+        limit = preferences.values["max_contacts_24h"]
+        local_date = normalize_utc(at, field="contact budget time").astimezone(
+            ZoneInfo(timezone_name)
+        ).date().isoformat()
+        return {"session": {
+            "used": occupied,
+            "limit": limit,
+            "actual": delivered,
+            "delivered": delivered,
+            "reserved": unresolved,
+            "occupied": occupied,
+            "unresolved": unresolved,
+            "date": local_date,
+            "timezone": timezone_name,
+        }}
 
     def rhythm_snapshot(self, context, preferences, at):
         """Summarize confirmed contact timing for the generation prompt, without message content."""
         timezone_name = preferences.values["quiet_timezone"]
-        local_at = normalize_utc(at, field="contact rhythm time").astimezone(ZoneInfo(timezone_name))
-        now = stamp(at)
-        day_start = stamp(local_day_start(at, timezone_name))
-        recent_start = stamp(normalize_utc(at, field="contact rhythm time") - timedelta(hours=4))
+        now_utc = normalize_utc(at, field="contact rhythm time")
+        local_at = now_utc.astimezone(ZoneInfo(timezone_name))
+        now = stamp(now_utc)
+        day_start = stamp(local_day_start(now_utc, timezone_name))
+        recent_start = stamp(now_utc - timedelta(hours=4))
+        earliest = min(day_start, recent_start)
         row = self.runtime.read_one("""SELECT
                 COUNT(DISTINCT CASE WHEN d.delivered_at >= ? THEN c.contact_id END) AS delivered_today,
                 COUNT(DISTINCT CASE WHEN d.delivered_at >= ? THEN c.contact_id END) AS delivered_recently
@@ -105,7 +180,27 @@ class ContactBudget:
                 AND d.delivered_at <= ?
                 AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
                 AND d.delivered_at >= ?""",
-            (day_start, recent_start, context.key, now, min(day_start, recent_start)))
+            (day_start, recent_start, context.key, now, earliest))
+        routed_row = self.runtime.read_one(
+            """SELECT
+                COUNT(DISTINCT CASE WHEN json_extract(value, '$.at') >= ?
+                    THEN json_extract(value, '$.logical_key') END) AS delivered_today,
+                COUNT(DISTINCT CASE WHEN json_extract(value, '$.at') >= ?
+                    THEN json_extract(value, '$.logical_key') END) AS delivered_recently,
+                MAX(json_extract(value, '$.at')) AS latest_at
+            FROM runtime_metadata
+            WHERE key >= 'account-link-delivery:' AND key < 'account-link-delivery;'
+                AND json_valid(value)
+                AND json_extract(value, '$.target_key') = ?
+                AND json_extract(value, '$.at') >= ?
+                AND json_extract(value, '$.at') <= ?
+                AND json_extract(value, '$.source_key') != ?
+                AND json_extract(value, '$.state') = 'delivered'
+                AND NOT EXISTS (SELECT 1 FROM proactive_contacts c
+                    WHERE c.contact_id = json_extract(runtime_metadata.value, '$.logical_key')
+                    AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 1)""",
+            (day_start, recent_start, context.key, earliest, now, context.key),
+        )
         latest = self.runtime.read_one("""SELECT d.delivered_at, json_extract(c.record_json, '$.purpose') AS purpose
             FROM proactive_contacts c
             JOIN background_deliveries d ON json_extract(d.request_json, '$.source_ref') = c.contact_id
@@ -115,12 +210,17 @@ class ContactBudget:
             ORDER BY d.delivered_at DESC LIMIT 1""", (context.key, now))
         elapsed = None
         last_purpose = None
-        if latest is not None:
-            elapsed = max(0, int((normalize_utc(at, field="contact rhythm time")
-                                  - datetime.fromisoformat(latest[0]).astimezone(timezone.utc)
+        latest_at = latest[0] if latest is not None else None
+        if latest is not None and isinstance(latest["purpose"], str) and latest["purpose"]:
+            last_purpose = latest["purpose"]
+        routed_latest_at = routed_row["latest_at"] if routed_row is not None else None
+        if isinstance(routed_latest_at, str) and routed_latest_at:
+            if latest_at is None or routed_latest_at > latest_at:
+                latest_at = routed_latest_at
+        if latest_at is not None:
+            elapsed = max(0, int((now_utc
+                                  - datetime.fromisoformat(latest_at).astimezone(timezone.utc)
                                   ).total_seconds() // 60))
-            if isinstance(latest["purpose"], str) and latest["purpose"]:
-                last_purpose = latest["purpose"]
         recent_purposes_rows = self.runtime.read_all("""SELECT json_extract(c.record_json, '$.purpose') AS purpose
             FROM proactive_contacts c
             JOIN background_deliveries d ON json_extract(d.request_json, '$.source_ref') = c.contact_id
@@ -133,10 +233,12 @@ class ContactBudget:
             purpose = item["purpose"]
             if isinstance(purpose, str) and purpose and purpose not in recent_purposes:
                 recent_purposes.append(purpose)
+        delivered_today = int(row["delivered_today"] or 0) + int((routed_row["delivered_today"] or 0) if routed_row else 0)
+        delivered_recently = int(row["delivered_recently"] or 0) + int((routed_row["delivered_recently"] or 0) if routed_row else 0)
         snapshot = {"local_time": local_at.strftime("%H:%M"),
-                    "delivered_today": row["delivered_today"],
+                    "delivered_today": delivered_today,
                     "daily_maximum": preferences.values["max_contacts_24h"],
-                    "delivered_last_4_hours": row["delivered_recently"],
+                    "delivered_last_4_hours": delivered_recently,
                     "minutes_since_last_delivery": elapsed}
         if last_purpose is not None:
             snapshot["last_delivered_purpose"] = last_purpose
@@ -191,25 +293,11 @@ class ContactBudget:
                 "model": self.model_usage(context, preferences, at)}
 
     def contacts(self, context, preferences, at, *, exclude_contact_id=""):
-        # Pending drafts reserve a place. An unresolved wire effect continues to
-        # reserve it until a trusted receipt resolves what actually happened.
-        cutoff = stamp(local_day_start(at, preferences.values["quiet_timezone"]))
-        count = self.runtime.read_one("""SELECT COUNT(DISTINCT c.contact_id) FROM proactive_contacts c
-            JOIN background_deliveries d ON json_extract(d.request_json, '$.source_ref') = c.contact_id
-            WHERE c.origin_key = ? AND d.owner = 'proactive.contact' AND c.contact_id != ?
-            AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
-            AND (d.state IN ('pending', 'dispatched', 'accepted', 'unknown')
-                OR (d.state = 'delivered' AND d.delivered_at >= ?))""",
-            (context.key, exclude_contact_id, cutoff))[0]
-        routed = self.runtime.read_one("""SELECT COUNT(DISTINCT json_extract(value, '$.logical_key'))
-            FROM runtime_metadata WHERE key >= 'account-link-delivery:' AND key < 'account-link-delivery;'
-            AND json_extract(value, '$.target_key') = ? AND json_extract(value, '$.source_key') != ?
-            AND json_extract(value, '$.logical_key') != ?
-            AND NOT EXISTS (SELECT 1 FROM proactive_contacts c
-                WHERE c.contact_id = json_extract(runtime_metadata.value, '$.logical_key')
-                AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 1)
-            AND (json_extract(value, '$.state') IN ('dispatching','accepted','unknown')
-                OR (json_extract(value, '$.state') = 'delivered' AND json_extract(value, '$.at') >= ?))""",
-            (context.key, context.key, exclude_contact_id, cutoff))[0]
-        if count + routed >= preferences.values["max_contacts_24h"]:
+        # Pending drafts reserve a place. Unresolved wire effects reserve a
+        # place only within UNRESOLVED_LOOKBACK so historical stuck unknowns
+        # cannot permanently consume future days' delivery allowance.
+        occupied, _, _ = self._session_delivery_counts(
+            context, preferences, at, exclude_contact_id=exclude_contact_id,
+        )
+        if occupied >= preferences.values["max_contacts_24h"]:
             raise TaskError("contact_delivery_budget", "contact delivery allowance is exhausted")

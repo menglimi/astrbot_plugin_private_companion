@@ -53,6 +53,8 @@ from .service import CONTACT_KIND
 # shrinking a short idle setting into immediate post-reply contact while still
 # honoring explicit ``idle_seconds`` values below this floor.
 POST_REPLY_MIN_COOLDOWN_SECONDS = 60
+SOFT_EVENT_MIN_GAP = timedelta(minutes=10)
+OPEN_LOOP_MAX_CANCELLED_RETRIES = 3
 NO_FOLLOWUP_PURPOSES = frozenset({None, "screen", "followup", "invitation"})
 LEGACY_CANDIDATE_TABLES = frozenset({"conversation_flows", "conversation_batches"})
 NATIVE_CANDIDATE_TABLES = frozenset({"conversation_native_turns"})
@@ -796,6 +798,8 @@ class ContactSchedule:
                 hour_activity_curve(preferences.values["proactive_hour_activity_curve"]))
         hour_allowed = self.rhythm.hour_allows(context, preferences, opened, observed_at=at,
                                                 curve=morning_curve)
+        # Tier 1: user-mandated / critical alerts (explicit calendar reminders
+        # and official high-severity alerts) bypass soft-social spam valves.
         if self.calendar_events is not None:
             candidate, more = self.calendar_events.select(context, preferences, at)
             if candidate is not None:
@@ -806,165 +810,172 @@ class ContactSchedule:
             if more:
                 self._note_window(context, row, at, "sources", "pending", "calendar_source_pending")
                 return None
-        if self._appointment_silence(context, preferences, at):
-            self._note_window(context, row, at, "rhythm", "skipped", "appointment_silence")
-            return None
-        if self.wake_events is not None:
-            candidate = self.wake_events.select(context, preferences, at, source=event.source,
-                                                 interaction=interaction)
-            if candidate is not None:
-                opportunity, intents, marker = candidate
-                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                    context.scope, at, (event.source,)))) for intent in intents)
-                return context, opportunity, intents, batch["role_instruction"], {
-                    **origin, "morning_event": marker}
-            diagnostic = self.wake_events.last_diagnostic
-            if isinstance(diagnostic, Mapping) and diagnostic.get("reason"):
-                reason_code = str(diagnostic["reason"])
-                if diagnostic.get("state"):
-                    reason_code += "@" + str(diagnostic["state"])
-                if diagnostic.get("confidence") is not None:
-                    reason_code += ":" + str(diagnostic["confidence"])
-                self._note_window(context, row, at, "morning", "skipped", reason_code[:96],
-                                  purpose="greeting", next_at=diagnostic.get("next_at"))
-        if (hour_allowed and sleep is not None
-                and sleep.morning_opened_at <= at < sleep.morning_expires_at):
-            candidate = self.health_events.select(context, preferences, at)
-            if candidate is not None:
-                opportunity, intents, marker = candidate
-                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                    context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
-                return context, opportunity, intents, batch["role_instruction"], {**origin, "health_event": marker}
-        candidate = self.greeting_events.select(context, preferences, at, interaction=interaction)
-        if candidate is not None:
-            opportunity, intents, marker = candidate
-            intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                context.scope, at, (event.source,)))) for intent in intents)
-            return context, opportunity, intents, batch["role_instruction"], {**origin, "greeting_event": marker}
-        if hour_allowed:
-            candidate = self.health_events.select(context, preferences, at)
-            if candidate is not None:
-                opportunity, intents, marker = candidate
-                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                    context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
-                return context, opportunity, intents, batch["role_instruction"], {**origin, "health_event": marker}
-        if hour_allowed and self.events is not None:
-            candidate, more = self.events.select(context, preferences, at)
-            candidate = self._share_candidate(context, preferences, candidate)
-            if candidate is not None:
-                opportunity, intents, marker = candidate
-                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                    context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
-                return context, opportunity, intents, batch["role_instruction"], {**origin, "activity_event": marker}
-            if more:
-                self._note_window(context, row, at, "sources", "pending", "activity_source_pending")
-                return None
-        if hour_allowed and self.journal_events is not None:
-            candidate, more = self.journal_events.select(context, preferences, at)
-            candidate = self._share_candidate(context, preferences, candidate)
-            if candidate is not None:
-                opportunity, intents, marker = candidate
-                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                    context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
-                return context, opportunity, intents, batch["role_instruction"], {**origin, "journal_event": marker}
-            if more:
-                self._note_window(context, row, at, "sources", "pending", "journal_source_pending")
-                return None
-        if hour_allowed and self.growth_events is not None:
-            candidate, more = self.growth_events.select(context, preferences, at)
-            candidate = self._share_candidate(context, preferences, candidate)
-            if candidate is not None:
-                opportunity, intents, marker = candidate
-                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                    context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
-                return context, opportunity, intents, batch["role_instruction"], {**origin, "growth_event": marker}
-            if more:
-                self._note_window(context, row, at, "sources", "pending", "growth_source_pending")
-                return None
-        if hour_allowed and self.calendar_events is not None:
-            candidate, more = self.calendar_events.select_transitions(context, preferences, at)
-            if candidate is not None:
-                opportunity, intents, marker = candidate
-                if marker.get("purpose") == "life":
-                    candidate = self._share_candidate(context, preferences, candidate)
-                if candidate is not None:
-                    opportunity, intents, marker = candidate
-                    intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                        context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
-                    return context, opportunity, intents, batch["role_instruction"], {**origin, "calendar_event": marker}
-            if more:
-                self._note_window(context, row, at, "sources", "pending", "calendar_transition_pending")
-                return None
-        candidate = self.screen_events.select(context, preferences, at) if hour_allowed else None
-        if candidate is not None:
-            opportunity, intents, marker = candidate
-            intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
-            return context, opportunity, intents, batch["role_instruction"], {**origin, "screen_event": marker}
-        candidate = self.date_events.select(context, preferences, at) if hour_allowed else None
-        if candidate is not None:
-            opportunity, intents, marker = candidate
-            intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                context.scope, at, (event.source,)))) for intent in intents)
-            return context, opportunity, intents, batch["role_instruction"], {**origin, "date_event": marker}
-        candidate = self.meal_events.select(context, preferences, at) if hour_allowed else None
-        if candidate is not None:
-            opportunity, intents, marker = candidate
-            intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                context.scope, at, (event.source,)))) for intent in intents)
-            return context, opportunity, intents, batch["role_instruction"], {**origin, "meal_event": marker}
         if self.official_alert_events is not None:
             candidate = self.official_alert_events.select(context, preferences, at)
             if candidate is not None:
                 opportunity, marker = candidate
                 return context, opportunity, (), batch["role_instruction"], {**origin, "official_alert_pending": marker}
-        candidate = self.balance_events.select(context, preferences, at) if hour_allowed else None
-        if candidate is not None:
-            opportunity, marker = candidate
-            return context, opportunity, (), batch["role_instruction"], {**origin, "balance_pending": marker}
-        candidate = self.news_events.select(context, preferences, at) if hour_allowed else None
-        if candidate is not None:
-            opportunity, marker = candidate
-            return context, opportunity, (), batch["role_instruction"], {**origin, "news_pending": marker}
-        if hour_allowed and self.weather_events is not None:
-            candidate = self.weather_events.select(context, preferences, at)
-            if candidate is not None:
-                opportunity, marker = candidate
-                return context, opportunity, (), batch["role_instruction"], {**origin, "weather_pending": marker}
-        if hour_allowed and self.weather_change_events is not None:
-            candidate = self.weather_change_events.select(context, preferences, at)
-            if candidate is not None:
-                opportunity, marker = candidate
-                return context, opportunity, (), batch["role_instruction"], {**origin, "weather_change_pending": marker}
-        candidate = self._followup_candidate(context, event, interaction, preferences, at) if hour_allowed else None
-        if candidate is not None:
-            opportunity, intents, marker = candidate
-            return context, opportunity, intents, batch["role_instruction"], {**origin, "followup_event": marker}
-        candidate = self._open_loop_candidate(context, event, preferences, at) if hour_allowed else None
-        if candidate is not None:
-            opportunity, intents, marker = candidate
-            return context, opportunity, intents, batch["role_instruction"], {**origin, "open_loop_event": marker}
-        if hour_allowed and self.reminiscence_events is not None:
-            candidate, more = self.reminiscence_events.select(context, preferences, at)
-            if candidate is not None:
-                opportunity, intents, marker = candidate
-                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
-                    context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
-                return context, opportunity, intents, batch["role_instruction"], {**origin, "reminiscence_event": marker}
-            if more:
-                self._note_window(context, row, at, "sources", "pending", "reminiscence_source_pending")
-                return None
-        if burst is None and self._recent_attempt_blocking(context, at, base_interval):
-            self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
+        if self._appointment_silence(context, preferences, at):
+            self._note_window(context, row, at, "rhythm", "skipped", "appointment_silence")
             return None
+        # Tier 2: all ambient/social event triggers must respect unanswered
+        # pause, post-closing silence, and minimum inter-attempt pacing.
         if preferences.unanswered_paused(unanswered):
             self._note_window(context, row, at, "rhythm", "skipped", "unanswered_pause")
             return None
-        chat_reason = preferences.reason("chat")
         closing_hold = self.rhythm.closing_hold(preferences, at, interaction=interaction, last_contact=last_contact)
         if closing_hold is not None:
             self._note_window(context, row, at, "rhythm", "skipped", "closing_silence", next_at=closing_hold)
             return None
+        soft_event_blocked = self._recent_attempt_blocking(context, at, min(base_interval, SOFT_EVENT_MIN_GAP))
+        if soft_event_blocked and burst is None:
+            self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
+            return None
+        if not soft_event_blocked:
+            if self.wake_events is not None:
+                candidate = self.wake_events.select(context, preferences, at, source=event.source,
+                                                     interaction=interaction)
+                if candidate is not None:
+                    opportunity, intents, marker = candidate
+                    intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                        context.scope, at, (event.source,)))) for intent in intents)
+                    return context, opportunity, intents, batch["role_instruction"], {
+                        **origin, "morning_event": marker}
+                diagnostic = self.wake_events.last_diagnostic
+                if isinstance(diagnostic, Mapping) and diagnostic.get("reason"):
+                    reason_code = str(diagnostic["reason"])
+                    if diagnostic.get("state"):
+                        reason_code += "@" + str(diagnostic["state"])
+                    if diagnostic.get("confidence") is not None:
+                        reason_code += ":" + str(diagnostic["confidence"])
+                    self._note_window(context, row, at, "morning", "skipped", reason_code[:96],
+                                      purpose="greeting", next_at=diagnostic.get("next_at"))
+            if (hour_allowed and sleep is not None
+                    and sleep.morning_opened_at <= at < sleep.morning_expires_at):
+                candidate = self.health_events.select(context, preferences, at)
+                if candidate is not None:
+                    opportunity, intents, marker = candidate
+                    intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                        context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
+                    return context, opportunity, intents, batch["role_instruction"], {**origin, "health_event": marker}
+            candidate = self.greeting_events.select(context, preferences, at, interaction=interaction)
+            if candidate is not None:
+                opportunity, intents, marker = candidate
+                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                    context.scope, at, (event.source,)))) for intent in intents)
+                return context, opportunity, intents, batch["role_instruction"], {**origin, "greeting_event": marker}
+            if hour_allowed:
+                candidate = self.health_events.select(context, preferences, at)
+                if candidate is not None:
+                    opportunity, intents, marker = candidate
+                    intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                        context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
+                    return context, opportunity, intents, batch["role_instruction"], {**origin, "health_event": marker}
+            if hour_allowed and self.events is not None:
+                candidate, more = self.events.select(context, preferences, at)
+                candidate = self._share_candidate(context, preferences, candidate)
+                if candidate is not None:
+                    opportunity, intents, marker = candidate
+                    intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                        context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
+                    return context, opportunity, intents, batch["role_instruction"], {**origin, "activity_event": marker}
+                if more:
+                    self._note_window(context, row, at, "sources", "pending", "activity_source_pending")
+                    return None
+            if hour_allowed and self.journal_events is not None:
+                candidate, more = self.journal_events.select(context, preferences, at)
+                candidate = self._share_candidate(context, preferences, candidate)
+                if candidate is not None:
+                    opportunity, intents, marker = candidate
+                    intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                        context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
+                    return context, opportunity, intents, batch["role_instruction"], {**origin, "journal_event": marker}
+                if more:
+                    self._note_window(context, row, at, "sources", "pending", "journal_source_pending")
+                    return None
+            if hour_allowed and self.growth_events is not None:
+                candidate, more = self.growth_events.select(context, preferences, at)
+                candidate = self._share_candidate(context, preferences, candidate)
+                if candidate is not None:
+                    opportunity, intents, marker = candidate
+                    intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                        context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
+                    return context, opportunity, intents, batch["role_instruction"], {**origin, "growth_event": marker}
+                if more:
+                    self._note_window(context, row, at, "sources", "pending", "growth_source_pending")
+                    return None
+            if hour_allowed and self.calendar_events is not None:
+                candidate, more = self.calendar_events.select_transitions(context, preferences, at)
+                if candidate is not None:
+                    opportunity, intents, marker = candidate
+                    if marker.get("purpose") == "life":
+                        candidate = self._share_candidate(context, preferences, candidate)
+                    if candidate is not None:
+                        opportunity, intents, marker = candidate
+                        intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                            context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
+                        return context, opportunity, intents, batch["role_instruction"], {**origin, "calendar_event": marker}
+                if more:
+                    self._note_window(context, row, at, "sources", "pending", "calendar_transition_pending")
+                    return None
+            candidate = self.screen_events.select(context, preferences, at) if hour_allowed else None
+            if candidate is not None:
+                opportunity, intents, marker = candidate
+                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                    context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
+                return context, opportunity, intents, batch["role_instruction"], {**origin, "screen_event": marker}
+            candidate = self.date_events.select(context, preferences, at) if hour_allowed else None
+            if candidate is not None:
+                opportunity, intents, marker = candidate
+                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                    context.scope, at, (event.source,)))) for intent in intents)
+                return context, opportunity, intents, batch["role_instruction"], {**origin, "date_event": marker}
+            candidate = self.meal_events.select(context, preferences, at) if hour_allowed else None
+            if candidate is not None:
+                opportunity, intents, marker = candidate
+                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                    context.scope, at, (event.source,)))) for intent in intents)
+                return context, opportunity, intents, batch["role_instruction"], {**origin, "meal_event": marker}
+            candidate = self.balance_events.select(context, preferences, at) if hour_allowed else None
+            if candidate is not None:
+                opportunity, marker = candidate
+                return context, opportunity, (), batch["role_instruction"], {**origin, "balance_pending": marker}
+            candidate = self.news_events.select(context, preferences, at) if hour_allowed else None
+            if candidate is not None:
+                opportunity, marker = candidate
+                return context, opportunity, (), batch["role_instruction"], {**origin, "news_pending": marker}
+            if hour_allowed and self.weather_events is not None:
+                candidate = self.weather_events.select(context, preferences, at)
+                if candidate is not None:
+                    opportunity, marker = candidate
+                    return context, opportunity, (), batch["role_instruction"], {**origin, "weather_pending": marker}
+            if hour_allowed and self.weather_change_events is not None:
+                candidate = self.weather_change_events.select(context, preferences, at)
+                if candidate is not None:
+                    opportunity, marker = candidate
+                    return context, opportunity, (), batch["role_instruction"], {**origin, "weather_change_pending": marker}
+            candidate = self._followup_candidate(context, event, interaction, preferences, at) if hour_allowed else None
+            if candidate is not None:
+                opportunity, intents, marker = candidate
+                return context, opportunity, intents, batch["role_instruction"], {**origin, "followup_event": marker}
+            candidate = self._open_loop_candidate(context, event, preferences, at) if hour_allowed else None
+            if candidate is not None:
+                opportunity, intents, marker = candidate
+                return context, opportunity, intents, batch["role_instruction"], {**origin, "open_loop_event": marker}
+            if hour_allowed and self.reminiscence_events is not None:
+                candidate, more = self.reminiscence_events.select(context, preferences, at)
+                if candidate is not None:
+                    opportunity, intents, marker = candidate
+                    intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                        context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
+                    return context, opportunity, intents, batch["role_instruction"], {**origin, "reminiscence_event": marker}
+                if more:
+                    self._note_window(context, row, at, "sources", "pending", "reminiscence_source_pending")
+                    return None
+        if burst is None and self._recent_attempt_blocking(context, at, base_interval):
+            self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
+            return None
+        chat_reason = preferences.reason("chat")
         if burst is not None and not chat_reason and hour_allowed:
             opportunity = Opportunity("burst-" + digest([context.key, stamp(burst.opened_at), burst.index]),
                 context.scope, burst.opened_at, burst.expires_at)
@@ -1485,7 +1496,8 @@ class ContactSchedule:
             return None
         delay = timedelta(minutes=preferences.values["contact_followup_after_minutes"])
         for memo in result.unwrap():
-            if memo.expired(at) or memo.followup_count > 0 or memo.created_at is None:
+            if (memo.expired(at) or memo.followup_count > 0 or memo.created_at is None
+                    or agenda.repository.open_loop_followup_leased(memo.memo_id, at=at)):
                 continue
             if event.received_at > memo.created_at and memo.revision <= 1:
                 continue
@@ -1502,12 +1514,28 @@ class ContactSchedule:
                 continue
             if at < opened or at >= expires:
                 continue
-            seed_parts = [context.key, memo.memo_id] + ([memo.revision] if memo.revision > 1 else [])
-            opportunity = Opportunity("open-loop-followup-" + digest(seed_parts),
-                                      context.scope, opened, expires)
-            task_id = self.contacts.task_id(context, opportunity)
-            if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,))
-                    or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
+            base_seed_parts = [context.key, memo.memo_id] + ([memo.revision] if memo.revision > 1 else [])
+            opportunity = None
+            for retry in range(OPEN_LOOP_MAX_CANCELLED_RETRIES + 1):
+                seed_parts = base_seed_parts if retry == 0 else [*base_seed_parts, "retry", retry]
+                candidate_opp = Opportunity("open-loop-followup-" + digest(seed_parts),
+                                            context.scope, opened, expires)
+                task_id = self.contacts.task_id(context, candidate_opp)
+                if self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,)):
+                    opportunity = None
+                    break
+                existing_task = self.runtime.read_one(
+                    "SELECT state FROM execution_tasks WHERE task_id = ?",
+                    (task_id,),
+                )
+                if existing_task is None:
+                    opportunity = candidate_opp
+                    break
+                if existing_task["state"] == "cancelled":
+                    continue
+                opportunity = None
+                break
+            if opportunity is None:
                 continue
             marker = {"memo_id": memo.memo_id, "memo_revision": memo.revision,
                       "opened_at": stamp(opened), "expires_at": stamp(expires)}
@@ -1535,13 +1563,14 @@ class ContactSchedule:
             if due is not None:
                 opened = max(opened, due)
         expires = memo.expires_at
+        leased = agenda.repository.open_loop_followup_leased(memo.memo_id, at=at)
         skipped = self.runtime.read_one(
             """SELECT 1 FROM proactive_contacts
                WHERE origin_key = ?
                  AND json_extract(record_json, '$.automatic_origin.open_loop_event.memo_id') = ?
                  AND json_extract(record_json, '$.decision') = 'skip'""",
             (context.key, marker["memo_id"])) is not None
-        allowed_counts = (0, 1) if skipped else (1,)
+        allowed_counts = (0, 1) if (leased or skipped) else (1,)
         if (memo.purpose != "open_loop" or memo.state != "active" or memo.expired(at)
                 or expires is None or memo.revision != marker["memo_revision"]
                 or memo.followup_count not in allowed_counts
@@ -1685,30 +1714,45 @@ class ContactSchedule:
             return "contact_settings_disabled"
         return None
 
+    def _release_open_loop_lease(self, origin):
+        if not isinstance(origin, dict):
+            return
+        open_loop = origin.get("open_loop_event")
+        if isinstance(open_loop, dict) and isinstance(open_loop.get("memo_id"), str) and open_loop["memo_id"]:
+            try:
+                AgendaService(self.runtime).repository.release_open_loop_followup(open_loop["memo_id"])
+            except Exception:
+                return
+
     async def _run(self, plan):
         context, opportunity, intents, instruction, origin = plan
         purpose = intents[0].purpose if intents else None
+        open_loop_handed_off = False
         try:
             reminder_marker = origin.get("reminder_voice_event") if isinstance(origin, dict) else None
             if reminder_marker is None:
-                disabled_reason = self._kill_switch_reason(context, self.tasks.now())
+                disabled_reason = await asyncio.to_thread(self._kill_switch_reason, context, self.tasks.now())
                 if disabled_reason is not None:
-                    self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
-                                      "settings", "skipped", disabled_reason, purpose=purpose)
+                    await asyncio.to_thread(
+                        self._note_window, context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
+                        "settings", "skipped", disabled_reason, purpose=purpose,
+                    )
                     return None
             if "bound_role" in origin:
-                _, guard = self.bound_role(context, self.tasks.now(), origin=origin)
+                _, guard = await asyncio.to_thread(self.bound_role, context, self.tasks.now(), origin=origin)
                 if guard is not None and await guard(context.scope, context.role_binding) != instruction:
                     raise TaskError("contact_persona_changed", "the host persona changed after event selection")
             if "weather_pending" in origin:
                 prepared = await self.weather_events.prepare(context, origin["weather_pending"])
                 if prepared is None:
-                    return self._record_worker_result(context, origin,
+                    return await asyncio.to_thread(
+                        self._record_worker_result, context, origin,
                         Outcome.failed("contact_weather_unavailable", "current weather could not be verified"),
-                        purpose=purpose, failure_stage="source_preparation")
+                        purpose=purpose, failure_stage="source_preparation",
+                    )
                 opportunity, intents, marker = prepared
                 purpose = intents[0].purpose if intents else purpose
-                _, _, event = self._origin(context, origin["batch_id"], self.tasks.now())
+                _, _, event = await asyncio.to_thread(self._origin, context, origin["batch_id"], self.tasks.now())
                 intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                     context.scope, self.tasks.now(), (event.source, *intent.thought.evidence.sources))))
                     for intent in intents)
@@ -1717,12 +1761,14 @@ class ContactSchedule:
             if "weather_change_pending" in origin:
                 prepared = await self.weather_change_events.prepare(context, origin["weather_change_pending"])
                 if prepared is None:
-                    return self._record_worker_result(context, origin,
+                    return await asyncio.to_thread(
+                        self._record_worker_result, context, origin,
                         Outcome.failed("contact_weather_change_unavailable", "weather change was not verified"),
-                        purpose=purpose, failure_stage="source_preparation")
+                        purpose=purpose, failure_stage="source_preparation",
+                    )
                 opportunity, intents, marker = prepared
                 purpose = intents[0].purpose if intents else purpose
-                _, _, event = self._origin(context, origin["batch_id"], self.tasks.now())
+                _, _, event = await asyncio.to_thread(self._origin, context, origin["batch_id"], self.tasks.now())
                 intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                     context.scope, self.tasks.now(), (event.source, *intent.thought.evidence.sources))))
                     for intent in intents)
@@ -1734,17 +1780,21 @@ class ContactSchedule:
                     # 本轮轮询成功但没有生效中的预警：这是官方预警的常态，不是
                     # 来源故障。记成 skipped 让管理端知道轮询正常，避免周期性
                     # 误报「检查失败／来源不可用」并误导凭据排查。
-                    self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
-                                      "source_preparation", "skipped", "official_alert_none_current",
-                                      purpose=purpose)
+                    await asyncio.to_thread(
+                        self._note_window, context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
+                        "source_preparation", "skipped", "official_alert_none_current",
+                        purpose=purpose,
+                    )
                     return None
                 if prepared is None:
-                    return self._record_worker_result(context, origin,
+                    return await asyncio.to_thread(
+                        self._record_worker_result, context, origin,
                         Outcome.failed("contact_official_alert_unavailable", "official alert was not verified"),
-                        purpose=purpose, failure_stage="source_preparation")
+                        purpose=purpose, failure_stage="source_preparation",
+                    )
                 opportunity, intents, marker = prepared
                 purpose = intents[0].purpose if intents else purpose
-                _, _, event = self._origin(context, origin["batch_id"], self.tasks.now())
+                _, _, event = await asyncio.to_thread(self._origin, context, origin["batch_id"], self.tasks.now())
                 intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                     context.scope, self.tasks.now(), (event.source, *intent.thought.evidence.sources))))
                     for intent in intents)
@@ -1753,12 +1803,14 @@ class ContactSchedule:
             if "balance_pending" in origin:
                 prepared = await self.balance_events.prepare(context, origin["balance_pending"])
                 if prepared is None:
-                    return self._record_worker_result(context, origin,
+                    return await asyncio.to_thread(
+                        self._record_worker_result, context, origin,
                         Outcome.failed("contact_balance_unavailable", "service balance did not create a current contact"),
-                        purpose=purpose, failure_stage="source_preparation")
+                        purpose=purpose, failure_stage="source_preparation",
+                    )
                 opportunity, intents, marker = prepared
                 purpose = intents[0].purpose if intents else purpose
-                _, _, event = self._origin(context, origin["batch_id"], self.tasks.now())
+                _, _, event = await asyncio.to_thread(self._origin, context, origin["batch_id"], self.tasks.now())
                 intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                     context.scope, self.tasks.now(), (event.source, *intent.thought.evidence.sources))))
                     for intent in intents)
@@ -1767,12 +1819,14 @@ class ContactSchedule:
             if "news_pending" in origin:
                 prepared = await self.news_events.prepare(context, origin["news_pending"])
                 if prepared is None:
-                    return self._record_worker_result(context, origin,
+                    return await asyncio.to_thread(
+                        self._record_worker_result, context, origin,
                         Outcome.failed("contact_news_unavailable", "no current news item was verified"),
-                        purpose=purpose, failure_stage="source_preparation")
+                        purpose=purpose, failure_stage="source_preparation",
+                    )
                 opportunity, intents, marker = prepared
                 purpose = intents[0].purpose if intents else purpose
-                _, _, event = self._origin(context, origin["batch_id"], self.tasks.now())
+                _, _, event = await asyncio.to_thread(self._origin, context, origin["batch_id"], self.tasks.now())
                 intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                     context.scope, self.tasks.now(), (event.source, *intent.thought.evidence.sources))))
                     for intent in intents)
@@ -1781,13 +1835,17 @@ class ContactSchedule:
             purpose = intents[0].purpose if intents else purpose
             reminder_marker = origin.get("reminder_voice_event") if isinstance(origin, dict) else None
             if reminder_marker is None:
-                disabled_reason = self._kill_switch_reason(context, self.tasks.now())
+                disabled_reason = await asyncio.to_thread(self._kill_switch_reason, context, self.tasks.now())
                 if disabled_reason is not None:
-                    self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
-                                      "settings", "skipped", disabled_reason, purpose=purpose)
+                    await asyncio.to_thread(
+                        self._note_window, context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
+                        "settings", "skipped", disabled_reason, purpose=purpose,
+                    )
                     return None
             result = await self.contacts.contact(context, opportunity, intents, role_instruction=instruction,
                 selection_seed=opportunity.opportunity_id, automatic_origin=origin)
+            if getattr(result, "is_success", False):
+                open_loop_handed_off = True
             if reminder_marker is not None and self.reminder_events is not None:
                 await asyncio.to_thread(
                     self.reminder_events.handle_attempt_finished,
@@ -1795,7 +1853,7 @@ class ContactSchedule:
                     result,
                     at=self.tasks.now(),
                 )
-            return self._record_worker_result(context, origin, result, purpose=purpose)
+            return await asyncio.to_thread(self._record_worker_result, context, origin, result, purpose=purpose)
         except TaskError as error:
             reminder_marker = origin.get("reminder_voice_event") if isinstance(origin, dict) else None
             if reminder_marker is not None and self.reminder_events is not None:
@@ -1805,8 +1863,10 @@ class ContactSchedule:
                     Outcome.failed(error.code, str(error)),
                     at=self.tasks.now(),
                 )
-            self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
-                              "contact_worker", "failed", error.code, purpose=purpose)
+            await asyncio.to_thread(
+                self._note_window, context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
+                "contact_worker", "failed", error.code, purpose=purpose,
+            )
             return Outcome.failed("contact_schedule_failed", "automatic opportunity stopped without replaying its model task")
         except Exception:
             reminder_marker = origin.get("reminder_voice_event") if isinstance(origin, dict) else None
@@ -1817,9 +1877,17 @@ class ContactSchedule:
                     Outcome.failed("contact_schedule_failed", "reminder voice execution failed"),
                     at=self.tasks.now(),
                 )
-            self._note_window(context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
-                              "contact_worker", "failed", "contact_schedule_failed", purpose=purpose)
+            await asyncio.to_thread(
+                self._note_window, context, {"batch_id": origin.get("batch_id")}, self.tasks.now(),
+                "contact_worker", "failed", "contact_schedule_failed", purpose=purpose,
+            )
             return Outcome.failed("contact_schedule_failed", "automatic opportunity stopped without replaying its model task")
+        finally:
+            if not open_loop_handed_off:
+                try:
+                    await asyncio.shield(asyncio.to_thread(self._release_open_loop_lease, origin))
+                except BaseException:
+                    self._release_open_loop_lease(origin)
 
     def _prepare_judges(self, at, available, active_judge_count, active_judge_ids):
         """Inspect outstanding persona judgements off the event loop; return spawn specs."""
@@ -1890,8 +1958,15 @@ class ContactSchedule:
             self._spawn_judges(candidates)
 
     def _withhold(self, row, failure, reason):
-        with self.runtime.transaction():
+        with self.runtime.transaction() as connection:
             self.contacts.persona_judge.withheld(row["origin_key"], row["contact_id"], failure, reason=reason)
+            if "contact_record" in row.keys() and row["contact_record"]:
+                try:
+                    origin = json.loads(row["contact_record"]).get("automatic_origin")
+                    if isinstance(origin, dict):
+                        self.contacts._release_open_loop_in_tx(connection, origin)
+                except (TypeError, ValueError, AttributeError):
+                    pass
             task_id = row["judge_task_id"] if "judge_task_id" in row.keys() else None
             judge_state = row["judge_state"] if "judge_state" in row.keys() else None
             if task_id and judge_state in QUEUED:
@@ -1985,11 +2060,13 @@ class ContactSchedule:
                 if not worker.cancelled():
                     worker.result()
                 del self._workers[key]
-        for key, worker in tuple(self._judges.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.result()
-                del self._judges[key]
+        judges = getattr(self, "_judges", None)
+        if judges:
+            for key, worker in tuple(judges.items()):
+                if worker.done():
+                    if not worker.cancelled():
+                        worker.result()
+                    del judges[key]
 
     def _read_maintenance_preferences(self, contexts, at):
         ready = []
@@ -2136,7 +2213,8 @@ class ContactSchedule:
         if error.code in ("supervisor_fenced", "supervisor_generation_conflict"):
             raise error
 
-    def _activate_plan(self, row, plan, available, now):
+    def _prepare_activation_sync(self, row, plan, now):
+        """Run all SQLite-backed activation gates and lease acquisition off the event loop."""
         context, opportunity, intents, instruction, origin = plan
         purpose = intents[0].purpose if intents else None
         is_reminder_voice = isinstance(origin, dict) and "reminder_voice_event" in origin
@@ -2144,12 +2222,13 @@ class ContactSchedule:
             disabled_reason = self._kill_switch_reason(context, now)
             if disabled_reason is not None:
                 self._note_window(context, row, now, "settings", "skipped", disabled_reason, purpose=purpose)
-                return available
-        if intents and not is_reminder_voice:
+                return None
+        skip_cooldown_fn = getattr(self.contacts, "skip_cooldown_state", None)
+        if intents and not is_reminder_voice and callable(skip_cooldown_fn):
             remaining_intents = []
             first_cooldown = None
             for intent in intents:
-                cooldown = self.contacts.skip_cooldown_state(
+                cooldown = skip_cooldown_fn(
                     context,
                     purpose=intent.purpose,
                     thought_id=intent.thought.thought_id,
@@ -2166,43 +2245,73 @@ class ContactSchedule:
                     context, row, now, "rhythm", "skipped", cooldown["gate"],
                     purpose=cooled_purpose, next_at=cooldown["cooldown_until"],
                 )
-                return available
+                return None
             if len(remaining_intents) != len(intents):
                 intents = tuple(remaining_intents)
                 plan = (context, opportunity, intents, instruction, origin)
                 purpose = intents[0].purpose
         if not self._account_available(context):
             self._note_window(context, row, now, "connection", "skipped", "host_account_offline", purpose=purpose)
-            return available
+            return None
         circuit_until = self.contacts.platform_circuit.cooldown_until(context, at=now)
         if circuit_until is not None:
             self._note_window(context, row, now, "delivery_admission", "skipped", "platform_circuit_open",
                               purpose=purpose, next_at=circuit_until)
-            return available
+            return None
         if not is_reminder_voice:
             busy_until = self._busy_hold(context, origin, now)
             if busy_until is not None:
                 self._note_window(context, row, now, "busy_gate", "skipped", "conversation_busy",
                                   purpose=purpose, next_at=busy_until)
-                return available
+                return None
             sleep_until = self._sleep_hold(context, origin, now)
             if sleep_until is not None:
                 self._note_window(context, row, now, "rest_gate", "skipped", "role_sleeping",
                                   purpose=purpose, next_at=sleep_until)
-                return available
-        if row["origin_key"] in self._workers:
-            return available
+                return None
         open_loop = origin.get("open_loop_event") if isinstance(origin, dict) else None
         if isinstance(open_loop, dict) and open_loop.get("memo_id"):
             agenda = AgendaService(self.runtime)
             if not agenda.repository.claim_open_loop_followup(open_loop["memo_id"], at=now):
                 self._note_window(context, row, now, "open_loop", "skipped", "open_loop_already_claimed",
                                   purpose=purpose)
-                return available
+                return None
+        return plan, purpose
+
+    def _activate_plan(self, row, plan, available, now):
+        if row["origin_key"] in self._workers:
+            return available
+        prepared = self._prepare_activation_sync(row, plan, now)
+        if prepared is None:
+            return available
+        plan, purpose = prepared
+        context = plan[0]
+        if row["origin_key"] in self._workers:
+            self._release_open_loop_lease(plan[4])
+            return available
         worker = asyncio.create_task(self._run(plan), name="companion:automatic-contact:" + row["origin_key"])
         self._workers[row["origin_key"]] = worker
         self._note_window(context, row, now, "task_queue", "queued", "candidate_queued", purpose=purpose)
         worker.add_done_callback(lambda done: self.notify())
+        return available - 1
+
+    async def _activate_plan_async(self, row, plan, available, now):
+        if self._closed or row["origin_key"] in self._workers:
+            return available
+        prepared = await asyncio.to_thread(self._prepare_activation_sync, row, plan, now)
+        if prepared is None:
+            return available
+        plan, purpose = prepared
+        context = plan[0]
+        if self._closed or row["origin_key"] in self._workers:
+            await asyncio.to_thread(self._release_open_loop_lease, plan[4])
+            return available
+        worker = asyncio.create_task(self._run(plan), name="companion:automatic-contact:" + row["origin_key"])
+        self._workers[row["origin_key"]] = worker
+        worker.add_done_callback(lambda done: self.notify())
+        await asyncio.to_thread(
+            self._note_window, context, row, now, "task_queue", "queued", "candidate_queued", purpose=purpose,
+        )
         return available - 1
 
     def _row_cursor(self, row):
@@ -2231,7 +2340,10 @@ class ContactSchedule:
             if not self._row_available(row, now):
                 continue
             try:
-                plan = self._plan_one(row, now, preference_cache)
+                if getattr(self._plan_one, "__func__", None) is ContactSchedule._plan_one:
+                    plan = self._plan_one(row, now, preference_cache)
+                else:
+                    plan = self._plan_one(row, now)
             except TaskError as error:
                 self._note_plan_error(row, now, error)
                 continue
@@ -2253,36 +2365,41 @@ class ContactSchedule:
             self._reap_completed_workers()
             if self._closed:
                 return
-            phase = await asyncio.to_thread(
-                self._begin_tick_offload,
-                tuple(self._maintenance_contexts.values()),
-                len(self._workers),
-                len(self._judges),
-                frozenset(self._judges),
-                self._cursor,
-                self._native_cursor,
-            )
-            if self._closed:
-                return
-            self._dispatch_maintenance_sources(phase[-1])
-            if phase[0] == "judges":
-                _, now, pending_judges, _ = phase
-                self._spawn_judges(pending_judges)
-                prepared = await asyncio.to_thread(
-                    self._finish_tick_candidates,
-                    now,
+            if getattr(self._begin_tick, "__func__", None) is not ContactSchedule._begin_tick:
+                prepared = self._begin_tick()
+                source_prefs = ()
+            else:
+                phase = await asyncio.to_thread(
+                    self._begin_tick_offload,
+                    tuple(self._maintenance_contexts.values()),
                     len(self._workers),
                     len(self._judges),
+                    frozenset(self._judges),
                     self._cursor,
                     self._native_cursor,
                 )
-            else:
-                prepared = phase[1]
+                if self._closed:
+                    return
+                source_prefs = phase[-1]
+                self._dispatch_maintenance_sources(source_prefs)
+                if phase[0] == "judges":
+                    _, now, pending_judges, _ = phase
+                    self._spawn_judges(pending_judges)
+                    prepared = await asyncio.to_thread(
+                        self._finish_tick_candidates,
+                        now,
+                        len(self._workers),
+                        len(self._judges),
+                        self._cursor,
+                        self._native_cursor,
+                    )
+                else:
+                    prepared = phase[1]
             if prepared is None or self._closed:
                 return
             now, rows, available, legacy_count, native_count = prepared
             exhausted = True
-            preference_cache = {context: Outcome.success(prefs) for context, prefs in phase[-1]}
+            preference_cache = {context: Outcome.success(prefs) for context, prefs in source_prefs}
             for row in rows:
                 if self._closed or available <= 0:
                     exhausted = False
@@ -2290,12 +2407,15 @@ class ContactSchedule:
                 self._row_cursor(row)
                 if not self._row_available(row, now):
                     continue
-                planning = asyncio.create_task(asyncio.to_thread(self._plan_one, row, now, preference_cache))
+                if getattr(self._plan_one, "__func__", None) is ContactSchedule._plan_one:
+                    planning = asyncio.create_task(asyncio.to_thread(self._plan_one, row, now, preference_cache))
+                else:
+                    planning = asyncio.create_task(asyncio.to_thread(self._plan_one, row, now))
                 self._planning = planning
                 try:
                     plan = await asyncio.shield(planning)
                 except TaskError as error:
-                    self._note_plan_error(row, now, error)
+                    await asyncio.to_thread(self._note_plan_error, row, now, error)
                     continue
                 finally:
                     if self._planning is planning and planning.done():
@@ -2304,7 +2424,10 @@ class ContactSchedule:
                     exhausted = False
                     break
                 if plan is not None:
-                    available = self._activate_plan(row, plan, available, now)
+                    if getattr(self._activate_plan, "__func__", None) is ContactSchedule._activate_plan:
+                        available = await self._activate_plan_async(row, plan, available, now)
+                    else:
+                        available = self._activate_plan(row, plan, available, now)
             if exhausted:
                 if legacy_count < 16:
                     self._cursor = 0

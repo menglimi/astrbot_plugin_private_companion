@@ -61,6 +61,12 @@ class CoreReplyObservations:
                     _sanitize_error_detail(error),
                 )
                 return None
+            finally:
+                current = asyncio.current_task()
+                if current is not None:
+                    self._pending.discard(current)
+                    if context_key is not None and self._tails.get(context_key) is current:
+                        self._tails.pop(context_key, None)
 
         task = asyncio.create_task(record(), name="companion-v2-native-observation")
         self._pending.add(task)
@@ -157,6 +163,11 @@ class CoreReplyObservations:
                 raise
             except Exception as error:
                 logger.warning("[CompanionV2] 私聊干预复核降级 error_type=%s", type(error).__name__)
+            finally:
+                current = asyncio.current_task()
+                if current is not None:
+                    self._intervention_tasks.discard(current)
+                    self._pending.discard(current)
 
         task = asyncio.create_task(observe(), name="companion-v2-role-intervention")
         self._intervention_tasks.add(task)
@@ -556,6 +567,10 @@ class CoreReplyObservations:
                 logger.warning("[CompanionV2] 核心媒体后台观察降级 error_type=%s code=%s",
                                type(error).__name__, getattr(error, "code", "unavailable"))
                 return None
+            finally:
+                current = asyncio.current_task()
+                if current is not None:
+                    self._pending.discard(current)
 
         task = asyncio.create_task(capture(), name="companion-v2-native-media-observation")
         self._pending.add(task)

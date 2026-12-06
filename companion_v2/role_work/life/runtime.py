@@ -11,11 +11,12 @@ from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import RoleOwnerRef, SourceRef, VersionRef
 from companion_v2.sources.models import SourceRecord
 from companion_v2.role_work.models import RoleActivity, RoleActivityState as State
-from companion_v2.role_work.life.physiology import (nap_ready, night_sleep_ready,
+from companion_v2.role_work.life.physiology import (in_nap_window, nap_ready, night_sleep_ready,
     recommended_sleep_minutes, sleep_receipt)
 from companion_v2.role_work.reader import READ_KIND
 from companion_v2.role_work.work_models import RoleWorkSpec
-from companion_v2.role_work.journal.models import JournalKind
+from companion_v2.role_work.journal.models import JournalKind, JournalState
+from companion_v2.role_work.journal.triggers import JournalTriggerReceipt
 
 from .calendar_work import require_window, reserve_routine_slot, routine_for
 from .configuration import GROUP, target_for, values
@@ -35,6 +36,10 @@ from .scheduling import (
 )
 
 
+_WAKE_RETRY_BACKOFF_SECONDS = (15, 60, 300)
+_DREAM_RECENT_WINDOW = timedelta(hours=24)
+
+
 class RoleLifeRuntime:
     def __init__(self, app, *, context=None):
         self.app, self.runtime = app, app.runtime
@@ -42,6 +47,8 @@ class RoleLifeRuntime:
         self.settings = None
         self._revision = None
         self._workers, self.results = {}, {}
+        self._wake_retry_attempts: dict[str, int] = {}
+        self._wake_retry_after: dict[str, datetime] = {}
         self._dreams = set()
         self._next_sleep = None
         self._next_sleep_day = None
@@ -112,10 +119,10 @@ class RoleLifeRuntime:
         require(self.app.tasks.authorize_context(self.context, action="role.life.run", observed_at=self.app.now()))
 
     async def preflight(self):
-        self.authorize()
+        await asyncio.to_thread(self.authorize)
         if self.guard:
             await self.guard(self.context.scope, self.context.role_binding, self.instruction)
-        self.authorize()
+        await asyncio.to_thread(self.authorize)
 
     def event(self, label, text, *, at=None):
         at = at or self.app.now()
@@ -125,6 +132,110 @@ class RoleLifeRuntime:
                                                      observed_at=self.app.now()))
         return InboundConversationEvent(identifier, self.context.actor.principal, self.context.scope,
             source, "role.journal.write", digest(text), at)
+
+    def _record_worker_result(self, key, result):
+        self.results[key] = result
+        if not key.startswith("wake:"):
+            return
+        if getattr(result, "is_success", False):
+            self._wake_retry_attempts.pop(key, None)
+            self._wake_retry_after.pop(key, None)
+            return
+        now_fn = getattr(self.app, "now", None)
+        if callable(now_fn):
+            try:
+                now = now_fn()
+            except Exception:
+                now = None
+        else:
+            now = None
+        if now is not None:
+            self._schedule_wake_retry(key, now)
+
+    def _schedule_wake_retry(self, key, now):
+        attempt = self._wake_retry_attempts.get(key, 0)
+        delay = _WAKE_RETRY_BACKOFF_SECONDS[min(attempt, len(_WAKE_RETRY_BACKOFF_SECONDS) - 1)]
+        self._wake_retry_attempts[key] = attempt + 1
+        self._wake_retry_after[key] = now + timedelta(seconds=delay)
+
+    def should_attempt_wake(self, wake_key, now, active_workers=None):
+        workers = self._workers if active_workers is None else active_workers
+        if wake_key in workers:
+            return False
+        prior = self.results.get(wake_key)
+        if prior is None:
+            return True
+        if getattr(prior, "is_success", False):
+            return False
+        retry_at = self._wake_retry_after.get(wake_key)
+        if retry_at is None:
+            self._schedule_wake_retry(wake_key, now)
+            return False
+        return now >= retry_at
+
+    def prepare_wake_retry(self, wake_key):
+        self.results.pop(wake_key, None)
+        self._wake_retry_after.pop(wake_key, None)
+
+    def active_activities(self):
+        return self.activities(state=State.ACTIVE)
+
+    def pending_reading_activities(self):
+        return (*self.activities(state=State.PLANNED), *self.activities(state=State.PAUSED))
+
+    def recent_completed_sleeps(self, *, now, window=_DREAM_RECENT_WINDOW, limit=32):
+        context = self.context
+        if context is None:
+            return ()
+        scope, context_key = context.scope, context.key
+        recent = self.app.role_life.recent_activities_for_role(
+            self.owner,
+            state=State.COMPLETED,
+            since=now - window,
+            kind="sleep",
+            limit=limit,
+        )
+        return tuple(
+            a for a in recent
+            if a.scope == scope
+            and a.work is not None
+            and a.work.context_key == context_key
+            and not (a.sleep is not None and a.sleep.kind == "nap")
+        )
+
+    def _existing_dream_receipt(self, activity):
+        if self.context is None or not self.settings or self.runtime is None:
+            return None
+        zone = self.settings["timezone"]
+        day = activity.updated_at.astimezone(ZoneInfo(zone)).date().isoformat()
+        target = self.app.journal_triggers.target(self.context, JournalKind.DREAM, day, zone)
+        op_id = "journal-trigger-" + digest([target.key, None])
+        existing_op = self.runtime.read_one(
+            "SELECT 1 FROM operations WHERE operation_id = ?",
+            (op_id,),
+        )
+        if existing_op is not None:
+            try:
+                return self.app.journal_triggers.inspect(self.context, target, op_id)
+            except (TaskError, ValueError, KeyError):
+                return JournalTriggerReceipt(op_id, "replayed", replayed=True)
+        head = self.app.role_journal.head(target.key)
+        if head.state is not JournalState.ABSENT:
+            return JournalTriggerReceipt(None, head.state.value, replayed=True)
+        return None
+
+    def dream_already_handled(self, activity) -> bool:
+        if activity.sleep is not None and activity.sleep.kind == "nap":
+            return True
+        if self._existing_dream_receipt(activity) is not None:
+            return True
+        if self.context is not None and self.runtime is not None:
+            source_id = "life-source-" + digest(
+                [self.context.key, "sleep-completed-" + activity.activity_id, activity.updated_at]
+            )
+            if self.runtime.read_one("SELECT 1 FROM sources WHERE source_id = ?", (source_id,)) is not None:
+                return True
+        return False
 
     def activities(self, *, state=None):
         context = self.context
@@ -407,9 +518,17 @@ class RoleLifeRuntime:
 
     async def dream(self, activity, *, retry_of=None, request_id=None):
         await self.preflight()
+        if retry_of is None:
+            existing = await asyncio.to_thread(self._existing_dream_receipt, activity)
+            if existing is not None:
+                return Outcome.success(existing)
         zone = self.settings["timezone"]
-        event = self.event("sleep-completed-" + activity.activity_id,
-            "刚睡醒，趁着梦里的光影与余温还没散，记下刚才的梦或醒来一瞬的感受。", at=activity.updated_at)
+        event = await asyncio.to_thread(
+            self.event,
+            "sleep-completed-" + activity.activity_id,
+            "刚睡醒，趁着梦里的光影与余温还没散，记下刚才的梦或醒来一瞬的感受。",
+            at=activity.updated_at,
+        )
         result = await self.app.journal_triggers.sleep_completed(self.context, event,
             started_at=activity.started_at, completed_at=activity.updated_at, timezone=zone,
             role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
@@ -530,7 +649,7 @@ class RoleLifeRuntime:
         def collect(done):
             if timeout_seconds is not None and self._workers.get(key) is done:
                 if not done.cancelled():
-                    self.results[key] = done.result()
+                    self._record_worker_result(key, done.result())
                 del self._workers[key]
             self.app.notify()
         self._workers[key].add_done_callback(collect)
@@ -542,12 +661,16 @@ class RoleLifeRuntime:
         for key, worker in tuple(self._workers.items()):
             if worker.done():
                 if not worker.cancelled():
-                    self.results[key] = worker.result()
+                    self._record_worker_result(key, worker.result())
                 del self._workers[key]
         if self.instruction is None or self._retired:
             return
         try:
-            self.refresh()
+            coordinator = getattr(self.app, "life_runtime", None)
+            if coordinator is not None and hasattr(coordinator, "refresh_once_in_tick"):
+                coordinator.refresh_once_in_tick(self)
+            else:
+                self.refresh()
             if not self.settings or not self.settings["enabled"]:
                 return
             self.authorize()
@@ -555,36 +678,43 @@ class RoleLifeRuntime:
             self.app.role_state.body_clock.resume_due(self.context, observed_at=now)
             for sleeping in self.app.role_state.body_clock.active(self.context, "sleep"):
                 wake_key = self.wake_key(sleeping)
-                if (sleeping.work.due_at <= now and wake_key not in self._workers
-                        and wake_key not in self.results):
+                if sleeping.work.due_at <= now and self.should_attempt_wake(wake_key, now):
+                    self.prepare_wake_retry(wake_key)
                     self.launch(wake_key, self._wake_shared_due, timeout_seconds=30)
-            records = self.activities()
-            for a in records:
+            active_records = self.active_activities()
+            for a in active_records:
                 if (a.work.kind == "reading" and a.state is State.ACTIVE
                         and a.activity_id not in self._workers):
                     # A restart has no in-memory reading call. Never turn elapsed time into a completion.
                     self.app.role_life.transition_activity(a.activity_id, owner=self.owner, expected_revision=a.revision,
                         state=State.PAUSED, operation_id="recover-reading-" + digest([a.activity_id, a.revision]),
                         observed_at=now, checkpoint="interrupted; inspect the original model result before retrying")
-                elif a.work.kind == "sleep" and a.state is State.COMPLETED and a.activity_id not in self._dreams:
+            for a in self.recent_completed_sleeps(now=now):
+                if a.activity_id in self._dreams:
+                    continue
+                if self.dream_already_handled(a):
                     self._dreams.add(a.activity_id)
-                    self.launch(a.activity_id, lambda a=a: self.dream(a))
+                    continue
+                self._dreams.add(a.activity_id)
+                self.launch(a.activity_id, lambda a=a: self.dream(a))
             pending_sleep = self.app.role_state.body_clock.pending_sleep(self.context)
-            busy = self._workers or any(a.state is State.ACTIVE for a in records) or pending_sleep
+            busy = self._workers or bool(active_records) or pending_sleep
             if not busy and self._start_due_night_sleep(now):
                 return
-            local_now = now.astimezone(ZoneInfo(self.settings["sleep_timezone"]))
-            profile = self.app.role_state.body_clock.profile(self.context, now=now)
-            if (self.settings["sleep_enabled"] and not busy
-                    and nap_ready(profile, local_minutes=local_now.hour * 60 + local_now.minute)):
-                today = local_now.date().isoformat()
-                if not any(item.sleep and item.sleep.kind == "nap" and item.started_at.astimezone(
-                        ZoneInfo(self.settings["sleep_timezone"])).date().isoformat() == today
-                        for item in self.app.role_state.body_clock.episodes(self.context)):
-                    self.start_sleep("daily-nap-" + today, 25, label="角色短暂午休", sleep_kind="nap")
-                    return
+            if self.settings["sleep_enabled"] and not busy:
+                local_now = now.astimezone(ZoneInfo(self.settings["sleep_timezone"]))
+                local_minutes = local_now.hour * 60 + local_now.minute
+                if in_nap_window(local_minutes):
+                    profile = self.app.role_state.body_clock.profile(self.context, now=now)
+                    if nap_ready(profile, local_minutes=local_minutes):
+                        today = local_now.date().isoformat()
+                        if not any(item.sleep and item.sleep.kind == "nap" and item.started_at.astimezone(
+                                ZoneInfo(self.settings["sleep_timezone"])).date().isoformat() == today
+                                for item in self.app.role_state.body_clock.episodes(self.context)):
+                            self.start_sleep("daily-nap-" + today, 25, label="角色短暂午休", sleep_kind="nap")
+                            return
             if not busy:
-                self.advance_calendar_work(records, now)
+                self.advance_calendar_work(None, now)
         except (TaskError, ValueError, KeyError) as error:
             self.failure_code = error.code if isinstance(error, TaskError) else "life_configuration_invalid"
             self.cancel_running()
@@ -602,7 +732,8 @@ class RoleLifeRuntime:
             return
         pending = {}
         if self.settings["reading_enabled"] and READ_KIND in self.app.gateway.router.profiles:
-            for activity in sorted(records, key=lambda a: (a.started_at, a.activity_id)):
+            candidate_records = self.pending_reading_activities() if records is None else records
+            for activity in sorted(candidate_records, key=lambda a: (a.started_at, a.activity_id)):
                 if activity.work.kind != "reading" or activity.state not in (State.PLANNED, State.PAUSED):
                     continue
                 source = activity.work.source
@@ -690,7 +821,7 @@ class RoleLifeRuntime:
 
     async def _wake_shared_due(self):
         await self.preflight()
-        self.app.role_state.body_clock.finish_due(self.context)
+        await asyncio.to_thread(self.app.role_state.body_clock.finish_due, self.context)
         self.app.notify()
         return Outcome.success({"state": "sleep_timer_checked"})
 

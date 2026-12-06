@@ -16,6 +16,14 @@ from .physiology import (actual_sleep_seconds, oversleep_extension, sleep_profil
 
 
 _ROLE_ACTIVITY_TABLES = frozenset({"role_activities"})
+_WORKLOAD_TABLES = frozenset({
+    "role_activities",
+    "role_activity_revisions",
+    "conversation_inputs",
+    "conversation_batches",
+    "conversation_native_observations",
+})
+_WORKLOAD_CACHE_BUCKET_SECONDS = 60
 
 
 class RoleBodyClock:
@@ -104,7 +112,19 @@ class RoleBodyClock:
 
     def workload(self, context, *, now=None):
         now = now or self.tasks.now()
+        owner_key = digest(role_owner(context))
+        bucket = int(now.timestamp() // _WORKLOAD_CACHE_BUCKET_SECONDS)
+        cache_key = ("body_clock.workload", owner_key, bucket)
+        return cached_read(
+            self.runtime,
+            cache_key,
+            _WORKLOAD_TABLES,
+            lambda: self._compute_workload(context, now),
+        )
+
+    def _compute_workload(self, context, now):
         cutoff = stamp(now - timedelta(hours=24))
+        now_stamp = stamp(now)
         readings = self._records(context, kind="reading")
         reading_minutes = 0.0
         for activity in readings:
@@ -125,6 +145,7 @@ class RoleBodyClock:
                 continue
             reading_minutes += min(360.0, max(0.0, (end - started).total_seconds() / 60))
         scope = context.scope
+        role_subject_id = context.role_binding.role.subject_id
         row = self.runtime.read_one("""SELECT COUNT(*) AS n FROM conversation_inputs i
             JOIN conversation_batches b ON b.batch_id = i.batch_id
             WHERE b.created_at >= ? AND b.created_at <= ? AND i.withdrawn = 0
@@ -132,20 +153,17 @@ class RoleBodyClock:
               AND json_extract(b.context_json, '$.role_binding.scope.installation_id') = ?
               AND json_extract(b.context_json, '$.role_binding.scope.bot_id') = ?
               AND json_extract(b.context_json, '$.role_binding.role.subject_id') = ?""",
-            (cutoff, stamp(now), scope.installation_id, scope.bot_id, context.role_binding.role.subject_id))
+            (cutoff, now_stamp, scope.installation_id, scope.bot_id, role_subject_id))
         inbound_count = int(row["n"] if row else 0)
         try:
             native_row = self.runtime.read_one("""SELECT COUNT(*) AS n FROM conversation_native_observations
-                WHERE observed_at >= ? AND observed_at <= ?
-                  AND kind = 'input' AND delivery_state = 'input_observed'
-                  AND COALESCE(NULLIF(scope_kind, ''), json_extract(context_json, '$.role_binding.scope.kind')) = 'private'
-                  AND json_extract(COALESCE(NULLIF(role_binding_key, ''), json_extract(context_json, '$.role_binding')),
-                                   '$.scope.installation_id') = ?
-                  AND json_extract(COALESCE(NULLIF(role_binding_key, ''), json_extract(context_json, '$.role_binding')),
-                                   '$.scope.bot_id') = ?
-                  AND json_extract(COALESCE(NULLIF(role_binding_key, ''), json_extract(context_json, '$.role_binding')),
-                                   '$.role.subject_id') = ?""",
-                (cutoff, stamp(now), scope.installation_id, scope.bot_id, context.role_binding.role.subject_id))
+                WHERE kind = 'input' AND delivery_state = 'input_observed'
+                  AND scope_kind = 'private' AND role_binding_key <> ''
+                  AND json_extract(role_binding_key, '$.role.subject_id') = ?
+                  AND json_extract(role_binding_key, '$.scope.bot_id') = ?
+                  AND json_extract(role_binding_key, '$.scope.installation_id') = ?
+                  AND observed_at >= ? AND observed_at <= ?""",
+                (role_subject_id, scope.bot_id, scope.installation_id, cutoff, now_stamp))
             inbound_count += int(native_row["n"] if native_row else 0)
         except Exception:
             pass
@@ -207,16 +225,27 @@ class RoleBodyClock:
             episodes = self.episodes(context)
         receipt = activity.sleep
         actual = actual_sleep_seconds(activity, now)
+        settings_doc = None if historical else self.sleep_settings(context)
         enabled = (
             True
             if historical
-            else (self._sleep_enabled(context) if sleep_enabled is None else bool(sleep_enabled))
+            else (
+                bool(settings_doc.get("sleep_enabled", False))
+                if settings_doc is not None else True
+            )
+            if sleep_enabled is None
+            else bool(sleep_enabled)
         )
+        sleep_tz = (
+            str(settings_doc.get("sleep_timezone") or "").strip()
+            if isinstance(settings_doc, dict) else ""
+        ) or "Asia/Shanghai"
         profile = sleep_profile(episodes, workload_score=self.workload(context, now=now), now=now, sleep_enabled=enabled)
         return {"basis": "execution_receipt", "state": "sleeping" if activity.state is State.ACTIVE else
             "interrupted" if activity.state is State.PAUSED else
             "awake" if activity.state is State.COMPLETED else "interrupted",
             "kind": receipt.kind if receipt else "night",
+            "timezone": sleep_tz,
             "started_at": stamp(activity.started_at),
             "planned_wake_at": stamp(activity.work.due_at),
             "ended_at": stamp(activity.updated_at) if activity.state in (State.COMPLETED, State.CANCELLED) else None,

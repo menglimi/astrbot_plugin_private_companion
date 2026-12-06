@@ -977,8 +977,11 @@ class LayaDecisionService:
             return False
         return bool(getattr(client, "supports_multimodal_images", False))
 
+    async def _read_store_raw(self) -> dict:
+        return await asyncio.to_thread(self.store.raw)
+
     async def test(self) -> dict:
-        values = self.store.raw()
+        values = await self._read_store_raw()
         started = perf_counter()
         test_values = {**values, "decision_fields": {name: True for name in values["decision_fields"]}}
         client = None
@@ -999,7 +1002,7 @@ class LayaDecisionService:
 
     async def decide(self, facts: dict, *, action_only=False, only_fields=None,
                      timeout_seconds: float | None = None) -> dict:
-        values = self.store.raw()
+        values = await self._read_store_raw()
         if not values["enabled"]:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
@@ -1066,7 +1069,7 @@ class LayaDecisionService:
 
     async def classify_intervention(self, facts: dict) -> dict:
         """Use one bounded Laya question after the host has checked permission."""
-        values = self.store.raw()
+        values = await self._read_store_raw()
         if not values["enabled"]:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
@@ -1098,7 +1101,7 @@ class LayaDecisionService:
     async def classify_turn_completeness(self, facts: dict, *,
                                          timeout_seconds: float | None = None) -> dict:
         """Run a single-head turn_state Laya check for private continuous-input debounce."""
-        values = self.store.raw()
+        values = await self._read_store_raw()
         if not values["enabled"]:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
@@ -1138,7 +1141,7 @@ class LayaDecisionService:
         timeout_seconds: float | None = None,
     ) -> dict:
         """Run a single-head multimodal trigger gate micro-check via Laya/JEV."""
-        values = self.store.raw()
+        values = await self._read_store_raw()
         if not values["enabled"]:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
@@ -1178,7 +1181,7 @@ class LayaDecisionService:
     async def classify_passive_posture(self, facts: dict, *,
                                        timeout_seconds: float | None = None) -> dict:
         """Run a single-head float32-safe turn_posture Laya check for passive chat cadence."""
-        values = self.store.raw()
+        values = await self._read_store_raw()
         if not values["enabled"]:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
@@ -1221,7 +1224,7 @@ class LayaDecisionService:
     async def classify_poke_action(self, facts: dict, *,
                                    timeout_seconds: float | None = None) -> dict:
         """Run a fast single-head 4-way poke_action classification via Laya/JEV."""
-        values = self.store.raw()
+        values = await self._read_store_raw()
         if not values["enabled"]:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
@@ -1256,7 +1259,7 @@ class LayaDecisionService:
     async def classify_poke_context_gate(self, facts: dict, *,
                                          timeout_seconds: float | None = None) -> dict:
         """Run a fast boolean pre-gate before Stream B generative LLM."""
-        values = self.store.raw()
+        values = await self._read_store_raw()
         if not values["enabled"]:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
@@ -1294,7 +1297,7 @@ class LayaDecisionService:
                               allowed_choices, timeout_seconds: float | None = None,
                               logical_source: str | None = None) -> dict:
         """Run one bounded single-head choice check (e.g. proactive cadence micro-judgments)."""
-        values = self.store.raw()
+        values = await self._read_store_raw()
         explicit_source = str(logical_source or "").strip()
         if explicit_source:
             call_source = explicit_source
@@ -1343,7 +1346,7 @@ class LayaDecisionService:
     async def classify_state_delta(self, facts: dict, *,
                                    timeout_seconds: float | None = None) -> dict:
         """Run a single-head `state_delta_present` Laya check before full background state maintenance."""
-        values = self.store.raw()
+        values = await self._read_store_raw()
         if not values["enabled"]:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
@@ -1378,7 +1381,7 @@ class LayaDecisionService:
     async def classify_qzone_gate(self, kind: str, facts: dict, *,
                                   timeout_seconds: float | None = None) -> dict:
         """Run one single-head QZone semantic gate check when Laya / JEV is enabled."""
-        values = self.store.raw()
+        values = await self._read_store_raw()
         if not values["enabled"]:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
@@ -1412,7 +1415,7 @@ class LayaDecisionService:
 
     async def classify_dsh_task(self, summary: dict) -> dict:
         """Reuse the global decision backend without granting task actions."""
-        values = self.store.raw()
+        values = await self._read_store_raw()
         if not values["enabled"]:
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
@@ -1447,7 +1450,7 @@ class LayaDecisionService:
         allow_partial: bool | None = None,
     ) -> dict:
         """Run one bounded custom decision call (choice/noul/score, optional images)."""
-        values = self.store.raw()
+        values = await self._read_store_raw()
         if not values["enabled"]:
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()

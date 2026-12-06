@@ -113,10 +113,18 @@ def night_sleep_ready(profile):
     return pressure >= threshold
 
 
+NAP_WINDOW_START_MINUTES = 660
+NAP_WINDOW_END_MINUTES = 960
+
+
+def in_nap_window(local_minutes):
+    return NAP_WINDOW_START_MINUTES <= local_minutes < NAP_WINDOW_END_MINUTES
+
+
 def nap_ready(profile, *, local_minutes):
     pressure = profile.get("sleep_pressure")
     return (profile.get("has_sleep_history") is True and profile.get("awake_minutes") is not None
-            and profile["awake_minutes"] >= 300 and 660 <= local_minutes < 960
+            and profile["awake_minutes"] >= 300 and in_nap_window(local_minutes)
             and pressure is not None and pressure >= 40
             and (profile.get("workload_score", 0) >= 40 or profile.get("sleep_debt_minutes", 0) >= 90))
 

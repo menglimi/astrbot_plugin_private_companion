@@ -69,7 +69,7 @@ from companion_v2.role_work.life.calendar_work import (
 )
 from companion_v2.role_work.life.configuration import GROUP as LIFE_GROUP, target_for as life_target_for
 from companion_v2.role_work.life.coordinator import RoleLifeCoordinator
-from companion_v2.role_work.life.physiology import nap_ready
+from companion_v2.role_work.life.physiology import in_nap_window, nap_ready
 from companion_v2.role_work.life.runtime import RoleLifeRuntime
 from companion_v2.role_work.models import RoleActivityState as LifeState
 from companion_v2.role_work.reader import READ_KIND
@@ -743,10 +743,12 @@ def _scan_life_routine_sync(
     routine: RoleLifeRuntime,
     active_workers: frozenset[str],
     writing_active: bool,
+    known_dreams: frozenset[str],
     *,
     check_config: bool,
 ):
     to_launch = []
+    handled_dreams = []
     try:
         if check_config:
             snapshot = require(
@@ -758,22 +760,18 @@ def _scan_life_routine_sync(
                 )
             )
             if snapshot.resolution_token != routine._revision:
-                return "needs_refresh", (), False
+                return "needs_refresh", (), (), False
         if not routine.settings or not routine.settings["enabled"]:
-            return "ok", (), False
+            return "ok", (), (), False
         routine.authorize()
         now = routine.app.now()
         routine.app.role_state.body_clock.resume_due(routine.context, observed_at=now)
         for sleeping in routine.app.role_state.body_clock.active(routine.context, "sleep"):
             wake_key = routine.wake_key(sleeping)
-            if (
-                sleeping.work.due_at <= now
-                and wake_key not in active_workers
-                and wake_key not in routine.results
-            ):
-                to_launch.append((wake_key, routine._wake_shared_due, 30))
-        records = routine.activities()
-        for activity in records:
+            if sleeping.work.due_at <= now and routine.should_attempt_wake(wake_key, now, active_workers):
+                to_launch.append(("wake", wake_key, routine._wake_shared_due, 30))
+        active_records = routine.active_activities()
+        for activity in active_records:
             if (
                 activity.work.kind == "reading"
                 and activity.state is LifeState.ACTIVE
@@ -788,43 +786,44 @@ def _scan_life_routine_sync(
                     observed_at=now,
                     checkpoint="interrupted; inspect the original model result before retrying",
                 )
-            elif (
-                activity.work.kind == "sleep"
-                and activity.state is LifeState.COMPLETED
-                and activity.activity_id not in routine._dreams
-            ):
-                routine._dreams.add(activity.activity_id)
-                to_launch.append((activity.activity_id, lambda a=activity: routine.dream(a), None))
+        for activity in routine.recent_completed_sleeps(now=now):
+            if activity.activity_id in known_dreams:
+                continue
+            if routine.dream_already_handled(activity):
+                handled_dreams.append(activity.activity_id)
+                continue
+            to_launch.append(("dream", activity.activity_id, lambda a=activity: routine.dream(a), None))
         pending_sleep = routine.app.role_state.body_clock.pending_sleep(routine.context)
         busy = (
             bool(active_workers)
             or bool(to_launch)
-            or any(a.state is LifeState.ACTIVE for a in records)
+            or bool(active_records)
             or pending_sleep
         )
         if not busy and routine._start_due_night_sleep(now):
-            return "ok", to_launch, False
-        local_now = now.astimezone(ZoneInfo(routine.settings["sleep_timezone"]))
-        profile = routine.app.role_state.body_clock.profile(routine.context, now=now)
-        if routine.settings["sleep_enabled"] and not busy and nap_ready(
-            profile, local_minutes=local_now.hour * 60 + local_now.minute
-        ):
-            today = local_now.date().isoformat()
-            if not any(
-                item.sleep
-                and item.sleep.kind == "nap"
-                and item.started_at.astimezone(ZoneInfo(routine.settings["sleep_timezone"])).date().isoformat()
-                == today
-                for item in routine.app.role_state.body_clock.episodes(routine.context)
-            ):
-                routine.start_sleep("daily-nap-" + today, 25, label="角色短暂午休", sleep_kind="nap")
-                return "ok", to_launch, False
+            return "ok", to_launch, handled_dreams, False
+        if routine.settings["sleep_enabled"] and not busy:
+            local_now = now.astimezone(ZoneInfo(routine.settings["sleep_timezone"]))
+            local_minutes = local_now.hour * 60 + local_now.minute
+            if in_nap_window(local_minutes):
+                profile = routine.app.role_state.body_clock.profile(routine.context, now=now)
+                if nap_ready(profile, local_minutes=local_minutes):
+                    today = local_now.date().isoformat()
+                    if not any(
+                        item.sleep
+                        and item.sleep.kind == "nap"
+                        and item.started_at.astimezone(ZoneInfo(routine.settings["sleep_timezone"])).date().isoformat()
+                        == today
+                        for item in routine.app.role_state.body_clock.episodes(routine.context)
+                    ):
+                        routine.start_sleep("daily-nap-" + today, 25, label="角色短暂午休", sleep_kind="nap")
+                        return "ok", to_launch, handled_dreams, False
         if not busy:
-            _scan_calendar_work(routine, records, now, writing_active, to_launch)
-        return "ok", to_launch, False
+            _scan_calendar_work(routine, None, now, writing_active, to_launch)
+        return "ok", to_launch, handled_dreams, False
     except (TaskError, ValueError, KeyError) as error:
         routine.failure_code = error.code if isinstance(error, TaskError) else "life_configuration_invalid"
-        return "cancel", (), True
+        return "cancel", (), (), True
 
 
 def _reap_and_snapshot_life_routine(routine: RoleLifeRuntime):
@@ -833,37 +832,57 @@ def _reap_and_snapshot_life_routine(routine: RoleLifeRuntime):
     for key, worker in tuple(routine._workers.items()):
         if worker.done():
             if not worker.cancelled():
-                routine.results[key] = worker.result()
+                routine._record_worker_result(key, worker.result())
             del routine._workers[key]
     if routine.instruction is None or routine._retired:
         return None
     active_workers = frozenset(routine._workers)
+    known_dreams = frozenset(routine._dreams)
     writing_active = any(
         key.startswith("writing:")
         for other in routine.app.life_runtime.routines.values()
         if other.owner == routine.owner
         for key in other._workers
     )
-    return (routine, active_workers, writing_active)
+    return (routine, active_workers, writing_active, known_dreams)
 
 
-async def _advance_life_routine_batch_async(batch: list[tuple[RoleLifeRuntime, frozenset[str], bool]]) -> None:
+def _apply_life_routine_launches(routine: RoleLifeRuntime, to_launch, handled_dreams) -> None:
+    if handled_dreams:
+        routine._dreams.update(handled_dreams)
+    for item in to_launch:
+        if len(item) == 4:
+            kind, key, factory, timeout_seconds = item
+        else:
+            kind, (key, factory, timeout_seconds) = "generic", item
+        if kind == "wake":
+            routine.prepare_wake_retry(key)
+        elif kind == "dream":
+            if key in routine._dreams:
+                continue
+            routine._dreams.add(key)
+        routine.launch(key, factory, timeout_seconds=timeout_seconds)
+
+
+async def _advance_life_routine_batch_async(
+    batch: list[tuple[RoleLifeRuntime, frozenset[str], bool, frozenset[str]]]
+) -> None:
     if not batch:
         return
 
     def scan_batch(items, *, check_config: bool):
         return [
-            (routine, *_scan_life_routine_sync(routine, active_workers, writing_active, check_config=check_config))
-            for routine, active_workers, writing_active in items
+            (routine, *_scan_life_routine_sync(routine, active_workers, writing_active, known_dreams, check_config=check_config))
+            for routine, active_workers, writing_active, known_dreams in items
         ]
 
     outcomes = await asyncio.to_thread(scan_batch, batch, check_config=True)
     refreshed_items = []
     final_actions = []
-    for routine, status, to_launch, cancel_needed in outcomes:
+    for routine, status, to_launch, handled_dreams, cancel_needed in outcomes:
         if status == "needs_refresh":
             try:
-                routine.refresh()
+                await asyncio.to_thread(routine.refresh)
             except (TaskError, ValueError, KeyError) as error:
                 routine.failure_code = error.code if isinstance(error, TaskError) else "life_configuration_invalid"
                 routine.cancel_running()
@@ -874,19 +893,18 @@ async def _advance_life_routine_batch_async(batch: list[tuple[RoleLifeRuntime, f
             if snap is not None:
                 refreshed_items.append(snap)
         else:
-            final_actions.append((routine, to_launch, cancel_needed))
+            final_actions.append((routine, to_launch, handled_dreams, cancel_needed))
 
     if refreshed_items:
         refreshed_outcomes = await asyncio.to_thread(scan_batch, refreshed_items, check_config=False)
-        for routine, _status, to_launch, cancel_needed in refreshed_outcomes:
-            final_actions.append((routine, to_launch, cancel_needed))
+        for routine, _status, to_launch, handled_dreams, cancel_needed in refreshed_outcomes:
+            final_actions.append((routine, to_launch, handled_dreams, cancel_needed))
 
-    for routine, to_launch, cancel_needed in final_actions:
+    for routine, to_launch, handled_dreams, cancel_needed in final_actions:
         if cancel_needed:
             routine.cancel_running()
         elif not routine._closed:
-            for key, factory, timeout_seconds in to_launch:
-                routine.launch(key, factory, timeout_seconds=timeout_seconds)
+            _apply_life_routine_launches(routine, to_launch, handled_dreams)
 
 
 def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: bool, to_launch: list) -> None:
@@ -902,7 +920,8 @@ def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: 
         return
     pending = {}
     if routine.settings["reading_enabled"] and READ_KIND in routine.app.gateway.router.profiles:
-        for activity in sorted(records, key=lambda a: (a.started_at, a.activity_id)):
+        candidate_records = routine.pending_reading_activities() if records is None else records
+        for activity in sorted(candidate_records, key=lambda a: (a.started_at, a.activity_id)):
             if activity.work.kind != "reading" or activity.state not in (LifeState.PLANNED, LifeState.PAUSED):
                 continue
             source = activity.work.source
@@ -1067,10 +1086,10 @@ def stage_life_runtime(life_runtime: RoleLifeCoordinator) -> StagedOffload | Non
         return None
     if life_runtime._closed:
         return StagedOffload("skip")
-    routines = tuple(life_runtime.routines.values())
+    routines = tuple(dict.fromkeys(life_runtime.routines.values()))
     if any(not _routine_uses_defaults(routine) for routine in routines):
         return None
-    batch: list[tuple[RoleLifeRuntime, frozenset[str], bool]] = []
+    batch: list[tuple[RoleLifeRuntime, frozenset[str], bool, frozenset[str]]] = []
     for routine in routines:
         snap = _reap_and_snapshot_life_routine(routine)
         if snap is not None:
@@ -1079,18 +1098,19 @@ def stage_life_runtime(life_runtime: RoleLifeCoordinator) -> StagedOffload | Non
         return StagedOffload("skip")
 
     def scan_batch():
-        return [
-            (routine, *_scan_life_routine_sync(routine, active_workers, writing_active, check_config=True))
-            for routine, active_workers, writing_active in batch
-        ]
+        with life_runtime.election_tick():
+            return [
+                (routine, *_scan_life_routine_sync(routine, active_workers, writing_active, known_dreams, check_config=True))
+                for routine, active_workers, writing_active, known_dreams in batch
+            ]
 
     async def apply_batch(outcomes):
         refreshed_items = []
         final_actions = []
-        for routine, status, to_launch, cancel_needed in outcomes:
+        for routine, status, to_launch, handled_dreams, cancel_needed in outcomes:
             if status == "needs_refresh":
                 try:
-                    routine.refresh()
+                    await asyncio.to_thread(routine.refresh)
                 except (TaskError, ValueError, KeyError) as error:
                     routine.failure_code = error.code if isinstance(error, TaskError) else "life_configuration_invalid"
                     routine.cancel_running()
@@ -1101,22 +1121,21 @@ def stage_life_runtime(life_runtime: RoleLifeCoordinator) -> StagedOffload | Non
                 if snap is not None:
                     refreshed_items.append(snap)
             else:
-                final_actions.append((routine, to_launch, cancel_needed))
+                final_actions.append((routine, to_launch, handled_dreams, cancel_needed))
         if refreshed_items:
             refreshed_outcomes = await asyncio.to_thread(
                 lambda: [
-                    (routine, *_scan_life_routine_sync(routine, aw, wa, check_config=False))
-                    for routine, aw, wa in refreshed_items
+                    (routine, *_scan_life_routine_sync(routine, aw, wa, kd, check_config=False))
+                    for routine, aw, wa, kd in refreshed_items
                 ]
             )
-            for routine, _status, to_launch, cancel_needed in refreshed_outcomes:
-                final_actions.append((routine, to_launch, cancel_needed))
-        for routine, to_launch, cancel_needed in final_actions:
+            for routine, _status, to_launch, handled_dreams, cancel_needed in refreshed_outcomes:
+                final_actions.append((routine, to_launch, handled_dreams, cancel_needed))
+        for routine, to_launch, handled_dreams, cancel_needed in final_actions:
             if cancel_needed:
                 routine.cancel_running()
             elif not routine._closed:
-                for key, factory, timeout_seconds in to_launch:
-                    routine.launch(key, factory, timeout_seconds=timeout_seconds)
+                _apply_life_routine_launches(routine, to_launch, handled_dreams)
 
     return StagedOffload("offload", scan=scan_batch, apply=apply_batch)
 
@@ -1632,7 +1651,7 @@ def stage_self_review(sr: SelfReviewService) -> StagedOffload | None:
                     sr.next_checks[context.key] = at + timedelta(hours=1)
                     continue
                 key, _ = sr._cursor(context)
-                return context, instruction, key, at
+                return context, instruction, key, at, job
             except TaskError as error:
                 sr.results[context.key] = {"state": "blocked", "code": error.code}
                 sr._record_failure(context, "blocked", error.code, at)
@@ -1640,9 +1659,10 @@ def stage_self_review(sr: SelfReviewService) -> StagedOffload | None:
 
     def apply_self_review(chosen):
         if chosen is not None and not sr.closed and not sr.workers:
-            context, instruction, key, at = chosen
+            context, instruction, key, at, job = chosen
             sr.workers[context.key] = asyncio.create_task(
-                sr._run_scheduled(context, instruction, key, at), name="companion:self-review"
+                sr._run_scheduled(context, instruction, key, at, prepared_job=job),
+                name="companion:self-review",
             )
             sr.workers[context.key].add_done_callback(lambda done: sr.app.notify())
 
@@ -1778,25 +1798,22 @@ def stage_journal_schedule(js: JournalScheduleDriver) -> StagedOffload | None:
     if not due_items:
         return StagedOffload("skip", barrier_before=True)
 
+    from companion_v2.role_work.journal.scheduling import next_daily, resolve_due_run_day
+
     def prepare_due():
         planned = []
         remaining = capacity
         for key, schedule in due_items:
             if remaining <= 0:
                 break
-            zone = ZoneInfo(schedule.timezone)
-            local_now = now.astimezone(zone)
-            due_day = schedule.next_at.astimezone(zone).date()
+            run_day = resolve_due_run_day(schedule, now)
             updated = replace(
                 schedule,
                 next_at=next_daily(now + timedelta(microseconds=1), schedule.timezone, schedule.local_time),
             )
-            run_day = local_now.date().isoformat()
-            if due_day != local_now.date():
-                today = datetime.combine(local_now.date(), schedule.local_time, zone)
-                if today.astimezone(utc_timezone.utc) > now:
-                    planned.append((key, schedule, updated, None))
-                    continue
+            if run_day is None:
+                planned.append((key, schedule, updated, None))
+                continue
             planned.append((key, schedule, updated, run_day))
             remaining -= 1
         return planned
