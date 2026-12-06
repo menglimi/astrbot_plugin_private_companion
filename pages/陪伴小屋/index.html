@@ -26,11 +26,14 @@
         var FALLBACK="courtyard";
         var LEGACY={mist:"dawn",grove:"courtyard",coral:"dusk",light:"dawn",dark:"night"};
         var root=document.documentElement;
+        var storageGet=function(key){
+          try{var store=typeof localStorage!=="undefined"?localStorage:window.localStorage;return store&&typeof store.getItem==="function"?store.getItem(key):null;}catch(_){return null;}
+        };
         var read=function(key,allowed,fallback){
-          var value=localStorage.getItem(key);
+          var value=storageGet(key);
           return allowed.indexOf(value)>=0?value:fallback;
         };
-        var theme=localStorage.getItem("companion-v2-theme")||"";
+        var theme=storageGet("companion-v2-theme")||"";
         theme=LEGACY[theme]||theme;
         root.dataset.theme=Object.prototype.hasOwnProperty.call(THEMES,theme)?theme:FALLBACK;
         root.dataset.density=read("companion-v2-density",["compact","standard","roomy"],"standard");
@@ -60,7 +63,7 @@
       root.dataset.roomBootGif=choices[Math.floor(Math.random()*choices.length)];
     })();
   </script>
-  <link rel="stylesheet" href="bundle.css?v=5de846651975a3c4">
+  <link rel="stylesheet" href="bundle.css?v=f9c0bf7afe4c6879">
 
 
 
@@ -111,9 +114,9 @@
     <script defer src="page-motion.js?v=e5bb3f4d61c8"></script>
     <script defer src="entrance.js?v=1c482db0e24f"></script>
     <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
-    <script defer src="home-sidebar.js?v=3a2bd45ca259"></script>
+    <script defer src="home-sidebar.js?v=099718eb237a"></script>
     <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
-    <script defer src="product-page.js?v=036b1b67583a"></script>
+    <script defer src="product-page.js?v=2558428a349a"></script>
     <script defer src="confirmation-dialog.js?v=29af9be97cf0"></script>
     <script defer src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script>
     <script defer src="native-extension-management.js?v=764074f5c068"></script>
@@ -130,7 +133,7 @@
     <script defer src="perception-native-page.js?v=43819beaa915"></script>
 <script defer src="huawei-health-page.js?v=919a51313782"></script>
     <script defer src="weather-source-page.js?v=052277f1c355"></script>
-    <script defer src="perception-overview.js?v=25c33e51f901"></script>
+    <script defer src="perception-overview.js?v=794cb7da41cc"></script>
     <script defer src="reality-access.js?v=3b21efbe0880"></script>
     <script defer src="game-access.js?v=fa2d601144f4"></script>
 
@@ -145,7 +148,7 @@
     <script defer src="phone-setup.js?v=a521f3a97fe7"></script>
     <script defer src="search-engine.js?v=5b04a727956a"></script>
     <script defer src="layers-page.js?v=11cf048c2438"></script>
-    <script defer src="app.js?v=9cd6f09202c5"></script>
+    <script defer src="app.js?v=bdf66eecd4b8"></script>
     <script defer src="role-card.js?v=3c44c5e777c7"></script>
     <script defer src="room-editor.js?v=45f085ac1b99"></script>
     <script defer src="memory-page.js?v=457d3902fb86"></script>

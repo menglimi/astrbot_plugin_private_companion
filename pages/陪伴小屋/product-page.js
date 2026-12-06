@@ -330,17 +330,43 @@ window.CompanionProduct = (() => {
   const workspaceBundleLoads = new Map();
   let growthPage = null, growthCursor = null, growthBusy = false;
   const pendingGrowth = new Map();
+  function readWebStorage(kind, key) {
+    try {
+      const store = kind === "session"
+        ? (typeof sessionStorage !== "undefined" ? sessionStorage : window.sessionStorage)
+        : (typeof localStorage !== "undefined" ? localStorage : window.localStorage);
+      return store && typeof store.getItem === "function" ? store.getItem(key) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function writeWebStorage(kind, key, value) {
+    try {
+      const store = kind === "session"
+        ? (typeof sessionStorage !== "undefined" ? sessionStorage : window.sessionStorage)
+        : (typeof localStorage !== "undefined" ? localStorage : window.localStorage);
+      if (!store) return false;
+      if (value === null || value === undefined) {
+        if (typeof store.removeItem === "function") store.removeItem(key);
+      } else if (typeof store.setItem === "function") {
+        store.setItem(key, String(value));
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
   const appearance = {};
   for (const [name, spec] of Object.entries(dimensions)) {
     let value = spec.fallback;
-    try { const saved = localStorage.getItem(spec.key); if (spec.values.includes(saved)) value = saved; } catch (_) {}
+    const saved = readWebStorage("local", spec.key);
+    if (spec.values.includes(saved)) value = saved;
     appearance[name] = value;
   }
   const currentTheme = () => appearance.theme;
   /* 「跟随时段」默认关。开了之后界面主题跟着小屋当前光照走，
      但只在时段真的变了才切——每次渲染都切会把用户手选的主题冲掉。 */
-  let followLight = false;
-  try { followLight = localStorage.getItem(themeLightKey) === "on"; } catch (_) {}
+  let followLight = readWebStorage("local", themeLightKey) === "on";
   let lastSceneLight = "";
   /* AstrBot 把插件页放在 sandbox="allow-scripts" 的 iframe 里，没有
      allow-same-origin。这个 iframe 是 opaque origin，localStorage 会直接抛
@@ -447,7 +473,7 @@ window.CompanionProduct = (() => {
     if (name === "theme") crossfadeTheme(value);
     appearance[name] = value;
     if (name !== "theme") applyAppearance();
-    try { localStorage.setItem(spec.key, value); } catch (_) {}
+    writeWebStorage("local", spec.key, value);
     displayPreferencesChanged();
     if (name === "theme") sendWorkspace({kind:"theme",theme:value});
     else sendWorkspace({kind:"appearance",name,value});
@@ -456,7 +482,7 @@ window.CompanionProduct = (() => {
   function setFollowLight(on) {
     const next = !!on, changed = followLight !== next;
     followLight = next;
-    try { localStorage.setItem(themeLightKey, followLight ? "on" : "off"); } catch (_) {}
+    writeWebStorage("local", themeLightKey, followLight ? "on" : "off");
     if (changed) displayPreferencesChanged();
     return followLight;
   }
@@ -811,7 +837,7 @@ window.CompanionProduct = (() => {
     const memory = summaryCache.get(key);
     if (memory && Date.now() - memory.at <= SUMMARY_CACHE_MS) return memory;
     try {
-      const all = JSON.parse(window.sessionStorage?.getItem(SUMMARY_CACHE_KEY) || "{}");
+      const all = JSON.parse(readWebStorage("session", SUMMARY_CACHE_KEY) || "{}");
       const value = all?.[key];
       if (value && Date.now() - Number(value.at || 0) <= SUMMARY_CACHE_MS) {
         summaryCache.set(key, value);
@@ -823,10 +849,10 @@ window.CompanionProduct = (() => {
   function writeSummaryCache(key, value) {
     summaryCache.set(key, value);
     try {
-      const all = JSON.parse(window.sessionStorage?.getItem(SUMMARY_CACHE_KEY) || "{}");
+      const all = JSON.parse(readWebStorage("session", SUMMARY_CACHE_KEY) || "{}");
       all[key] = value;
       const entries = Object.entries(all).filter(([, item]) => item && Date.now() - Number(item.at || 0) <= SUMMARY_CACHE_MS).slice(-8);
-      window.sessionStorage?.setItem(SUMMARY_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+      writeWebStorage("session", SUMMARY_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
     } catch {}
   }
   function paintCachedSummary(cached) {
