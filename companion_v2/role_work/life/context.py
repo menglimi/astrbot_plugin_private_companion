@@ -349,3 +349,8 @@ class RoleLifeContextReader:
                             raise TaskError("life_context_changed", "original journal summary or fragments changed")
                     result.append(self._journal(entry, derived, excerpt=reference.get("excerpt", False)))
             return tuple(result)
+
+    def worldview_grounding(self, context, *, scene="life"):
+        """Return static role-level worldview grounding note for life/schedule/weather contexts."""
+        from companion_v2.role_work.worldview import read_worldview_instruction
+        return read_worldview_instruction(self.runtime, context, scene=scene)

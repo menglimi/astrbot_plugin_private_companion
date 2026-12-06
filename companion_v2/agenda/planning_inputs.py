@@ -291,8 +291,15 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
     if settings["planning_weather_enabled"]:
         location = configured_weather_location(settings["planning_weather_location"])
         if location == weather_location and weather is not None:
-            current_weather = planning_weather_material(weather, location, at,
-                                                        max_age=configured_weather_max_age(settings))
+            from companion_v2.role_work.worldview import read_worldview_instruction
+            weather_worldview = read_worldview_instruction(app.runtime, context, scene="weather")
+            current_weather = planning_weather_material(
+                weather,
+                location,
+                at,
+                max_age=configured_weather_max_age(settings),
+                worldview_note=weather_worldview or None,
+            )
         if current_weather is None:
             coverage["weather_unavailable"] = True
         elif used_chars + len(json.dumps(current_weather, ensure_ascii=False)) <= MATERIAL_CHARS:

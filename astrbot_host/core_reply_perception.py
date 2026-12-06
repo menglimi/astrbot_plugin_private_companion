@@ -1342,7 +1342,8 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             return
     parts[:] = [part for part in parts
                 if not (isinstance(_part_text(part), str)
-                        and _part_text(part).startswith(_CONTEXT_PREFIX))]
+                        and (_part_text(part).startswith(_CONTEXT_PREFIX)
+                             or _part_text(part).startswith("【本轮情绪底色】")))]
 
     details = {}
     original = prepared.get("native_input")
@@ -1597,21 +1598,103 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         request._companion_v2_injected_sections = injected_sections
     except Exception:
         pass
-    if not details:
-        return
-    try:
-        text = _CONTEXT_PREFIX + json.dumps(details, ensure_ascii=False, sort_keys=True,
-                                            separators=(",", ":"), allow_nan=False) + _CONTEXT_SUFFIX
-    except (TypeError, ValueError):
-        return
     from astrbot.core.agent.message import TextPart
 
-    parts.append(TextPart(text=text).mark_as_temp())
-    state["_perception_background_injected"] = bool(details.get("companion_background"))
-    state["_perception_material_injected"] = bool(
-        details.get("conversation") or details.get("expression_guidance")
-        or details.get("image_reference_material") or details.get("private_reply_context")
-        or details.get("astrbot_animated_image_understanding"))
+    if details:
+        try:
+            text = _CONTEXT_PREFIX + json.dumps(details, ensure_ascii=False, sort_keys=True,
+                                                separators=(",", ":"), allow_nan=False) + _CONTEXT_SUFFIX
+        except (TypeError, ValueError):
+            text = ""
+        if text:
+            parts.append(TextPart(text=text).mark_as_temp())
+            state["_perception_background_injected"] = bool(details.get("companion_background"))
+            state["_perception_material_injected"] = bool(
+                details.get("conversation") or details.get("expression_guidance")
+                or details.get("image_reference_material") or details.get("private_reply_context")
+                or details.get("astrbot_animated_image_understanding"))
+    await _append_reply_temperature_part(parts, prepared, application, query_text, event=event)
+
+
+async def _append_reply_temperature_part(parts, prepared, application, query_text, *, event=None):
+    """Append a <=80-char ephemeral reply-temperature undertone strictly to trailing user parts.
+
+    Never touches ``system_prompt`` (0% KV-cache penalty) and appends nothing when
+    disabled, neutral, or outside a resolved private human conversation.
+    """
+    if application is None or not isinstance(prepared, Mapping):
+        return
+    runtime = getattr(application, "runtime", None)
+    context = prepared.get("context")
+    if runtime is None or context is None:
+        return
+    try:
+        from companion_v2.relationships.affect_dynamics import AffectDynamicsStore, pair_from_context
+        from companion_v2.relationships.reply_temperature import (
+            boundary_clamp_from_harassment,
+            harassment_lookup_keys,
+            project_reply_temperature,
+        )
+
+        pair = pair_from_context(context)
+        if pair is None:
+            return
+        role_id, user_key, bot_id = pair
+        tasks = getattr(application, "tasks", None)
+        now = tasks.now() if tasks is not None and callable(getattr(tasks, "now", None)) else datetime.now(timezone.utc)
+
+        def _compute_hint():
+            store = AffectDynamicsStore(runtime)
+            settings = store.read_settings(role_id, user_key, bot_id=bot_id)
+            if not settings.enabled:
+                return ""
+            already_recorded = isinstance(prepared, dict) and bool(prepared.get("_affect_turn_recorded"))
+            if not already_recorded:
+                dynamics, _signal = store.record_turn(
+                    role_id, user_key, text=str(query_text or ""), at=now, bot_id=bot_id,
+                )
+                if isinstance(prepared, dict):
+                    prepared["_affect_turn_recorded"] = True
+            else:
+                dynamics = store.read_state(role_id, user_key, bot_id=bot_id, at=now)
+            role_mood = role_energy = None
+            role_state = getattr(application, "role_state", None)
+            if role_state is not None:
+                try:
+                    projected = role_state.read(context, at=now, injection=True)
+                    vals = projected.get("values") if isinstance(projected, dict) else None
+                    if isinstance(vals, dict):
+                        role_mood = vals.get("mood")
+                        role_energy = vals.get("energy")
+                except Exception:
+                    pass
+            sender_id, harassment_scope = harassment_lookup_keys(
+                context,
+                event_origin=getattr(event, "unified_msg_origin", None),
+            )
+            clamp = boundary_clamp_from_harassment(
+                runtime,
+                sender_id=sender_id,
+                scope=harassment_scope,
+                now_ts=now.timestamp(),
+            )
+            projection = project_reply_temperature(
+                dynamics,
+                role_mood=role_mood,
+                role_energy=role_energy,
+                boundary_clamp=clamp,
+                enabled=settings.enabled,
+                include_milestone=settings.show_milestone,
+            )
+            return projection.hint
+
+        hint = await asyncio.to_thread(_compute_hint)
+        if hint:
+            from astrbot.core.agent.message import TextPart
+
+            parts.append(TextPart(text=hint).mark_as_temp())
+    except Exception as error:
+        logger.debug("[CompanionV2] 互动情绪温度提示降级 error_type=%s", type(error).__name__)
 
 
 def _trusted_external_stt_text(event):

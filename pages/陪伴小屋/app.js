@@ -4541,10 +4541,10 @@ const SELF_PROFILE_SECTIONS=[
   ['identity','user-round','身份',['name','species','birthday','age','gender','occupation','identity','key_lore','character_extra']],
   ['appearance','scan-face','外貌',['appearance_points','hair','eyes','clothing','image_identity_hint','appearance']],
   ['personality','sparkles','性格',['personality','daily_habits']],
-  ['voice','audio-lines','口吻',['first_person','speech_style','emotional_style','social_distance','reaction_patterns','voice_examples','signature_phrases']],
+  ['voice','audio-lines','口吻',['first_person','speech_style','emotional_style','social_distance','reaction_patterns','voice_examples','signature_phrases','persona_inner_voice_prompt']],
   ['motivations','compass','动机',['motivations','core_values','desire','hobbies']],
   ['boundaries','shield-check','边界',['boundaries','taboos']],
-  ['world','globe-2','世界',['world_name','era','tone','rules','scenes','network','world_extra','world']],
+  ['world','globe-2','世界',['worldview_adaptation','worldview_custom_note','world_name','era','tone','rules','scenes','network','world_extra','world']],
   ['expression_learning','message-square-more','表达学习范围',['main_companion_subject','expression_private_source_mode','expression_private_source_subject_ids','expression_private_application_mode','expression_private_application_subject_ids']],
 ];
 /* 档案章节的页眉说明：章节切换时由 selectSelfProfileSection 就地更新。 */
@@ -4552,10 +4552,10 @@ const SELF_CHAPTER_COPY={
   identity:['第 01 章','基础身份','姓名、种族、生日、年龄感、职业与关键经历。写在这里的设定会进入新对话，并在同角色的窗口共享。'],
   appearance:['第 02 章','外貌与识别','发型、瞳色、服饰与能稳定辨认角色的识别点；图像识别线索用于头像、截图和水印。'],
   personality:['第 03 章','性格与习惯','性格描述、日常习惯与稳定反应；写得越具体，角色在陌生场景里越不容易走样。'],
-  voice:['第 04 章','表达口吻','自称、说话方式、情绪表达与口吻示例；这些是表达参考，不会覆盖原人格和边界。'],
+  voice:['第 04 章','表达口吻','自称、说话方式、情绪表达、口吻示例与日记/梦境专用的内心独白声线；内心声线只影响日记与复盘，不改动聊天缓存。'],
   motivations:['第 05 章','内在动机','重视的事、核心欲望、长期目标与爱好；用来解释角色为什么做选择。'],
   boundaries:['第 06 章','互动边界','互动边界与禁忌。它们优先于习惯和表达偏好，不被群聊里的临时要求覆盖。'],
-  world:['第 07 章','世界与场景','角色所在的世界、时代、基调与场景；世界知识用于理解设定，不替代现实事实。'],
+  world:['第 07 章','世界与场景','世界观时代适配与所在世界、时代、基调、场景；让古风或奇幻角色在日程、天气与日记里保持沉浸不串戏。'],
   expression_learning:['第 08 章','表达学习范围','限定从哪些私聊或群聊对象学习表达；只影响表达样本，不改变身份、关系和授权。'],
 };
 function selfChapterIntroMarkup(section){
@@ -7281,8 +7281,8 @@ function focusTokenTaskElement(element,{highlight=false}={}){
   if(highlight)applySearchHighlight(element);
   return true;
 }
-const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field],[data-hw-perception-field],[data-output-native-field],[data-output-scene-field],[data-native-wake-field],[data-qw-field],[data-qw-aw-field],[data-tuning-field],[data-model-field],[data-tts-field],[data-img-config-field],[data-laya-field],[data-laya-decision],[data-calendar-field],[data-profile-field]';
-const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','nativeField','perceptionField','field','stateField','guardField','balanceField','hwPerceptionField','outputNativeField','outputSceneField','nativeWakeField','qwField','qwAwField','tuningField','modelField','ttsField','imgConfigField','layaField','layaDecision','calendarField','profileField'];
+const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-self-affect-field],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field],[data-balance-field],[data-hw-perception-field],[data-output-native-field],[data-output-scene-field],[data-native-wake-field],[data-qw-field],[data-qw-aw-field],[data-tuning-field],[data-model-field],[data-tts-field],[data-img-config-field],[data-laya-field],[data-laya-decision],[data-calendar-field],[data-profile-field]';
+const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','selfAffectField','nativeField','perceptionField','field','stateField','guardField','balanceField','hwPerceptionField','outputNativeField','outputSceneField','nativeWakeField','qwField','qwAwField','tuningField','modelField','ttsField','imgConfigField','layaField','layaDecision','calendarField','profileField'];
 function matchSearchField(host,fieldName,fieldAttr=''){
   if(!host||!fieldName)return null;
   const safe=globalThis.CSS?.escape?.(fieldName)||String(fieldName).replace(/["\\]/g,'\\$&');

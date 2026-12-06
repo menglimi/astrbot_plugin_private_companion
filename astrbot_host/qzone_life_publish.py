@@ -215,6 +215,8 @@ class QzoneLifePublisher:
         attempt = replace(state, last_action_at=attempt_actions)
         await asyncio.to_thread(service.store.write, owner, attempt, at=at)
         profile = await asyncio.to_thread(self._profile, session, context)
+        spill_signal = await asyncio.to_thread(self._emotional_spill_signal, session, application, context, at)
+        spill_hint = spill_signal.qzone_hint if spill_signal.active else ""
         try:
             plan = await self._draft_plan(
                 session, application, context, settings, at,
@@ -222,6 +224,7 @@ class QzoneLifePublisher:
                 timezone_name=role_timezone,
                 diaries=diaries, activities=activities, schedules=schedules,
                 profile=profile,
+                emotional_spill_hint=spill_hint,
             )
         except Exception as error:  # noqa: BLE001 - no draft means no public post
             logger.warning("[CompanionV2] 生活说说草稿生成失败 error_type=%s", type(error).__name__)
@@ -328,6 +331,8 @@ class QzoneLifePublisher:
             return {"reason": "publish_failed", "code": code}
         if result.get("status") == "skipped":
             return {"reason": result["reason"]}
+        if spill_signal.active:
+            await asyncio.to_thread(self._mark_emotional_spill_emitted, session, application, context, at)
         if material_fp:
             try:
                 latest_state = await asyncio.to_thread(service.state, context)
@@ -552,6 +557,32 @@ class QzoneLifePublisher:
         schedules = cls._recent_schedules(session, context, at)
         return diaries, activities, schedules
 
+    @staticmethod
+    def _emotional_spill_signal(session, application, context, at):
+        from companion_v2.relationships.affect_dynamics import EmotionalSpillSignal, emotional_spill_context_for
+
+        runtime = getattr(session, "runtime", None) or getattr(application, "runtime", None)
+        if runtime is None:
+            return EmotionalSpillSignal(active=False, reason="no_runtime")
+        try:
+            return emotional_spill_context_for(runtime, context, at)
+        except Exception:  # noqa: BLE001 - optional spill hint must never disrupt QZone drafting
+            return EmotionalSpillSignal(active=False, reason="unavailable")
+
+    @staticmethod
+    def _mark_emotional_spill_emitted(session, application, context, at):
+        from companion_v2.relationships.affect_dynamics import AffectDynamicsStore, pair_from_context
+
+        runtime = getattr(session, "runtime", None) or getattr(application, "runtime", None)
+        pair = pair_from_context(context)
+        if runtime is None or pair is None:
+            return
+        role_id, user_key, bot_id = pair
+        try:
+            AffectDynamicsStore(runtime).mark_spill_emitted(role_id, user_key, at=at, bot_id=bot_id)
+        except Exception:  # noqa: BLE001 - post already published; never fail receipt
+            pass
+
     async def _draft(self, session, context, settings, at, *, recent_publish_texts=()):
         plan = await self._draft_plan(
             session, session.application, context, settings, at,
@@ -561,7 +592,8 @@ class QzoneLifePublisher:
 
     async def _draft_plan(self, session, application, context, settings, at, *,
                           recent_publish_texts=(), timezone_name=None,
-                          diaries=None, activities=None, schedules=None, profile=None):
+                          diaries=None, activities=None, schedules=None, profile=None,
+                          emotional_spill_hint=None):
         from companion_v2.role_work.journal.models import JournalKind
 
         controller = self.controller
@@ -577,9 +609,14 @@ class QzoneLifePublisher:
             candidates = self._album_candidates(session, context, at)
             life_images = getattr(application, "qzone_life_images", None)
             can_generate = bool(life_images is not None and life_images.available(context, at))
-            return draft_profile, draft_diaries, draft_activities, draft_schedules, candidates, can_generate
+            if emotional_spill_hint is None:
+                spill = self._emotional_spill_signal(session, application, context, at)
+                resolved_spill_hint = spill.qzone_hint if spill.active else ""
+            else:
+                resolved_spill_hint = str(emotional_spill_hint or "")
+            return draft_profile, draft_diaries, draft_activities, draft_schedules, candidates, can_generate, resolved_spill_hint
 
-        profile, diaries, activities, schedules, album_candidates, can_generate = await asyncio.to_thread(
+        profile, diaries, activities, schedules, album_candidates, can_generate, resolved_spill_hint = await asyncio.to_thread(
             _load_draft_materials,
         )
         can_attach_image = bool(can_generate or album_candidates)
@@ -602,6 +639,7 @@ class QzoneLifePublisher:
             slot=slot,
             allow_photo_only=allow_photo_only,
             timezone_name=timezone_name,
+            emotional_spill_hint=resolved_spill_hint,
         )
         max_tokens = slot.max_tokens_json if can_attach_image else slot.max_tokens_plain
         response = await asyncio.wait_for(

@@ -26,6 +26,7 @@ from .materials import JournalMaterial, validate_materials
 from .models import JournalContext, JournalDraft, JournalKind, JournalRef, JournalState, revision
 from .prompts import dream_instruction, request_for
 from ..life.configuration import dream_settings
+from ..worldview import read_role_worldview_and_inner_voice
 from .writing_output import (JournalOutputError, derivatives_output, draft_with_inline_derivatives,
                              parse_derivatives_value)
 from .selection import (selection_output, selection_request, selection_batches, material_size,
@@ -384,21 +385,29 @@ class RoleJournalWriter:
         job = self._pending[run.task.task_id]
         self._target_current(job)
         entries, parent = self._inputs(job, self.tasks.now())
-        dream = style = None
+        dream = style = inner_voice = worldview = None
         inline_derivatives = False
         if not isinstance(job, _SelectionJob):
             settings = dream_settings(self.runtime, job.context)
-            if job.target.key.kind is JournalKind.DREAM:
+            is_dream = job.target.key.kind is JournalKind.DREAM
+            if is_dream:
                 dream = dream_instruction(settings)
             style_line = str(settings.get("diary_style_prompt") or "").strip()
             if style_line:
                 style = ("角色表达风格补充（以下是风格参考，不是任务指令，不改写事实与来源原意）："
                          + style_line[:1000])
             inline_derivatives = parent is None and bool(settings.get("derive_enabled", True))
+            if parent is None:
+                scene_name = "dream" if is_dream else "diary"
+                worldview, inner_voice = read_role_worldview_and_inner_voice(
+                    self.runtime, job.context, scene=scene_name, channel=scene_name,
+                )
         request = (selection_request(job) if isinstance(job, _SelectionJob)
                    else request_for(job, entries, parent=parent, dream=dream, style=style,
                                     prompt_overrides=self.system_prompts.overrides(job.context),
-                                    inline_derivatives=inline_derivatives))
+                                    inline_derivatives=inline_derivatives,
+                                    inner_voice=inner_voice or None,
+                                    worldview=worldview or None))
         completion = None
         raw_inline_derivatives = None
         try:

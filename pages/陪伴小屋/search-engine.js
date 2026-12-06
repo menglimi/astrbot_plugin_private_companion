@@ -335,6 +335,9 @@
     ["技能", "内置技能", "部署技能", "技能成长", "自定义技能域", "skill", "skills", "agent skill", "companion-deployment"],
     ["gemini decision", "gemini-decision-1", "gemini_decision", "laya", "决策模型", "多模态预审"],
     ["laya", "jev", "控制中心", "决策中心", "决策控制中心", "统一配置", "laya 控制中心", "laya 决策控制中心", "一键预设"],
+    ["世界观时代适配", "世界观适配", "古风架空", "奇幻异世", "现代日常", "worldview", "worldview_adaptation"],
+    ["内心独白声线", "内心声线", "日记口吻", "梦境声线", "自省声线", "persona_inner_voice_prompt", "inner_voice"],
+    ["互动情绪温度", "回复温度", "关系弧光", "关系里程碑", "情绪外溢", "affect_dynamics", "reply_temperature"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */

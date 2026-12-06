@@ -389,6 +389,10 @@ class CalendarPlanning:
         mode_note = mode_instruction(job["mode"], density=density)
         prompt_instruction = (INTERVENTION_INSTRUCTION if job.get("intervention")
                               else INSTRUCTION + ("\n" + mode_note if mode_note else ""))
+        from companion_v2.role_work.worldview import read_worldview_instruction
+        worldview_note = read_worldview_instruction(self.runtime, context, scene="schedule")
+        if worldview_note:
+            prompt_instruction += "\n" + worldview_note
         outfit = None
         if (job["mode"] == "daily" and context.scope.kind is ScopeKind.PRIVATE
                 and job["settings"].get("planning_outfit_prompt_enabled")):

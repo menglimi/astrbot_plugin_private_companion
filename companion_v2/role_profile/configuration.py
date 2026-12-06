@@ -8,6 +8,12 @@ import re
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
+from companion_v2.role_work.worldview import (
+    DEFAULT_WORLDVIEW_MODE,
+    INNER_VOICE_MAX_CHARS,
+    WORLDVIEW_CUSTOM_MAX_CHARS,
+    WORLDVIEW_MODES,
+)
 
 
 GROUP = "role.profile"
@@ -58,6 +64,9 @@ FIELD_LIMITS = {
     "expression_private_source_subject_ids": 4000,
     "expression_private_application_mode": 16,
     "expression_private_application_subject_ids": 4000,
+    "worldview_adaptation": 16,
+    "worldview_custom_note": WORLDVIEW_CUSTOM_MAX_CHARS,
+    "persona_inner_voice_prompt": INNER_VOICE_MAX_CHARS,
     "avatar_data_url": MAX_AVATAR_DATA_URL_CHARS,
 }
 FIELD_DEFAULTS = {
@@ -65,11 +74,15 @@ FIELD_DEFAULTS = {
     "expression_private_source_subject_ids": "[]",
     "expression_private_application_mode": "all",
     "expression_private_application_subject_ids": "[]",
+    "worldview_adaptation": DEFAULT_WORLDVIEW_MODE,
+    "worldview_custom_note": "",
+    "persona_inner_voice_prompt": "",
     "avatar_data_url": "",
 }
 CONTROL_FIELDS = frozenset({"main_companion_subject", "expression_private_source_mode",
     "expression_private_source_subject_ids", "expression_private_application_mode",
-    "expression_private_application_subject_ids", "avatar_data_url"})
+    "expression_private_application_subject_ids", "worldview_adaptation",
+    "worldview_custom_note", "persona_inner_voice_prompt", "avatar_data_url"})
 TOTAL_CHAR_LIMIT = 30000
 
 
@@ -122,6 +135,11 @@ def validate_values(values):
     for name in ("expression_private_source_mode", "expression_private_application_mode"):
         if values[name] not in ("owner", "selected", "all"):
             raise ConfigurationError("role_profile_configuration_invalid", f"{name} is unsupported")
+    if values["worldview_adaptation"] not in WORLDVIEW_MODES:
+        raise ConfigurationError("role_profile_configuration_invalid", "worldview_adaptation is unsupported")
+    for name in ("worldview_custom_note", "persona_inner_voice_prompt"):
+        if "\x00" in values[name]:
+            raise ConfigurationError("role_profile_configuration_invalid", f"{name} contains unsupported control characters")
     for name in ("expression_private_source_subject_ids", "expression_private_application_subject_ids"):
         try:
             ids = json.loads(values[name])
