@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import weakref
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -37,6 +38,7 @@ RECENT_POKE_WINDOW_SECONDS = 600
 MAX_RECENT_POKE_SCOPES = 128
 LAYA_POKE_TIMEOUT_SECONDS = 2.0
 LLM_POKE_GATE_TIMEOUT_SECONDS = 8.0
+ONEBOT_ACTION_TIMEOUT_SECONDS = 10.0
 _LIGHT_POKE_TASK_KINDS = (
     "conversation.poke_reply",
     "role.expression.review",
@@ -275,8 +277,8 @@ def _has_conflicting_core_reply(controller, context, instruction, observed_at: d
 
 def _group_context_lock(application, group_key) -> asyncio.Lock:
     locks = getattr(application, "poke_context_locks", None)
-    if not isinstance(locks, dict):
-        locks = {}
+    if not isinstance(locks, weakref.WeakValueDictionary):
+        locks = weakref.WeakValueDictionary()
         try:
             setattr(application, "poke_context_locks", locks)
         except Exception:
@@ -286,6 +288,46 @@ def _group_context_lock(application, group_key) -> asyncio.Lock:
         lock = asyncio.Lock()
         locks[group_key] = lock
     return lock
+
+
+def _session_poke_lock(application, session_key) -> asyncio.Lock:
+    locks = getattr(application, "poke_session_locks", None)
+    if not isinstance(locks, weakref.WeakValueDictionary):
+        locks = weakref.WeakValueDictionary()
+        try:
+            setattr(application, "poke_session_locks", locks)
+        except Exception:
+            return asyncio.Lock()
+    lock = locks.get(session_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[session_key] = lock
+    return lock
+
+
+def _is_private_poke_blacklisted(runtime, event, route, *, at_ts: float) -> bool:
+    """Check HarassmentGuard durable blacklist for private pokes."""
+    if runtime is None or route.kind is not ScopeKind.PRIVATE:
+        return False
+    from companion_v2.relationships import harassment
+
+    candidates = []
+    origin = str(getattr(event, "unified_msg_origin", "") or "").strip()
+    if origin:
+        candidates.append(origin)
+    session_id = str(getattr(event, "session_id", "") or "").strip()
+    if session_id and session_id not in candidates:
+        candidates.append(session_id)
+    canonical = f"{route.platform_id}:FriendMessage:{route.sender}"
+    if canonical not in candidates:
+        candidates.append(canonical)
+    for scope_key in candidates:
+        try:
+            if harassment.entry_for(runtime, scope_key, route.sender, at=at_ts) is not None:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _spawn_context_stream(controller, route, context, instruction, event_key, happened_at, poker_label):
@@ -388,9 +430,12 @@ async def _poke_context_stream(controller, route, context, instruction, event_ke
             api = _transport(controller, route)
             clean_reply = generated.strip()
             try:
-                await api.call_action("send_group_msg", self_id=route.login,
-                    **{"group_id": int(route.peer)},
-                    message=[{"type": "text", "data": {"text": clean_reply}}])
+                await asyncio.wait_for(
+                    api.call_action("send_group_msg", self_id=route.login,
+                        **{"group_id": int(route.peer)},
+                        message=[{"type": "text", "data": {"text": clean_reply}}]),
+                    timeout=ONEBOT_ACTION_TIMEOUT_SECONDS,
+                )
                 _record_poke_reply(controller.session.runtime, context,
                                    text=clean_reply, sent_at=controller.now(), source="poke_b")
                 _write_context_watermark(controller.session.runtime, context, **watermark_meta)
@@ -855,11 +900,14 @@ async def _execute_poke_back(controller, event, captured, route, *, times: int,
         except (TaskError, ValueError, TypeError, AttributeError, KeyError):
             return ("partial" if back_count else False), back_count
         try:
-            await api.call_action(
-                "group_poke" if route.kind is ScopeKind.GROUP else "friend_poke",
-                self_id=route.login,
-                **({"group_id": int(route.peer)} if route.kind is ScopeKind.GROUP else {}),
-                user_id=int(route.sender),
+            await asyncio.wait_for(
+                api.call_action(
+                    "group_poke" if route.kind is ScopeKind.GROUP else "friend_poke",
+                    self_id=route.login,
+                    **({"group_id": int(route.peer)} if route.kind is ScopeKind.GROUP else {}),
+                    user_id=int(route.sender),
+                ),
+                timeout=ONEBOT_ACTION_TIMEOUT_SECONDS,
             )
         except Exception:
             return "unknown", back_count
@@ -870,33 +918,61 @@ async def _execute_poke_back(controller, event, captured, route, *, times: int,
 async def receive_poke(controller, event):
     if not is_poke_notice(event) or not controller.poke_policy.enabled:
         return None
-    async with controller._control_lock:
-        try:
+    # Hold _control_lock strictly for <1ms to capture immutable session/runtime
+    # snapshots and authenticate the notice; all DB/LLM/OneBot I/O runs outside.
+    try:
+        async with controller._control_lock:
+            if getattr(controller, "_terminated", False):
+                return None
             captured = capture_poke(controller, event)
             if captured is None:
                 return None
-            route, happened_at = captured
-            key = digest([controller.session.runtime.installation_id, route.platform_id, route.login,
+            session = controller.session
+            if session is None:
+                return None
+            runtime = session.runtime
+            application = session.application
+            policy = controller.poke_policy
+            now = controller.now()
+    except TaskError as error:
+        return Outcome.failed(error.code, str(error))
+    except (ValueError, TypeError, AttributeError, KeyError, StopIteration):
+        return Outcome.failed("host_poke_invalid", "native poke notice could not be authenticated")
+
+    route, happened_at = captured
+    session_key = (route.kind.value, route.platform_id, route.login, route.peer)
+    async with _session_poke_lock(application, session_key):
+        try:
+            if route.kind is ScopeKind.PRIVATE:
+                now_ts = now.timestamp() if hasattr(now, "timestamp") else datetime.now(timezone.utc).timestamp()
+                if await asyncio.to_thread(_is_private_poke_blacklisted, runtime, event, route, at_ts=now_ts):
+                    return Outcome.success({
+                        "state": "skipped",
+                        "replayed": False,
+                        "poke_back": False,
+                        "reason": "harassment_blocked",
+                    })
+            key = digest([runtime.installation_id, route.platform_id, route.login,
                           route.kind.value, route.peer, route.sender, happened_at])
-            receipt = require(InboxRepository(controller.session.runtime).accept(
-                consumer=CONSUMER, event_id=key, payload_hash=digest([route.kind.value, route.peer,
-                    route.sender, route.login, happened_at]), observed_at=controller.now()))
+            receipt = require(await asyncio.to_thread(
+                InboxRepository(runtime).accept,
+                consumer=CONSUMER,
+                event_id=key,
+                payload_hash=digest([route.kind.value, route.peer,
+                    route.sender, route.login, happened_at]),
+                observed_at=now,
+            ))
             if receipt.replayed:
                 return Outcome.success({"state": "replayed", "replayed": True})
             observed_at = datetime.fromtimestamp(happened_at, timezone.utc)
             context, instruction = await _authorize(controller, route, observed_at)
             poker_label = _poker_identity(route, event)
-            application = controller.session.application
-            now = controller.now()
             recent_poke_count = _track_recent_poke_count(application, route, now, record=True)
-            # Stream B starts on every accepted poke regardless of stream A's decision.
-            _spawn_context_stream(controller, route, context, instruction, key, happened_at, poker_label)
             decision = await _decide_poke_action(
                 controller, application, context, route,
                 event_key=key, at=now, poker_label=poker_label,
                 recent_poke_count=recent_poke_count,
             )
-            policy = controller.poke_policy
             scope_rate_key = f"{route.platform_id}:{route.login}:{route.kind.value}:{route.peer}"
             # The easter egg changes the count only after both actions are selected.
             super_poke_eligible = (
@@ -915,6 +991,9 @@ async def receive_poke(controller, event):
             )
             if super_poke_triggered:
                 decision = PokeDecision.from_action("reply_and_poke_back", source="super_poke_easter_egg")
+            # Only spawn context stream B when not explicitly ignored by Laya/LLM semantic judgment.
+            if not (decision.action == "ignore" and decision.source != "rules"):
+                _spawn_context_stream(controller, route, context, instruction, key, happened_at, poker_label)
             if not decision.should_reply and not decision.should_poke_back:
                 return Outcome.success({
                     "state": "skipped",
@@ -953,8 +1032,11 @@ async def receive_poke(controller, event):
             action = "send_group_msg" if route.kind is ScopeKind.GROUP else "send_private_msg"
             target = {"group_id" if route.kind is ScopeKind.GROUP else "user_id": int(route.peer)}
             try:
-                result = await api.call_action(action, self_id=route.login, **target,
-                    message=[{"type": "text", "data": {"text": reply}}])
+                result = await asyncio.wait_for(
+                    api.call_action(action, self_id=route.login, **target,
+                        message=[{"type": "text", "data": {"text": reply}}]),
+                    timeout=ONEBOT_ACTION_TIMEOUT_SECONDS,
+                )
             except Exception:
                 return Outcome.success({"state": "unknown", "replayed": False, "poke_back": False,
                                         "response_kind": response_kind,
@@ -971,8 +1053,10 @@ async def receive_poke(controller, event):
                                         "decision_source": decision.source,
                                         **({"super_poke": True} if super_poke_triggered else {})})
             if route.kind is ScopeKind.GROUP:
-                _record_poke_reply(controller.session.runtime, context,
-                                   text=reply, sent_at=controller.now(), source="poke_a")
+                await asyncio.to_thread(
+                    _record_poke_reply, runtime, context,
+                    text=reply, sent_at=controller.now(), source="poke_a",
+                )
             if not decision.should_poke_back:
                 return Outcome.success({"state": "delivered", "replayed": False, "poke_back": False,
                                         "message_id": message_id, "response_kind": response_kind,

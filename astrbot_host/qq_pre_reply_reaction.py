@@ -192,20 +192,64 @@ def _event_user_text(event: Any) -> str:
     return ""
 
 
+def _extract_turn_intent_bundle(event: Any, *, core_extra_key: str) -> Any | None:
+    """Locate an already-computed TurnIntentBundle attached to ``event`` if present."""
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return None
+    for key in ("_companion_v2_turn_intent_bundle", "turn_intent_bundle"):
+        candidate = getter(key)
+        if candidate is not None and getattr(candidate, "source", None) == "laya_bundle":
+            return candidate
+    core_state = getter(core_extra_key)
+    if isinstance(core_state, Mapping):
+        direct = core_state.get("turn_intent_bundle")
+        if direct is not None and getattr(direct, "source", None) == "laya_bundle":
+            return direct
+        prepared = core_state.get("prepared")
+        if isinstance(prepared, Mapping):
+            nested = prepared.get("turn_intent_bundle")
+            if nested is not None and getattr(nested, "source", None) == "laya_bundle":
+                return nested
+    return None
+
+
+def _emoji_from_turn_intent_bundle(bundle: Any) -> tuple[int | None, str]:
+    posture = str(getattr(bundle, "turn_posture", "casual") or "casual").strip()
+    tone = str(getattr(bundle, "turn_tone", "neutral") or "neutral").strip()
+    media = str(getattr(bundle, "media_request", "none") or "none").strip()
+    if posture in ("serious", "distressed", "hostile") or tone in ("stressed", "upset", "distant"):
+        return None, "bundle:skip"
+    if posture == "playful" or tone == "playful":
+        return MOOD_EMOJI_MAP["smile"], "bundle:smile"
+    if tone == "warm":
+        return MOOD_EMOJI_MAP["thumbs_up"], "bundle:thumbs_up"
+    if media != "none":
+        return MOOD_EMOJI_MAP["ok"], "bundle:ok"
+    return MOOD_EMOJI_MAP["thinking"], "bundle:thinking"
+
+
 async def pick_pre_reply_emoji(
     event: Any,
     settings: Mapping[str, Any],
     *,
     laya_service: Any = None,
     timeout_seconds: float = _PICKER_TIMEOUT_SECONDS,
+    core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
 ) -> tuple[int | None, str]:
-    """Choose a mood-appropriate QQ reaction emoji (or skip) via optional Laya service.
+    """Choose a mood-appropriate QQ reaction emoji (or skip) via TurnIntentBundle or optional Laya service.
 
-    Silently falls back to the configured ``settings["emoji_id"]`` whenever Laya
-    is disabled, unavailable, times out, or returns an invalid answer.
+    Reuses an existing ``TurnIntentBundle`` (0 extra RTT) when attached to the event,
+    and silently falls back to ``settings["emoji_id"]`` whenever Laya is disabled,
+    unavailable, times out, or returns an invalid answer.
     """
     default_emoji = int(settings["emoji_id"])
-    if settings.get("picker_mode") != "auto_jev" or laya_service is None:
+    if settings.get("picker_mode") != "auto_jev":
+        return default_emoji, "static"
+    bundle = _extract_turn_intent_bundle(event, core_extra_key=core_extra_key)
+    if bundle is not None:
+        return _emoji_from_turn_intent_bundle(bundle)
+    if laya_service is None:
         return default_emoji, "static"
     classify_fn = getattr(laya_service, "classify_questions", None)
     if not callable(classify_fn):
@@ -265,27 +309,66 @@ async def _send_action(bot: Any, params: Mapping[str, Any]) -> bool:
         return False
 
 
+async def _compensate_remove(bot: Any, entry: dict[str, Any], *, reason: str = "late_clear") -> bool:
+    settings = entry["settings"]
+    applied_emoji = entry.get("applied_emoji_id", settings["emoji_id"])
+    if entry.get("removed") or not settings["clear_after_reply"] or applied_emoji is None:
+        return False
+    entry["removed"] = True
+    params = _params(entry["message_id"], settings, value=False, emoji_id=applied_emoji)
+    ok = await _send_action(bot, params)
+    if ok:
+        logger.info("[CompanionV2] QQ 表情预回应已补偿撤销 event_message_id=%s reason=%s",
+                    entry["message_id"], reason)
+    return ok
+
+
+async def _send_static_reaction(bot: Any, entry: dict[str, Any]) -> bool:
+    if entry.get("cleared"):
+        return False
+    settings = entry["settings"]
+    emoji_id = entry["applied_emoji_id"]
+    entry["send_started"] = True
+    params = _params(entry["message_id"], settings, value=True, emoji_id=emoji_id)
+    ok = await _send_action(bot, params)
+    if ok:
+        entry["applied"] = True
+        if entry.get("clear_finished") and not entry.get("removed"):
+            await _compensate_remove(bot, entry, reason="late_clear")
+    return ok
+
+
 async def _pick_and_send_reaction(
     bot: Any,
     event: Any,
     entry: dict[str, Any],
     *,
     laya_service: Any,
+    core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
 ) -> bool:
     settings = entry["settings"]
-    emoji_id, source = await pick_pre_reply_emoji(event, settings, laya_service=laya_service)
+    emoji_id, source = await pick_pre_reply_emoji(
+        event, settings, laya_service=laya_service, core_extra_key=core_extra_key,
+    )
     entry["picker_source"] = source
+    if entry.get("cleared"):
+        entry["applied_emoji_id"] = None
+        return False
     if emoji_id is None:
         entry["applied_emoji_id"] = None
         logger.info("[CompanionV2] QQ 表情预回应按语义跳过 event_message_id=%s source=%s",
                     entry["message_id"], source)
         return False
     entry["applied_emoji_id"] = emoji_id
+    entry["send_started"] = True
     params = _params(entry["message_id"], settings, value=True, emoji_id=emoji_id)
     ok = await _send_action(bot, params)
     if ok:
+        entry["applied"] = True
         logger.info("[CompanionV2] QQ 表情预回应已贴 event_message_id=%s emoji_id=%s source=%s",
                     entry["message_id"], emoji_id, source)
+        if entry.get("clear_finished") and not entry.get("removed"):
+            await _compensate_remove(bot, entry, reason="late_clear")
     return ok
 
 
@@ -299,7 +382,8 @@ async def apply_pre_reply_reaction(
     """命中回复时贴「处理中」或语气匹配表情。返回是否安排了贴表情动作。
 
     真正的 OneBot 调用（以及可选的 Laya 选表情）放在后台 task 里，避免在 LLM 请求前
-    增加额外往返。收尾时 ``clear_pre_reply_reaction`` 会等这个 task，保证不会「先撤后贴」。
+    增加额外往返。收尾时 ``clear_pre_reply_reaction`` 会通过 ``cleared`` 标记与补偿撤销
+    保证绝不会「先撤后贴」或残留卡死表情。
     """
     try:
         settings = read_settings(config)
@@ -315,24 +399,32 @@ async def apply_pre_reply_reaction(
         message_id = _inbound_message_id(event)
         if message_id is None:
             return False
+        has_bundle = _extract_turn_intent_bundle(event, core_extra_key=core_extra_key) is not None
+        use_picker = settings["picker_mode"] == "auto_jev" and (laya_service is not None or has_bundle)
         entry: dict[str, Any] = {
             "bot": bot,
             "message_id": message_id,
             "settings": settings,
             "applied_emoji_id": settings["emoji_id"],
             "picker_source": "static",
+            "use_picker": use_picker,
+            "send_started": False,
+            "applied": False,
+            "cleared": False,
+            "clear_finished": False,
+            "removed": False,
             "apply_task": None,
             "timeout_task": None,
         }
         event.set_extra(STATE_EXTRA, entry)
         loop = asyncio.get_running_loop()
-        use_picker = settings["picker_mode"] == "auto_jev" and laya_service is not None
         if use_picker:
             entry["apply_task"] = loop.create_task(
-                _pick_and_send_reaction(bot, event, entry, laya_service=laya_service))
+                _pick_and_send_reaction(
+                    bot, event, entry, laya_service=laya_service, core_extra_key=core_extra_key,
+                ))
         else:
-            params = _params(message_id, settings, value=True)
-            entry["apply_task"] = loop.create_task(_send_action(bot, params))
+            entry["apply_task"] = loop.create_task(_send_static_reaction(bot, entry))
             logger.info("[CompanionV2] QQ 表情预回应已贴 event_message_id=%s emoji_id=%s",
                         message_id, settings["emoji_id"])
         entry["timeout_task"] = loop.create_task(
@@ -357,7 +449,7 @@ async def _timeout_clear(event: Any, seconds: float) -> None:
 
 
 async def clear_pre_reply_reaction(event: Any, *, reason: str = "reply_sent") -> bool:
-    """回复发出（或不回复/超时）时撤销表情；幂等、异常隔离。"""
+    """回复发出（或不回复/超时）时撤销表情；幂等、异常隔离、零残留。"""
     try:
         entry = event.get_extra(STATE_EXTRA)
         if not isinstance(entry, dict):
@@ -365,27 +457,46 @@ async def clear_pre_reply_reaction(event: Any, *, reason: str = "reply_sent") ->
         event.set_extra(STATE_EXTRA, None)
         _PENDING.pop(id(event), None)
 
-        apply_task = entry.get("apply_task")
-        applied = False
-        if apply_task is not None:
-            if apply_task.done():
-                applied = bool(apply_task.result()) if not apply_task.cancelled() else False
-            else:
-                try:
-                    applied = bool(await asyncio.wait_for(
-                        asyncio.shield(apply_task), timeout=_APPLY_WAIT_SECONDS))
-                except Exception:
-                    applied = False
-
         timeout_task = entry.get("timeout_task")
         current = asyncio.current_task()
         if timeout_task is not None and timeout_task is not current and not timeout_task.done():
             timeout_task.cancel()
 
+        apply_task = entry.get("apply_task")
+        applied = bool(entry.get("applied"))
+        if apply_task is not None:
+            if apply_task.done():
+                if not apply_task.cancelled():
+                    try:
+                        applied = applied or bool(apply_task.result())
+                    except Exception:
+                        pass
+            elif entry.get("use_picker") and not entry.get("send_started"):
+                # Laya picker has not dispatched OneBot yet: cancel immediately so we never stick an emoji late.
+                entry["cleared"] = True
+                apply_task.cancel()
+                try:
+                    await apply_task
+                except BaseException:
+                    pass
+                applied = bool(entry.get("applied"))
+            else:
+                try:
+                    applied = bool(await asyncio.wait_for(
+                        asyncio.shield(apply_task), timeout=_APPLY_WAIT_SECONDS)) or bool(entry.get("applied"))
+                except Exception:
+                    entry["cleared"] = True
+                    entry["clear_finished"] = True
+                    applied = bool(entry.get("applied"))
+
+        entry["cleared"] = True
         settings = entry["settings"]
         applied_emoji = entry.get("applied_emoji_id", settings["emoji_id"])
-        if not applied or not settings["clear_after_reply"] or applied_emoji is None:
+        if not applied or entry.get("removed") or not settings["clear_after_reply"] or applied_emoji is None:
+            if not applied:
+                entry["clear_finished"] = True
             return False
+        entry["removed"] = True
         params = _params(entry["message_id"], settings, value=False, emoji_id=applied_emoji)
         ok = await _send_action(entry["bot"], params)
         if ok:

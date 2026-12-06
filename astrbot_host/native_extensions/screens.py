@@ -113,8 +113,12 @@ class ScreenAdopter:
             VersionRef(invocation.invocation_id, 1), now), invocation.context.audience,
             digest(payload), payload)
         from ..media import inspect_image
+        allow_raw_images = (
+            native_turn(invocation.parent_task_id)
+            and invocation.context.scope.kind is not ScopeKind.GROUP
+        )
         return ExternalToolResponse(invocation.invocation_id, invocation.context.key,
             invocation.arguments_hash, invocation.descriptor.binding, native.state, native.effect,
             source=source, operation_id=native.operation_id, receipt_ref=native.receipt_ref,
-            images=(inspect_image(image.content, 0),) if native_turn(invocation.parent_task_id) else (),
+            images=(inspect_image(image.content, 0),) if allow_raw_images else (),
             dependencies=(bound.source,))

@@ -144,7 +144,6 @@ class QzoneWebAPI:
             uploads = command.get("images", [])
             if not isinstance(uploads, list) or len(uploads) > 9:
                 raise TaskError("qzone_image_invalid", "每条说说最多选择 9 张图片")
-            images = []
             app = (
                 access.application
                 if access is not None
@@ -152,25 +151,31 @@ class QzoneWebAPI:
             )
             planner_runtime = access.runtime if access is not None else getattr(app, "runtime", None)
             planner = self._planner(planner_runtime) if planner_runtime is not None else self._planner()
-            for upload in uploads:
-                if not isinstance(upload, dict) or set(upload) - {"data_url", "name", "image_id"}:
-                    raise TaskError("qzone_image_invalid", "图片参数无效")
-                if upload.get("image_id"):
-                    if upload.get("data_url"):
-                        raise TaskError("qzone_image_invalid", "单张图片不能同时指定相册与本地文件")
-                    selected, _ = album_images(app, context, at, [upload["image_id"]], planner=planner)
-                    images.extend(selected)
-                else:
-                    images.append(PublishImage.from_data_url(upload.get("data_url")))
-            if candidate_id:
-                images.append(candidate_image(app, context, at, candidate_id, planner))
-            elif image_id or image_ids:
-                selected, candidates = album_images(
-                    app, context, at, [image_id] if image_id else image_ids, planner=planner
-                )
-                images.extend(selected)
-                candidate_id = candidates[0] if len(candidates) == 1 else ""
-            images = image_batch(images)
+
+            def _prepare_publish_images():
+                prepared_images = []
+                resolved_candidate = candidate_id
+                for upload in uploads:
+                    if not isinstance(upload, dict) or set(upload) - {"data_url", "name", "image_id"}:
+                        raise TaskError("qzone_image_invalid", "图片参数无效")
+                    if upload.get("image_id"):
+                        if upload.get("data_url"):
+                            raise TaskError("qzone_image_invalid", "单张图片不能同时指定相册与本地文件")
+                        selected, _ = album_images(app, context, at, [upload["image_id"]], planner=planner)
+                        prepared_images.extend(selected)
+                    else:
+                        prepared_images.append(PublishImage.from_data_url(upload.get("data_url")))
+                if resolved_candidate:
+                    prepared_images.append(candidate_image(app, context, at, resolved_candidate, planner))
+                elif image_id or image_ids:
+                    selected, candidates = album_images(
+                        app, context, at, [image_id] if image_id else image_ids, planner=planner
+                    )
+                    prepared_images.extend(selected)
+                    resolved_candidate = candidates[0] if len(candidates) == 1 else ""
+                return image_batch(prepared_images), resolved_candidate
+
+            images, candidate_id = await asyncio.to_thread(_prepare_publish_images)
             refs.extend(image.source_id for image in images if image.source_id)
             receipt = await service.publish(
                 context, text=str(command.get("text") or ""),
@@ -186,8 +191,9 @@ class QzoneWebAPI:
     async def album(self):
         def read_album(session, runtime, access, service, at, username, cursor):
             from companion_v2.references.management import ReferenceMaterialManagement
+            operator = self._authorize_operator(runtime, access, username, at, action="capability.view")
             return ReferenceMaterialManagement(session.application).album(
-                self._operator_for(runtime, username, at), session.profile.target, at=at, cursor=cursor)
+                operator, session.profile.target, at=at, cursor=cursor)
         return await self._run_read(read_album, include_cursor=True)
 
     async def refresh(self):
@@ -340,7 +346,12 @@ class QzoneWebAPI:
         from companion_v2.qzone.inbox import CommentInbox
         from companion_v2.qzone.service import owner_key
 
-        credential = await service.transport.credential()
+        credential_fn = service.transport.credential
+        account_id = str(getattr(getattr(context, "scope", None), "account_id", "") or "").strip()
+        if account_id and self._accepts_kwarg(credential_fn, "self_id"):
+            credential = await credential_fn(self_id=account_id)
+        else:
+            credential = await credential_fn()
         target_runtime = runtime if runtime is not None else self.controller.runtime
         session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
         app = application if application is not None else getattr(session, "application", None)

@@ -298,6 +298,28 @@ class QzoneLifePublisher:
             if not publish_text:
                 await asyncio.to_thread(self._schedule_retry, service, context, attempt, at, settings)
                 return {"reason": "draft_unavailable"}
+        if publish_text:
+            from companion_v2.qzone.service import _private_nicknames_for_role
+            from companion_v2.sources.privacy import public_text_guard
+
+            blocked_terms = await asyncio.to_thread(
+                _private_nicknames_for_role,
+                getattr(service, "runtime", None),
+                context,
+            )
+            if public_text_guard(publish_text, extra_blocked_terms=blocked_terms).blocked:
+                cleaned = await self._rewrite_privacy_draft(
+                    session, publish_text, profile=profile,
+                    style=settings.get("life_publish_style_prompt", ""),
+                )
+                if cleaned and not public_text_guard(cleaned, extra_blocked_terms=blocked_terms).blocked:
+                    publish_text = cleaned
+                else:
+                    logger.warning("[CompanionV2] 生活说说草稿命中隐私防火墙，放弃本轮发布")
+                    await asyncio.to_thread(
+                        self._schedule_retry, service, context, attempt, at, settings, defer_interval=True,
+                    )
+                    return {"reason": "qzone_privacy_leak_blocked"}
         if self._closed or getattr(application, "state", "") != "running":
             return {"reason": "host_not_running"}
         live_contexts = await asyncio.to_thread(self._target_contexts, session, at)
@@ -335,11 +357,13 @@ class QzoneLifePublisher:
             await asyncio.to_thread(self._mark_emotional_spill_emitted, session, application, context, at)
         if material_fp:
             try:
-                latest_state = await asyncio.to_thread(service.state, context)
-                await asyncio.to_thread(
-                    service.store.write,
-                    owner, note_material_fingerprint(latest_state, material_fp), at=at,
-                )
+                def _persist_material_fp():
+                    latest_state = service.state(context)
+                    service.store.write(
+                        owner, note_material_fingerprint(latest_state, material_fp), at=at,
+                    )
+
+                await asyncio.to_thread(_persist_material_fp)
             except Exception:  # noqa: BLE001 - post already succeeded; never fail delivery receipt
                 pass
             self._skipped_worthy_fingerprints.pop(owner, None)
@@ -663,19 +687,42 @@ class QzoneLifePublisher:
             allow_photo_only=allow_photo_only,
         )
 
+    async def _rewrite_privacy_draft(self, session, text: str, *, profile=None, style: str = "") -> str:
+        provider = self._draft_provider(self.controller, session)
+        if provider is None:
+            return ""
+        try:
+            request = life_publish.build_privacy_cleanup_request(text, profile=profile, style=style)
+            response = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=request["prompt"],
+                    system_prompt=request["system"],
+                    contexts=[],
+                    max_tokens=220,
+                ),
+                timeout=DRAFT_TIMEOUT_SECONDS,
+            )
+            return str(getattr(response, "completion_text", response) or "").strip()
+        except Exception:  # noqa: BLE001 - failed cleanup aborts publishing
+            return ""
+
     @staticmethod
     async def _prepare_images(application, context, plan, *, at, operation_key):
         life_images = getattr(application, "qzone_life_images", None)
         if plan.image_source == "album" and plan.album_image_id:
             try:
                 from companion_v2.qzone.images import album_images
-                images, _ = album_images(application, context, at, [plan.album_image_id])
+                images, _ = await asyncio.to_thread(
+                    album_images, application, context, at, [plan.album_image_id],
+                )
                 refs = tuple(image.source_id for image in images if image.source_id)
                 return images, refs
             except Exception as error:  # noqa: BLE001 - fall back to generation or text-only
                 logger.warning("[CompanionV2] 生活说说相册配图读取失败 error_type=%s", type(error).__name__)
                 if not (plan.image_prompt and life_images is not None
-                        and life_images.available(context, at, include_character=plan.include_character)):
+                        and await asyncio.to_thread(
+                            life_images.available, context, at, include_character=plan.include_character,
+                        )):
                     return (), ()
         if plan.image_source in ("generate", "album") and plan.image_prompt and life_images is not None:
             try:
@@ -735,7 +782,8 @@ class QzoneLifePublisher:
                         continue
                     body = entry.draft.body.strip()
                     if body:
-                        entries.append({"local_date": head.key.local_date, "body": body})
+                        from companion_v2.sources.privacy import redact_public_text
+                        entries.append({"local_date": head.key.local_date, "body": redact_public_text(body)})
                         if len(entries) >= limit:
                             break
         except Exception:  # noqa: BLE001 - no diary is a valid drafting context
@@ -760,14 +808,15 @@ class QzoneLifePublisher:
                     continue
                 if activity.work is not None and activity.work.context_key != context.key:
                     continue
+                from companion_v2.sources.privacy import redact_public_text
                 entry = {
                     "state": activity.state.value,
-                    "description": activity.description,
-                    "checkpoint": activity.checkpoint,
+                    "description": redact_public_text(activity.description),
+                    "checkpoint": redact_public_text(activity.checkpoint),
                     "updated_at": observed.isoformat() if observed is not None else "",
                 }
                 if activity.reading is not None and activity.reading.reflection:
-                    entry["reflection"] = activity.reading.reflection
+                    entry["reflection"] = redact_public_text(activity.reading.reflection)
                 items.append(entry)
             return tuple(items)
         except Exception:  # noqa: BLE001 - optional life context
@@ -789,10 +838,11 @@ class QzoneLifePublisher:
             for item in page.get("items") or ():
                 if item.get("kind") != "role_plan" or item.get("state") == "cancelled":
                     continue
+                from companion_v2.sources.privacy import redact_public_text
                 items.append({
                     "state": item.get("state", ""),
-                    "title": item.get("title", ""),
-                    "detail": item.get("detail", ""),
+                    "title": redact_public_text(item.get("title", "")),
+                    "detail": redact_public_text(item.get("detail", "")),
                     "start": item.get("start", ""),
                     "end": item.get("end", ""),
                 })

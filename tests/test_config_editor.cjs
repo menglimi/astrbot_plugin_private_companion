@@ -2320,7 +2320,7 @@ test('the role dossier maps profile fields onto the purpose-built controls', () 
   assert.deepEqual(plain(profile.chipOptions.species.options),
     ['人类', '精灵', '仿生人', 'AI', '兽人']);
   assert.deepEqual(plain(profile.segmentedChoices), [
-    'expression_private_source_mode', 'expression_private_application_mode']);
+    'worldview_adaptation', 'expression_private_source_mode', 'expression_private_application_mode']);
   assert.deepEqual(plain(profile.choices.expression_private_source_mode),
     {owner: '主要陪伴对象', selected: '指定对象', all: '所有获准私聊'});
   assert.equal(profile.sections.at(-1).id, 'expression_learning');

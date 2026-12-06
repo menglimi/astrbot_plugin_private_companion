@@ -741,17 +741,37 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     def role_state():
         from companion_v2.conversation.state_context import ConversationStateContext
+        from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
         from .core_reply_extra_slimmer import window_role_state_schedule
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
         if not materials:
             return ""
+        is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
+        if is_group_scope:
+            sanitized = []
+            for item in materials:
+                if item.purpose == "role_state" and isinstance(item.payload, str):
+                    try:
+                        doc = json.loads(item.payload)
+                        if isinstance(doc, dict) and isinstance(doc.get("simulation"), Mapping):
+                            doc["simulation"] = PrivacyBoundaryEnforcer.strip_private_role_state(
+                                doc["simulation"], scope_kind=ScopeKind.GROUP,
+                            )
+                            item = ContextContribution(
+                                item.contribution_id, item.owner, item.purpose, item.state,
+                                encode(doc), item.source,
+                            )
+                    except (TypeError, ValueError):
+                        pass
+                sanitized.append(item)
+            materials = tuple(sanitized)
         base_instruction = (
             owner.base_instruction(materials)
             if callable(getattr(owner, "base_instruction", None))
             else ConversationStateContext.base_instruction(materials)
         )
-        guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if "reply_cycle" in prompt_overrides else {}
+        guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if ("reply_cycle" in prompt_overrides and not is_group_scope) else {}
         return _material_section(
             "角色当前状态",
             base_instruction + owner.instruction(materials, **guidance),

@@ -1,5 +1,6 @@
 """Map a host-authenticated Dashboard administrator to a separate V2 human identity."""
 
+import asyncio
 from datetime import datetime, timezone
 
 from companion_v2.execution.models import TaskError, digest, require
@@ -125,4 +126,32 @@ def require_controller_management_operator(
         scope_id=scope_id,
         action=action,
         allow_api_key=allow_api_key,
+    )
+
+
+async def authorize_dashboard_request(
+    controller,
+    *,
+    username=None,
+    allow_api_key=False,
+    scope_id="page.management",
+    action="memory.manage",
+    require_runtime=False,
+    runtime_missing_code="staging_not_initialized",
+    runtime_missing_reason="load the V2 profile first",
+):
+    """Unified async Dashboard RBAC entry point (runs SQLite checks off the event loop)."""
+    if username is None:
+        from astrbot.api.web import request
+        username = current_request_username(request)
+    return await asyncio.to_thread(
+        require_controller_management_operator,
+        controller,
+        username,
+        scope_id=scope_id,
+        action=action,
+        allow_api_key=allow_api_key,
+        require_runtime=require_runtime,
+        runtime_missing_code=runtime_missing_code,
+        runtime_missing_reason=runtime_missing_reason,
     )

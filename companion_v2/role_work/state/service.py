@@ -441,7 +441,15 @@ class RoleStateService:
             link(self.runtime, reference, dependencies, at)
         return json.loads(encode(reference))
 
-    def _project(self, record, values, at, *, context, cycle_at=None, authority_at=None, control_validated=False):
+    def _project(self, record, values, at, *, context, cycle_at=None, authority_at=None, control_validated=False,
+                 scope_kind=None):
+        from companion_v2.foundation.refs import ScopeKind
+        from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
+
+        effective_scope_kind = (
+            scope_kind if scope_kind is not None
+            else getattr(getattr(context, "scope", None), "kind", None)
+        )
         result = {**record, "values": dict(record["values"])}
         result.pop("body_shared", None)
         result.pop("cycle_shared", None)
@@ -472,7 +480,7 @@ class RoleStateService:
             clock = None
             result["values"]["cycle"] = None
             result.pop("cycle_feeling", None)
-        if clock and values["cycle_enabled"]:
+        if clock and values["cycle_enabled"] and effective_scope_kind is not ScopeKind.GROUP:
             result["cycle_timeline"] = cycle.project(clock, cycle_at or at, discomfort_enabled=values["cycle_discomfort_enabled"])
             if clock["applicability"] != "applicable":
                 result["values"]["cycle"] = None
@@ -497,6 +505,8 @@ class RoleStateService:
             result.pop("cycle_feeling", None)
         result["values"]["conditions"] = live_conditions
         result.pop("sources")
+        if effective_scope_kind is ScopeKind.GROUP:
+            result = PrivacyBoundaryEnforcer.strip_private_role_state(result, scope_kind=ScopeKind.GROUP)
         return result
 
     def activity_context(self, context, *, references=None, partial=False):

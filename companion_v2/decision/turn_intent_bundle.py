@@ -17,38 +17,21 @@ from typing import Any
 
 from .contract import REPLY_INTENTS, REPLY_STYLES
 from .prompt import DECISION_QUESTIONS
+from .schemas import (
+    GROUP_MOOD_CHOICES,
+    HOST_TOOL_HINT_CHOICES,
+    MEDIA_REQUEST_CHOICES,
+    MEMORY_RECALL_NEED_CHOICES,
+    PRIVATE_CLOSING_INTENT_CHOICES,
+    STICKER_PREF_SIGNAL_CHOICES,
+    TURN_POSTURE_CHOICES,
+    TURN_TONE_CHOICES,
+    VOICE_LANG_CHOICES,
+    WAKE_URGENCY_CHOICES,
+)
 
 
 BUNDLE_SCHEMA_VERSION = "turn_intent_bundle.v1"
-
-TURN_POSTURE_CHOICES = ("casual", "playful", "serious", "distressed", "hostile")
-MEDIA_REQUEST_CHOICES = (
-    "none",
-    "text_only",
-    "voice",
-    "voice_sing",
-    "image_gen",
-    "image_edit",
-    "sticker",
-    "qq_bubble_react",
-)
-TURN_TONE_CHOICES = ("warm", "neutral", "playful", "stressed", "upset", "distant")
-MEMORY_RECALL_NEED_CHOICES = ("none", "light", "deep")
-
-STICKER_PREF_SIGNAL_CHOICES = ("none", "opt_out", "opt_in", "explicit_request")
-VOICE_LANG_CHOICES = ("auto", "zh", "ja", "en")
-WAKE_URGENCY_CHOICES = ("normal", "urgent", "quiet_respect")
-PRIVATE_CLOSING_INTENT_CHOICES = ("continue", "closing", "playful_goodnight")
-GROUP_MOOD_CHOICES = ("calm", "playful_tease", "heated", "help_request")
-HOST_TOOL_HINT_CHOICES = (
-    "none",
-    "recall_query",
-    "camera_peek",
-    "alarm_control",
-    "relay_confirm",
-    "relay_reject",
-    "map_look",
-)
 
 CORE_HEADS = ("turn_posture", "media_request", "turn_tone", "memory_recall_need")
 CONDITIONAL_HEADS = (

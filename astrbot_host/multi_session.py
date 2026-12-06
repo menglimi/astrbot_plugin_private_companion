@@ -1012,32 +1012,84 @@ class MultiHostSession:
                 raise
 
     async def _private_group_context(self, context, captured):
-        """Bounded private-dialogue material for the current group speaker only.
+        """Bounded, redacted private-dialogue awareness for the current group speaker only.
 
-        The setting is per relationship and the private conversation is looked up
-        from AstrBot's own conversation manager by the speaker's native account.
-        Other group members and other private contacts are never queried.
+        Strictly verifies ``(platform, account_id, bot_id, role_id)`` alignment before
+        reading AstrBot's private conversation history so multi-bot / multi-persona
+        deployments can never cross-read another role's private chat. All text passes
+        through ``redact_public_text``. Summary mode records whether the two
+        sides interacted recently.
         """
         from companion_v2.foundation.refs import ScopeKind
+        from companion_v2.sources.privacy import redact_public_text
         if context.scope.kind is not ScopeKind.GROUP:
             return ""
-        settings = getattr(getattr(self.application, "messages", None), "acquaintance", None)
-        settings = getattr(settings, "settings", None)
-        if settings is None:
+        settings_owner = getattr(getattr(self.application, "messages", None), "acquaintance", None)
+        settings_owner = getattr(settings_owner, "settings", None)
+        if settings_owner is None:
             return ""
         try:
-            values = settings.read(context)
+            values = settings_owner.read(context)
         except Exception:
             return ""
         mode = str(values.get("person.private_group_context_mode") or "base").strip().lower()
         if mode not in ("summary", "transparent"):
             return ""
         native = str(getattr(context.actor.principal, "native_account_id", "") or "").strip()
-        platform = str(context.scope.platform or "default")
+        platform = str(getattr(context.scope, "platform", "") or "default").strip()
+        account_id = str(getattr(context.scope, "account_id", "") or "").strip()
+        bot_id = str(getattr(context.scope, "bot_id", "") or "").strip()
+        role_id = str(getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or "").strip()
         if not native:
             return ""
-        manager = getattr(getattr(self, "bridge", None), "context", None)
-        manager = getattr(manager, "conversation_manager", None)
+        # Enforce strict (platform, account_id, bot_id, role_id) boundary when host
+        # routing metadata is present, preventing cross-bot / cross-persona reads.
+        host_settings = getattr(self, "settings", None)
+        bridge = getattr(self, "bridge", None)
+        confirmed_scope = None
+        if host_settings is not None:
+            if not platform or not account_id or not bot_id:
+                return ""
+            private_lookup = getattr(host_settings, "private_target", None)
+            if callable(private_lookup):
+                private_target = private_lookup(platform, account_id, native)
+                if private_target is None:
+                    return ""
+                if (str(getattr(private_target, "platform_id", "") or "") != platform
+                        or str(getattr(private_target, "account_id", "") or "") != account_id
+                        or str(getattr(private_target, "bot_id", "") or "") != bot_id):
+                    return ""
+                authority = getattr(self, "authority", None)
+                if authority is not None and role_id:
+                    try:
+                        stored = authority.read("host.multi.active:" + private_target.target_id)
+                        if stored:
+                            doc = json.loads(stored) if isinstance(stored, str) else stored
+                            private_scope = ScopeRef.restore(doc)
+                            if (private_scope.kind is not ScopeKind.PRIVATE
+                                    or private_scope.native_scope_id != native
+                                    or private_scope.platform != platform
+                                    or private_scope.account_id != account_id
+                                    or private_scope.bot_id != bot_id):
+                                return ""
+                            res = authority.personas.resolve(private_scope, observed_at=self.now())
+                            if res.failure is not None:
+                                return ""
+                            active_role = res.unwrap().binding.role.subject_id
+                            canonical = getattr(host_settings, "canonical_role_id", None)
+                            active_norm = canonical(active_role) if callable(canonical) else active_role
+                            current_norm = canonical(role_id) if callable(canonical) else role_id
+                            if not active_norm or active_norm != current_norm:
+                                return ""
+                            confirmed_scope = private_scope
+                    except Exception:
+                        return ""
+        accounts = getattr(bridge, "accounts", None)
+        if isinstance(accounts, Mapping) and account_id and bot_id:
+            account = accounts.get((platform, account_id))
+            if account is not None and str(getattr(account, "bot_id", "") or "") != bot_id:
+                return ""
+        manager = getattr(getattr(bridge, "context", None), "conversation_manager", None)
         if manager is None:
             return ""
         umo = f"{platform}:FriendMessage:{native}"
@@ -1046,9 +1098,57 @@ class MultiHostSession:
                                               operation="private_group_context_conversation")
             if not cid:
                 return ""
+            if mode == "transparent" and (
+                confirmed_scope is None or confirmed_scope.conversation_id != f"astrbot-conversation:{cid}"
+            ):
+                return ""
             conversation = await bounded_native_lookup(manager.get_conversation(umo, cid),
                                                       operation="private_group_context_history")
-            raw = conversation.history if conversation is not None else []
+            if conversation is None:
+                return ""
+            native_user = getattr(conversation, "user_id", None)
+            if (native_user or mode == "transparent") and native_user != umo:
+                return ""
+            # Verify conversation-level persona/bot/account binding when exposed by host.
+            conv_bot = str(getattr(conversation, "bot_id", "") or "").strip()
+            conv_account = str(getattr(conversation, "account_id", "") or "").strip()
+            conv_role = str(getattr(conversation, "role_id", "") or "").strip()
+            if conv_bot and bot_id and conv_bot != bot_id:
+                return ""
+            if conv_account and account_id and conv_account != account_id:
+                return ""
+            if conv_role and role_id and conv_role != role_id:
+                return ""
+            conv_persona = str(getattr(conversation, "persona_id", "") or "").strip()
+            if conv_persona and role_id:
+                if host_settings is not None:
+                    personas = getattr(host_settings, "personas", ()) or ()
+                    bot_mappings = [
+                        item for item in personas
+                        if getattr(item, "bot_id", None) == bot_id
+                    ]
+                    if bot_mappings:
+                        canonical = getattr(host_settings, "canonical_role_id", None)
+                        matched = next(
+                            (item for item in bot_mappings if getattr(item, "persona_id", None) == conv_persona),
+                            None,
+                        )
+                        if matched is None:
+                            return ""
+                        mapped_role = str(getattr(matched, "role_id", "") or "")
+                        mapped_norm = canonical(mapped_role) if callable(canonical) else mapped_role
+                        current_norm = canonical(role_id) if callable(canonical) else role_id
+                        if mapped_norm and current_norm and mapped_norm != current_norm:
+                            return ""
+                else:
+                    bridge_personas = getattr(bridge, "personas", None)
+                    if isinstance(bridge_personas, Mapping) and bot_id:
+                        projection = bridge_personas.get((bot_id, conv_persona))
+                        if projection is not None:
+                            proj_role = str(getattr(getattr(projection, "role", None), "subject_id", "") or "")
+                            if proj_role and proj_role != role_id:
+                                return ""
+            raw = conversation.history
             history = raw if isinstance(raw, list) else json.loads(raw or "[]")
         except Exception:
             return ""
@@ -1084,10 +1184,16 @@ class MultiHostSession:
             text = " ".join(str(content or "").split())
             if not text:
                 continue
-            rows.append(("用户" if role == "user" else "角色", text[:300]))
+            if mode == "summary":
+                return "角色与当前发言者近期有私聊互动。"
+            sanitized = redact_public_text(text)
+            rows.append((role, sanitized[:300]))
+        if not rows:
+            return ""
         lines = []
         used = 0
-        for label, text in reversed(rows):
+        for role, text in reversed(rows):
+            label = "用户" if role == "user" else "角色"
             line = f"{label}：{text}"
             if used + len(line) > limit:
                 break

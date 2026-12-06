@@ -639,14 +639,19 @@ class ModelWebAPI:
 
     async def catalog(self):
         """Read the live AstrBot text provider list without requiring V2 runtime."""
+        from .management_identity import authorize_dashboard_request
         from .web_api import outcome_response
         try:
             username = request.username
-            if type(username) is not str or not username.strip() or username.startswith("api_key:"):
-                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            await authorize_dashboard_request(
+                self.controller,
+                username=username,
+                allow_api_key=False,
+                require_runtime=False,
+            )
             if request.query:
                 raise TaskError("model_request_invalid", "model catalog does not accept query overrides")
-            providers = text_provider_catalog(self.controller)
+            providers = await asyncio.to_thread(text_provider_catalog, self.controller)
             return {"status": "ok", "data": {"providers": providers, "source": "astrbot.provider_manager"}}
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -1830,13 +1835,16 @@ class ModelWebAPI:
             data = _document(await request.body(), {"revision", "changes"}, limit=16000)
             if type(data["changes"]) is not dict:
                 raise ValueError("invalid Laya changes")
-            async with self.controller._control_lock:
-                self._authorized()
+
+            def _save(*_args):
                 service = self._laya_service()
                 service.save(data["revision"], data["changes"])
                 payload = service.status()
                 payload.setdefault("astrbot_decision", astrbot_decision_catalog(getattr(self.controller, "context", None)))
-                return self._response(Outcome.success(payload))
+                return payload
+
+            payload = await self._run_authorized_read(_save)
+            return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
         except (LayaSettingsError, ValueError, TypeError, KeyError, UnicodeError,
@@ -1869,10 +1877,13 @@ class ModelWebAPI:
         service = None
         try:
             _document(await request.body(), set(), limit=1024)
-            async with self.controller._control_lock:
-                self._authorized()
-                service = self._laya_service()
-                service.set_trace(source="probe")
+
+            def _prep(*_args):
+                svc = self._laya_service()
+                svc.set_trace(source="probe")
+                return svc
+
+            service = await self._run_authorized_read(_prep)
             async with self._laya_lock:
                 result = await service.test()
             return self._response(Outcome.success(result))
@@ -1891,10 +1902,13 @@ class ModelWebAPI:
             data = _document(await request.body(), {"facts"}, limit=32000)
             if type(data["facts"]) is not dict:
                 raise ValueError("facts must be an object")
-            async with self.controller._control_lock:
-                self._authorized()
-                service = self._laya_service()
-                service.set_trace(source="dashboard_preview")
+
+            def _prep(*_args):
+                svc = self._laya_service()
+                svc.set_trace(source="dashboard_preview")
+                return svc
+
+            service = await self._run_authorized_read(_prep)
             async with self._laya_lock:
                 result = await service.decide(data["facts"])
             return self._response(Outcome.success(result))

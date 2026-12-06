@@ -663,7 +663,7 @@ window.CompanionConfigEditors = (() => {
         cross_window_group_identity_enabled: "群聊中仅告诉角色“这个成员也和你私聊过”，不暴露私聊内容。",
         cross_window_peer_minutes: "统计“群里还有几个人在说话”的短窗口。",
         cross_window_peer_reply_minutes: "统计“有人接你之前的话”的回看窗口。",
-        private_group_context_mode: "只对当前群发言人本人生效；基础档只给熟人卡摘要，私聊摘要/通透档才读取该用户私聊历史。",
+        private_group_context_mode: "基础档使用熟人卡摘要。私聊摘要档仅提示是否有近期私聊互动。通透档会向群聊模型提供当前发言者已核验会话中的脱敏片段。",
         private_group_context_minutes: "只读取这段时间内的私聊；超出部分不进入群聊上下文。",
         private_group_context_chars: "摘要总字数上限；越长越占上下文，也越容易暴露私密细节。",
       },

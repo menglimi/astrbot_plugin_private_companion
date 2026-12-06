@@ -8,6 +8,25 @@ from copy import deepcopy
 from typing import Any
 
 from .contract import DECISION_FIELDS
+from .schemas import (
+    FOLLOWUP_RELATION_CHOICES,
+    GROUP_REPEAT_WORTHY_CHOICES,
+    HARASSMENT_TRIAGE_CHOICES,
+    IMAGE_REVIEW_RUBRIC_CHOICES,
+    INTERVENTION_CHOICES,
+    MULTIMODAL_GATE_CHOICES,
+    PASSIVE_POSTURE_CHOICES,
+    POKE_ACTION_CHOICES,
+    POKE_CONTEXT_GATE_CHOICES,
+    PRIVATE_CLOSING_CHOICES,
+    PROACTIVE_JUDGE_PRESCREEN_CHOICES,
+    QQ_REACTION_CHOICES,
+    QZONE_GATE_CHOICES,
+    STATE_DELTA_CHOICES,
+    STICKER_APPROPRIATE_CHOICES,
+    TURN_COMPLETENESS_CHOICES,
+    VISUAL_SCENE_WORTHY_CHOICES,
+)
 
 
 DECISION_QUESTIONS = {
@@ -106,17 +125,6 @@ INTERVENTION_QUESTION = {
     }
 }
 
-INTERVENTION_CHOICES = frozenset({"none", "state", "calendar", "both"})
-
-TURN_COMPLETENESS_CHOICES = frozenset({"complete", "unfinished", "uncertain"})
-
-PASSIVE_POSTURE_CHOICES = frozenset({
-    "casual_banter",
-    "emotional_comfort",
-    "practical_task",
-    "brief_ack",
-})
-
 PASSIVE_POSTURE_QUESTION = {
     "turn_posture": {
         "type": "choice",
@@ -137,14 +145,6 @@ PASSIVE_POSTURE_QUESTION = {
 }
 
 
-
-STICKER_APPROPRIATE_CHOICES = frozenset({"appropriate", "inappropriate"})
-VISUAL_SCENE_WORTHY_CHOICES = frozenset({"worthy", "skip"})
-
-MULTIMODAL_GATE_CHOICES = {
-    "sticker_appropriate": STICKER_APPROPRIATE_CHOICES,
-    "visual_scene_worthy": VISUAL_SCENE_WORTHY_CHOICES,
-}
 
 MULTIMODAL_GATE_QUESTIONS = {
     "sticker_appropriate": {
@@ -216,8 +216,6 @@ def render_multimodal_gate_state(facts, question_key):
     return json.dumps({"facts": model_facts, "decision_fields": [question_key]},
                       ensure_ascii=False, separators=(",", ":"))
 
-STATE_DELTA_CHOICES = frozenset({"yes", "no"})
-
 STATE_DELTA_QUESTION = {
     "state_delta_present": {
         "type": "choice",
@@ -254,8 +252,6 @@ TURN_COMPLETENESS_QUESTION = {
     }
 }
 
-POKE_ACTION_CHOICES = frozenset({"ignore", "poke_back_only", "reply_only", "reply_and_poke_back"})
-
 POKE_ACTION_QUESTION = {
     "poke_action": {
         "type": "choice",
@@ -271,8 +267,6 @@ POKE_ACTION_QUESTION = {
         },
     }
 }
-
-POKE_CONTEXT_GATE_CHOICES = frozenset({"join", "skip"})
 
 POKE_CONTEXT_GATE_QUESTION = {
     "poke_context_join": {
@@ -464,12 +458,6 @@ def render_turn_completeness_state(facts):
     return json.dumps({"facts": model_facts, "decision_fields": ["turn_state"]},
                       ensure_ascii=False, separators=(",", ":"))
 
-
-QZONE_GATE_CHOICES = {
-    "post_worthy": frozenset({"post", "skip"}),
-    "draft_quality": frozenset({"natural_moment", "ai_diary_essay"}),
-    "comment_triage": frozenset({"reply", "like_only", "skip"}),
-}
 
 QZONE_GATE_QUESTIONS = {
     "post_worthy": {
@@ -870,7 +858,6 @@ def render_model_state(state: str) -> str:
 # Ecosystem high-ROI single-head Laya / Gemini Decision gate definitions
 # ---------------------------------------------------------------------------
 
-HARASSMENT_TRIAGE_CHOICES = frozenset({"safe", "playful", "boundary_push", "harassment"})
 HARASSMENT_TRIAGE_QUESTION = {
     "harassment_triage": {
         "type": "choice",
@@ -904,7 +891,6 @@ def render_harassment_triage_state(text: str, *, recent_messages=()) -> str:
                       ensure_ascii=False, separators=(",", ":"))
 
 
-IMAGE_REVIEW_RUBRIC_CHOICES = frozenset({"pass", "reject_artifact", "reject_mismatch", "reject_nsfw"})
 IMAGE_REVIEW_RUBRIC_QUESTION = {
     "image_review_verdict": {
         "type": "choice",
@@ -947,7 +933,6 @@ def render_image_review_rubric_state(*, sensitivity: str = "balanced", prompt_hi
                       ensure_ascii=False, separators=(",", ":"))
 
 
-PROACTIVE_JUDGE_PRESCREEN_CHOICES = frozenset({"send", "drop", "needs_rewrite"})
 PROACTIVE_JUDGE_PRESCREEN_QUESTION = {
     "proactive_judge_triage": {
         "type": "choice",
@@ -995,7 +980,6 @@ def render_proactive_judge_prescreen_state(entry: dict) -> str:
                       ensure_ascii=False, separators=(",", ":"))
 
 
-QQ_REACTION_CHOICES = frozenset({"thinking", "ok", "thumbs_up", "celebrate", "surprised", "smile", "skip"})
 QQ_PRE_REPLY_REACTION_QUESTION = {
     "qq_reaction_emoji": {
         "type": "choice",
@@ -1029,7 +1013,6 @@ def render_qq_pre_reply_reaction_state(user_text: str, *, scope_kind: str = "pri
                       ensure_ascii=False, separators=(",", ":"))
 
 
-PRIVATE_CLOSING_CHOICES = frozenset({"continue_chat", "natural_close", "soft_ack_close"})
 PRIVATE_CLOSING_QUESTION = {
     "private_closing_intent": {
         "type": "choice",
@@ -1073,7 +1056,6 @@ def render_private_closing_state(
                       ensure_ascii=False, separators=(",", ":"))
 
 
-FOLLOWUP_RELATION_CHOICES = frozenset({"supplement", "new_topic", "closing_ack"})
 FOLLOWUP_RELATION_QUESTION = {
     "followup_relation": {
         "type": "choice",
@@ -1102,7 +1084,6 @@ def render_followup_relation_state(followup_text: str, *, active_turn_text: str 
                       ensure_ascii=False, separators=(",", ":"))
 
 
-GROUP_REPEAT_WORTHY_CHOICES = frozenset({"join_meme", "interrupt_playful", "skip_serious"})
 GROUP_REPEAT_WORTHY_QUESTION = {
     "group_repeat_worthy": {
         "type": "choice",

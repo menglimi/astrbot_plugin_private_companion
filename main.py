@@ -2220,6 +2220,20 @@ class PrivateCompanionV2StagingPlugin(Star):
                 self._record_no_reply(event, "group_llm_blocked", origin_key=origin_key,
                                       channel=channel, event_ref=event_ref, stage="admission")
                 return
+            group_now = self.staging.now()
+            group_mentions, _ = self._harassment_features(event)
+            flood = self._harassment_guard().check_group_member(
+                scope=self._harassment_scope(event),
+                user_id=self._harassment_user(event),
+                text=str(getattr(event, "message_str", "") or ""),
+                mentions=group_mentions,
+                now=group_now.timestamp() if hasattr(group_now, "timestamp") else None,
+            )
+            if flood.get("blocked"):
+                suppress_default_reply(event)
+                self._record_no_reply(event, "group_member_flood_cooldown", origin_key=origin_key,
+                                      channel=channel, event_ref=event_ref, stage="admission")
+                return
         if channel == "private":
             try:
                 private_zero_token = await receive_zero_token_command(
