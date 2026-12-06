@@ -35,6 +35,126 @@ QQ_RECORD_PART_PACE_SECONDS = 0.65
 _IN_MANAGED_CORE_DELIVERY: ContextVar[Any] = ContextVar(
     "_companion_v2_in_managed_core_delivery", default=None
 )
+# Per-session tail tasks ensuring background post-text media (whole-reply TTS
+# and separate-after reaction stickers) always deliver in turn order without
+# holding AstrBot's session lock across synthesis latency.
+_SESSION_POST_DELIVERY_CHAINS: dict[str, asyncio.Task[Any]] = {}
+
+
+def _post_delivery_session_key(event: Any, state: Mapping[str, Any] | None = None) -> str:
+    origin = getattr(event, "unified_msg_origin", None)
+    if isinstance(origin, str) and origin.strip():
+        return origin.strip()
+    prepared = state.get("prepared") if isinstance(state, Mapping) else None
+    if isinstance(prepared, Mapping):
+        context = prepared.get("context")
+        scope = getattr(context, "scope", None)
+        if scope is not None:
+            platform = getattr(scope, "platform", "") or ""
+            kind = getattr(getattr(scope, "kind", None), "value", getattr(scope, "kind", "")) or ""
+            session_id = getattr(scope, "session_id", "") or getattr(scope, "conversation_id", "") or ""
+            if session_id:
+                return f"{platform}:{kind}:{session_id}"
+    return f"event:{id(event)}"
+
+
+def enqueue_session_post_delivery(
+    event: Any,
+    state: dict[str, Any],
+    coro_factory: Callable[[], Awaitable[Any]],
+) -> asyncio.Task[Any]:
+    """Queue a per-session ordered background post-text delivery task."""
+    key = _post_delivery_session_key(event, state)
+    previous = _SESSION_POST_DELIVERY_CHAINS.get(key)
+
+    async def _run() -> Any:
+        if previous is not None and not previous.done():
+            try:
+                await previous
+            except BaseException:
+                pass
+        try:
+            return await coro_factory()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("[CompanionV2] 异步后置媒体投递异常 session=%s", key, exc_info=True)
+            return None
+
+    task: asyncio.Task[Any] = asyncio.create_task(_run())
+    _SESSION_POST_DELIVERY_CHAINS[key] = task
+    state["_post_delivery_task"] = task
+
+    def _cleanup(done: asyncio.Task[Any]) -> None:
+        if _SESSION_POST_DELIVERY_CHAINS.get(key) is done:
+            _SESSION_POST_DELIVERY_CHAINS.pop(key, None)
+        if not done.cancelled():
+            try:
+                done.exception()
+            except Exception:
+                pass
+
+    task.add_done_callback(_cleanup)
+    return task
+
+
+async def await_core_reply_post_delivery(event: Any, *, timeout: float | None = None) -> Any:
+    """Await any background post-text voice/reaction task scheduled for *event*."""
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    task = state.get("_post_delivery_task") if isinstance(state, dict) else None
+    if task is None:
+        return None
+    if timeout is not None:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+    return await task
+
+
+async def drain_or_cancel_post_delivery_chains(timeout: float = 2.0) -> int:
+    """Gracefully drain active per-session post-delivery chains, cancelling stragglers on shutdown."""
+    drained = 0
+    wait_budget = max(0.0, float(timeout))
+    deadline = time.monotonic() + wait_budget
+    while True:
+        snapshot = tuple(_SESSION_POST_DELIVERY_CHAINS.values())
+        pending = [task for task in snapshot if not task.done()]
+        if not pending:
+            break
+        remaining = deadline - time.monotonic()
+        done: set[asyncio.Task[Any]] = set()
+        still_pending: set[asyncio.Task[Any]] = set(pending)
+        if remaining > 0:
+            try:
+                done, still_pending = await asyncio.wait(pending, timeout=remaining)
+            except asyncio.CancelledError:
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                _SESSION_POST_DELIVERY_CHAINS.clear()
+                raise
+        for task in done:
+            drained += 1
+            if not task.cancelled():
+                try:
+                    task.exception()
+                except Exception:
+                    pass
+        if still_pending:
+            for task in still_pending:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*still_pending, return_exceptions=True)
+            drained += len(still_pending)
+            break
+    # Clear any completed/stray references so shutdown always leaves the registry empty.
+    for task in tuple(_SESSION_POST_DELIVERY_CHAINS.values()):
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            drained += 1
+    _SESSION_POST_DELIVERY_CHAINS.clear()
+    return drained
 
 
 @contextmanager
@@ -986,6 +1106,195 @@ def prepare_core_reply_event(
                 pass
             return True, send_result
 
+        async def _send_deferred_media_chain(
+            chain: Any,
+            *,
+            is_voice: bool = False,
+            is_reaction: bool = False,
+        ) -> bool:
+            from astrbot.core.message.components import Record
+            from .core_reply_behavior import observe_core_behavior_delivery
+            from .core_reply_idempotency import record_core_reply_delivery
+            from .core_reply_media_delivery import (
+                is_optional_singing_message,
+                native_reply_messages,
+                native_wire_message,
+            )
+            from .core_reply_voice import commit_pending_voice_claim, release_pending_voice_claim
+
+            if chain is None:
+                return False
+            parts = native_reply_messages(event, chain)
+            delivered_any = False
+            for part in parts:
+                if state.get("silent_suppressed") or state.get("recall_aborted"):
+                    if is_voice and not delivered_any:
+                        release_pending_voice_claim(event)
+                    return delivered_any
+                if private_reply_interrupted(state, has_media=True):
+                    if is_voice and not delivered_any:
+                        release_pending_voice_claim(event)
+                    return delivered_any
+                current_has_record = any(
+                    isinstance(component, Record) for component in getattr(part, "chain", ())
+                )
+                await _pace_qq_send(current_has_record=current_has_record)
+                try:
+                    await authorize_delivery()
+                    wire = await native_wire_message(event, part)
+                    assert_core_reply_connection(event)
+                except BaseException:
+                    if is_voice and not delivered_any:
+                        release_pending_voice_claim(event)
+                    raise
+                if private_reply_interrupted(state, has_media=True):
+                    if is_voice and not delivered_any:
+                        release_pending_voice_claim(event)
+                    return delivered_any
+                state["send_attempts"] += 1
+                notify_delivery("started")
+                observe_core_behavior_delivery(event, part, "started")
+                try:
+                    send_result = await state["_original_send"](wire)
+                except BaseException:
+                    state["send_unknown"] += 1
+                    notify_delivery("unknown")
+                    observe_core_behavior_delivery(event, part, "unknown")
+                    raise
+                if send_result is False:
+                    if is_voice and not delivered_any:
+                        release_pending_voice_claim(event)
+                    if is_optional_singing_message(part):
+                        observe_core_behavior_delivery(event, part, "failed")
+                        break
+                    state["send_failed"] += 1
+                    notify_delivery("failed")
+                    observe_core_behavior_delivery(event, part, "failed")
+                    return delivered_any
+                delivered_any = True
+                _record_qq_send(had_record=current_has_record)
+                state["send_returns"] += 1
+                record_core_reply_delivery(event, part)
+                if current_has_record:
+                    commit_pending_voice_claim(event)
+                notify_delivery("returned")
+                observe_core_behavior_delivery(event, part, "returned")
+                if is_reaction:
+                    try:
+                        from .core_reply_reaction_delivery import observe_core_reaction_returned
+                        observe_core_reaction_returned(event, part, submit=state.get("media_submit"))
+                    except Exception:
+                        pass
+            return delivered_any
+
+        async def deliver_post_text_media(
+            *,
+            voice_spec: dict[str, Any] | None = None,
+            deliver_reaction: bool = False,
+        ) -> None:
+            """Synthesize and deliver optional whole-reply voice and reaction sticker in order."""
+            if state.get("silent_suppressed") or state.get("recall_aborted"):
+                return
+            if private_reply_interrupted(state, has_media=True):
+                return
+            from .core_reply_reaction_delivery import prepare_deferred_core_reaction_image
+            from .core_reply_voice import release_pending_voice_claim, synthesize_deferred_whole_voice
+
+            voice_task: asyncio.Task[Any] | None = None
+            reaction_task: asyncio.Task[Any] | None = None
+
+            if voice_spec is not None and callable(voice_spec.get("renderer")):
+                voice_task = asyncio.create_task(
+                    synthesize_deferred_whole_voice(
+                        event,
+                        state["prepared"],
+                        visible_text=voice_spec.get("visible_text", ""),
+                        spans=voice_spec.get("spans", ()),
+                        singing=bool(voice_spec.get("singing", False)),
+                        renderer=voice_spec["renderer"],
+                        delivery=voice_spec.get("delivery"),
+                        authorize=authorize_delivery,
+                    )
+                )
+            if deliver_reaction:
+                signal = state.get("_private_input_signal")
+                if signal is None or not signal.is_set():
+                    reaction_task = asyncio.create_task(
+                        prepare_deferred_core_reaction_image(event, authorize=authorize_delivery)
+                    )
+
+            try:
+                if voice_task is not None:
+                    try:
+                        voice_chain = await voice_task
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        release_pending_voice_claim(event)
+                        logger.warning(
+                            "[CompanionV2] 异步整轮语音准备跳过 event_ref=%s error_type=%s",
+                            state["prepared"].get("event_ref", "unknown"),
+                            type(error).__name__,
+                        )
+                        voice_chain = None
+                    if voice_chain is not None:
+                        try:
+                            await _send_deferred_media_chain(voice_chain, is_voice=True)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as error:
+                            release_pending_voice_claim(event)
+                            logger.warning(
+                                "[CompanionV2] 异步整轮语音发送跳过 event_ref=%s error_type=%s",
+                                state["prepared"].get("event_ref", "unknown"),
+                                type(error).__name__,
+                            )
+
+                if reaction_task is not None:
+                    try:
+                        reaction_chain = await reaction_task
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        logger.warning(
+                            "[CompanionV2] 异步表情附件准备跳过 event_ref=%s error_type=%s",
+                            state["prepared"].get("event_ref", "unknown"),
+                            type(error).__name__,
+                        )
+                        reaction_chain = None
+                    if reaction_chain is not None:
+                        signal = state.get("_private_input_signal")
+                        if signal is None or not signal.is_set():
+                            try:
+                                await _send_deferred_media_chain(reaction_chain, is_reaction=True)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as error:
+                                logger.warning(
+                                    "[CompanionV2] 异步表情附件发送跳过 event_ref=%s error_type=%s",
+                                    state["prepared"].get("event_ref", "unknown"),
+                                    type(error).__name__,
+                                )
+            finally:
+                for pending_task in (voice_task, reaction_task):
+                    if pending_task is not None and not pending_task.done():
+                        pending_task.cancel()
+                        await asyncio.gather(pending_task, return_exceptions=True)
+
+        def dispatch_post_text_delivery(
+            *,
+            voice_spec: dict[str, Any] | None = None,
+            deliver_reaction: bool = False,
+        ) -> asyncio.Task[Any]:
+            return enqueue_session_post_delivery(
+                event,
+                state,
+                lambda: deliver_post_text_media(
+                    voice_spec=voice_spec,
+                    deliver_reaction=deliver_reaction,
+                ),
+            )
+
         async def guarded_send(message: Any, *args: Any, **kwargs: Any) -> Any:
             if getattr(message, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
                 return await state["_original_send"](message, *args, **kwargs)
@@ -1055,7 +1364,7 @@ def prepare_core_reply_event(
                 object.__setattr__(message, "_companion_v2_voice_source", voice_source)
             if not native_tool_checked and should_drop_native_tool_response(event, message):
                 return None
-            if sent_core_text(message).strip():
+            if not state.get("_async_post_text_delivery") and sent_core_text(message).strip():
                 from .core_reply_reaction_delivery import prefetch_core_reaction_image
                 prefetch_core_reaction_image(event, message, authorize=state["_authorize_media_prefetch"])
             callback = state.get("prepare_send")
@@ -1149,7 +1458,11 @@ def prepare_core_reply_event(
                 except Exception:
                     pass
             # Consume the optional image only after the primary output is sent.
-            if any(sent_core_text(part).strip() for part in outbound_parts):
+            # Managed incremental streams dispatch deferred media in a
+            # per-session background task instead so session locks release
+            # immediately after text delivery.
+            if (not state.get("_async_post_text_delivery")
+                    and any(sent_core_text(part).strip() for part in outbound_parts)):
                 delivered_attachment, attachment_result = await deliver_deferred_reaction(*args, **kwargs)
                 if delivered_attachment:
                     result = attachment_result
@@ -1348,8 +1661,14 @@ def prepare_core_reply_event(
         state["_notify_delivery"] = notify_delivery
         state["_notify_sent"] = notify_sent
         state["_deliver_deferred_reaction"] = deliver_deferred_reaction
+        state["_dispatch_post_text_delivery"] = dispatch_post_text_delivery
 
     state.pop("_text_presentation", None)
+    state.pop("_post_delivery_task", None)
+    state.pop("_streaming_boundary", None)
+    state.pop("_async_post_text_delivery", None)
+    state.pop("_voice_async_whole_deferred", None)
+    state.pop("_voice_async_runtime", None)
     state.pop("_text_presentation_removed", None)
     state.pop("_trailing_meta", None)
     state.pop("_prepared_decoration", None)
@@ -1546,6 +1865,12 @@ def restore_core_reply_event(event: Any) -> None:
     state.pop("_private_reply_history", None)
     state.pop("_active_provider_request", None)
     unregister_active_core_reply(event)
+    if "_orig_platform_meta" in state:
+        orig_meta = state.pop("_orig_platform_meta")
+        try:
+            event.platform_meta = orig_meta
+        except Exception:
+            pass
     event.send = state["_original_send"]
     original_streaming = state.get("_original_send_streaming")
     if callable(original_streaming):
@@ -1560,6 +1885,12 @@ def finish_core_reply_presence(event: Any, *, force=False) -> None:
         return
     if not force and (state.get("_presence_agent_running") or state.get("_presence_stream_active")):
         return
+    if force and "_orig_platform_meta" in state:
+        orig_meta = state.pop("_orig_platform_meta")
+        try:
+            event.platform_meta = orig_meta
+        except Exception:
+            pass
     state["_presence_finished"] = True
     from .core_reply_reaction_delivery import cancel_core_reaction_prefetch
     from .core_reply_voice import cancel_pending_core_voice_segment_prefetch

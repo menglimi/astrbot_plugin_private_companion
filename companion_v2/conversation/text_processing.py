@@ -1019,6 +1019,18 @@ class InternalExpressionProtocolFilter:
             self._block_close_pattern = _stream_close_pattern(close_family)
         return "".join(visible)
 
+    def flush_segment(self):
+        """Flush safe pending plain text before an inline non-text component without ending the stream."""
+        if self._inside_block or not self._pending:
+            return ""
+        if _STREAM_TRUNCATED_CONTROL_HEAD.match(self._pending) is not None:
+            return ""
+        pending = self._pending
+        self._pending = ""
+        visible = []
+        self._emit_visible(visible, pending)
+        return "".join(visible)
+
     def finish(self):
         """End the stream, preserving sentinels trapped in an unclosed protocol tail."""
         pending = self._pending

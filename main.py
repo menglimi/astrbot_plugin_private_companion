@@ -2897,13 +2897,25 @@ class PrivateCompanionV2StagingPlugin(Star):
                                                 question="", fetch_errors=()):
         """Try visual video understanding (native Gemini / OpenAI relay + compression), then sample frames on failure."""
         from pathlib import Path
+        import threading
+        import time
         from astrbot.core.agent.message import TextPart
         from companion_v2.conversation.media.models import MAX_TURN_BYTES, MAX_TURN_FRAMES
-        from companion_v2.conversation.media.video.models import MAX_TURN_VIDEO_MS, MAX_VIDEOS, MAX_VIDEO_BYTES
+        from companion_v2.conversation.media.video.models import (
+            MAX_DECODE_FRAMES,
+            MAX_DECODE_PIXELS,
+            MAX_TURN_VIDEO_MS,
+            MAX_VIDEOS,
+            MAX_VIDEO_BYTES,
+            MAX_VIDEO_MS,
+        )
         from .astrbot_host.core_reply_perception import neutralize_video_placeholder
+        from .astrbot_host.video.compressor import MAX_DATA_URI_BYTES
         from .astrbot_host.video.container import inspect_container
         from .astrbot_host.video.core_understanding import (
             select_native_video_routes, summarize_original_video)
+        from .astrbot_host.video.decoder import (
+            DEFAULT_FALLBACK_TOTAL_TIMEOUT_S, sample_fallback_video_frames)
         from .astrbot_host.video.loader import decode_video
 
         parts = getattr(request, "extra_user_content_parts", None)
@@ -2922,7 +2934,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         fusion = self._video_fusion()
         staged = []
         pending_frame_videos = []
-        fallback_source_bytes = 0
+        fallback_deadline = time.monotonic() + DEFAULT_FALLBACK_TOTAL_TIMEOUT_S
         native_count = 0
 
         for number, entry in enumerate(originals, 1):
@@ -2972,12 +2984,43 @@ class PrivateCompanionV2StagingPlugin(Star):
 
             decoded_video = None
             candidate = outcome.prepared_bytes or content
-            if 0 < len(candidate) <= MAX_VIDEO_BYTES:
+            if 0 < len(candidate) <= MAX_DATA_URI_BYTES:
                 try:
-                    movie = await asyncio.to_thread(inspect_container, candidate)
-                    if getattr(movie, "duration_ms", 0) <= MAX_TURN_VIDEO_MS:
-                        decoded_video = await decode_video(candidate, position)
-                        fallback_source_bytes += len(candidate)
+                    movie = await asyncio.to_thread(
+                        inspect_container,
+                        candidate,
+                        max_duration_ms=MAX_TURN_VIDEO_MS,
+                        enforce_decode_budget=False,
+                    )
+                    movie_duration = getattr(movie, "duration_ms", 0)
+                    movie_frames = getattr(movie, "frame_count", 0)
+                    movie_width = getattr(movie, "width", 0)
+                    movie_height = getattr(movie, "height", 0)
+                    if movie_duration <= MAX_TURN_VIDEO_MS:
+                        within_full_decode_budget = (
+                            len(candidate) <= MAX_VIDEO_BYTES
+                            and movie_duration <= MAX_VIDEO_MS
+                            and movie_frames <= MAX_DECODE_FRAMES
+                            and movie_width * movie_height * movie_frames <= MAX_DECODE_PIXELS
+                        )
+                        if within_full_decode_budget:
+                            decoded_video = await decode_video(candidate, position)
+                        else:
+                            remaining_fallback_s = fallback_deadline - time.monotonic()
+                            cancel_event = threading.Event()
+                            try:
+                                decoded_video = await asyncio.to_thread(
+                                    sample_fallback_video_frames,
+                                    candidate,
+                                    position,
+                                    max_bytes=MAX_DATA_URI_BYTES,
+                                    max_duration_ms=MAX_TURN_VIDEO_MS,
+                                    total_timeout_s=remaining_fallback_s,
+                                    cancel_event=cancel_event,
+                                )
+                            except asyncio.CancelledError:
+                                cancel_event.set()
+                                raise
                 except Exception as error:
                     logger.warning("[CompanionV2] 视频抽帧失败 event_ref=%s position=%s code=%s",
                                    prepared.get("event_ref"), position,
@@ -3012,7 +3055,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                 )
 
         total_frame_count = sum(len(video.frames) for _num, video, _ph in pending_frame_videos)
-        total_frame_bytes = fallback_source_bytes + sum(
+        # Only actual PNG frame payloads delivered to the LLM count toward MAX_TURN_BYTES;
+        # the unsent source MP4 is independently bounded by MAX_DATA_URI_BYTES.
+        total_frame_bytes = sum(
             len(frame.content)
             for _num, video, _ph in pending_frame_videos
             for frame in video.frames
@@ -3780,6 +3825,11 @@ class PrivateCompanionV2StagingPlugin(Star):
 
         await _run_cleanup("QQ 预回复表情", _cancel_pre_reply)
 
+        async def _drain_post_delivery() -> None:
+            from .astrbot_host.core_reply import drain_or_cancel_post_delivery_chains
+            await drain_or_cancel_post_delivery_chains(timeout=2.0)
+
+        await _run_cleanup("异步后置媒体投递", _drain_post_delivery)
         notices = tuple(getattr(self, "_silent_core_notices", ()))
         if notices:
             async def _cancel_notices() -> None:

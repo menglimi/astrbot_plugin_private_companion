@@ -76,6 +76,10 @@
     image_position: {after_text: "文字后", before_text: "文字前"},
     video_understanding_oversize_action: {compress: "自动压缩后再发送", truncate: "截断至最大时长并压缩", reject: "超出限制时直接拒收"},
   };
+  const replyHelps = {
+    streaming: "开启后会边生成边逐条发气泡；开启整段语音或表情包时文字照常先发，语音和表情包在文字发完后顺手补发，不再整轮干等。",
+    streaming_mode: "默认推荐「边生成边发送」：边生成边逐条发气泡，整段语音与文字后表情包会在文字发完后顺手补发；仅语音或文字前发语音/表情包时会自动收齐。",
+  };
   /* 主回复页已经停用「整段回复」，并把旧值 all 视为句中去重。
      成员页复用同一份回复设置，历史值读回时也要先归一，否则下拉框会
      多出一个原始英文选项，甚至在下一次修改其他字段时把旧值继续写回。 */
@@ -1121,6 +1125,9 @@
         [item.id, [item.id, item.model, item.voice].filter(Boolean).join(" · ")])),
     } : null;
     wrapper.append(field(state, "reply", name, label, {rows, choices: providerChoices}));
+    if (replyHelps[name]) {
+      wrapper.append(element("small", replyHelps[name], "detail-subtitle member-reply-hint"));
+    }
     const source = element("small", provenance.explicit ? "此用户覆盖" : "跟随角色默认", "member-reply-source");
     wrapper.append(source);
     if (provenance.explicit) {

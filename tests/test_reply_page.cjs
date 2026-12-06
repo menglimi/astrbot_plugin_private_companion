@@ -458,6 +458,14 @@ test('stream delivery mode is editable when model streaming is enabled', async (
   harnessed.listeners['settings:change']({type: 'change', target: {
     dataset: {wbField: 'streaming_mode'}, tagName: 'INPUT', type: 'radio', value: 'incremental', closest: () => null}});
   assert.equal(instance.state.draft.streaming_mode, 'incremental');
+  assert.match(harnessed.slots.settings.innerHTML, /边生成边逐条发气泡/);
+  assert.match(harnessed.slots.settings.innerHTML, /文字发完后顺手补发/);
+  const memberEditor = fs.readFileSync(
+    path.resolve(__dirname, '../pages/陪伴小屋/workspaces/identity/member-editor.js'),
+    'utf8',
+  );
+  assert.match(memberEditor, /边生成边逐条发气泡/);
+  assert.match(memberEditor, /文字发完后顺手补发/);
 });
 
 test('cleanup mode only shows the control used by the selected mode', async () => {

@@ -72,10 +72,10 @@ class HostFollowUpTestAdapter:
 
 def import_run_agent():
     try:
-        from astrbot.core.astr_agent_run_util import run_agent
+        from astrbot.core.astr_agent_runtime.runner import run_agent
         return run_agent
     except ImportError:
-        from astrbot.core.astr_agent_runtime.runner import run_agent
+        from astrbot.core.astr_agent_run_util import run_agent
         return run_agent
 
 

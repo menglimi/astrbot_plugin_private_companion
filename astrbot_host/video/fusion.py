@@ -29,6 +29,32 @@ from .openai_compat_video import sanitize_video_error
 
 
 MAX_CORE_VIDEO_DOWNLOAD_BYTES = 80 * 1024 * 1024
+CONTAINER_VALIDATION_ERROR_CODES = frozenset({
+    "host_video_invalid",
+    "host_video_format_unsupported",
+    "host_video_external_reference",
+    "host_video_limit",
+})
+
+
+def _resolve_max_duration_seconds(settings: dict) -> float:
+    raw = (settings or {}).get("video_understanding_max_duration_seconds", DEFAULT_MAX_DURATION_SECONDS)
+    try:
+        return max(1.0, float(raw))
+    except (TypeError, ValueError):
+        return float(DEFAULT_MAX_DURATION_SECONDS)
+
+
+def _format_container_validation_error(error: TaskError, *, max_duration_s: float) -> str:
+    if error.code == "host_video_external_reference":
+        return "视频容器包含外部引用，已拒绝处理。"
+    if error.code == "host_video_limit":
+        return f"视频时长超过上限（{int(max_duration_s)} 秒）或容器预算受限。"
+    if error.code == "host_video_format_unsupported":
+        return "视频容器格式不受支持。"
+    if error.code == "host_video_invalid":
+        return "视频容器结构异常或损坏。"
+    return sanitize_video_error(error)
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -187,6 +213,24 @@ class VideoFusionService:
                 truncated=prepared.truncated,
             )
 
+        max_duration_s = _resolve_max_duration_seconds(settings)
+        validator = getattr(summarize_fn, "validate_container", None)
+        container_validated = False
+        if callable(validator) and prepared.mime_type == "video/mp4":
+            try:
+                await asyncio.to_thread(
+                    validator,
+                    prepared.content,
+                    mime_type=prepared.mime_type,
+                    settings=settings,
+                )
+                container_validated = True
+            except TaskError as error:
+                return VideoAnalysisOutcome(
+                    status="rejected",
+                    error_reason=_format_container_validation_error(error, max_duration_s=max_duration_s),
+                )
+
         budget = (
             float(deadline_seconds)
             if deadline_seconds is not None
@@ -200,16 +244,21 @@ class VideoFusionService:
                 errors.append("等待总预算已耗尽")
                 break
             try:
+                call_kwargs = {
+                    "mime_type": prepared.mime_type,
+                    "question": question,
+                    "vision_cache": self.vision_cache,
+                    "vision_flights": self.vision_flights,
+                }
+                if container_validated:
+                    call_kwargs["_container_validated"] = True
                 text = await asyncio.wait_for(
                     summarize_fn(
                         prepared.content,
                         provider,
                         model,
                         {**settings, "video_understanding_wait_seconds": remaining},
-                        mime_type=prepared.mime_type,
-                        question=question,
-                        vision_cache=self.vision_cache,
-                        vision_flights=self.vision_flights,
+                        **call_kwargs,
                     ),
                     timeout=remaining,
                 )
@@ -225,6 +274,11 @@ class VideoFusionService:
                 provider_label = str(getattr(provider, "provider_config", {}).get("id") or model or "route")
                 errors.append(f"{provider_label}: 视频理解超时（{format_seconds(remaining)}）")
             except TaskError as error:
+                if error.code in CONTAINER_VALIDATION_ERROR_CODES:
+                    return VideoAnalysisOutcome(
+                        status="rejected",
+                        error_reason=_format_container_validation_error(error, max_duration_s=max_duration_s),
+                    )
                 provider_label = str(getattr(provider, "provider_config", {}).get("id") or model or "route")
                 errors.append(f"{provider_label}: {sanitize_video_error(error)}")
             except Exception as error:
