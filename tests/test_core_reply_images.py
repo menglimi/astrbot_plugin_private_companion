@@ -166,18 +166,12 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
         from astrbot.core.agent.tool import ToolSet
         from astrbot.core.astr_agent_context import AstrAgentContext
-        try:
-            from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
-        except ModuleNotFoundError as error:
-            if error.name not in {"astrbot.core.astr_agent_runtime", "astrbot.core.astr_agent_runtime.tool_executor"}:
-                raise
-            from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
         from astrbot.core.provider.entities import LLMResponse, ProviderRequest
         from astrbot.core.star.context import Context
-        from astrbot_host.astrbot_compat import active_host_runners
         from astrbot_host.core_reply_image_delivery import complete_generated_image_delivery
         from astrbot_host.core_reply_native_send import SendMessageToUserTool, inject_core_reply_send_tool
         from astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
+        from tests.astrbot_test_compat import HostFollowUpTestAdapter, import_function_tool_executor
         from tests.test_core_reply_pipeline import PipelineEvent
 
         editing = outcome == "not_sent"
@@ -233,13 +227,10 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         provider = NS(provider_config={"id": "synthetic-image-model", "modalities": ["text", "image"]},
                       get_model=lambda: "synthetic", text_chat=text_chat)
         runner = ToolLoopAgentRunner()
-        await runner.reset(provider, request, wrapper, FunctionToolExecutor(), Hooks())
-        registry = active_host_runners()
-        if registry is None:
-            wrapper.context._output_turn = NS(session=NS(_runner=runner), done=False, emit=lambda _event: None)
-        else:
-            registry[event.unified_msg_origin] = runner
-            self.addCleanup(registry.pop, event.unified_msg_origin, None)
+        await runner.reset(provider, request, wrapper, import_function_tool_executor()(), Hooks())
+        followups = HostFollowUpTestAdapter()
+        followups.register(event.unified_msg_origin, runner)
+        self.addCleanup(followups.unregister, event.unified_msg_origin, runner)
         self.addCleanup(restore_core_tool_dispatch, event)
         for _ in range(3):
             if runner.done():

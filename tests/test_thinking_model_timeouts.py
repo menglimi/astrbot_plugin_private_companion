@@ -159,7 +159,11 @@ class ThinkingModelTimeoutContractTests(unittest.IsolatedAsyncioTestCase):
         tree = ast.parse(dsh_path.read_text(encoding="utf-8"), filename=str(dsh_path))
         found = 0
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "MainAgentBuildConfig":
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in {"MainAgentBuildConfig", "build_main_agent_config"}
+            ):
                 found += 1
                 kw_map = {kw.arg: kw.value for kw in node.keywords}
                 self.assertIsInstance(kw_map["streaming_response"], ast.Constant)

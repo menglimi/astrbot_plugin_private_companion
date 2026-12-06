@@ -9,9 +9,14 @@ from unittest.mock import patch
 from tests import test_astrbot_staging_host as _host_import
 from astrbot.core.agent.hooks import BaseAgentRunHooks
 from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
-from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
 from astrbot.core.provider.entities import LLMResponse, ProviderRequest
+
+from tests.astrbot_test_compat import (
+    bind_active_core_runner,
+    import_function_tool_executor,
+)
+
+FunctionToolExecutor = import_function_tool_executor()
 
 from astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
 from astrbot_host.core_reply_tools import native_tool_name
@@ -65,10 +70,9 @@ class CoreReplyNewsTests(NativeOwnerCalls, MultiFixture, unittest.IsolatedAsynci
 
             runner = ToolLoopAgentRunner()
             await runner.reset(provider, req, wrapper, FunctionToolExecutor(), Hooks())
-            _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-            self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
-            for _ in range(2):
-                _ = [value async for value in runner.step()]
+            with bind_active_core_runner(event, wrapper, runner):
+                for _ in range(2):
+                    _ = [value async for value in runner.step()]
             self.assertTrue(runner.done())
             self.assertTrue(runner.final_llm_resp.completion_text)
             result = json.loads(next(message.content for message in wrapper.messages if message.role == "tool"))

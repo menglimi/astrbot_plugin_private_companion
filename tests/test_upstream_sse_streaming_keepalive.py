@@ -9,12 +9,18 @@ from unittest.mock import AsyncMock, patch
 from astrbot.core.agent.hooks import BaseAgentRunHooks
 from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
 from astrbot.core.agent.tool import ToolSet
-from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-from astrbot.core.astr_agent_run_util import run_agent
 from astrbot.core.message.components import Image, Plain, Record
 from astrbot.core.message.message_event_result import MessageChain, ResultContentType
-from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
 from astrbot.core.provider.entities import ProviderRequest
+
+from tests.astrbot_test_compat import (
+    bind_active_core_runner,
+    import_function_tool_executor,
+    import_run_agent,
+)
+
+FunctionToolExecutor = import_function_tool_executor()
+run_agent = import_run_agent()
 
 from astrbot_host.core_reply import (
     CORE_REPLY_CONTEXT_EXTRA,
@@ -500,10 +506,9 @@ class IncrementalTurnGateTests(unittest.IsolatedAsyncioTestCase):
         runner = ToolLoopAgentRunner()
         await runner.reset(provider, request, wrapper, FunctionToolExecutor(), Hooks(), streaming=True)
         tool.runner = runner
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
 
-        chains = [chain async for chain in run_agent(runner, 8, False, False)]
+        with bind_active_core_runner(event, wrapper, runner):
+            chains = [chain async for chain in run_agent(runner, 8, False, False)]
         delivered = "".join(plain_text(c) for c in chains)
         self.assertEqual(delivered, OTHER)
         self.assertNotIn(BODY, delivered)
@@ -559,17 +564,16 @@ class IncrementalTurnGateTests(unittest.IsolatedAsyncioTestCase):
 
         runner = ToolLoopAgentRunner()
         await runner.reset(PausingStreamProvider(), request, wrapper, FunctionToolExecutor(), Hooks(), streaming=True)
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
 
         seen = []
 
         async def consume():
-            async for chain in run_agent(runner, 8, False, False):
-                text = plain_text(chain)
-                if text:
-                    seen.append(text)
-                    chunk1_seen.set()
+            with bind_active_core_runner(event, wrapper, runner):
+                async for chain in run_agent(runner, 8, False, False):
+                    text = plain_text(chain)
+                    if text:
+                        seen.append(text)
+                        chunk1_seen.set()
 
         consumer = asyncio.create_task(consume())
         await asyncio.wait_for(chunk1_seen.wait(), 2.0)
@@ -1012,6 +1016,9 @@ class VoiceAuthoringStreamingKeepaliveTests(unittest.IsolatedAsyncioTestCase):
 
         class _StreamingProvider:
             provider_config = {"id": "core-stream-provider"}
+
+            def get_model(self):
+                return "core-stream-model"
 
             def __init__(self, turns):
                 self.turns = list(turns)

@@ -119,15 +119,22 @@ def install_core_reply_turn(event, run_context):
                     _finish_gate(gate)
 
         async def gated_step(*args, **kwargs):
+            observed_protocol = None
             try:
                 async for item in source_step(*args, **kwargs):
-                    if getattr(item, "type", None) == "aborted":
+                    if observed_protocol is None:
+                        observed_protocol = _step_item_protocol(item)
+                    if _is_cancelled_step_item(item, runner):
                         if _is_recall_aborted(event):
                             gate["draft"] = None
                         else:
-                            # The abort response is not delivered as text; release the
+                            # The abort/cancel response is not delivered as text; release the
                             # draft before it so the turn is not silent.
-                            for extra in _draft_agent_responses(gate, "aborted"):
+                            for extra in _draft_agent_responses(
+                                gate,
+                                "aborted",
+                                use_runner_events=_uses_runner_events(runner, observed_protocol),
+                            ):
                                 yield extra
                     yield item
             except (GeneratorExit, asyncio.CancelledError):
@@ -139,8 +146,16 @@ def install_core_reply_turn(event, run_context):
             if _turn_over(gate):
                 # The step budget ran out (or the runner finished) with no round
                 # left to carry the draft: say it now, once.
-                for extra in _draft_agent_responses(gate, "turn_end"):
-                    yield extra
+                if _is_recall_aborted(event):
+                    gate["draft"] = None
+                else:
+                    reason = "aborted" if _aborted(runner) else "turn_end"
+                    for extra in _draft_agent_responses(
+                        gate,
+                        reason,
+                        use_runner_events=_uses_runner_events(runner, observed_protocol),
+                    ):
+                        yield extra
                 _finish_gate(gate)
 
         local = getattr(runner, "__dict__", {})
@@ -529,8 +544,70 @@ def _draft_responses(draft):
     return [*fragments, _release_response(_draft_text(draft), draft.get("chain"))]
 
 
-def _draft_agent_responses(gate, reason):
-    """Turn-end release: the draft as agent responses the host will deliver."""
+_RUNNER_EVENT_TYPES = frozenset({
+    "text.delta",
+    "reasoning.delta",
+    "message.completed",
+    "request.started",
+    "request.finished",
+    "tool.started",
+    "tool.progress",
+    "tool.finished",
+    "tool.rejected",
+    "usage.updated",
+    "turn.started",
+    "turn.prepared",
+    "turn.finished",
+    "output.ready",
+})
+
+
+def _status_value(status):
+    return getattr(status, "value", status)
+
+
+def _step_item_protocol(item):
+    item_type = getattr(item, "type", None)
+    if item_type in _RUNNER_EVENT_TYPES:
+        return "runner_event"
+    if isinstance(item_type, str) and "." in item_type and callable(getattr(item, "model_copy", None)):
+        return "runner_event"
+    if item_type is not None:
+        return "agent_response"
+    return None
+
+
+def _uses_runner_events(runner, observed_protocol=None):
+    if observed_protocol == "runner_event":
+        return True
+    if observed_protocol == "agent_response":
+        return False
+    if runner is not None and (
+        hasattr(runner, "_events") or callable(getattr(runner, "_finish_message", None))
+    ):
+        try:
+            from astrbot.core.agent.events import MessageCompleted  # noqa: F401
+            return True
+        except ImportError:
+            return False
+    return False
+
+
+def _is_cancelled_step_item(item, runner=None):
+    item_type = getattr(item, "type", None)
+    if item_type == "aborted":
+        return True
+    if item_type == "turn.finished":
+        return _status_value(getattr(getattr(item, "result", None), "status", None)) == "cancelled"
+    if _status_value(getattr(item, "status", None)) != "cancelled":
+        return False
+    if item_type == "message.completed":
+        return True
+    return _aborted(runner)
+
+
+def _draft_agent_responses(gate, reason, *, use_runner_events=None):
+    """Turn-end release: the draft as agent responses or 4.30 runner events."""
     if discard_skipped_core_reply(gate.get("event")):
         return []
     draft = gate.get("draft")
@@ -539,7 +616,60 @@ def _draft_agent_responses(gate, reason):
     gate["draft"], gate["emitted"], gate["released"] = None, True, gate["released"] + 1
     logger.info("[CompanionV2] 工具轮正文已释放 reason=%s rounds=%s", reason,
                 gate.get("rounds_with_tools"))
-    return _agent_responses(draft, streaming=bool(getattr(gate.get("runner"), "streaming", False)))
+    runner = gate.get("runner")
+    streaming = bool(getattr(runner, "streaming", False))
+    if use_runner_events is None:
+        use_runner_events = _uses_runner_events(runner)
+    if use_runner_events:
+        payloads = _runner_event_responses(draft, streaming=streaming)
+        if payloads is not None:
+            return payloads
+    return _agent_responses(draft, streaming=streaming)
+
+
+def _runner_event_responses(draft, *, streaming):
+    """Build AstrBot 4.30+ ``RunnerEventPayload`` items for a released draft."""
+    try:
+        from uuid import uuid4
+        from astrbot.core.agent.events import MessageCompleted, TextDelta, TurnStatus
+        from astrbot.core.agent.output import PlainOutput
+    except ImportError:
+        return None
+    try:
+        from astrbot.core.agent_output_content import content_from_chain
+    except ImportError:
+        content_from_chain = None
+
+    chain = draft.get("chain")
+    content = ()
+    if chain is not None and getattr(chain, "chain", None) and callable(content_from_chain):
+        try:
+            content = tuple(content_from_chain(chain))
+        except Exception:
+            content = ()
+    text = _draft_text(draft)
+    if not content and text:
+        content = (PlainOutput(text=text),)
+    if not content:
+        return []
+
+    message_id = str(uuid4())
+    completed = MessageCompleted(
+        message_id=message_id,
+        content=content,
+        status=TurnStatus.COMPLETED,
+    )
+    if not streaming:
+        return [completed]
+
+    deltas = []
+    for fragment in draft.get("fragments") or ():
+        chunk_text = _text_of(fragment)
+        if chunk_text:
+            deltas.append(TextDelta(message_id=message_id, part_index=0, text=chunk_text))
+    if not deltas and text:
+        deltas.append(TextDelta(message_id=message_id, part_index=0, text=text))
+    return [*deltas, completed]
 
 
 def _agent_responses(draft, *, streaming):
@@ -677,6 +807,42 @@ def _blank(gate, response):
     return True
 
 
+def _restore_appended_tool_call_message(gate, response, text):
+    """Restore withheld prose on AstrBot 4.30+ where assistant tool_calls append before dispatch."""
+    if not isinstance(text, str) or not text:
+        return
+    expected_ids = [str(cid) for cid in (getattr(response, "tools_call_ids", None) or ()) if cid]
+    if not expected_ids:
+        return
+    messages = getattr(getattr(gate.get("runner"), "run_context", None), "messages", None)
+    if not isinstance(messages, list) or not messages:
+        return
+    tail = messages[-1]
+    if getattr(tail, "role", None) != "assistant":
+        return
+    tail_calls = getattr(tail, "tool_calls", None) or ()
+    tail_ids = [
+        str(call["id"] if isinstance(call, dict) else getattr(call, "id", ""))
+        for call in tail_calls
+    ]
+    if tail_ids != expected_ids:
+        return
+    content = getattr(tail, "content", None)
+    if isinstance(content, str):
+        if not content:
+            tail.content = text
+        return
+    parts = list(content or ())
+    if any(getattr(part, "type", None) == "text" for part in parts):
+        return
+    try:
+        from astrbot.core.agent.message import TextPart
+        parts.append(TextPart(text=text))
+    except ImportError:
+        parts.append(SimpleNamespace(type="text", text=text))
+    tail.content = parts
+
+
 def _restore_blank(gate):
     pending = gate.get("blank")
     if not pending:
@@ -692,6 +858,10 @@ def _restore_blank(gate):
     except Exception:
         # Keep the restore point: a later attempt may still succeed.
         return
+    try:
+        _restore_appended_tool_call_message(gate, response, text)
+    except Exception:
+        pass
     gate["blank"] = None
 
 

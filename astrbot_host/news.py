@@ -515,7 +515,9 @@ class AstrBotWebSearchNewsPort:
                                    self.settings])
 
     async def fetch(self):
-        from astrbot.core.tools import web_search_tools as search_tools
+        from .astrbot_compat import import_web_search_tools
+
+        search_tools = import_web_search_tools()
 
         settings = dict(self.settings)
         for key in ("websearch_tavily_key", "websearch_bocha_key", "websearch_brave_key",
