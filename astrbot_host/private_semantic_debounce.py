@@ -5,6 +5,7 @@ import importlib.util
 import logging
 import math
 from pathlib import Path
+import threading
 
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,8 @@ def fast_path_complete_reason(text, remaining) -> str | None:
 
 
 class LocalCompleteness:
+    MAX_CONCURRENT_INFERENCES = 2
+
     def __init__(self, options):
         self.threshold = float(options.get("threshold", 0.8))
         self.wait_seconds = options.get("maximum_wait_ms", 15000) / 1000
@@ -55,8 +58,66 @@ class LocalCompleteness:
             raise ValueError("invalid semantic debounce settings")
         self.closed = False
         self.worker = None
-        self.model = asyncio.create_task(asyncio.to_thread(self.load), name="companion:semantic-debounce-model")
-        self.model.add_done_callback(self.loaded)
+        self._session_workers: dict[str, asyncio.Task] = {}
+        self._concurrency_semaphore: asyncio.Semaphore | None = None
+        self._state_lock = threading.Lock()
+        self._in_flight = 0
+        self._pending_close = False
+        self._deferred_bundle = None
+        self._loaded_bundle = None
+        self.model = asyncio.create_task(
+            asyncio.to_thread(self._load_guarded),
+            name="companion:semantic-debounce-model",
+        )
+        self.model.add_done_callback(self._on_loaded)
+
+    def _load_guarded(self):
+        bundle = self.load()
+        release_now = None
+        with self._state_lock:
+            if self.closed or self._pending_close:
+                release_now = bundle
+            else:
+                self._loaded_bundle = bundle
+        if release_now is not None:
+            self._release_bundle(release_now)
+            return None
+        return bundle
+
+    def _on_loaded(self, task):
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error:
+            logger.warning("私聊语义防抖模型加载失败，使用计时规则 error=%s", type(error).__name__)
+            return
+        bundle = task.result()
+        if bundle is None:
+            return
+        release_now = None
+        with self._state_lock:
+            if self.closed or self._pending_close:
+                if self._loaded_bundle is not bundle and self._deferred_bundle is not bundle:
+                    release_now = bundle
+            else:
+                self._loaded_bundle = bundle
+        if release_now is not None:
+            self._release_bundle(release_now)
+            return
+        logger.info("私聊语义防抖本地模型就绪 backend=onnx")
+
+    @staticmethod
+    def _release_bundle(bundle):
+        if not isinstance(bundle, tuple) or len(bundle) < 2:
+            return
+        session = bundle[1]
+        for method_name in ("close", "end_profiling"):
+            method = getattr(session, method_name, None)
+            if callable(method):
+                try:
+                    method()
+                except Exception:
+                    pass
 
     @staticmethod
     def loaded(task):
@@ -84,27 +145,75 @@ class LocalCompleteness:
     def predict(self, text):
         import numpy as np
 
-        tokenizer, session = self.model.result()
-        encoded = tokenizer.encode(text[-2048:])
-        values = {"input_ids": encoded.ids, "attention_mask": encoded.attention_mask,
-                  "token_type_ids": encoded.type_ids}
-        logits = session.run(["logits"], {
-            field.name: np.asarray([values[field.name]], dtype=np.int64) for field in session.get_inputs()
-        })[0][0]
-        probabilities = np.exp(logits - logits.max())
-        return float(probabilities[1] / probabilities.sum())
+        with self._state_lock:
+            if self.closed or self._pending_close:
+                raise RuntimeError("semantic debounce ONNX session is closed")
+            bundle = self._loaded_bundle
+            model_task = self.model
+            if bundle is None and model_task is not None and model_task.done() and not model_task.cancelled():
+                bundle = model_task.result()
+                if bundle is not None:
+                    self._loaded_bundle = bundle
+            if bundle is None:
+                raise RuntimeError("semantic debounce ONNX session is closed")
+            self._in_flight += 1
+        try:
+            tokenizer, session = bundle
+            encoded = tokenizer.encode(text[-2048:])
+            values = {"input_ids": encoded.ids, "attention_mask": encoded.attention_mask,
+                      "token_type_ids": encoded.type_ids}
+            logits = session.run(["logits"], {
+                field.name: np.asarray([values[field.name]], dtype=np.int64) for field in session.get_inputs()
+            })[0][0]
+            probabilities = np.exp(logits - logits.max())
+            return float(probabilities[1] / probabilities.sum())
+        finally:
+            release_now = None
+            with self._state_lock:
+                self._in_flight = max(0, self._in_flight - 1)
+                if self._in_flight == 0 and self._pending_close:
+                    release_now = self._deferred_bundle if self._deferred_bundle is not None else self._loaded_bundle
+                    self._deferred_bundle = None
+                    self._loaded_bundle = None
+                    self._pending_close = False
+            if release_now is not None:
+                self._release_bundle(release_now)
 
-    async def score(self, text, remaining):
-        if (self.closed or remaining <= 0 or not self.model.done()
+    async def score(self, text, remaining, *, session_key: str = "default"):
+        if (self.closed or remaining <= 0 or self.model is None or not self.model.done()
                 or self.model.cancelled() or self.model.exception()):
             return None
-        if self.worker is not None and not self.worker.done():
+        key = str(session_key or "default")
+        existing = self._session_workers.get(key)
+        if existing is not None and not existing.done():
             return None
-        self.worker = asyncio.create_task(asyncio.to_thread(self.predict, text), name="companion:semantic-debounce")
-        self.worker.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        if self._concurrency_semaphore is None:
+            self._concurrency_semaphore = asyncio.Semaphore(self.MAX_CONCURRENT_INFERENCES)
+        semaphore = self._concurrency_semaphore
+        budget = min(self.timeout, float(remaining))
+        if budget <= 0:
+            return None
+
+        async def _run_bounded():
+            async with semaphore:
+                if self.closed:
+                    return None
+                return await asyncio.to_thread(self.predict, text)
+
+        task = asyncio.create_task(_run_bounded(), name=f"companion:semantic-debounce:{key[:24]}")
+        self._session_workers[key] = task
+        self.worker = task
+
+        def _cleanup(done_task):
+            if not done_task.cancelled():
+                done_task.exception()
+            if self._session_workers.get(key) is done_task:
+                self._session_workers.pop(key, None)
+
+        task.add_done_callback(_cleanup)
         try:
-            score = await asyncio.wait_for(asyncio.shield(self.worker), min(self.timeout, remaining))
-            return score if 0 <= score <= 1 else None
+            score = await asyncio.wait_for(asyncio.shield(task), budget)
+            return score if isinstance(score, (int, float)) and 0 <= score <= 1 else None
         except asyncio.CancelledError:
             if not self.closed:
                 raise
@@ -114,10 +223,54 @@ class LocalCompleteness:
             return None
 
     def close(self):
-        self.closed = True
-        for task in (self.model, self.worker):
+        model_task = self.model
+        tasks = list(self._session_workers.values())
+        self._session_workers.clear()
+        if self.worker is not None:
+            tasks.append(self.worker)
+        if model_task is not None:
+            tasks.append(model_task)
+        self.worker = None
+        self.model = None
+        release_now = None
+        with self._state_lock:
+            self.closed = True
+            bundle = self._loaded_bundle
+            self._loaded_bundle = None
+            if bundle is None and model_task is not None and model_task.done() and not model_task.cancelled():
+                try:
+                    if model_task.exception() is None:
+                        bundle = model_task.result()
+                except Exception:
+                    bundle = None
+            if self._in_flight > 0:
+                self._pending_close = True
+                if bundle is not None and self._deferred_bundle is None:
+                    self._deferred_bundle = bundle
+            else:
+                release_now = bundle if bundle is not None else self._deferred_bundle
+                self._deferred_bundle = None
+                self._pending_close = False
+        for task in tasks:
             if task is not None and not task.done():
                 task.cancel()
+        if release_now is not None:
+            self._release_bundle(release_now)
+
+    async def aclose(self, *, timeout: float = 5.0):
+        active_workers = [
+            task for task in self._session_workers.values()
+            if task is not None and not task.done()
+        ]
+        self.close()
+        if active_workers:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*active_workers, return_exceptions=True),
+                    timeout=max(0.05, float(timeout)),
+                )
+            except asyncio.TimeoutError:
+                pass
 
 
 def classifier_from_config(config):
@@ -294,6 +447,8 @@ def _laya_readiness(data_root, *, context=None) -> dict:
             except Exception:
                 return {"ready": False, "mode": mode, "model": model, "reason": "astrbot_decision_unsupported"}
         return {"ready": True, "mode": mode, "model": str(info.get("astrbot_provider_id") or model), "reason": "ready"}
+    if mode == "gemini_decision":
+        return {"ready": True, "mode": mode, "model": model, "reason": "ready"}
     if not str(info.get("endpoint") or "").strip():
         return {"ready": False, "mode": mode, "model": model, "reason": "endpoint_missing"}
     return {"ready": True, "mode": mode, "model": model, "reason": "ready"}

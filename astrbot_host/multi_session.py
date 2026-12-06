@@ -1227,7 +1227,7 @@ class MultiHostSession:
                             active, _ = decision_advice(semantic_review)
                             if active.get("action") in ("wait", "silent"):
                                 reason = ""
-                            elif active.get("action") in ("reply", "clarify"):
+                            elif active.get("action") in ("reply", "clarify", "interject"):
                                 reason = candidate_reason
                     closeout = participation.high_intensity_state(
                         context, captured.instruction, at=captured.at, settings=settings)
@@ -1583,43 +1583,10 @@ class MultiHostSession:
                 channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
                 laya_turn_bundle = None
                 laya_bundle_decision = None
-                if not group_admission or group_admission.get("reason") != "repeat":
-                    try:
-                        from .turn_intent_router import prepare_turn_intent_bundle
-                        voice_hint = (
-                            captured_voice_policy
-                            if voice_settings_available
-                            else (self.settings.common.voice_reply_policy
-                                  if self.settings.common.voice_reply_enabled else None)
-                        )
-                        bundle_carrier = {
-                            "channel": channel,
-                            "turn_id": turn_id,
-                            "event_id": captured.event_id,
-                            "context": context,
-                            "native_input": captured,
-                            "text": captured.text,
-                            **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
-                            **({"group_trigger": dict(group_trigger)} if group_trigger is not None else {}),
-                        }
-                        laya_turn_bundle = await prepare_turn_intent_bundle(
-                            event=event,
-                            application=self.application,
-                            context=context,
-                            captured=captured,
-                            prepared=bundle_carrier,
-                            scope_kind=channel,
-                            at=self.now(),
-                            voice_policy=voice_hint,
-                            group_admission=group_admission,
-                            group_trigger=group_trigger,
-                            include_group_decision=(channel == "group"),
-                        )
-                        laya_bundle_decision = bundle_carrier.get("_laya_bundle_decision")
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as error:
-                        logger.warning("[CompanionV2] Laya 单次意图路由准备降级 error_type=%s", type(error).__name__)
+                laya_bundle_service = None
+                laya_bundle_outcome = ""
+                laya_bundle_reason = ""
+                laya_bundle_included_group = False
                 prompt_instruction, stable_prompt_instruction = "", ""
                 prompt_context_instruction, prompt_context_blocks = "", ()
                 context_sections, expression_signal_ids = (), ()
@@ -1652,6 +1619,117 @@ class MultiHostSession:
                                                type(error).__name__)
                                 return ()
 
+                        async def _prepare_turn_bundle():
+                            try:
+                                from .turn_intent_router import prepare_turn_intent_bundle
+                                voice_hint = (
+                                    captured_voice_policy
+                                    if voice_settings_available
+                                    else (self.settings.common.voice_reply_policy
+                                          if self.settings.common.voice_reply_enabled else None)
+                                )
+                                bundle_carrier = {
+                                    "channel": channel,
+                                    "turn_id": turn_id,
+                                    "event_id": captured.event_id,
+                                    "context": context,
+                                    "native_input": captured,
+                                    "text": captured.text,
+                                    **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
+                                    **({"group_trigger": dict(group_trigger)} if group_trigger is not None else {}),
+                                }
+                                bundle = await prepare_turn_intent_bundle(
+                                    event=event,
+                                    application=self.application,
+                                    context=context,
+                                    captured=captured,
+                                    prepared=bundle_carrier,
+                                    scope_kind=channel,
+                                    at=self.now(),
+                                    voice_policy=voice_hint,
+                                    group_admission=group_admission,
+                                    group_trigger=group_trigger,
+                                    include_group_decision=(channel == "group"),
+                                )
+                                return (
+                                    bundle,
+                                    bundle_carrier.get("_laya_bundle_decision"),
+                                    bundle_carrier.get("_laya_bundle_service"),
+                                    str(bundle_carrier.get("_laya_bundle_outcome") or ""),
+                                    str(bundle_carrier.get("_laya_bundle_reason") or ""),
+                                    bool(bundle_carrier.get("_laya_bundle_included_group_decision")),
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as error:
+                                logger.warning("[CompanionV2] Laya 单次意图路由准备降级 error_type=%s",
+                                               type(error).__name__)
+                                return None, None, None, "bundle_failed", type(error).__name__, False
+
+                        async def _run_preseal_expression_style():
+                            nonlocal presealed_laya_decision, presealed_laya_cache, presealed_style_decision
+                            try:
+                                from .core_reply_decision import preseal_laya_for_expression_style
+                                draft_prepared = {
+                                    "channel": channel,
+                                    "context": context,
+                                    "native_input": captured,
+                                    "text": captured.text,
+                                    "instruction": captured.instruction,
+                                    "event_id": captured.event_id,
+                                    "turn_id": turn_id,
+                                    "group_trigger": group_trigger,
+                                    **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
+                                }
+                                presealed_laya_decision = await preseal_laya_for_expression_style(
+                                    event, draft_prepared, application=self.application, at=self.now(),
+                                )
+                                presealed_laya_cache = draft_prepared.get("_presealed_laya")
+                                presealed_style_decision = draft_prepared.get("laya_style_decision")
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as error:
+                                logger.debug("[CompanionV2] 表达风格前置 Laya 分类降级 error_type=%s",
+                                             type(error).__name__)
+
+                        async def _prepare_memory_and_laya():
+                            nonlocal laya_turn_bundle, laya_bundle_decision, laya_bundle_service
+                            nonlocal laya_bundle_outcome, laya_bundle_reason, laya_bundle_included_group
+                            nonlocal presealed_laya_decision, presealed_style_decision
+                            (
+                                laya_turn_bundle,
+                                laya_bundle_decision,
+                                laya_bundle_service,
+                                laya_bundle_outcome,
+                                laya_bundle_reason,
+                                laya_bundle_included_group,
+                            ) = await _prepare_turn_bundle()
+                            if laya_turn_bundle is not None:
+                                presealed_style_decision = {
+                                    name: choice for name in ("reply_intent", "reply_style")
+                                    if (choice := getattr(laya_turn_bundle, name, None)) is not None
+                                } or None
+                                presealed_laya_decision = presealed_style_decision
+                                return await prepare_external_memory(
+                                    self.bridge.context, self.application, context, captured,
+                                    turn_intent_bundle=laya_turn_bundle,
+                                )
+                            # Only fall back to standalone preseal expression style when the
+                            # bundle feature itself was explicitly opted out. If the bundle
+                            # was attempted and failed/timed out/circuit-opened on this turn,
+                            # NEVER double-hit the failing Laya endpoint.
+                            if laya_bundle_outcome in {"bundle_opt_in_disabled", "explicitly_disabled"}:
+                                ext_mem, _ = await asyncio.gather(
+                                    prepare_external_memory(
+                                        self.bridge.context, self.application, context, captured,
+                                    ),
+                                    _run_preseal_expression_style(),
+                                )
+                                return ext_mem
+                            return await prepare_external_memory(
+                                self.bridge.context, self.application, context, captured,
+                            )
+
                         (
                             keyword_entries,
                             health_material,
@@ -1661,45 +1739,12 @@ class MultiHostSession:
                         ) = await asyncio.gather(
                             _load_keywords(),
                             self._huawei_health_material(context, self.now()),
-                            prepare_external_memory(
-                                self.bridge.context, self.application, context, captured,
-                                **({"turn_intent_bundle": laya_turn_bundle} if laya_turn_bundle is not None else {}),
-                            ),
+                            _prepare_memory_and_laya(),
                             prepare_official_knowledge_hits(
                                 self.application, context, getattr(captured, "text", "") or ""),
                             self._private_group_context(context, captured),
                         )
                         prompt_at = self.now()
-                        try:
-                            from .core_reply_decision import preseal_laya_for_expression_style
-                            draft_prepared = {
-                                "channel": channel,
-                                "context": context,
-                                "native_input": captured,
-                                "text": captured.text,
-                                "instruction": captured.instruction,
-                                "event_id": captured.event_id,
-                                "turn_id": turn_id,
-                                "group_trigger": group_trigger,
-                                **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
-                            }
-                            if laya_turn_bundle is None:
-                                presealed_laya_decision = await preseal_laya_for_expression_style(
-                                    event, draft_prepared, application=self.application, at=prompt_at,
-                                )
-                                presealed_laya_cache = draft_prepared.get("_presealed_laya")
-                                presealed_style_decision = draft_prepared.get("laya_style_decision")
-                            else:
-                                presealed_style_decision = {
-                                    name: choice for name in ("reply_intent", "reply_style")
-                                    if (choice := getattr(laya_turn_bundle, name, None)) is not None
-                                } or None
-                                presealed_laya_decision = presealed_style_decision
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as error:
-                            logger.debug("[CompanionV2] 表达风格前置 Laya 分类降级 error_type=%s",
-                                         type(error).__name__)
                         # 组装提示词要遍历来源依赖并逐节点读库；放在事件循环上会
                         # 让整条消息（以及同进程的群聊）一起卡住十几秒。
                         # 这一步是纯读：放到工作线程，锁仍是同一把，顺序不变。
@@ -1925,6 +1970,10 @@ class MultiHostSession:
                     "reaction_reply_enabled": reaction_reply_enabled,
                     "laya_turn_bundle": laya_turn_bundle,
                     **({"_laya_bundle_decision": laya_bundle_decision} if laya_bundle_decision is not None else {}),
+                    **({"_laya_bundle_service": laya_bundle_service} if laya_bundle_service is not None else {}),
+                    **({"_laya_bundle_outcome": laya_bundle_outcome} if laya_bundle_outcome else {}),
+                    **({"_laya_bundle_reason": laya_bundle_reason} if laya_bundle_reason else {}),
+                    **({"_laya_bundle_included_group_decision": True} if laya_bundle_included_group else {}),
                 })
             except TaskError as error:
                 return CoreReplyOutcome.from_failure(error)

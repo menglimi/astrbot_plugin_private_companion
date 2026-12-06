@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import math
+import numbers
 import re
 import threading
 from typing import Any
@@ -57,13 +58,18 @@ def _redact_error_text(text: str) -> str:
     return cleaned[:400]
 
 
+_PROB_EDGE_TOL = 1e-9
+
+
 def _is_finite_unit_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and 0.0 <= float(value) <= 1.0
-    )
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return False
+    numeric = float(value)
+    return math.isfinite(numeric) and -_PROB_EDGE_TOL <= numeric <= 1.0 + _PROB_EDGE_TOL
+
+
+def _clamp_unit_float(value: Any) -> float:
+    return min(1.0, max(0.0, float(value)))
 
 
 def _provider_id_of(inst: object) -> str:
@@ -417,7 +423,7 @@ def validate_system_one_answers(
                     "laya_astrbot_provider_error",
                     f"AstrBot System-One 判断返回了非法选项概率（{head}）",
                 )
-            prob_map = {str(k): float(v) for k, v in probs.items()}
+            prob_map = {str(k): _clamp_unit_float(v) for k, v in probs.items()}
             total = sum(prob_map.values())
             max_prob = max(prob_map.values())
             if not (
@@ -433,7 +439,7 @@ def validate_system_one_answers(
                 "choice": choice,
                 "probabilities": prob_map,
                 "answer_confidence": prob_map[choice],
-                "confidence": float(confidence),
+                "confidence": _clamp_unit_float(confidence),
             }
         elif qtype == "score":
             criteria = spec.get("criteria") if isinstance(spec, Mapping) else getattr(spec, "criteria", None)
@@ -445,10 +451,10 @@ def validate_system_one_answers(
             legend = raw_answer.get("legend")
             expected_legend = {str(idx): level for idx, level in enumerate(criteria)}
             valid_score = (
-                isinstance(score, (int, float))
+                isinstance(score, numbers.Real)
                 and not isinstance(score, bool)
-                and math.isfinite(score)
-                and 0 <= float(score) <= len(criteria) - 1
+                and math.isfinite(float(score))
+                and -_PROB_EDGE_TOL <= float(score) <= len(criteria) - 1 + _PROB_EDGE_TOL
             )
             if (
                 not valid_score
@@ -463,7 +469,7 @@ def validate_system_one_answers(
                     "laya_astrbot_provider_error",
                     f"AstrBot System-One 判断返回了非法评分概率（{head}）",
                 )
-            prob_map = {str(k): float(v) for k, v in probs.items()}
+            prob_map = {str(k): _clamp_unit_float(v) for k, v in probs.items()}
             total = sum(prob_map.values())
             if not math.isclose(total, 1.0, rel_tol=rel_tol, abs_tol=abs_tol):
                 raise LayaClientError(
@@ -474,7 +480,7 @@ def validate_system_one_answers(
                 "type": "score",
                 "score": float(score),
                 "probabilities": prob_map,
-                "confidence": float(confidence),
+                "confidence": _clamp_unit_float(confidence),
                 "legend": dict(legend),
             }
         else:

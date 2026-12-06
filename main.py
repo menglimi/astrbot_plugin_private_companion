@@ -370,6 +370,15 @@ class PrivateCompanionV2StagingPlugin(Star):
             self.extension_api = UnifiedCompanionExtensionAPI(self.staging, claim=True)
             global _ACTIVE_EXTENSION_API
             _ACTIVE_EXTENSION_API = self.extension_api
+            self._laya_decision_port = None
+            try:
+                from companion_v2.decision.port import LayaDecisionPort, register_laya_decision_port
+                self._laya_decision_port = register_laya_decision_port(
+                    LayaDecisionPort(self._laya_service_for_bus),
+                    host_context=context,
+                )
+            except Exception:
+                logger.warning("[CompanionV2] Laya 跨插件决策总线注册失败", exc_info=True)
             try:
                 self.staging.register_routes()
             except Exception:
@@ -389,6 +398,14 @@ class PrivateCompanionV2StagingPlugin(Star):
         if kv_guard is not None:
             try:
                 kv_guard.clear()
+            except Exception:
+                pass
+        laya_port = getattr(self, "_laya_decision_port", None)
+        self._laya_decision_port = None
+        if laya_port is not None:
+            try:
+                from companion_v2.decision.port import unregister_laya_decision_port
+                unregister_laya_decision_port(laya_port, host_context=getattr(self, "context", None))
             except Exception:
                 pass
         retire_reset_marker = getattr(self, "_retire_context_reset_marker", None)
@@ -456,6 +473,74 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._harassment = guard
         return guard
 
+    def _harassment_recent_messages(self, scope: str, user_id: str, current_text: str) -> tuple[str, ...]:
+        """Return prior recent raw messages for this private user and record the current one."""
+        history = getattr(self, "_harassment_recent", None)
+        if history is None:
+            history = {}
+            self._harassment_recent = history
+        key = (str(scope or ""), str(user_id or ""))
+        entries = list(history.get(key) or ())
+        recent = tuple(entries[-6:])
+        cleaned = str(current_text or "").strip()[:320]
+        if cleaned:
+            entries.append(cleaned)
+            history[key] = entries[-8:]
+            if len(history) > 1024:
+                history.pop(next(iter(history)), None)
+        return recent
+
+    def _harassment_llm_fallback(self, event):
+        """Build an optional lightweight routed LLM fallback callable for harassment triage."""
+        context = getattr(self, "context", None)
+        if context is None:
+            return None
+
+        async def _fallback(*, prompt: str, text: str = "", recent_messages=()):
+            del text, recent_messages
+            umo = str(getattr(event, "unified_msg_origin", "") or "").strip() or None
+            provider = None
+            # Prefer the companion plugin's configured lightweight task provider
+            # before falling back to the main foreground chat model.
+            staging = getattr(self, "staging", None)
+            settings = getattr(staging, "settings", None)
+            common = getattr(settings, "common", None)
+            config_model = self.config.get("model", {}) if isinstance(getattr(self, "config", None), dict) else {}
+            preferred_pid = str(
+                getattr(common, "provider_id", "")
+                or getattr(settings, "provider_id", "")
+                or (config_model.get("provider_id", "") if isinstance(config_model, dict) else "")
+                or ""
+            ).strip()
+            get_by_id = getattr(context, "get_provider_by_id", None)
+            if preferred_pid and callable(get_by_id):
+                try:
+                    candidate = get_by_id(preferred_pid)
+                    if candidate is not None and callable(getattr(candidate, "text_chat", None)):
+                        provider = candidate
+                except Exception:
+                    provider = None
+            if provider is None:
+                get_provider = getattr(context, "get_using_provider", None)
+                if callable(get_provider):
+                    try:
+                        provider = get_provider(umo) if umo else get_provider()
+                    except TypeError:
+                        provider = get_provider()
+                    except Exception:
+                        provider = None
+            if provider is None or not callable(getattr(provider, "text_chat", None)):
+                return None
+            response = await provider.text_chat(prompt=prompt, contexts=[])
+            completion = getattr(response, "completion_text", None)
+            if isinstance(completion, str) and completion.strip():
+                return completion
+            if isinstance(response, str) and response.strip():
+                return response
+            return None
+
+        return _fallback
+
     @staticmethod
     def _harassment_features(event):
         message = getattr(getattr(event, "message_obj", None), "message", None)
@@ -513,16 +598,35 @@ class PrivateCompanionV2StagingPlugin(Star):
             data_root = getattr(staging, "data_root", None)
             if data_root is None:
                 return None
-            from companion_v2.decision import LayaDecisionService, LayaSettingsStore
-            from .astrbot_host.laya_client import LayaDecisionClient
+            from .astrbot_host.laya_client import build_laya_decision_service
             runtime = getattr(staging, "runtime", None)
             origin_key = self._harassment_scope(event) if event is not None else None
-            return LayaDecisionService(
-                LayaSettingsStore(data_root),
+            return build_laya_decision_service(
+                data_root,
                 runtime=runtime,
                 origin_key=origin_key or None,
-                client_factory=LayaDecisionClient,
                 astrbot_context=getattr(self, "context", None),
+                config=lambda: getattr(self, "config", None),
+            )
+        except Exception:
+            return None
+
+    def _laya_service_for_bus(self):
+        """Resolve a shared read-only LayaDecisionService for cross-plugin LayaDecisionPort."""
+        try:
+            staging = getattr(self, "staging", None)
+            data_root = getattr(staging, "data_root", None)
+            if data_root is None:
+                return None
+            from .astrbot_host.laya_client import build_laya_decision_service
+            session = getattr(staging, "session", None) or getattr(staging, "last_session", None)
+            runtime = getattr(getattr(session, "application", None), "runtime", None) or getattr(staging, "runtime", None)
+            return build_laya_decision_service(
+                data_root,
+                runtime=runtime,
+                origin_key="external_plugin_bus",
+                astrbot_context=getattr(self, "context", None),
+                config=lambda: getattr(self, "config", None),
             )
         except Exception:
             return None
@@ -1721,13 +1825,19 @@ class PrivateCompanionV2StagingPlugin(Star):
         if channel == "private":
             now = self.staging.now()
             mentions, media = self._harassment_features(event)
+            h_scope = self._harassment_scope(event)
+            h_user = self._harassment_user(event)
+            h_text = str(getattr(event, "message_str", "") or "")
+            recent_messages = self._harassment_recent_messages(h_scope, h_user, h_text)
             verdict = await self._harassment_guard().check_async(
-                self.staging.runtime, scope=self._harassment_scope(event),
-                user_id=self._harassment_user(event),
-                text=str(getattr(event, "message_str", "") or ""),
+                self.staging.runtime, scope=h_scope,
+                user_id=h_user,
+                text=h_text,
                 mentions=mentions, media=media,
                 now=now.timestamp() if hasattr(now, "timestamp") else None,
-                laya_service=self._laya_service_for_event(event))
+                laya_service=self._laya_service_for_event(event),
+                llm_fallback=self._harassment_llm_fallback(event),
+                recent_messages=recent_messages)
             if verdict.get("blocked"):
                 notice = verdict.get("notice") or ""
                 if notice:
@@ -3611,6 +3721,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                 logger.warning("[CompanionV2] 设置测试任务停机清理失败 error_type=%s", type(error).__name__)
         try:
             try:
+                # Flush queued Laya ledger writes and retire the writer thread
+                # BEFORE closing SQLite inside staging.terminate().
+                try:
+                    from companion_v2.decision.service import shutdown_laya_ledger_writer_async
+                    await shutdown_laya_ledger_writer_async(timeout=1.5)
+                except Exception as error:
+                    logger.warning("[CompanionV2] Laya 账本停机落盘失败 error_type=%s", type(error).__name__)
                 await self.staging.terminate()
                 logger.info("[CompanionV2] 共享宿主已停止" if self.staging.runtime is None
                             else "[CompanionV2] 共享宿主正在收尾")
@@ -3631,6 +3748,14 @@ class PrivateCompanionV2StagingPlugin(Star):
                 except Exception as error:
                     logger.warning("[CompanionV2] 余额脚本线程池停机清理失败 error_type=%s", type(error).__name__)
         finally:
+            laya_port = getattr(self, "_laya_decision_port", None)
+            self._laya_decision_port = None
+            if laya_port is not None:
+                try:
+                    from companion_v2.decision.port import unregister_laya_decision_port
+                    unregister_laya_decision_port(laya_port, host_context=getattr(self, "context", None))
+                except Exception:
+                    pass
             global _ACTIVE_EXTENSION_API
             if _ACTIVE_EXTENSION_API is getattr(self, "extension_api", None):
                 _ACTIVE_EXTENSION_API = None

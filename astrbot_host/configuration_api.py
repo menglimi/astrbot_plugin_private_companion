@@ -111,7 +111,7 @@ def setup_session_allows_unstarted(controller, session):
 class ConfigurationWebAPI:
     """One route family for the groups the cottage edits outside their own page."""
 
-    def __init__(self, controller, *, allowed_sections=None, setup_context=None):
+    def __init__(self, controller, *, allowed_sections=None, optional_unavailable_sections=(), setup_context=None):
         self.controller = controller
         self.setup_context = setup_context
         self._section_cache = OrderedDict()
@@ -123,6 +123,10 @@ class ConfigurationWebAPI:
             if not names or set(names) - set(SECTIONS) or len(set(names)) != len(names):
                 raise ValueError("invalid configuration section allowlist")
             self.sections = {name: SECTIONS[name] for name in names}
+        opt_names = tuple(optional_unavailable_sections or ())
+        if set(opt_names) - set(SECTIONS):
+            raise ValueError("invalid optional unavailable section list")
+        self.optional_unavailable_sections = frozenset(name for name in opt_names if name not in self.sections)
 
     def _invalidate_section_cache(self):
         with self._section_cache_lock:
@@ -484,7 +488,8 @@ class ConfigurationWebAPI:
     def _requested(self, query):
         raw = query.get("sections", "") or ""
         wanted = tuple(self.sections) if not raw else tuple(part.strip() for part in raw.split(",") if part.strip())
-        if not wanted or set(wanted) - set(self.sections) or len(set(wanted)) != len(wanted):
+        readable = set(self.sections) | set(self.optional_unavailable_sections)
+        if not wanted or set(wanted) - readable or len(set(wanted)) != len(wanted):
             raise TaskError("configuration_request_invalid", "unknown configuration section")
         return wanted
 
@@ -543,9 +548,22 @@ class ConfigurationWebAPI:
             getattr(operator, "binding_revision", None),
         )
         missed = []
+        active_requested = []
+        for name in requested:
+            if name in self.optional_unavailable_sections and name not in self.sections:
+                sections[name] = {
+                    "section": name,
+                    "available": False,
+                    "disabled": True,
+                    "reason": "group_only_role_unavailable",
+                    "settings": {},
+                    "edit_token": "",
+                }
+            else:
+                active_requested.append(name)
         if db_token is not None and now is not None:
             with self._section_cache_lock:
-                for name in requested:
+                for name in active_requested:
                     cache_key = (id(app), context_key, op_key, name, self.sections[name])
                     cached = self._section_cache.get(cache_key)
                     if cached is not None:
@@ -558,7 +576,7 @@ class ConfigurationWebAPI:
                         self._section_cache.pop(cache_key, None)
                     missed.append(name)
         else:
-            missed = list(requested)
+            missed = list(active_requested)
 
         loaded_for_cache = []
         if missed:

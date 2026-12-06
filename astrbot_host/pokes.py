@@ -6,6 +6,7 @@ import logging
 import re
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 from companion_v2.adapters.astrbot.native import NativeConversationInput, account_number
 from companion_v2.capabilities.privacy import is_core
@@ -762,6 +763,12 @@ async def _decide_poke_action(controller, application, context, route, *,
         service = _resolve_laya_service(application, context)
         classify = getattr(service, "classify_poke_action", None)
         if callable(classify):
+            set_trace = getattr(service, "set_trace", None)
+            if callable(set_trace):
+                try:
+                    set_trace(event_ref=f"poke-action-{event_key}", source="poke_action")
+                except Exception:
+                    pass
             try:
                 result = await classify(facts, timeout_seconds=LAYA_POKE_TIMEOUT_SECONDS)
             except Exception as error:
@@ -802,6 +809,12 @@ async def _gate_context_stream(controller, context, *, route, recent_lines: str,
         service = _resolve_laya_service(application, context)
         classify = getattr(service, "classify_poke_context_gate", None)
         if callable(classify):
+            set_trace = getattr(service, "set_trace", None)
+            if callable(set_trace):
+                try:
+                    set_trace(event_ref=f"poke-context-{uuid4().hex[:12]}", source="poke_context_gate")
+                except Exception:
+                    pass
             try:
                 result = await classify(facts, timeout_seconds=LAYA_POKE_TIMEOUT_SECONDS)
             except Exception as error:
