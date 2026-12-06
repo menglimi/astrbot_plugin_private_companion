@@ -709,8 +709,10 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         snapshot = style.capture(context, at)
         self.assertEqual(snapshot["state"], "ready", snapshot)
         self.assertEqual([item["signal_id"] for item in snapshot["references"]], [LEGACY_SIGNAL])
-        materials = [item for item in style.contributions(snapshot, context, at, batch_id="family-batch")
+        staged_ids = []
+        materials = [item for item in style.contributions(snapshot, context, at, on_injection=staged_ids.extend)
                      if item.purpose == "expression_style_rule"]
+        style.stage_injection(context, batch_id="family-batch", signal_ids=staged_ids, at=at)
         self.assertEqual(len(materials), 1)
         self.assertEqual(json.loads(materials[0].payload)["signal_id"], LEGACY_SIGNAL)
         self.assertEqual(json.loads(materials[0].payload)["basis"], "adopted_legacy_expression")
@@ -815,7 +817,9 @@ class GroupExpressionFamilyTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
             self.assertEqual(sorted(item["signal_id"] for item in snapshot["references"]),
                              sorted([LEGACY_SIGNAL, SHARED_SIGNAL]))
             batch = f"rotated-group-feedback-{attempt}"
-            style.contributions(snapshot, second, captured_at, batch_id=batch)
+            staged_ids = []
+            style.contributions(snapshot, second, captured_at, on_injection=staged_ids.extend)
+            style.stage_injection(second, batch_id=batch, signal_ids=staged_ids, at=captured_at)
             with app.runtime.transaction() as connection:
                 style.confirm_delivery(connection, batch_id=batch, context=second,
                                        delivered_at=captured_at + timedelta(seconds=1))

@@ -428,21 +428,46 @@ class ConversationExpressionStyleContext:
             channel=context.scope.kind.value, text=text, received_at=received_at,
             authoritative_feedback=authoritative_feedback)
 
+    def stage_injection(self, context, *, batch_id, signal_ids, at):
+        """Record injected expression rules outside any read-only snapshot."""
+        identifiers = tuple(signal_ids or ())
+        if not batch_id or not identifiers:
+            return
+        style_feedback.stage_injection(
+            self.runtime,
+            batch_id=batch_id,
+            owner_key=digest(self.catalog.role_owner(context)),
+            scope_key=digest(context.scope),
+            signal_ids=identifiers,
+            at=at,
+        )
+
     def stage_request(self, request, context, *, batch_id, at):
         """Record actual model guidance outside the read-only prompt projection."""
         identifiers = []
         for material in request.context.materials:
             if material.owner == "role.expression" and material.purpose == "expression_style_rule":
-                identifier = json.loads(material.payload).get("signal_id")
+                try:
+                    parsed = json.loads(material.payload)
+                except (TypeError, ValueError):
+                    continue
+                identifier = parsed.get("signal_id") if isinstance(parsed, dict) else None
                 if identifier:
                     identifiers.append(identifier)
         if identifiers:
-            style_feedback.stage_injection(self.runtime, batch_id=batch_id,
-                owner_key=digest(self.catalog.role_owner(context)), scope_key=digest(context.scope),
-                signal_ids=identifiers, at=at)
+            self.stage_injection(context, batch_id=batch_id, signal_ids=identifiers, at=at)
 
     def contributions(self, snapshot, context, at, *, policy=None, batch_id=None, on_injection=None,
                       candidate_pool=False):
+        """Project sealed expression rules without performing database writes.
+
+        Callers that need injection accounting must collect signal IDs via
+        ``on_injection`` (or from the built request) and call
+        ``stage_injection()`` / ``stage_request()`` after exiting any
+        ``runtime.read_snapshot()`` or ``validation_batch()``. ``batch_id`` is
+        accepted only as a deprecated no-op parameter for compatibility.
+        """
+        del batch_id
         self.validate_snapshot(snapshot, context)
         if not snapshot.get("application_enabled", True) or policy is not None and not policy.applies_to(context):
             return ()
@@ -488,14 +513,6 @@ class ConversationExpressionStyleContext:
             return ()
         if on_injection is not None and not candidate_pool:
             on_injection(tuple(used))
-        if batch_id is not None and not candidate_pool:
-            try:
-                style_feedback.stage_injection(self.runtime, batch_id=batch_id,
-                    owner_key=digest(self.catalog.role_owner(context)), scope_key=digest(context.scope),
-                    signal_ids=used, at=at)
-            except Exception as error:
-                # Learning accounting is optional; a storage issue cannot block a reply.
-                logger.warning("V2 expression feedback staging failed: %s", type(error).__name__)
         info = json.dumps({"context_at": snapshot["captured_at"],
             "selection_partial": len(used) < len(snapshot["references"]),
             "rules_injected": 0 if candidate_pool else len(used),
