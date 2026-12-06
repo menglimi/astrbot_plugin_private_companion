@@ -7502,9 +7502,10 @@ function setSearchScope(scope){
   if(searchRenderTimer){clearTimeout(searchRenderTimer);searchRenderTimer=0;}
   searchScope=scope;searchExpandedAll=false;activeSearchResultIndex=0;renderSearch();return true;
 }
-function renderSearchRowMarkup(result,index,terms,selected){
+function renderSearchRowMarkup(result,index,terms,selected,options={}){
   const hlTerms=Array.isArray(result.matchedTerms)&&result.matchedTerms.length?result.matchedTerms:terms;
   const reasonBadge=result.reason?`<span class="search-reason-badge">${escapeHTML(result.reason)}</span>`:'';
+  const hideActionBadge=Boolean(options&&options.hideActionBadge);
   const tiersApi=window.CompanionConfigTiers;
   const currentTier=tiersApi?.getTier?.()||'expert';
   if(result.kind==='action'){
@@ -7514,7 +7515,9 @@ function renderSearchRowMarkup(result,index,terms,selected){
     const inlineBtn=live&&live.inlineAction
       ?`<span class="search-inline-action" role="button" tabindex="-1" data-search-inline-toggle="${escapeHTML(live.inlineAction)}" title="Alt+Enter 直接切换（零后端副作用）">${escapeHTML(live.toggleLabel||'切换')}</span>`
       :'';
-    return `<button id="search-option-${index}" class="search-result is-action" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(act.icon||'zap')}</span><span class="search-result-body"><strong>${highlightSearchText(act.title,hlTerms)}<span class="search-action-badge">快捷操作</span>${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(act.desc,hlTerms)}</small></span>${statusPill}${inlineBtn}<span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
+    const metaHtml=(statusPill||inlineBtn)?`<span class="search-result-meta">${statusPill}${inlineBtn}</span>`:'';
+    const actionBadge=hideActionBadge?'':'<span class="search-action-badge">快捷操作</span>';
+    return `<button id="search-option-${index}" class="search-result is-action" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(act.icon||'zap')}</span><span class="search-result-body"><strong><span class="search-result-title">${highlightSearchText(act.title,hlTerms)}</span>${actionBadge}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(act.desc,hlTerms)}</small></span>${metaHtml}<span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
   }
   if(result.kind==='setting'){
     const {entry,location}=result;
@@ -7540,7 +7543,8 @@ function renderSearchRowMarkup(result,index,terms,selected){
     const inlineBtn=live&&live.inlineAction
       ?`<span class="search-inline-action" role="button" tabindex="-1" data-search-inline-toggle="${escapeHTML(live.inlineAction)}" title="Alt+Enter 直接切换（零后端副作用）">${escapeHTML(live.toggleLabel||'切换')}</span>`
       :'';
-    return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(iconName)}</span><span class="search-result-body"><strong>${highlightSearchText(entry.label,hlTerms)}${tierBadge}${collapsedBadge}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(context,hlTerms)}</small>${helpPreview}</span>${statusPill}${inlineBtn}<span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
+    const metaHtml=(statusPill||inlineBtn)?`<span class="search-result-meta">${statusPill}${inlineBtn}</span>`:'';
+    return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(iconName)}</span><span class="search-result-body"><strong><span class="search-result-title">${highlightSearchText(entry.label,hlTerms)}</span>${tierBadge}${collapsedBadge}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(context,hlTerms)}</small>${helpPreview}</span>${metaHtml}<span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
   }
   const [title,description,icon,,tab]=result.data;
   const pageTier=tiersApi?.classifyNavSection?.(tab);
@@ -7548,7 +7552,7 @@ function renderSearchRowMarkup(result,index,terms,selected){
     ?tiersApi.renderTierBadge(pageTier,{penetrated:true,compact:true})
     :'';
   const collapsedBadge=isCollapsedBySimplePrivate(tab)?'<span class="search-collapsed-badge">精简视图已折叠</span>':'';
-  return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(icon)}</span><span class="search-result-body"><strong>${highlightSearchText(title,hlTerms)}${pageTierBadge}${collapsedBadge}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(`页面 › ${description}`,hlTerms)}</small></span><span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
+  return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(icon)}</span><span class="search-result-body"><strong><span class="search-result-title">${highlightSearchText(title,hlTerms)}</span>${pageTierBadge}${collapsedBadge}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(`页面 › ${description}`,hlTerms)}</small></span><span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
 }
 function renderSearch(){
   const query=normalizeSearchText($('#globalSearch')?.value||'').trim();
@@ -7586,7 +7590,7 @@ function renderSearch(){
       visibleSearchResults=actionMatches;
       activeSearchResultIndex=visibleSearchResults.length?0:-1;
       if(searchCount)searchCount.textContent=`${actionMatches.length} 项常用快捷操作`;
-      const html=actionMatches.map((r,i)=>renderSearchRowMarkup(r,i,[],i===activeSearchResultIndex)).join('');
+      const html=actionMatches.map((r,i)=>renderSearchRowMarkup(r,i,[],i===activeSearchResultIndex,{hideActionBadge:true})).join('');
       $('#searchResults').innerHTML=html;
       updateSearchSelection();
       icons();
@@ -7611,17 +7615,17 @@ function renderSearch(){
     /* Empty-state Command Palette home: Recent Opened + Quick Actions + All Pages */
     const sections=[];
     const ordered=[];
-    const pushSection=(title,items,extraHeader='')=>{
+    const pushSection=(title,items,extraHeader='',rowOpts={})=>{
       if(!items.length)return;
       const startIdx=ordered.length;
       for(const it of items)ordered.push(it);
-      const rows=items.map((it,offset)=>renderSearchRowMarkup(it,startIdx+offset,[],startIdx+offset===0)).join('');
+      const rows=items.map((it,offset)=>renderSearchRowMarkup(it,startIdx+offset,[],startIdx+offset===0,rowOpts)).join('');
       sections.push(`<div class="search-group"><div class="search-group-head"><span>${escapeHTML(title)}</span>${extraHeader}</div>${rows}</div>`);
     };
     if(recentMatches.length){
       pushSection('最近打开',recentMatches,'<button type="button" class="search-group-clear" data-search-clear-recent>清空</button>');
     }
-    pushSection('常用快捷操作',actionMatches);
+    pushSection('常用快捷操作',actionMatches,'',{hideActionBadge:true});
     const displayedPages=searchExpandedAll?pageMatches:pageMatches.slice(0,Math.max(12,SEARCH_RESULT_LIMIT-ordered.length));
     pushSection('全部页面目录',displayedPages);
     visibleSearchResults=ordered;
@@ -7661,7 +7665,7 @@ function renderSearch(){
   if(searchCount)searchCount.textContent=!terms.length
     ?(searchScope==='settings'?'输入关键词查找配置项':`${matches.length} 个页面入口`)
     :matches.length>cap?`显示前 ${cap} 项，共 ${matches.length} 项`:`${matches.length} 项结果`;
-  const resultMarkup=visibleSearchResults.map((result,index)=>renderSearchRowMarkup(result,index,terms,index===activeSearchResultIndex)).join('');
+  const resultMarkup=visibleSearchResults.map((result,index)=>renderSearchRowMarkup(result,index,terms,index===activeSearchResultIndex,{hideActionBadge:searchScope==='actions'})).join('');
   const expandMore=matches.length>cap
     ?`<button type="button" class="search-expand-more" data-search-show-all>展开剩余 ${matches.length-cap} 项结果</button>`
     :'';

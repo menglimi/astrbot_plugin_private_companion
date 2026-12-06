@@ -575,4 +575,27 @@ test("runtime-probed Command Palette hides unmerged actions on baseline, runs re
   hOpt.run(`lastInlinePreferenceUndo.undo()`);
   assert.equal(hOpt.win.CompanionDisplayPreferences.liteRoom3D(), false);
   assert.equal(hOpt.run(`runSafeInlinePreference('config_tier')`), true);
+
+  // 8) Action badge hygiene & compact meta container (no stretched sausage pills)
+  h.input.value = "";
+  h.run(`setSearchScope('all')`);
+  const quickGroupMatch = h.results.innerHTML.match(/常用快捷操作<\/span><\/div>([\s\S]*?)<\/div><div class="search-group">/);
+  assert.ok(quickGroupMatch, "Expected 常用快捷操作 group in empty-state all scope");
+  assert.doesNotMatch(quickGroupMatch[1], /search-action-badge/, "Quick action group must not repeat 快捷操作 badge on every row");
+  assert.match(quickGroupMatch[1], /class="search-result-meta"/, "Live status pill & inline action must be grouped inside .search-result-meta");
+
+  h.run(`setSearchScope('actions')`);
+  assert.doesNotMatch(h.results.innerHTML, /search-action-badge/, "Dedicated actions scope must not repeat 快捷操作 badge");
+
+  h.run(`setSearchScope('all')`);
+  h.input.value = "切换深浅配色主题";
+  h.run(`renderSearch()`);
+  assert.match(h.results.innerHTML, /search-action-badge/, "Mixed all-scope query results should keep light 快捷操作 badge to distinguish actions");
+
+  const stylesCss = readPage("styles.css");
+  assert.doesNotMatch(
+    stylesCss,
+    /\.search-result>span:not\(\.search-result-icon\):not\(\.search-result-arrow\)/,
+    "Broad span flex:1 selector must stay removed so .search-live-pill / .search-inline-action stay compact",
+  );
 });
