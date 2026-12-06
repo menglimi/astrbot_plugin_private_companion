@@ -66,6 +66,7 @@ from .astrbot_host.core_reply_tools import (
     inject_core_reply_tools,
     inject_core_reply_tools_async,
     inject_core_turn_notes,
+    prepare_group_turn_notes,
 )
 from .astrbot_host.core_reply_preparation import measure_core_preparation
 from .astrbot_host.core_reply_presence import agent_presence_begin, agent_presence_done, observe_native_reply_presence
@@ -139,7 +140,13 @@ from companion_v2.conversation.group_timing import SELF_MENTION
 from companion_v2.conversation import debounce_log
 from .astrbot_host.private_debounce import PrivateDebounce, PrivateDeliveryDedup
 from .astrbot_host.private_reply_decision import PrivateReplyDecision, log_decision as log_private_reply_decision
-from .astrbot_host.group_debounce import GroupDebounce, group_plain_text, replace_group_plain_text
+from .astrbot_host.group_debounce import (
+    GroupDebounce,
+    GroupHighIntensityQueueConfig,
+    attach_group_burst_context,
+    group_plain_text,
+    replace_group_plain_text,
+)
 from companion_v2.adapters.astrbot.group import group_event_route
 from companion_v2.adapters.astrbot.voice_stt import has_external_stt_extra, read_stt_extra
 from .astrbot_host.private_reply_followup import PrivateReplyFollowUps
@@ -676,7 +683,9 @@ class PrivateCompanionV2StagingPlugin(Star):
     def _group_debounce_manager(self):
         manager = getattr(self, "_group_debounce", None)
         if manager is None:
-            manager = GroupDebounce()
+            config = getattr(self, "config", None)
+            high_intensity = GroupHighIntensityQueueConfig.from_host_config(config)
+            manager = GroupDebounce(high_intensity=high_intensity)
             self._group_debounce = manager
         return manager
 
@@ -2108,6 +2117,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         group_debounce_manager = None
         group_pending = None
         group_debounced_entries = None
+        group_owner_entries = None
+        group_burst_context = ()
         if channel == "group":
             group_target = str(getattr(target, "target_id", "") or "")
             group_text = group_plain_text(event)
@@ -2118,10 +2129,11 @@ class PrivateCompanionV2StagingPlugin(Star):
                 group_text = None
             group_debounce_manager = self._group_debounce_manager()
             group_debounce_manager.observe(group_target, group_sender,
-                                           eligible=group_text is not None and bool(group_sender))
+                                           eligible=group_text is not None and bool(group_sender),
+                                           event_id=event_ref)
             if group_text is not None:
                 group_pending = group_debounce_manager.reserve_group(
-                    group_target, group_sender, event, group_text)
+                    group_target, group_sender, event, group_text, event_id=event_ref)
             if group_pending is not None:
                 try:
                     status = await group_debounce_manager.wait_for_quiet(group_pending, event)
@@ -2129,7 +2141,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                         group_debounced_entries = await group_debounce_manager.finish(group_pending, event)
                         if group_debounced_entries is None:
                             status = "superseded"
-                except asyncio.CancelledError:
+                except BaseException:
                     await group_debounce_manager.abort(group_pending, event=event)
                     raise
                 if status == "superseded":
@@ -2139,24 +2151,29 @@ class PrivateCompanionV2StagingPlugin(Star):
                 if status in {"closed", "aborted", "finished"}:
                     suppress_default_reply(event)
                     return
-                if group_debounced_entries and len(group_debounced_entries) > 1:
-                    merged_text = group_debounce_manager.combined(group_pending, group_debounced_entries)
-                    if not replace_group_plain_text(event, merged_text):
-                        suppress_default_reply(event)
-                        logger.warning("[CompanionV2] 群聊连续输入合并失败 target=%s", group_target)
-                        return
-                    logger.info("[CompanionV2] 群聊连续输入合并 target=%s count=%d",
-                                group_target, len(group_debounced_entries))
+                if group_debounced_entries:
+                    partition = group_debounce_manager.partition_entries_by_owner(group_debounced_entries, event)
+                    group_owner_entries = partition.owner_entries
+                    group_burst_context = partition.peer_context_records
+                    if group_burst_context:
+                        attach_group_burst_context(event, group_burst_context)
+                    if len(group_owner_entries) > 1:
+                        if not replace_group_plain_text(event, partition.owner_text):
+                            suppress_default_reply(event)
+                            logger.warning("[CompanionV2] 群聊连续输入合并失败 target=%s", group_target)
+                            return
+                        logger.info("[CompanionV2] 群聊连续输入合并 target=%s count=%d",
+                                    group_target, len(group_owner_entries))
         group_admission = None
         if channel == "group":
             try:
                 candidate_kwargs = {}
-                if group_debounced_entries is not None and len(group_debounced_entries) > 1:
+                if group_owner_entries is not None and len(group_owner_entries) > 1:
                     candidate_kwargs["merged_event_ids"] = tuple(
-                        message_id for item in group_debounced_entries[:-1]
+                        message_id for item in group_owner_entries[:-1]
                         if (message_id := str(getattr(getattr(item[0], "message_obj", None),
                                                      "message_id", "") or "")))
-                    candidate_kwargs["latest_native_text"] = group_debounced_entries[-1][1]
+                    candidate_kwargs["latest_native_text"] = group_owner_entries[-1][1]
                 candidate = await self.staging.group_reply_candidate(event, **candidate_kwargs)
                 if candidate.failure is not None:
                     if (candidate.failure.code in GROUP_INPUT_PASSTHROUGH_FAILURES
@@ -2189,7 +2206,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                             event_ref, group_admission.get("reason") or "role_choice",
                             bool(group_admission.get("mentioned")))
                 return
-            if group_debounced_entries is not None and len(group_debounced_entries) > 1:
+            if group_owner_entries is not None and len(group_owner_entries) > 1:
                 group_admission = dict(group_admission)
                 group_admission["debounced_event_ids"] = candidate_kwargs["merged_event_ids"]
         logger.info("[CompanionV2] 核心回复准入检查 event_ref=%s channel=%s", event_ref, channel)
@@ -2397,9 +2414,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         if debounced_entries is not None and len(debounced_entries) > 1:
             prepared["debounced_inputs"] = merged_input_sequence(debounced_entries)
             prepared["debounced_message_count"] = len(debounced_entries)
-        if group_debounced_entries is not None and len(group_debounced_entries) > 1:
-            prepared["debounced_inputs"] = merged_input_sequence(group_debounced_entries)
-            prepared["debounced_message_count"] = len(group_debounced_entries)
+        if group_owner_entries is not None and len(group_owner_entries) > 1:
+            prepared["debounced_inputs"] = merged_input_sequence(group_owner_entries)
+            prepared["debounced_message_count"] = len(group_owner_entries)
+        if group_burst_context:
+            prepared["group_burst_context"] = group_burst_context
         if group_admission is not None:
             prepared["group_admission"] = dict(group_admission)
         application = getattr(getattr(self.staging, "session", None), "application", None)
@@ -2835,6 +2854,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                     event, req, application=application, now=self.staging.now)
         except Exception as error:
             logger.warning("[CompanionV2] 日常防单调节奏检测暂不可用，继续回复 error_type=%s",
+                           type(error).__name__)
+        try:
+            with measure_core_preparation(event, "group_turn_notes", now=self.staging.now):
+                await prepare_group_turn_notes(
+                    event, prepared, application=application, now=self.staging.now)
+        except Exception as error:
+            logger.warning("[CompanionV2] 群聊轮次语境提醒暂不可用，继续回复 error_type=%s",
                            type(error).__name__)
         inject_core_turn_notes(event, req)
         inject_functional_command_instruction(

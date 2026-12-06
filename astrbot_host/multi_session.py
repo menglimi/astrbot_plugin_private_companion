@@ -1123,6 +1123,31 @@ class MultiHostSession:
             raise TaskError("core_reply_context_changed", "identity or character changed while creating the native conversation")
         return current
 
+    def _observe_group_joke_boundary(self, context, speaker_id: str, text: str, observed_at,
+                                     peer_burst_records=()):
+        """Record per-member group teasing sensitivity under each speaker's own identity."""
+        try:
+            from companion_v2.conversation.group_joke_boundary import (
+                GroupJokeBoundaryStore,
+                joke_boundary_owner_key,
+            )
+
+            group_owner = joke_boundary_owner_key(context)
+            if not group_owner:
+                return
+            store = GroupJokeBoundaryStore(self.runtime)
+            if speaker_id and isinstance(text, str) and text.strip():
+                store.observe_message(group_owner, speaker_id, text, at=observed_at)
+            for item in peer_burst_records or ():
+                peer_id = str(item.get("sender_id") or "").strip()
+                peer_text = str(item.get("text") or "").strip()
+                if peer_id and peer_id != speaker_id and peer_text:
+                    store.observe_message(group_owner, peer_id, peer_text, at=observed_at)
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception as error:
+            logger.warning("[CompanionV2] 群玩笑边界记录暂不可用 error_type=%s", type(error).__name__)
+
     async def prepare_group(self, event, target, *, reply_candidate=False, merged_event_ids=(),
                             latest_native_text=None):
         """Authenticate a group route before the normal inbound pipeline.
@@ -1199,9 +1224,20 @@ class MultiHostSession:
                                                 else captured.text),
                                   speaker_id=captured.principal.native_account_id,
                                   received_at=captured.at, event_id=captured.event_id)
+                speaker_text = latest_native_text if isinstance(latest_native_text, str) else captured.text
+                from .group_debounce import read_group_burst_context
+                peer_burst_records = read_group_burst_context(event)
+
                 def record_group_observation():
                     self._record_platform_names(event, context)
                     self._record_group_standing(event, context)
+                    self._observe_group_joke_boundary(
+                        context,
+                        captured.principal.native_account_id,
+                        speaker_text,
+                        captured.at,
+                        peer_burst_records,
+                    )
 
                 await asyncio.to_thread(record_group_observation)
                 if reply_candidate:

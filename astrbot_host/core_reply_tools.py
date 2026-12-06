@@ -1404,6 +1404,51 @@ async def inject_core_reply_tools_async(event, req, *, application):
     return inject_core_reply_tools(event, req, application=application, provision_image_access=False)
 
 
+async def prepare_group_turn_notes(event, prepared, *, application, now):
+    """Populate group-only ephemeral user turn notes (burst peer context & joke boundary).
+
+    Both notes ride ``_turn_notes`` -> ``extra_user_content_parts`` as temporary
+    parts so the system prompt prefix remains KV-cache identical across turns.
+    """
+    state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    if not isinstance(state, dict) or not isinstance(prepared, Mapping):
+        return
+    context = prepared.get("context")
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.GROUP:
+        return
+    notes = state.setdefault("_turn_notes", {})
+    if not isinstance(notes, dict):
+        notes = {}
+        state["_turn_notes"] = notes
+
+    from .group_debounce import format_group_burst_context, read_group_burst_context
+
+    burst_records = read_group_burst_context(event) or prepared.get("group_burst_context") or ()
+    notes["group_burst_context"] = format_group_burst_context(burst_records)
+
+    runtime = getattr(application, "runtime", None) if application is not None else None
+    principal = getattr(getattr(context, "actor", None), "principal", None)
+    speaker_id = str(getattr(principal, "native_account_id", "") or "").strip()
+    if runtime is None or not speaker_id:
+        notes["group_joke_boundary"] = ""
+        return
+
+    def _read_boundary_hint():
+        from companion_v2.conversation.group_joke_boundary import (
+            GroupJokeBoundaryStore,
+            joke_boundary_owner_key,
+        )
+
+        group_owner = joke_boundary_owner_key(context)
+        if not group_owner:
+            return ""
+        observed_at = now() if callable(now) else now
+        return GroupJokeBoundaryStore(runtime).boundary_hint(group_owner, speaker_id, at=observed_at)
+
+    notes["group_joke_boundary"] = await asyncio.to_thread(_read_boundary_hint)
+
+
 def inject_core_turn_notes(event, req):
     """Apply per-turn directives as user content, after the host cleared them.
 
@@ -1418,7 +1463,7 @@ def inject_core_turn_notes(event, req):
     if not isinstance(notes, dict):
         return
     from .native_extensions.request_context import set_turn_context
-    for name in ("voice", "reactions", "image", "passive_cadence"):
+    for name in ("voice", "reactions", "image", "passive_cadence", "group_burst_context", "group_joke_boundary"):
         set_turn_context(req, name, str(notes.get(name) or ""))
 
 
