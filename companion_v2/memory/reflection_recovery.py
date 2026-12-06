@@ -172,7 +172,7 @@ def repair_material(row):
     rejected = result.get("rejected", [])
     if rejected:
         return {"items": rejected, "issues": result.get("issues", []),
-                "instruction": "只修复这些原编号的待处理项；已保存项不在此次范围内。缺失信息回查本批次来源，不猜编号或版本。"}
+                "instruction": "只修复这些原编号的待处理项，逐条对照 problem.code 与 problem.detail 修正字段格式或取值；已保存项不在此次范围内。缺失信息回查本批次来源，不猜编号或版本。"}
     return {"previous_output": result.get("raw_output", {}).get("text", ""),
             "issues": result.get("issues", []),
             "instruction": "根据原始来源修正格式；不延续截断内容的猜测。保持简短，不编造事实、人物或来源。"}

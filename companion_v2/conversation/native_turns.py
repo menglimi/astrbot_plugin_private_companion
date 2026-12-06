@@ -579,13 +579,25 @@ class NativeConversationTurns:
             end_inflight_turn(self.runtime, context.key, turn_id)
 
     def sent(self, turn_id, observed_at, *, observation_id=None):
+        stamped = stamp(observed_at)
+        closed_context_key = None
         with self.runtime.transaction() as connection:
             if observation_id is not None:
                 connection.execute("""INSERT INTO conversation_native_sends(observation_id, turn_id, sent_at)
-                    VALUES (?, ?, ?) ON CONFLICT(observation_id) DO NOTHING""", (observation_id, turn_id, stamp(observed_at)))
-            connection.execute("""UPDATE conversation_native_turns SET last_sent_at = MAX(COALESCE(last_sent_at, ''), ?),
-                generation_state = CASE WHEN generation_state = 'prepared' THEN 'completed' ELSE generation_state END
-                WHERE turn_id = ?""", (stamp(observed_at), turn_id))
+                    VALUES (?, ?, ?) ON CONFLICT(observation_id) DO NOTHING""", (observation_id, turn_id, stamped))
+            row = connection.execute(
+                """SELECT context_key, generation_state FROM conversation_native_turns WHERE turn_id = ?""",
+                (turn_id,),
+            ).fetchone()
+            if row is not None and row["generation_state"] == "prepared":
+                closed_context_key = row["context_key"]
+            connection.execute("""UPDATE conversation_native_turns
+                SET last_sent_at = MAX(COALESCE(last_sent_at, ''), ?),
+                    generation_state = CASE WHEN generation_state = 'prepared' THEN 'completed' ELSE generation_state END,
+                    phase_at = CASE WHEN generation_state = 'prepared' THEN ? ELSE phase_at END
+                WHERE turn_id = ?""", (stamped, stamped, turn_id))
+        if closed_context_key:
+            end_inflight_turn(self.runtime, closed_context_key, turn_id)
 
     def latest(self, context_key):
         return latest(self.runtime, context_key)

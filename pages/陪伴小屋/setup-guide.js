@@ -516,6 +516,16 @@ window.CompanionSetup = (() => {
     return String(task?.fields?.[field]?.value ?? "");
   }
 
+  function providerSupportsTask(task, item) {
+    if (!item) return false;
+    const caps = Array.isArray(item.capabilities) ? item.capabilities : [];
+    const required = Array.isArray(task?.capabilities) ? task.capabilities : [];
+    if (required.every(capability => caps.includes(capability))) return true;
+    return task?.kind === "conversation.video_narration"
+      && item.supports_video_relay === true
+      && caps.includes("text");
+  }
+
   function renderQuickModels() {
     syncModelTasksScope();
     const model = state?.model || {};
@@ -541,7 +551,7 @@ window.CompanionSetup = (() => {
       const inheritedPrimaryLabel = task.fields.provider.inherited_value
         ? `跟随陪伴通用模型（${escape(task.fields.provider.inherited_value)}）`
         : "跟随陪伴通用模型";
-      const choices = taskProviders.filter(item => task.capabilities.every(capability => item.capabilities.includes(capability)));
+      const choices = taskProviders.filter(item => providerSupportsTask(task, item));
       return `<details class="setup-task-route"><summary><strong>${escape(taskLabel(task.kind))}</strong><small>${escape(task.kind)}</small></summary><div class="setup-task-route-fields"><label><span>主模型</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="provider" ${busy || !choices.length ? "disabled" : ""}><option value="__inherit__" ${providerChoice === "__inherit__" ? "selected" : ""}>${inheritedPrimaryLabel}</option>${choices.map(item => `<option value="${escape(item.id)}" ${providerChoice === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label><label><span>备用模型</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="fallback" ${busy || !choices.length ? "disabled" : ""}><option value="">不设置</option><option value="__inherit__" ${fallbackChoice === "__inherit__" ? "selected" : ""}>跟随陪伴通用模型</option>${choices.filter(item => item.id !== effectiveTaskPrimary).map(item => `<option value="${escape(item.id)}" ${fallbackChoice === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label>${button(`save-task:${task.kind}`, "保存", {disabled: !choices.length})}</div></details>`;
     }).join("");
     const emptyPrimaryLabel = canFollow
@@ -3297,8 +3307,11 @@ window.CompanionSetup = (() => {
       const inheritedPrimaryLabel = task.fields.provider.inherited_value
         ? `跟随陪伴通用模型（${escape(task.fields.provider.inherited_value)}）`
         : "跟随陪伴通用模型";
-      const choices = taskProviders.filter(item => task.capabilities.every(capability => item.capabilities.includes(capability)));
-      return `<details class="setup-task-route"><summary><strong>${escape(taskLabel(task.kind))}</strong><small>${escape(task.kind)} · ${escape(task.lane)}</small></summary><div class="setup-task-route-fields"><label><span>主 Provider</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="provider" ${busy || !choices.length ? "disabled" : ""}><option value="__inherit__" ${providerChoice === "__inherit__" ? "selected" : ""}>${inheritedPrimaryLabel}</option>${choices.map(item => `<option value="${escape(item.id)}" ${providerChoice === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label><label><span>备用 Provider</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="fallback" ${busy || !choices.length ? "disabled" : ""}><option value="">不设置</option><option value="__inherit__" ${fallbackChoice === "__inherit__" ? "selected" : ""}>跟随陪伴通用模型</option>${choices.filter(item => item.id !== effectiveTaskPrimary).map(item => `<option value="${escape(item.id)}" ${fallbackChoice === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label>${button(`save-task:${task.kind}`, "保存路由", {disabled: !choices.length})}</div></details>`;
+      const choices = taskProviders.filter(item => providerSupportsTask(task, item));
+      const optionalVideoNote = task.kind === "conversation.video_narration" && !choices.length
+        ? `<p class="setup-question-note">可选任务：无视频模型时留空自动跳过，不影响日常聊天与测试。</p>`
+        : "";
+      return `<details class="setup-task-route"><summary><strong>${escape(taskLabel(task.kind))}</strong><small>${escape(task.kind)} · ${escape(task.lane)}</small></summary><div class="setup-task-route-fields">${optionalVideoNote}<label><span>主 Provider</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="provider" ${busy || !choices.length ? "disabled" : ""}><option value="__inherit__" ${providerChoice === "__inherit__" ? "selected" : ""}>${inheritedPrimaryLabel}</option>${choices.map(item => `<option value="${escape(item.id)}" ${providerChoice === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label><label><span>备用 Provider</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="fallback" ${busy || !choices.length ? "disabled" : ""}><option value="">不设置</option><option value="__inherit__" ${fallbackChoice === "__inherit__" ? "selected" : ""}>跟随陪伴通用模型</option>${choices.filter(item => item.id !== effectiveTaskPrimary).map(item => `<option value="${escape(item.id)}" ${fallbackChoice === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label>${button(`save-task:${task.kind}`, "保存路由", {disabled: !choices.length})}</div></details>`;
     }).join("");
     return `<section class="setup-stage setup-question-stage">
       ${connectionDiagnostic()}

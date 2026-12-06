@@ -105,6 +105,7 @@ window.CompanionProduct = (() => {
     /* 配置保存的回绝也要有中文落点：这些码会经 product.request 出现在
        角色档案草稿、模型页等工作区里，不能只剩一句英文机器码。 */
     role_profile_configuration_invalid:"角色档案没有通过校验：头像需为 24 KB 以内的 JPEG，单个字段与整份档案都有字数上限。草稿已保留，请调整后再保存。",
+    configuration_payload_too_large:"提交内容过大（角色头像上限 24 KB）。草稿已保留，请压缩图片或精简内容后再试。",
     configuration_request_invalid:"配置请求未通过校验，请重新读取后重试。",
     configuration_revision_conflict:"配置已经更新。草稿已保留，读取新版本后再核对。",
     configuration_storage_unavailable:"配置存储暂时不可用，这次没有写入；请稍后重新保存。",
