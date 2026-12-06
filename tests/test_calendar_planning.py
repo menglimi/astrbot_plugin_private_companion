@@ -737,7 +737,7 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
 
         result = await self.plan(app, context, slot="state-aware-run", mode="daily", manual=True)
         self.assertEqual(result["state"], "succeeded", result)
-        self.assertIn("当前为短期（当日）规划", self.called[-1].original.instruction)
+        self.assertIn("当前为短期（当日）规划", self.called[-1].original.user_instruction)
 
     async def test_calendar_material_is_bounded_and_marks_omitted_details(self):
         app, context, manager = await self.ready()
@@ -1139,7 +1139,10 @@ class OrchestratedScheduleContextTests(StateFixture, unittest.IsolatedAsyncioTes
         materials = consumer.contributions(snapshot, context, NOW, fallback_source=source)
         instruction = consumer.instruction(materials)
         self.assertIn("窄窗口", instruction)
-        self.assertIn("私人阅读安排", instruction)
+        self.assertNotIn("私人阅读安排", instruction)
+        schedule_materials = [json.loads(m.payload) for m in materials if m.purpose == "role_schedule"]
+        self.assertEqual(len(schedule_materials), 1)
+        self.assertEqual(schedule_materials[0]["calendar"]["items"][0]["title"], "私人阅读安排")
         self.assertIn("不得声称该时段没课、没安排或完全空闲", instruction)
         self.assertNotIn("连续日程（HDSI）", instruction)
 
@@ -1177,7 +1180,10 @@ class ContinuousScheduleContextTests(StateFixture, unittest.IsolatedAsyncioTestC
         materials = consumer.contributions(snapshot, context, NOW, fallback_source=source)
         instruction = consumer.instruction(materials)
         self.assertIn("连续日程（HDSI）", instruction)
-        self.assertIn("私人阅读安排", instruction)
+        self.assertNotIn("私人阅读安排", instruction)
+        schedule_materials = [json.loads(m.payload) for m in materials if m.purpose == "role_schedule"]
+        self.assertEqual(len(schedule_materials), 1)
+        self.assertEqual(schedule_materials[0]["calendar"]["items"][0]["title"], "私人阅读安排")
         self.assertIsNone(app.calendar_planning.opportunity(
             context, planning_values(app.role_state.settings(context)[0]), NOW))
 

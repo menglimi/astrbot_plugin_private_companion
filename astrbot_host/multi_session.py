@@ -1545,7 +1545,7 @@ class MultiHostSession:
                     self.bridge.connections.assert_current(connection_lease)
                 turn_id = "core-reply:" + digest([context.key, captured.event_id])
                 from companion_v2.conversation.native_turns import begin_inflight_turn
-                begin_inflight_turn(self.runtime, context.key, turn_id)
+                begin_inflight_turn(self.runtime, context.key, turn_id, role_owner=context)
                 inflight_context_key, inflight_turn_id = context.key, turn_id
                 presence = self.application.presence
                 if presence is not None:

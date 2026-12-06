@@ -144,4 +144,38 @@ def configured_weather_max_age(values):
 def planning_values(values):
     result = {name: values.get(name, default) for name, default in DEFAULTS.items()}
     result["calendar_enabled"] = values["calendar_enabled"]
+    if "timezone_mode" in values:
+        result["timezone_mode"] = values["timezone_mode"]
     return result
+
+
+def resolve_planning_timezone(settings, *, world_snapshot=None, timezone_mode=None):
+    """Resolve effective planning timezone without letting world city override ``follow_user``.
+
+    Resolves ``timezone_mode`` FIRST; only applies ``world_snapshot.timezone`` when
+    ``effective_mode == "role_city"`` and the candidate is a valid IANA timezone.
+    """
+    base_tz = str((settings or {}).get("planning_timezone") or DEFAULTS["planning_timezone"])
+    raw_mode = (
+        timezone_mode
+        if isinstance(timezone_mode, str) and timezone_mode.strip()
+        else (settings or {}).get("timezone_mode")
+    )
+    effective_mode = str(raw_mode or "follow_user").strip().lower()
+    if effective_mode == "role_city" and world_snapshot is not None:
+        candidate = (
+            world_snapshot.get("timezone")
+            if isinstance(world_snapshot, dict)
+            else getattr(world_snapshot, "timezone", None)
+        )
+        if isinstance(candidate, str) and candidate.strip():
+            try:
+                ZoneInfo(candidate.strip())
+                return candidate.strip()
+            except (ZoneInfoNotFoundError, ValueError, TypeError):
+                pass
+    try:
+        ZoneInfo(base_tz)
+        return base_tz
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        return DEFAULTS["planning_timezone"]
