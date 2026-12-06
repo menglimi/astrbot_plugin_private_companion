@@ -45,6 +45,7 @@ _HEX_CHARS = frozenset("0123456789abcdef")
 _ROLE_CACHE_MAX = 512
 _CONTEXT_CACHE_MAX = 2048
 _UNHASHED_PER_RUNTIME_MAX = 32
+_MATCHING_HASHES_PER_RUNTIME_MAX = 256
 _CACHE_LOCK = threading.Lock()
 _ROLE_BLOB_CACHE: OrderedDict[str, str] = OrderedDict()
 _CONTEXT_CACHE: OrderedDict[str, str] = OrderedDict()
@@ -103,6 +104,28 @@ DEDUP_INDEX_STATEMENTS = (
     "json_extract(context_json, '$.role_binding.scope.installation_id'), "
     "scope_kind, "
     "json_extract(context_json, '$.actor.subject.subject_id'), "
+    "context_hash)",
+    # Covering index for ``scope_family`` private and group window resolution.
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_scope_family "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.role_binding.scope.installation_id'), "
+    "json_extract(context_json, '$.role_binding.scope.platform'), "
+    "json_extract(context_json, '$.role_binding.scope.bot_id'), "
+    "json_extract(context_json, '$.role_binding.scope.account_id'), "
+    "json_extract(context_json, '$.role_binding.scope.native_scope_id'), "
+    "json_extract(context_json, '$.audience.scope.kind'), "
+    "json_extract(context_json, '$.role_binding.role.subject_id'), "
+    "context_hash)",
+    # Covering index for cross-account link context and history lookups.
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_account_link "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.actor.subject.subject_id'), "
+    "json_extract(context_json, '$.audience.scope.platform'), "
+    "json_extract(context_json, '$.audience.scope.bot_id'), "
+    "json_extract(context_json, '$.audience.scope.account_id'), "
+    "json_extract(context_json, '$.audience.scope.native_scope_id'), "
+    "json_extract(context_json, '$.role_binding.role.subject_id'), "
+    "scope_kind, "
     "context_hash)",
 )
 
@@ -485,25 +508,80 @@ def matching_context_hashes(
 ) -> tuple[str, ...]:
     """Return all ``context_hash`` values in ``conversation_contexts`` matching ``where_sql``.
 
-    Because ``conversation_contexts`` holds only one row per distinct window
-    context (typically dozens of rows), evaluating ``json_extract(context_json, ...)``
-    filters against it takes microseconds and avoids scanning large tables.
+    Results are served by covering expression indexes on ``conversation_contexts``
+    and cached per ``conversation_contexts`` table write epoch when invoked with
+    a ``StorageRuntime`` so repeated steady-state lookups avoid redundant SQLite
+    scans and JSON expression evaluation.
     """
     if not _has_table(runtime_or_conn, "conversation_contexts"):
         return ()
+
+    params_tuple = tuple(parameters)
+    epoch_fn = getattr(runtime_or_conn, "table_write_epoch_snapshot", None)
+    in_write_tx = bool(getattr(runtime_or_conn, "_write_depth", 0))
+    epoch_pair: tuple[int, int] | None = None
+    instance_cache: dict[tuple[str, tuple[Any, ...]], tuple[int, int, int, tuple[str, ...]]] | None = None
+    cache_key: tuple[str, tuple[Any, ...]] | None = None
+    cache_gen = 0
+    if callable(epoch_fn) and not in_write_tx:
+        try:
+            candidate_key = (where_sql, params_tuple)
+            hash(candidate_key)
+            snap = epoch_fn((frozenset({"conversation_contexts"}),))
+            if isinstance(snap, tuple) and len(snap) >= 2:
+                epoch_pair = (int(snap[0]), int(snap[1]))
+                cache_key = candidate_key
+                existing_cache = getattr(runtime_or_conn, "_matching_context_hashes_cache", None)
+                if isinstance(existing_cache, dict):
+                    instance_cache = existing_cache
+                else:
+                    created_cache: dict[
+                        tuple[str, tuple[Any, ...]], tuple[int, int, int, tuple[str, ...]]
+                    ] = {}
+                    try:
+                        setattr(runtime_or_conn, "_matching_context_hashes_cache", created_cache)
+                        instance_cache = created_cache
+                    except (AttributeError, TypeError):
+                        instance_cache = None
+                if instance_cache is not None:
+                    with _CACHE_LOCK:
+                        cache_gen = _UNHASHED_CACHE_GENERATION
+                        cached = instance_cache.get(cache_key)
+                        if (
+                            cached is not None
+                            and cached[0] == cache_gen
+                            and cached[1] == epoch_pair[0]
+                            and cached[2] == epoch_pair[1]
+                        ):
+                            return cached[3]
+        except Exception:
+            epoch_pair = None
+            instance_cache = None
+            cache_key = None
+
     try:
         rows = _read_all(
             runtime_or_conn,
             f"SELECT context_hash FROM conversation_contexts WHERE {where_sql}",
-            parameters,
+            params_tuple,
         )
     except sqlite3.OperationalError:
         return ()
-    return tuple(
+    result = tuple(
         (row["context_hash"] if hasattr(row, "keys") else row[0])
         for row in rows
         if (row["context_hash"] if hasattr(row, "keys") else row[0])
     )
+    if instance_cache is not None and epoch_pair is not None and cache_key is not None:
+        with _CACHE_LOCK:
+            if _UNHASHED_CACHE_GENERATION == cache_gen:
+                if (
+                    len(instance_cache) >= _MATCHING_HASHES_PER_RUNTIME_MAX
+                    and cache_key not in instance_cache
+                ):
+                    instance_cache.clear()
+                instance_cache[cache_key] = (cache_gen, epoch_pair[0], epoch_pair[1], result)
+    return result
 
 
 def has_unhashed_context_rows(

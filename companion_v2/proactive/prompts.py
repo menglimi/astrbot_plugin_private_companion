@@ -442,7 +442,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
                 reactions_available=False, generated_images_available=False,
                 voice_available=False, poke_available=False, memory=(), expression=(), dialogue=(),
                 rhythm_snapshot=None, role_state=None, recent_life=None, invitation_schedule=None, annual_calendars=(),
-                cadence=None, prompt_overrides=None):
+                cadence=None, prompt_overrides=None, role_timezone_policy=None):
     """One proactive prompt; memory is optional material, never a requirement.
 
     The proactive path had no memory entry point at all, so a stored fact (for
@@ -470,6 +470,25 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         **local_time_fields(preferences.observed_at, preferences.values["quiet_timezone"],
                             annual_calendars),
     }
+    cross_timezone = (
+        role_timezone_policy is not None
+        and getattr(role_timezone_policy, "is_cross_timezone", False)
+    )
+    if cross_timezone:
+        role_local = local_time_fields(
+            preferences.observed_at,
+            role_timezone_policy.effective_role_timezone,
+            annual_calendars,
+        )
+        contact_intent.update({
+            "timezone_mode": role_timezone_policy.effective_mode,
+            "role_timezone": role_local["timezone"],
+            "role_local_now": role_local["local_now"],
+            "role_local_date": role_local["local_date"],
+            "role_local_time": role_local["local_time"],
+            "role_weekday": role_local["weekday"],
+            "role_period": role_local["period"],
+        })
     recent_timing = _recent_timing(
         dialogue, history, last_reply, preferences.observed_at,
         timezone_name=preferences.values["quiet_timezone"],
@@ -610,6 +629,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         DIALOGUE_INSTRUCTION if dialogue else "",
         TIMING_ANCHOR_INSTRUCTION if recent_timing else "",
         CADENCE_INSTRUCTION if cadence is not None and not administrator_test else "",
+        CROSS_TIMEZONE_INSTRUCTION if cross_timezone else "",
         diagnostic_instruction.strip(),
     ]
     variable_instruction = "\n".join(part for part in variable_parts if part)
@@ -617,6 +637,15 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
                           stable_instruction,
                           context.role_binding, output_format="proactive_contact",
                           user_instruction=variable_instruction)
+
+
+CROSS_TIMEZONE_INSTRUCTION = (
+    "当前处于异地时区模式：contact_intent 中的 local_time / period / timezone 表示用户（对方）当地时间，"
+    "role_local_time / role_period / role_timezone 表示角色自身当地时间。"
+    "问候对方时可贴合对方时段（例如对方早上说早安），但描述角色自己的困意、刚醒、起床、吃饭或活动时必须严格以角色自身当地时间和最近已发消息为准："
+    "若角色当地时间处于深夜或凌晨，或角色刚刚说过准备去睡，绝对不要写成角色「刚醒」「刚起床」或「准备吃早饭」；"
+    "也不要把用户的早起或手机唤醒信号误当成角色自己刚醒。"
+)
 
 
 TIMING_ANCHOR_INSTRUCTION = (

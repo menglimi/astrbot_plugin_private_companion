@@ -86,3 +86,73 @@ test("automatic lighting updates when the role clock crosses a daypart boundary"
   timers.at(-1)();
   assert.equal(changes.at(-1),"night");
 });
+
+test("follow_user timezone_mode overrides planning_timezone for home clock, label, and auto lighting",()=>{
+  const {root,view}=fixture(),changes=[];
+  const now=Date.parse("2026-12-02T05:28:00Z"); // 13:28 Asia/Shanghai, 06:28 Europe/Berlin
+  view.render(root,{
+    now,autoScene:true,currentScene:"dawn",scopeKey:"role-follow",
+    state:{
+      settings:{planning_timezone:"Europe/Berlin",planning_weather_enabled:false},
+      timezone_policy:{
+        timezone_mode:"follow_user",
+        user_timezone:"Asia/Shanghai",
+        configured_role_timezone:"Europe/Berlin",
+        effective_role_timezone:"Asia/Shanghai",
+        is_cross_timezone:false,
+      },
+    },
+    life:null,
+    onSceneChange:scene=>{changes.push(scene);return true;},
+  });
+  assert.match(root.innerHTML,/>13:28</);
+  assert.match(root.innerHTML,/同频陪伴 · 日间/);
+  assert.doesNotMatch(root.innerHTML,/Europe\/Berlin/);
+  assert.deepEqual(changes,["day"]);
+  assert.equal(view.sceneForTime(now,{
+    settings:{planning_timezone:"Europe/Berlin"},
+    sleep_schedule:{timezone_mode:"follow_user",effective_role_timezone:"Asia/Shanghai",user_timezone:"Asia/Shanghai"},
+  },null),"day");
+});
+
+test("role_city timezone_mode preserves the configured city clock and label",()=>{
+  const {root,view}=fixture();
+  const now=Date.parse("2026-12-02T05:28:00Z"); // 06:28 Europe/Berlin
+  view.render(root,{
+    now,scopeKey:"role-city",
+    state:{
+      settings:{planning_timezone:"Europe/Berlin",planning_weather_enabled:false},
+      timezone_policy:{
+        timezone_mode:"role_city",
+        user_timezone:"Asia/Shanghai",
+        configured_role_timezone:"Europe/Berlin",
+        effective_role_timezone:"Europe/Berlin",
+        is_cross_timezone:true,
+      },
+    },
+    life:null,
+  });
+  assert.match(root.innerHTML,/>06:28</);
+  assert.match(root.innerHTML,/Europe\/Berlin · 晨昏/);
+  assert.doesNotMatch(root.innerHTML,/同频陪伴/);
+});
+
+test("home-sidebar schedule caption and timestamps honor follow_user timezone_mode",()=>{
+  const win={};
+  const doc={addEventListener(){}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../pages/陪伴小屋/home-sidebar.js"),"utf8"),{window:win,document:doc});
+  const now=Date.parse("2026-12-02T05:41:00Z"); // 13:41 Asia/Shanghai, 06:41 Europe/Berlin
+  const html=win.CompanionHomeSidebar.renderSchedule({
+    now,
+    state:{
+      settings:{enabled:true,planning_timezone:"Europe/Berlin"},
+      timezone_policy:{timezone_mode:"follow_user",effective_role_timezone:"Asia/Shanghai",user_timezone:"Asia/Shanghai"},
+      planning:{enabled:true,calendar_enabled:true,next_check:"2026-12-02T05:41:00Z"},
+      occurrences:{items:[],partial:false},
+    },
+    life:{activities:[],config:{diary_enabled:false}},
+  });
+  assert.match(html,/调度巡检 13:41/);
+  assert.match(html,/同频陪伴（Asia\/Shanghai）/);
+  assert.doesNotMatch(html,/Europe\/Berlin/);
+});

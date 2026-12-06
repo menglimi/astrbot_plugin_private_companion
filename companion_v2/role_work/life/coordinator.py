@@ -11,6 +11,7 @@ from .runtime import RoleLifeRuntime
 from .configuration import values
 from .scheduling import next_bedtime, project_sleep_occurrence, sleep_rhythm
 from .physiology import recommended_sleep_minutes
+from .timezone_policy import effective_sleep_settings
 
 
 class RoleLifeCoordinator:
@@ -134,7 +135,8 @@ class RoleLifeCoordinator:
         return executor
 
     def sleep_schedule_status(self, routine, config, *, body_sleep=None, now=None):
-        settings = values(config)
+        settings, policy = effective_sleep_settings(
+            self.app.runtime, routine.context, values(config), life_snapshot=config)
         now = now or self.app.now()
         executor, next_at = (
             self._select_sleep_executor(routine, refresh=False, now=now)
@@ -171,7 +173,10 @@ class RoleLifeCoordinator:
         return {"shared": True, "owner": {"installation_id": routine.context.scope.installation_id,
                     "bot_id": routine.context.scope.bot_id, "role_id": routine.context.role_binding.role.subject_id},
             "enabled": settings["sleep_enabled"], "time": settings["sleep_time"],
-            "timezone": settings["sleep_timezone"], "duration_minutes": settings["sleep_minutes"],
+            "timezone": settings["sleep_timezone"], "timezone_mode": policy.effective_mode,
+            "effective_role_timezone": policy.effective_role_timezone,
+            "user_timezone": policy.user_timezone, "is_cross_timezone": policy.is_cross_timezone,
+            "duration_minutes": settings["sleep_minutes"],
             "variation_minutes": settings["sleep_variation_minutes"],
             "window_minutes": settings["sleep_window_minutes"],
             "recommended_duration_minutes": planned_minutes, "physiology": profile,

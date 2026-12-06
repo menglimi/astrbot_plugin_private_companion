@@ -7,7 +7,7 @@
     host_not_running: "请先启动当前 V2 配置。", life_not_bound: "请先启动当前 V2 配置，以载入原角色。", authorization_revoked: "执行权限已关闭或撤销，请确认生活日程设置。",
     authorization_missing: "请先启用生活日程与执行权限。", life_view_stale: "记录或权限已经变化，请刷新后重新确认。", life_reading_unresolved: "原阅读结果尚未确定，不能重复调用。",
     life_reading_active: "当前片段仍在阅读，请完成或取消后再入睡。", life_sleeping: "角色正在睡眠，请先醒来再阅读。", life_command_invalid: "生活记录或操作信息已变化，请刷新后重新尝试。", journal_trigger_unresolved: "原书写仍在进行、结果未知或已经成功，不能重复执行。",
-    configuration_revision_conflict: "设置已变化，请刷新后重新保存。", core_access_required: "当前账号没有本体管理权限。", source_revoked: "原文已撤回，依赖它的内容已停止使用。", life_activity_not_removable: "只有已完成或已取消的阅读记录可以删除。" };
+    configuration_revision_conflict: "设置已变化，请刷新后重新保存。", core_access_required: "当前账号没有本体管理权限。", source_revoked: "原文已撤回，依赖它的内容已停止使用。", life_activity_not_removable: "只有已完成或已取消的阅读记录可以删除。", life_timezone_mode_invalid: "角色时区策略只支持同频陪伴或真实异地时区。" };
   let bridge, state, selected, dialogAction, dialogItem, busy = false, loading = false, loadSeq = 0, dirty = false, tab = "archive";
   let datePages = [null], datePage = 0, activityCursor = null, readingCursor = null, sleepCursor = null, polling = null;
   let embedded = false, sleepOverviewUserToggled = false, settingSleepOverview = false;
@@ -104,7 +104,7 @@
     }
   }
   const booleanFields = ["enabled", "diary_enabled", "sleep_enabled", "reading_enabled", "reading_share_in_group", "derive_enabled"];
-  const configFields = [...booleanFields, "timezone", "diary_time", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"];
+  const configFields = [...booleanFields, "timezone", "diary_time", "timezone_mode", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"];
   const date = value => value ? new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "—";
   const kind = item => item.kind === "dream" ? "梦境" : "日记";
   const display = () => bridge?.getContext?.()?.display || {};
@@ -159,7 +159,7 @@
     ["write-diary", "start-sleep"].forEach(id => { $(id).disabled = value || !state?.config.enabled || state?.host_state !== "running"; });
     /* 配置没读到（state 为 null）时别让用户对着能点的表单白点：整组禁用，
        具体原因由 load() 的提示给出，刷新成功后自动恢复。 */
-    $("config-form").querySelectorAll("input, button").forEach(el => { el.disabled = value || !state; });
+    $("config-form").querySelectorAll("input, select, button").forEach(el => { el.disabled = value || !state; });
     if ($("refresh")) $("refresh").disabled = value || loading;
   }
   async function api(method, body) {
@@ -381,10 +381,16 @@
     $("next-routines").textContent = nextText;
     $("next-routines").hidden = !nextText;
     renderSleepPlan();
+    const effectiveTimezoneMode = () => state?.sleep_schedule?.timezone_mode ?? state?.config?.timezone_mode ?? "follow_user";
     if (!dirty) configFields.forEach(k => {
       const input = $(k);
+      if (!input) return;
       if (booleanFields.includes(k)) { const next = Boolean(state.config[k]); if (input.checked !== next) input.checked = next; }
-      else { const next = String(state.config[k] ?? ""); if (String(input.value ?? "") !== next) input.value = state.config[k]; }
+      else {
+        const raw = k === "timezone_mode" ? effectiveTimezoneMode() : (state.config[k] ?? "");
+        const next = String(raw);
+        if (String(input.value ?? "") !== next) input.value = next;
+      }
     });
     renderArchive(background); renderActivities(background); renderReceipts(background); controls(busy);
     if (state.failure_code) notice(errors[state.failure_code] || "生活日程已暂停，请检查执行权限与设置。", true);
@@ -471,7 +477,13 @@
     if (!state) { $("settings").open = true; notice("配置尚未读取成功，请先点「刷新记录」重试后再保存。", true); return; }
     try {
       const changes = {};
-      configFields.forEach(k => { changes[k] = booleanFields.includes(k) ? $(k).checked : ["sleep_minutes", "sleep_variation_minutes", "sleep_window_minutes"].includes(k) ? Number($(k).value) : $(k).value; });
+      const currentTzMode = state?.sleep_schedule?.timezone_mode ?? state?.config?.timezone_mode ?? "follow_user";
+      configFields.forEach(k => {
+        const el = $(k);
+        if (!el) return;
+        if (k === "timezone_mode" && el.value === currentTzMode) return;
+        changes[k] = booleanFields.includes(k) ? el.checked : ["sleep_minutes", "sleep_variation_minutes", "sleep_window_minutes"].includes(k) ? Number(el.value) : el.value;
+      });
       send("configure", { changes, edit_token: state.edit_token });
     } catch (error) { notice(error?.message || "保存失败，请刷新后重试。", true); }
   });

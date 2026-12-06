@@ -17,7 +17,12 @@ only possible where the relationship's quiet hours leave room for it.
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from companion_v2.conversation.date_context import period_label
 from companion_v2.execution.models import TaskError, digest, require, stamp
+from companion_v2.role_work.life.timezone_policy import (
+    resolve_role_timezone_policy,
+    sleep_receipt_plausible_for_wake,
+)
 
 from .configuration import anchor_window, local_time
 from .contact_models import ContactIntent
@@ -88,10 +93,20 @@ class GreetingContactEvents:
         body_clock = getattr(self.role_state, "body_clock", None)
         if body_clock is not None:
             try:
-                body_sleep = (state.get("body_sleep") or {})
-                if isinstance(body_sleep, dict) and body_sleep.get("state") == "awake":
+                sleep_exec = state.get("sleep_execution")
+                body_sleep = state.get("body_sleep") or {}
+                if (isinstance(sleep_exec, dict) and sleep_exec.get("state") == "awake"
+                        and isinstance(sleep_exec.get("ended_at"), str)):
+                    if sleep_receipt_plausible_for_wake(self.runtime, context, sleep_exec):
+                        woke_at = datetime.fromisoformat(sleep_exec["ended_at"])
+                        elapsed_min = int((at - woke_at).total_seconds() // 60)
+                        if 0 <= elapsed_min <= 90:
+                            slept_min = max(1, int(sleep_exec.get("slept_minutes") or 0))
+                            return f"角色已醒来约{elapsed_min}分钟（共睡约{slept_min}分钟）"
+                elif isinstance(body_sleep, dict) and body_sleep.get("state") == "awake":
                     last = body_sleep.get("last_completed")
-                    if isinstance(last, dict) and isinstance(last.get("completed_at"), str):
+                    if (isinstance(last, dict) and isinstance(last.get("completed_at"), str)
+                            and sleep_receipt_plausible_for_wake(self.runtime, context, body_sleep)):
                         woke_at = datetime.fromisoformat(last["completed_at"])
                         elapsed_min = int((at - woke_at).total_seconds() // 60)
                         if 0 <= elapsed_min <= 90:
@@ -215,6 +230,21 @@ class GreetingContactEvents:
         if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,))
                 or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
             return None
+        if marker["kind"] == "day_anchor" and marker.get("anchor") == "morning_greeting":
+            # Do not stack a second morning greeting on the same local day when the
+            # morning chain already sent or queued a role_morning greeting.
+            existing_morning = self.runtime.read_one(
+                """SELECT 1 FROM proactive_contacts
+                   WHERE origin_key = ?
+                     AND json_extract(record_json, '$.automatic_origin.morning_event.kind') = 'morning'
+                     AND json_extract(record_json, '$.automatic_origin.morning_event.action') = 'role_morning'
+                     AND json_extract(record_json, '$.automatic_origin.morning_event.local_date') = ?
+                     AND COALESCE(json_extract(record_json, '$.decision'), 'send') != 'skip'
+                   LIMIT 1""",
+                (context.key, marker["local_date"]),
+            )
+            if existing_morning is not None:
+                return None
         if marker["kind"] == "insomnia_night":
             hint = self._sleep_hint(context, at)
             summary = ("现在落在配置的夜间低压力问候窗口，可以留一句轻的话；不把时段当成事实，不报时、不报日期和星期、不追问、不要求回应。"
@@ -224,8 +254,20 @@ class GreetingContactEvents:
             why, topic = ANCHOR_MEANING[marker["anchor"]]
             state_hint = self._state_hint(context, at)
             user_sleep = self._user_sleep_hint(context, at) if marker["anchor"] == "morning_greeting" else ""
+            tz_policy = resolve_role_timezone_policy(
+                self.runtime, context, user_timezone=preferences.values["quiet_timezone"])
+            cross_tz_hint = ""
+            if tz_policy.is_cross_timezone:
+                role_local = at.astimezone(ZoneInfo(tz_policy.effective_role_timezone))
+                role_period = period_label(role_local.hour)
+                cross_tz_hint = (
+                    f"（当前为异地时区：这是对方时区 {tz_policy.user_timezone} 的「{topic}」问候窗口，"
+                    f"而角色自身当前当地时间为 {role_local.strftime('%H:%M')}（{role_period}，{tz_policy.effective_role_timezone}）；"
+                    "问候对方时须贴合角色自己此刻的真实作息，切勿因对方是早上就写成角色刚醒或刚起床。）"
+                )
             summary = (f"按已配置时区，现在的本地日期是{marker['local_date']}，这是「{topic}」的问候窗口：{why}。"
                        "窗口只提供一个可以自然碰面的时机，不代表对方刚醒、刚吃完饭或已经空闲；没有合适的具体话头就跳过。"
+                       + cross_tz_hint
                        + ("（角色当前自身状态参考：" + state_hint + "）" if state_hint else "")
                        + ("（用户最近睡眠参考：" + user_sleep + "）" if user_sleep else ""))
             purpose = ANCHOR_PURPOSE

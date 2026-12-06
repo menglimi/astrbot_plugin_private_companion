@@ -15,7 +15,7 @@ from .configuration import GROUP
 from . import rhythm
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
 from .prompt_templates import effective_template
-from .prompts import (DIAGNOSTIC_PRESENTATION_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION, INSOMNIA_GREETING_INSTRUCTION,
+from .prompts import (CROSS_TIMEZONE_INSTRUCTION, DIAGNOSTIC_PRESENTATION_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION, INSOMNIA_GREETING_INSTRUCTION,
                       ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
                       SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, resolve_purpose_guidance)
 
@@ -98,9 +98,11 @@ def plan_request_for(base, job, records, *, preferences=None, prompt_overrides=N
         overrides.get("contact_continuity", TOPIC_CONTINUITY_INSTRUCTION),
         "本轮具体的联系目的、来源边界与场景补充位于用户消息的 round_guidance 中，请一并遵循。",
     )))
+    cross_tz = CROSS_TIMEZONE_INSTRUCTION if CROSS_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else ""
     variable_instruction = "\n".join(part for part in (
         purpose_instruction,
         _source_guidance(job, records),
+        cross_tz,
         ALERT_SCOPE_INSTRUCTION if official_alert else "",
         _diagnostic_guidance(job, writing=False),
     ) if part)
@@ -192,6 +194,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         EXPRESSION_STYLE_INSTRUCTION if any(item.purpose == "learned_style" for item in materials) else "",
         CADENCE_INSTRUCTION if has_cadence else "",
         variable_extra_instruction,
+        CROSS_TIMEZONE_INSTRUCTION if CROSS_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else "",
         _diagnostic_guidance(job, writing=True),
         "官方预警正文还须输出 coverage=covered 与从预警原文摘录的 coverage_quote。" if official_alert else "",
     ) if part)

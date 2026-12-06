@@ -500,6 +500,290 @@ class UnifiedCompanionExtensionAPI:
                 "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
                 "lifecycle_state": "stopped" if self.controller._terminated else "ready"}
 
+    def _active_private_application_context(self, user_id=""):
+        cleaned = str(user_id or "").strip()
+        if cleaned:
+            resolved = self.mobile_target_context(cleaned)
+            if isinstance(resolved, tuple) and len(resolved) == 3:
+                _session, application, context = resolved
+                return application, getattr(application, "runtime", None), context
+        controller = self.controller
+        session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+        application = getattr(session, "application", None) if session is not None else None
+        runtime = getattr(application, "runtime", None) or getattr(controller, "runtime", None)
+        context = None
+        if application is not None:
+            life_runtime = getattr(application, "life_runtime", None)
+            routines = getattr(life_runtime, "routines", None)
+            if isinstance(routines, dict) and routines:
+                active = next(
+                    (r.context for r in routines.values()
+                     if getattr(r, "context", None) is not None and not getattr(r, "_retired", False)
+                     and not getattr(r, "_closed", False)),
+                    None,
+                )
+                context = active
+            if context is None:
+                bindings = getattr(getattr(application, "state_maintenance", None), "bindings", None)
+                if isinstance(bindings, dict) and bindings:
+                    first = next(iter(bindings.values()), None)
+                    if isinstance(first, tuple) and first:
+                        context = first[0]
+        return application, runtime, context
+
+    def _active_private_context(self, user_id=""):
+        _application, runtime, context = self._active_private_application_context(user_id)
+        return runtime, context
+
+    @staticmethod
+    def _project_live_mood(state_doc: Any) -> dict[str, Any] | None:
+        if not isinstance(state_doc, dict):
+            return None
+        values = state_doc.get("values")
+        if not isinstance(values, dict):
+            return None
+        raw_mood = values.get("mood")
+        if raw_mood is None:
+            return None
+        updated_at = str(state_doc.get("updated_at") or "").strip() or None
+        if isinstance(raw_mood, str):
+            summary = " ".join(raw_mood.split())[:256]
+            if not summary:
+                return None
+            return {
+                "mood": "calm",
+                "mood_label": "平静",
+                "mood_summary": summary,
+                "mood_axes": None,
+                "baseline": None,
+                "intensity": None,
+                "updated_at": updated_at,
+            }
+        if not isinstance(raw_mood, dict):
+            return None
+        dynamics = state_doc.get("mood_dynamics") if isinstance(state_doc.get("mood_dynamics"), dict) else {}
+        effective = dynamics.get("effective") if isinstance(dynamics.get("effective"), dict) else {}
+
+        def _axis_val(key: str, default: int = 1) -> int:
+            raw = effective.get(key, raw_mood.get(key, default))
+            try:
+                return max(1, min(10, int(round(float(raw)))))
+            except (TypeError, ValueError):
+                return default
+
+        baseline = _axis_val("baseline", 6)
+        joy = _axis_val("joy", baseline)
+        anger = _axis_val("anger", 1)
+        sorrow = _axis_val("sorrow", 1)
+        fear = _axis_val("fear", 1)
+        summary = " ".join(str(raw_mood.get("description") or "").split())[:256]
+        intensity_raw = raw_mood.get("intensity")
+        intensity = intensity_raw if intensity_raw in ("mild", "moderate", "strong") else None
+
+        if anger >= 6 and anger >= max(sorrow, fear):
+            mood_key, mood_label, dominant_axis = ("annoyed", "烦躁", "anger")
+        elif sorrow >= 6 and sorrow >= fear:
+            mood_key, mood_label, dominant_axis = ("sad", "低落", "sadness")
+        elif fear >= 6:
+            mood_key, mood_label, dominant_axis = ("anxious", "不安", "fear")
+        elif joy >= max(7, baseline + 1):
+            mood_key, mood_label, dominant_axis = ("happy", "开心", "joy")
+        elif joy >= 5:
+            mood_key, mood_label, dominant_axis = ("warm", "舒心", "joy")
+        else:
+            mood_key, mood_label, dominant_axis = ("calm", "平静", "joy")
+
+        return {
+            "mood": mood_key,
+            "mood_label": mood_label,
+            "mood_summary": summary,
+            "mood_axes": {
+                "joy": joy,
+                "anger": anger,
+                "sadness": sorrow,
+                "sorrow": sorrow,
+                "fear": fear,
+            },
+            "dominant_axis": dominant_axis,
+            "baseline": baseline,
+            "intensity": intensity,
+            "updated_at": updated_at,
+        }
+
+    _QQ_ONEBOT_PLATFORMS = frozenset({
+        "aiocqhttp", "onebot", "onebot_v11", "onebot_v12",
+        "qq", "napcat", "llonebot", "lagrange",
+    })
+
+    @classmethod
+    def _build_user_avatar_url(cls, user_id: str | None, platform: str | None,
+                               raw_platform: str | None = None) -> str | None:
+        uid = str(user_id or "").strip()
+        if not uid or not uid.isascii() or not uid.isdigit():
+            return None
+        try:
+            if int(uid) <= 0:
+                return None
+        except ValueError:
+            return None
+        candidates = [
+            str(platform or "").strip().casefold(),
+            str(raw_platform or "").strip().casefold(),
+        ]
+        if any(p in ("qq_official", "qq_official_webhook") for p in candidates):
+            return None
+        if any(
+            p in cls._QQ_ONEBOT_PLATFORMS or p.startswith(("onebot", "aiocqhttp"))
+            for p in candidates if p
+        ):
+            return f"https://q1.qlogo.cn/g?b=qq&nk={uid}&s=640"
+        return None
+
+    def _resolve_private_owner_identity(self, user_id: str = "", context: Any = None) -> dict[str, str | None]:
+        """Dynamically resolve the active private owner's identity & optional avatar URL."""
+        if getattr(self.controller, "_terminated", False):
+            return {"user_id": None, "platform": None, "user_avatar_url": None}
+        uid = str(user_id or "").strip()
+        raw_platform = ""
+        if context is not None:
+            scope = getattr(context, "scope", None)
+            principal = getattr(getattr(context, "actor", None), "principal", None)
+            if not uid and getattr(getattr(scope, "kind", None), "value", None) == "private":
+                uid = str(
+                    getattr(principal, "native_account_id", "")
+                    or getattr(scope, "native_scope_id", "")
+                    or ""
+                ).strip()
+            raw_platform = str(getattr(scope, "platform", "") or "").strip()
+
+        controller = self.controller
+        settings = getattr(controller, "settings", None)
+        private_targets = []
+        if settings is not None:
+            all_targets = getattr(settings, "all_targets", None) or getattr(settings, "targets", ()) or ()
+            for target in all_targets:
+                if hasattr(target, "group_id"):
+                    continue
+                participant = str(getattr(target, "participant_id", "") or "").strip()
+                if participant and participant != "*":
+                    private_targets.append(target)
+        if not uid and private_targets:
+            preferred_ids: list[str] = []
+            try:
+                preferred_ids.extend(self._mobile_together.core_pairing_candidates())
+            except Exception:
+                pass
+            if not preferred_ids:
+                try:
+                    preferred_ids.extend(self._mobile_together.pairing_candidates())
+                except Exception:
+                    pass
+            chosen = next(
+                (t for t in private_targets if str(getattr(t, "participant_id", "") or "").strip() in preferred_ids),
+                private_targets[0],
+            )
+            uid = str(getattr(chosen, "participant_id", "") or "").strip()
+            if not raw_platform:
+                raw_platform = str(getattr(chosen, "platform_id", "") or "").strip()
+        elif uid and not raw_platform and private_targets:
+            matched = next(
+                (t for t in private_targets if str(getattr(t, "participant_id", "") or "").strip() == uid),
+                None,
+            )
+            if matched is not None:
+                raw_platform = str(getattr(matched, "platform_id", "") or "").strip()
+
+        if (not uid or not raw_platform) and callable(getattr(controller, "resolved_settings", None)):
+            try:
+                single = controller.resolved_settings()
+                if not uid:
+                    cand = str(getattr(single, "participant_id", "") or "").strip()
+                    if cand and cand != "*":
+                        uid = cand
+                if not raw_platform:
+                    raw_platform = str(getattr(single, "platform_id", "") or "").strip()
+            except Exception:
+                pass
+
+        platform = raw_platform
+        if raw_platform:
+            try:
+                from .display_names import configured_platform_families
+                families = configured_platform_families(getattr(controller, "context", None))
+                mapped = str(families.get(raw_platform) or "").strip()
+                if mapped:
+                    platform = mapped
+            except Exception:
+                pass
+
+        final_uid = uid or None
+        final_platform = platform or None
+        avatar_url = self._build_user_avatar_url(final_uid, final_platform, raw_platform)
+        return {
+            "user_id": final_uid,
+            "platform": final_platform,
+            "user_avatar_url": avatar_url,
+        }
+
+    def get_companion_mood(self, user_id=""):
+        """Read-only live companion mood snapshot for companion extensions."""
+        if getattr(self.controller, "_terminated", False):
+            return None
+        application, _runtime, context = self._active_private_application_context(user_id)
+        role_state = getattr(application, "role_state", None) if application is not None else None
+        if role_state is None or context is None:
+            return None
+        now_fn = getattr(application, "now", None) or getattr(self.controller, "now", None)
+        at = now_fn() if callable(now_fn) else None
+        state_doc = None
+        try:
+            state_doc = role_state.read(context, at=at, injection=True)
+        except Exception:
+            try:
+                state_doc = role_state.read(context, at=at)
+            except Exception:
+                return None
+        return self._project_live_mood(state_doc)
+
+    def get_live_mood(self, user_id=""):
+        return self.get_companion_mood(user_id=user_id)
+
+    def get_timezone_policy(self, user_id=""):
+        """Expose the single-source role timezone policy to companion extensions."""
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+
+        runtime, context = self._active_private_context(user_id)
+        policy = resolve_role_timezone_policy(runtime, context)
+        return {"schema": "companion.timezone-policy.v1", **policy.document()}
+
+    def get_role_timezone_policy(self, user_id=""):
+        return self.get_timezone_policy(user_id=user_id)
+
+    def get_companion_snapshot(self, user_id=""):
+        """Compact, secret-free companion snapshot for companion extensions."""
+        _application, _runtime, context = self._active_private_application_context(user_id)
+        tz = self.get_timezone_policy(user_id=user_id)
+        live_mood = self.get_companion_mood(user_id=user_id)
+        owner = self._resolve_private_owner_identity(user_id=user_id, context=context)
+        snapshot = {
+            "schema": "companion.snapshot.v1",
+            "api_version": self.api_version,
+            "lifecycle_state": "stopped" if self.controller._terminated else "ready",
+            **{key: value for key, value in tz.items() if key != "schema"},
+            "user_id": owner["user_id"],
+            "platform": owner["platform"],
+            "user_avatar_url": owner["user_avatar_url"],
+            "mood": live_mood,
+        }
+        if isinstance(live_mood, dict):
+            snapshot.update({
+                "mood_label": live_mood.get("mood_label"),
+                "mood_summary": live_mood.get("mood_summary"),
+                "mood_axes": live_mood.get("mood_axes"),
+                "intensity": live_mood.get("intensity"),
+            })
+        return snapshot
+
     def room_furniture_catalog(self):
         manifest = self.manifest()
         items = [{**item["furniture"],

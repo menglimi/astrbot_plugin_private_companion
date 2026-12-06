@@ -445,6 +445,12 @@ class ReferenceMaterialManagement:
         except (TaskError, KeyError, TypeError, ValueError):
             pass
         try:
+            from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+            timezone_name = effective_conversation_timezone(
+                getattr(application, "runtime", None), timezone_name, context=context)
+        except Exception:
+            pass
+        try:
             return at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
         except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
             return at.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()

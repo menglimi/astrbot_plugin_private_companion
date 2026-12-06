@@ -693,6 +693,8 @@ class ContactSchedule:
         result = self._planning_preferences(context, at, preference_cache)
         if result.failure is not None and result.failure.code in REVOCABLE_ABSENCE_CODES:
             return None
+        if self.contacts.has_inflight_contact(context, at) is not None:
+            return None
         instruction, _ = self.bound_role(context, at)
         preferences = require(result)
         if preferences.kill_switch_reason():
@@ -766,6 +768,9 @@ class ContactSchedule:
         if foreground_busy(self.runtime, context, at=at):
             self._note_window(context, row, at, "conversation", "skipped", "foreground_reply_in_flight")
             return None
+        if self.contacts.has_inflight_contact(context, at) is not None:
+            self._note_window(context, row, at, "rhythm", "skipped", "proactive_contact_in_flight")
+            return None
         origin, batch, event = self._origin(context, row["batch_id"], at, check_foreground=False)
         first = self._first_opening(context, preferences, event, batch, at)
         if first is None or at < first:
@@ -806,10 +811,34 @@ class ContactSchedule:
             if more:
                 self._note_window(context, row, at, "sources", "pending", "calendar_source_pending")
                 return None
+        if self.official_alert_events is not None:
+            candidate = self.official_alert_events.select(context, preferences, at)
+            if candidate is not None:
+                opportunity, marker = candidate
+                return context, opportunity, (), batch["role_instruction"], {**origin, "official_alert_pending": marker}
         if self._appointment_silence(context, preferences, at):
             self._note_window(context, row, at, "rhythm", "skipped", "appointment_silence")
             return None
-        if self.wake_events is not None:
+        recent_contact_blocked = self._recent_attempt_blocking(context, at, base_interval)
+        if recent_contact_blocked:
+            if self.wake_events is not None:
+                nudge_cooldown = min(
+                    base_interval,
+                    timedelta(minutes=max(1, preferences.values["morning_nudge_delay_minutes"])),
+                )
+                if not self._recent_attempt_blocking(context, at, nudge_cooldown):
+                    candidate = self.wake_events.select(context, preferences, at, source=event.source,
+                                                         interaction=interaction)
+                    if candidate is not None and candidate[2].get("action") == "wake_nudge":
+                        opportunity, intents, marker = candidate
+                        intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                            context.scope, at, (event.source,)))) for intent in intents)
+                        return context, opportunity, intents, batch["role_instruction"], {
+                            **origin, "morning_event": marker}
+            if burst is None:
+                self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
+                return None
+        if not recent_contact_blocked and self.wake_events is not None:
             candidate = self.wake_events.select(context, preferences, at, source=event.source,
                                                  interaction=interaction)
             if candidate is not None:
@@ -827,7 +856,7 @@ class ContactSchedule:
                     reason_code += ":" + str(diagnostic["confidence"])
                 self._note_window(context, row, at, "morning", "skipped", reason_code[:96],
                                   purpose="greeting", next_at=diagnostic.get("next_at"))
-        if (hour_allowed and sleep is not None
+        if (not recent_contact_blocked and hour_allowed and sleep is not None
                 and sleep.morning_opened_at <= at < sleep.morning_expires_at):
             candidate = self.health_events.select(context, preferences, at)
             if candidate is not None:
@@ -835,20 +864,21 @@ class ContactSchedule:
                 intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                     context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
                 return context, opportunity, intents, batch["role_instruction"], {**origin, "health_event": marker}
-        candidate = self.greeting_events.select(context, preferences, at, interaction=interaction)
+        candidate = (None if recent_contact_blocked else
+                     self.greeting_events.select(context, preferences, at, interaction=interaction))
         if candidate is not None:
             opportunity, intents, marker = candidate
             intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                 context.scope, at, (event.source,)))) for intent in intents)
             return context, opportunity, intents, batch["role_instruction"], {**origin, "greeting_event": marker}
-        if hour_allowed:
+        if not recent_contact_blocked and hour_allowed:
             candidate = self.health_events.select(context, preferences, at)
             if candidate is not None:
                 opportunity, intents, marker = candidate
                 intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                     context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
                 return context, opportunity, intents, batch["role_instruction"], {**origin, "health_event": marker}
-        if hour_allowed and self.events is not None:
+        if not recent_contact_blocked and hour_allowed and self.events is not None:
             candidate, more = self.events.select(context, preferences, at)
             candidate = self._share_candidate(context, preferences, candidate)
             if candidate is not None:
@@ -859,7 +889,7 @@ class ContactSchedule:
             if more:
                 self._note_window(context, row, at, "sources", "pending", "activity_source_pending")
                 return None
-        if hour_allowed and self.journal_events is not None:
+        if not recent_contact_blocked and hour_allowed and self.journal_events is not None:
             candidate, more = self.journal_events.select(context, preferences, at)
             candidate = self._share_candidate(context, preferences, candidate)
             if candidate is not None:
@@ -870,7 +900,7 @@ class ContactSchedule:
             if more:
                 self._note_window(context, row, at, "sources", "pending", "journal_source_pending")
                 return None
-        if hour_allowed and self.growth_events is not None:
+        if not recent_contact_blocked and hour_allowed and self.growth_events is not None:
             candidate, more = self.growth_events.select(context, preferences, at)
             candidate = self._share_candidate(context, preferences, candidate)
             if candidate is not None:
@@ -881,7 +911,7 @@ class ContactSchedule:
             if more:
                 self._note_window(context, row, at, "sources", "pending", "growth_source_pending")
                 return None
-        if hour_allowed and self.calendar_events is not None:
+        if not recent_contact_blocked and hour_allowed and self.calendar_events is not None:
             candidate, more = self.calendar_events.select_transitions(context, preferences, at)
             if candidate is not None:
                 opportunity, intents, marker = candidate
@@ -895,56 +925,51 @@ class ContactSchedule:
             if more:
                 self._note_window(context, row, at, "sources", "pending", "calendar_transition_pending")
                 return None
-        candidate = self.screen_events.select(context, preferences, at) if hour_allowed else None
+        candidate = self.screen_events.select(context, preferences, at) if (not recent_contact_blocked and hour_allowed) else None
         if candidate is not None:
             opportunity, intents, marker = candidate
             intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                 context.scope, at, (event.source, *intent.thought.evidence.sources)))) for intent in intents)
             return context, opportunity, intents, batch["role_instruction"], {**origin, "screen_event": marker}
-        candidate = self.date_events.select(context, preferences, at) if hour_allowed else None
+        candidate = self.date_events.select(context, preferences, at) if (not recent_contact_blocked and hour_allowed) else None
         if candidate is not None:
             opportunity, intents, marker = candidate
             intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                 context.scope, at, (event.source,)))) for intent in intents)
             return context, opportunity, intents, batch["role_instruction"], {**origin, "date_event": marker}
-        candidate = self.meal_events.select(context, preferences, at) if hour_allowed else None
+        candidate = self.meal_events.select(context, preferences, at) if (not recent_contact_blocked and hour_allowed) else None
         if candidate is not None:
             opportunity, intents, marker = candidate
             intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                 context.scope, at, (event.source,)))) for intent in intents)
             return context, opportunity, intents, batch["role_instruction"], {**origin, "meal_event": marker}
-        if self.official_alert_events is not None:
-            candidate = self.official_alert_events.select(context, preferences, at)
-            if candidate is not None:
-                opportunity, marker = candidate
-                return context, opportunity, (), batch["role_instruction"], {**origin, "official_alert_pending": marker}
-        candidate = self.balance_events.select(context, preferences, at) if hour_allowed else None
+        candidate = self.balance_events.select(context, preferences, at) if (not recent_contact_blocked and hour_allowed) else None
         if candidate is not None:
             opportunity, marker = candidate
             return context, opportunity, (), batch["role_instruction"], {**origin, "balance_pending": marker}
-        candidate = self.news_events.select(context, preferences, at) if hour_allowed else None
+        candidate = self.news_events.select(context, preferences, at) if (not recent_contact_blocked and hour_allowed) else None
         if candidate is not None:
             opportunity, marker = candidate
             return context, opportunity, (), batch["role_instruction"], {**origin, "news_pending": marker}
-        if hour_allowed and self.weather_events is not None:
+        if not recent_contact_blocked and hour_allowed and self.weather_events is not None:
             candidate = self.weather_events.select(context, preferences, at)
             if candidate is not None:
                 opportunity, marker = candidate
                 return context, opportunity, (), batch["role_instruction"], {**origin, "weather_pending": marker}
-        if hour_allowed and self.weather_change_events is not None:
+        if not recent_contact_blocked and hour_allowed and self.weather_change_events is not None:
             candidate = self.weather_change_events.select(context, preferences, at)
             if candidate is not None:
                 opportunity, marker = candidate
                 return context, opportunity, (), batch["role_instruction"], {**origin, "weather_change_pending": marker}
-        candidate = self._followup_candidate(context, event, interaction, preferences, at) if hour_allowed else None
+        candidate = self._followup_candidate(context, event, interaction, preferences, at) if (not recent_contact_blocked and hour_allowed) else None
         if candidate is not None:
             opportunity, intents, marker = candidate
             return context, opportunity, intents, batch["role_instruction"], {**origin, "followup_event": marker}
-        candidate = self._open_loop_candidate(context, event, preferences, at) if hour_allowed else None
+        candidate = self._open_loop_candidate(context, event, preferences, at) if (not recent_contact_blocked and hour_allowed) else None
         if candidate is not None:
             opportunity, intents, marker = candidate
             return context, opportunity, intents, batch["role_instruction"], {**origin, "open_loop_event": marker}
-        if hour_allowed and self.reminiscence_events is not None:
+        if not recent_contact_blocked and hour_allowed and self.reminiscence_events is not None:
             candidate, more = self.reminiscence_events.select(context, preferences, at)
             if candidate is not None:
                 opportunity, intents, marker = candidate
@@ -954,7 +979,7 @@ class ContactSchedule:
             if more:
                 self._note_window(context, row, at, "sources", "pending", "reminiscence_source_pending")
                 return None
-        if burst is None and self._recent_attempt_blocking(context, at, base_interval):
+        if burst is None and recent_contact_blocked:
             self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
             return None
         if preferences.unanswered_paused(unanswered):
@@ -1551,7 +1576,7 @@ class ContactSchedule:
         preferences.require_contact("followup")
 
     def _recent_attempt_blocking(self, context, at, cooldown, *, include_skips=False):
-        """True if a recent contact task ran inside the cooldown window.
+        """True if a recent contact task or confirmed delivery ran inside ``cooldown``.
 
         When ``include_skips`` is False, a model ``skip`` retires only its own
         opportunity ID. Ordinary slots check all attempts at the base interval,
@@ -1559,39 +1584,9 @@ class ContactSchedule:
         This avoids both immediate fallback after a skip and treating silence
         from an unsent draft as another unanswered contact.
         """
-        cutoff = stamp(at - cooldown)
-        if include_skips:
-            latest = cached_read(
-                self.runtime,
-                ("proactive.recent_attempt_max", context.key, True),
-                frozenset({"execution_tasks"}),
-                lambda: (
-                    row["at"]
-                    if (row := self.runtime.read_one(
-                        "SELECT MAX(created_at) AS at FROM execution_tasks WHERE origin_key = ? AND kind = ?",
-                        (context.key, CONTACT_KIND),
-                    ))
-                    else None
-                ),
-            )
-            return latest is not None and latest > cutoff
-        latest = cached_read(
-            self.runtime,
-            ("proactive.recent_attempt_max", context.key, False),
-            frozenset({"execution_tasks", "proactive_contacts"}),
-            lambda: (
-                row["at"]
-                if (row := self.runtime.read_one(
-                    """SELECT MAX(t.created_at) AS at FROM execution_tasks t
-                        LEFT JOIN proactive_contacts c ON c.task_id = t.task_id
-                        WHERE t.origin_key = ? AND t.kind = ?
-                          AND COALESCE(json_extract(c.record_json, '$.decision'), 'send') != 'skip'""",
-                    (context.key, CONTACT_KIND),
-                ))
-                else None
-            ),
+        return self.contacts.recent_contact_cooldown_blocking(
+            context, at, cooldown, include_skips=include_skips
         )
-        return latest is not None and latest > cutoff
 
     def _appointment_silence(self, context, preferences, at):
         """True while a voluntary contact is too close to an accepted appointment.
