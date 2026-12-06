@@ -222,14 +222,15 @@ class PersonaJudgeTests(JudgeFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("照片刚才发过啦，这次先不画。" in payload for _, payload in actual))
         self.assertTrue(any("记住了。" in payload for _, payload in actual))
         self.assertTrue(any(item.purpose == "last_confirmed_reply" for item in reviewed.context.materials))
-        self.assertIn("即使更换比喻、句式、视角或细节修饰", reviewed.instruction)
-        self.assertIn("确认草稿只是重述时，给出 drop", reviewed.instruction)
+        self.assertIn("即使更换比喻、句式、视角或细节修饰", reviewed.user_instruction)
+        self.assertIn("确认草稿只是重述时，给出 drop", reviewed.user_instruction)
         expected_evidence = [item for item in compose.context.materials if item.purpose == "contact_evidence"]
         actual_evidence = [item for item in reviewed.context.materials if item.purpose == "contact_evidence"]
         self.assertTrue(expected_evidence)
         self.assertEqual(actual_evidence, expected_evidence)
-        self.assertIn(TOPIC_CONTINUITY_INSTRUCTION, compose.instruction)
-        self.assertIn(TOPIC_CONTINUITY_INSTRUCTION, reviewed.instruction)
+        self.assertIn(TOPIC_CONTINUITY_INSTRUCTION, compose.user_instruction)
+        self.assertIn(TOPIC_CONTINUITY_INSTRUCTION, reviewed.user_instruction)
+        self.assertEqual(compose.instruction, reviewed.instruction)
 
     async def test_judge_rejects_evidence_changed_after_composition(self):
         host = await self.judged_host()

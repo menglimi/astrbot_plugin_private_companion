@@ -40,6 +40,17 @@ EXPRESSION_STYLE_INSTRUCTION = """这些是人工采纳的表达参考，只涉�
 logger = logging.getLogger(__name__)
 
 
+def _minute_bucket_iso(value: str) -> str:
+    """Truncate ISO-8601 timestamps to minute precision for cache-friendly prompt cues."""
+    if not isinstance(value, str) or not value:
+        return value
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return value
+    return parsed.replace(second=0, microsecond=0).isoformat()
+
+
 class ConversationExpressionStyleContext:
     def __init__(self, catalog):
         self.catalog = catalog
@@ -496,7 +507,7 @@ class ConversationExpressionStyleContext:
             except Exception as error:
                 # Learning accounting is optional; a storage issue cannot block a reply.
                 logger.warning("V2 expression feedback staging failed: %s", type(error).__name__)
-        info = json.dumps({"context_at": snapshot["captured_at"],
+        info = json.dumps({"context_at": _minute_bucket_iso(snapshot["captured_at"]),
             "selection_partial": len(used) < len(snapshot["references"]),
             "rules_injected": 0 if candidate_pool else len(used),
             "rules_available": len(snapshot["references"]),

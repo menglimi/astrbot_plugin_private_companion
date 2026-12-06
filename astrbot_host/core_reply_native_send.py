@@ -1,8 +1,11 @@
 """Delegate native media sends through a context local to one admitted event."""
 
+from collections.abc import Mapping
 from copy import copy, deepcopy
+import json
+import threading
 
-from astrbot.core.agent.tool import ToolSet
+from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.message.components import Image
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.platform.message_session import MessageSession
@@ -187,21 +190,97 @@ def _remember_sent_text(event, message):
             event.set_extra(key, texts)
 
 
+_SEND_TOOL_PROTOTYPE_LOCK = threading.Lock()
+_SEND_TOOL_PROTOTYPES: dict[tuple, "CurrentReplySendTool"] = {}
+_SEND_TOOL_PROTOTYPES_MAX = 64
+
+
+def _clone_json_value(value):
+    """Fast deep copy for JSON-like tool schemas so callers cannot mutate cached prototypes."""
+    value_type = type(value)
+    if value_type is dict:
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    if value_type is list:
+        return [_clone_json_value(item) for item in value]
+    if value_type is tuple:
+        return tuple(_clone_json_value(item) for item in value)
+    if isinstance(value, Mapping):
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    return value
+
+
+def _build_fast_toolset(tools) -> ToolSet:
+    items = list(tools)
+    if all(isinstance(tool, FunctionTool) for tool in items):
+        toolset = object.__new__(ToolSet)
+        object.__setattr__(toolset, "tools", items)
+        return toolset
+    return ToolSet(tools=items)
+
+
 class CurrentReplySendTool(SendMessageToUserTool):
     """Preserve AstrBot component building, media resolution and deduplication."""
 
-    def __init__(self, original, event, state, submit):
+    @staticmethod
+    def _effective_description(original, channel: str) -> str:
         description = original.description
-        if state["prepared"].get("channel") == "group":
+        if channel == "group":
             description += ("\n日常聊天与纯文字解释直接写在最终回复。"
                             "需要投递媒体或单独发送进度时，可使用此工具。")
         description += ("\n最终回复不要复述已送达的正文或语音，只补充对方还没收到的新内容。"
                         "已经答完整时可以直接结束，避免换几个字再说一遍。")
+        return description
+
+    def __init__(self, original, event, state, submit):
+        channel = str(state["prepared"].get("channel") or "")
+        description = self._effective_description(original, channel)
         super().__init__(name=original.name, description=description,
-                         parameters=deepcopy(original.parameters), active=original.active,
+                         parameters=original.parameters, active=original.active,
                          handler_module_path=original.handler_module_path)
         self._original, self._event, self._state = original, event, state
         self._prepared, self._origin, self._submit = state["prepared"], event.unified_msg_origin, submit
+
+    @classmethod
+    def bind_cached(cls, original, event, state, submit) -> "CurrentReplySendTool":
+        """Clone a cached Pydantic-validated send tool prototype and bind only per-event state."""
+        channel = str(state["prepared"].get("channel") or "")
+        try:
+            params_key = json.dumps(original.parameters, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            params_key = id(original.parameters)
+        cache_key = (
+            original.name,
+            original.description,
+            params_key,
+            bool(original.active),
+            original.handler_module_path,
+            channel,
+        )
+        with _SEND_TOOL_PROTOTYPE_LOCK:
+            prototype = _SEND_TOOL_PROTOTYPES.get(cache_key)
+        if prototype is None:
+            description = cls._effective_description(original, channel)
+            prototype = object.__new__(cls)
+            SendMessageToUserTool.__init__(
+                prototype,
+                name=original.name,
+                description=description,
+                parameters=_clone_json_value(original.parameters),
+                active=original.active,
+                handler_module_path=original.handler_module_path,
+            )
+            prototype._original = prototype._event = prototype._state = None
+            prototype._prepared = prototype._origin = prototype._submit = None
+            with _SEND_TOOL_PROTOTYPE_LOCK:
+                if len(_SEND_TOOL_PROTOTYPES) >= _SEND_TOOL_PROTOTYPES_MAX:
+                    oldest = next(iter(_SEND_TOOL_PROTOTYPES))
+                    _SEND_TOOL_PROTOTYPES.pop(oldest, None)
+                _SEND_TOOL_PROTOTYPES[cache_key] = prototype
+        bound = copy(prototype)
+        bound.parameters = _clone_json_value(prototype.parameters)
+        bound._original, bound._event, bound._state = original, event, state
+        bound._prepared, bound._origin, bound._submit = state["prepared"], event.unified_msg_origin, submit
+        return bound
 
     def assert_current(self):
         if (self._event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is not self._state
@@ -253,9 +332,9 @@ def inject_core_reply_send_tool(event, req, *, submit=None):
     replacements = []
     for tool in tools:
         original = tool._original if isinstance(tool, CurrentReplySendTool) else tool
-        replacements.append(CurrentReplySendTool(original, event, state, submit)
+        replacements.append(CurrentReplySendTool.bind_cached(original, event, state, submit)
                             if isinstance(original, SendMessageToUserTool) and original.handler is None else tool)
     if any(new is not old for new, old in zip(replacements, tools)):
-        req.func_tool = ToolSet(tools=replacements)
+        req.func_tool = _build_fast_toolset(replacements)
         return True
     return False

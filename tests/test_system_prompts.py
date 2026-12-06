@@ -155,21 +155,23 @@ def test_proactive_judge_prompt_includes_anti_boilerplate_rewrite_and_honors_ove
         ),
     }
     default_req = persona_judge.judge_request(job)
-    assert "不用急着回" in default_req.instruction
-    assert background_rules.PROACTIVE_JUDGE_FORMAT in default_req.instruction
+    assert "不用急着回" in default_req.user_instruction
+    assert background_rules.PROACTIVE_JUDGE_FORMAT in default_req.user_instruction
 
     custom_req = persona_judge.judge_request(
         job,
         prompt_overrides={"proactive_judge": "自定义自检准则", "contact_continuity": "自定义话题承接"},
     )
-    assert "自定义自检准则" in custom_req.instruction
-    assert "自定义话题承接" in custom_req.instruction
-    assert "替这个角色对已写好的主动消息做一次发送前自检" not in custom_req.instruction
-    assert background_rules.PROACTIVE_JUDGE_FORMAT in custom_req.instruction
+    assert custom_req.instruction == default_req.instruction
+    assert "自定义自检准则" in custom_req.user_instruction
+    assert "自定义话题承接" in custom_req.user_instruction
+    assert "替这个角色对已写好的主动消息做一次发送前自检" not in custom_req.user_instruction
+    assert background_rules.PROACTIVE_JUDGE_FORMAT in custom_req.user_instruction
 
     disabled_req = persona_judge.judge_request(job, prompt_overrides={"proactive_judge": ""})
-    assert "替这个角色对已写好的主动消息做一次发送前自检" not in disabled_req.instruction
-    assert background_rules.PROACTIVE_JUDGE_FORMAT in disabled_req.instruction
+    assert disabled_req.instruction == default_req.instruction
+    assert "替这个角色对已写好的主动消息做一次发送前自检" not in disabled_req.user_instruction
+    assert background_rules.PROACTIVE_JUDGE_FORMAT in disabled_req.user_instruction
 
 
 def test_build_role_preview_resolves_live_overrides_conditions_and_char_token_breakdown():

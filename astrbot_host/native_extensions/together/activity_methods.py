@@ -26,7 +26,20 @@ class TogetherActivityMethods:
                 pass
         return 'groupmessage' in str(getattr(event, 'unified_msg_origin', '') or '').lower()
 
-    def _resolve_primary_user_id(self) -> str:
+    def _mobile_together_bridge(self):
+        """Reuse one long-lived MobileTogetherBridge per controller so its pairing cache stays warm."""
+        controller = getattr(self, 'controller', None)
+        if controller is None:
+            return None
+        cached = getattr(self, '_mobile_together_bridge_entry', None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] is controller:
+            return cached[1]
+        from astrbot_host.mobile_together import MobileTogetherBridge
+        bridge = MobileTogetherBridge(controller)
+        self._mobile_together_bridge_entry = (controller, bridge)
+        return bridge
+
+    def _resolve_primary_user_id_fast(self) -> str:
         if self.primary_user_id:
             return self.primary_user_id
         # A native V2 room is always opened from an authenticated private
@@ -37,13 +50,18 @@ class TogetherActivityMethods:
         session = getattr(controller, 'session', None)
         target = getattr(getattr(session, 'profile', None), 'target', None)
         principal = getattr(getattr(target, 'actor', None), 'principal', None)
-        resolved = _single_line(getattr(principal, 'native_account_id', ''), 80)
+        return _single_line(getattr(principal, 'native_account_id', ''), 80)
+
+    def _resolve_primary_user_id(self) -> str:
+        resolved = self._resolve_primary_user_id_fast()
         if resolved:
             return resolved
+        controller = self.controller
         if controller is not None and getattr(controller, '_multi_host', False):
             try:
-                from astrbot_host.mobile_together import MobileTogetherBridge
-                bridge = MobileTogetherBridge(controller)
+                bridge = self._mobile_together_bridge()
+                if bridge is None:
+                    return ''
                 core_candidates = bridge.core_pairing_candidates()
                 if len(core_candidates) == 1:
                     return _single_line(core_candidates[0], 80)
@@ -52,6 +70,27 @@ class TogetherActivityMethods:
                     return _single_line(candidates[0], 80)
             except Exception as exc:
                 logger.debug('[TogetherCompanion] MultiHost 主私聊用户解析降级: %s', _single_line(exc, 120))
+        return ''
+
+    async def _resolve_primary_user_id_async(self) -> str:
+        """Non-blocking variant of _resolve_primary_user_id for async request handlers."""
+        resolved = self._resolve_primary_user_id_fast()
+        if resolved:
+            return resolved
+        controller = self.controller
+        if controller is not None and getattr(controller, '_multi_host', False):
+            try:
+                bridge = self._mobile_together_bridge()
+                if bridge is None:
+                    return ''
+                core_candidates = await bridge.core_pairing_candidates_async()
+                if len(core_candidates) == 1:
+                    return _single_line(core_candidates[0], 80)
+                candidates = await bridge.pairing_candidates_async()
+                if len(candidates) == 1:
+                    return _single_line(candidates[0], 80)
+            except Exception as exc:
+                logger.debug('[TogetherCompanion] MultiHost 主私聊用户异步解析降级: %s', _single_line(exc, 120))
         return ''
 
     def work_collaboration_available(self) -> bool:

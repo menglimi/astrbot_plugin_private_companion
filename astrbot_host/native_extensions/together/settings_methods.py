@@ -79,7 +79,7 @@ class TogetherSettingsMethods:
         request_host = request.headers.get('host', '')
         browser_launch_available = _is_local_dashboard_request(client_host, request_host)
         browser_opened = False
-        resolved_user = self._resolve_primary_user_id()
+        resolved_user = await self._resolve_primary_user_id_async()
         native_v2 = await self._resolve_native_v2_binding(resolved_user) if resolved_user else None
         if browser_requested and browser_launch_available:
             browser_ticket = self.issue_room_ticket(mode=mode, user_id=resolved_user, native_v2=native_v2)

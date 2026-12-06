@@ -72,7 +72,8 @@ from .platform_circuit import ProactivePlatformCircuit
 from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER, news_provenance
 from .planner import ProactivePlanner
 from .preferences import ProactivePreferences
-from .prompts import (_recent_timing, contact_output, dedup_guidance, history_round_groups, local_time_fields,
+from .prompts import (PROACTIVE_SHARED_TASK_PROMPT, _recent_timing, contact_output, dedup_guidance,
+                      history_round_groups, local_time_fields,
                       news_presentation_instruction, prompt_sections, request_for)
 from .staged_prompts import plan_output, plan_request_for, write_output, write_request_for
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER, attribution_suffix
@@ -206,7 +207,7 @@ def role_state_for_prompt(summary, purpose, *, injection_mode="full", intensity=
 def contact_profile(provider, *, max_output_tokens=1024,
                     timeout_seconds=CONTACT_PROVIDER_TIMEOUT_SECONDS):
     return ModelTaskProfile(CONTACT_KIND, Lane.BACKGROUND, provider,
-        "保持原人格；按本轮生成方式和真实来源组织主动联系。",
+        PROACTIVE_SHARED_TASK_PROMPT,
         max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
         prompt_sections=prompt_sections())
 
@@ -241,7 +242,7 @@ def persona_judge_profile(provider, *, max_output_tokens=260,
     of sending it unjudged.
     """
     return ModelTaskProfile(JUDGE_KIND, Lane.BACKGROUND, provider,
-        "按当前人格与世界观点评一条已写好的主动消息，只决定放行或拦下。",
+        PROACTIVE_SHARED_TASK_PROMPT,
         max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
         reasoning_policy=reasoning_policy)
 
@@ -2155,11 +2156,10 @@ class ProactiveContacts:
                 at=at,
             )
             variable_extra = "\n".join(text for text in (news_extra, spill_extra) if text)
-            if stable_extra:
-                request = replace(request, instruction=request.instruction + "\n" + stable_extra)
-            if variable_extra:
+            if stable_extra or variable_extra:
+                extra_guidance = "\n".join(part for part in (stable_extra, variable_extra) if part)
                 request = replace(request, user_instruction=(
-                    (request.user_instruction + "\n" + variable_extra).strip()))
+                    (request.user_instruction + "\n" + extra_guidance).strip()))
             if job.plan is not None and job.plan["decision"] == "send":
                 request = write_request_for(request, job, records, preferences,
                     reactions_available=reactions_available, voice_available=voice_available,
@@ -2182,11 +2182,10 @@ class ProactiveContacts:
                     memory=(), expression=(), rhythm_snapshot=None,
                     role_state=None, recent_life=None, invitation_schedule=invitation_schedule,
                     prompt_overrides=prompt_overrides)
-                if stable_extra:
-                    compact = replace(compact, instruction=compact.instruction + "\n" + stable_extra)
-                if variable_extra:
+                if stable_extra or variable_extra:
+                    extra_guidance = "\n".join(part for part in (stable_extra, variable_extra) if part)
                     compact = replace(compact, user_instruction=(
-                        (compact.user_instruction + "\n" + variable_extra).strip()))
+                        (compact.user_instruction + "\n" + extra_guidance).strip()))
                 if job.plan is not None:
                     compact = write_request_for(compact, job, records, preferences,
                         reactions_available=reactions_available, voice_available=voice_available,

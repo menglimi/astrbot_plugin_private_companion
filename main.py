@@ -2759,18 +2759,29 @@ class PrivateCompanionV2StagingPlugin(Star):
         state["_core_request_seen"] = True
         from .astrbot_host.dsh.provenance import is_internal
         internal_report = is_internal(event)
+        contexts_before = getattr(req, "contexts", None)
+        contexts_before_sig = (
+            (id(contexts_before), tuple(id(item) for item in contexts_before))
+            if isinstance(contexts_before, list)
+            else id(contexts_before)
+        )
         if not internal_report:
             self._adopt_core_reply_delivery(event)
             self._apply_private_follow_ups_to_request(event, req)
-        # Repair an unpaired tool-call batch before the provider sees it: a
-        # missing tool result makes the whole request fail with a 400 and the
-        # provider fallback then answers without tools at all.
-        try:
-            removed = repair_tool_call_history(getattr(req, "contexts", None))
-        except Exception:
-            removed = 0
-        if removed:
-            logger.warning("[CompanionV2] 修复缺少工具结果的历史轮次 batches=%s", removed)
+        # Only run a second repair pass if follow-up adoption actually mutated req.contexts.
+        contexts_after = getattr(req, "contexts", None)
+        contexts_after_sig = (
+            (id(contexts_after), tuple(id(item) for item in contexts_after))
+            if isinstance(contexts_after, list)
+            else id(contexts_after)
+        )
+        if contexts_after_sig != contexts_before_sig:
+            try:
+                removed = repair_tool_call_history(contexts_after)
+            except Exception:
+                removed = 0
+            if removed:
+                logger.warning("[CompanionV2] 修复缺少工具结果的历史轮次 batches=%s", removed)
         prepared = state.get("prepared")
         if state.get("recall_aborted"):
             self._finish_private_followup_event(event, reason="recall_aborted")

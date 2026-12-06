@@ -1376,11 +1376,7 @@ def stage_calendar_planning(cp: CalendarPlanning) -> StagedOffload | None:
         return None
     if cp.closed:
         return StagedOffload("skip")
-    for key, worker in tuple(cp.workers.items()):
-        if worker.done():
-            if not worker.cancelled():
-                worker.result()
-            del cp.workers[key]
+    cp._reap_completed_workers()
     if cp.workers or PLANNING_KIND not in cp.gateway.router.profiles or not cp.app.state_maintenance.bindings:
         return StagedOffload("skip")
     groups = cp._role_bindings()
@@ -1442,6 +1438,9 @@ def stage_calendar_planning(cp: CalendarPlanning) -> StagedOffload | None:
 
 async def advance_calendar_planning_async(cp: CalendarPlanning) -> None:
     """Offload calendar planning opportunity checks off-loop."""
+    if uses_default_method(cp, CalendarPlanning, "advance"):
+        await cp.advance_async()
+        return
     await _run_staged(stage_calendar_planning(cp), cp.advance)
 
 

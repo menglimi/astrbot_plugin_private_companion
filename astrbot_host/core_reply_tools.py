@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass
 import asyncio
 import json
 import logging
 import re
+import threading
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from jsonschema.exceptions import ValidationError
 from mcp.types import CallToolResult, ImageContent, TextContent
@@ -47,6 +50,71 @@ from .core_reply_tool_execution import executor_for, supports_native_external
 
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
+_STATIC_TOOL_TEMPLATE_LOCK = threading.Lock()
+_STATIC_TOOL_TEMPLATE_CACHE: dict[tuple[Any, ...], Any] = {}
+_STATIC_TOOL_TEMPLATE_CACHE_MAX = 512
+_MANIFEST_CACHE_LOCK = threading.Lock()
+_MANIFEST_CACHE_BY_APP: WeakKeyDictionary = WeakKeyDictionary()
+_MANIFEST_CACHE_MAX_PER_APP = 128
+
+
+def _clone_json_value(value: Any) -> Any:
+    """Fast deep copy for JSON-like tool schemas so callers cannot mutate cached prototypes."""
+    value_type = type(value)
+    if value_type is dict:
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    if value_type is list:
+        return [_clone_json_value(item) for item in value]
+    if value_type is tuple:
+        return tuple(_clone_json_value(item) for item in value)
+    if isinstance(value, Mapping):
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    return value
+
+
+def _manifest_cache_bucket(app, *, create: bool = False):
+    for owner in (app, getattr(app, "runtime", None)):
+        if owner is None:
+            continue
+        try:
+            bucket = _MANIFEST_CACHE_BY_APP.get(owner)
+            if bucket is None and create:
+                bucket = {}
+                _MANIFEST_CACHE_BY_APP[owner] = bucket
+            return bucket
+        except TypeError:
+            continue
+    return None
+
+
+def _clear_manifest_cache(app) -> None:
+    with _MANIFEST_CACHE_LOCK:
+        for owner in (app, getattr(app, "runtime", None)):
+            if owner is None:
+                continue
+            try:
+                _MANIFEST_CACHE_BY_APP.pop(owner, None)
+            except TypeError:
+                continue
+
+
+def build_fast_toolset(tools: list[Any]) -> ToolSet:
+    """Build a fresh ToolSet without re-running Pydantic validation on already-validated FunctionTools."""
+    items = list(tools)
+    if all(isinstance(tool, FunctionTool) for tool in items):
+        toolset = object.__new__(ToolSet)
+        object.__setattr__(toolset, "tools", items)
+        return toolset
+    return ToolSet(tools=items)
+
+
+def clear_core_reply_tool_caches() -> None:
+    """Clear static tool template & manifest caches (primarily for test isolation)."""
+    with _STATIC_TOOL_TEMPLATE_LOCK:
+        _STATIC_TOOL_TEMPLATE_CACHE.clear()
+    with _MANIFEST_CACHE_LOCK:
+        _MANIFEST_CACHE_BY_APP.clear()
 
 
 MEMORY_READ_ACTIONS = frozenset({
@@ -361,24 +429,60 @@ class _OfferedTool:
 
 class CoreReplyFunctionTool(FunctionTool):
     def __init__(self, session, offered):
-        from .core_reply_image_prompt import core_image_tool_contract
-        reference_limit = None
-        if offered.spec.action == "image.edit":
-            try:
-                from .model_route_material import image_edit_reference_limit
-                reference_limit = image_edit_reference_limit(
-                    getattr(session.application, "native_tool_port", None))
-            except Exception:
-                reference_limit = None
-        description, parameters = core_image_tool_contract(offered.spec.action, offered.spec.description,
-                                                          json.loads(offered.spec.parameters_json),
-                                                          reference_limit=reference_limit)
+        name, description, parameters = self._resolved_schema(session, offered)
         # Final gate for this request's declarations: the image contract above
         # rewrites parameters, and only what is handed to AstrBot reaches a
         # provider client.
-        super().__init__(name=native_tool_name(offered.spec.action), description=description,
-                         parameters=portable_tool_schema(parameters))
+        super().__init__(name=name, description=description, parameters=parameters)
         self._session, self._action = session, offered.spec.action
+
+    @staticmethod
+    def _reference_limit(session, action: str):
+        if action != "image.edit":
+            return None
+        try:
+            from .model_route_material import image_edit_reference_limit
+            return image_edit_reference_limit(
+                getattr(session.application, "native_tool_port", None))
+        except Exception:
+            return None
+
+    @classmethod
+    def _resolved_schema(cls, session, offered):
+        from .core_reply_image_prompt import core_image_tool_contract
+        action = offered.spec.action
+        reference_limit = cls._reference_limit(session, action)
+        description, parameters = core_image_tool_contract(
+            action, offered.spec.description,
+            json.loads(offered.spec.parameters_json),
+            reference_limit=reference_limit,
+        )
+        return native_tool_name(action), description, portable_tool_schema(parameters)
+
+    @classmethod
+    def bind_cached(cls, session, offered) -> "CoreReplyFunctionTool":
+        """Clone a cached Pydantic-validated tool prototype and bind only this turn's session."""
+        action = offered.spec.action
+        reference_limit = cls._reference_limit(session, action)
+        cache_key = (action, offered.spec.description, offered.spec.parameters_json, reference_limit)
+        with _STATIC_TOOL_TEMPLATE_LOCK:
+            prototype = _STATIC_TOOL_TEMPLATE_CACHE.get(cache_key)
+        if prototype is None:
+            name, description, parameters = cls._resolved_schema(session, offered)
+            prototype = object.__new__(cls)
+            FunctionTool.__init__(prototype, name=name, description=description, parameters=parameters)
+            prototype._session = None
+            prototype._action = action
+            with _STATIC_TOOL_TEMPLATE_LOCK:
+                if len(_STATIC_TOOL_TEMPLATE_CACHE) >= _STATIC_TOOL_TEMPLATE_CACHE_MAX:
+                    oldest = next(iter(_STATIC_TOOL_TEMPLATE_CACHE))
+                    _STATIC_TOOL_TEMPLATE_CACHE.pop(oldest, None)
+                _STATIC_TOOL_TEMPLATE_CACHE[cache_key] = prototype
+        bound = copy(prototype)
+        bound.parameters = _clone_json_value(prototype.parameters)
+        bound._session = session
+        bound._action = action
+        return bound
 
     async def call(self, context, **kwargs):
         return await self._session.call(self._action, context, kwargs)
@@ -453,9 +557,164 @@ class CoreReplyToolSession:
         from .core_reply_decision import group_admission_pre_gate_active
         return group_admission_pre_gate_active(self.application, self.context)
 
+    def _prefer_memory_companion_enabled(self) -> bool:
+        if _field(self.prepared, "prefer_memory_companion_memory") is True:
+            return True
+        for holder in (getattr(self.application, "config", None), getattr(self.application, "settings", None)):
+            if isinstance(holder, Mapping) and holder.get("prefer_memory_companion_memory") is True:
+                return True
+            if getattr(holder, "prefer_memory_companion_memory", False) is True:
+                return True
+        return False
+
+    def _group_memory_delegated_to_external(self) -> bool:
+        """Return True when group memory is delegated to memory_companion (suppressing 5 redundant V2 tools)."""
+        tools = getattr(self.application, "tools", None)
+        group_is_external = getattr(tools, "_group_memory_is_external", None)
+        if callable(group_is_external) and group_is_external(self.context):
+            return True
+        mem_ctx = getattr(getattr(self.application, "messages", None), "memory_context", None)
+        memory_is_external = getattr(tools, "_memory_is_external", None)
+        delegated = False
+        if callable(memory_is_external):
+            try:
+                delegated = bool(memory_is_external(self.context))
+            except Exception:
+                delegated = False
+        if not delegated and mem_ctx is not None and callable(getattr(mem_ctx, "delegated", None)):
+            try:
+                delegated = bool(mem_ctx.delegated(self.context))
+            except TypeError:
+                delegated = bool(mem_ctx.delegated())
+            except Exception:
+                delegated = False
+        if not delegated:
+            return False
+        if self._prefer_memory_companion_enabled():
+            return True
+        if mem_ctx is not None and callable(getattr(mem_ctx, "ownership", None)):
+            try:
+                info = mem_ctx.ownership() or {}
+                module = str(info.get("module") or "").casefold()
+                provider = str(info.get("provider") or "").casefold()
+                if "memory_companion" in module or "remember_you" in module or "memory_companion" in provider:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _manifest_cache_key(self, *, include_gated_games: bool):
+        runtime = getattr(self.application, "runtime", None)
+        write_epoch = getattr(runtime, "_write_epoch", None)
+        if type(write_epoch) is not int:
+            return None
+        app = self.application
+        context = self.context
+        role_id = getattr(getattr(context, "role_binding", None), "role", None)
+        scope = getattr(context, "scope", None)
+        omit_choose = self._omit_group_participation_choose() if scope.kind is ScopeKind.GROUP else False
+        static_tools = bool(_field(self.prepared, "static_window_tools", False))
+        active_games = (
+            frozenset()
+            if (include_gated_games or static_tools or scope.kind is ScopeKind.GROUP and self.group_tool_profile in ("lean", "standard"))
+            else active_game_kinds_for_session(self)
+        )
+        tools = getattr(app, "tools", None)
+        external = getattr(tools, "external", None)
+        ext_providers = getattr(external, "providers", None)
+        ext_key = (
+            tuple(sorted((key, id(val)) for key, val in ext_providers.items()))
+            if isinstance(ext_providers, Mapping)
+            else id(external)
+        )
+        mem_external = False
+        mem_fn = getattr(tools, "_memory_is_external", None)
+        if callable(mem_fn):
+            try:
+                mem_external = bool(mem_fn(context))
+            except Exception:
+                mem_external = False
+        grp_external = self._group_memory_delegated_to_external() if scope.kind is ScopeKind.GROUP else False
+        platform_name = getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "")
+        phone = getattr(app, "phone_actions", None)
+        phone_available = bool(phone.available(context)) if (scope.kind is ScopeKind.PRIVATE and phone is not None) else False
+        tools_catalog_actions = tuple(
+            getattr(spec, "action", "") for spec in (getattr(tools, "catalog", ()) or ())
+        )
+        actor_key = (
+            getattr(getattr(context, "actor", None), "subject", "")
+            if scope.kind is ScopeKind.PRIVATE else ""
+        )
+        component_flags = (
+            bool(getattr(tools, "agenda", False)),
+            getattr(tools, "diagnostics", None) is not None,
+            getattr(tools, "memory", None) is not None,
+            getattr(tools, "calendar", None) is not None,
+            getattr(app, "state_maintenance", None) is not None,
+            getattr(tools, "group_participation", None) is not None,
+            getattr(tools, "group_memory", None) is not None,
+            getattr(tools, "acquaintance", None) is not None,
+            getattr(tools, "weather", None) is not None,
+            getattr(tools, "semantic", None) is not None,
+            getattr(tools, "authoring", None) is not None,
+            phone_available,
+        )
+        return (
+            write_epoch,
+            id(app),
+            id(tools),
+            role_id,
+            context.key,
+            scope.kind.value,
+            actor_key,
+            self.group_tool_profile,
+            self.private_tool_profile,
+            self.private_tool_groups,
+            omit_choose,
+            include_gated_games,
+            static_tools,
+            active_games,
+            platform_name,
+            ext_key,
+            tools_catalog_actions,
+            component_flags,
+            mem_external,
+            grp_external,
+            _field(self.prepared, "native_input") is not None,
+        )
+
     def catalog(self, *, include_gated_games: bool = False):
-        app, context = self.application, self.context
+        turn_cache = getattr(self, "_catalog_cache", None)
+        if isinstance(turn_cache, dict) and include_gated_games in turn_cache:
+            return turn_cache[include_gated_games]
+        app = self.application
         app.require_running()
+        cache_key = self._manifest_cache_key(include_gated_games=include_gated_games)
+        if cache_key is not None:
+            with _MANIFEST_CACHE_LOCK:
+                app_bucket = _manifest_cache_bucket(app, create=False)
+                cached = app_bucket.get(cache_key) if app_bucket is not None else None
+            if cached is not None:
+                if not isinstance(turn_cache, dict):
+                    self._catalog_cache = {}
+                self._catalog_cache[include_gated_games] = cached
+                return cached
+        result = self._build_catalog(include_gated_games=include_gated_games)
+        if cache_key is not None:
+            with _MANIFEST_CACHE_LOCK:
+                app_bucket = _manifest_cache_bucket(app, create=True)
+                if app_bucket is not None:
+                    if len(app_bucket) >= _MANIFEST_CACHE_MAX_PER_APP:
+                        oldest = next(iter(app_bucket))
+                        app_bucket.pop(oldest, None)
+                    app_bucket[cache_key] = result
+        if not isinstance(turn_cache, dict):
+            self._catalog_cache = {}
+        self._catalog_cache[include_gated_games] = result
+        return result
+
+    def _build_catalog(self, *, include_gated_games: bool = False):
+        app, context = self.application, self.context
         tools = app.tools
         offered = []
         if context.scope.kind is ScopeKind.PRIVATE:
@@ -534,8 +793,7 @@ class CoreReplyToolSession:
                 if behavior is not None and _field(self.prepared, "native_input") is not None:
                     offered.extend(_OfferedTool(spec, "behavior") for spec in behavior.catalog_for(context))
             group = getattr(tools, "group_memory", None)
-            group_is_external = getattr(tools, "_group_memory_is_external", None)
-            if group is not None and not (callable(group_is_external) and group_is_external(context)):
+            if group is not None and not self._group_memory_delegated_to_external():
                 offered.extend(_OfferedTool(spec, "group") for spec in group.catalog_for(context))
         acquaintance = getattr(tools, "acquaintance", None)
         if acquaintance is not None:
@@ -1283,7 +1541,12 @@ class CoreReplyToolSession:
                 "operation_id": receipt.operation_id}
 
 
-def inject_core_reply_tools(event, req, *, application, provision_image_access: bool = True):
+def inject_core_reply_tools(event, req, *, application, provision_image_access: bool = True,
+                            provision_extension_access: bool = True, precomputed_catalog=None,
+                            precomputed_image_tools=_UNSET,
+                            precomputed_image_reference_material=_UNSET,
+                            precomputed_reaction_inputs=_UNSET,
+                            precomputed_group_pre_gate=_UNSET):
     """Copy the request's ToolSet and append authorized tools for this event only."""
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(state, dict):
@@ -1303,7 +1566,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     private_chat = session.context.scope.kind is ScopeKind.PRIVATE
     profile = session.private_tool_profile
     custom_groups = session.private_tool_groups if profile == "custom" else frozenset()
-    if private_chat and (profile == "full" or "extensions" in custom_groups):
+    if provision_extension_access and private_chat and (profile == "full" or "extensions" in custom_groups):
         from .content_access import ensure_content_access
         ensure_content_access(application.runtime, session.context, observed_at=application.tasks.now())
         from .game_access import ensure_game_access
@@ -1311,7 +1574,9 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     media_enabled = (
         not private_chat or profile == "full" or "media" in custom_groups
     )
-    if media_enabled:
+    if precomputed_image_tools is not _UNSET:
+        offered, image_values = precomputed_image_tools
+    elif media_enabled:
         if provision_image_access:
             # Consent is scoped to the exact AstrBot conversation. A new conversation id
             # (persona switch, restart, new private session) makes every retained image
@@ -1319,14 +1584,21 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
             # here, on the real event context, before the catalogue is filtered.
             from .image_access import ensure_image_access
             ensure_image_access(application.runtime, session.context, observed_at=application.tasks.now())
-        offered, image_values = core_image_tools(session, session.catalog())
+        base_catalog = precomputed_catalog if precomputed_catalog is not None else session.catalog()
+        offered, image_values = core_image_tools(session, base_catalog)
     else:
-        offered, image_values = session.catalog(), None
+        offered = precomputed_catalog if precomputed_catalog is not None else session.catalog()
+        image_values = None
     semantic = getattr(application.tools, "semantic", None)
     if semantic is not None and (
             not private_chat or profile == "full" or any(item.owner == "semantic" for item in offered)):
         from .core_reply_reaction_delivery import inject_core_reaction_instruction
-        inject_core_reaction_instruction(event, req, semantic, session.turn_id)
+        if precomputed_reaction_inputs is not _UNSET:
+            inject_core_reaction_instruction(
+                event, req, semantic, session.turn_id, precomputed=precomputed_reaction_inputs,
+            )
+        else:
+            inject_core_reaction_instruction(event, req, semantic, session.turn_id)
     existing = list(getattr(getattr(req, "func_tool", None), "tools", ()))
     existing = [tool for tool in existing if not isinstance(tool, CoreReplyFunctionTool)]
     if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
@@ -1337,18 +1609,22 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         existing = [tool for tool in existing
                     if is_lean_preserved_host_tool(getattr(tool, "name", ""))]
     names = {tool.name for tool in existing}
-    appended = [CoreReplyFunctionTool(session, item) for item in offered
+    appended = [CoreReplyFunctionTool.bind_cached(session, item) for item in offered
                 if native_tool_name(item.spec.action) not in names]
     if appended:
         # AstrBot only canonicalises the OpenAI schema; the Gemini and Anthropic
         # serialisers keep insertion order.  Sort here so every provider sees the
         # same declaration order no matter how the host registered its tools.
-        req.func_tool = ToolSet(tools=sorted([*existing, *appended], key=lambda tool: tool.name))
+        req.func_tool = build_fast_toolset(sorted([*existing, *appended], key=lambda tool: tool.name))
         current = getattr(req, "system_prompt", "") or ""
         if TOOL_INSTRUCTION not in current:
             req.system_prompt = (current.rstrip() + "\n\n" + TOOL_INSTRUCTION).lstrip()
         if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
-            use_settled = session._group_pre_gate_configured()
+            use_settled = (
+                precomputed_group_pre_gate
+                if precomputed_group_pre_gate is not _UNSET
+                else session._group_pre_gate_configured()
+            )
             lean_instruction = LEAN_GROUP_SETTLED_INSTRUCTION if use_settled else LEAN_GROUP_INSTRUCTION
             other_instruction = LEAN_GROUP_INSTRUCTION if use_settled else LEAN_GROUP_SETTLED_INSTRUCTION
             if other_instruction in req.system_prompt:
@@ -1376,39 +1652,98 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
             if QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
                 req.system_prompt += "\n\n" + QZONE_CONVERSATION_GUIDANCE
     elif getattr(req, "func_tool", None) is not None:
-        req.func_tool = ToolSet(tools=sorted(existing, key=lambda tool: tool.name))
+        req.func_tool = build_fast_toolset(sorted(existing, key=lambda tool: tool.name))
     mounted_tools = getattr(getattr(req, "func_tool", None), "tools", ())
     if (any(getattr(tool, "name", "") == "astr_kb_search" for tool in mounted_tools)
             and KB_TOOL_INSTRUCTION not in (getattr(req, "system_prompt", "") or "")):
         current = getattr(req, "system_prompt", "") or ""
         req.system_prompt = (current.rstrip() + "\n\n" + KB_TOOL_INSTRUCTION).lstrip()
-    inject_core_image_prompt(session, req, offered, image_values)
+    if precomputed_image_reference_material is not _UNSET:
+        inject_core_image_prompt(
+            session, req, offered, image_values,
+            precomputed_reference_material=precomputed_image_reference_material,
+        )
+    else:
+        inject_core_image_prompt(session, req, offered, image_values)
     return tuple(tool._action for tool in appended)
 
 
 async def inject_core_reply_tools_async(event, req, *, application):
-    """Async variant of :func:`inject_core_reply_tools` that offloads image-access SQLite I/O."""
+    """Async variant of :func:`inject_core_reply_tools` that offloads all SQLite reads/writes."""
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(state, dict):
         return ()
-    session = state.get("_tool_session")
-    if (not isinstance(session, CoreReplyToolSession) or session.application is not application
-            or session.prepared is not state.get("prepared")):
-        session = CoreReplyToolSession(event, state, application)
-        state["_tool_session"] = session
-    private_chat = session.context.scope.kind is ScopeKind.PRIVATE
-    profile = session.private_tool_profile
-    custom_groups = session.private_tool_groups if profile == "custom" else frozenset()
-    media_enabled = not private_chat or profile == "full" or "media" in custom_groups
-    if media_enabled:
-        from .image_access import ensure_image_access_async
-        await ensure_image_access_async(application.runtime, session.context, observed_at=application.tasks.now())
-    if any(item.spec.action in IMAGE_ACTIONS for item in session.catalog()):
+    existing_session = state.get("_tool_session")
+    reuse_session = (
+        isinstance(existing_session, CoreReplyToolSession)
+        and existing_session.application is application
+        and existing_session.prepared is state.get("prepared")
+    )
+
+    def _provision_and_build_catalog():
+        session = existing_session if reuse_session else CoreReplyToolSession(event, state, application)
+        private_chat = session.context.scope.kind is ScopeKind.PRIVATE
+        profile = session.private_tool_profile
+        custom_groups = session.private_tool_groups if profile == "custom" else frozenset()
+        media_enabled = not private_chat or profile == "full" or "media" in custom_groups
+        ext_enabled = private_chat and (profile == "full" or "extensions" in custom_groups)
+        now = application.tasks.now()
+        if ext_enabled:
+            from .content_access import ensure_content_access
+            ensure_content_access(application.runtime, session.context, observed_at=now)
+            from .game_access import ensure_game_access
+            ensure_game_access(application.runtime, session.context, observed_at=now)
+        if media_enabled:
+            from .image_access import ensure_image_access
+            ensure_image_access(application.runtime, session.context, observed_at=now)
+        base_catalog = session.catalog()
+        from .core_reply_image_prompt import (
+            core_image_tools,
+            prefetch_core_image_reference_material,
+        )
+        if media_enabled:
+            offered, image_values = core_image_tools(session, base_catalog)
+        else:
+            offered, image_values = base_catalog, None
+        image_ref_material = prefetch_core_image_reference_material(session, offered, image_values)
+        semantic = getattr(application.tools, "semantic", None)
+        reaction_inputs = _UNSET
+        if semantic is not None and (
+            not private_chat or profile == "full" or any(item.owner == "semantic" for item in offered)
+        ):
+            from .core_reply_reaction_delivery import prefetch_core_reaction_inputs
+            reaction_inputs = prefetch_core_reaction_inputs(session.prepared, semantic, session.turn_id)
+        group_pre_gate = _UNSET
+        if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
+            group_pre_gate = session._group_pre_gate_configured()
+        return session, offered, image_values, image_ref_material, reaction_inputs, group_pre_gate
+
+    (
+        session,
+        offered,
+        image_values,
+        image_ref_material,
+        reaction_inputs,
+        group_pre_gate,
+    ) = await asyncio.to_thread(_provision_and_build_catalog)
+    state["_tool_session"] = session
+    if any(item.spec.action in IMAGE_ACTIONS for item in offered):
         from .core_reply_image_prompt import (image_scene_context_requested,
                                               prepare_image_scene_context)
         if image_scene_context_requested(session):
             await prepare_image_scene_context(session)
-    return inject_core_reply_tools(event, req, application=application, provision_image_access=False)
+    return inject_core_reply_tools(
+        event,
+        req,
+        application=application,
+        provision_image_access=False,
+        provision_extension_access=False,
+        precomputed_catalog=offered,
+        precomputed_image_tools=(offered, image_values),
+        precomputed_image_reference_material=image_ref_material,
+        precomputed_reaction_inputs=reaction_inputs,
+        precomputed_group_pre_gate=group_pre_gate,
+    )
 
 
 def inject_core_turn_notes(event, req):
@@ -1430,6 +1765,7 @@ def inject_core_turn_notes(event, req):
 
 
 async def close_core_reply_tools(application):
+    _clear_manifest_cache(application)
     executor = getattr(application, "_core_reply_tool_executor", None)
     if executor is not None:
         await executor.close()
