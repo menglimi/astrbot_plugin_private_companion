@@ -9,6 +9,7 @@ from companion_v2.agenda.weather_material import planning_weather_material
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import SourceRef, VersionRef
+from companion_v2.model_gateway.failures import ConfigErrorBackoff
 from companion_v2.proactive.external_materials import WeatherSnapshot
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
@@ -62,11 +63,13 @@ class WeatherChangeContactEvents:
         self.contacts, self.role_state, self.port = contacts, role_state, port
         self.runtime = contacts.runtime
         self.retry_at = {}
+        self._retry_backoff = ConfigErrorBackoff(base_seconds=int(RETRY.total_seconds()), max_seconds=3600, log_interval_seconds=3600)
         self.guard = bind(self.runtime, SOURCE_OWNER, self._validate_source)
 
     def close(self):
         self.guard.close()
         self.retry_at.clear()
+        self._retry_backoff.clear()
 
     def _max_age(self, context):
         """The freshness window this window's planning settings currently allow."""
@@ -184,8 +187,16 @@ class WeatherChangeContactEvents:
             return None
         try:
             snapshot = await asyncio.wait_for(self.port.fetch(location), timeout=6)
-        except Exception:
-            self.retry_at[context.key] = self.contacts.tasks.now() + RETRY
+        except Exception as error:
+            now = self.contacts.tasks.now()
+            retry_dt, _ = self._retry_backoff.record_failure(
+                context.key,
+                now,
+                code=getattr(error, "code", type(error).__name__),
+                task_kind="proactive.weather_change_events",
+                signature=location_hash,
+            )
+            self.retry_at[context.key] = retry_dt
             return None
         at = self.contacts.tasks.now()
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
@@ -193,7 +204,14 @@ class WeatherChangeContactEvents:
             return None
         material = planning_weather_material(snapshot, location, at, max_age=self._max_age(context))
         if material is None or material.get("weather_code") is None or datetime.fromisoformat(material["valid_until"]) <= at:
-            self.retry_at[context.key] = at + RETRY
+            retry_dt, _ = self._retry_backoff.record_failure(
+                context.key,
+                at,
+                code="weather_change_observation_invalid",
+                task_kind="proactive.weather_change_events",
+                signature=location_hash,
+            )
+            self.retry_at[context.key] = retry_dt
             return None
         previous = json.loads(row["sample_json"]) if row is not None and row["location_hash"] == location_hash else None
         last_event_at = row["last_event_at"] if previous is not None else None
@@ -213,6 +231,7 @@ class WeatherChangeContactEvents:
                 material = previous
         self._save(context, location_hash, material, at, event, last_event_at)
         self.retry_at.pop(context.key, None)
+        self._retry_backoff.record_success(context.key)
         return self._project(context, event, at) if event is not None else None
 
     def _validate_source(self, record, at):

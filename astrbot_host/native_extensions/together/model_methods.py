@@ -193,11 +193,9 @@ class TogetherModelMethods:
     def _get_provider_by_id(self, provider_id: str) -> Any | None:
         if not provider_id:
             return None
-        getter = getattr(self.context, 'get_provider_by_id', None)
-        if not callable(getter):
-            return None
+        from astrbot_host.live_provider_catalog import get_live_provider
         try:
-            provider = getter(provider_id)
+            provider = get_live_provider(self.context, provider_id, kind='text')
         except Exception as exc:
             logger.debug('[TogetherCompanion] 按 ID 查询 Provider 失败: id=%s error=%s', provider_id, exc)
             return None
@@ -226,10 +224,35 @@ class TogetherModelMethods:
             route = resolver(user_id, kind) or {}
         except Exception:
             return None
-        for key in ('provider', 'fallback'):
-            provider = self._get_provider_by_id(_single_line(route.get(key), 160))
-            if provider is not None and callable(getattr(provider, 'text_chat', None)):
-                return provider
+        raw_ids: list[str] = []
+        primary_id = _single_line(route.get('provider'), 160)
+        if primary_id:
+            raw_ids.append(primary_id)
+        fb_seq = route.get('fallbacks')
+        if isinstance(fb_seq, (list, tuple)):
+            for item in fb_seq:
+                cleaned = _single_line(item, 160)
+                if cleaned:
+                    raw_ids.append(cleaned)
+        fb_raw = str(route.get('fallback') or '').strip()
+        if fb_raw:
+            for part in fb_raw.replace('，', ',').replace(';', ',').replace('；', ',').replace('\n', ',').split(','):
+                cleaned = _single_line(part, 160)
+                if cleaned:
+                    raw_ids.append(cleaned)
+        needs_vision = str(kind or '').strip() in {
+            'screen.interpretation',
+            'conversation.image_narration',
+            'conversation.context_image_caption',
+            'conversation.image_review',
+        }
+        for pid in dict.fromkeys(raw_ids):
+            provider = self._get_provider_by_id(pid)
+            if provider is None or not callable(getattr(provider, 'text_chat', None)):
+                continue
+            if needs_vision and self._provider_image_capability(provider) is False:
+                continue
+            return provider
         return None
 
     @staticmethod
@@ -290,6 +313,10 @@ class TogetherModelMethods:
             return image_default
         if usable(chat) and self._provider_image_capability(chat) is None:
             return chat
+        from astrbot_host.live_provider_catalog import list_live_text_providers, provider_supports_modality
+        for candidate in list_live_text_providers(self.context):
+            if usable(candidate) and provider_supports_modality(candidate, 'image'):
+                return candidate
         return None
 
     @staticmethod

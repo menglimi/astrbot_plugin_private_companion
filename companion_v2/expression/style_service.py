@@ -394,7 +394,14 @@ def retry_wait_seconds(epoch):
 DETERMINISTIC_FAILURES = frozenset({
     "model_output_limit", "model_capability_mismatch", "model_route_invalid",
     "model_task_unregistered", "model_provider_unavailable",
+    "host_provider_changed", "model_not_started", "staging_provider_missing",
     "expression_model_profile_exceeded", "host_model_limit_input", "host_model_limit_output",
+})
+CEILING_REFUSAL_CODES = frozenset({
+    "model_output_limit",
+    "expression_model_profile_exceeded",
+    "host_model_limit_input",
+    "host_model_limit_output",
 })
 # Where a material signature that was refused deterministically is remembered, so
 # the scheduler does not spend the next epoch's model call on the same comparison.
@@ -793,7 +800,7 @@ class ExpressionStyleService:
         return "lease_expired"
 
     def _note_refusal(self, observation, code):
-        """Say which saved value or parse sub-reason refused this round, when recorded."""
+        """Say which saved value, parse error, or transport/config sub-reason refused this round."""
         diagnosis = observation.get("diagnosis")
         if not isinstance(diagnosis, dict) or not diagnosis:
             return
@@ -805,15 +812,30 @@ class ExpressionStyleService:
                            diagnosis.get("field_path", "unknown"),
                            diagnosis.get("rejected_signals", 0))
             return
-        logger.warning("[CompanionV2] 表达学习上限配置与模型能力不匹配 stage=%s code=%s "
-                       "saved_max_output_tokens=%s provider_max_output_tokens=%s "
-                       "adopted_max_output_tokens=%s adopted_basis=%s provider=%s",
-                       observation.get("stage") or "", code,
-                       diagnosis.get("saved_max_output_tokens", "unknown"),
-                       diagnosis.get("provider_max_output_tokens", "unknown"),
-                       diagnosis.get("adopted_max_output_tokens", "unknown"),
-                       diagnosis.get("adopted_basis", "unknown"),
-                       diagnosis.get("provider_id", "unknown"))
+        if (code in CEILING_REFUSAL_CODES
+                or "saved_max_output_tokens" in diagnosis
+                or "provider_max_output_tokens" in diagnosis):
+            logger.warning("[CompanionV2] 表达学习上限配置与模型能力不匹配 stage=%s code=%s "
+                           "saved_max_output_tokens=%s provider_max_output_tokens=%s "
+                           "adopted_max_output_tokens=%s adopted_basis=%s provider=%s",
+                           observation.get("stage") or "", code,
+                           diagnosis.get("saved_max_output_tokens", "unknown"),
+                           diagnosis.get("provider_max_output_tokens", "unknown"),
+                           diagnosis.get("adopted_max_output_tokens", "unknown"),
+                           diagnosis.get("adopted_basis", "unknown"),
+                           diagnosis.get("provider_id", "unknown"))
+            return
+        logger.warning(
+            "[CompanionV2] 表达学习模型请求未完成 stage=%s code=%s cause=%s provider=%s "
+            "task_error_code=%s status_code=%s upstream_error_type=%s",
+            observation.get("stage") or "",
+            code,
+            diagnosis.get("cause", "unknown"),
+            diagnosis.get("provider") or diagnosis.get("provider_id") or "unknown",
+            diagnosis.get("task_error_code", "unknown"),
+            diagnosis.get("status_code", "unknown"),
+            diagnosis.get("upstream_error_type", "unknown"),
+        )
 
     def _note_truncated_retry(self, identifier, job, epoch, limit, retry_limit):
         """Say that a cut-off round is retried now, with fewer candidates.

@@ -204,11 +204,16 @@ class ModelRouter:
             default_id = None
         effective = self.apply_provider_default(profile, current, default_id)
         primary = str(effective.fields[profile.group + ".provider"].value or "").strip()
+        live_primary = primary if (primary and self.provider_for(primary) is not None) else ""
         fallback_raw = str(effective.fields[profile.group + ".fallback"].value or "").strip()
-        live_fallbacks = [pid for pid in fallback_ids(fallback_raw) if self.provider_for(pid) is not None]
+        live_fallbacks = tuple(
+            pid for pid in fallback_ids(fallback_raw)
+            if pid != live_primary and self.provider_for(pid) is not None
+        )
         return {
-            "provider": primary if (primary and self.provider_for(primary) is not None) else "",
-            "fallback": "\n".join(live_fallbacks),
+            "provider": live_primary,
+            "fallback": live_fallbacks[0] if live_fallbacks else "",
+            "fallbacks": live_fallbacks,
         }
 
     def _stale(self, field, profile, *, blank_is_stale=True):
@@ -380,11 +385,12 @@ class ModelRouter:
     def _validate_route_targets(self, profile, values, *, max_output_tokens=None):
         try:
             rules = checked_rules(values["replacement_rules"])
+            live_ids = self._current_live_ids()
             for rule in rules:
                 self.provider_for(rule.provider_id)
             validate_targets(rules, self.providers,
                              capabilities=profile.capabilities, max_output_tokens=max_output_tokens,
-                             task_kind=profile.kind)
+                             task_kind=profile.kind, live_provider_ids=live_ids)
         except TaskError:
             raise
         except ValueError as error:

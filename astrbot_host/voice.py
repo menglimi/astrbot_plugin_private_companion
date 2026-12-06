@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+from time import perf_counter
 import wave
 from dataclasses import replace
 
@@ -21,12 +22,13 @@ from companion_v2.conversation.voice_markup import (
     prepare_s3_pro_speech, strip_singing_provider_cue, strip_turn_instructions,
 )
 from companion_v2.conversation.voice_reply import (
-    VoiceReplyPolicy, requested_voice_language, with_voice_override,
+    VoiceReplyPolicy, parse_tts_provider_chain, requested_voice_language, with_voice_override,
 )
 from companion_v2.foundation.refs import ScopeKind
 
 from .breeze_audio import is_breeze
 from .fish_audio import S3ProHTTPError, s3_pro_model, supports_singsing, synthesize_s3_pro
+from .live_provider_catalog import get_live_provider, list_live_tts_providers, provider_id_of
 
 
 logger = logging.getLogger(__name__)
@@ -255,8 +257,60 @@ def _close_override_clone(clone):
             pass
 
 
+_DYNAMIC_MODEL_TTS_TYPES = frozenset({
+    "openai_tts_api",
+    "fishaudio_tts_api",
+    "dashscope_tts_api",
+    "gemini_tts_api",
+    "minimax_tts_api",
+})
+_FIXED_MODEL_TTS_TYPES = frozenset({
+    "edge_tts",
+    "azure_tts",
+    "gptsovits_tts",
+    "volcengine_tts",
+    "genshinvoice_top",
+    "vits_tts",
+    "vits_fast_finetune",
+})
+_MODEL_HINT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_VOICE_OVERRIDE_ACTION_RE = re.compile(
+    r"(?:用|使用|换成|切换|指定|来|说|回复|朗读|念|use|switch|speak|read)", re.I
+)
+
+
+def _tts_provider_allows_model_override(config, model):
+    """Only allow dynamic model_hint overrides on TTS providers that declare/support them."""
+    if not isinstance(config, dict) or not isinstance(model, str):
+        return False
+    cleaned = model.strip()
+    if not cleaned or _MODEL_HINT_PATTERN.fullmatch(cleaned) is None:
+        return False
+    if config.get("allow_model_override") is False:
+        return False
+    supported = config.get("supported_models")
+    if isinstance(supported, (list, tuple)) and supported:
+        allowed = {str(item).strip() for item in supported if isinstance(item, str) and item.strip()}
+        if allowed and cleaned not in allowed:
+            return False
+    provider_type = str(config.get("type") or config.get("provider_type") or "").strip().casefold()
+    if provider_type in _FIXED_MODEL_TTS_TYPES and config.get("allow_model_override") is not True:
+        return False
+    if provider_type in _DYNAMIC_MODEL_TTS_TYPES or config.get("allow_model_override") is True:
+        return True
+    return "model" in config
+
+
+def _sanitize_tts_error_detail(error):
+    raw = " ".join(str(error or "").split())
+    if not raw:
+        return ""
+    raw = re.sub(r"https?://\S+", "<url>", raw)
+    return raw[:160]
+
+
 def _provider_with_overrides(provider, model="", voice="", instructions=""):
-    """Clone one loaded provider with per-turn model/voice/instruction fields.
+    """Clone one loaded provider with per-turn model/voice/instruction fields when supported.
 
     ``instructions`` is Breeze-only: the provider reads that field once at
     construction and again on every request, so a per-turn note rides the cloned
@@ -279,8 +333,21 @@ def _provider_with_overrides(provider, model="", voice="", instructions=""):
         return provider
     candidate = dict(config)
     breeze = bool(note) and is_breeze(candidate.get("type"))
+    applied = False
+    applied_model = ""
     if model:
-        candidate["model"] = model
+        if _tts_provider_allows_model_override(candidate, model):
+            applied_model = model.strip()
+            candidate["model"] = applied_model
+            applied = True
+        else:
+            logger.warning(
+                "[CompanionV2] 当前 TTS Provider 不支持动态切换模型，已忽略模型覆写 "
+                "type=%s provider_type=%s model_hint=%s",
+                type(provider).__name__,
+                str(candidate.get("type") or candidate.get("provider_type") or "unknown"),
+                str(model).strip()[:64],
+            )
     if voice:
         keys = [key for key in candidate if key.endswith("-voice") or key.endswith("_voice")
                 or key in ("voice", "voice_name", "character")]
@@ -290,21 +357,24 @@ def _provider_with_overrides(provider, model="", voice="", instructions=""):
                 candidate["fishaudio-tts-reference-id"] = voice
             else:
                 candidate[fish_key] = voice
+            applied = True
         elif keys:
             candidate[keys[0]] = voice
-        elif not breeze:
+            applied = True
+        elif not breeze and not applied:
             return provider
     if breeze:
         # The field is one string per request: this turn's <pc_instr> note is its
         # whole content (any legacy static value in the config is ignored).
         candidate["breezeblue-tts-instructions"] = note
-    if not (model or voice or breeze):
+        applied = True
+    if not applied:
         return provider
     if candidate == config:
         # 覆盖值与原配置一致，无需克隆（克隆体只会白白占一个 HTTP 会话）。
         return provider
     clones = _clone_cache(provider)
-    key = (model, voice, note)
+    key = (applied_model, voice, note if breeze else "")
     cached = clones.get(key)
     if cached is not None:
         return cached
@@ -389,10 +459,27 @@ def admin_voice_override(policy, text, catalog):
         voice_hint = voice_match.group(1).strip()
     if selected is None and not model_hint and not voice_hint:
         return None
-    if selected is not None and not re.search(
-            r"(?:用|使用|换成|切换|指定|来|说|回复|朗读|念|use|switch|speak|read)", text, re.I):
+    if not _VOICE_OVERRIDE_ACTION_RE.search(text):
         return None
     base = policy if isinstance(policy, VoiceReplyPolicy) else VoiceReplyPolicy()
+    if selected is None and model_hint:
+        if _MODEL_HINT_PATTERN.fullmatch(model_hint) is None:
+            model_hint = ""
+        else:
+            saved_id = base.provider_chain_for_language()[0] if base.provider_chain_for_language() else ""
+            saved_entry = next(
+                (item for item in (catalog.get("providers") or [])
+                 if isinstance(item, dict) and item.get("id") == saved_id),
+                None,
+            )
+            if saved_entry is not None:
+                entry_type = str(saved_entry.get("provider_type") or "").strip().casefold()
+                if (saved_entry.get("allow_model_override") is False
+                        or (entry_type in _FIXED_MODEL_TTS_TYPES
+                            and saved_entry.get("allow_model_override") is not True)):
+                    model_hint = ""
+            if not model_hint and not voice_hint:
+                return None
     language = requested_voice_language(text)
     if not language:
         language_names = {
@@ -675,13 +762,40 @@ async def _s3_pro_audio(provider, text, *, model):
 
 
 def _configured_tts_provider(context, provider_id):
-    provider = context.get_provider_by_id(provider_id)
-    return provider if provider is not None and provider in context.get_all_tts_providers() else None
+    pid = str(provider_id or "").strip()
+    if not pid:
+        return None
+    live = get_live_provider(context, pid, kind="tts")
+    if live is not None:
+        return live
+    tts_providers = list_live_tts_providers(context)
+    if not tts_providers:
+        return None
+    # Only fall back to get_provider_by_id when an anonymous mock provider (without
+    # meta/provider_config id) exists in the live TTS list, avoiding Core WARN spam.
+    if all(provider_id_of(item) for item in tts_providers):
+        return None
+    getter = getattr(context, "get_provider_by_id", None)
+    if not callable(getter):
+        return None
+    provider = getter(pid)
+    return provider if provider is not None and provider in tts_providers else None
 
 
 async def _session_tts_provider(context, umo):
     getter = getattr(context, "get_using_tts_provider_async", None)
-    return await getter(umo) if callable(getter) else context.get_using_tts_provider(umo)
+    if callable(getter):
+        provider = await getter(umo)
+    else:
+        sync_getter = getattr(context, "get_using_tts_provider", None)
+        provider = sync_getter(umo) if callable(sync_getter) else None
+    if provider is None:
+        return None
+    if callable(getattr(context, "get_all_tts_providers", None)):
+        tts_providers = list_live_tts_providers(context)
+        if provider not in tts_providers:
+            return None
+    return provider
 
 
 def singsing_config_origin(event):
@@ -715,8 +829,14 @@ async def singsing_route_available(context, umo, provider_id, *, config_umo=None
     async def check():
         if not await _singsing_session_enabled(context, umo, umo if config_umo is None else config_umo):
             return False
-        provider = (_configured_tts_provider(context, provider_id) if provider_id
-                    else await _session_tts_provider(context, umo))
+        candidate_ids = parse_tts_provider_chain(provider_id)
+        if candidate_ids:
+            for pid in candidate_ids:
+                provider = _configured_tts_provider(context, pid)
+                if provider is not None and supports_singsing(provider):
+                    return True
+            return False
+        provider = await _session_tts_provider(context, umo)
         return supports_singsing(provider)
 
     try:
@@ -744,8 +864,9 @@ class NativeVoiceReply:
             return await asyncio.to_thread(_read_audio, path, allow_data=allow_data)
         return await asyncio.wait_for(synthesize(), timeout=timeout_seconds)
 
-    async def render(self, task_context, text, *, provider_id="", timeout_seconds=120,
-                     model_override="", voice_override="", singing=False, singing_umo="", singing_config_umo=None,
+    async def render(self, task_context, text, *, provider_id="", fallback_provider_ids=(),
+                     timeout_seconds=120, model_override="", voice_override="",
+                     singing=False, singing_umo="", singing_config_umo=None,
                      instructions=None):
         scope = task_context.scope
         kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
@@ -756,57 +877,125 @@ class NativeVoiceReply:
                 if not await asyncio.wait_for(_singsing_session_enabled(self.context, umo, config_umo),
                                               timeout=timeout_seconds):
                     return None
-            provider = None
-            explicit_missing = False
-            if provider_id:
-                provider = _configured_tts_provider(self.context, provider_id)
-                if provider is None:
-                    explicit_missing = True
-                    logger.warning("[CompanionV2] 指定 TTS Provider 未加载，回退默认语音服务 provider=%s", provider_id)
-            if provider is None and not explicit_missing:
-                provider = await _session_tts_provider(self.context, umo)
-            if explicit_missing:
-                return None
-            if singing and not supports_singsing(provider):
-                return None
-            instructions, text = _replay_note_for_payload(text, instructions)
+            explicit_ids = parse_tts_provider_chain(
+                (*parse_tts_provider_chain(provider_id), *parse_tts_provider_chain(fallback_provider_ids))
+            )
+            candidates: list[tuple[str, object]] = []
+            seen_providers: list[object] = []
+            missing_ids: list[str] = []
+            for pid in explicit_ids:
+                resolved = _configured_tts_provider(self.context, pid)
+                if resolved is None:
+                    missing_ids.append(pid)
+                    continue
+                if resolved not in seen_providers:
+                    seen_providers.append(resolved)
+                    candidates.append((pid, resolved))
+            if missing_ids:
+                logger.warning(
+                    "[CompanionV2] 指定 TTS Provider 未加载，尝试备选或回退默认语音服务 missing=%s",
+                    ",".join(missing_ids),
+                )
+            if not candidates or not singing:
+                session_provider = await _session_tts_provider(self.context, umo)
+                if session_provider is not None and session_provider not in seen_providers:
+                    session_id = provider_id_of(session_provider) or "default"
+                    seen_providers.append(session_provider)
+                    candidates.append((session_id, session_provider))
+
+            instructions, base_text = _replay_note_for_payload(text, instructions)
             # Breeze 的 34 个中文方括号标签必须内联在送引擎的朗读文本里：官方语义下
             # 删掉标签就没有对应的非语言声音（docs/BREEZE_SUPPORT.md §1.3），所以
             # 朗读侧不剥。可见正文侧才按引擎清洗，见 core_reply_segmentation 的
             # Breeze 后处理（那里是本轮可见正文最终外发的唯一收敛点）。
-            if provider is not None:
-                provider = _provider_with_overrides(provider, model_override, voice_override,
-                                                    instructions=instructions)
-            if singing:
-                text = strip_singing_provider_cue(text).strip()
-                if not text or not supports_singsing(provider):
-                    return None
-                text = SINGING_PROVIDER_CUE + text
-            model = s3_pro_model(provider)
-            if model and callable(getattr(provider, "_generate_request", None)):
-                audio = await asyncio.wait_for(_s3_pro_audio(provider, text, model=model), timeout=timeout_seconds)
-            else:
-                audio = await self._synthesize(provider, text, timeout_seconds)
-                if audio is None and not singing:
-                    # V2 normally uses AstrBot's TTS provider. The V1 MiMo
-                    # tool bridge remains a fallback for the native path.
-                    mimo = _find_mimo_voice_clone(self.context, scope)
-                    if mimo is not None:
-                        logger.info("[CompanionV2] AstrBot TTS 不可用，尝试 MiMo Voice Clone 工具桥")
-                        audio = await self._synthesize(mimo, text, timeout_seconds, allow_data=True)
+            audio = None
+            switched_from_failure = bool(missing_ids)
+            for attempt_index, (cand_id, raw_provider) in enumerate(candidates, start=1):
+                provider = raw_provider
+                if singing and not supports_singsing(provider):
+                    continue
+                if provider is not None:
+                    provider = _provider_with_overrides(provider, model_override, voice_override,
+                                                        instructions=instructions)
+                render_text = base_text
+                if singing:
+                    render_text = strip_singing_provider_cue(base_text).strip()
+                    if not render_text or not supports_singsing(provider):
+                        continue
+                    render_text = SINGING_PROVIDER_CUE + render_text
+                started = perf_counter()
+                try:
+                    model = s3_pro_model(provider)
+                    if model and callable(getattr(provider, "_generate_request", None)):
+                        audio = await asyncio.wait_for(
+                            _s3_pro_audio(provider, render_text, model=model),
+                            timeout=timeout_seconds,
+                        )
+                    else:
+                        audio = await self._synthesize(provider, render_text, timeout_seconds)
+                except VoiceAudioTooLargeError as error:
+                    logger.warning(
+                        "[CompanionV2] 语音合成结果超过体积上限，已放弃发送 provider=%s actual_bytes=%d "
+                        "max_bytes=%d format=%s duration=%s",
+                        cand_id or "default", error.actual_bytes, error.max_bytes,
+                        error.audio_format or "unknown",
+                        f"{error.duration_seconds:.1f}s" if error.duration_seconds is not None else "unknown",
+                    )
+                    raise
+                except S3ProHTTPError as error:
+                    elapsed_ms = int((perf_counter() - started) * 1000)
+                    detail = "（检查 Fish Audio API 余额）" if error.status_code == 402 else ""
+                    logger.warning(
+                        "[CompanionV2] Fish Audio S3 Pro 合成失败 provider_id=%s HTTP %s%s elapsed_ms=%d",
+                        cand_id or "default", error.status_code, detail, elapsed_ms,
+                    )
+                    switched_from_failure = True
+                    continue
+                except Exception as error:
+                    elapsed_ms = int((perf_counter() - started) * 1000)
+                    logger.warning(
+                        "[CompanionV2] 语音合成失败 provider_id=%s error_type=%s detail=%s elapsed_ms=%d",
+                        cand_id or "default",
+                        type(error).__name__,
+                        _sanitize_tts_error_detail(error) or "unavailable",
+                        elapsed_ms,
+                    )
+                    switched_from_failure = True
+                    continue
+                if audio is not None:
+                    if switched_from_failure or attempt_index > 1:
+                        elapsed_ms = int((perf_counter() - started) * 1000)
+                        logger.info(
+                            "[CompanionV2] 语音合成已切换至备选 Provider provider_id=%s attempt=%d elapsed_ms=%d",
+                            cand_id or "default",
+                            attempt_index,
+                            elapsed_ms,
+                        )
+                    break
+                elapsed_ms = int((perf_counter() - started) * 1000)
+                logger.warning(
+                    "[CompanionV2] 语音合成未返回有效音频，尝试下一个备选 provider_id=%s elapsed_ms=%d",
+                    cand_id or "default",
+                    elapsed_ms,
+                )
+                switched_from_failure = True
+
+            if audio is None and not singing:
+                # V2 normally uses AstrBot's TTS provider. The V1 MiMo
+                # tool bridge remains a fallback for the native path.
+                mimo = _find_mimo_voice_clone(self.context, scope)
+                if mimo is not None:
+                    logger.info("[CompanionV2] AstrBot TTS 不可用，尝试 MiMo Voice Clone 工具桥")
+                    audio = await self._synthesize(mimo, base_text, timeout_seconds, allow_data=True)
             if audio is not None:
                 return {"type": "record", "data": {"file": "base64://" + base64.b64encode(audio).decode("ascii")}}
-        except VoiceAudioTooLargeError as error:
-            logger.warning(
-                "[CompanionV2] 语音合成结果超过体积上限，已放弃发送 provider=%s actual_bytes=%d "
-                "max_bytes=%d format=%s duration=%s",
-                provider_id or "default", error.actual_bytes, error.max_bytes, error.audio_format or "unknown",
-                f"{error.duration_seconds:.1f}s" if error.duration_seconds is not None else "unknown",
-            )
+        except VoiceAudioTooLargeError:
             raise
-        except S3ProHTTPError as error:
-            detail = "（检查 Fish Audio API 余额）" if error.status_code == 402 else ""
-            logger.warning("[CompanionV2] Fish Audio S3 Pro 合成失败 HTTP %s%s", error.status_code, detail)
         except Exception as error:
-            logger.warning("V2 voice synthesis unavailable: %s", type(error).__name__)
+            logger.warning(
+                "[CompanionV2] 语音合成流程异常 provider_id=%s error_type=%s detail=%s",
+                provider_id or "default",
+                type(error).__name__,
+                _sanitize_tts_error_detail(error) or "unavailable",
+            )
         return None

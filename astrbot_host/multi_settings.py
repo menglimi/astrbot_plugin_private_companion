@@ -202,7 +202,7 @@ class MultiHostSettings:
         data["common"].pop("voice_reply_policy")
         data["common"].pop("voice_singsing_enabled")
         # Routing is adopted at assembly/request boundaries, not an identity pin.
-        for field in ("additional_providers", "fallback_provider_id", "replacement_rules", "fallback_on_refusal"):
+        for field in ("additional_providers", "fallback_provider_id", "fallback_provider_ids", "replacement_rules", "fallback_on_refusal"):
             data["common"].pop(field, None)
         if not self.group_targets:
             data.pop("group_targets")  # Preserve already initialized private-only installations.
