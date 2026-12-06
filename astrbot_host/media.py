@@ -152,6 +152,100 @@ def _read_local_attachment(value, maximum_bytes):
     return content
 
 
+STREAM_TO_DISK_THRESHOLD_BYTES = 4 * 1024 * 1024
+
+
+def _attachment_timeout(maximum_bytes: int) -> aiohttp.ClientTimeout:
+    """Scale total download timeout with payload budget (20s..180s)."""
+    total = max(20, min(180, int(max(1, int(maximum_bytes)) / (512 * 1024))))
+    return aiohttp.ClientTimeout(total=total, sock_connect=10, sock_read=20)
+
+
+def _copy_local_attachment_to_file(value: str, dest_path: Path, maximum_bytes: int) -> int:
+    with os.fdopen(os.open(value, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise TaskError("host_image_fetch_failed", "original attachment is not a regular file")
+        if info.st_size > maximum_bytes:
+            raise TaskError("host_image_limit", "image exceeds the intake byte budget")
+        written = 0
+        with dest_path.open("wb") as out:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > maximum_bytes:
+                    raise TaskError("host_image_limit", "image exceeds the intake byte budget")
+                out.write(chunk)
+    return written
+
+
+async def fetch_attachment_to_file(value, dest_path, *, maximum_bytes) -> int:
+    """Stream a public or trusted attachment directly to ``dest_path`` with O(1) RAM."""
+    target_path = Path(dest_path)
+    prefix, local_files = _trusted_endpoint.get() or (None, False)
+    if local_files and type(value) is str and not value.startswith(("//", "\\")) and Path(value).is_absolute():
+        try:
+            return await asyncio.to_thread(_copy_local_attachment_to_file, value, target_path, maximum_bytes)
+        except TaskError:
+            raise
+        except OSError:
+            raise TaskError("host_image_fetch_failed", "original attachment could not be read") from None
+    trusted = prefix is not None and _under_prefix(value, prefix)
+    current = value if trusted else public_url(value)
+    resolver = aiohttp.ThreadedResolver() if trusted else PublicImageResolver()
+    try:
+        connector = aiohttp.TCPConnector(resolver=resolver, limit=1)
+        async with aiohttp.ClientSession(
+            connector=connector,
+            trust_env=trusted,
+            timeout=_attachment_timeout(maximum_bytes),
+            auto_decompress=False,
+        ) as session:
+            for redirect in range(4):
+                async with session.get(
+                    current,
+                    allow_redirects=False,
+                    headers={"Accept-Encoding": "identity"},
+                ) as response:
+                    if response.status in (301, 302, 303, 307, 308):
+                        if redirect == 3 or "Location" not in response.headers:
+                            raise TaskError("host_image_fetch_failed", "image redirect could not be resolved")
+                        target = urljoin(current, response.headers["Location"])
+                        if trusted and not _under_prefix(target, prefix):
+                            raise TaskError("host_image_fetch_failed", "image redirect left the trusted endpoint")
+                        current = target if trusted else public_url(target)
+                        continue
+                    if response.status != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
+                        raise TaskError("host_image_fetch_failed", "original image could not be fetched")
+                    if response.content_length is not None and response.content_length > maximum_bytes:
+                        raise TaskError("host_image_limit", "image exceeds the intake byte budget")
+                    written = 0
+                    meter = _meter.get()
+                    handle = await asyncio.to_thread(target_path.open, "wb")
+                    try:
+                        async for chunk in response.content.iter_chunked(65536):
+                            if meter is not None:
+                                meter.bytes += len(chunk)
+                            if written + len(chunk) > maximum_bytes:
+                                raise TaskError("host_image_limit", "image exceeds the intake byte budget")
+                            await asyncio.to_thread(handle.write, chunk)
+                            written += len(chunk)
+                    except BaseException:
+                        await asyncio.to_thread(handle.close)
+                        try:
+                            target_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
+                    await asyncio.to_thread(handle.close)
+                    return written
+    finally:
+        await resolver.close()
+    raise TaskError("host_image_fetch_failed", "original image could not be fetched")
+
+
 async def fetch_attachment(value, *, maximum_bytes):
     prefix, local_files = _trusted_endpoint.get() or (None, False)
     if local_files and type(value) is str and not value.startswith(("//", "\\")) and Path(value).is_absolute():
@@ -168,7 +262,7 @@ async def fetch_attachment(value, *, maximum_bytes):
         connector = aiohttp.TCPConnector(resolver=resolver, limit=1)
         # A trusted endpoint goes through AstrBot's proxy setting, as AstrBot's own downloads do.
         async with aiohttp.ClientSession(connector=connector, trust_env=trusted,
-                                        timeout=aiohttp.ClientTimeout(total=15), auto_decompress=False) as session:
+                                        timeout=_attachment_timeout(maximum_bytes), auto_decompress=False) as session:
             for redirect in range(4):
                 async with session.get(current, allow_redirects=False,
                                        headers={"Accept-Encoding": "identity"}) as response:
@@ -184,15 +278,44 @@ async def fetch_attachment(value, *, maximum_bytes):
                         raise TaskError("host_image_fetch_failed", "original image could not be fetched")
                     if response.content_length is not None and response.content_length > maximum_bytes:
                         raise TaskError("host_image_limit", "image exceeds the intake byte budget")
-                    content = bytearray()
                     meter = _meter.get()
-                    async for chunk in response.content.iter_chunked(65536):
-                        if meter is not None:
-                            meter.bytes += len(chunk)
-                        if len(content) + len(chunk) > maximum_bytes:
-                            raise TaskError("host_image_limit", "image exceeds the intake byte budget")
-                        content.extend(chunk)
-                    return bytes(content)
+                    content = bytearray()
+                    spill_dir = None
+                    spill_path = None
+                    spill_handle = None
+                    total_received = 0
+                    try:
+                        async for chunk in response.content.iter_chunked(65536):
+                            if meter is not None:
+                                meter.bytes += len(chunk)
+                            if total_received + len(chunk) > maximum_bytes:
+                                raise TaskError("host_image_limit", "image exceeds the intake byte budget")
+                            if spill_handle is None and total_received + len(chunk) > STREAM_TO_DISK_THRESHOLD_BYTES:
+                                from .subprocess_kit import SafeTemporaryDirectory
+                                spill_dir = SafeTemporaryDirectory(prefix="v2-fetch-spill-")
+                                spill_path = Path(spill_dir.name) / "payload.bin"
+                                spill_handle = await asyncio.to_thread(spill_path.open, "wb")
+                                if content:
+                                    await asyncio.to_thread(spill_handle.write, bytes(content))
+                                    content.clear()
+                            if spill_handle is not None:
+                                await asyncio.to_thread(spill_handle.write, chunk)
+                            else:
+                                content.extend(chunk)
+                            total_received += len(chunk)
+                        if spill_handle is not None:
+                            await asyncio.to_thread(spill_handle.close)
+                            spill_handle = None
+                            return await asyncio.to_thread(spill_path.read_bytes)
+                        return bytes(content)
+                    finally:
+                        if spill_handle is not None:
+                            try:
+                                await asyncio.to_thread(spill_handle.close)
+                            except Exception:
+                                pass
+                        if spill_dir is not None:
+                            spill_dir.cleanup()
     finally:
         await resolver.close()
     raise TaskError("host_image_fetch_failed", "original image could not be fetched")

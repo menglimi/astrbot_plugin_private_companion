@@ -14,10 +14,30 @@ from PIL import Image
 
 from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor
 from companion_v2.conversation.media.video.models import (
-    CapturedVideo, VideoDescriptor, VideoFrameDescriptor, MAX_VIDEO_BYTES, MAX_FRAME_SIDE, selected_indices,
+    CapturedVideo, VideoDescriptor, VideoFrameDescriptor,
+    MAX_DECODE_PIXELS, MAX_VIDEO_BYTES, MAX_FRAME_SIDE, selected_indices,
 )
-from companion_v2.runtime.windows_job_object import run_subprocess_in_host_job
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
+from ..subprocess_kit import SafeTemporaryDirectory, resolve_media_binary, run_managed_subprocess_sync
 from .container import inspect_container, invalid
+
+
+def _decoded_dimensions_compatible(decoded_size: tuple[int, int], movie) -> bool:
+    """Validate decoded frame size against container dimensions with SAR/DAR & 2px tolerance."""
+    dw, dh = int(decoded_size[0]), int(decoded_size[1])
+    mw, mh = int(movie.width), int(movie.height)
+    if dw <= 0 or dh <= 0 or dw > 4096 or dh > 4096:
+        return False
+    if dw * dh * movie.frame_count > MAX_DECODE_PIXELS:
+        return False
+    for cw, ch in ((mw, mh), (mh, mw)):
+        if abs(dw - cw) <= 2 and abs(dh - ch) <= 2:
+            return True
+        if abs(dh - ch) <= 2 and 0.25 <= (dw / max(1, cw)) <= 4.0:
+            return True
+        if abs(dw - cw) <= 2 and 0.25 <= (dh / max(1, ch)) <= 4.0:
+            return True
+    return False
 
 
 def relative_times(values, duration):
@@ -30,15 +50,7 @@ def relative_times(values, duration):
 
 
 def _ffmpeg_binary():
-    try:
-        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-
-        candidate = Path(get_astrbot_data_path()) / "tools" / "bin" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
-        if candidate.is_file():
-            return str(candidate)
-    except ImportError:
-        pass
-    return shutil.which("ffmpeg")
+    return resolve_media_binary("ffmpeg")
 
 
 def _decode_with_ffmpeg(movie, selected, directory):
@@ -47,19 +59,28 @@ def _decode_with_ffmpeg(movie, selected, directory):
         invalid("host_video_decoder_unavailable")
     output = Path(directory) / "sample_%02d.png"
     expression = "+".join(f"eq(n\\,{index})" for index in selected)
+    cmd_base = [
+        binary, "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2",
+        "-i", str(Path(directory) / "original.mp4"), "-vf", "select=" + expression,
+    ]
     try:
-        result = run_subprocess_in_host_job(
-            [binary, "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2",
-             "-i", str(Path(directory) / "original.mp4"), "-vf", "select=" + expression,
-             "-vsync", "0", "-frames:v", str(len(selected)), str(output)],
-            capture_output=True, timeout=8, check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        result = run_managed_subprocess_sync(
+            [*cmd_base, "-fps_mode", "passthrough", "-frames:v", str(len(selected)), str(output)],
+            timeout=8,
+            host_job_attacher=attach_process_to_host_job,
         )
+        if result.returncode and b"fps_mode" in (result.stderr or b""):
+            result = run_managed_subprocess_sync(
+                [*cmd_base, "-vsync", "0", "-frames:v", str(len(selected)), str(output)],
+                timeout=8,
+                host_job_attacher=attach_process_to_host_job,
+            )
     except (OSError, subprocess.TimeoutExpired):
         invalid("host_video_decoder_unavailable")
     if result.returncode:
         invalid("host_video_format_unsupported")
     frames = []
+    decoded_size = None
     for position in range(len(selected)):
         path = Path(directory) / f"sample_{position + 1:02d}.png"
         if not path.is_file():
@@ -67,8 +88,10 @@ def _decode_with_ffmpeg(movie, selected, directory):
         try:
             with Image.open(path) as decoded:
                 decoded.load()
-                if sorted(decoded.size) != sorted((movie.width, movie.height)):
+                if (not _decoded_dimensions_compatible(decoded.size, movie)
+                        or (decoded_size is not None and decoded_size != decoded.size)):
                     invalid("host_video_format_unsupported")
+                decoded_size = decoded.size
                 frame = decoded.convert("RGB")
                 frame.thumbnail((MAX_FRAME_SIDE, MAX_FRAME_SIDE), Image.Resampling.LANCZOS)
                 encoded = io.BytesIO()
@@ -79,7 +102,7 @@ def _decode_with_ffmpeg(movie, selected, directory):
                 frames.append(CapturedImage(image, data))
         except OSError:
             invalid("host_video_invalid")
-    return tuple(frames)
+    return tuple(frames), decoded_size or (movie.width, movie.height)
 
 
 def inspect_video(content, position, *, scratch=None):
@@ -94,15 +117,15 @@ def inspect_video(content, position, *, scratch=None):
     frames, times, decoded_size = [], [], None
     # Only our bounded bytes get a generated local path. Network component
     # paths, covers and external MP4 data references never reach OpenCV.
-    with (TemporaryDirectory(prefix="v2-video-decode-") if scratch is None else nullcontext(scratch)) as directory:
+    with (SafeTemporaryDirectory(prefix="v2-video-decode-") if scratch is None else nullcontext(scratch)) as directory:
         path = Path(directory) / "original.mp4"
         path.write_bytes(content)
         if cv2 is None:
-            frames = _decode_with_ffmpeg(movie, selected, directory)
+            frames, ff_size = _decode_with_ffmpeg(movie, selected, directory)
             descriptors = tuple(VideoFrameDescriptor(index, None, frame.descriptor)
                                 for index, frame in zip(selected, frames))
             descriptor = VideoDescriptor(position, "video/mp4", len(content), hashlib.sha256(content).hexdigest(),
-                movie.width, movie.height, movie.frame_count, movie.duration_ms, movie.audio_tracks, descriptors,
+                ff_size[0], ff_size[1], movie.frame_count, movie.duration_ms, movie.audio_tracks, descriptors,
                 "unknown", "ffmpeg:external")
             return CapturedVideo(descriptor, content, frames)
         cap = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
@@ -120,7 +143,7 @@ def inspect_video(content, position, *, scratch=None):
                     invalid("host_video_incomplete")
                 height, width = frame.shape[:2]
                 if (len(frame.shape) != 3 or frame.shape[2] != 3 or frame.dtype.name != "uint8"
-                        or sorted((width, height)) != sorted((movie.width, movie.height))
+                        or not _decoded_dimensions_compatible((width, height), movie)
                         or decoded_size is not None and decoded_size != (width, height)):
                     invalid("host_video_format_unsupported")
                 decoded_size = width, height

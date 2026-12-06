@@ -25,7 +25,7 @@ from companion_v2.conversation.voice_reply import (
     VoiceReplyPolicy, requested_voice_language, with_voice_override,
 )
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.runtime.windows_job_object import run_subprocess_in_host_job
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 
 from .breeze_audio import is_breeze
 from .fish_audio import (
@@ -309,8 +309,17 @@ _MAX_TTS_OVERRIDE_CLONES = 4
 
 
 def _close_override_clone(clone):
-    """关闭一个逐轮覆盖克隆体懒创建的 HTTP 会话（尽力而为，失败不影响合成）。"""
+    """关闭一个逐轮覆盖克隆体私有的 HTTP 会话（共享原型会话与在途请求绝不误杀）。"""
+    if getattr(clone, "_tts_override_inflight", 0) > 0:
+        try:
+            setattr(clone, "_tts_override_evicted", True)
+        except Exception:
+            pass
+        return
+    owner = getattr(clone, "_shared_client_owner", None)
     client = getattr(clone, "client", None)
+    if client is not None and owner is not None and client is getattr(owner, "client", None):
+        return
     try:
         setattr(clone, "client", None)
     except Exception:
@@ -329,6 +338,38 @@ def _close_override_clone(clone):
             pass
 
 
+class _OverrideCloneGuard:
+    """Reference-count an override clone while an async synthesis call is in flight."""
+
+    def __init__(self, clone, prototype):
+        self._clone = clone
+        self._active = clone is not None and clone is not prototype
+
+    def __enter__(self):
+        if self._active:
+            count = int(getattr(self._clone, "_tts_override_inflight", 0) or 0)
+            try:
+                setattr(self._clone, "_tts_override_inflight", count + 1)
+            except Exception:
+                self._active = False
+        return self._clone
+
+    def __exit__(self, exc_type, exc, tb):
+        if not self._active:
+            return
+        remaining = max(0, int(getattr(self._clone, "_tts_override_inflight", 1) or 1) - 1)
+        try:
+            setattr(self._clone, "_tts_override_inflight", remaining)
+        except Exception:
+            return
+        if remaining == 0 and getattr(self._clone, "_tts_override_evicted", False):
+            try:
+                setattr(self._clone, "_tts_override_evicted", False)
+            except Exception:
+                pass
+            _close_override_clone(self._clone)
+
+
 def _provider_with_overrides(provider, model="", voice="", instructions=""):
     """Clone one loaded provider with per-turn model/voice/instruction fields.
 
@@ -338,11 +379,10 @@ def _provider_with_overrides(provider, model="", voice="", instructions=""):
     「表演指令」field is gone from the UI, so the per-turn note is the only writer
     of that key (stripped, capped at 1000 chars).
 
-    克隆体各自持有懒创建的 aiohttp 会话，因此这里做三件事防止连接泄漏：覆盖与原型
-    完全一致时不克隆；需要克隆时按 (model, voice, note) 缓存复用；缓存只保留最近
-    ``_MAX_TTS_OVERRIDE_CLONES`` 个克隆体，被挤出的立即关闭会话，余下的登记在原型
-    ``_tts_override_clones`` 上，原型 ``terminate()`` 时一并关闭。表演说明每轮都不同，
-    缓存键必然每轮翻新，没有上限就会一直长下去。
+    长连接与单次覆盖参数彻底解耦：Breeze 克隆体共享原型 ``ClientSession`` 与本地
+    能力探测缓存，不随每轮 ``<pc_instr>`` 反复新建/销毁会话；其他私有会话克隆体由
+    ``_OverrideCloneGuard`` 引用计数保护，淘汰时若有在途合成则延迟至调用结束后关闭，
+    杜绝并发请求触发 ``Session is closed``。
     """
     note = str(instructions or "").strip()[:MAX_PC_INSTRUCTION_CHARS]
     if not model and not voice and not note:
@@ -362,8 +402,12 @@ def _provider_with_overrides(provider, model="", voice="", instructions=""):
         if fish_key in candidate or any("fishaudio" in key.lower() for key in candidate):
             if re.fullmatch(r"[a-fA-F0-9]{32}", voice):
                 candidate["fishaudio-tts-reference-id"] = voice
+                if fish_key in candidate:
+                    candidate[fish_key] = ""
             else:
                 candidate[fish_key] = voice
+                if "fishaudio-tts-reference-id" in candidate:
+                    candidate["fishaudio-tts-reference-id"] = ""
         elif keys:
             candidate[keys[0]] = voice
         elif not breeze:
@@ -381,6 +425,9 @@ def _provider_with_overrides(provider, model="", voice="", instructions=""):
     key = (model, voice, note)
     cached = clones.get(key)
     if cached is not None:
+        # Refresh LRU order on cache hit.
+        clones.pop(key, None)
+        clones[key] = cached
         return cached
     try:
         clone = type(provider)(candidate, dict(settings) if isinstance(settings, dict) else {})
@@ -388,6 +435,11 @@ def _provider_with_overrides(provider, model="", voice="", instructions=""):
         logger.warning("[CompanionV2] TTS per-turn provider override unavailable type=%s",
                        type(provider).__name__)
         return provider
+    if breeze or is_breeze(candidate.get("type")):
+        try:
+            setattr(clone, "_shared_client_owner", provider)
+        except Exception:
+            pass
     clones[key] = clone
     while len(clones) > _MAX_TTS_OVERRIDE_CLONES:
         _close_override_clone(clones.pop(next(iter(clones))))
@@ -590,21 +642,24 @@ def _compress_wav_to_mp3_pyav(audio, bitrate):
 
 
 def _compress_wav_to_mp3_ffmpeg(audio, bitrate):
-    ffmpeg = shutil.which("ffmpeg")
+    from .subprocess_kit import resolve_media_binary, run_managed_subprocess_sync
+
+    ffmpeg = resolve_media_binary("ffmpeg")
     if not ffmpeg:
         return None
-    result = run_subprocess_in_host_job(
+    result = run_managed_subprocess_sync(
         [
-            ffmpeg, "-hide_banner", "-loglevel", "error",
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
             "-f", "wav", "-i", "pipe:0",
             "-codec:a", "libmp3lame", "-b:a", f"{int(bitrate) // 1000}k",
             "-f", "mp3", "pipe:1",
         ],
-        input=audio,
-        capture_output=True,
-        timeout=60,
-        check=True,
+        timeout=60.0,
+        input_bytes=audio,
+        host_job_attacher=attach_process_to_host_job,
     )
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, [ffmpeg], output=result.stdout, stderr=result.stderr)
     return result.stdout if result.stdout else None
 
 
@@ -852,7 +907,7 @@ class NativeVoiceReply:
                 provider = _configured_tts_provider(self.context, provider_id)
                 if provider is None:
                     explicit_missing = True
-                    logger.warning("[CompanionV2] 指定 TTS Provider 未加载，回退默认语音服务 provider=%s", provider_id)
+                    logger.warning("[CompanionV2] 未找到指定 TTS Provider，跳过本次语音合成 provider=%s", provider_id)
             if provider is None and not explicit_missing:
                 provider = await _session_tts_provider(self.context, umo)
             if explicit_missing:
@@ -864,6 +919,7 @@ class NativeVoiceReply:
             # 删掉标签就没有对应的非语言声音（docs/BREEZE_SUPPORT.md §1.3），所以
             # 朗读侧不剥。可见正文侧才按引擎清洗，见 core_reply_segmentation 的
             # Breeze 后处理（那里是本轮可见正文最终外发的唯一收敛点）。
+            prototype = provider
             if provider is not None:
                 provider = _provider_with_overrides(provider, model_override, voice_override,
                                                     instructions=instructions)
@@ -873,33 +929,58 @@ class NativeVoiceReply:
                     return None
                 text = SINGING_PROVIDER_CUE + text
             model = s3_pro_model(provider)
-            if model and callable(getattr(provider, "_generate_request", None)):
-                audio = await asyncio.wait_for(_s3_pro_audio(provider, text, model=model), timeout=timeout_seconds)
-            else:
-                fish_model = fish_provider_model(provider) if provider is not None and not singing else ""
-                spoken = normalize_fish_emotion_cues(text, fish_model) if fish_model else text
-                audio = await self._synthesize(provider, spoken, timeout_seconds)
-                if audio is None and not singing:
-                    # V2 normally uses AstrBot's TTS provider. The V1 MiMo
-                    # tool bridge remains a fallback for the native path.
-                    mimo_cfg = self._resolve_mimo_settings(
-                        umo,
-                        voice_override=voice_override,
-                        instructions=instructions,
-                        mimo_voice_name=mimo_voice_name,
-                        mimo_style_prompt=mimo_style_prompt,
-                        mimo_tool_name=mimo_tool_name,
+            audio = None
+            primary_error = None
+            with _OverrideCloneGuard(provider, prototype):
+                if model and callable(getattr(provider, "_generate_request", None)):
+                    try:
+                        audio = await asyncio.wait_for(_s3_pro_audio(provider, text, model=model), timeout=timeout_seconds)
+                    except VoiceAudioTooLargeError:
+                        raise
+                    except S3ProHTTPError as error:
+                        detail = "（检查 Fish Audio API 余额）" if error.status_code == 402 else ""
+                        logger.warning("[CompanionV2] Fish Audio S3 Pro 合成失败 HTTP %s%s", error.status_code, detail)
+                        if error.status_code in {429, 500, 502, 503, 504} and not singing:
+                            primary_error = error
+                        else:
+                            return None
+                    except Exception as error:
+                        primary_error = error
+                        logger.warning("[CompanionV2] Fish Audio S3 Pro 瞬时异常，尝试降级: %s", type(error).__name__)
+                else:
+                    fish_model = fish_provider_model(provider) if provider is not None and not singing else ""
+                    spoken = normalize_fish_emotion_cues(text, fish_model) if fish_model else text
+                    try:
+                        audio = await self._synthesize(provider, spoken, timeout_seconds)
+                    except VoiceAudioTooLargeError:
+                        raise
+                    except Exception as error:
+                        primary_error = error
+                        logger.warning("[CompanionV2] 主 TTS 瞬时异常，准备尝试备用语音: %s", type(error).__name__)
+            if audio is None and not singing:
+                # V2 normally uses AstrBot's TTS provider. The V1 MiMo
+                # tool bridge remains a fallback for unavailable or transiently failing primary TTS.
+                mimo_cfg = self._resolve_mimo_settings(
+                    umo,
+                    voice_override=voice_override,
+                    instructions=instructions,
+                    mimo_voice_name=mimo_voice_name,
+                    mimo_style_prompt=mimo_style_prompt,
+                    mimo_tool_name=mimo_tool_name,
+                )
+                mimo = _find_mimo_voice_clone(
+                    self.context,
+                    scope,
+                    tool_name=mimo_cfg.tool_name,
+                    voice_name=mimo_cfg.voice_name or None,
+                    style_prompt=mimo_cfg.style_prompt,
+                )
+                if mimo is not None:
+                    logger.info(
+                        "[CompanionV2] 主 TTS 不可用（%s），尝试 MiMo Voice Clone 工具桥",
+                        type(primary_error).__name__ if primary_error is not None else "empty",
                     )
-                    mimo = _find_mimo_voice_clone(
-                        self.context,
-                        scope,
-                        tool_name=mimo_cfg.tool_name,
-                        voice_name=mimo_cfg.voice_name or None,
-                        style_prompt=mimo_cfg.style_prompt,
-                    )
-                    if mimo is not None:
-                        logger.info("[CompanionV2] AstrBot TTS 不可用，尝试 MiMo Voice Clone 工具桥")
-                        audio = await self._synthesize(mimo, text, timeout_seconds, allow_data=True)
+                    audio = await self._synthesize(mimo, text, timeout_seconds, allow_data=True)
             if audio is not None:
                 return {"type": "record", "data": {"file": "base64://" + base64.b64encode(audio).decode("ascii")}}
         except VoiceAudioTooLargeError as error:

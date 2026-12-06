@@ -769,19 +769,33 @@ class TogetherSpeechMethods:
                 self._ffmpeg_missing_warned = True
                 logger.warning('[TogetherCompanion] 未找到 FFmpeg，将把原始音频直接交给 STT Provider，识别可能失败')
             return source_path
-        process = await asyncio.create_subprocess_exec(str(ffmpeg), '-hide_banner', '-loglevel', 'error', '-y', '-i', str(source_path), '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(wav_path), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-        attach_process_to_host_job(process)
+        from ...subprocess_kit import run_managed_subprocess_async
+
         try:
-            _, stderr = await asyncio.wait_for(process.communicate(), timeout=60)
+            outcome = await run_managed_subprocess_async(
+                str(ffmpeg),
+                '-nostdin',
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-y',
+                '-i',
+                str(source_path),
+                '-ac',
+                '1',
+                '-ar',
+                '16000',
+                '-c:a',
+                'pcm_s16le',
+                str(wav_path),
+                timeout=60.0,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                host_job_attacher=attach_process_to_host_job,
+            )
         except (asyncio.TimeoutError, asyncio.CancelledError):
-            if process.returncode is None:
-                process.kill()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    pass
             raise
-        if process.returncode != 0 or not wav_path.is_file():
-            detail = stderr.decode('utf-8', errors='replace')[-300:]
+        if outcome.returncode != 0 or not wav_path.is_file():
+            detail = outcome.stderr.decode('utf-8', errors='replace')[-300:]
             raise RuntimeError(f'音频格式转换失败: {_single_line(detail, 300)}')
         return wav_path

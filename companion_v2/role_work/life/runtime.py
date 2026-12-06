@@ -9,6 +9,7 @@ from companion_v2.conversation.models import InboundConversationEvent
 from companion_v2.execution.models import TERMINAL, TaskError, digest, require, stamp
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import RoleOwnerRef, SourceRef, VersionRef
+from companion_v2.foundation.worker_reaping import reap_done_workers
 from companion_v2.sources.models import SourceRecord
 from companion_v2.role_work.models import RoleActivity, RoleActivityState as State
 from companion_v2.role_work.life.physiology import (nap_ready, night_sleep_ready,
@@ -428,9 +429,16 @@ class RoleLifeRuntime:
         self._workers[key] = asyncio.create_task(execute(), name="companion:life:" + key)
         def collect(done):
             if timeout_seconds is not None and self._workers.get(key) is done:
+                self._workers.pop(key, None)
                 if not done.cancelled():
-                    self.results[key] = done.result()
-                del self._workers[key]
+                    exc = done.exception()
+                    if exc is not None:
+                        self.results[key] = Outcome.failed(
+                            getattr(exc, "code", None) or "life_execution_failed",
+                            "routine stopped; inspect its recorded outcome",
+                        )
+                    else:
+                        self.results[key] = done.result()
             self.app.notify()
         self._workers[key].add_done_callback(collect)
         return True
@@ -438,11 +446,18 @@ class RoleLifeRuntime:
     def advance(self):
         if self.context is None or self._closed:
             return
-        for key, worker in tuple(self._workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    self.results[key] = worker.result()
-                del self._workers[key]
+        reap_done_workers(
+            self._workers,
+            on_result=lambda key, _worker, result: self.results.__setitem__(key, result),
+            on_error=lambda key, _worker, exc: self.results.__setitem__(
+                key,
+                Outcome.failed(
+                    getattr(exc, "code", None) or "life_execution_failed",
+                    "routine stopped; inspect its recorded outcome",
+                ),
+            ),
+            label="life_routine",
+        )
         if self.instruction is None or self._retired:
             return
         try:

@@ -108,7 +108,72 @@ def _is_lan_private_host(hostname: str) -> bool:
     return bool(addr.is_private)
 
 
-def validate_comfyui_redirect(current_url: str, location: str, base_url: str) -> tuple[str, bool]:
+COMFYUI_MAX_TRACKED_TASKS = 100
+COMFYUI_TASK_TTL_SECONDS = 3600.0
+
+
+def _validate_resolved_ip(ip_text: str, *, base_is_loopback: bool, base_is_lan: bool) -> None:
+    if _is_always_blocked_host(ip_text):
+        raise ValueError("redirect_ssrf_blocked")
+    if _is_loopback_host(ip_text) and not base_is_loopback:
+        raise ValueError("redirect_ssrf_blocked")
+    if _is_lan_private_host(ip_text) and not (base_is_loopback or base_is_lan):
+        raise ValueError("redirect_ssrf_blocked")
+
+
+def validate_comfyui_redirect_dns(
+    next_url: str,
+    base_url: str,
+    *,
+    allow_unresolvable: bool = False,
+) -> list[str]:
+    """Resolve ``next_url`` hostname via DNS and enforce SSRF rules on every IP."""
+    import socket
+
+    dst = urlsplit(next_url)
+    host = dst.hostname or ""
+    if not host:
+        raise ValueError("redirect_target_invalid")
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return [host]
+    except ValueError:
+        pass
+    base = urlsplit(base_url)
+    base_host = base.hostname or ""
+    base_is_loopback = _is_loopback_host(base_host)
+    base_is_lan = _is_lan_private_host(base_host)
+    port = dst.port or (443 if dst.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        if allow_unresolvable:
+            return []
+        raise ValueError("redirect_ssrf_blocked") from exc
+    resolved: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_text = str(sockaddr[0])
+        _validate_resolved_ip(
+            ip_text,
+            base_is_loopback=base_is_loopback,
+            base_is_lan=base_is_lan,
+        )
+        resolved.append(ip_text)
+    if not resolved and not allow_unresolvable:
+        raise ValueError("redirect_ssrf_blocked")
+    return resolved
+
+
+def validate_comfyui_redirect(
+    current_url: str,
+    location: str,
+    base_url: str,
+    *,
+    resolved_ips: Any = None,
+) -> tuple[str, bool]:
     """Validate one ComfyUI /view redirect hop against SSRF and downgrade rules.
 
     Returns ``(next_url, is_cross_origin)``.  Cloud metadata and link-local
@@ -136,6 +201,13 @@ def validate_comfyui_redirect(current_url: str, location: str, base_url: str) ->
         raise ValueError("redirect_ssrf_blocked")
     if _is_lan_private_host(dst.hostname) and not (base_is_loopback or base_is_lan):
         raise ValueError("redirect_ssrf_blocked")
+    if resolved_ips is not None:
+        for ip_text in resolved_ips:
+            _validate_resolved_ip(
+                str(ip_text),
+                base_is_loopback=base_is_loopback,
+                base_is_lan=base_is_lan,
+            )
     return next_url, _url_origin(dst) != _url_origin(base)
 
 
@@ -426,6 +498,7 @@ class ComfyUIService:
         self._session: Any = None
         self._anonymous_session: Any = None
         self._tasks: dict[str, str] = {}
+        self._task_recorded_at: dict[str, float] = {}
         self._analysis_lock = asyncio.Lock()
         if idle_unloader is not None:
             self._idle_unloader = idle_unloader
@@ -443,6 +516,27 @@ class ComfyUIService:
 
     def cancel_idle_unload(self) -> None:
         self._idle_unloader.cancel_pending()
+
+    def _prune_tasks(self, *, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else float(now)
+        expired = [
+            tid for tid, recorded_at in list(self._task_recorded_at.items())
+            if current - recorded_at > COMFYUI_TASK_TTL_SECONDS
+        ]
+        for tid in expired:
+            self._tasks.pop(tid, None)
+            self._task_recorded_at.pop(tid, None)
+        while len(self._tasks) > COMFYUI_MAX_TRACKED_TASKS:
+            oldest = next(iter(self._tasks))
+            self._tasks.pop(oldest, None)
+            self._task_recorded_at.pop(oldest, None)
+
+    def _remember_task(self, task_id: str, output_node: str) -> None:
+        now = time.monotonic()
+        self._tasks.pop(task_id, None)
+        self._tasks[task_id] = output_node
+        self._task_recorded_at[task_id] = now
+        self._prune_tasks(now=now)
 
     async def close(self) -> None:
         if self._owns_idle_unloader:
@@ -470,11 +564,36 @@ class ComfyUIService:
         import aiohttp
         if self._anonymous_session is None or self._anonymous_session.closed:
             timeout = int(self.config.get("timeout_seconds", 300))
-            self._anonymous_session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=timeout),
-                trust_env=False,
-                cookie_jar=aiohttp.DummyCookieJar(),
-            )
+            base = urlsplit(self.base_url)
+            base_host = base.hostname or ""
+            base_is_loopback = _is_loopback_host(base_host)
+            base_is_lan = _is_lan_private_host(base_host)
+
+            class _SafeRedirectResolver(aiohttp.ThreadedResolver):
+                async def resolve(self, host, port=0, family=0):
+                    records = await super().resolve(host, port, family)
+                    for item in records:
+                        _validate_resolved_ip(
+                            str(item["host"]),
+                            base_is_loopback=base_is_loopback,
+                            base_is_lan=base_is_lan,
+                        )
+                    return records
+
+            if isinstance(aiohttp.ClientSession, type):
+                connector = aiohttp.TCPConnector(resolver=_SafeRedirectResolver())
+                self._anonymous_session = aiohttp.ClientSession(
+                    connector=connector,
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                    trust_env=False,
+                    cookie_jar=aiohttp.DummyCookieJar(),
+                )
+            else:
+                self._anonymous_session = aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                    trust_env=False,
+                    cookie_jar=aiohttp.DummyCookieJar(),
+                )
         return self._anonymous_session
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
@@ -602,7 +721,7 @@ class ComfyUIService:
         task_id = str(response.get("prompt_id") or "")
         if not task_id:
             raise WorkflowError("ComfyUI 未返回任务编号")
-        self._tasks[task_id] = report["output_node"]
+        self._remember_task(task_id, report["output_node"])
         return {"task_id": task_id, **report}
 
     async def get_status(self, task_id: str) -> dict[str, Any]:
@@ -631,6 +750,8 @@ class ComfyUIService:
             and message[0] in {"execution_error", "execution_interrupted"}
         ]
         if status_name in {"error", "failed", "cancelled", "interrupted"} or execution_errors:
+            self._tasks.pop(task_id, None)
+            self._task_recorded_at.pop(task_id, None)
             nodes = [
                 str(message[1].get("node_id", ""))
                 for message in execution_errors
@@ -639,6 +760,7 @@ class ComfyUIService:
             return {"status": "failed", "error": "ComfyUI 执行失败，节点：" + ",".join(nodes), "outputs": []}
         if status_name and status_name not in {"success", "completed"}:
             return {"status": "pending", "task_id": task_id, "outputs": []}
+        self._prune_tasks()
         selected = self._tasks.get(task_id)
         outputs = item.get("outputs", {}) if isinstance(item, dict) else {}
         outputs = outputs if isinstance(outputs, dict) else {}
@@ -686,6 +808,15 @@ class ComfyUIService:
                         )
                     try:
                         next_url, cross_origin = validate_comfyui_redirect(current_url, str(location), self.base_url)
+                        import aiohttp as _aiohttp
+                        session_cls = getattr(_aiohttp, "ClientSession", None)
+                        is_real_session = isinstance(session_cls, type) and isinstance(session, session_cls)
+                        await asyncio.to_thread(
+                            validate_comfyui_redirect_dns,
+                            next_url,
+                            self.base_url,
+                            allow_unresolvable=not is_real_session,
+                        )
                     except ValueError as exc:
                         raise ComfyDownloadError(
                             "output_redirect_blocked",
@@ -722,15 +853,13 @@ class ComfyUIService:
             raise WorkflowError("ComfyUI 未返回支持的图片")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         path = self.output_dir / (uuid.uuid4().hex + suffix)
-        temporary = path.with_suffix(path.suffix + ".part")
+        temporary = path.with_name(f"{path.name}.part.{uuid.uuid4().hex}")
+        from ...subprocess_kit import atomic_replace_win_safe, unlink_win_safe
         try:
             await asyncio.to_thread(temporary.write_bytes, data)
-            await asyncio.to_thread(temporary.replace, path)
+            await asyncio.to_thread(atomic_replace_win_safe, temporary, path)
         finally:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
+            unlink_win_safe(temporary)
         return str(path)
 
     async def _cancel_best_effort(self, task_id: str) -> None:

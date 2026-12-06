@@ -15,6 +15,10 @@ from companion_v2.conversation.media.video.models import CapturedVideo, VideoDes
 from companion_v2.execution.models import TaskError
 from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 from ..media import fetch_attachment
+from ..subprocess_kit import (
+    SafeTemporaryDirectory,
+    spawn_managed_subprocess_async,
+)
 
 
 DECODE_TIMEOUT = 12
@@ -26,18 +30,22 @@ async def decode_video(content, position):
     if type(content) is not bytes or not 0 < len(content) <= MAX_VIDEO_BYTES:
         raise TaskError("host_video_limit", "video exceeds its intake byte budget")
     # The parent owns this directory so a killed native decoder cannot leave
-    # an ungoverned original recording behind on disk.
-    with TemporaryDirectory(prefix="v2-video-worker-") as scratch:
+    # an ungoverned original recording behind on disk. SafeTemporaryDirectory
+    # tolerates transient Windows handle release delays without masking errors.
+    with SafeTemporaryDirectory(prefix="v2-video-worker-") as scratch:
         return await _decode(content, position, scratch)
 
 
 async def _decode(content, position, scratch):
-    process = await asyncio.create_subprocess_exec(
+    managed = await spawn_managed_subprocess_async(
         sys.executable, "-X", "utf8", "-m", "astrbot_host.video.worker", scratch,
-        cwd=str(Path(__file__).resolve().parents[2]), stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-    attach_process_to_host_job(process)
+        cwd=Path(__file__).resolve().parents[2],
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        host_job_attacher=attach_process_to_host_job,
+    )
+    process = managed.process
     try:
         output, _ = await asyncio.wait_for(process.communicate(content), DECODE_TIMEOUT)
         if len(output) > MAX_TURN_BYTES + 8192:
@@ -60,11 +68,9 @@ async def _decode(content, position, scratch):
         raise TaskError("host_video_decode_timeout", "video decoding exceeded its bounded preparation time") from None
     finally:
         if process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            await process.communicate()
+            await managed.terminate_tree(wait_timeout=3.0)
+        else:
+            await managed.finalize(wait_zero_timeout=1.5)
 
 
 async def load_native_video(locator):

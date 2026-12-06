@@ -561,6 +561,7 @@ class StreamingTtsPipeline:
         emit_fn: Callable[[int, SynthesizedSentence, bool, str], Awaitable[bool]],
         on_first_sentence: Callable[[], Awaitable[None]] | None = None,
         on_deferred_action: Callable[[str], Awaitable[bool]] | None = None,
+        on_drop: Callable[[SynthesizedSentence], Awaitable[None] | None] | None = None,
         max_workers: int = DEFAULT_TTS_WORKERS,
         max_queue_size: int = DEFAULT_QUEUE_MAXSIZE,
         min_spoken_units: int = DEFAULT_MIN_SPOKEN_UNITS,
@@ -569,6 +570,7 @@ class StreamingTtsPipeline:
         self._emit_fn = emit_fn
         self._on_first_sentence = on_first_sentence
         self._on_deferred_action = on_deferred_action
+        self._on_drop = on_drop
         self._max_workers = max(1, min(int(max_workers or DEFAULT_TTS_WORKERS), 4))
         self._queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue()
         # Include completed sentences awaiting an earlier result in the same bound.
@@ -578,6 +580,8 @@ class StreamingTtsPipeline:
 
         self._results: dict[int, SynthesizedSentence] = {}
         self._result_event = asyncio.Event()
+        self._cancel_event = asyncio.Event()
+        self._emit_error: Exception | None = None
         self._worker_tasks: list[asyncio.Task[Any]] = []
         self._emitter_task: asyncio.Task[Any] | None = None
         self._started = False
@@ -618,6 +622,34 @@ class StreamingTtsPipeline:
             self._worker_tasks.append(asyncio.create_task(self._worker_loop(), name=f"together-tts-worker-{idx}"))
         self._emitter_task = asyncio.create_task(self._emit_loop(), name="together-tts-emitter")
 
+    async def _acquire_slot(self) -> bool:
+        """Acquire a backpressure slot while aborting immediately on cancellation."""
+        if self._cancelled:
+            return False
+        acquire_task = asyncio.create_task(self._pending_slots.acquire())
+        cancel_task = asyncio.create_task(self._cancel_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (acquire_task, cancel_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if self._cancelled or cancel_task in done:
+                if acquire_task in done and not acquire_task.cancelled() and acquire_task.exception() is None:
+                    self._pending_slots.release()
+                return False
+            return True
+        except BaseException:
+            for task in (acquire_task, cancel_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(acquire_task, cancel_task, return_exceptions=True)
+            if acquire_task.done() and not acquire_task.cancelled() and acquire_task.exception() is None:
+                self._pending_slots.release()
+            raise
+
     async def _enqueue_sentence(self, sentence: str) -> None:
         if self._cancelled or not sentence:
             return
@@ -627,7 +659,8 @@ class StreamingTtsPipeline:
             await self._on_first_sentence()
             if self._cancelled:
                 return
-        await self._pending_slots.acquire()
+        if not await self._acquire_slot():
+            return
         if self._cancelled:
             self._pending_slots.release()
             return
@@ -678,6 +711,13 @@ class StreamingTtsPipeline:
                 self.cancel()
                 await self.aclose()
                 raise
+            except Exception:
+                self.cancel()
+                await self.aclose()
+                raise
+            finally:
+                if self._cancelled and not self._closed:
+                    await self.aclose()
 
             if (
                 not self._cancelled
@@ -688,6 +728,8 @@ class StreamingTtsPipeline:
             ):
                 if await self._on_deferred_action(self._after_playback_action):
                     self._playback_action_queued = True
+        elif self._cancelled:
+            await self.aclose()
 
         self._closed = True
         return self._summary()
@@ -696,24 +738,38 @@ class StreamingTtsPipeline:
         """Immediately cancel all pending TTS worker and emitter tasks."""
         already = self._cancelled
         self._cancelled = True
+        self._cancel_event.set()
         if not already:
             self._pending_slots.release()
         self._result_event.set()
         any_live = False
+        current = asyncio.current_task()
         for task in (*self._worker_tasks, self._emitter_task):
-            if isinstance(task, asyncio.Task) and not task.done():
+            if isinstance(task, asyncio.Task) and task is not current and not task.done():
                 task.cancel()
                 any_live = True
         return any_live or (not already and self._started)
 
     async def aclose(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
         self.cancel()
-        tasks = [task for task in (*self._worker_tasks, self._emitter_task) if isinstance(task, asyncio.Task)]
+        tasks = [
+            task
+            for task in (*self._worker_tasks, self._emitter_task)
+            if isinstance(task, asyncio.Task) and task is not asyncio.current_task()
+        ]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        dropped = list(self._results.values())
+        self._results.clear()
+        if dropped and self._on_drop is not None:
+            for chunk in dropped:
+                try:
+                    res = self._on_drop(chunk)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+        self._closed = True
 
     async def _worker_loop(self) -> None:
         while not self._cancelled:
@@ -730,33 +786,47 @@ class StreamingTtsPipeline:
             except Exception as exc:
                 result = SynthesizedSentence(seq=seq, sentence=sentence, error=exc)
             if self._cancelled:
+                if self._on_drop is not None:
+                    try:
+                        res = self._on_drop(result)
+                        if asyncio.iscoroutine(res):
+                            await res
+                    except Exception:
+                        pass
                 break
             self._results[seq] = result
             self._result_event.set()
 
     async def _emit_loop(self) -> None:
         next_seq = 0
-        while not self._cancelled:
-            while not self._cancelled and next_seq not in self._results:
-                if self._input_finished and next_seq >= self._total_sentences:
+        try:
+            while not self._cancelled:
+                while not self._cancelled and next_seq not in self._results:
+                    if self._input_finished and next_seq >= self._total_sentences:
+                        return
+                    self._result_event.clear()
+                    if next_seq in self._results or self._cancelled or (self._input_finished and next_seq >= self._total_sentences):
+                        break
+                    await self._result_event.wait()
+                if self._cancelled:
                     return
-                self._result_event.clear()
-                if next_seq in self._results or self._cancelled or (self._input_finished and next_seq >= self._total_sentences):
-                    break
-                await self._result_event.wait()
-            if self._cancelled:
-                return
-            result = self._results.pop(next_seq)
-            is_final = bool(self._input_finished and next_seq == self._total_sentences - 1)
-            action = self._after_playback_action if is_final else ""
-            emitted_audio = await self._emit_fn(next_seq, result, is_final, action)
-            self._pending_slots.release()
-            if emitted_audio:
-                self._audio_emitted += 1
-                self._spoken_sentences.append(result.spoken_text or result.sentence)
-                if action:
-                    self._playback_action_queued = True
-            next_seq += 1
+                result = self._results.pop(next_seq)
+                is_final = bool(self._input_finished and next_seq == self._total_sentences - 1)
+                action = self._after_playback_action if is_final else ""
+                emitted_audio = await self._emit_fn(next_seq, result, is_final, action)
+                self._pending_slots.release()
+                if emitted_audio:
+                    self._audio_emitted += 1
+                    self._spoken_sentences.append(result.spoken_text or result.sentence)
+                    if action:
+                        self._playback_action_queued = True
+                next_seq += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._emit_error = exc
+            self.cancel()
+            raise
 
     def _summary(self) -> StreamingTtsSummary:
         return StreamingTtsSummary(

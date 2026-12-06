@@ -16,6 +16,18 @@ from typing import Any
 
 import aiohttp
 
+from companion_v2.foundation.subprocess_kit import (
+    ManagedAsyncProcess,
+    SafeTemporaryDirectory,
+    atomic_replace_win_safe,
+    rmtree_win_safe,
+    spawn_managed_subprocess_async,
+    terminate_process_tree_async,
+)
+
+MAX_OUTPUT_QUEUE_LINES = 4096
+STOP_DRAIN_TIMEOUT_SECONDS = 0.5
+
 MOVE_PATTERN = re.compile(r"^[a-i][0-9][a-i][0-9]$")
 PERFT_PATTERN = re.compile(r"^([a-i][0-9][a-i][0-9]):\s+\d+$")
 PV_PATTERN = re.compile(r"\bmultipv\s+(\d+)\b.*\bpv\s+([a-i][0-9][a-i][0-9])\b")
@@ -48,8 +60,9 @@ class PikafishService:
         self.error = ""
         self.version = ""
         self._process: asyncio.subprocess.Process | None = None
+        self._managed: ManagedAsyncProcess | None = None
         self._reader_task: asyncio.Task | None = None
-        self._lines: asyncio.Queue[str | None] = asyncio.Queue()
+        self._lines: asyncio.Queue[str | None] = asyncio.Queue(maxsize=MAX_OUTPUT_QUEUE_LINES)
         self._lifecycle_lock = asyncio.Lock()
         self._command_lock = asyncio.Lock()
         self._install_lock = asyncio.Lock()
@@ -141,14 +154,14 @@ class PikafishService:
     async def legal_moves(self, moves: list[str]) -> list[str]:
         await self.ensure_ready()
         self._validate_history(moves)
-        try:
-            async with self._command_lock:
+        async with self._command_lock:
+            try:
+                await self.ensure_ready()
                 await self._position(moves)
                 lines = await self._run_until("go perft 1", "Nodes searched:", timeout=8)
-        except Exception as exc:
-            self.error = str(exc)
-            await self.close()
-            raise
+            except BaseException as exc:
+                await self._recover_after_command_interruption(exc, can_stop=False)
+                raise
         legal = [
             match.group(1)
             for line in lines
@@ -166,15 +179,15 @@ class PikafishService:
             "normal": "go movetime 280",
             "hard": "go movetime 900",
         }[normalized]
-        try:
-            async with self._command_lock:
+        async with self._command_lock:
+            try:
+                await self.ensure_ready()
                 await self._write(f"setoption name MultiPV value {multipv}")
                 await self._position(moves)
                 lines = await self._run_until(command, "bestmove ", timeout=8)
-        except Exception as exc:
-            self.error = str(exc)
-            await self.close()
-            raise
+            except BaseException as exc:
+                await self._recover_after_command_interruption(exc, can_stop=True)
+                raise
         candidates: dict[int, str] = {}
         bestmove = ""
         for line in lines:
@@ -195,6 +208,88 @@ class PikafishService:
             return random.choices(pool, weights=weights, k=1)[0]
         pool = ordered[2:8] or ordered
         return random.choice(pool)
+
+    async def _recover_after_command_interruption(
+        self, exc: BaseException, *, can_stop: bool
+    ) -> None:
+        """Keep the shared UCI stream synchronized after cancel/timeout/errors.
+
+        Called while ``self._command_lock`` is still held so no concurrent room
+        can read a stale ``bestmove`` from an aborted search.
+        """
+        if isinstance(exc, Exception):
+            self.error = str(exc)
+        if can_stop and self.running and isinstance(exc, (asyncio.CancelledError, asyncio.TimeoutError)):
+            try:
+                await asyncio.shield(self._stop_and_drain_search())
+                return
+            except BaseException:
+                pass
+        try:
+            await asyncio.shield(self.close())
+        except BaseException:
+            await self._stop_process()
+
+    async def _stop_and_drain_search(self) -> None:
+        """Send UCI ``stop`` and drain until ``bestmove`` + ``readyok`` within 500ms."""
+        deadline = asyncio.get_running_loop().time() + STOP_DRAIN_TIMEOUT_SECONDS
+        await self._write("stop")
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise RuntimeError("Pikafish stop drain timed out")
+            line = await asyncio.wait_for(self._lines.get(), timeout=remaining)
+            if line is None:
+                raise RuntimeError("Pikafish exited while draining stop")
+            if line.startswith("bestmove "):
+                break
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0.02:
+            raise RuntimeError("Pikafish readyok budget exhausted")
+        await self._run_until("isready", "readyok", timeout=remaining)
+
+    def _stage_extracted_files_sync(
+        self,
+        extracted: Path,
+        staging: Path,
+        member: str,
+        metadata: dict[str, Any],
+    ) -> None:
+        staging.mkdir(exist_ok=True)
+        binary_name = "pikafish.exe" if os.name == "nt" else "pikafish"
+        shutil.copy2(extracted / member, staging / binary_name)
+        shutil.copy2(extracted / "pikafish.nnue", staging / "pikafish.nnue")
+        for name in ("Copying.txt", "NNUE-License.md", "AUTHORS"):
+            source = extracted / name
+            if source.is_file():
+                shutil.copy2(source, staging / name)
+        if os.name != "nt":
+            (staging / binary_name).chmod(
+                (staging / binary_name).stat().st_mode | stat.S_IXUSR
+            )
+        (staging / "install.json").write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def _swap_in_staging_sync(self, staging: Path, backup: Path) -> None:
+        if backup.exists():
+            rmtree_win_safe(backup, ignore_errors=False)
+        had_previous = self.install_root.exists()
+        if had_previous:
+            atomic_replace_win_safe(self.install_root, backup)
+        try:
+            atomic_replace_win_safe(staging, self.install_root)
+        except Exception:
+            if had_previous and backup.exists() and not self.install_root.exists():
+                atomic_replace_win_safe(backup, self.install_root)
+            raise
+
+    def _rollback_install_sync(self, backup: Path) -> None:
+        if self.install_root.exists():
+            rmtree_win_safe(self.install_root, ignore_errors=True)
+        if backup.exists():
+            atomic_replace_win_safe(backup, self.install_root)
 
     async def install_latest(self) -> dict[str, object]:
         if not self.allow_download:
@@ -223,8 +318,8 @@ class PikafishService:
             if not url or not digest.startswith("sha256:"):
                 raise RuntimeError("Pikafish 发行资产缺少下载地址或 SHA-256 摘要")
             member = self._archive_binary_member()
-            self.install_root.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(
+            await asyncio.to_thread(self.install_root.parent.mkdir, parents=True, exist_ok=True)
+            with SafeTemporaryDirectory(
                 prefix="pikafish-install-", dir=self.install_root.parent
             ) as temporary:
                 temporary_root = Path(temporary)
@@ -242,18 +337,7 @@ class PikafishService:
                     [member, "pikafish.nnue", "Copying.txt", "NNUE-License.md", "AUTHORS"],
                 )
                 staging = temporary_root / "managed"
-                staging.mkdir()
                 binary_name = "pikafish.exe" if os.name == "nt" else "pikafish"
-                shutil.copy2(extracted / member, staging / binary_name)
-                shutil.copy2(extracted / "pikafish.nnue", staging / "pikafish.nnue")
-                for name in ("Copying.txt", "NNUE-License.md", "AUTHORS"):
-                    source = extracted / name
-                    if source.is_file():
-                        shutil.copy2(source, staging / name)
-                if os.name != "nt":
-                    (staging / binary_name).chmod(
-                        (staging / binary_name).stat().st_mode | stat.S_IXUSR
-                    )
                 metadata = {
                     "version": version,
                     "binary": binary_name,
@@ -261,44 +345,31 @@ class PikafishService:
                     "asset": str(asset.get("name") or ""),
                     "source": url,
                 }
-                (staging / "install.json").write_text(
-                    json.dumps(metadata, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
+                await asyncio.to_thread(
+                    self._stage_extracted_files_sync,
+                    extracted,
+                    staging,
+                    member,
+                    metadata,
                 )
                 async with self._command_lock:
                     await self.close()
                     backup = self.install_root.with_name("pikafish.previous")
-                    if backup.exists():
-                        shutil.rmtree(backup)
-                    had_previous = self.install_root.exists()
-                    if had_previous:
-                        self.install_root.rename(backup)
-                    try:
-                        staging.rename(self.install_root)
-                    except Exception:
-                        if (
-                            had_previous
-                            and backup.exists()
-                            and not self.install_root.exists()
-                        ):
-                            backup.rename(self.install_root)
-                        raise
+                    await asyncio.to_thread(self._swap_in_staging_sync, staging, backup)
                     try:
                         self.error = ""
                         self.version = version
                         await self.ensure_ready()
-                    except Exception as exc:
+                    except BaseException as exc:
                         await self.close()
-                        if self.install_root.exists():
-                            shutil.rmtree(self.install_root)
-                        if backup.exists():
-                            backup.rename(self.install_root)
+                        await asyncio.to_thread(self._rollback_install_sync, backup)
                         self.version = ""
-                        self.error = str(exc)
+                        if isinstance(exc, Exception):
+                            self.error = str(exc)
                         raise
                     else:
                         if backup.exists():
-                            shutil.rmtree(backup)
+                            await asyncio.to_thread(rmtree_win_safe, backup, ignore_errors=True)
             return self.status()
 
     async def _start(self, binary: Path) -> None:
@@ -306,7 +377,7 @@ class PikafishService:
         if not network.is_file():
             raise RuntimeError(f"Pikafish 神经网络文件不存在：{network}")
         self.error = ""
-        self._lines = asyncio.Queue()
+        self._lines = asyncio.Queue(maxsize=MAX_OUTPUT_QUEUE_LINES)
         command = [str(binary)]
         # Development and CI fixtures sometimes provide a POSIX-style Python
         # UCI script without a .exe suffix. Windows cannot launch that file
@@ -320,14 +391,18 @@ class PikafishService:
             if header.startswith(b"#!") and b"python" in header.lower():
                 command = [sys.executable, str(binary)]
         try:
-            self._process = await asyncio.create_subprocess_exec(
+            managed = await spawn_managed_subprocess_async(
                 *command,
-                cwd=str(binary.parent),
+                cwd=binary.parent,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
+            self._managed = managed
+            self._process = managed.process
         except OSError as exc:
+            self._managed = None
+            self._process = None
             raise RuntimeError(f"无法启动 Pikafish：{exc}") from exc
         self._reader_task = asyncio.create_task(self._read_output())
         try:
@@ -337,24 +412,31 @@ class PikafishService:
             await self._write("setoption name Threads value 1")
             await self._write("setoption name Hash value 64")
             await self._run_until("isready", "readyok", timeout=8)
-        except Exception:
+        except BaseException:
             await self._stop_process()
             raise
 
     async def _stop_process(self) -> None:
-        process, reader = self._process, self._reader_task
+        managed, process, reader = self._managed, self._process, self._reader_task
+        self._managed = None
         self._process = None
         self._reader_task = None
+        job = managed.job if managed is not None else None
         if process is not None and process.returncode is None:
             try:
                 if process.stdin is not None:
                     process.stdin.write(b"quit\n")
                     await process.stdin.drain()
-                await asyncio.wait_for(process.wait(), timeout=3)
-            except (BrokenPipeError, ConnectionError, asyncio.TimeoutError):
-                if process.returncode is None:
-                    process.kill()
-                    await process.wait()
+                await asyncio.wait_for(process.wait(), timeout=2.0)
+            except BaseException:
+                pass
+        if process is not None:
+            if process.returncode is None or (job is not None and job.assigned):
+                await terminate_process_tree_async(process, job=job, wait_timeout=3.0)
+            elif job is not None:
+                job.close()
+        elif job is not None:
+            job.close()
         if reader is not None and not reader.done():
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
@@ -387,22 +469,35 @@ class PikafishService:
         process.stdin.write((command + "\n").encode("ascii"))
         await process.stdin.drain()
 
+    def _enqueue_line_bounded(self, value: str | None) -> None:
+        try:
+            self._lines.put_nowait(value)
+        except asyncio.QueueFull:
+            try:
+                self._lines.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self._lines.put_nowait(value)
+            except asyncio.QueueFull:
+                pass
+
     async def _read_output(self) -> None:
         process = self._process
         if process is None or process.stdout is None:
             return
         try:
             while raw := await process.stdout.readline():
-                await self._lines.put(raw.decode("utf-8", errors="replace").strip())
+                self._enqueue_line_bounded(raw.decode("utf-8", errors="replace").strip())
             await process.wait()
             if self._process is process:
                 self.error = f"Pikafish 已退出（代码 {process.returncode}）"
-                await self._lines.put(None)
+                self._enqueue_line_bounded(None)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self.error = f"读取 Pikafish 输出失败：{exc}"
-            await self._lines.put(None)
+            self._enqueue_line_bounded(None)
 
     async def _latest_release(self) -> dict[str, Any]:
         timeout = aiohttp.ClientTimeout(total=30)
@@ -435,12 +530,15 @@ class PikafishService:
                 async with session.get(url, proxy=proxy, allow_redirects=True) as response:
                     if response.status != 200:
                         raise RuntimeError(f"下载 Pikafish 失败：HTTP {response.status}")
-                    with target.open("wb") as stream:
+                    stream = await asyncio.to_thread(target.open, "wb")
+                    try:
                         async for chunk in response.content.iter_chunked(1024 * 1024):
                             size += len(chunk)
                             if size > 160 * 1024 * 1024:
                                 raise RuntimeError("Pikafish 下载文件超过安全大小限制")
-                            stream.write(chunk)
+                            await asyncio.to_thread(stream.write, chunk)
+                    finally:
+                        await asyncio.to_thread(stream.close)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise RuntimeError(f"下载 Pikafish 失败：{exc}") from exc
         if size < 1024 * 1024:

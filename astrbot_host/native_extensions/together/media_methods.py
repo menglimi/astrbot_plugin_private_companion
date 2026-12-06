@@ -120,30 +120,86 @@ class TogetherMediaMethods:
                 return False
             if not (data.startswith(b'\xff\xd8\xff') or data.startswith(b'\x89PNG\r\n\x1a\n') or (data.startswith(b'RIFF') and data[8:12] == b'WEBP')):
                 return False
-            temp = target.with_suffix('.tmp')
-            await asyncio.to_thread(temp.write_bytes, data)
-            await asyncio.to_thread(temp.replace, target)
+            from ...subprocess_kit import atomic_replace_win_safe, unlink_win_safe
+
+            temp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                await asyncio.to_thread(temp.write_bytes, data)
+                await asyncio.to_thread(atomic_replace_win_safe, temp, target)
+            finally:
+                unlink_win_safe(temp)
             return True
         except Exception as exc:
             logger.debug('[TogetherCompanion] QQ 头像获取失败，使用本地头像: %s', exc)
             return target.is_file()
+
+    MAX_NATIVE_NOVEL_LIBRARIES = 16
 
     def _novel_library_for(self, room: RoomSession) -> NovelLibrary:
         if room.native_v2 is None:
             return self.novel_library
         scope = room.native_v2.scope_key
         libraries = self._native_novel_libraries
-        if scope not in libraries:
-            libraries[scope] = NovelLibrary(self.data_dir / 'native_v2' / 'novel_library' / scope, max_upload_mb=self.novel_max_upload_mb)
-        return libraries[scope]
+        cached = libraries.get(scope)
+        if cached is not None:
+            # Refresh LRU recency.
+            libraries.pop(scope, None)
+            libraries[scope] = cached
+            return cached
+        library = NovelLibrary(self.data_dir / 'native_v2' / 'novel_library' / scope, max_upload_mb=self.novel_max_upload_mb)
+        libraries[scope] = library
+        limit = max(1, int(getattr(self, 'MAX_NATIVE_NOVEL_LIBRARIES', 16) or 16))
+        while len(libraries) > limit:
+            evicted = libraries.pop(next(iter(libraries)), None)
+            close_fn = getattr(evicted, 'close', None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        return library
+
+    async def _novel_library_for_async(self, room: RoomSession) -> NovelLibrary:
+        if room.native_v2 is None:
+            return self.novel_library
+        scope = room.native_v2.scope_key
+        libraries = self._native_novel_libraries
+        cached = libraries.get(scope)
+        if cached is not None:
+            libraries.pop(scope, None)
+            libraries[scope] = cached
+            return cached
+        library = await asyncio.to_thread(
+            NovelLibrary,
+            self.data_dir / 'native_v2' / 'novel_library' / scope,
+            max_upload_mb=self.novel_max_upload_mb,
+        )
+        existing = libraries.get(scope)
+        if existing is not None:
+            library.close()
+            libraries.pop(scope, None)
+            libraries[scope] = existing
+            return existing
+        libraries[scope] = library
+        limit = max(1, int(getattr(self, 'MAX_NATIVE_NOVEL_LIBRARIES', 16) or 16))
+        while len(libraries) > limit:
+            oldest_key = next(iter(libraries))
+            evicted = libraries.pop(oldest_key, None)
+            close_fn = getattr(evicted, 'close', None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        return library
 
     async def _send_novel_library(self, room: RoomSession) -> None:
-        library = self._novel_library_for(room)
+        library = await self._novel_library_for_async(room)
         books = await asyncio.to_thread(library.list_books, user_id=room.user_id) if self.novel_library_enabled else []
         await self.send_room_payload(room, {'type': 'novel_library', 'books': books})
 
     async def _send_novel_chapter(self, room: RoomSession, book_id: str, chapter_index: int, *, include_chapters: bool=True, navigation_sequence: int=0) -> None:
-        library = self._novel_library_for(room)
+        library = await self._novel_library_for_async(room)
         book = await asyncio.to_thread(library.get_book, book_id, user_id=room.user_id)
         if not book:
             await self.send_room_error(room, '书库中没有找到这本小说', code='novel_not_found')
@@ -175,7 +231,7 @@ class TogetherMediaMethods:
             room.novel_context = '用户尚未从书库选择小说。'
             return
         combined_query = '\n'.join((item for item in (selected_text[:2400], query) if item)).strip()
-        library = self._novel_library_for(room)
+        library = await self._novel_library_for_async(room)
         context = await asyncio.to_thread(library.reading_context, user_id=room.user_id, book_id=book_id, chapter_index=int(state.get('chapter_index') or 0), paragraph_index=int(state.get('paragraph_index') or 0), query=combined_query, top_k=self.novel_retrieval_top_k)
         room.novel_context = library.format_context(context)
         if selected_text:
