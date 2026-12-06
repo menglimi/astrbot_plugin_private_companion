@@ -36,7 +36,7 @@ from companion_v2.storage.runtime import StorageReaderBusyError, StorageRuntime
 INSTALLATION_ID = "hot-path-1125"
 NEW_INDEXES = (
     "idx_execution_tasks_origin_kind_created",
-    "idx_proactive_contacts_origin_purpose_recent",
+    "idx_proactive_contacts_origin_purpose_created",
     "idx_proactive_contacts_origin_voice_recent",
     "idx_proactive_contacts_origin_poke_recent",
 )
@@ -212,7 +212,7 @@ class HotPathTests(unittest.TestCase):
             self.assertIn(name, names)
         targets = {
             "execution_tasks": ("idx_execution_tasks_origin_kind_created", "execution_tasks"),
-            "purpose": ("idx_proactive_contacts_origin_purpose_recent", "proactive_contacts"),
+            "purpose": ("idx_proactive_contacts_origin_purpose_created", "proactive_contacts"),
             "voice": ("idx_proactive_contacts_origin_voice_recent", "proactive_contacts"),
             "poke": ("idx_proactive_contacts_origin_poke_recent", "proactive_contacts"),
         }

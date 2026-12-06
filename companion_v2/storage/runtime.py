@@ -615,12 +615,6 @@ class StorageRuntime:
         ),
         (
             "proactive_contacts",
-            "idx_proactive_contacts_origin_purpose_recent",
-            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_purpose_recent "
-            "ON proactive_contacts(origin_key, json_extract(record_json, '$.purpose'), created_at DESC)",
-        ),
-        (
-            "proactive_contacts",
             "idx_proactive_contacts_origin_voice_recent",
             "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_voice_recent "
             "ON proactive_contacts(origin_key, created_at DESC) "

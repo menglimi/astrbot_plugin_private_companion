@@ -157,8 +157,8 @@ def _merged(ranges):
 
 def literal_ranges(text, statements=()):
     literals = tuple(match.span() for match in _LITERALS.finditer(text))
-    # Media wrappers and URL punctuation must not make adjacent prose Markdown.
-    markdown_text = "".join(re.sub(r"[^\r\n]", " ", chunk) if protected else chunk
+    # Mask literal markup without turning it into leading Markdown indentation.
+    markdown_text = "".join(re.sub(r"\S", "x", chunk) if protected else chunk
                             for chunk, protected in _chunks(text, literals))
     ranges = list(protected_ranges(markdown_text, explicit=True)) + list(control_token_ranges(text))
     ranges.extend(literals)
