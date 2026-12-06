@@ -32,16 +32,18 @@ class ProactiveImages:
         self.app = app
         self.port = self.quota = None
 
-    def check(self, context, at, request_hash, *, diagnostic=False, thought_text="", purpose=""):
+    def check(self, context, at, request_hash, *, diagnostic=False, thought_text="", purpose="",
+              visual_worthy=None):
         settings = effective_settings(self.runtime, context)
         probability, limit = settings["proactive_probability"], settings["proactive_max_daily"]
         if not diagnostic:
             if not settings["proactive_enabled"]:
                 raise TaskError("proactive_image_disabled", "automatic message images are disabled")
-            if thought_text or purpose:
+            if thought_text or purpose or type(visual_worthy) is bool:
                 tier1 = evaluate_visual_scene_tier1(
                     thought_text=thought_text,
                     purpose=purpose,
+                    visual_worthy=visual_worthy,
                     diagnostic=False,
                     engine=resolve_gate_engine(self.runtime, context),
                 )
@@ -78,6 +80,7 @@ class ProactiveImages:
         thought_text="",
         body_text="",
         purpose="",
+        visual_worthy=None,
         gate_engine=None,
         laya_service=None,
         llm_caller=None,
@@ -86,7 +89,8 @@ class ProactiveImages:
         reservation = None
         try:
             limit = self.check(context, at, request_hash, diagnostic=diagnostic,
-                               thought_text=thought_text, purpose=purpose)
+                               thought_text=thought_text, purpose=purpose,
+                               visual_worthy=visual_worthy)
             if not diagnostic:
                 engine = resolve_gate_engine(self.runtime, context, override=gate_engine)
                 gate = await evaluate_visual_scene_gate(
@@ -94,6 +98,7 @@ class ProactiveImages:
                     prompt_text=prompt,
                     body_text=body_text,
                     purpose=purpose,
+                    visual_worthy=visual_worthy,
                     engine=engine,
                     application=self.app,
                     context=context,

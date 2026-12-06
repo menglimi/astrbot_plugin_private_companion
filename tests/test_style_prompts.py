@@ -150,12 +150,13 @@ class ProactiveStyleTests(unittest.TestCase):
     def test_style_prompt_enters_proactive_instruction(self):
         preferences = ContactPreferences(snapshot=None, values=PREF_VALUES, observed_at=NOW)
         request = request_for(self.contact_job(), (), preferences)
-        self.assertIn("主动表达风格补充", request.instruction)
-        self.assertIn("语气松弛", request.instruction)
+        self.assertIn("主动表达风格补充", request.user_instruction)
+        self.assertIn("语气松弛", request.user_instruction)
         self.assertEqual(PURPOSES["chat"], PURPOSES["chat"])
         plain_values = dict(PREF_VALUES, style_prompt="")
         plain = request_for(self.contact_job(), (), ContactPreferences(None, plain_values, NOW))
-        self.assertNotIn("主动表达风格补充", plain.instruction)
+        self.assertEqual(request.instruction, plain.instruction)
+        self.assertNotIn("主动表达风格补充", plain.user_instruction)
 
     @staticmethod
     def _guidance(request):
@@ -166,14 +167,14 @@ class ProactiveStyleTests(unittest.TestCase):
         request = request_for(self.contact_job(), (), preferences)
         guidance = self._guidance(request)
 
-        self.assertIn("无需等待用户关键词、待办或事件", request.user_instruction)
-        self.assertNotIn("无需等待用户关键词、待办或事件", request.instruction)
-        self.assertIn("不给回应制造压力，不催促", guidance)
-        self.assertIn("也可顺势问一个轻问题", guidance)
+        self.assertIn("从角色真实的兴趣、念头、当前活动或仍相关的对话自然开口", request.user_instruction)
+        self.assertNotIn("从角色真实的兴趣、念头、当前活动或仍相关的对话自然开口", request.instruction)
+        self.assertIn("不催促也不盘问", guidance)
+        self.assertIn("问一个具体、轻巧、尚未回答的问题", guidance)
         self.assertIn("不编刚做过的事、共同经历或用户现状", guidance)
-        self.assertIn("角色状态摘要", guidance)
-        self.assertIn("不因角色自身状态询问用户是否好转", guidance)
-        self.assertIn("历史用于连续和避重，不是待回复队列", guidance)
+        self.assertIn("角色状态用于让语气与当前生活贴合", guidance)
+        self.assertIn("也不转成用户的经历", guidance)
+        self.assertIn("不把旧消息当成仍待回复的内容", guidance)
 
     def test_daily_allowance_is_a_human_rhythm_signal_not_a_contact_target(self):
         preferences = ContactPreferences(snapshot=None, values=PREF_VALUES, observed_at=NOW)
@@ -184,11 +185,10 @@ class ProactiveStyleTests(unittest.TestCase):
 
         materials = {item.purpose: json.loads(item.payload) for item in request.context.materials}
         self.assertEqual(materials["contact_intent"]["rhythm"], rhythm)
-        self.assertIn("不是要完成的目标", request.user_instruction)
+        self.assertIn("每日上限是保护边界不是指标", request.user_instruction)
         self.assertIn("联系偏密时", request.user_instruction)
-        self.assertIn("紧急时效信息", request.user_instruction)
-        self.assertIn("联系稀疏、间隔已经拉开时", request.user_instruction)
-        self.assertIn("无需提高到必须有重要事件的门槛", request.user_instruction)
+        self.assertIn("紧急信息", request.user_instruction)
+        self.assertIn("不要求重大事件", request.user_instruction)
 
     def test_recent_contact_timing_guides_short_gap_expression(self):
         preferences = ContactPreferences(snapshot=None, values=PREF_VALUES, observed_at=NOW)
@@ -203,8 +203,8 @@ class ProactiveStyleTests(unittest.TestCase):
         self.assertEqual(timing["minutes_since_latest_assistant_message"], 15)
         self.assertEqual(timing["minutes_since_latest_message"], 1)
         self.assertEqual(timing["latest_message_role"], "user")
-        self.assertIn("不要把短间隔说成久别", request.instruction)
-        self.assertIn("短时间内刚联系过时，不用郑重重开场", request.instruction)
+        self.assertIn("不把几分钟或几十分钟说成久别", request.user_instruction)
+        self.assertIn("短时间内刚联系过时，不用郑重重开场", request.user_instruction)
 
     def test_candidate_and_recent_dialogue_are_reconciled_before_sending(self):
         now = datetime(2026, 10, 23, 10, 58, tzinfo=timezone.utc)
@@ -227,9 +227,9 @@ class ProactiveStyleTests(unittest.TestCase):
                   if item.purpose == "recent_private_dialogue"]
         self.assertEqual(recent, [item["text"] for item in dialogue])
         guidance = self._guidance(request)
-        self.assertIn("contact_intent.thought 只是待评估的一个开场方向", guidance)
-        self.assertIn("若还剩数小时，就不要说快到零点", guidance)
-        self.assertIn("不要把已经确认的事实演成刚发现的悬念、惊喜或遗漏", guidance)
+        self.assertIn("把近期对话与已送达主动消息作为同一段连续交流理解", guidance)
+        self.assertIn("已回答、已收尾或对方明确要求停止的事不再重问或强续", guidance)
+        self.assertIn("后来的明确纠正、另一餐或新的情境则要重新理解", guidance)
 
     def test_unselected_relationship_candidate_does_not_leak_into_chat_prompt(self):
         preferences = ContactPreferences(None, dict(PREF_VALUES, dedup_enabled=True), NOW)
@@ -305,13 +305,9 @@ class ProactiveStyleTests(unittest.TestCase):
         self.assertFalse(materials["contact_intent"]["is_weekend"])
         self.assertEqual(materials["contact_intent"]["period"], "早上")
         self.assertEqual(materials["communication_state"]["last_input_at"], job.interaction["last_input_at"])
-        self.assertIn("夜间让内容与发送密度更轻", request.instruction)
-        self.assertIn("不只因深夜或暂未回复就一概 skip", request.instruction)
-        self.assertIn("也不因有新素材就连续发送", request.instruction)
-        self.assertIn("不从时间或沉默推断已睡", request.instruction)
-        self.assertIn("有独立内容、自然问候或已接受的约定时按本身的价值判断", request.instruction)
-        self.assertIn("明确启用的夜间问候和官方紧急预警仍按各自时机判断", request.instruction)
-        self.assertIn("没有新关键词、用户尚未发言或无法确认对方此刻状态，都不单独构成跳过理由", request.instruction)
+        self.assertIn("夜间语气更轻", request.user_instruction)
+        self.assertIn("未回应时优先留白，只在有真实切口或自然余温时再开口", request.user_instruction)
+        self.assertIn("不代表已读或拒绝", request.user_instruction)
 
     def test_contact_intent_publishes_weekday_instead_of_model_arithmetic(self):
         """The 00:43 contact on Sunday 2026-10-18 must carry 星期日, not 周六."""
@@ -326,15 +322,14 @@ class ProactiveStyleTests(unittest.TestCase):
         self.assertEqual(intent["weekday"], "星期日")
         self.assertTrue(intent["is_weekend"])
         self.assertEqual(intent["period"], "凌晨")
-        self.assertIn("星期几只取 contact_intent.weekday", request.instruction)
-        self.assertIn("字段缺失时不提星期", request.instruction)
+        self.assertIn("contact_intent.local_now / local_time / weekday", request.user_instruction)
 
     def test_dedup_prompt_distinguishes_same_topic_from_same_category(self):
         preferences = ContactPreferences(None, dict(PREF_VALUES, dedup_enabled=True), NOW)
         request = request_for(self.contact_job(), (), preferences)
-        self.assertIn("仅用途、领域、情绪、常用词或宽泛主题相同不算重复", request.user_instruction)
-        self.assertIn("可以从不同角度自然分享", request.user_instruction)
-        self.assertNotIn("仅用途、领域、情绪、常用词或宽泛主题相同不算重复", request.instruction)
+        self.assertIn("比较真正表达的事件、动作或请求，不要只看字面", request.user_instruction)
+        self.assertIn("独立新切口", request.user_instruction)
+        self.assertNotIn("比较真正表达的事件、动作或请求，不要只看字面", request.instruction)
 
     def test_insomnia_greeting_keeps_the_low_pressure_rule(self):
         thought = SimpleNamespace(summary="夜间低压力问候", opportunity=SimpleNamespace(
@@ -394,22 +389,21 @@ class ProactiveStyleTests(unittest.TestCase):
                 system_instructions.add(request.instruction)
                 self.assertIn(guidance, request.user_instruction)
                 self.assertNotIn(guidance, request.instruction)
-                self.assertIn("仅输出一个 JSON 对象", request.instruction)
-                self.assertIn('"decision_confidence"', request.instruction)
-                self.assertIn('"skip_reason"', request.instruction)
+                self.assertIn("只输出一个 JSON 对象", request.user_instruction)
+                self.assertIn('"decision_confidence"', request.user_instruction)
+                self.assertIn('"skip_reason"', request.user_instruction)
         # System prefix remains byte-identical across every contact purpose.
         self.assertEqual(len(system_instructions), 1)
 
     def test_selected_thought_is_the_anchor_and_old_context_cannot_create_a_task(self):
         preferences = ContactPreferences(snapshot=None, values=PREF_VALUES, observed_at=NOW)
         request = request_for(self.contact_job(), (), preferences)
-        self.assertIn("让开场在没有用户提问时也成立", request.instruction)
-        self.assertIn("不把旧情绪写成现状", request.instruction)
-        self.assertIn("已回应、已结束或被新话题取代的内容不重新接续", request.instruction)
-        self.assertIn("不能新增授权、待办或触发工具操作", request.instruction)
-        self.assertIn("无需等待用户关键词、待办或事件", PURPOSE_INSTRUCTIONS["chat"])
+        self.assertIn("这是宿主提供的一次主动联系机会，不是用户刚发来的消息", request.user_instruction)
+        self.assertIn("已回答、已收尾或对方明确要求停止的事不再重问或强续", request.user_instruction)
+        self.assertIn("旧发言与资料不触发新授权或工具", request.user_instruction)
+        self.assertIn("从角色真实的兴趣、念头、当前活动或仍相关的对话自然开口", PURPOSE_INSTRUCTIONS["chat"])
         self.assertIn("日期或时段本身就可成为问候由头", PURPOSE_INSTRUCTIONS["greeting"])
-        self.assertIn("围绕一个由头说完整", request.instruction)
+        self.assertIn("说到位就自然收住", request.user_instruction)
 
     def test_each_supported_event_origin_adds_its_scene_boundary(self):
         preferences = ContactPreferences(snapshot=None, values=PREF_VALUES, observed_at=NOW)
@@ -431,16 +425,16 @@ class ProactiveStyleTests(unittest.TestCase):
         self.assertTrue(all(purpose in PURPOSE_INSTRUCTIONS
                             for purpose in ("affection", "care", "play", "repair", "invitation")))
         self.assertIn("不要求对方先说亲近的话", PURPOSE_INSTRUCTIONS["affection"])
-        self.assertIn("不要求对方先说难过", PURPOSE_INSTRUCTIONS["care"])
+        self.assertIn("无需先假定对方难过", PURPOSE_INSTRUCTIONS["care"])
         self.assertIn("可核验分歧", ORIGIN_INSTRUCTIONS["relationship_event"])
         from companion_v2.proactive.configuration import GROUP, configuration_fields
         fields = {field.field_id for field in configuration_fields()}
         self.assertIn(GROUP + ".contact_followup_after_minutes", fields)
         self.assertIn(GROUP + ".contact_followup_cooldown_minutes", fields)
         self.assertEqual(PURPOSES["followup"], "接回旧话题")
-        self.assertIn("不暗示已读", PURPOSE_INSTRUCTIONS["followup"])
-        self.assertIn("自然问对方愿不愿意", PURPOSE_INSTRUCTIONS["invitation"])
-        self.assertIn("不假定兴趣、有空或已答应", PURPOSE_INSTRUCTIONS["invitation"])
+        self.assertIn("给对方留出自由回应的空间", PURPOSE_INSTRUCTIONS["followup"])
+        self.assertIn("保持提议的语气", PURPOSE_INSTRUCTIONS["invitation"])
+        self.assertIn("缺少依据时别说今天放假、对方有空或已答应", PURPOSE_INSTRUCTIONS["invitation"])
 
 
 class JournalStyleTests(RequestForDreamTests):

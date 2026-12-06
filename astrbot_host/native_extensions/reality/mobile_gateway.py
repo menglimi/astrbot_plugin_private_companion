@@ -928,10 +928,12 @@ class MobileGatewayMixin:
         activity_note = sanitize_activity_note(item.get('label'), require_prefix=True)
         arrived_at = _number(item.get('arrived_at'), captured_at) or captured_at
         stay_seconds = max(0, int(time.time() - arrived_at)) if arrived_at else 0
+        allow_precise_coords = bool(self._cfg_bool('mobile.allow_prompt_coordinates', False))
+        coord_digits = 6 if (allow_precise_coords or not prompt_safe) else 3
         snapshot = {
             'available': True,
-            'latitude': round(_number(item.get('latitude')), 3),
-            'longitude': round(_number(item.get('longitude')), 3),
+            'latitude': round(_number(item.get('latitude')), coord_digits),
+            'longitude': round(_number(item.get('longitude')), coord_digits),
             'accuracy_m': round(max(0.0, _number(item.get('accuracy_m'))), 1),
             'altitude_m': round(_number(item.get('altitude_m')), 1) if item.get('altitude_m') is not None else None,
             'speed_mps': round(max(0.0, _number(item.get('speed_mps'))), 1),
@@ -945,6 +947,8 @@ class MobileGatewayMixin:
             'age_seconds': age,
             'source': 'android_foreground_location',
         }
+        if isinstance(item.get('trajectory'), list) and item.get('trajectory'):
+            snapshot['trajectory'] = list(item['trajectory'])[-8:]
         if activity_note:
             snapshot['activity_note'] = activity_note
         return snapshot
@@ -952,12 +956,13 @@ class MobileGatewayMixin:
     def mobile_context(self, user_id: str='') -> dict[str, Any]:
         """Return authorized, coarse mobile facts for V2's current private window."""
         normalized = _clean(user_id, 120)
+        allow_precise_coords = bool(self._cfg_bool('mobile.allow_prompt_coordinates', False))
         if self._mobile_runtime_stopped or not self._mobile_enabled():
             snapshot = {'available': False, 'reason': 'mobile_gateway_disabled'}
         else:
             snapshot = self._mobile_location_snapshot(normalized, prompt_safe=True) if normalized else {'available': False, 'reason': 'user_missing'}
         device_snapshot = self._mobile_device_snapshot(normalized) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else {'available': False, 'reason': 'mobile_gateway_disabled'}
-        return {'available': bool(snapshot.get('available')), 'user_id': normalized, 'location': snapshot, 'device': device_snapshot, 'activity': self._mobile_activity_snapshot(normalized, prompt_safe=True) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else {'available': False, 'reason': 'mobile_gateway_disabled'}, 'telemetry': self._mobile_telemetry_snapshot(normalized, prompt_safe=True) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else {'available': False, 'reason': 'mobile_gateway_disabled'}, 'privacy': {'coordinates_rounded': True, 'foreground_only': True, 'device_status_short_lived': True, 'telemetry_short_lived': True, 'telemetry_prompt_safe_projection': True, 'expires_after_seconds': self._mobile_location_ttl(), 'telemetry_expires_after_seconds': self._mobile_telemetry_ttl(), 'activity_expires_after_seconds': self._mobile_activity_ttl()}}
+        return {'available': bool(snapshot.get('available')), 'user_id': normalized, 'location': snapshot, 'device': device_snapshot, 'activity': self._mobile_activity_snapshot(normalized, prompt_safe=True) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else {'available': False, 'reason': 'mobile_gateway_disabled'}, 'telemetry': self._mobile_telemetry_snapshot(normalized, prompt_safe=True) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else {'available': False, 'reason': 'mobile_gateway_disabled'}, 'privacy': {'coordinates_rounded': not allow_precise_coords, 'allow_prompt_coordinates': allow_precise_coords, 'foreground_only': True, 'device_status_short_lived': True, 'telemetry_short_lived': True, 'telemetry_prompt_safe_projection': True, 'expires_after_seconds': self._mobile_location_ttl(), 'telemetry_expires_after_seconds': self._mobile_telemetry_ttl(), 'activity_expires_after_seconds': self._mobile_activity_ttl()}}
 
     def _mobile_activity_snapshot(self, user_id: str, *, prompt_safe: bool=False) -> dict[str, Any]:
         if not self._mobile_activity_enabled():

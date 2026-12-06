@@ -639,6 +639,31 @@ class StorageRuntime:
             "ON astrbot_core_reply_observations(role_key, received_at, revision, observed_at)",
         ),
         (
+            "astrbot_core_reply_observations",
+            "idx_core_reply_context_key",
+            "CREATE INDEX IF NOT EXISTS idx_core_reply_context_key "
+            "ON astrbot_core_reply_observations(context_key)",
+        ),
+        (
+            "proactive_contacts",
+            "idx_proactive_judge_pending",
+            "CREATE INDEX IF NOT EXISTS idx_proactive_judge_pending "
+            "ON proactive_contacts(task_id) "
+            "WHERE json_extract(record_json, '$.decision') = 'judge_pending'",
+        ),
+        (
+            "execution_events",
+            "idx_execution_events_observed",
+            "CREATE INDEX IF NOT EXISTS idx_execution_events_observed "
+            "ON execution_events(observed_at, task_id)",
+        ),
+        (
+            "background_deliveries",
+            "idx_background_deliveries_owner_source_ref",
+            "CREATE INDEX IF NOT EXISTS idx_background_deliveries_owner_source_ref "
+            "ON background_deliveries(owner, json_extract(request_json, '$.source_ref'), state)",
+        ),
+        (
             "operations",
             "idx_operations_owner_created",
             "CREATE INDEX IF NOT EXISTS idx_operations_owner_created "

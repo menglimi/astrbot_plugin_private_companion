@@ -41,6 +41,7 @@ from .balance_events import BalanceContactEvents
 from .news_events import NewsContactEvents
 from .outfit_events import OutfitContactEvents
 from .screen_events import ScreenContactEvents
+from .afterglow import analyze_persona_proactive_profile
 from .relationship_events import RelationshipContactEvents
 from .wake_events import WakeContactEvents
 from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
@@ -936,7 +937,10 @@ class ContactSchedule:
             if candidate is not None:
                 opportunity, marker = candidate
                 return context, opportunity, (), batch["role_instruction"], {**origin, "weather_change_pending": marker}
-        candidate = self._followup_candidate(context, event, interaction, preferences, at) if hour_allowed else None
+        candidate = self._followup_candidate(
+            context, event, interaction, preferences, at,
+            role_instruction=batch["role_instruction"],
+        ) if hour_allowed else None
         if candidate is not None:
             opportunity, intents, marker = candidate
             return context, opportunity, intents, batch["role_instruction"], {**origin, "followup_event": marker}
@@ -1004,7 +1008,8 @@ class ContactSchedule:
             return None
         relationship_candidate = self.relationship_events.prompt_candidates(
             context, preferences, event, at, opportunity=opportunity,
-            last_input_at=interaction["last_input_at"], chat_available=chat_reason is None)
+            last_input_at=interaction["last_input_at"], chat_available=chat_reason is None,
+            unanswered=unanswered)
         candidates = []
         if chat_reason is None:
             thought = Thought("conversation-check-in", opportunity, ThoughtKind.CONVERSATION,
@@ -1384,9 +1389,17 @@ class ContactSchedule:
                 or digest(batch["role_instruction"]) != receipt["role_hash"]):
             raise TaskError("contact_conversation_changed", "diagnostic contact lost its original conversation or persona")
 
-    def _followup_candidate(self, context, event, interaction, preferences, at):
+    def _followup_candidate(self, context, event, interaction, preferences, at, *, role_instruction=""):
         if (context.scope.kind.value != "private" or preferences.reason("followup")
                 or interaction is None or self.contacts.history is None):
+            return None
+        # Persona-adaptive unanswered afterglow: allow at most 1 soft follow-up
+        # per unanswered silence streak (_cancel_on_inbound enforced below); cool
+        # / reserved personas stay quietly restrained instead of chasing.
+        if interaction.get("contacts_since_last_input", 0) > 1:
+            return None
+        profile = analyze_persona_proactive_profile(role_instruction)
+        if not profile.allows_unanswered_afterglow:
             return None
         row = self.runtime.read_one("""SELECT d.*, c.contact_id, c.record_json
             FROM background_deliveries d JOIN proactive_contacts c
@@ -1434,16 +1447,32 @@ class ContactSchedule:
         if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,))
                 or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
             return None
-        marker = {"contact_id": row["contact_id"], "delivery_id": row["delivery_id"],
-                  "delivered_at": row["delivered_at"], "purpose": purpose, "expires_at": stamp(expires)}
+        marker = {
+            "contact_id": row["contact_id"],
+            "delivery_id": row["delivery_id"],
+            "delivered_at": row["delivered_at"],
+            "purpose": purpose,
+            "expires_at": stamp(expires),
+            "afterglow": True,
+            "persona_style": profile.style,
+            "suggest_pre_poke": profile.prefers_pre_poke,
+        }
+        thought_summary = (
+            "上一条主动消息目前还没有收到回应（unanswered_afterglow）。结合上一句和之前的真实对话语境，"
+            "按角色性格决定是否轻轻回扣、撒娇或把没说完的话自然接上；不知道对方是否看过，自然说完即止，不指责也不催促。"
+            if profile.style == "expressive" else
+            "上一条主动消息已有一段时间尚未收到回应（unanswered_afterglow）。只在原话或近期交流仍有自然余温时温和轻声接一句；"
+            "不知道对方是否看过，自然说完即可，不追问也不客套。"
+        )
         thought = Thought("followup-thought-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
-            "上一条主动消息已有一段时间。只在原话仍有自然承接价值时轻轻接一句；不知道对方是否看过，自然说完即可，不追问也不客套。",
-            EvidenceSnapshot(context.scope, at, (event.source,)), 1.0)
+            thought_summary, EvidenceSnapshot(context.scope, at, (event.source,)), 1.0)
         return opportunity, (ContactIntent("followup", thought),), marker
 
     def _validate_followup(self, context, event, marker, preferences, at, interaction):
-        if type(marker) is not dict or set(marker) != {
-                "contact_id", "delivery_id", "delivered_at", "purpose", "expires_at"}:
+        base_keys = {"contact_id", "delivery_id", "delivered_at", "purpose", "expires_at"}
+        optional_keys = {"afterglow", "persona_style", "suggest_pre_poke"}
+        if (type(marker) is not dict or not base_keys.issubset(marker)
+                or not set(marker).issubset(base_keys | optional_keys)):
             raise TaskError("contact_followup_invalid", "follow-up candidate marker is invalid")
         row = self.runtime.read_one("""SELECT d.*, c.contact_id, c.record_json
             FROM background_deliveries d JOIN proactive_contacts c
@@ -1465,8 +1494,11 @@ class ContactSchedule:
             raise TaskError("contact_followup_superseded", "a new user input superseded the original follow-up")
         opened = delivered + timedelta(minutes=preferences.values["contact_followup_after_minutes"])
         expires = opened + SLOT_WINDOW
-        if (marker != {"contact_id": row["contact_id"], "delivery_id": row["delivery_id"],
-                "delivered_at": row["delivered_at"], "purpose": saved.get("purpose"), "expires_at": stamp(expires)}
+        expected_base = {
+            "contact_id": row["contact_id"], "delivery_id": row["delivery_id"],
+            "delivered_at": row["delivered_at"], "purpose": saved.get("purpose"), "expires_at": stamp(expires),
+        }
+        if ({key: marker[key] for key in base_keys} != expected_base
                 or saved.get("purpose") in NO_FOLLOWUP_PURPOSES or at < opened or at >= expires):
             raise TaskError("contact_followup_changed", "the original follow-up window changed")
         reference = self.contacts.history.reference(row)

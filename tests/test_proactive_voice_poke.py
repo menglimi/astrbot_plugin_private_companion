@@ -138,9 +138,9 @@ class ProactiveVoicePokeTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["poke"], {"count": 1})
         guidance = self.called[0].original.user_instruction
         self.assertIn("voice_intent", guidance)
-        self.assertIn("不需要等用户明确要求语音", guidance)
-        self.assertIn("不要因为示例通常只写文字", guidance)
-        self.assertIn("早呀，今天想听你讲讲近况", guidance)
+        self.assertIn("默认发文字即可", guidance)
+        self.assertIn("voice_worthy", guidance)
+        self.assertNotIn("不要因为示例通常只写文字", guidance)
         self.assertIn("poke_intent", guidance)
         self.assertIn("不代表", guidance)
         row = app.proactive._delivery_row(task.task_id)

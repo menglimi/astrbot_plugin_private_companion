@@ -98,7 +98,7 @@ class ProactiveJudgeConsolidationTests(ContactScheduleFixture, unittest.Isolated
         self.assertEqual([msg.text for msg in self.sent], ["今天天气不错，顺路买了一杯热茶。"])
         self.assertEqual(len(judge_envelopes), 1)
         judge_req = judge_envelopes[0].original
-        self.assertIn(EXPRESSION_REVIEW_INSTRUCTION, judge_req.instruction)
+        self.assertIn(EXPRESSION_REVIEW_INSTRUCTION, judge_req.user_instruction)
         rule_materials = [m for m in judge_req.context.materials if m.purpose == "expression_style_rule"]
         self.assertEqual(len(rule_materials), 1)
         self.assertIn("不要机械复述用户原话", rule_materials[0].payload)

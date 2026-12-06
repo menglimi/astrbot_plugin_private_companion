@@ -390,7 +390,13 @@ class RoleStateService:
             else:
                 result = self._project(record, values, at, context=context, cycle_at=cycle_at, control_validated=True)
             sleep = self.body_clock.read(context)
-            return {**result, **({"sleep_execution": sleep} if sleep else {})}
+            from .continuity import read_active_life_lease
+            lease = read_active_life_lease(self.runtime, context, now=at)
+            return {
+                **result,
+                **({"sleep_execution": sleep} if sleep else {}),
+                **({"life_lease": lease, "active_episode": lease} if lease else {}),
+            }
 
     def read_revision(self, context, revision, *, captured_at, observed_at, storage=None, sleep_reference=None,
                       include_sleep=False, injection=False):

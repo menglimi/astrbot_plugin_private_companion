@@ -239,13 +239,11 @@ class ContactRhythm:
         return interaction["contacts_since_last_input"] if interaction else 0
 
     def burst_slot(self, context, preferences, at, *, interaction, last_contact):
-        """The next message of an open burst round, bounded by the tier and the gaps.
+        """The next message of an open burst round, bounded by the configured tier and gaps.
 
-        A round is a run of confirmed voluntary contacts after the last accepted
-        input. It continues from a conversational or share contact, so reminders,
-        alerts and scheduled greetings never drag a burst behind them, and it never
-        stacks behind an unresolved delivery: an unconfirmed message ends the round
-        instead of adding another one.
+        Disabled by default (``enable_proactive_burst=False`` yields ``limit=1``).
+        When explicitly enabled, continues only from a confirmed conversational or
+        share contact and never stacks behind an unresolved delivery.
         """
         limit = self.burst_limit(preferences)
         run = self._round_length(interaction)
@@ -255,8 +253,6 @@ class ContactRhythm:
             return None
         if (last_contact is None or last_contact.get("delivered_at") is None
                 or last_contact["purpose"] not in BURST_ORIGIN_PURPOSES):
-            # A sealed candidate that never got a delivered receipt must not
-            # authorise a follow-up burst: its created_at is not a send time.
             return None
         gap = self.burst_gap(context, preferences, last_contact["contact_id"])
         anchor_at = last_contact["delivered_at"]
@@ -274,11 +270,7 @@ class ContactRhythm:
         return min(gap, high)
 
     def validate_burst(self, context, preferences, marker, at, *, interaction):
-        """Re-derive the sealed burst slot from its own origin contact and round.
-
-        The origin contact is read by ID, never as "the newest contact", because
-        the draft being validated is itself already sealed in this transaction.
-        """
+        """Re-derive the sealed burst slot from its own origin contact and round."""
         expected = {"index", "limit", "gap_seconds", "opened_at", "expires_at", "origin_contact_id"}
         if not isinstance(marker, dict) or set(marker) != expected:
             return False

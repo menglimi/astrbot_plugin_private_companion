@@ -20,6 +20,12 @@ from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 from companion_v2.model_gateway.models import PromptSection
 
 from .configuration import GROUP, PURPOSES
+from .afterglow import (
+    PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
+    PROACTIVE_SHARED_TASK_PROMPT,
+    UNANSWERED_AFTERGLOW_INSTRUCTION,
+    is_unanswered_afterglow,
+)
 from .cadence import CADENCE_INSTRUCTION
 from .evidence_tiers import classify_evidence_tier
 from . import rhythm
@@ -84,7 +90,7 @@ def history_round_groups(items):
                                         "expected_parts": []})
         group["indices"].append(index)
         message = {name: value for name, value in item.items()
-                   if name not in ("_history_round", "_history_part", "_history_expected_parts")}
+                   if not name.startswith("_history_")}
         group["messages"].append(message)
         part = item.get("_history_part")
         if isinstance(part, dict):
@@ -146,22 +152,78 @@ def _history_started_at(item):
                default=datetime.max.replace(tzinfo=timezone.utc))
 
 
+def _format_relative_age(delta_seconds: float) -> str:
+    minutes = max(0, int(delta_seconds // 60))
+    if minutes < 1:
+        return "刚刚"
+    if minutes < 60:
+        return f"{minutes}分钟前"
+    hours = minutes // 60
+    if hours < 24:
+        return f"{hours}小时前"
+    days = hours // 24
+    if days == 1:
+        return "昨天"
+    return f"{days}天前"
+
+
+def _annotate_local_time(item, *, now=None, local_zone=None):
+    if now is None or not isinstance(item, dict):
+        return item
+    now_utc = now.astimezone(timezone.utc)
+
+    def _enrich_msg(msg):
+        if not isinstance(msg, dict):
+            return msg
+        raw_ts = msg.get("received_at") or msg.get("delivered_at")
+        parsed = _history_datetime(raw_ts)
+        if parsed is None:
+            return msg
+        enriched = dict(msg)
+        if local_zone is not None:
+            enriched["local_time"] = parsed.astimezone(local_zone).strftime("%H:%M")
+        enriched["age"] = _format_relative_age((now_utc - parsed.astimezone(timezone.utc)).total_seconds())
+        return enriched
+
+    if isinstance(item.get("messages"), list):
+        updated = dict(item)
+        updated["messages"] = [_enrich_msg(msg) for msg in item["messages"]]
+        if updated.get("delivered_at"):
+            parsed = _history_datetime(updated["delivered_at"])
+            if parsed is not None:
+                if local_zone is not None:
+                    updated["local_time"] = parsed.astimezone(local_zone).strftime("%H:%M")
+                updated["age"] = _format_relative_age((now_utc - parsed.astimezone(timezone.utc)).total_seconds())
+        return updated
+    return _enrich_msg(item)
+
+
 def history_materials(history=(), *, dialogue=(), last_reply=None, dedup_active=False,
-                      sent_cutoff=None, reply_for_dedup=False):
+                      sent_cutoff=None, reply_for_dedup=False, now=None, timezone_name=None):
     """Share the same attributed, chronological exchanges with compose and judge."""
+    local_zone = None
+    if isinstance(timezone_name, str) and timezone_name:
+        try:
+            local_zone = ZoneInfo(timezone_name)
+        except Exception:
+            local_zone = None
     past = [(_history_started_at(item), PromptMaterial("conversation.private_history", "recent_private_dialogue",
-                                                       json.dumps(item, ensure_ascii=False)))
+                                                       json.dumps(_annotate_local_time(item, now=now, local_zone=local_zone),
+                                                                  ensure_ascii=False)))
             for item in history_round_materials(dialogue)]
     for item in history_round_materials(history):
         purpose = ("dedup_candidate" if dedup_active and item.get("owner") == GROUP and (
             sent_cutoff is None or datetime.fromisoformat(item["delivered_at"]) >= sent_cutoff)
             else "confirmed_background_message")
+        annotated = _annotate_local_time(item, now=now, local_zone=local_zone)
         past.append((_history_started_at(item),
-                     PromptMaterial("delivery.history", purpose, json.dumps(item, ensure_ascii=False))))
+                     PromptMaterial("delivery.history", purpose, json.dumps(annotated, ensure_ascii=False))))
     if last_reply is not None:
+        cleaned_reply = {key: value for key, value in last_reply.items() if key != "reference"}
+        annotated_reply = _annotate_local_time(cleaned_reply, now=now, local_zone=local_zone)
         past.append((_history_started_at(last_reply), PromptMaterial("delivery.history",
-            "last_confirmed_reply" if reply_for_dedup else "confirmed_reply_context", json.dumps(
-            {key: value for key, value in last_reply.items() if key != "reference"}, ensure_ascii=False))))
+            "last_confirmed_reply" if reply_for_dedup else "confirmed_reply_context",
+            json.dumps(annotated_reply, ensure_ascii=False))))
     return tuple(material for _, material in sorted(past, key=lambda item: item[0]))
 
 
@@ -175,7 +237,7 @@ def evidence_materials(records):
                                       OFFICIAL_ALERT_SOURCE_OWNER, BALANCE_SOURCE_OWNER, NEWS_SOURCE_OWNER,
                                       REMINDER_SOURCE_OWNER):
             body = json.loads(payload)
-            body.pop("_receipt")
+            body.pop("_receipt", None)
             body.setdefault("evidence_tier", classify_evidence_tier(record.reference.owner, body))
             payload = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         materials.append(PromptMaterial(record.reference.owner, "contact_evidence", payload, record.reference))
@@ -186,6 +248,34 @@ TOPIC_CONTINUITY_INSTRUCTION = CONTACT_CONTINUITY
 
 
 INSTRUCTION = CONTACT_GUIDANCE + CONTACT_FORMAT
+_PROACTIVE_EXPRESSION_SECTION_RE = re.compile(
+    r"(?:\n\n|\n|^)(【(?:回复表达|表达偏好)】[\s\S]*?)(?=\n\n【|\Z)"
+)
+
+
+def split_proactive_role_instruction(role_instruction: str) -> tuple[str, str]:
+    """Keep the stable persona + 【角色稳定档案】 prefix identical across proactive stages.
+
+    Any trailing 【回复表达】 / 【表达偏好】 block attached to ``role_instruction`` is
+    extracted into ``user_instruction`` (``round_guidance``) so ``proactive.compose``
+    and ``proactive.judge`` share a byte-identical system prompt prefix.
+    """
+    if not isinstance(role_instruction, str) or not role_instruction:
+        return role_instruction, ""
+    if "【回复表达】" not in role_instruction and "【表达偏好】" not in role_instruction:
+        return role_instruction, ""
+    extracted = []
+
+    def _collect(match):
+        block = match.group(1).strip()
+        if block:
+            extracted.append(block)
+        return ""
+
+    cleaned = _PROACTIVE_EXPRESSION_SECTION_RE.sub(_collect, role_instruction).strip()
+    if not extracted or not cleaned:
+        return role_instruction, ""
+    return cleaned, "\n\n".join(extracted)
 SKIP_REASONS = frozenset({"insufficient_context", "no_natural_opening", "purpose_mismatch",
                           "repetitive", "respect_user_boundary", "other"})
 PROACTIVE_IMAGE_SUBJECT_MODES = ("character", "scene_only")
@@ -199,13 +289,9 @@ RHYTHM_FACTS_INSTRUCTION = (
     "每日上限是保护边界，不是要完成的目标。"
 )
 RHYTHM_INSTRUCTION = (
-    "contact_intent.rhythm 是本窗口真实送达节奏的摘要，不含未发送草稿；它只是判断是否值得打扰的软线索，不是新的限额或固定间隔。"
-    "每日上限是保护边界，不是要完成的目标，也不必平均摊满；有自然内容时可以在合适的窗口开口。"
-    "结合近几小时的联系密度、距上次主动联系多久、最近送达的目的类型（last_delivered_purpose / recent_purposes_today）、对方近期是否回应、当前时段和这次内容的实际价值来判断。"
-    "若今日已发过同类目的或相近切口，主动换个生活侧面、表达方式或留白，不要把一天的主动联系写成同一种句式。"
-    "联系偏密时，普通寒暄、相似分享或只为维持存在感的消息需要更充分的自然由头，可以 skip 或留待下一次合适机会；"
-    "但有真实新进展、对方近期表达的需要、已接受的约定提醒或紧急时效信息，应按内容本身的时机判断，不为追求匀速而机械延后。"
-    "联系稀疏、间隔已经拉开时，普通感想、轻巧问候或小问题也可以有交流价值，无需提高到必须有重要事件的门槛；有内容就自然说，没有内容则留白。"
+    "contact_intent.rhythm 是本窗口真实送达节奏摘要（不含未发草稿），每日上限是保护边界不是指标。"
+    "结合近期密度、last_delivered_purpose 与内容价值判断是否值得开口：今日已发同类切口就换个生活侧面或留白；"
+    "联系偏密时普通寒暄可 skip，有真实新进展、约定提醒或紧急信息则按本身时机判断。"
 )
 GREETING_INSTRUCTION = CONTACT_GREETING
 INSOMNIA_GREETING_INSTRUCTION = CONTACT_NIGHT_GREETING
@@ -213,8 +299,7 @@ PURPOSE_INSTRUCTIONS = {
     "affection": "表达角色自己的好感或确实浮现的念头；结合最近互动校准亲近程度，不把几分钟的间隔写成久别，也不反复用“突然想起你”开场。不要求对方先说亲近的话，也不推断对方同样感受、虚构共同经历或索取回应。",
     "care": "在意对方也可以是对他们提过的小事感到好奇，顺着一个确实未知、容易回答的细节问一句。"
     "可以分享自己的温柔念头，无需先假定对方难过。已回答、收尾或不愿聊的内容让它过去，也不拿作息和健康当作默认话题。",
-    "play": "由角色带来一个当下就能聊的小玩笑、猜测或有意思的问题。活动邀约留给确实想一起做某件事的时机，"
-    "别把轻松互动写成换着项目发起邀请。不编共同梗、不假定兴趣，严肃表达不硬改成玩笑。不要把轻松互动做成对用户饮食、作息或健康的盘问或训诫；没有材料支持时，不假定对方刚刚或经常有某种饮食、作息习惯，也不写「你又/总是/老是」这类习惯判断。",
+    "play": "仅当近期对话、记忆或眼前生活里有具体可接的梗或趣事时，用符合角色性格的口吻轻松打趣一句；不要自言自语编冷笑话或和自己玩无聊小游戏，找不到真实切口就 skip。不假定对方刚刚或经常有某种饮食、作息习惯，严肃表达不硬改成玩笑。",
     "repair": "只回应可核验的具体失误和对方明确表达的不适，简短承担，不辩解、不转移责任、不求原谅。对方要求停止联系或依据不足时 skip。",
     "chat": "从角色真实的兴趣、念头、当前活动或仍相关的对话自然开口。对方亲口说过的偏好、见闻或选择里，"
     "有你真想知道的细节时，问一个具体、轻巧、尚未回答的问题，也可以先说是什么让你想到它。"
@@ -289,18 +374,9 @@ SOURCE_ORIGINS = {
     "reality.location": "reality_location_event",
 }
 DEDUP_INSTRUCTION = (
-    "标为 dedup_candidate 的主动消息和标为 last_confirmed_reply 的角色回复是已确认送达、落在配置时间窗内的去重参考，时间窗为 0 时不限时。"
-    "其他历史用于理解已回答的事实、话题进展和收尾；去重窗口之外不等于答案失效。"
-    "对照已发消息，先用一句话概括各条真正表达的场景、动作、状态或请求，再比较用户这次会得到什么新内容。"
-    "同一个场景里仍在做同一件事，或反复表达同一种感受、关心和邀约，即使更换比喻、句式、视角或细节修饰，也应视为重述。"
-    "比较话题时看人物、地点、事件等有区分度的锚点，勿把普通寒暄词算作共享锚点。"
-    "短话题参考配置的最少共享锚点；较长话题参考较短话题锚点中的重叠比例。比例为 0 时，词面没有重合也可以是语义重复。"
-    "重复必须是同一件具体事情、同一事实或仍未解决的同一个邀约；仅用途、领域、情绪、常用词或宽泛主题相同不算重复。"
-    "结合相邻问答判断对方是在接梗、期待后续、转向还是明确结束；不按提过几次、回复字数或固定天数给话题设置禁区。"
-    "已经自然收尾的内容先让它停住，对方重新提起或出现有意义的新进展时再判断是否适合接续。"
-    "真实的新事实、新观察、新观点、约定的新节点或对方新输入后的自然承接，可以在同一场景中继续。"
-    "遇到重复就找一个有独立交流价值的切口，找不到时让这一轮留白。"
-    "不能把未确认的发送当作已送达，也不能把未回应推断为已读或拒绝。"
+    "dedup_candidate 与 last_confirmed_reply 是配置窗口内的已送达去重参考（窗口为 0 时不限时）。"
+    "比较真正表达的事件、动作或请求，不要只看字面：同一件事、同一感受或未决邀约，即使更换比喻、句式、视角或细节修饰也算重述。"
+    "已经收尾的话题先停住，有真实新进展或对方重提再续；重复且找不到独立新切口时 skip。"
 )
 
 
@@ -328,16 +404,10 @@ REACTION_INSTRUCTION = (
 )
 
 VOICE_INSTRUCTION = (
-    "本轮出现此提示表示主动语音已启用且冷却允许。写完正文后主动判断声音能否增强陪伴语气，不需要等用户明确要求语音。"
-    "轻松问候、简短关心或安慰、玩笑、撒娇、邀请和带情绪的日常分享，如果用声音更自然且不会打扰，倾向在 send JSON 中增加 voice_intent:true（可同时附带 voice_worthy:true；明确不适合语音时可标 voice_worthy:false）；"
-    "不要因为示例通常只写文字或用户没有点名语音就省略。"
-    "中文语音会直接朗读 text，不需要再写 voice_text（写了也不会被使用）；只有本轮配音使用外语时，才同时提供 voice_text。"
-    "准备发语音时，text 本身必须能直接口播：用自然口语和完整句子，标点清楚；不要写 Markdown、编号、列表、链接、表情符号、括号动作、停顿标签或舞台说明，这些会被念出来或打断语流。"
-    "例如：{\"decision\":\"send\",\"text\":\"早呀，今天想听你讲讲近况。\",\"voice_intent\":true}。"
-    "语音遵循本轮配置的语种，示例中文不是语种要求。正文很短时完整表达原意；正文按一句话一个意思写，句子宁短勿绕，但程序不会按字数截断，长句仍会完整朗读。"
-    "普通事实通知、较长说明、严肃敏感或更适合安静阅读的内容可以只发文字，也不要让每条主动消息都变成语音。"
-    "这只是表达方式，不代表语音已生成、已发送或对方已听到。"
-    "外语 voice_text 只能表达正文里已有的意思，不增加正文没有的问题、称呼、饮食或健康提醒；不要用语音补一句正文没有的追问。"
+    "主动语音已启用且冷却允许，默认发文字即可；只在简短、带明显温度的问候、轻声关心、撒娇或亲近瞬间，"
+    "且声音确实比文字更动人时，才在 send JSON 中加 voice_intent:true（可附 voice_worthy:true/false）；普通日常切片、通知或较长内容只发文字。"
+    "中文语音会直接朗读 text，不要另写 voice_text；只有外语配音才提供 voice_text，且外语 voice_text 只能表达正文里已有的意思，不补新问题或事实。"
+    "发语音时 text 须为自然口语、标点清楚，不要写 Markdown、链接、表情符号或括号舞台说明。这只是表达方式，不代表语音已送达。"
 )
 
 
@@ -502,8 +572,11 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
     expression_materials = tuple(PromptMaterial(item.owner, item.purpose, item.payload)
                                 for item in expression if item.state is ContributionState.READY)
     materials.extend(expression_materials)
-    materials.extend(history_materials(history, dialogue=dialogue, last_reply=last_reply,
-        dedup_active=dedup_active, sent_cutoff=sent_cutoff, reply_for_dedup=reply_for_dedup))
+    materials.extend(history_materials(
+        history, dialogue=dialogue, last_reply=last_reply,
+        dedup_active=dedup_active, sent_cutoff=sent_cutoff, reply_for_dedup=reply_for_dedup,
+        now=preferences.observed_at, timezone_name=preferences.values["quiet_timezone"],
+    ))
     trigger = BackgroundPromptTrigger(thought.opportunity.opportunity_id, context.actor.principal,
                                       context.scope, preferences.observed_at)
     official_alert = any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
@@ -571,12 +644,15 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         diagnostic_instruction += (
             "\n管理员已确认本次创作新图。请写一段简短的创作分享，正文独立成立，不声称已生成或发送。"
             "绘图主题由程序提供，围绕日常静物提起随手画画的想法；除角色边界不合适外选择 send。")
-    # Cache boundary: keep only role/window-stable rules in the system prompt
-    # (`instruction`). Per-contact purpose, origin, greeting, delivery switches,
-    # optional material rules, and diagnostic guidance ride in `user_instruction`
-    # (serialized into the user message's `round_guidance`) so `proactive.compose`
-    # keeps an identical system_hash across contacts.
-    stable_instruction = (
+    # Cache boundary: proactive.plan / proactive.compose / proactive.judge ALL
+    # share the exact byte-identical persona + 【角色稳定档案】 +
+    # ``PROACTIVE_SHARED_SYSTEM_INSTRUCTION`` system prefix so KV prompt cache
+    # hits stay high across every stage. Stage rules and extracted expression
+    # preferences ride first inside ``user_instruction`` (round_guidance),
+    # ordered before volatile dynamic dialogue & trigger materials on the wire.
+    stable_role_instruction, role_expression_suffix = split_proactive_role_instruction(job.role_instruction)
+    afterglow_active = not administrator_test and is_unanswered_afterglow(origin)
+    compose_guidance = (
         "\n".join(filter(None, (
             overrides.get("contact_compose", CONTACT_GUIDANCE).strip(),
             CONTACT_EVIDENCE, CONTACT_FORMAT.strip(),
@@ -589,11 +665,13 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
          + style + "\n这些开头、称呼、尾音和句式按当前语境选择，是偶尔自然流露的习惯；"
          "即使参考里写成固定开头，也按表达倾向理解，不要求每次照做。"
          "结合近期实际发送的消息，优先让这次想说的内容自然开场，不为换花样硬换同义口头禅。"
-         if style else "") +
-        "\n本轮具体的联系目的、来源边界、可用互动能力与场景补充位于用户消息的 round_guidance 中，请一并严格遵循。"
+         if style else "")
     )
     variable_parts = [
+        role_expression_suffix,
+        compose_guidance,
         purpose_instruction,
+        UNANSWERED_AFTERGLOW_INSTRUCTION if afterglow_active else "",
         "\n".join(origin_instructions) if origin_instructions else "",
         dedup_instruction,
         news_instruction,
@@ -615,8 +693,8 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         diagnostic_instruction.strip(),
     ]
     variable_instruction = "\n".join(part for part in variable_parts if part)
-    return PromptRequest(trigger, job.role_instruction, SealedForegroundContext(tuple(materials), (), ()),
-                          stable_instruction,
+    return PromptRequest(trigger, stable_role_instruction, SealedForegroundContext(tuple(materials), (), ()),
+                          PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
                           context.role_binding, output_format="proactive_contact",
                           user_instruction=variable_instruction)
 
@@ -715,25 +793,35 @@ def _recent_timing(dialogue, history, last_reply, now, *, timezone_name=None):
 def extract_proactive_media_hints(data):
     """Extract optional structured media-worthiness hints from proactive contact JSON."""
     if not isinstance(data, dict):
-        return {"visual_scene_worthy": None, "image_subject_mode": None, "voice_worthy": None}
-    visual = data.get("visual_scene_worthy") if type(data.get("visual_scene_worthy")) is bool else None
+        return {
+            "visual_worthy": None,
+            "visual_scene_worthy": None,
+            "image_subject_mode": None,
+            "voice_worthy": None,
+        }
+    raw_visual = data.get("visual_worthy") if type(data.get("visual_worthy")) is bool else None
+    raw_scene_visual = data.get("visual_scene_worthy") if type(data.get("visual_scene_worthy")) is bool else None
+    visual = raw_visual if raw_visual is not None else raw_scene_visual
     mode = data.get("image_subject_mode")
     subject_mode = mode if type(mode) is str and mode in PROACTIVE_IMAGE_SUBJECT_MODES else None
     voice = data.get("voice_worthy") if type(data.get("voice_worthy")) is bool else None
     return {
+        "visual_worthy": visual,
         "visual_scene_worthy": visual,
         "image_subject_mode": subject_mode,
         "voice_worthy": voice,
     }
 
 
-def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_scene_worthy=None):
+def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_worthy=None, visual_scene_worthy=None):
     """Decide whether a proactive message merits an accompanying generated image.
 
-    Structured ``visual_scene_worthy`` authored in the proactive writer JSON is
-    strictly authoritative; heuristic scene regexes only run as a fallback when
-    the structured boolean is omitted.
+    Structured ``visual_worthy`` (or ``visual_scene_worthy``) authored in the
+    proactive writer JSON is strictly authoritative; heuristic scene regexes
+    only run as a compact safe fallback when the structured boolean is omitted.
     """
+    if type(visual_worthy) is bool:
+        return visual_worthy
     if type(visual_scene_worthy) is bool:
         return visual_scene_worthy
     if isinstance(image_prompt, str) and image_prompt.strip():
@@ -747,7 +835,7 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
     data = json.loads(text)
     allowed = {
         "decision", "text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
-        "visual_scene_worthy", "image_subject_mode", "voice_worthy",
+        "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy",
     }
     allowed.update(("decision_confidence", "skip_reason"))
     if official_alert is not None:
@@ -762,7 +850,7 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
             or ("skip_reason" in data and (data["decision"] != "skip"
                 or type(data["skip_reason"]) is not str or data["skip_reason"] not in SKIP_REASONS))
             or any(type(data[name]) is not bool
-                   for name in ("voice_intent", "poke_intent", "visual_scene_worthy", "voice_worthy")
+                   for name in ("voice_intent", "poke_intent", "visual_worthy", "visual_scene_worthy", "voice_worthy")
                    if name in data)
             or ("image_subject_mode" in data and (
                 type(data["image_subject_mode"]) is not str
@@ -775,7 +863,7 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
         raise ValueError("contact output must use its explicit decision and bounded text contract")
     if data["decision"] == "skip":
         if (data["text"] or data.get("reaction_intent") or "voice_intent" in data or "voice_text" in data
-                or "poke_intent" in data or "visual_scene_worthy" in data
+                or "poke_intent" in data or "visual_worthy" in data or "visual_scene_worthy" in data
                 or "image_subject_mode" in data or "voice_worthy" in data):
             raise ValueError("skipped contact must not contain a delivery body")
         return None, None

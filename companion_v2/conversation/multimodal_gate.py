@@ -33,6 +33,10 @@ from types import SimpleNamespace
 from typing import Any
 
 from companion_v2.conversation.text_processing import mask_markdown_code
+from companion_v2.decision.turn_intent_bundle import (
+    coerce_turn_intent_bundle,
+    has_hard_crisis_signal,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -310,7 +314,10 @@ def _strip_code_for_intent(text: str) -> str:
     return _FENCED_CODE_RE.sub(" ", text)
 
 
-def is_text_only_request(text: Any) -> bool:
+def is_text_only_request(text: Any, *, turn_intent_bundle: Any = None) -> bool:
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+        return bundle.media_request == "text_only"
     if not isinstance(text, str) or not text.strip():
         return False
     prose = _strip_code_for_intent(text)
@@ -357,16 +364,32 @@ def is_explicit_sticker_request(text: Any) -> bool:
     return bool(_EXPLICIT_STICKER_REQUEST_RE.search(prose))
 
 
-def is_explicit_image_request(text: Any) -> bool:
-    if not isinstance(text, str) or not text.strip():
+def is_explicit_image_request(
+    text: Any,
+    *,
+    has_images: bool = False,
+    turn_intent_bundle: Any = None,
+) -> bool:
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if isinstance(text, str) and text.strip():
+        prose = _strip_code_for_intent(text).strip()
+    else:
+        prose = ""
+    if prose and (_NEGATED_IMAGE_RE.search(prose) or is_text_only_request(prose, turn_intent_bundle=bundle)):
         return False
-    prose = _strip_code_for_intent(text).strip()
-    if not prose or _NEGATED_IMAGE_RE.search(prose) or is_text_only_request(prose):
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+        return bundle.media_request in {"image_gen", "image_edit"}
+    if not prose:
         return False
     try:
         from companion_v2.conversation.media.output_settings import is_rule_image_request
 
-        return bool(is_rule_image_request(prose))
+        return bool(is_rule_image_request(
+            prose,
+            has_images=has_images,
+            turn_intent_bundle=bundle,
+            explicit_only=True,
+        ))
     except Exception:
         return False
 
@@ -412,8 +435,21 @@ def _has_lengthy_structured_explanation(reply_text: str) -> bool:
     return False
 
 
-def detect_suppressor_signals(*, user_text: str = "", reply_text: str = "", intent_text: str = "") -> tuple[str, ...]:
-    """Tier 1 (0ms) hard suppressor detector for inappropriate stickers / random voice flips."""
+def detect_suppressor_signals(
+    *,
+    user_text: str = "",
+    reply_text: str = "",
+    intent_text: str = "",
+    turn_intent_bundle: Any = None,
+) -> tuple[str, ...]:
+    """Tier 1 (0ms) hard suppressor detector for inappropriate stickers / random voice flips.
+
+    Structural guards (fenced code blocks, stack traces, markdown tables, lengthy
+    structured replies) and the extreme self-harm safety floor always run
+    deterministically. When Laya ``turn_posture`` is available in
+    ``turn_intent_bundle``, it takes precedence over ``_SERIOUS_CONFLICT_RE`` so
+    playful banter is not misclassified as a serious conflict.
+    """
     user = str(user_text or "").strip()
     reply = str(reply_text or "").strip()
     # Strip negative disclaimer clauses inside sticker intents (e.g. "不适合严肃、悲伤、冲突语境")
@@ -431,8 +467,16 @@ def detect_suppressor_signals(*, user_text: str = "", reply_text: str = "", inte
         tags.append("stack_trace")
     if _has_technical_troubleshooting(combined_all):
         tags.append("technical_troubleshooting")
-    if _SERIOUS_CONFLICT_RE.search(combined_primary or intent_clean):
+
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if has_hard_crisis_signal(combined_primary or intent_clean):
         tags.append("serious_conflict")
+    elif bundle is not None and bundle.is_laya_bundle and bundle.has_head("turn_posture"):
+        if bundle.turn_posture in {"serious", "distressed", "hostile"}:
+            tags.append("serious_conflict")
+    elif _SERIOUS_CONFLICT_RE.search(combined_primary or intent_clean):
+        tags.append("serious_conflict")
+
     if _has_lengthy_structured_explanation(reply):
         tags.append("lengthy_structured_explanation")
     elif not reply and _has_lengthy_structured_explanation(user):
@@ -493,6 +537,7 @@ def evaluate_voice_turn_gate(
     policy=None,
     primary_mention: bool = False,
     laya_decision: Mapping[str, Any] | None = None,
+    turn_intent_bundle: Any = None,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     random_flip: bool = False,
     channel: str | None = None,
@@ -501,8 +546,9 @@ def evaluate_voice_turn_gate(
     started = perf_counter()
     resolved_engine = normalize_gate_engine(engine)
     elapsed = lambda: round((perf_counter() - started) * 1000)
+    active_bundle = turn_intent_bundle if resolved_engine != "rules_only" else None
 
-    if is_text_only_request(user_text):
+    if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
 
     if is_explicit_voice_request(user_text, policy=policy, primary_mention=primary_mention):
@@ -522,7 +568,7 @@ def evaluate_voice_turn_gate(
             elapsed_ms=elapsed(),
         )
 
-    tags = detect_suppressor_signals(user_text=user_text)
+    tags = detect_suppressor_signals(user_text=user_text, turn_intent_bundle=active_bundle)
     if tags:
         return GateDecision(
             False,
@@ -573,6 +619,7 @@ def evaluate_voice_delivery_gate(
     primary_mention: bool = False,
     singing: bool = False,
     laya_decision: Mapping[str, Any] | None = None,
+    turn_intent_bundle: Any = None,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     authored_spans: bool = False,
 ) -> GateDecision:
@@ -580,10 +627,11 @@ def evaluate_voice_delivery_gate(
     started = perf_counter()
     resolved_engine = normalize_gate_engine(engine)
     elapsed = lambda: round((perf_counter() - started) * 1000)
+    active_bundle = turn_intent_bundle if resolved_engine != "rules_only" else None
 
     if singing:
         return GateDecision(True, "singing_override", "explicit_override", resolved_engine, elapsed_ms=elapsed())
-    if is_text_only_request(user_text):
+    if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
     if is_explicit_voice_request(user_text, policy=policy, primary_mention=primary_mention):
         return GateDecision(True, "explicit_voice_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
@@ -601,7 +649,9 @@ def evaluate_voice_delivery_gate(
             elapsed_ms=elapsed(),
         )
 
-    tags = detect_suppressor_signals(user_text=user_text, reply_text=reply_text)
+    tags = detect_suppressor_signals(
+        user_text=user_text, reply_text=reply_text, turn_intent_bundle=active_bundle,
+    )
     if tags:
         # Preserve explicitly authored spoken spans outside fenced code ONLY when the
         # sole signal is a code block in a model-tagged reply (e.g. prose + short example),
@@ -650,6 +700,7 @@ def evaluate_sticker_turn_gate(
     *,
     user_text: str = "",
     laya_decision: Mapping[str, Any] | None = None,
+    turn_intent_bundle: Any = None,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     explicit_request: bool = False,
 ) -> GateDecision:
@@ -657,13 +708,14 @@ def evaluate_sticker_turn_gate(
     started = perf_counter()
     resolved_engine = normalize_gate_engine(engine)
     elapsed = lambda: round((perf_counter() - started) * 1000)
+    active_bundle = turn_intent_bundle if resolved_engine != "rules_only" else None
 
     if explicit_request or is_explicit_sticker_request(user_text):
         return GateDecision(True, "explicit_sticker_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
-    if is_text_only_request(user_text):
+    if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
 
-    tags = detect_suppressor_signals(user_text=user_text)
+    tags = detect_suppressor_signals(user_text=user_text, turn_intent_bundle=active_bundle)
     if tags:
         return GateDecision(False, tags[0], "tier1_rule", resolved_engine, suppressor_tags=tags, elapsed_ms=elapsed())
 
@@ -698,6 +750,7 @@ def evaluate_visual_scene_tier1(
     prompt_text: str = "",
     body_text: str = "",
     purpose: str = "",
+    visual_worthy: bool | None = None,
     diagnostic: bool = False,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
 ) -> GateDecision:
@@ -714,7 +767,7 @@ def evaluate_visual_scene_tier1(
     body = str(body_text or "").strip()
     purpose_clean = str(purpose or "").strip().lower()
 
-    if not thought and not prompt and not body and not purpose_clean:
+    if not thought and not prompt and not body and not purpose_clean and type(visual_worthy) is not bool:
         return GateDecision(True, "no_text_context", "default_allow", resolved_engine, elapsed_ms=elapsed())
 
     combined = "\n".join(part for part in (thought, body, prompt) if part)
@@ -728,6 +781,11 @@ def evaluate_visual_scene_tier1(
             suppressor_tags=tags,
             elapsed_ms=elapsed(),
         )
+
+    if type(visual_worthy) is bool:
+        if visual_worthy:
+            return GateDecision(True, "compose_visual_worthy_true", "compose_schema", resolved_engine, elapsed_ms=elapsed())
+        return GateDecision(False, "compose_visual_worthy_false", "compose_schema", resolved_engine, elapsed_ms=elapsed())
 
     def _has_visual(text: str) -> bool:
         return bool(text and (_VISUAL_SCENE_ZH_RE.search(text) or _VISUAL_SCENE_EN_RE.search(text)))
@@ -956,6 +1014,7 @@ async def evaluate_sticker_gate(
     reply_text: str = "",
     intent_text: str = "",
     laya_decision: Mapping[str, Any] | None = None,
+    turn_intent_bundle: Any = None,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     application=None,
     context=None,
@@ -969,15 +1028,21 @@ async def evaluate_sticker_gate(
     started = perf_counter()
     resolved_engine = normalize_gate_engine(engine)
     elapsed = lambda: round((perf_counter() - started) * 1000)
+    active_bundle = turn_intent_bundle if resolved_engine != "rules_only" else None
 
     if diagnostic:
         return GateDecision(True, "diagnostic_bypass", "explicit_override", resolved_engine, elapsed_ms=elapsed())
     if explicit_request or is_explicit_sticker_request(user_text):
         return GateDecision(True, "explicit_sticker_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
-    if is_text_only_request(user_text):
+    if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
 
-    tags = detect_suppressor_signals(user_text=user_text, reply_text=reply_text, intent_text=intent_text)
+    tags = detect_suppressor_signals(
+        user_text=user_text,
+        reply_text=reply_text,
+        intent_text=intent_text,
+        turn_intent_bundle=active_bundle,
+    )
     if tags:
         return GateDecision(
             False, tags[0], "tier1_rule", resolved_engine,
@@ -1059,6 +1124,7 @@ async def evaluate_visual_scene_gate(
     prompt_text: str = "",
     body_text: str = "",
     purpose: str = "",
+    visual_worthy: bool | None = None,
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     application=None,
     context=None,
@@ -1087,10 +1153,11 @@ async def evaluate_visual_scene_gate(
         prompt_text=prompt_text,
         body_text=body_text,
         purpose=purpose,
+        visual_worthy=visual_worthy,
         diagnostic=False,
         engine=resolved_engine,
     )
-    if not tier1.allow:
+    if not tier1.allow or tier1.tier == "compose_schema":
         return tier1
 
     if resolved_engine == "rules_only":
