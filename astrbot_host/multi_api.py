@@ -51,7 +51,6 @@ from .delivery_audit_api import DeliveryAuditWebAPI
 from .display_names import display_names
 from .identity_derivation import resolve_role_profile_name, role_display_name
 from .role_paths import HOST_PREFIX as PREFIX, role_legacy_paths
-from .performance_mode import performance_enabled, performance_status
 from .huawei_health.api import HuaweiHealthWebAPI
 
 
@@ -299,16 +298,6 @@ class MultiHostWebAPI:
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
 
-    async def api_performance(self):
-        from .http_etag import conditional_response
-        try:
-            self._admin()
-            return conditional_response({"status": "ok", "data": performance_status(
-                getattr(self.controller, "config", {}),
-                enabled=getattr(self.controller, "_performance_mode_enabled", None))}, req=request)
-        except TaskError as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
-
     def control(self, method, *, target=False):
         async def handle():
             try:
@@ -350,14 +339,8 @@ class MultiHostWebAPI:
             raise TaskError("host_web_api_unavailable", "this host does not support plugin Web APIs")
         routes = [
             (PREFIX + "/status", self.api_status, ["GET"], "Companion V2 multi-target status"),
-            (PREFIX + "/performance", self.api_performance, ["GET"], "Companion V2 page performance mode"),
         ]
         routes += LogWebAPI(self.controller).routes()
-        lite_mode = performance_enabled(getattr(self.controller, "config", {}))
-        self.controller._performance_mode_enabled = lite_mode
-        if lite_mode:
-            self._register_routes(register, routes)
-            return
         routes += PageWebAPI(self.controller).routes() + BrandIconWebAPI(self.controller).routes() + IntegrationWebAPI(self.controller).routes() + AcquaintanceWebAPI(self.controller).routes()
         routes += SemanticWebAPI(self.controller).routes()
         if self.setup is None:

@@ -39,6 +39,7 @@ from .settings import HostControlError
 PREFIX = "/astrbot_plugin_private_companion"
 DISPLAY_PREFERENCES_FILE = "dashboard_display_preferences.json"
 DISPLAY_PREFERENCES_KEYS = frozenset(("appearance", "followLight", "largeText"))
+OPTIONAL_DISPLAY_PREFERENCES_KEYS = frozenset(("liteRoom3D",))
 HINT_PREFERENCE_KEYS = frozenset(("memoryCompanion",))
 DISPLAY_APPEARANCE_VALUES = {
     "theme": frozenset(("courtyard", "dawn", "dusk", "night", "walnut", "contrast")),
@@ -79,7 +80,9 @@ def _valid_room_layout(layout):
 
 
 def _valid_display_preferences(value):
-    if type(value) is not dict or set(value) != DISPLAY_PREFERENCES_KEYS:
+    if (type(value) is not dict
+            or not DISPLAY_PREFERENCES_KEYS.issubset(value)
+            or set(value) - DISPLAY_PREFERENCES_KEYS - OPTIONAL_DISPLAY_PREFERENCES_KEYS):
         return False
     appearance = value["appearance"]
     if type(appearance) is not dict or set(appearance) != set(DISPLAY_APPEARANCE_VALUES):
@@ -87,6 +90,8 @@ def _valid_display_preferences(value):
     for name, options in DISPLAY_APPEARANCE_VALUES.items():
         if type(appearance[name]) is not str or appearance[name] not in options:
             return False
+    if "liteRoom3D" in value and type(value["liteRoom3D"]) is not bool:
+        return False
     return type(value["followLight"]) is bool and type(value["largeText"]) is bool
 
 
@@ -560,6 +565,8 @@ class PageWebAPI:
                                           for name in DISPLAY_APPEARANCE_VALUES},
                            "followLight": value["followLight"],
                            "largeText": value["largeText"]}
+            if "liteRoom3D" in value:
+                preferences["liteRoom3D"] = value["liteRoom3D"]
             async with self._display_preferences_lock:
                 def save():
                     rows = self._read_display_preferences()

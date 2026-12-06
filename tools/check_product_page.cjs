@@ -87,7 +87,6 @@ async function run({browser, outputDir, bridgePath, replyOnly=false, identityOnl
         {capability_id:'live',extension_id:'live',owner:'companion_v2',label:'直播与表演',version:'2.1.0',enabled:true,runtime_ready:true,assembled:true,installed_revision:1,installed_package_version:'2.1.0',status_connected:true,integration_state:'connected',reason:'V2 原生模块已启用'}],
       providers:[], summary:{connected_count:6,extension_ready_count:6,unassembled_extension_count:0,installed_count:0,missing_count:0}});
     if(endpoint==='staging/status')return {status:'error',message:'未找到该路由',data:{}};
-    if(endpoint==='host/performance')return ok({enabled:false,mode:'standard'});
     if(endpoint==='page/display-preferences')return ok({preferences:{}});
     if(endpoint==='setup/status')return ok({});
     if(endpoint==='host/status')return ok({mode:'multi',enabled:true,...internalIdentity,state:'new',accepting:false,

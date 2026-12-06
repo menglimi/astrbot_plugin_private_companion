@@ -1,40 +1,6 @@
 <!doctype html>
-<html data-companion-booting lang="zh-CN">
+<html lang="zh-CN">
 <head>
-  <style>
-    /* 首屏防闪：性能模式开关检查完成前不显示完整小屋 DOM。 */
-    html[data-companion-booting] body { visibility: hidden !important; }
-    .companion-performance-page {
-      box-sizing: border-box; min-height: 100vh; margin: 0; padding: 28px 18px;
-      display: grid; place-items: center; color: #243047;
-      background: radial-gradient(circle at 50% 0%, #eef5ff 0%, #f6f8fc 46%, #edf1f8 100%);
-      font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-    }
-    .companion-performance-card {
-      width: min(620px, 100%); box-sizing: border-box; padding: 26px 24px;
-      border: 1px solid rgba(87, 111, 153, .16); border-radius: 22px;
-      background: rgba(255, 255, 255, .92); box-shadow: 0 18px 50px rgba(43, 62, 94, .12);
-    }
-    .companion-performance-badge {
-      display: inline-flex; align-items: center; gap: 7px; margin-bottom: 14px;
-      padding: 5px 11px; border-radius: 999px; color: #176b55;
-      background: #e8f7f1; font-weight: 650; letter-spacing: .02em;
-    }
-    .companion-performance-card h1 { margin: 0 0 10px; font-size: 24px; line-height: 1.3; }
-    .companion-performance-card p { margin: 0 0 12px; color: #52627b; }
-    .companion-performance-card ul { margin: 16px 0 20px; padding-left: 21px; color: #40516d; }
-    .companion-performance-card li { margin: 7px 0; }
-    .companion-performance-actions { display: flex; flex-wrap: wrap; gap: 10px; }
-    .companion-performance-button {
-      appearance: none; border: 0; border-radius: 10px; padding: 10px 15px;
-      color: #fff; background: #2e6bd6; font: inherit; font-weight: 650; cursor: pointer;
-    }
-    .companion-performance-button.secondary { color: #2e5ca8; background: #e9f0fd; }
-    .companion-performance-note { margin-top: 14px; font-size: 12px; color: #7a879b; }
-    .companion-performance-actions a { color: inherit; text-decoration: none; }
-  </style>
-  <noscript><style>html[data-companion-booting] body { visibility: visible !important; }</style></noscript>
-
   <meta name="companion-api-host" content="astrbot_plugin_private_companion">
   <meta charset="UTF-8">
   <!-- The page is loaded inside AstrBot's sandboxed asset iframe.  A normal
@@ -71,6 +37,7 @@
         root.dataset.radius=read("companion-v2-radius",["sharp","standard","round"],"standard");
         root.dataset.typeScale=read("companion-v2-type-scale",["s","m","l","xl"],"m");
         root.dataset.motion=read("companion-v2-motion",["full","low","off"],"full");
+        if(localStorage.getItem("companion-v2-lite-room-3d")==="1")root.dataset.performanceMode="lite";
         /* 主题已在样式生效前写好，可以放行首屏。
            在此之前 body 保持 visibility:hidden，不出现默认主题一闪。 */
         root.dataset.themeReady="";
@@ -93,11 +60,7 @@
       root.dataset.roomBootGif=choices[Math.floor(Math.random()*choices.length)];
     })();
   </script>
-  <!-- 性能模式：完整小屋样式与脚本先放进惰性 template。宿主会照常重写
-       其中相对地址；只有确认官方配置未开启性能模式后才由 performance-gate.js
-       激活，低配置设备不会下载 3D 体素包和整套工作区脚本。 -->
-  <template id="companion-full-assets">
-    <link rel="stylesheet" href="bundle.css?v=5de846651975a3c4">
+  <link rel="stylesheet" href="bundle.css?v=5de846651975a3c4">
 
 
 
@@ -141,7 +104,7 @@
 
     <link rel="preload" href="assets/voxel-room.js?v=5eca6302bc5f" as="script">
     <script defer src="assets/lucide.min.js"></script>
-    <script defer src="assets/voxel-room.js?v=5eca6302bc5f" onload="document.documentElement.dataset.roomAsset=''" onerror="document.documentElement.dataset.roomAsset=''"></script>
+    <script defer src="assets/voxel-room.js?v=5eca6302bc5f" data-voxel-engine onload="document.documentElement.dataset.roomAsset=''" onerror="document.documentElement.dataset.roomAsset=''"></script>
     <script defer src="theme.js?v=c9edca4a8728"></script>
     <script defer src="shell.js?v=3e4e0a2a99d7"></script>
     <script defer src="page-guards.js?v=2bfc36d9ee90"></script>
@@ -150,7 +113,7 @@
     <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
     <script defer src="home-sidebar.js?v=3a2bd45ca259"></script>
     <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
-    <script defer src="product-page.js?v=604850571f89"></script>
+    <script defer src="product-page.js?v=036b1b67583a"></script>
     <script defer src="confirmation-dialog.js?v=29af9be97cf0"></script>
     <script defer src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script>
     <script defer src="native-extension-management.js?v=764074f5c068"></script>
@@ -180,11 +143,11 @@
          顶层函数还不存在，mountStage 里的两处回调因此必须惰性解析（见
          app.js 的注释）。tests/test_voxel_mount_callbacks.cjs 守住这个顺序。 -->
     <script defer src="phone-setup.js?v=a521f3a97fe7"></script>
-    <script defer src="search-engine.js?v=d64954c9be4c"></script>
+    <script defer src="search-engine.js?v=5b04a727956a"></script>
     <script defer src="layers-page.js?v=11cf048c2438"></script>
-    <script defer src="app.js?v=1768d81aa88c"></script>
+    <script defer src="app.js?v=9cd6f09202c5"></script>
     <script defer src="role-card.js?v=3c44c5e777c7"></script>
-    <script defer src="room-editor.js?v=21ba980a7a53"></script>
+    <script defer src="room-editor.js?v=45f085ac1b99"></script>
     <script defer src="memory-page.js?v=457d3902fb86"></script>
     <script defer src="contact-page.js?v=032ed732f4e1"></script>
     <script defer src="learning-page.js?v=e3e866a52744"></script>
@@ -216,17 +179,18 @@
     <script defer src="quota-workbench.js?v=62311698f04c"></script>
     <script defer src="models-page.js?v=1728240e62a4"></script>
     <script defer src="image-materials-page.js?v=04dfa58f3cc2"></script>
-    <script defer src="maintenance-page.js?v=b48ca6cc9c36"></script>
+    <script defer src="maintenance-page.js?v=0238f27ccf1b"></script>
     <script defer src="reply-diagnostics.js?v=96b326e1bb7c"></script>
     <script defer src="delivery-audit-panel.js?v=e249eeaf56a4"></script>
-    <script defer src="appearance-page.js?v=441eea7651ba"></script>
+    <script defer src="appearance-page.js?v=e64b171da05e"></script>
     <script defer src="backup-page.js?v=5b6d9db97791"></script>
     <script defer src="storage-page.js?v=16a629bc23ad"></script>
-    <script defer src="tuning-page.js?v=29de92077ae8"></script>
+    <script defer src="tuning-page.js?v=149d21b93e32"></script>
     <script defer src="understanding-page.js?v=f526cc7f0002"></script>
     <script defer src="module-ready.js?v=f8c28a5c4832"></script>
     <script>
         (function(){
+          function initBootGif(){
           var root=document.documentElement;
           var source=root.dataset.roomBootGif;
           var image=document.getElementById("roomBootGif");
@@ -271,10 +235,11 @@
             probe.src=candidate.src;
           }
           window.setTimeout(playNext,1900);
+          }
+          if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",initBootGif,{once:true});
+          else initBootGif();
         })();
     </script>
-  </template>
-  <script defer src="performance-gate.js?v=9d7a172c2e5d"></script>
 
   <!-- 配置控制台外壳。
        console.css 定义 .console / .console-section / .console-section-head /

@@ -689,10 +689,11 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     def _private_delivery_duplicate(self, event, target):
         """Whether the platform delivered this exact native message twice."""
-        message_id = getattr(getattr(event, "message_obj", None), "message_id", None)
-        if message_id is None or message_id == "":
+        raw_id = getattr(getattr(event, "message_obj", None), "message_id", None)
+        normalized_id = str(raw_id).strip() if raw_id is not None else ""
+        if not normalized_id or normalized_id.casefold() in {"none", "null"}:
             return False
-        key = (str(getattr(target, "target_id", "") or ""), str(message_id))
+        key = (str(getattr(target, "target_id", "") or ""), normalized_id)
         return self._private_delivery_dedup().duplicate(key)
 
     def _private_reply_followups(self):
@@ -3397,6 +3398,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.telegram_request import protect_telegram_request
         protect_telegram_request(event, req)
 
+    # Deterministic tool order prevents KV-cache prefix busts on AstrBot <= v4.29.4.
+    @filter.on_llm_request(priority=-1000002)
+    async def stabilize_companion_request_tool_order(self, event: AstrMessageEvent, req):
+        from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
+
+        canonicalize_request_tools(req)
+
     def _kv_prefix_guard(self):
         guard = getattr(self, "_kv_prefix_drift_guard", None)
         if guard is None:
@@ -3407,7 +3415,7 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     # Purely read-only observation after every request hook (including third-party
     # hooks and canonical tool sorting). Never mutates req and never touches SQLite.
-    @filter.on_llm_request(priority=-1000002)
+    @filter.on_llm_request(priority=-1000003)
     async def observe_companion_kv_prefix_drift(self, event: AstrMessageEvent, req):
         try:
             from .astrbot_host.dsh.provenance import is_internal

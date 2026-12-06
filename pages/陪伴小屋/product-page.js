@@ -349,13 +349,20 @@ window.CompanionProduct = (() => {
      localStorage 仍然保留：页面直接打开、或未来宿主放开 same-origin 时它仍是
      零延迟的首屏缓存。 */
   let preferencesTouched = 0, preferencesApplying = false, preferenceSaveTimer = null;
-  const displayPreferencesSnapshot = () => ({
-    appearance:{...appearance},
-    followLight:Boolean(followLight),
-    largeText:Boolean(window.CompanionDisplayPreferences?.largeText?.()),
-  });
+  const displayPreferencesSnapshot = () => {
+    const snapshot = {
+      appearance:{...appearance},
+      followLight:Boolean(followLight),
+      largeText:Boolean(window.CompanionDisplayPreferences?.largeText?.()),
+    };
+    if (typeof window.CompanionDisplayPreferences?.liteRoom3D === "function") {
+      snapshot.liteRoom3D = Boolean(window.CompanionDisplayPreferences.liteRoom3D());
+    }
+    return snapshot;
+  };
   const preferencesAreDefault = () => Object.entries(dimensions).every(([name, spec]) => appearance[name] === spec.fallback)
-    && !followLight && !window.CompanionDisplayPreferences?.largeText?.();
+    && !followLight && !window.CompanionDisplayPreferences?.largeText?.()
+    && !window.CompanionDisplayPreferences?.liteRoom3D?.();
   function scheduleDisplayPreferencesSave() {
     if (preferencesApplying || !bridgeReady) return;
     if (preferenceSaveTimer) clearTimeout(preferenceSaveTimer);
@@ -385,6 +392,9 @@ window.CompanionProduct = (() => {
       sendWorkspace({kind:"appearance",appearance:{...appearance}});
       if (typeof saved.largeText === "boolean") {
         window.CompanionDisplayPreferences?.setLargeText?.(saved.largeText);
+      }
+      if (typeof saved.liteRoom3D === "boolean") {
+        window.CompanionDisplayPreferences?.setLiteRoom3D?.(saved.liteRoom3D);
       }
     } finally { preferencesApplying = false; }
     return true;

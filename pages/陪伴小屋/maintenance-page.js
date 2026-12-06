@@ -2062,12 +2062,16 @@ window.CompanionMaintenancePage = (() => {
       '</tbody></table></div>';
   }
 
-  function recentRows(data) {
+  function recentRows(data, options = {}) {
     const rows = Array.isArray(data.recent) ? data.recent : [];
-    if (state.period === "total") return rows;
-    if (state.period === "date") return rows.filter(row => String(row.at || "").slice(0, 10) === selectedDay(data));
+    const period = options.period || state.period;
+    if (period === "all" || period === "total") return rows;
+    if (period === "date") {
+      const targetDay = options.day || selectedDay(data);
+      return rows.filter(row => String(row.at || "").slice(0, 10) === targetDay);
+    }
     const today = localDay(data.generated_at);
-    const days = state.period === "7d" ? 7 : state.period === "30d" ? 30 : 1;
+    const days = period === "7d" ? 7 : period === "30d" ? 30 : 1;
     const start = new Date(today + "T00:00:00");
     start.setDate(start.getDate() - days + 1);
     const startDay = localDay(start);
@@ -2078,7 +2082,10 @@ window.CompanionMaintenancePage = (() => {
   }
 
   function matchingRecent(data) {
-    let rows = recentRows(data);
+    let rows = recentRows(data, {
+      period: state.recentPeriod || "all",
+      day: state.recentDate || localDay(data.generated_at),
+    });
     if (state.traceFilter?.kind === "providers") rows = rows.filter(row => row.provider === state.traceFilter.key);
     if (state.traceFilter?.kind === "tasks") rows = rows.filter(row => row.kind === state.traceFilter.key);
     if (state.callFilter === "failed") rows = rows.filter(row => row.failure);
@@ -4504,7 +4511,9 @@ window.CompanionMaintenancePage = (() => {
       '<section class="maint-view" data-maint-view="efficiency"' + (state.activeMaintenanceNav === "efficiency" ? "" : " hidden") + '>' +
       replyEfficiencyMarkup(roleData.reply_efficiency) + '</section>' +
       '<section class="maint-view" data-maint-view="recent"' + (state.activeMaintenanceNav === "recent" ? "" : " hidden") + '><section class="maint-recent-panel" id="maint-recent" aria-labelledby="maint-recent-heading"><div class="maint-panel-heading"><div><span class="maint-eyebrow">追踪 / 03</span><h3 id="maint-recent-heading">最近调用</h3></div><div class="maint-trace-controls"><span class="maint-recent-count">' +
-      escapeHtml(recentSourceLabel) + ' · ' + number(recentMatches.length) + ' / ' + number(recentData?.recent?.length || 0) + ' 条</span><input type="search" data-call-search aria-label="搜索 Provider、任务、失败类型或日期" placeholder="筛 Provider / 任务 / 失败" value="' + escapeHtml(state.callQuery) + '"><select data-call-filter aria-label="筛选最近调用"><option value="all" ' + (state.callFilter === "all" ? "selected" : "") + '>全部记录</option><option value="failed" ' + (state.callFilter === "failed" ? "selected" : "") +
+      escapeHtml(recentSourceLabel) + ' · ' + number(recentMatches.length) + ' / ' + number(recentData?.recent?.length || 0) + ' 条</span><select data-recent-period aria-label="最近调用时间范围"><option value="all" ' + ((state.recentPeriod || "all") === "all" ? "selected" : "") + '>全部最近 80 条</option><option value="today" ' + (state.recentPeriod === "today" ? "selected" : "") + '>今日</option><option value="7d" ' + (state.recentPeriod === "7d" ? "selected" : "") + '>近 7 日</option><option value="date" ' + (state.recentPeriod === "date" ? "selected" : "") + '>按日期</option></select>' +
+      (state.recentPeriod === "date" ? '<input type="date" data-recent-date aria-label="选择最近调用日期" value="' + escapeHtml(state.recentDate || today) + '">' : "") +
+      '<input type="search" data-call-search aria-label="搜索 Provider、任务、失败类型或日期" placeholder="筛 Provider / 任务 / 失败" value="' + escapeHtml(state.callQuery) + '"><select data-call-filter aria-label="筛选最近调用"><option value="all" ' + (state.callFilter === "all" ? "selected" : "") + '>全部记录</option><option value="failed" ' + (state.callFilter === "failed" ? "selected" : "") +
       '>失败</option><option value="uncertain" ' + (state.callFilter === "uncertain" ? "selected" : "") + '>未确认</option><option value="cache-low" ' + (state.callFilter === "cache-low" ? "selected" : "") + '>低缓存命中</option></select>' +
       (state.traceFilter ? '<button type="button" class="maint-text-action" data-clear-trace>清除排行筛选</button>' : "") + '<button type="button" class="maint-text-action" data-toggle-calls>' + (state.showAllCalls ? "收起" : "查看更多") +
       '</button></div></div>' + (state.traceFilter ? '<div class="maint-trace-filter-note">已按排行筛选：' + escapeHtml(state.traceFilter.kind === "tasks" ? taskName(state.traceFilter.key) : state.traceFilter.key) + '</div>' : "") +
@@ -5389,6 +5398,8 @@ window.CompanionMaintenancePage = (() => {
     if (hour && state) {
       state.period = "date";
       state.selectedDate = hour.dataset.selectDay;
+      state.recentPeriod = "date";
+      state.recentDate = hour.dataset.selectDay;
       state.selectedHour = hour.dataset.selectHour;
       state.callFilter = "all";
       state.showAllCalls = true;
@@ -5553,6 +5564,14 @@ window.CompanionMaintenancePage = (() => {
     else if (target.matches("[data-image-action]")) { state.imageAction = target.value; state.imageTest = null; scheduleDiagnosticAutoClear(); }
     else if (target.matches("[data-proactive-purpose]")) { state.proactivePurpose = target.value; state.proactiveTest = null; state.proactiveNotice = ""; render(); }
     else if (target.matches("[data-call-filter]")) { state.callFilter = target.value; state.showAllCalls = target.value !== "all"; render(); }
+    else if (target.matches("[data-recent-period]")) {
+      state.recentPeriod = ["all", "today", "7d", "date"].includes(target.value) ? target.value : "all";
+      if (state.recentPeriod !== "date") state.selectedHour = "";
+      if (state.recentPeriod === "date" && !state.recentDate) state.recentDate = localDay(state.data?.generated_at);
+      render();
+    } else if (target.matches("[data-recent-date]")) {
+      if (target.value) { state.recentDate = target.value; state.recentPeriod = "date"; state.selectedHour = ""; render(); }
+    }
   }
 
   function input(event) {
@@ -5716,7 +5735,7 @@ window.CompanionMaintenancePage = (() => {
       tokenSource: "companion", tokenTrendMode: "daily", tokenBreakdown: "providers", tokenDetailView: "daily",
       activeMaintenanceNav: requestedNav || "overview",
       onViewChange: typeof options.onViewChange === "function" ? options.onViewChange : null,
-      period: "today", selectedDate: localDay(), selectedHour: "", category: isDeliveryTarget ? "delivery" : "all", severity: "all", callFilter: "all",
+      period: "today", selectedDate: localDay(), recentPeriod: "all", recentDate: localDay(), selectedHour: "", category: isDeliveryTarget ? "delivery" : "all", severity: "all", callFilter: "all",
       callQuery: "", traceFilter: null, showAllCalls: false, modelStatus: null, openReplySamples: new Set(),
       promptQuery: "", promptMode: "all", promptGroup: "all", promptSelectedKind: "",
       promptSelectedSection: "task_prompt", promptView: "edit", promptRuleKey: "",

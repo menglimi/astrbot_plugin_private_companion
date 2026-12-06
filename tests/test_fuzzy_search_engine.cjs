@@ -437,7 +437,7 @@ test("extractDedicatedAllFeatureRows matches real backend shapes for reply, stat
     selfReviewPayload: { enabled: true },
     catalogPayload: {
       plugin_config: [
-        { path: "performance.enabled", section: "performance", section_title: "性能模式", label: "启用性能模式", type: "bool", current_value: false },
+        { path: "storage.auto_backup_enabled", section: "storage", section_title: "存储与备份", label: "启用自动备份", type: "bool", current_value: false },
       ],
     },
   });
@@ -454,7 +454,7 @@ test("extractDedicatedAllFeatureRows matches real backend shapes for reply, stat
   assert.equal(byKey.get("host_options.poke.enabled")?.value, false);
   assert.equal(byKey.get("host_options.forward_intake.enabled")?.value, true);
   assert.equal(byKey.get("self_review.enabled")?.value, true);
-  assert.equal(byKey.get("plugin_global.performance.enabled")?.value, false);
+  assert.equal(byKey.get("plugin_global.storage.auto_backup_enabled")?.value, false);
   assert.equal(rows.length, 12);
 });
 

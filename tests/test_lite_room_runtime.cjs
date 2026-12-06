@@ -31,10 +31,9 @@ function cottage({mode = 'lite', hash = '#life', engineLoaded = false, hidden = 
   const document = {
     documentElement: {dataset: {performanceMode: mode}}, body: element(), hidden,
     addEventListener(name, cb) { (listeners[name] ||= []).push(cb); },
-    getElementById(id) { return id === 'companion-full-assets'
-      ? {content: {querySelector: s => s === 'script[data-voxel-engine]' ? {src: engineURL} : null}}
-      : nodes['#' + id] || null; },
+    getElementById(id) { return nodes['#' + id] || null; },
     querySelector(s) {
+      if (s === 'script[data-voxel-engine]') return {src: engineURL};
       if (s === '.room-stage canvas') return events.mounts > events.disposals ? canvas : null;
       if (s === '#roomEditor') return nodes['#shellSide'].innerHTML.includes('id="roomEditor"') ? editor : null;
       if (s === '[data-home-agenda-clock]') return nodes['#shellSide'].innerHTML.includes('data-home-agenda-clock') ? directoryCount : null;

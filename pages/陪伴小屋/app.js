@@ -1,7 +1,7 @@
 'use strict';
 const product = window.CompanionProduct;
-// The startup gate fixes this mode before the app loads. Standalone previews use full mode.
-const litePerformanceMode = document.documentElement?.dataset?.performanceMode === 'lite';
+// Purely client-side 3D cottage render toggle; never disables settings, workspaces, or Web APIs.
+let litePerformanceMode = document.documentElement?.dataset?.performanceMode === 'lite';
 /* 房间陈设的存储键。接上宿主后按「安装 + 会话对象 + 角色」隔离——同一份
    布局不能串到另一个对象身上。独立预览继续读取原来的浏览器存储键。 */
 const layoutKey = () => product.scopeKey() || 'local-room-layout';
@@ -228,6 +228,35 @@ window.CompanionDisplayPreferences={
   largeText:()=>Boolean(state.largeText),
   setLargeText(value){state.largeText=Boolean(value);updateAppearance();persist();
     window.CompanionProduct?.displayPreferencesChanged?.();return state.largeText;},
+  liteRoom3D:()=>Boolean(litePerformanceMode),
+  setLiteRoom3D(value){
+    const next=Boolean(value),changed=next!==litePerformanceMode;
+    litePerformanceMode=next;
+    const rootEl=document.documentElement;
+    if(rootEl?.dataset){
+      if(next)rootEl.dataset.performanceMode='lite';
+      else delete rootEl.dataset.performanceMode;
+    }
+    try{localStorage.setItem('companion-v2-lite-room-3d',next?'1':'0');}catch{}
+    updateAppearance();
+    if(changed){
+      if(next){
+        if(!arrangementDraft&&voxelController){
+          try{voxelController.dispose?.();}catch{}
+          voxelController=null;
+          stageMounted=false;
+        }
+        if(rootEl?.dataset)rootEl.dataset.roomReady='';
+      }else if(!arrangementDraft&&!stageMounted&&$('[data-voxel-room]')){
+        mountStage();
+      }
+      armHomeAgendaClock();
+      if(typeof renderShellSide==='function')renderShellSide();
+      if(typeof updateFurnitureDirectory==='function')updateFurnitureDirectory();
+    }
+    window.CompanionProduct?.displayPreferencesChanged?.();
+    return litePerformanceMode;
+  },
 };
 function navHref(next,tab='',subtab=''){
   const path='#'+next+(tab&&tab!=='home'&&tab!=='host'?'/'+tab:'');
@@ -5356,7 +5385,7 @@ const allFeatureDomainNotes={
   '学习与成长':'私聊与群聊表达学习、记忆整理策略、每日复盘及技能成长模拟。',
   '用户关系与准入':'熟人卡、跨窗口在场、新用户默认权限与未绑定陌生号婉拒。',
   '理解、知识与感知':'图片/视频/文件/网页理解、撤回转写、屏幕解读、历法感知、手机操作授权与世界知识。',
-  '全局检索与预算':'插件安装全局的表情检索策略、性能模式、自动备份与每日模型预算总闸。',
+  '全局检索与预算':'插件安装全局的表情检索策略、性能调优、自动备份与每日模型预算总闸。',
   '其他功能':'来自配置但暂未归入固定分组的开关。',
 };
 const allFeatureDomainSections={
@@ -5652,7 +5681,7 @@ function extractDedicatedAllFeatureRows({replyPayload,statePayload,memoryPayload
   /* 7. 插件全局 _conf_schema.json 核心布尔开关（去重已在上面展示的 poke/segmentation/soft_limit） */
   if(Array.isArray(catalogPayload?.plugin_config)){
     const globalAllow=new Set([
-      'performance.enabled','storage.auto_backup_enabled','multi_host.enabled',
+      'storage.auto_backup_enabled','multi_host.enabled',
       'model.fallback_on_refusal','model.streaming','runtime.enable_daily_model_hard_limit',
     ]);
     for(const item of catalogPayload.plugin_config){
