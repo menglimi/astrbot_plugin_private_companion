@@ -15,7 +15,7 @@ from .media.reply import reply_manifest
 from .reply_preparation import observed_statements, prepare_reply
 from .markdown_stream_state import has_unclosed_inline_or_table
 from .segment_control import controlled_parts
-from .segmentation import part_gap_seconds
+from .segmentation import SegmentationPolicy, part_gap_seconds
 
 
 logger = getLogger(__name__)
@@ -30,7 +30,7 @@ def validate_stream(messages, batch, context, at, *, final=False):
     if stream is None or stream["state"] != "open" or stream["call_id"] != batch["call_id"]:
         raise TaskError("message_stream_closed", "only an open original stream may append or send parts")
     captured = json.loads(batch["contributions_json"]).get("reply_settings", {})
-    if captured.get("settings", {}).get("streaming_mode", "buffered") != "incremental":
+    if captured.get("settings", {}).get("streaming_mode", SegmentationPolicy.streaming_mode) != "incremental":
         raise TaskError("message_stream_unavailable", "this sealed turn did not select incremental delivery")
     generation = require(messages.tasks.read(context, batch["generation_task_id"]))
     if generation.state != "running":

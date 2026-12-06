@@ -403,7 +403,7 @@ class SegmentationPolicy:
     min_segment_chars: int = 5
     max_segments: int = 5
     prompt: str = ""
-    streaming_mode: str = "buffered"
+    streaming_mode: str = "incremental"
 
     def __post_init__(self):
         if any(type(value) is not bool for value in (self.enabled, self.llm_controlled,

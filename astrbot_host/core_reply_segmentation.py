@@ -1,10 +1,15 @@
 """Complete native reply segmentation while retaining AstrBot delivery."""
 
+import ast
 import asyncio
 from collections.abc import Mapping
-from dataclasses import fields
+import copy
+from dataclasses import fields, is_dataclass, replace
+import inspect
 import logging
 import re
+import textwrap
+import weakref
 
 from astrbot.core.message.components import Node, Plain, Record
 from astrbot.core.message.message_event_result import MessageChain
@@ -78,11 +83,6 @@ def segmentation_instruction(event, request=None):
     if not segment or not segment["policy"].enabled:
         return ""
     policy = segment["policy"]
-    request_streaming = (getattr(request, "enable_streaming", False) is True
-                         or getattr(request, "stream", False) is True)
-    if (request_streaming
-            or getattr(event, "get_extra", lambda *_: None)("enable_streaming") is True):
-        return ""
     prepared = core.get("prepared") or {}
     if not policy.llm_controlled:
         return ""
@@ -499,6 +499,8 @@ def prepare_core_reply_segmentation(event):
             finally:
                 if state["stopped"] or core.get("reply_interrupted") or state["sent"] >= count:
                     await cancel_core_voice_segment_prefetch(core)
+                    from .core_reply_reaction_delivery import cancel_core_reaction_prefetch
+                    cancel_core_reaction_prefetch(core)
                 core.pop("voice_segment_index", None)
                 core.pop("voice_segment_count", None)
                 core.pop("outbound_first_text_segment", None)
@@ -542,6 +544,8 @@ def prepare_core_reply_segmentation(event):
                     break
         finally:
             await cancel_core_voice_segment_prefetch(core)
+            from .core_reply_reaction_delivery import cancel_core_reaction_prefetch
+            cancel_core_reaction_prefetch(core)
         return result
 
     state["wrapper"] = send_parts
@@ -551,24 +555,366 @@ def prepare_core_reply_segmentation(event):
     event.send = send_parts
 
 
-def prepare_core_reply_streaming_boundary(event):
-    """Prepare downstream managed streaming for segmented private replies.
+_GEMINI_UNPATCHED_CACHE: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakKeyDictionary()
 
-    Upstream SSE streaming stays enabled so long thinking turns keep the relay
-    connection alive; downstream delivery handles incremental bubble flushing
-    or buffered full-turn post-processing without forcing ``enable_streaming=False``.
+
+def _node_mentions_function_call(node) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Attribute) and child.attr == "function_call":
+            return True
+    return False
+
+
+def _body_terminates_stream_early(stmts) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Return, ast.Break)):
+            return True
+        if isinstance(stmt, ast.Assign):
+            if (isinstance(stmt.value, ast.Constant) and stmt.value.value is True
+                    and any(isinstance(target, ast.Name) and target.id == "finished"
+                            for target in stmt.targets)):
+                return True
+    return False
+
+
+def _is_unpatched_gemini_provider(provider) -> bool:
+    """Detect stock AstrBot ProviderGoogleGenAI lacking batched stream tool calls."""
+    if provider is None:
+        return False
+    cls = type(provider)
+    if not any(base.__name__ == "ProviderGoogleGenAI" for base in cls.__mro__):
+        return False
+    explicit = getattr(provider, "supports_batched_stream_tool_calls", None)
+    if explicit is True:
+        return False
+    if explicit is False:
+        return True
+    try:
+        cached = _GEMINI_UNPATCHED_CACHE.get(cls)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+    unpatched = False
+    query_stream = getattr(cls, "_query_stream", None) or getattr(provider, "_query_stream", None)
+    if callable(query_stream):
+        try:
+            source = textwrap.dedent(inspect.getsource(query_stream))
+            tree = ast.parse(source)
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.If)
+                        and _node_mentions_function_call(node.test)
+                        and _body_terminates_stream_early(node.body)):
+                    unpatched = True
+                    break
+        except (OSError, TypeError, SyntaxError, IndentationError):
+            unpatched = False
+    try:
+        _GEMINI_UNPATCHED_CACHE[cls] = unpatched
+    except TypeError:
+        pass
+    return unpatched
+
+
+def _resolve_active_provider(astrbot_context, umo=None):
+    if astrbot_context is None:
+        return None
+    getter = getattr(astrbot_context, "get_using_provider", None)
+    if not callable(getter):
+        return None
+    try:
+        return getter(umo=umo)
+    except TypeError:
+        try:
+            return getter(umo)
+        except Exception:
+            try:
+                return getter()
+            except Exception:
+                return None
+    except Exception:
+        return None
+
+
+def _host_streaming_response_enabled(astrbot_context, umo=None) -> bool:
+    if astrbot_context is None:
+        return False
+    getter = getattr(astrbot_context, "get_config", None)
+    if not callable(getter):
+        return False
+    try:
+        config = getter(umo=umo) if umo is not None else getter()
+    except TypeError:
+        try:
+            config = getter()
+        except Exception:
+            return False
+    except Exception:
+        return False
+    if not hasattr(config, "get"):
+        return False
+    provider_settings = config.get("provider_settings")
+    if isinstance(provider_settings, Mapping):
+        return provider_settings.get("streaming_response") is True
+    return False
+
+
+def _session_has_tools_attached(event, core, prepared) -> bool:
+    if isinstance(prepared, Mapping) and type(prepared.get("tools_attached")) is bool:
+        return prepared["tools_attached"]
+    getter = getattr(event, "get_extra", None)
+    req = getter("provider_request") if callable(getter) else None
+    req_tools = getattr(req, "func_tool", None)
+    if req_tools is not None:
+        empty_fn = getattr(req_tools, "empty", None)
+        if callable(empty_fn):
+            try:
+                if not bool(empty_fn()):
+                    return True
+            except Exception:
+                return True
+        elif getattr(req_tools, "tools", None):
+            return True
+    astrbot_context = core.get("astrbot_context") if isinstance(core, Mapping) else None
+    get_mgr = getattr(astrbot_context, "get_llm_tool_manager", None)
+    manager_inspected = False
+    if callable(get_mgr):
+        try:
+            manager = get_mgr()
+        except Exception:
+            manager = None
+        if manager is not None:
+            manager_inspected = True
+            full_set_fn = getattr(manager, "get_full_tool_set", None)
+            if callable(full_set_fn):
+                try:
+                    tool_set = full_set_fn()
+                    empty_fn = getattr(tool_set, "empty", None)
+                    if callable(empty_fn):
+                        if not bool(empty_fn()):
+                            return True
+                    elif getattr(tool_set, "tools", None):
+                        return True
+                except Exception:
+                    return True
+            func_list = getattr(manager, "func_list", None)
+            if isinstance(func_list, (list, tuple, set)):
+                if any(getattr(tool, "active", True) for tool in func_list):
+                    return True
+            tools_attr = getattr(manager, "tools", None)
+            if isinstance(tools_attr, (list, tuple, set, dict)):
+                items = tools_attr.values() if isinstance(tools_attr, dict) else tools_attr
+                if any(getattr(tool, "active", True) for tool in items):
+                    return True
+    if isinstance(prepared, Mapping):
+        channel = prepared.get("channel")
+        if channel == "private":
+            profile = prepared.get("private_tool_profile")
+            if profile == "none":
+                return False
+            if profile == "custom" and not prepared.get("private_tool_groups"):
+                return False
+            if core.get("application") is not None:
+                return True
+        elif channel == "group":
+            if core.get("application") is not None:
+                return True
+    return not manager_inspected and core.get("application") is not None
+
+
+def _effective_streaming_preference(core, prepared) -> bool | None:
+    """Return explicit window streaming preference (True/False), or None when unconfigured."""
+    seg_state = (core.get("_reply_segmentation") or core.get("_group_segmentation")
+                 if isinstance(core, Mapping) else None)
+    if isinstance(seg_state, Mapping):
+        settings = seg_state.get("settings")
+        if isinstance(settings, Mapping) and "streaming" in settings and type(settings.get("streaming")) is bool:
+            return settings["streaming"]
+    if isinstance(prepared, Mapping):
+        settings = prepared.get("segmentation_settings")
+        if isinstance(settings, Mapping) and "streaming" in settings and type(settings.get("streaming")) is bool:
+            return settings["streaming"]
+        if type(prepared.get("streaming")) is bool:
+            return prepared["streaming"]
+        if type(prepared.get("model_streaming")) is bool:
+            return prepared["model_streaming"]
+    return None
+
+
+def _effective_streaming_enabled(core, prepared) -> bool:
+    return _effective_streaming_preference(core, prepared) is True
+
+
+def inspect_provider_streaming_safety(astrbot_context, *, umo=None, tools_attached: bool = True) -> dict:
+    """Inspect whether the active provider can safely accept forced streaming with tools."""
+    provider = _resolve_active_provider(astrbot_context, umo=umo)
+    unpatched_gemini = _is_unpatched_gemini_provider(provider)
+    host_streaming = _host_streaming_response_enabled(astrbot_context, umo=umo)
+    guarded = bool(unpatched_gemini and tools_attached and not host_streaming)
+    hint = ""
+    if unpatched_gemini and tools_attached:
+        if host_streaming:
+            hint = "当前会话使用旧版 Gemini 流式适配器并开启了宿主全局流式；已尊重宿主设置。"
+        else:
+            hint = "当前会话使用尚未修复多工具流式合批的 Gemini 适配器，已保留非流式请求以免工具调用被截断。"
+    return {
+        "provider_type": type(provider).__name__ if provider is not None else "",
+        "unpatched_gemini": unpatched_gemini,
+        "tools_attached": bool(tools_attached),
+        "host_streaming_response": host_streaming,
+        "safe_to_bridge": not guarded,
+        "guarded": guarded,
+        "hint": hint,
+    }
+
+
+def streaming_boundary_status(event) -> dict | None:
+    """Return the streaming boundary diagnostic snapshot recorded on *event*, if any."""
+    getter = getattr(event, "get_extra", None)
+    core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    status = core.get("_streaming_boundary") if isinstance(core, Mapping) else None
+    return dict(status) if isinstance(status, Mapping) else None
+
+
+def _has_active_voice_for_turn(prepared) -> bool:
+    return isinstance(prepared, Mapping) and isinstance(prepared.get("voice_reply_policy"), VoiceReplyPolicy)
+
+
+def _has_active_reaction_for_turn(core, prepared) -> bool:
+    reaction = core.get("_reaction_reply") if isinstance(core, Mapping) else None
+    if isinstance(reaction, Mapping) and "enabled" in reaction:
+        return bool(reaction.get("enabled"))
+    return bool(isinstance(prepared, Mapping) and prepared.get("reaction_reply_enabled"))
+
+
+def _bypass_event_platform_meta_for_managed_stream(event, core) -> bool:
+    """Safely enable streaming on ONLY this event's platform_meta without mutating shared adapter metadata."""
+    meta = getattr(event, "platform_meta", None)
+    if meta is None or getattr(meta, "support_streaming_message", False):
+        return False
+    if is_dataclass(meta):
+        patched = replace(meta, support_streaming_message=True)
+    else:
+        try:
+            patched = copy.copy(meta)
+        except Exception:
+            return False
+        if patched is meta:
+            return False
+        try:
+            setattr(patched, "support_streaming_message", True)
+        except Exception:
+            return False
+    if "_orig_platform_meta" not in core:
+        core["_orig_platform_meta"] = meta
+    try:
+        event.platform_meta = patched
+    except Exception:
+        return False
+    return True
+
+
+def prepare_core_reply_streaming_boundary(event):
+    """Bridge window streaming preference and prepare downstream managed streaming.
+
+    - Bridges effective ``conversation.presentation.streaming`` (or ``model.streaming``)
+      to AstrBot's per-event ``enable_streaming=True`` when unset, guarded against
+      unpatched stock ``ProviderGoogleGenAI`` + attached tools (AstrBot #11185).
+    - Replaces ONLY this event's ``platform_meta`` with ``support_streaming_message=True``
+      when Companion manages the downstream stream so stock AstrBot's
+      ``unsupported_streaming_strategy == "turn_off"`` never swallows QQ streaming.
+    - Leaves ``enable_streaming=False`` untouched when explicitly disabled.
     """
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-    state = (core.get("_reply_segmentation") if isinstance(core, dict) else None)
-    if (not state or state["prepared"].get("channel") != "private"
-            or not state["policy"].enabled):
+    if not isinstance(core, dict):
         return
-    core["_managed_private_stream"] = True
+    prepared = core.get("prepared")
+    if not isinstance(prepared, Mapping):
+        return
+    from .core_reply_voice import prepare_core_reply_voice
+    prepare_core_reply_voice(event)
+
+    state = core.get("_reply_segmentation") or core.get("_group_segmentation")
+    if (isinstance(state, Mapping) and prepared.get("channel") == "private"
+            and getattr(state.get("policy"), "enabled", False)):
+        core["_managed_private_stream"] = True
+
     getter = getattr(event, "get_extra", None)
+    setter = getattr(event, "set_extra", None)
     previous = getter("enable_streaming") if callable(getter) else None
-    logger.debug("[CompanionV2] 私聊分段由下游托管流式处理 event_ref=%s upstream_streaming=%s streaming_mode=%s",
-                 state["prepared"].get("event_ref", "unknown"), previous,
-                 getattr(state["policy"], "streaming_mode", "buffered"))
+    window_pref = _effective_streaming_preference(core, prepared)
+    window_streaming = window_pref is True
+    umo = getattr(event, "unified_msg_origin", None)
+    astrbot_context = core.get("astrbot_context")
+    tools_attached = _session_has_tools_attached(event, core, prepared)
+    safety = inspect_provider_streaming_safety(
+        astrbot_context, umo=umo, tools_attached=tools_attached
+    )
+    bridged = False
+    mode = "unchanged"
+    reason = "host_default"
+    if window_pref is True and previous is None:
+        if safety["guarded"]:
+            mode = "guarded_non_streaming"
+            reason = "unpatched_gemini_tools_streaming_guard"
+            logger.info(
+                "[CompanionV2] 检测到未修复多工具合批的 Gemini 流式适配器，保留非流式请求 event_ref=%s",
+                prepared.get("event_ref", "unknown"),
+            )
+        elif safety["unpatched_gemini"] and safety["tools_attached"] and safety["host_streaming_response"]:
+            mode = "host_streaming_respected"
+            reason = "unpatched_gemini_tools_host_streaming_on"
+        elif callable(setter):
+            setter("enable_streaming", True)
+            bridged = True
+            mode = "bridged"
+            reason = "window_streaming_enabled"
+    elif window_pref is False and previous is None:
+        if callable(setter):
+            setter("enable_streaming", False)
+            bridged = True
+        mode = "window_disabled"
+        reason = "window_streaming_disabled"
+    elif previous is False:
+        mode = "explicit_disabled"
+        reason = "event_enable_streaming_false"
+    elif previous is True:
+        mode = "explicit_enabled"
+        reason = "event_enable_streaming_true"
+
+    effective_streaming = getter("enable_streaming") if callable(getter) else previous
+    managed = uses_managed_core_stream(event)
+    platform_meta_bypassed = False
+    should_bypass_meta = (
+        managed
+        and effective_streaming is not False
+        and not safety["guarded"]
+        and (effective_streaming is True or safety["host_streaming_response"])
+    )
+    if should_bypass_meta:
+        platform_meta_bypassed = (
+            _bypass_event_platform_meta_for_managed_stream(event, core)
+            or ("_orig_platform_meta" in core)
+        )
+
+    core["_streaming_boundary"] = {
+        "window_streaming": window_streaming,
+        "previous_enable_streaming": previous,
+        "effective_enable_streaming": effective_streaming,
+        "bridged": bridged,
+        "mode": mode,
+        "reason": reason,
+        "managed_stream": managed,
+        "platform_meta_bypassed": platform_meta_bypassed,
+        "gemini_guard_active": bool(safety["unpatched_gemini"] and safety["tools_attached"]),
+        "hint": safety["hint"],
+    }
+    policy = state.get("policy") if isinstance(state, Mapping) else None
+    logger.debug(
+        "[CompanionV2] 流式边界准备完成 event_ref=%s mode=%s managed=%s meta_bypass=%s streaming_mode=%s",
+        prepared.get("event_ref", "unknown"), mode, managed, platform_meta_bypassed,
+        getattr(policy, "streaming_mode", "incremental") if policy is not None else "none",
+    )
 
 
 def _group_under_concurrent_pressure(event):
@@ -650,7 +996,13 @@ def uses_managed_group_stream(event):
              if isinstance(core, dict) else None)
     getter = getattr(event, "get_platform_name", None)
     platform = getter() if callable(getter) else getattr(getattr(event, "platform_meta", None), "name", None)
-    return bool(state and state["prepared"].get("channel") == "group" and platform == "aiocqhttp")
+    if not (state and state["prepared"].get("channel") == "group" and platform == "aiocqhttp"):
+        return False
+    policy = state.get("policy")
+    if getattr(policy, "enabled", False):
+        return True
+    prepared = state.get("prepared")
+    return _has_active_voice_for_turn(prepared) or _has_active_reaction_for_turn(core, prepared)
 
 
 def uses_managed_core_stream(event):
@@ -659,7 +1011,9 @@ def uses_managed_core_stream(event):
     Covers QQ (aiocqhttp) private & group segmented turns, private segmentation
     on any platform, and turns with active voice or reaction policies so
     upstream SSE stays alive while downstream owns tag filtering, bubble
-    delivery, voice synthesis and reaction stickers.
+    delivery, voice synthesis and reaction stickers. When segmentation is
+    disabled and neither voice nor reaction is active for this turn, native
+    AstrBot ``send_streaming`` passes straight through without buffering.
     """
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(core, dict):
@@ -668,16 +1022,18 @@ def uses_managed_core_stream(event):
     if not isinstance(prepared, Mapping):
         return False
     seg_state = core.get("_reply_segmentation") or core.get("_group_segmentation")
+    policy = seg_state.get("policy") if isinstance(seg_state, Mapping) else None
+    seg_enabled = bool(getattr(policy, "enabled", False))
     getter = getattr(event, "get_platform_name", None)
     platform = getter() if callable(getter) else getattr(getattr(event, "platform_meta", None), "name", None)
-    if seg_state is not None:
+    if seg_enabled:
         if platform == "aiocqhttp":
             return True
-        if prepared.get("channel") == "private" and getattr(seg_state.get("policy"), "enabled", False):
+        if prepared.get("channel") == "private":
             return True
-    if isinstance(prepared.get("voice_reply_policy"), VoiceReplyPolicy):
+    if _has_active_voice_for_turn(prepared):
         return True
-    if prepared.get("reaction_reply_enabled"):
+    if _has_active_reaction_for_turn(core, prepared):
         return True
     return False
 
@@ -719,7 +1075,7 @@ def core_stream_requires_buffering(event):
     policy = seg_state.get("policy")
     if policy is None or not getattr(policy, "enabled", False):
         return True
-    if getattr(policy, "streaming_mode", "buffered") != "incremental":
+    if getattr(policy, "streaming_mode", "incremental") != "incremental":
         return True
     reaction = core.get("_reaction_reply")
     if isinstance(reaction, dict) and reaction.get("enabled"):

@@ -83,8 +83,9 @@ def static_voice_reply_policy(prepared):
     """
     if not isinstance(prepared, Mapping):
         return None
-    if "configured_voice_reply_policy" in prepared:
-        return prepared.get("configured_voice_reply_policy")
+    configured = prepared.get("configured_voice_reply_policy")
+    if configured is not None:
+        return configured
     return prepared.get("voice_reply_policy")
 
 
@@ -1056,6 +1057,30 @@ def _observe_voice_prefetch_completion(task):
         task.exception()
 
 
+def _strip_singing_preserving_lang(speech):
+    from companion_v2.conversation.voice_reply import AuthoredSpeech
+
+    lang = getattr(speech, "lang", "")
+    cleaned = strip_singing_provider_cue(speech)
+    if lang and cleaned:
+        return AuthoredSpeech(cleaned, lang=lang)
+    return cleaned
+
+
+def _join_whole_speech_parts(speech_parts, *, singsing=False):
+    from companion_v2.conversation.voice_reply import AuthoredSpeech
+
+    joined = "\n".join(speech_parts).strip()
+    if not joined:
+        return ""
+    if singsing:
+        joined = strip_singing_provider_cue(joined).strip()
+    langs = {getattr(item, "lang", "") for item in speech_parts if getattr(item, "lang", "")}
+    if len(langs) == 1 and joined:
+        return AuthoredSpeech(joined, lang=next(iter(langs)))
+    return joined
+
+
 def _schedule_whole_reply_prefetch(
     prefetch, event, core, prepared, policy, *, bucket, singsing, renderer, authorize,
 ):
@@ -1066,19 +1091,32 @@ def _schedule_whole_reply_prefetch(
         if authored.get("singing"):
             return
         preview["_voice_authored"] = dict(authored, used=authored["used"].copy())
+    visible_parts = list(bucket["visible"])
     speech_parts = list(bucket["speech"])
     parts = prefetch["parts"]
     for part in parts[1:]:
+        _turn_instructions(event, part)
         extracted = _extract_segment_speech(
             preview, part, policy, singsing=singsing, whole=True, prepared=prepared,
         )
         if extracted["skip_state"] is not None or extracted["singing"]:
             return
+        if extracted["visible"].strip():
+            visible_parts.append(extracted["visible"])
         if extracted["segment_speech"]:
             speech_parts.append(extracted["segment_speech"])
-    speech = "\n".join(speech_parts).strip()
-    if singsing:
-        speech = strip_singing_provider_cue(speech)
+    speech = _join_whole_speech_parts(speech_parts, singsing=singsing)
+    if not speech:
+        return
+    prefetch_gate = _evaluate_prepared_voice_delivery_gate(
+        prepared,
+        reply_text="\n".join(visible_parts).strip(),
+        policy=policy,
+        singing=False,
+        authored_spans=bool(isinstance(core, dict) and core.get("_voice_authored")),
+    )
+    if not prefetch_gate.allow:
+        return
     chunks = speech_chunks(speech, policy.max_speech_chars, max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS)
     if not chunks:
         return
@@ -1144,19 +1182,12 @@ def _schedule_remaining_segment_prefetch(
             }
             continue
         if singsing:
-            speech = strip_singing_provider_cue(speech)
-        prefetch_gate = evaluate_voice_delivery_gate(
-            user_text=_prepared_user_text(prepared),
+            speech = _strip_singing_preserving_lang(speech)
+        prefetch_gate = _evaluate_prepared_voice_delivery_gate(
+            prepared,
             reply_text=extracted["visible"],
             policy=policy,
-            primary_mention=bool(isinstance(prepared, Mapping) and (
-                prepared.get("voice_primary_mention") or prepared.get("voice_explicit_request")
-            )),
             singing=extracted["singing"],
-            laya_decision=prepared.get("laya_decision") if isinstance(prepared, Mapping) else None,
-            engine=normalize_gate_engine(
-                prepared.get("multimodal_gate_engine") if isinstance(prepared, Mapping) else None
-            ),
             authored_spans=bool(isinstance(core, dict) and core.get("_voice_authored")),
         )
         if not prefetch_gate.allow:
@@ -1336,7 +1367,7 @@ async def prepare_core_reply_voice_message(
             note["state"] = "segment_deferred"
             return cleaned_message
         visible = "\n".join(bucket["visible"]).strip()
-        speech = "\n".join(bucket["speech"]).strip()
+        speech = _join_whole_speech_parts(bucket["speech"], singsing=singsing)
         singing = bucket.get("singing", False)
         core.pop("_voice_whole_segments", None)
         if not speech:
@@ -1357,22 +1388,13 @@ async def prepare_core_reply_voice_message(
             logger.info("[CompanionV2][media] stage=delivery event_ref=%s media=voice state=%s segment=%s/%s",
                         prepared.get("event_ref", "unknown"), note["state"], segment_index + 1, segment_count)
             return cleaned_message
-    if singsing:
-        speech = strip_singing_provider_cue(speech)
-    user_text = _prepared_user_text(prepared)
-    engine = normalize_gate_engine(
-        prepared.get("multimodal_gate_engine") if isinstance(prepared, Mapping) else None
-    )
-    delivery_gate = evaluate_voice_delivery_gate(
-        user_text=user_text,
+        if singsing:
+            speech = _strip_singing_preserving_lang(speech)
+    delivery_gate = _evaluate_prepared_voice_delivery_gate(
+        prepared,
         reply_text=visible,
         policy=policy,
-        primary_mention=bool(isinstance(prepared, Mapping) and (
-            prepared.get("voice_primary_mention") or prepared.get("voice_explicit_request")
-        )),
         singing=singing,
-        laya_decision=prepared.get("laya_decision") if isinstance(prepared, Mapping) else None,
-        engine=engine,
         authored_spans=bool(isinstance(core, dict) and core.get("_voice_authored")),
     )
     if not delivery_gate.allow:
@@ -1601,10 +1623,12 @@ def _join_deferred_whole_speech(visible_text, spans, policy, *, singsing=False):
             selected.append(AuthoredSpeech(cleaned, lang=lang) if lang else cleaned)
     if selected:
         joined = "\n".join(selected).strip()
+        if singsing:
+            joined = strip_singing_provider_cue(joined).strip()
         langs = {getattr(item, "lang", "") for item in selected if getattr(item, "lang", "")}
         if len(langs) == 1 and joined:
             joined = AuthoredSpeech(joined, lang=next(iter(langs)))
-        return strip_singing_provider_cue(joined) if singsing else joined
+        return joined
     if policy.uses_model_tags:
         return ""
     candidates = speech_candidates(visible_text, (visible_text,), (), policy)

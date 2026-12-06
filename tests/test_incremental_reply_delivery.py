@@ -44,10 +44,11 @@ class IncrementalReplyWireTests(StreamingFixture, unittest.IsolatedAsyncioTestCa
     def test_mode_defaults_and_previous_snapshots(self):
         values = {field.field_id.removeprefix("conversation.presentation."): field.default
                   for field in configuration_fields(SegmentationPolicy(), True, 0)}
-        self.assertEqual(validate(values).streaming_mode, "buffered")
+        self.assertEqual(validate(values).streaming_mode, "incremental")
+        self.assertEqual(validate({**values, "streaming_mode": "buffered"}).streaming_mode, "buffered")
         self.assertEqual(validate({**values, "streaming_mode": "incremental"}).streaming_mode, "incremental")
         values.pop("streaming_mode")
-        self.assertEqual(validate(values).streaming_mode, "buffered")
+        self.assertEqual(validate(values).streaming_mode, "incremental")
         with self.assertRaises(ConfigurationError):
             validate({**values, "streaming_mode": "invalid"})
 

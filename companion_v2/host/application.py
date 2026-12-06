@@ -1383,7 +1383,7 @@ class CompanionApplication:
             batch = self.messages.batch(work.batch_id)
             values = json.loads(batch["contributions_json"]).get("reply_settings", {}).get("settings", {})
             if (batch["generation_task_id"] == work.task_id and values.get("enabled", False)
-                    and values.get("streaming_mode", "buffered") == "incremental"
+                    and values.get("streaming_mode", "incremental") == "incremental"
                     and values.get("streaming", False) and self.tasks.limits.foreground_slots >= 2):
                 return 2
             return 1

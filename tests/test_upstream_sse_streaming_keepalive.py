@@ -1873,5 +1873,934 @@ class StreamingFilterEdgeAndShutdownTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(captured_kwargs.get("turn_intent_bundle"), bundle)
 
 
+class StreamingUnlockAndPassthroughTests(unittest.IsolatedAsyncioTestCase):
+    """Tests for out-of-the-box streaming unlock, guards, adaptive release, and non-streaming prefetch."""
+
+    def _event(self, *, platform="aiocqhttp", result_type="STREAMING_RESULT", platform_meta=None):
+        event = FakeEvent()
+        event.get_platform_name = lambda: platform
+        event.get_result = lambda: NS(result_content_type=NS(name=result_type))
+        event.unified_msg_origin = "onebot:FriendMessage:300"
+        event.get_platform_id = lambda: "onebot"
+        if platform_meta is not None:
+            event.platform_meta = platform_meta
+        return event
+
+    async def test_window_streaming_bridges_enable_streaming_true_and_respects_explicit_false(self):
+        from astrbot_host.core_reply_segmentation import streaming_boundary_status
+
+        for channel in ("private", "group"):
+            with self.subTest(channel=channel):
+                event = self._event()
+                prepared = {
+                    "channel": channel,
+                    "event_id": f"bridge-{channel}",
+                    "segmentation_settings": {
+                        **asdict(SegmentationPolicy()),
+                        "streaming": True,
+                        "part_gap_mode": "fixed",
+                        "part_gap_ms": 0,
+                    },
+                }
+                prepare_core_reply_event(event, prepared, authorize=_allow)
+                prepare_core_reply_segmentation(event)
+                prepare_core_reply_streaming_boundary(event)
+                self.assertIs(event.get_extra("enable_streaming"), True)
+                status = streaming_boundary_status(event)
+                self.assertTrue(status["bridged"])
+                self.assertEqual(status["mode"], "bridged")
+
+        # Window streaming=False explicitly sets enable_streaming=False and never bypasses platform_meta,
+        # even when AstrBot host global streaming_response=True.
+        from astrbot.core.platform.platform_metadata import PlatformMetadata
+
+        shared_meta = PlatformMetadata(
+            name="aiocqhttp",
+            description="QQ OneBot",
+            id="onebot",
+            support_streaming_message=False,
+        )
+        host_on_ctx = NS(
+            get_using_provider=lambda umo=None: None,
+            get_config=lambda umo=None: {"provider_settings": {"streaming_response": True}},
+            get_llm_tool_manager=lambda: NS(func_list=[]),
+        )
+        ev_off = self._event(platform_meta=shared_meta)
+        prepare_core_reply_event(ev_off, {
+            "channel": "private",
+            "event_id": "bridge-off",
+            "segmentation_settings": {
+                **asdict(SegmentationPolicy()),
+                "streaming": False,
+                "part_gap_mode": "fixed",
+                "part_gap_ms": 0,
+            },
+        }, authorize=_allow, astrbot_context=host_on_ctx)
+        prepare_core_reply_segmentation(ev_off)
+        prepare_core_reply_streaming_boundary(ev_off)
+        self.assertIs(ev_off.get_extra("enable_streaming"), False)
+        self.assertIs(ev_off.platform_meta, shared_meta)
+        self.assertFalse(ev_off.platform_meta.support_streaming_message)
+        off_status = streaming_boundary_status(ev_off)
+        self.assertEqual(off_status["mode"], "window_disabled")
+        self.assertFalse(off_status["platform_meta_bypassed"])
+
+        # Unconfigured window streaming (key omitted) leaves enable_streaming unset (respects host default).
+        ev_unset = self._event()
+        prepare_core_reply_event(ev_unset, {
+            "channel": "private",
+            "event_id": "bridge-unset",
+            "segmentation_settings": {
+                **asdict(SegmentationPolicy()),
+                "part_gap_mode": "fixed",
+                "part_gap_ms": 0,
+            },
+        }, authorize=_allow)
+        prepare_core_reply_segmentation(ev_unset)
+        prepare_core_reply_streaming_boundary(ev_unset)
+        self.assertIsNone(ev_unset.get_extra("enable_streaming"))
+
+        # Explicit event enable_streaming=False is never forced True.
+        ev_explicit = self._event()
+        ev_explicit.set_extra("enable_streaming", False)
+        prepare_core_reply_event(ev_explicit, {
+            "channel": "private",
+            "event_id": "bridge-explicit-false",
+            "segmentation_settings": {
+                **asdict(SegmentationPolicy()),
+                "streaming": True,
+                "part_gap_mode": "fixed",
+                "part_gap_ms": 0,
+            },
+        }, authorize=_allow)
+        prepare_core_reply_segmentation(ev_explicit)
+        prepare_core_reply_streaming_boundary(ev_explicit)
+        self.assertIs(ev_explicit.get_extra("enable_streaming"), False)
+
+    async def test_per_event_platform_meta_bypass_and_restore_never_mutates_shared_adapter(self):
+        from astrbot.core.platform.platform_metadata import PlatformMetadata
+        from astrbot_host.core_reply import restore_core_reply_event
+        from astrbot_host.core_reply_segmentation import streaming_boundary_status
+
+        shared_meta = PlatformMetadata(
+            name="aiocqhttp",
+            description="QQ OneBot",
+            id="onebot",
+            support_streaming_message=False,
+        )
+        event = self._event(platform_meta=shared_meta)
+        other_event = self._event(platform_meta=shared_meta)
+        prepared = {
+            "channel": "private",
+            "event_id": "meta-bypass-1",
+            "segmentation_settings": {
+                **asdict(SegmentationPolicy()),
+                "streaming": True,
+                "part_gap_mode": "fixed",
+                "part_gap_ms": 0,
+            },
+        }
+        prepare_core_reply_event(event, prepared, authorize=_allow)
+        prepare_core_reply_segmentation(event)
+        prepare_core_reply_streaming_boundary(event)
+        # Re-entering must stay idempotent and preserve the real original object.
+        prepare_core_reply_streaming_boundary(event)
+
+        self.assertTrue(event.platform_meta.support_streaming_message)
+        self.assertIsNot(event.platform_meta, shared_meta)
+        self.assertFalse(shared_meta.support_streaming_message)
+        self.assertFalse(other_event.platform_meta.support_streaming_message)
+        self.assertTrue(streaming_boundary_status(event)["platform_meta_bypassed"])
+
+        # Simulate stock AstrBot internal.py turn_off check: stream_to_general MUST be False!
+        unsupported_streaming_strategy = "turn_off"
+        stream_to_general = (
+            unsupported_streaming_strategy == "turn_off"
+            and not event.platform_meta.support_streaming_message
+        )
+        self.assertFalse(stream_to_general)
+
+        # Streaming completion (and explicit restore) MUST restore the original meta object.
+        async def upstream():
+            yield MessageChain(chain=[Plain("第一句！\n" + MARKER + "\n第二句！")])
+
+        await event.send_streaming(upstream(), use_fallback=True)
+        self.assertIs(event.platform_meta, shared_meta)
+        self.assertFalse(event.platform_meta.support_streaming_message)
+        self.assertFalse(shared_meta.support_streaming_message)
+
+        # Also verify direct restore_core_reply_event restores on non-streaming / suppressed exits.
+        event2 = self._event(platform_meta=shared_meta)
+        prepare_core_reply_event(event2, prepared, authorize=_allow)
+        prepare_core_reply_segmentation(event2)
+        prepare_core_reply_streaming_boundary(event2)
+        self.assertTrue(event2.platform_meta.support_streaming_message)
+        restore_core_reply_event(event2)
+        self.assertIs(event2.platform_meta, shared_meta)
+        self.assertFalse(event2.platform_meta.support_streaming_message)
+
+    async def test_unpatched_gemini_tools_safety_guard_and_patched_provider_allow(self):
+        from astrbot_host.core_reply_segmentation import (
+            inspect_provider_streaming_safety,
+            streaming_boundary_status,
+        )
+
+        # Stock v4.29.4 shape: early return on first function_call chunk
+        class _UnpatchedV429Provider:
+            async def _query_stream(self, chunks):
+                for chunk in chunks:
+                    if any(part.function_call for part in chunk.parts):
+                        yield chunk
+                        return
+
+        # Stock v4.30.0 shape: finished = True on first function_call chunk
+        class _UnpatchedV430Provider:
+            async def _query_stream(self, chunks):
+                finished = False
+                for chunk in chunks:
+                    if any(part.function_call for part in chunk.parts):
+                        finished = True
+                        continue
+
+        # Patched #11185 shape: accumulates tool calls across chunks without early stop
+        class _PatchedGeminiProvider:
+            async def _query_stream(self, chunks):
+                calls = []
+                for chunk in chunks:
+                    for part in chunk.parts:
+                        if part.function_call:
+                            calls.append(part.function_call)
+                yield calls
+
+        _UnpatchedV429Provider.__name__ = "ProviderGoogleGenAI"
+        _UnpatchedV430Provider.__name__ = "ProviderGoogleGenAI"
+        _PatchedGeminiProvider.__name__ = "ProviderGoogleGenAI"
+
+        def _fake_ctx(provider, *, host_streaming=False, has_tools=True):
+            tools = [NS(name="demo_tool", active=True)] if has_tools else []
+            return NS(
+                get_using_provider=lambda umo=None: provider,
+                get_config=lambda umo=None: {"provider_settings": {"streaming_response": host_streaming}},
+                get_llm_tool_manager=lambda: NS(func_list=tools),
+            )
+
+        # 1. Both unpatched v4.29.4 and v4.30.0 Gemini + tools + host streaming_response=False => GUARDED!
+        for cls in (_UnpatchedV429Provider, _UnpatchedV430Provider):
+            with self.subTest(provider=cls.__qualname__):
+                ctx = _fake_ctx(cls(), host_streaming=False, has_tools=True)
+                safety = inspect_provider_streaming_safety(ctx, umo="onebot:FriendMessage:300", tools_attached=True)
+                self.assertTrue(safety["unpatched_gemini"])
+                self.assertTrue(safety["guarded"])
+                self.assertFalse(safety["safe_to_bridge"])
+                self.assertTrue(safety["hint"])
+
+                event = self._event()
+                prepared = {
+                    "channel": "private",
+                    "event_id": "gemini-guard",
+                    "segmentation_settings": {**asdict(SegmentationPolicy()), "streaming": True},
+                }
+                prepare_core_reply_event(event, prepared, authorize=_allow, astrbot_context=ctx)
+                prepare_core_reply_segmentation(event)
+                prepare_core_reply_streaming_boundary(event)
+                self.assertIsNone(event.get_extra("enable_streaming"))
+                st = streaming_boundary_status(event)
+                self.assertEqual(st["mode"], "guarded_non_streaming")
+                self.assertTrue(st["gemini_guard_active"])
+                self.assertFalse(st["bridged"])
+                self.assertTrue(st["hint"])
+
+        # 2. Unpatched Gemini + tools + explicit AstrBot streaming_response=True => respected (not overridden)
+        ctx_host_on = _fake_ctx(_UnpatchedV429Provider(), host_streaming=True, has_tools=True)
+        ev_host_on = self._event()
+        prepare_core_reply_event(ev_host_on, {
+            "channel": "private",
+            "event_id": "gemini-host-on",
+            "segmentation_settings": {**asdict(SegmentationPolicy()), "streaming": True},
+        }, authorize=_allow, astrbot_context=ctx_host_on)
+        prepare_core_reply_segmentation(ev_host_on)
+        prepare_core_reply_streaming_boundary(ev_host_on)
+        self.assertIsNone(ev_host_on.get_extra("enable_streaming"))
+        self.assertEqual(streaming_boundary_status(ev_host_on)["mode"], "host_streaming_respected")
+
+        # 3. Unpatched Gemini with NO tools attached => bridges enable_streaming=True!
+        ctx_no_tools = _fake_ctx(_UnpatchedV429Provider(), host_streaming=False, has_tools=False)
+        ev_no_tools = self._event()
+        prepare_core_reply_event(ev_no_tools, {
+            "channel": "private",
+            "event_id": "gemini-no-tools",
+            "private_tool_profile": "none",
+            "segmentation_settings": {**asdict(SegmentationPolicy()), "streaming": True},
+        }, authorize=_allow, astrbot_context=ctx_no_tools)
+        prepare_core_reply_segmentation(ev_no_tools)
+        prepare_core_reply_streaming_boundary(ev_no_tools)
+        self.assertIs(ev_no_tools.get_extra("enable_streaming"), True)
+        self.assertEqual(streaming_boundary_status(ev_no_tools)["mode"], "bridged")
+
+        # 4. Patched Gemini + tools => bridges enable_streaming=True!
+        ctx_patched = _fake_ctx(_PatchedGeminiProvider(), host_streaming=False, has_tools=True)
+        ev_patched = self._event()
+        prepare_core_reply_event(ev_patched, {
+            "channel": "private",
+            "event_id": "gemini-patched",
+            "segmentation_settings": {**asdict(SegmentationPolicy()), "streaming": True},
+        }, authorize=_allow, astrbot_context=ctx_patched)
+        prepare_core_reply_segmentation(ev_patched)
+        prepare_core_reply_streaming_boundary(ev_patched)
+        self.assertIs(ev_patched.get_extra("enable_streaming"), True)
+        self.assertFalse(streaming_boundary_status(ev_patched)["gemini_guard_active"])
+
+    async def test_streaming_mode_default_incremental_and_split_marker_retained_with_invariant_system_hash(self):
+        import hashlib
+        import json
+        from pathlib import Path
+        from astrbot_host.core_reply import inject_core_reply_prompt
+        from astrbot_host.core_reply_perception import inject_core_reply_perception_context
+        from astrbot_host.core_reply_segmentation import segmentation_instruction
+
+        # Default streaming_mode is now "incremental" in both SegmentationPolicy and _conf_schema.json.
+        self.assertEqual(SegmentationPolicy().streaming_mode, "incremental")
+        schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8"))
+        self.assertEqual(schema["segmentation"]["items"]["streaming_mode"]["default"], "incremental")
+
+        # segmentation_instruction emits MARKER even during streaming AND system_hash stays byte-identical!
+        hashes = {}
+        guidances = {}
+        for is_streaming in (False, True):
+            event = self._event()
+            prepared = {
+                "channel": "private",
+                "event_id": f"hash-{is_streaming}",
+                "prompt_instruction": "固定陪伴背景",
+                "configured_voice_reply_policy": VoiceReplyPolicy(generation_mode="model_tag", trigger_mode="adaptive"),
+                "voice_reply_policy": None,
+                "segmentation_settings": {
+                    **asdict(SegmentationPolicy(enabled=True, llm_controlled=True)),
+                    "streaming": is_streaming,
+                    "part_gap_mode": "fixed",
+                    "part_gap_ms": 0,
+                },
+            }
+            prepare_core_reply_event(event, prepared, authorize=_allow)
+            prepare_core_reply_segmentation(event)
+            prepare_core_reply_streaming_boundary(event)
+            req = NS(
+                system_prompt="基础系统人格提示词",
+                extra_user_content_parts=[],
+                enable_streaming=is_streaming,
+                stream=is_streaming,
+            )
+            inject_core_reply_prompt(event, req)
+            await inject_core_reply_perception_context(event, req)
+            hashes[is_streaming] = hashlib.sha256(req.system_prompt.encode("utf-8")).hexdigest()
+            guidances[is_streaming] = segmentation_instruction(event, request=req)
+            self.assertIn(MARKER, guidances[is_streaming])
+            self.assertIn(MARKER, req.extra_user_content_parts[0].text)
+
+        self.assertEqual(hashes[False], hashes[True])
+        self.assertEqual(guidances[False], guidances[True])
+
+    async def test_disabled_segmentation_and_rolled_off_voice_reaction_passthrough_native_stream(self):
+        from astrbot_host.core_reply_segmentation import uses_managed_group_stream
+
+        # When policy.enabled=False AND voice rolled off (configured_voice_reply_policy present, active=None)
+        # AND reaction rolled off => native send_streaming passes straight through without buffering!
+        for channel in ("private", "group"):
+            with self.subTest(channel=channel):
+                event = self._event()
+                prepared = {
+                    "channel": channel,
+                    "event_id": f"pass-{channel}",
+                    "configured_voice_reply_policy": VoiceReplyPolicy(
+                        generation_mode="model_tag", delivery_mode="voice_only", segment_mode="whole"
+                    ),
+                    "voice_reply_policy": None,
+                    "reaction_reply_enabled": False,
+                    "segmentation_settings": {
+                        **asdict(SegmentationPolicy(enabled=False)),
+                        "streaming": True,
+                        "part_gap_mode": "fixed",
+                        "part_gap_ms": 0,
+                    },
+                }
+                prepare_core_reply_event(event, prepared, authorize=_allow)
+                prepare_core_reply_segmentation(event)
+                prepare_core_reply_streaming_boundary(event)
+                self.assertFalse(uses_managed_core_stream(event))
+                self.assertFalse(uses_managed_group_stream(event))
+
+                async def upstream():
+                    yield MessageChain(chain=[Plain("直通第一段！")])
+                    yield MessageChain(chain=[Plain("直通第二段！")])
+
+                await event.send_streaming(upstream(), use_fallback=True)
+                # Native event._send_streaming received chunks directly instead of managed capture.
+                self.assertEqual(len(event.streamed), 1)
+                self.assertEqual(event.sent, [])
+
+        # Preflight gating: voice rolled off => zero voice buffering even when configured voice_only.
+        ev_seg = self._event()
+        prepare_core_reply_event(ev_seg, {
+            "channel": "private",
+            "event_id": "preflight-rolloff",
+            "configured_voice_reply_policy": VoiceReplyPolicy(
+                generation_mode="model_tag", delivery_mode="voice_only", segment_mode="whole"
+            ),
+            "voice_reply_policy": None,
+            "reaction_reply_enabled": False,
+            "segmentation_settings": {
+                **asdict(SegmentationPolicy(enabled=True)),
+                "streaming": True,
+                "part_gap_mode": "fixed",
+                "part_gap_ms": 0,
+            },
+        }, authorize=_allow)
+        prepare_core_reply_segmentation(ev_seg)
+        prepare_core_reply_streaming_boundary(ev_seg)
+        self.assertTrue(uses_managed_core_stream(ev_seg))
+        self.assertFalse(core_stream_requires_buffering(ev_seg))
+
+    async def test_non_laya_18_char_first_sentence_adaptive_release_and_tool_preamble_guard(self):
+        from astrbot.core.provider.entities import LLMResponse
+        from astrbot_host.core_reply_turn_gate import _prose_crosses_non_tool_threshold
+
+        # Unit predicate checks: short tool preambles stay withheld; 18+ char completed sentences release!
+        self.assertFalse(_prose_crosses_non_tool_threshold("让我查一下..."))
+        self.assertFalse(_prose_crosses_non_tool_threshold("我先看看这事的来龙去脉。"))
+        self.assertFalse(_prose_crosses_non_tool_threshold("我正在敲一段还没有句末标点收尾的话语呢"))
+        self.assertFalse(_prose_crosses_non_tool_threshold("<think>这是一段很长的内部推理思考过程哦哦哦哦。</think>让我查一下。"))
+        self.assertTrue(_prose_crosses_non_tool_threshold("哈哈今天下午阳光特别好，刚散完步回来心情超轻松！"))
+        self.assertTrue(_prose_crosses_non_tool_threshold("今天天气真的特别舒服呢，你要不要一起出去走走\n"))
+        self.assertTrue(_prose_crosses_non_tool_threshold("好的今天天气真不错呀；我们出去走走吧", segment_ready=True))
+
+        # End-to-end streaming turn WITHOUT Laya (tools attached): 22-char first sentence flushes BEFORE chunk 2!
+        event = GateEvent(buffered=False)
+        event.get_platform_name = lambda: "aiocqhttp"
+        prepared = {
+            "channel": "private",
+            "event_ref": "non-laya-18char",
+            "segmentation_settings": {
+                **asdict(SegmentationPolicy(enabled=True, streaming_mode="incremental", llm_controlled=False)),
+                "part_gap_mode": "fixed",
+                "part_gap_ms": 0,
+            },
+        }
+        prepare_core_reply_event(event, prepared, authorize=_allow)
+        prepare_core_reply_segmentation(event)
+        prepare_core_reply_streaming_boundary(event)
+        self.assertFalse(_downstream_buffers(event))
+
+        first_delta_seen = asyncio.Event()
+        release_tail = asyncio.Event()
+        first_sentence = "哈哈今天下午阳光特别好，刚散完步回来心情超轻松！"
+        second_sentence = "你下午打算做点什么呀？"
+
+        class _PausingCasualProvider:
+            provider_config = {"id": "pausing-casual"}
+
+            def get_model(self):
+                return "test-model"
+
+            async def text_chat_stream(self, **_kwargs):
+                yield LLMResponse(
+                    role="assistant", is_chunk=True, completion_text=first_sentence[:10],
+                    result_chain=MessageChain().message(first_sentence[:10]), id="s-casual",
+                )
+                yield LLMResponse(
+                    role="assistant", is_chunk=True, completion_text=first_sentence[10:],
+                    result_chain=MessageChain().message(first_sentence[10:]), id="s-casual",
+                )
+                await asyncio.wait_for(release_tail.wait(), 2.0)
+                yield LLMResponse(
+                    role="assistant", is_chunk=True, completion_text=second_sentence,
+                    result_chain=MessageChain().message(second_sentence), id="s-casual",
+                )
+                yield LLMResponse(
+                    role="assistant", is_chunk=False, completion_text=first_sentence + second_sentence,
+                    id="s-casual",
+                )
+
+        tool = ParticipationTool()
+        request = ProviderRequest(prompt="下午好呀", func_tool=ToolSet(tools=[tool]), contexts=[])
+        wrapper = NS(context=NS(event=event), messages=[], tool_call_timeout=5)
+        runner = ToolLoopAgentRunner()
+        await runner.reset(
+            provider=_PausingCasualProvider(),
+            request=request,
+            run_context=wrapper,
+            tool_executor=FunctionToolExecutor(),
+            agent_hooks=BaseAgentRunHooks(),
+            streaming=True,
+        )
+        _register_active_runner(self, event, wrapper, runner)
+        try:
+            observe_core_tool_dispatch_begin(event, wrapper)
+            gate = install_core_reply_turn(event, wrapper)
+            self.assertIsNotNone(gate)
+            self.assertTrue(gate["hold_fragments"])
+
+            seen_deltas = []
+
+            async def consume():
+                async for chain in run_agent(runner, max_step=3, show_tool_use=False, stream_to_general=False):
+                    txt = plain_text(chain)
+                    if txt:
+                        seen_deltas.append(txt)
+                        if "".join(seen_deltas) == first_sentence:
+                            first_delta_seen.set()
+
+            task = asyncio.create_task(consume())
+            # First completed 23-char sentence MUST flush live BEFORE chunk 2 is released!
+            await asyncio.wait_for(first_delta_seen.wait(), 2.0)
+            self.assertEqual("".join(seen_deltas), first_sentence)
+            self.assertFalse(task.done())
+            release_tail.set()
+            await asyncio.wait_for(task, 2.0)
+            self.assertEqual("".join(seen_deltas), first_sentence + second_sentence)
+        finally:
+            await close_core_reply_turn(event, release=True)
+            restore_core_tool_dispatch(event)
+
+    async def test_non_streaming_multi_bubble_prefetches_whole_voice_and_separate_after_reaction_in_parallel(self):
+        from astrbot_host.core_reply import activate_core_reply_delivery_guard
+
+        event = self._event(result_type="LLM_RESULT")
+        tts_started = asyncio.Event()
+        allow_tts = asyncio.Event()
+        reaction_started = asyncio.Event()
+        allow_reaction = asyncio.Event()
+        bubble1_sent = asyncio.Event()
+        allow_bubble2 = asyncio.Event()
+        spoken_calls = []
+        sticker_bytes = b"\x89PNG\r\n\x1a\nfake-sticker"
+
+        async def fake_voice(_context, speech, **_kwargs):
+            spoken_calls.append(str(speech))
+            tts_started.set()
+            await asyncio.wait_for(allow_tts.wait(), 2.0)
+            return {"type": "record", "data": {"file": "base64://YQ=="}}
+
+        async def fake_search(*_args, **_kwargs):
+            reaction_started.set()
+            await asyncio.wait_for(allow_reaction.wait(), 2.0)
+            return {"items": [{"review": {"state": "pass", "code": "ok"}}]}
+
+        semantic = NS(
+            store=NS(settings=lambda: {
+                "reactions_delivery_mode": "separate_after",
+                "reactions_image_format": "png",
+                "timeout_seconds": 5.0,
+                "vision_review": False,
+            }),
+            reactions=NS(
+                search_native=fake_search,
+                native_images=lambda *_args: [NS(content=sticker_bytes, descriptor=NS(content_hash="hash-ns"))],
+                mark_reply_returned=lambda *_args: None,
+            ),
+            app=NS(now=lambda: None),
+        )
+        voice_policy = VoiceReplyPolicy(
+            generation_mode="model_tag", trigger_mode="always",
+            segment_mode="whole", delivery_mode="voice_and_text",
+        )
+        prepared = {
+            "channel": "private",
+            "event_id": "non-stream-prefetch",
+            "context": NS(scope=NS(kind=NS(value="private"))),
+            "voice_reply_policy": voice_policy,
+            "reaction_reply_enabled": True,
+            "segmentation_settings": {
+                **asdict(SegmentationPolicy(enabled=True, llm_controlled=True, min_segment_chars=1)),
+                "streaming": False,
+                "part_gap_mode": "fixed",
+                "part_gap_ms": 50,
+            },
+        }
+
+        async def prepare_send(current, message, authorize, index, count):
+            message = await prepare_core_reaction_message(
+                event, message, authorize=authorize, segment_index=index, segment_count=count
+            )
+            return await prepare_core_reply_voice_message(
+                event, current, message, renderer=fake_voice, delivery=None,
+                authorize=authorize, segment_index=index, segment_count=count,
+            )
+
+        prepare_core_reply_event(event, prepared, authorize=_allow, prepare_send=prepare_send)
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        core["_reaction_reply"] = {
+            "semantic": semantic,
+            "context": prepared["context"],
+            "turn_id": "turn-ns-1",
+            "capable": True,
+            "enabled": True,
+            "intent": "温柔道晚安",
+            "reply_text": "第一句！\n第二句！",
+            "user_text": "晚安",
+            "reason": "intent_authored",
+        }
+        prepare_core_reply_segmentation(event)
+        activate_core_reply_delivery_guard(event)
+
+        orig_send = core["_original_send"]
+        send_count = 0
+
+        async def gated_orig_send(*args, **kwargs):
+            nonlocal send_count
+            send_count += 1
+            res = await orig_send(*args, **kwargs)
+            if send_count == 1:
+                bubble1_sent.set()
+            return res
+
+        core["_original_send"] = gated_orig_send
+
+        orig_sleep = asyncio.sleep
+
+        async def pause_gap(seconds):
+            if seconds <= 0:
+                await orig_sleep(0)
+                return
+            await asyncio.wait_for(allow_bubble2.wait(), 2.0)
+
+        msg = MessageChain(chain=[Plain(f"<pc_tts>第一句！</pc_tts>\n{MARKER}\n<pc_tts>第二句！</pc_tts>")])
+        with (
+            patch("astrbot_host.core_reply.QQ_RECORD_PART_PACE_SECONDS", 0),
+            patch("astrbot_host.core_reply_segmentation.asyncio.sleep", side_effect=pause_gap),
+        ):
+            send_task = asyncio.create_task(event.send(msg))
+            # While paused between bubble 1 and bubble 2, BOTH whole TTS AND separate_after reaction MUST already be running!
+            await asyncio.wait_for(bubble1_sent.wait(), 2.0)
+            await asyncio.wait_for(tts_started.wait(), 2.0)
+            await asyncio.wait_for(reaction_started.wait(), 2.0)
+            self.assertEqual(spoken_calls, ["第一句！\n第二句！"])
+            # Bubble 1 sent plain text only; reaction has NOT jumped ahead between bubbles!
+            self.assertEqual([[type(c) for c in a[0].chain] for a, _ in event.sent], [[Plain]])
+
+            # Let prefetch finish while still in gap, then release bubble 2.
+            allow_tts.set()
+            allow_reaction.set()
+            await orig_sleep(0)
+            allow_bubble2.set()
+            await asyncio.wait_for(send_task, 2.0)
+
+        # Delivery order: Bubble 1 Plain -> Bubble 2 Plain -> Whole Record -> Separate-After Reaction Image!
+        self.assertEqual(
+            [[type(c) for c in a[0].chain] for a, _ in event.sent],
+            [[Plain], [Plain], [Record], [Image]],
+        )
+        self.assertEqual(
+            [c.text for a, _ in event.sent for c in a[0].chain if isinstance(c, Plain)],
+            ["第一句！", "第二句！"],
+        )
+
+    async def test_non_streaming_multi_bubble_prefetch_cancels_and_releases_cooldown_on_stop(self):
+        from astrbot_host.core_reply import activate_core_reply_delivery_guard
+
+        event = self._event(result_type="LLM_RESULT")
+        tts_started = asyncio.Event()
+        reaction_started = asyncio.Event()
+        tts_cancelled = asyncio.Event()
+        reaction_cancelled = asyncio.Event()
+        released_claims = []
+
+        class _FakeDelivery:
+            def claim_core_route(self, _ctx, event_id, _cooldown):
+                return {"part_id": f"claim-{event_id}"}
+
+            def release(self, claim, part_id):
+                released_claims.append((claim, part_id))
+
+        async def blocking_voice(_context, _speech, **_kwargs):
+            tts_started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                tts_cancelled.set()
+                raise
+
+        async def blocking_search(*_args, **_kwargs):
+            reaction_started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                reaction_cancelled.set()
+                raise
+
+        semantic = NS(
+            store=NS(settings=lambda: {
+                "reactions_delivery_mode": "separate_after",
+                "reactions_image_format": "png",
+                "timeout_seconds": 5.0,
+                "vision_review": False,
+            }),
+            reactions=NS(search_native=blocking_search, native_images=lambda *_: [], mark_reply_returned=lambda *_: None),
+            app=NS(now=lambda: None),
+        )
+        voice_policy = VoiceReplyPolicy(
+            generation_mode="model_tag", trigger_mode="always",
+            segment_mode="whole", delivery_mode="voice_and_text", cooldown_seconds=0,
+        )
+        prepared = {
+            "channel": "private",
+            "event_id": "non-stream-cancel",
+            "context": NS(scope=NS(kind=NS(value="private"))),
+            "voice_reply_policy": voice_policy,
+            "reaction_reply_enabled": True,
+            "segmentation_settings": {
+                **asdict(SegmentationPolicy(enabled=True, llm_controlled=True, min_segment_chars=1)),
+                "streaming": False,
+                "part_gap_mode": "fixed",
+                "part_gap_ms": 0,
+            },
+        }
+        fake_delivery = _FakeDelivery()
+
+        async def prepare_send(current, message, authorize, index, count):
+            message = await prepare_core_reaction_message(
+                event, message, authorize=authorize, segment_index=index, segment_count=count
+            )
+            return await prepare_core_reply_voice_message(
+                event, current, message, renderer=blocking_voice, delivery=fake_delivery,
+                authorize=authorize, segment_index=index, segment_count=count,
+            )
+
+        prepare_core_reply_event(event, prepared, authorize=_allow, prepare_send=prepare_send)
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        core["_reaction_reply"] = {
+            "semantic": semantic,
+            "context": prepared["context"],
+            "turn_id": "turn-cancel-1",
+            "capable": True,
+            "enabled": True,
+            "intent": "晚安",
+            "reply_text": "第一句！\n第二句！",
+            "user_text": "晚安",
+            "reason": "intent_authored",
+        }
+        prepare_core_reply_segmentation(event)
+        activate_core_reply_delivery_guard(event)
+
+        orig_send = core["_original_send"]
+
+        async def fail_after_first(*args, **kwargs):
+            res = await orig_send(*args, **kwargs)
+            await asyncio.wait_for(tts_started.wait(), 2.0)
+            await asyncio.wait_for(reaction_started.wait(), 2.0)
+            core["silent_suppressed"] = True
+            return res
+
+        core["_original_send"] = fail_after_first
+        msg = MessageChain(chain=[Plain(f"<pc_tts>第一句！</pc_tts>\n{MARKER}\n<pc_tts>第二句！</pc_tts>")])
+        await event.send(msg)
+        await asyncio.wait_for(tts_cancelled.wait(), 2.0)
+        await asyncio.wait_for(reaction_cancelled.wait(), 2.0)
+        self.assertIsNone(core.get("_voice_segment_prefetch"))
+        self.assertNotIn("prefetch_task", core["_reaction_reply"])
+        self.assertEqual(released_claims, [])
+
+        # When cooldown > 0, upstream #1129 intentionally skips speculative whole-voice prefetch
+        # so an early stop never consumes or leaks a cooldown claim.
+        claimed = []
+        cooldown_event = self._event(result_type="LLM_RESULT")
+        cooldown_delivery = NS(
+            claim_core_route=lambda _ctx, eid, _cd: claimed.append(eid) or {"part_id": eid},
+            release=lambda claim, part_id: released_claims.append((claim, part_id)),
+        )
+        cooldown_prepared = {
+            **prepared,
+            "event_id": "non-stream-cancel-cooldown",
+            "voice_reply_policy": VoiceReplyPolicy(
+                generation_mode="model_tag", trigger_mode="always",
+                segment_mode="whole", delivery_mode="voice_and_text", cooldown_seconds=60,
+            ),
+        }
+        async def prepare_send_cd(current, message, authorize, index, count):
+            return await prepare_core_reply_voice_message(
+                cooldown_event, current, message, renderer=blocking_voice, delivery=cooldown_delivery,
+                authorize=authorize, segment_index=index, segment_count=count,
+            )
+        prepare_core_reply_event(cooldown_event, cooldown_prepared, authorize=_allow, prepare_send=prepare_send_cd)
+        cd_core = cooldown_event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepare_core_reply_segmentation(cooldown_event)
+        activate_core_reply_delivery_guard(cooldown_event)
+        cd_orig = cd_core["_original_send"]
+        async def suppress_after_first(*args, **kwargs):
+            res = await cd_orig(*args, **kwargs)
+            cd_core["silent_suppressed"] = True
+            return res
+        cd_core["_original_send"] = suppress_after_first
+        await cooldown_event.send(msg)
+        self.assertEqual(claimed, [])
+        self.assertIsNone(cd_core.get("_voice_segment_prefetch"))
+
+    async def test_voice_whole_prefetch_preserves_authored_speech_lang_and_forwards_turn_intent_bundle(self):
+        from astrbot_host.core_reply import activate_core_reply_delivery_guard
+        from companion_v2.conversation.multimodal_gate import GateDecision
+        from companion_v2.conversation.voice_reply import AuthoredSpeech
+        from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
+
+        # 1) Multi-bubble Japanese AuthoredSpeech whole prefetch preserves lang="ja" (even with singsing=True).
+        for singsing in (False, True):
+            with self.subTest(singsing=singsing):
+                event = self._event(result_type="LLM_RESULT")
+                seen_speeches = []
+
+                async def fake_voice(_context, speech, **_kwargs):
+                    seen_speeches.append(speech)
+                    return {"type": "record", "data": {"file": "base64://YQ=="}}
+
+                policy = VoiceReplyPolicy(
+                    generation_mode="model_tag",
+                    trigger_mode="always",
+                    segment_mode="whole",
+                    delivery_mode="voice_and_text",
+                    language="ja",
+                    foreign_text_mode="translation",
+                )
+                prepared = {
+                    "channel": "private",
+                    "event_id": f"whole-prefetch-ja-{singsing}",
+                    "context": NS(scope=NS(kind=NS(value="private"))),
+                    "voice_reply_policy": policy,
+                    "voice_singsing_enabled": singsing,
+                    "segmentation_settings": {
+                        **asdict(SegmentationPolicy(
+                            enabled=True, llm_controlled=True, streaming_mode="buffered",
+                            min_segment_chars=1, max_segments=5,
+                        )),
+                        "streaming": False,
+                        "part_gap_mode": "fixed",
+                        "part_gap_ms": 0,
+                    },
+                }
+
+                async def prepare_send(current, message, authorize, index, count):
+                    return await prepare_core_reply_voice_message(
+                        event, current, message, renderer=fake_voice, delivery=None,
+                        authorize=authorize, segment_index=index, segment_count=count,
+                    )
+
+                prepare_core_reply_event(event, prepared, authorize=_allow, prepare_send=prepare_send)
+                prepare_core_reply_segmentation(event)
+                activate_core_reply_delivery_guard(event)
+                msg = MessageChain(chain=[Plain(
+                    f'<pc_tts lang="ja">明日も頑張ろう</pc_tts>明天也要加油。\n{MARKER}\n'
+                    f'<pc_tts lang="ja">おやすみ</pc_tts>晚安。'
+                )])
+                with patch("astrbot_host.core_reply.QQ_RECORD_PART_PACE_SECONDS", 0):
+                    await event.send(msg)
+                self.assertEqual(len(seen_speeches), 1)
+                self.assertIsInstance(seen_speeches[0], AuthoredSpeech)
+                self.assertEqual(seen_speeches[0].lang, "ja")
+                self.assertIn("明日も頑張ろう", str(seen_speeches[0]))
+
+        # 2) Whole prefetch forwards turn_intent_bundle and skips TTS on text_only / distressed bundle.
+        for label, bundle_kwargs in (
+            ("text_only", {"media_request": "text_only", "turn_posture": "casual"}),
+            ("distressed", {"media_request": "none", "turn_posture": "distressed"}),
+        ):
+            with self.subTest(bundle_case=label):
+                event = self._event(result_type="LLM_RESULT")
+                tts_called = []
+
+                async def fake_voice_skip(*_args, **_kwargs):
+                    tts_called.append(1)
+                    return {"type": "record", "data": {"file": "base64://YQ=="}}
+
+                bundle = TurnIntentBundle(
+                    source="laya_bundle",
+                    evaluated_heads=("turn_posture", "media_request", "turn_tone", "memory_recall_need"),
+                    **bundle_kwargs,
+                )
+                prepared = {
+                    "channel": "private",
+                    "event_id": f"whole-prefetch-{label}",
+                    "context": NS(scope=NS(kind=NS(value="private"))),
+                    "native_input": NS(text="聊聊今天"),
+                    "laya_turn_bundle": bundle,
+                    "voice_reply_policy": VoiceReplyPolicy(
+                        generation_mode="model_tag", trigger_mode="always",
+                        segment_mode="whole", delivery_mode="voice_and_text",
+                    ),
+                    "segmentation_settings": {
+                        **asdict(SegmentationPolicy(
+                            enabled=True, llm_controlled=True, streaming_mode="buffered",
+                            min_segment_chars=1, max_segments=5,
+                        )),
+                        "streaming": False,
+                        "part_gap_mode": "fixed",
+                        "part_gap_ms": 0,
+                    },
+                }
+
+                async def prepare_send_skip(current, message, authorize, index, count):
+                    return await prepare_core_reply_voice_message(
+                        event, current, message, renderer=fake_voice_skip, delivery=None,
+                        authorize=authorize, segment_index=index, segment_count=count,
+                    )
+
+                prepare_core_reply_event(event, prepared, authorize=_allow, prepare_send=prepare_send_skip)
+                prepare_core_reply_segmentation(event)
+                activate_core_reply_delivery_guard(event)
+                msg = MessageChain(chain=[Plain(f"<pc_tts>第一句。</pc_tts>\n{MARKER}\n<pc_tts>第二句。</pc_tts>")])
+                with patch("astrbot_host.core_reply.QQ_RECORD_PART_PACE_SECONDS", 0):
+                    await event.send(msg)
+                self.assertEqual(tts_called, [])
+                core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+                self.assertEqual(core["_voice_reply_diagnostics"][-1]["state"], "multimodal_gate_suppressed")
+
+        # 3) Explicit kwarg forwarding when evaluate_voice_delivery_gate accepts turn_intent_bundle.
+        captured_kwargs = {}
+
+        def fake_bundle_aware_gate(**kwargs):
+            captured_kwargs.update(kwargs)
+            return GateDecision(False, "laya_bundle_text_only", "laya_turn_bundle", "auto_jev")
+
+        event = self._event(result_type="LLM_RESULT")
+        bundle = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("turn_posture", "media_request", "turn_tone", "memory_recall_need"),
+            media_request="text_only",
+        )
+        prepared = {
+            "channel": "private",
+            "event_id": "whole-prefetch-kwarg-forward",
+            "context": NS(scope=NS(kind=NS(value="private"))),
+            "native_input": NS(text="你好"),
+            "laya_turn_bundle": bundle,
+            "voice_reply_policy": VoiceReplyPolicy(
+                generation_mode="model_tag", trigger_mode="always",
+                segment_mode="whole", delivery_mode="voice_and_text",
+            ),
+            "segmentation_settings": {
+                **asdict(SegmentationPolicy(
+                    enabled=True, llm_controlled=True, streaming_mode="buffered",
+                    min_segment_chars=1, max_segments=5,
+                )),
+                "streaming": False,
+                "part_gap_mode": "fixed",
+                "part_gap_ms": 0,
+            },
+        }
+
+        async def prepare_send_kw(current, message, authorize, index, count):
+            return await prepare_core_reply_voice_message(
+                event, current, message, renderer=AsyncMock(), delivery=None,
+                authorize=authorize, segment_index=index, segment_count=count,
+            )
+
+        prepare_core_reply_event(event, prepared, authorize=_allow, prepare_send=prepare_send_kw)
+        prepare_core_reply_segmentation(event)
+        activate_core_reply_delivery_guard(event)
+        msg = MessageChain(chain=[Plain(f"<pc_tts>第一句。</pc_tts>\n{MARKER}\n<pc_tts>第二句。</pc_tts>")])
+        with (
+            patch("astrbot_host.core_reply.QQ_RECORD_PART_PACE_SECONDS", 0),
+            patch("astrbot_host.core_reply_voice.evaluate_voice_delivery_gate", side_effect=fake_bundle_aware_gate),
+        ):
+            await event.send(msg)
+        self.assertIs(captured_kwargs.get("turn_intent_bundle"), bundle)
+
+
 if __name__ == "__main__":
     unittest.main()

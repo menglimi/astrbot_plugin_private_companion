@@ -57,11 +57,24 @@ TEXT_COMPONENTS = frozenset({"Plain"})
 DECORATION_COMPONENTS = frozenset({"At", "Reply"})
 # Once an incremental round with tools attached streams this many visible prose
 # characters (or emits an explicit multi-bubble split / completed voice reply
-# tag) without any tool-call delta, release held fragments immediately so normal
-# chat turns stream live while short tool-transition drafts stay withheld.
+# tag / completed first user-facing sentence >= 18 visible chars) without any
+# tool-call delta, release held fragments immediately so normal chat turns
+# stream live while short tool-transition drafts stay withheld.
 SAFE_NON_TOOL_PROSE_CHARS = 64
+SAFE_FIRST_BUBBLE_PROSE_CHARS = 18
 _GATE_VOICE_CLOSE_RE = re.compile(r"(?:<|＜|&lt;)\s*/\s*(?:p[\s._-]*c{1,2}[\s._-]*(?:tts|voice)|tts)\s*(?:>|＞|&gt;)", re.I)
+_GATE_OPAQUE_BLOCK_RE = re.compile(
+    r"<(?:think|thinking|pc_meta|pc_reaction_expression|pc_instr|pc_member_safety|personality_sync)\b[^>]*>.*?"
+    r"</(?:think|thinking|pc_meta|pc_reaction_expression|pc_instr|pc_member_safety|personality_sync)\s*>",
+    re.I | re.S,
+)
+_GATE_OPAQUE_OPEN_TAIL_RE = re.compile(
+    r"<(?:think|thinking|pc_meta|pc_reaction_expression|pc_instr|pc_member_safety|personality_sync)\b.*$",
+    re.I | re.S,
+)
 _GATE_TAG_STRIP_RE = re.compile(r"<[^<>]{1,120}>")
+_GATE_UNCLOSED_TAG_TAIL_RE = re.compile(r"<[^<>]{0,120}$")
+_GATE_SENTENCE_END_RE = re.compile(r"[。？！?!~～…\n]")
 
 logger = logging.getLogger(__name__)
 
@@ -382,6 +395,20 @@ async def _turn_round(gate, source):
     )
     saw_tool_chunk = False
     accumulated_text: list[str] = []
+    seg_probe = None
+    seg_filter = None
+    segment_ready = False
+    if adaptive_release:
+        seg_policy = _incremental_segmentation_policy(gate.get("event"))
+        if seg_policy is not None:
+            try:
+                from companion_v2.conversation.stream_segments import TextSegmentStream
+                from companion_v2.conversation.text_processing import InternalExpressionProtocolFilter
+                seg_probe = TextSegmentStream(seg_policy)
+                seg_filter = InternalExpressionProtocolFilter()
+            except Exception:
+                seg_probe = None
+                seg_filter = None
     try:
         async for response in source:
             if getattr(response, "is_chunk", False):
@@ -396,7 +423,14 @@ async def _turn_round(gate, source):
                         piece = _text_of(snap)
                         if piece:
                             accumulated_text.append(piece)
-                            if _prose_crosses_non_tool_threshold("".join(accumulated_text)):
+                            if seg_probe is not None and seg_filter is not None and not segment_ready:
+                                visible_piece = seg_filter.feed(piece)
+                                if visible_piece and seg_probe.feed(visible_piece):
+                                    segment_ready = True
+                            if _prose_crosses_non_tool_threshold(
+                                "".join(accumulated_text),
+                                segment_ready=segment_ready,
+                            ):
                                 hold_round = False
                                 for held in fragments:
                                     yield held
@@ -806,7 +840,34 @@ def _chunk_carries_tool_call(response):
     return bool(getattr(response, "tools_call_name", None) or getattr(response, "tools_call_ids", None))
 
 
-def _prose_crosses_non_tool_threshold(text):
+def _incremental_segmentation_policy(event):
+    """Return the active incremental SegmentationPolicy for *event*, if any."""
+    if event is None or not callable(getattr(event, "get_extra", None)):
+        return None
+    try:
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    except Exception:
+        return None
+    if not isinstance(core, Mapping):
+        return None
+    seg_state = core.get("_reply_segmentation") or core.get("_group_segmentation")
+    policy = seg_state.get("policy") if isinstance(seg_state, Mapping) else None
+    if (policy is not None
+            and getattr(policy, "enabled", False)
+            and getattr(policy, "streaming_mode", None) == "incremental"):
+        return policy
+    return None
+
+
+def _strip_gate_non_visible(text):
+    cleaned = _GATE_OPAQUE_BLOCK_RE.sub("", text)
+    cleaned = _GATE_OPAQUE_OPEN_TAIL_RE.sub("", cleaned)
+    cleaned = _GATE_TAG_STRIP_RE.sub("", cleaned)
+    return _GATE_UNCLOSED_TAG_TAIL_RE.sub("", cleaned)
+
+
+def _prose_crosses_non_tool_threshold(text, *, segment_ready=False):
     """Whether streamed prose clearly indicates a user-facing reply rather than a tool draft."""
     if not isinstance(text, str) or not text:
         return False
@@ -816,11 +877,23 @@ def _prose_crosses_non_tool_threshold(text):
             return True
     except Exception:
         pass
-    cleaned = _GATE_TAG_STRIP_RE.sub("", text)
+    cleaned = _strip_gate_non_visible(text)
     visible_chars = sum(1 for ch in cleaned if not ch.isspace())
     if _GATE_VOICE_CLOSE_RE.search(text) and visible_chars >= 4:
         return True
-    return visible_chars >= SAFE_NON_TOOL_PROSE_CHARS
+    if visible_chars >= SAFE_NON_TOOL_PROSE_CHARS:
+        return True
+    if visible_chars >= SAFE_FIRST_BUBBLE_PROSE_CHARS:
+        if segment_ready:
+            return True
+        last_end = -1
+        for match in _GATE_SENTENCE_END_RE.finditer(cleaned):
+            last_end = match.end()
+        if last_end > 0:
+            completed_chars = sum(1 for ch in cleaned[:last_end] if not ch.isspace())
+            if completed_chars >= SAFE_FIRST_BUBBLE_PROSE_CHARS:
+                return True
+    return False
 
 
 def _hold_round_fragments(gate):

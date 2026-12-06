@@ -2885,7 +2885,7 @@
     "model.input_microusd_per_million": 0,
     "model.cached_input_microusd_per_million": 0,
     "model.output_microusd_per_million": 0,
-    "segmentation.streaming_mode": "buffered",
+    "segmentation.streaming_mode": "incremental",
     "segmentation.enabled": true,
     "segmentation.llm_controlled": false,
     "segmentation.rule_mode": "words",

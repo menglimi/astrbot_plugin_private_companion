@@ -1659,6 +1659,7 @@ def prepare_core_reply_event(
 
     state.pop("_text_presentation", None)
     state.pop("_post_delivery_task", None)
+    state.pop("_streaming_boundary", None)
     state.pop("_async_post_text_delivery", None)
     state.pop("_voice_async_whole_deferred", None)
     state.pop("_voice_async_runtime", None)
@@ -1858,6 +1859,12 @@ def restore_core_reply_event(event: Any) -> None:
     state.pop("_private_reply_history", None)
     state.pop("_active_provider_request", None)
     unregister_active_core_reply(event)
+    if "_orig_platform_meta" in state:
+        orig_meta = state.pop("_orig_platform_meta")
+        try:
+            event.platform_meta = orig_meta
+        except Exception:
+            pass
     event.send = state["_original_send"]
     original_streaming = state.get("_original_send_streaming")
     if callable(original_streaming):
@@ -1872,6 +1879,12 @@ def finish_core_reply_presence(event: Any, *, force=False) -> None:
         return
     if not force and (state.get("_presence_agent_running") or state.get("_presence_stream_active")):
         return
+    if force and "_orig_platform_meta" in state:
+        orig_meta = state.pop("_orig_platform_meta")
+        try:
+            event.platform_meta = orig_meta
+        except Exception:
+            pass
     state["_presence_finished"] = True
     from .core_reply_reaction_delivery import cancel_core_reaction_prefetch
     from .core_reply_voice import cancel_pending_core_voice_segment_prefetch
