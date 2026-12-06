@@ -107,7 +107,10 @@ window.CompanionProduct = (() => {
     role_profile_configuration_invalid:"角色档案没有通过校验：头像需为 24 KB 以内的 JPEG，单个字段与整份档案都有字数上限。草稿已保留，请调整后再保存。",
     configuration_request_invalid:"配置请求未通过校验，请重新读取后重试。",
     configuration_revision_conflict:"配置已经更新。草稿已保留，读取新版本后再核对。",
-    configuration_storage_unavailable:"配置存储暂时不可用，这次没有写入；请稍后重新保存。"};
+    configuration_storage_unavailable:"配置存储暂时不可用，这次没有写入；请稍后重新保存。",
+    /* 灵性提示词对比沙盒错误码中文化。 */
+    soul_sandbox_request_invalid:"提示词沙盒对比参数无效，请核对所选场景或候选文本后重试。",
+    soul_sandbox_compare_failed:"提示词对比组装失败，请稍后重试。"};
   /* 主题六套，按明暗分两组，每套对应小屋的一个时段或陈设风格。
      色值不在这里写——tokens.css 是唯一色源，这里只有名字与分组。
      色卡预览靠给元素套上 data-theme 真实渲染，而不是各写一份色值副本
