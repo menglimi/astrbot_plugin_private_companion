@@ -313,3 +313,25 @@ class NAIBackendTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("secret.example", diag["detail"])
                 self.assertNotIn("sk-abcdef1234567890", diag["detail"])
                 self.assertNotIn("pst-novelaiSecretToken99", diag["detail"])
+
+    def test_negative_prompt_tool_schema_reflects_negative_mode_and_format(self):
+        from astrbot_host.core_reply_image_prompt import core_image_tool_contract
+
+        for mode in ("safe_default", "merge"):
+            _, params = core_image_tool_contract(
+                "image.generate",
+                "",
+                {"properties": {"prompt": {"type": "string"}, "negative_prompt": {"type": "string"}}},
+                image_values={"negative_mode": mode, "prompt_format": "nai"},
+            )
+            desc = params["properties"]["negative_prompt"]["description"]
+            self.assertIn("通用解剖防崩tag已自动垫底无需填写", desc)
+            self.assertIn("英文逗号分隔", desc)
+
+        _, replaced = core_image_tool_contract(
+            "image.generate",
+            "",
+            {"properties": {"prompt": {"type": "string"}, "negative_prompt": {"type": "string"}}},
+            image_values={"negative_mode": "replace", "prompt_format": "natural"},
+        )
+        self.assertIn("完全替换模式", replaced["properties"]["negative_prompt"]["description"])

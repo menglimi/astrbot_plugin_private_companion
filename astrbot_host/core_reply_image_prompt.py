@@ -80,7 +80,7 @@ _COMPACT_TOOL_PURPOSES = {
 }
 
 
-def core_image_tool_contract(action, description, parameters, *, reference_limit=None):
+def core_image_tool_contract(action, description, parameters, *, reference_limit=None, image_values=None):
     """Annotate only the request-local schema; leave the provider catalog intact."""
     if action not in _COMPACT_TOOL_PURPOSES:
         return description, parameters
@@ -100,6 +100,18 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
             prompt["description"] = "局部修改描述。"
         else:
             prompt["description"] = "画面描述。"
+    neg_prop = properties.get("negative_prompt")
+    if isinstance(image_values, Mapping) and isinstance(neg_prop, dict) and action in ("image.generate", "image.edit"):
+        neg_mode = str(image_values.get("negative_mode") or "safe_default").strip()
+        prompt_format = str(image_values.get("prompt_format") or "traditional").strip()
+        is_tag_fmt = prompt_format in {"nai", "traditional"}
+        if neg_mode != "replace":
+            neg_desc = "通用解剖防崩tag已自动垫底无需填写；仅按需补充当前画面的特定排除项（无特殊排除可留空）"
+            neg_desc += "，英文逗号分隔。" if is_tag_fmt else "。"
+        else:
+            neg_desc = "当前为完全替换模式，后端不自动附加默认防崩负面词，请按需填写完整反向排除项"
+            neg_desc += "（英文逗号分隔）。" if is_tag_fmt else "。"
+        neg_prop["description"] = neg_desc
     if action == "image.edit" and isinstance(properties.get("reference_indices"), dict):
         properties["reference_indices"]["description"] = (
             "0起附图索引；省则自动回退当前会话最近生成的图；仅用reference_ids传[]。"
