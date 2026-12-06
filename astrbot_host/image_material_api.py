@@ -50,6 +50,10 @@ class ImageMaterialsWebAPI:
             (PREFIX + "/references/withdraw", self.withdraw_reference, ["POST"], "Withdraw one role image reference"),
             (PREFIX + "/wardrobe", self.register_wardrobe, ["POST"], "Add one role wardrobe item"),
             (PREFIX + "/wardrobe/withdraw", self.withdraw_wardrobe, ["POST"], "Withdraw one role wardrobe item"),
+            (PREFIX + "/wardrobe/outfits", self.wardrobe_outfits, ["GET"], "List one role's named multi-slot wardrobe outfits"),
+            (PREFIX + "/wardrobe/outfits/register", self.register_wardrobe_outfit, ["POST"], "Add one named multi-slot wardrobe outfit"),
+            (PREFIX + "/wardrobe/outfits/withdraw", self.withdraw_wardrobe_outfit, ["POST"], "Withdraw one named wardrobe outfit"),
+            (PREFIX + "/wardrobe/starter", self.install_starter_wardrobe, ["POST"], "Install curated starter multi-slot wardrobe presets"),
             (PREFIX + "/daily-outfit", self.select_daily_outfit, ["POST"], "Choose today's role outfit"),
             (PREFIX + "/daily-outfit/photo", self.daily_outfit_photo, ["GET"], "Read today's generated outfit photo"),
             (PREFIX + "/daily-outfit/generate", self.generate_daily_outfit_photo, ["POST"], "Generate today's role outfit photo"),
@@ -160,6 +164,14 @@ class ImageMaterialsWebAPI:
                     return manager.register_wardrobe_item(operator, ctx, at=observed_at, **body)
                 if action == "withdraw_wardrobe":
                     return manager.withdraw_wardrobe_item(operator, ctx, body["item_id"], at=observed_at)
+                if action == "wardrobe_outfits":
+                    return manager.list_wardrobe_outfits(operator, ctx, at=observed_at)
+                if action == "register_wardrobe_outfit":
+                    return manager.register_wardrobe_outfit(operator, ctx, at=observed_at, **body)
+                if action == "withdraw_wardrobe_outfit":
+                    return manager.withdraw_wardrobe_outfit(operator, ctx, body["outfit_id"], at=observed_at)
+                if action == "install_starter_wardrobe":
+                    return manager.install_starter_wardrobe(operator, ctx, at=observed_at, season=body.get("season"))
                 if action == "daily_outfit_photo":
                     return manager.daily_outfit_photo(operator, ctx, at=observed_at)
                 if action == "generate_daily_outfit_photo":
@@ -318,10 +330,33 @@ class ImageMaterialsWebAPI:
         return await self._post("withdraw_reference", {"asset_id", "expected_revision"})
 
     async def register_wardrobe(self):
-        return await self._post("register_wardrobe", {"operation_key", "name", "description", "tags", "asset_id"})
+        return await self._post(
+            "register_wardrobe",
+            {"operation_key", "name", "description", "tags", "asset_id"},
+            optional={"slot", "style_tags", "season_tags", "rotation_cooldown_days"},
+        )
 
     async def withdraw_wardrobe(self):
         return await self._post("withdraw_wardrobe", {"item_id"})
+
+    async def wardrobe_outfits(self):
+        if request.query:
+            from .web_api import outcome_response
+            return outcome_response(Outcome.failed("image_material_request_invalid", "unexpected query fields"))
+        return await self._run("wardrobe_outfits")
+
+    async def register_wardrobe_outfit(self):
+        return await self._post(
+            "register_wardrobe_outfit",
+            {"operation_key", "name", "slot_items"},
+            optional={"description", "style_tags", "season_tags", "weather_tags", "rotation_cooldown_days"},
+        )
+
+    async def withdraw_wardrobe_outfit(self):
+        return await self._post("withdraw_wardrobe_outfit", {"outfit_id"})
+
+    async def install_starter_wardrobe(self):
+        return await self._post("install_starter_wardrobe", set(), optional={"season"})
 
     async def select_daily_outfit(self):
         return await self._post("select_daily_outfit", {"item_id"})

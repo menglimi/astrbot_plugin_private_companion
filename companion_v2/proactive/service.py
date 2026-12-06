@@ -806,7 +806,7 @@ class ProactiveContacts:
         last = self._last_plan_at(context, "poke") if minutes > 0 else None
         return last is None or at >= last + timedelta(minutes=minutes)
 
-    def _expression_plans(self, context, preferences, body, decision, at, *, policy=None):
+    def _expression_plans(self, context, preferences, body, decision, at, *, policy=None, voice_instructions=""):
         """Decide what may leave, from model intent plus the relationship's own accounting.
 
         The model only says that a voice note or a poke would suit the moment.
@@ -817,11 +817,13 @@ class ProactiveContacts:
         if body is None or not body.strip():
             return None, None
         voice = poke = None
+        instructions = voice_instructions.strip()[:500] if isinstance(voice_instructions, str) else ""
         voice_worthy = decision.get("voice_worthy")
         wants_voice = (
             voice_worthy is not False
             and (decision.get("voice_intent") is True
-                 or (voice_worthy is True and decision.get("voice_intent") is not False))
+                 or (voice_worthy is True and decision.get("voice_intent") is not False)
+                 or (bool(instructions) and decision.get("voice_intent") is not False))
         )
         if wants_voice and self._voice_available(context, preferences, at):
             policy = policy or VoiceReplyPolicy(position="after_text")
@@ -842,7 +844,8 @@ class ProactiveContacts:
                 voice = VoicePlan(speech, provider_id=policy.provider_for_language(
                         context.scope.kind.value,
                         language=detected_speech_language(speech) or None),
-                    timeout_seconds=policy.timeout_seconds, position=policy.position)
+                    timeout_seconds=policy.timeout_seconds, position=policy.position,
+                    instructions=instructions)
             else:
                 logger.info("V2 proactive voice omitted: speech unavailable or too long language=%s", policy.language)
         if decision.get("poke_intent") is True and self._poke_available(context, preferences, at):
@@ -2506,8 +2509,14 @@ class ProactiveContacts:
                         if job.diagnostic_image_intent is not None and reaction is None:
                             raise TaskError("proactive_diagnostic_image_unavailable",
                                             "the authorized image changed or could not be sealed for delivery")
-                        voice, poke = self._expression_plans(job.context, preferences, body, decision_data, self.tasks.now(),
-                                                             policy=job.voice_policy)
+                        outfit_voice_cue = (
+                            outfit_event.get("voice_cue", "")
+                            if isinstance(outfit_event, dict) else ""
+                        )
+                        voice, poke = self._expression_plans(
+                            job.context, preferences, body, decision_data, self.tasks.now(),
+                            policy=job.voice_policy, voice_instructions=outfit_voice_cue,
+                        )
                         payload_hash = self._seal_parts(document, body, segments, generated=generated, reaction=reaction)
                         if body is not None:
                             if deferred_reaction_intent is not None:
@@ -3424,7 +3433,7 @@ class ProactiveContacts:
                      else self.images.read(request.context, generated))
             if image_manifest(image) != generated["manifest"]:
                 raise TaskError("contact_image_changed", "the original proactive image changed before delivery")
-            return DeliveryContent(part_text, (image,))
+            return DeliveryContent(part_text, (image,), voice=voice, poke=poke)
         reaction = data.get("reaction")
         # A confirmed reaction may start its cooldown before the text parts are sent.
         if reaction is not None and request.sequence <= image_sequence:

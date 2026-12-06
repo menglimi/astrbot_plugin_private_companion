@@ -84,3 +84,88 @@ REFERENCE_LIMIT_SCALE = "per_role"
 def reference_limit() -> int:
     """Registrations one role may hold. Declared here, enforced by the service."""
     return 24
+
+
+# --- Additive multi-slot wardrobe & outfit-bundle tables ---------------------
+# Kept strictly outside REFERENCE_ASSET_STATEMENTS / REFERENCE_ASSET_TABLES so
+# the frozen V42->V43 migration fingerprint and base wardrobe_items shape never
+# drift on existing data roots.
+WARDROBE_SLOTS = ("upper", "lower", "whole", "outer", "feet", "accessory", "intimate")
+WARDROBE_ITEM_METADATA_TABLE = "wardrobe_item_metadata"
+WARDROBE_OUTFITS_TABLE = "wardrobe_outfits"
+WARDROBE_EXTENSION_TABLES = frozenset({
+    WARDROBE_ITEM_METADATA_TABLE,
+    WARDROBE_OUTFITS_TABLE,
+})
+WARDROBE_EXTENSION_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS wardrobe_item_metadata (
+        owner_key TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        slot TEXT NOT NULL DEFAULT 'whole'
+            CHECK(slot IN ('upper', 'lower', 'whole', 'outer', 'feet', 'accessory', 'intimate')),
+        style_tags_json TEXT NOT NULL DEFAULT '[]',
+        season_tags_json TEXT NOT NULL DEFAULT '[]',
+        last_worn_at TEXT,
+        rotation_cooldown_days INTEGER NOT NULL DEFAULT 0
+            CHECK(rotation_cooldown_days >= 0 AND rotation_cooldown_days <= 365),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(owner_key, item_id),
+        FOREIGN KEY(owner_key, item_id) REFERENCES wardrobe_items(owner_key, item_id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS wardrobe_item_metadata_slot_idx "
+    "ON wardrobe_item_metadata(owner_key, slot, updated_at)",
+    """CREATE TABLE IF NOT EXISTS wardrobe_outfits (
+        owner_key TEXT NOT NULL,
+        outfit_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        slot_items_json TEXT NOT NULL DEFAULT '{}',
+        style_tags_json TEXT NOT NULL DEFAULT '[]',
+        season_tags_json TEXT NOT NULL DEFAULT '[]',
+        weather_tags_json TEXT NOT NULL DEFAULT '[]',
+        last_worn_at TEXT,
+        rotation_cooldown_days INTEGER NOT NULL DEFAULT 3
+            CHECK(rotation_cooldown_days >= 0 AND rotation_cooldown_days <= 365),
+        is_preset INTEGER NOT NULL DEFAULT 0 CHECK(is_preset IN (0, 1)),
+        source TEXT NOT NULL CHECK(source IN ('operator', 'provider')),
+        state TEXT NOT NULL CHECK(state IN ('active', 'withdrawn')),
+        revision INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(owner_key, outfit_id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS wardrobe_outfits_state_idx "
+    "ON wardrobe_outfits(owner_key, state, updated_at)",
+)
+
+
+def wardrobe_outfit_limit() -> int:
+    """Maximum active named outfit bundles one role may hold."""
+    return 24
+
+
+def ensure_wardrobe_extension_tables(target) -> bool:
+    """Idempotently create additive multi-slot wardrobe tables on a runtime or connection."""
+    has_table = getattr(target, "has_table", None)
+    if (callable(has_table)
+            and has_table(WARDROBE_ITEM_METADATA_TABLE)
+            and has_table(WARDROBE_OUTFITS_TABLE)):
+        return False
+
+    def _apply(connection) -> bool:
+        existing = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IS NOT NULL"
+            )
+        }
+        changed = not WARDROBE_EXTENSION_TABLES.issubset(existing)
+        for statement in WARDROBE_EXTENSION_STATEMENTS:
+            connection.execute(statement)
+        return changed
+
+    tx = getattr(target, "transaction", None)
+    if callable(tx):
+        with tx() as connection:
+            return _apply(connection)
+    return _apply(target)

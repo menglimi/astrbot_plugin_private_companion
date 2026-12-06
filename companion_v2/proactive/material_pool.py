@@ -151,9 +151,14 @@ def _record_projection(record, settings, at):
             _text(body.get("local_end") or body.get("local_start") or body.get("starts_at"), 64)) if part)
         note = ""
     elif owner == REMINISCENCE_OWNER:
-        title = "共同情绪片段" if body.get("kind") == "emotion_episode" else "共同关系记忆"
-        detail = _text(body.get("interpretation") or body.get("meaning"), 360)
-        note = "过往时间 " + _text(body.get("observed_at"), 64)
+        if body.get("event") == "shared_activity_reminiscence":
+            title = "共同经历回忆 · " + (_text(body.get("title"), 96) or "一起做的事")
+            detail = _text(body.get("summary") or body.get("meaning"), 360)
+            note = "过往日期 " + _text(body.get("local_date"), 32)
+        else:
+            title = "共同情绪片段" if body.get("kind") == "emotion_episode" else "共同关系记忆"
+            detail = _text(body.get("interpretation") or body.get("meaning"), 360)
+            note = "过往时间 " + _text(body.get("observed_at"), 64)
     elif owner == WEATHER_OWNER:
         title = "当前天气 · " + (_text(body.get("role_location"), 64) or "角色所在地")
         detail = _weather(body)

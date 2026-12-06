@@ -5,6 +5,7 @@ import asyncio
 from datetime import datetime
 import json
 import logging
+import re
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -13,6 +14,11 @@ from companion_v2.conversation.media.output_settings import (
     SUBJECT_MODES, effective_settings, image_request_denial, is_rule_image_request, prompt_instruction,
 )
 from companion_v2.execution.models import TaskError
+from companion_v2.references.photo_wardrobe_resolver import (
+    detect_mirror_selfie,
+    mirror_selfie_guidance,
+    strip_conflicting_garment_phrases,
+)
 from companion_v2.references.prompts import (
     DAILY_OUTFIT_REFERENCE_INSTRUCTION,
     IMAGE_REFERENCE_INSTRUCTION,
@@ -444,31 +450,69 @@ async def prepare_image_scene_context(session):
     return guidance
 
 
+def _active_daily_outfit_slots(state, arguments, prompt: str) -> dict[str, Mapping]:
+    """Return active daily-outfit slot dict when this image call explicitly uses today's outfit."""
+    material = state.get("_image_reference_material") if isinstance(state, Mapping) else None
+    if not isinstance(material, Mapping):
+        return {}
+    daily = material.get("daily_outfit")
+    if not isinstance(daily, Mapping):
+        return {}
+    slot = str(daily.get("slot") or "").strip().lower()
+    if slot not in {"whole", "lower"}:
+        return {}
+    ref_ids = arguments.get("reference_ids") or ()
+    daily_photo = material.get("daily_outfit_photo")
+    outfit_photo_id = daily_photo.get("id") if isinstance(daily_photo, Mapping) else None
+    daily_asset_id = daily.get("asset_id")
+    daily_name = str(daily.get("name") or "").strip()
+    references_daily = (
+        (isinstance(outfit_photo_id, str) and outfit_photo_id in ref_ids)
+        or (isinstance(daily_asset_id, str) and daily_asset_id in ref_ids)
+        or (bool(daily_name) and daily_name in prompt)
+    )
+    if not references_daily:
+        return {}
+    return {slot: daily}
+
+
 def append_image_scene_context(session, action, arguments):
-    """Attach only concise, positive-only visual cues when the chat LLM had no turn note."""
+    """Strip garment contradictions on daily-outfit calls and attach fallback visual cues."""
     if not should_attach_image_scene_context(action, arguments):
         return
     state = getattr(session, "state", None)
     if not isinstance(state, Mapping):
         return
-    # When the chat LLM already received the full Chinese scene guidance in its
-    # per-turn note, it already applied time/weather and any user overrides.
-    if state.get("_image_scene_turn_note_delivered"):
-        return
     prompt = arguments.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return
+    active_slots = _active_daily_outfit_slots(state, arguments, prompt)
+    if active_slots:
+        stripped = strip_conflicting_garment_phrases(prompt, active_slots)
+        if stripped:
+            prompt = stripped
+            arguments["prompt"] = prompt
+    # When the chat LLM already received the full Chinese scene guidance in its
+    # per-turn note, it already applied time/weather, mirror framing, and user overrides.
+    if state.get("_image_scene_turn_note_delivered"):
+        return
+    cues = []
+    if state.get("_image_mirror_selfie") or detect_mirror_selfie(prompt):
+        mirror_cue = "full-length mirror selfie framing, phone held cleanly without covering face"
+        if "mirror selfie" not in prompt.lower() and "镜" not in prompt:
+            cues.append(mirror_cue)
     clock = state.get("_image_scene_clock")
     weather = state.get("_image_scene_weather")
     if isinstance(clock, Mapping) or isinstance(weather, Mapping):
-        hint = scene_visual_hint(
+        scene_cue = scene_visual_hint(
             clock,
             weather,
             include_time=not _has_explicit_time_cue(prompt),
             include_weather=not _has_explicit_weather_cue(prompt),
         )
-    else:
-        hint = ""
+        if scene_cue:
+            cues.append(scene_cue)
+    hint = ", ".join(cues)
     if not hint:
         return
     cleaned = prompt.rstrip(" ,，。\n")
@@ -497,9 +541,10 @@ def _reference_date(session):
 def resolve_identity_reference_call(session, action, arguments):
     """Turn a new role portrait into a reference-backed call before admission.
 
-    Source edits retain their source; only new pictures and role-reference edits
-    receive the registered base identity. The normal edit lease still authorizes
-    and reads the bytes at dispatch time.
+    Source edits retain their source; only new pictures, role-reference edits,
+    and explicit face-mismatch retries receive/prioritize the registered base
+    identity. The normal edit lease still authorizes and reads the bytes at
+    dispatch time.
     """
     if action not in {"image.generate", "image.edit"} or not isinstance(arguments, dict):
         return action, arguments
@@ -507,42 +552,80 @@ def resolve_identity_reference_call(session, action, arguments):
         if "identity" in (arguments.get("reference_roles") or ()):
             raise TaskError("image_identity_reference_conflict", "identity opt-out cannot select an identity reference")
         return action, arguments
-    if arguments.get("artifact_id"):
-        return action, arguments
-    from companion_v2.conversation.media.output_settings import resolve_image_subject_intent
-    roles = arguments.get("reference_roles") or ()
-    intent = resolve_image_subject_intent(arguments, action, reference_roles=roles)
-    if intent["subject_mode"] != "character":
-        return action, arguments
-    if action == "image.edit" and (
-            not arguments.get("reference_ids") or not roles
-            or any(role in {"edit_source", "edit_mask", "continuity"} for role in roles)):
-        return action, arguments
-    material = getattr(session, "state", {}).get("_image_reference_material") or {}
+    state = getattr(session, "state", None)
+    state_map = state if isinstance(state, Mapping) else {}
+    material = state_map.get("_image_reference_material") or {}
     references = material.get("references", ()) if isinstance(material, Mapping) else ()
     base = next((item.get("id") for item in references if isinstance(item, Mapping)
                  and item.get("usage", {}).get("base_identity") is True
                  and "identity" in item.get("roles", ()) and item.get("id")), None)
-    if not base:
+    face_mismatch = state_map.get("_image_face_mismatch")
+    reanchor_face = bool(
+        isinstance(face_mismatch, Mapping)
+        and face_mismatch.get("omit_artifact_id")
+        and base
+    )
+    working_args = arguments
+    omitted_stale_artifact = False
+    if working_args.get("artifact_id"):
+        roles_existing = working_args.get("reference_roles") or ()
+        if not reanchor_face or any(role in {"edit_source", "edit_mask"} for role in roles_existing):
+            return action, arguments
+        working_args = {k: v for k, v in working_args.items() if k != "artifact_id"}
+        omitted_stale_artifact = True
+    from companion_v2.conversation.media.output_settings import resolve_image_subject_intent
+    roles = list(working_args.get("reference_roles") or ())
+    intent = resolve_image_subject_intent(working_args, action, reference_roles=roles)
+    if intent["subject_mode"] != "character":
         return action, arguments
+    if not base:
+        return action, working_args
+    if action == "image.edit":
+        if any(role in {"edit_source", "edit_mask", "continuity"} for role in roles):
+            return action, arguments
+        identifiers = list(working_args.get("reference_ids") or ())
+        if omitted_stale_artifact and not identifiers and not roles:
+            return action, {**working_args, "reference_ids": [base],
+                            "reference_indices": [], "reference_roles": ["identity"]}
+        if not identifiers or not roles:
+            return action, arguments
     if action == "image.generate":
         if not any(item.spec.action == "image.edit" for item in session.catalog()):
-            return action, arguments
-        return "image.edit", {**arguments, "reference_ids": [base],
+            return action, working_args
+        return "image.edit", {**working_args, "reference_ids": [base],
                               "reference_indices": [], "reference_roles": ["identity"]}
-    identifiers = arguments.get("reference_ids") or []
+    identifiers = list(working_args.get("reference_ids") or ())
+    indices = working_args.get("reference_indices")
     if base in identifiers and "identity" in roles:
-        return action, arguments
+        if (reanchor_face and isinstance(indices, list)
+                and len(roles) == len(indices) + len(identifiers)):
+            base_pos = identifiers.index(base)
+            role_pos = len(indices) + base_pos
+            if base_pos > 0:
+                reordered_ids = [base, *[item for i, item in enumerate(identifiers) if i != base_pos]]
+                reordered_roles = [
+                    *roles[:len(indices)],
+                    roles[role_pos],
+                    *[r for i, r in enumerate(roles[len(indices):]) if i != base_pos],
+                ]
+                return action, {**working_args, "reference_ids": reordered_ids,
+                                "reference_roles": reordered_roles}
+        return action, working_args
     # Without an explicit inbound selection the number/order is ambiguous. Do
     # not invent roles or displace a user-provided reference to fit the budget.
-    indices = arguments.get("reference_indices")
     if not isinstance(indices, list) or len(roles) != len(indices) + len(identifiers):
-        return action, arguments
+        return action, working_args
     from .model_route_material import image_edit_reference_limit
     limit = image_edit_reference_limit(getattr(session.application, "native_tool_port", None))
     if len(roles) >= (limit or 8):
         raise TaskError("image_identity_reference_limit", "no reference slot remains for the base identity; explicitly opt out or free one slot")
-    return action, {**arguments, "reference_ids": [*identifiers, base],
+    if reanchor_face:
+        return action, {
+            **working_args,
+            "reference_ids": [base, *identifiers],
+            "reference_roles": [*roles[:len(indices)], "identity", *roles[len(indices):]],
+        }
+    return action, {**working_args, "reference_ids": [*identifiers, base],
                     "reference_roles": [*roles, "identity"]}
 
 
@@ -622,9 +705,58 @@ def _attachment_guidance(session):
     )
 
 
+_FACE_MISMATCH_RE = re.compile(
+    r"(?:脸|五官|长相|颜值|发色|瞳色|画风)\s*(?:有点|太|不太|完全)?(?:不像|崩了|怪|不对|走样|歪了|换了)"
+    r"|(?:不像你|不像本人|换了张脸|换脸了|不是同一个(?:人|角色)|重画(?:一下)?(?:脸|人)|脸崩)"
+    r"|\b(?:face\s+(?:looks?\s+off|mismatch|is\s+wrong|doesn'?t\s+match)|wrong\s+face|doesn'?t\s+look\s+like\s+you)\b",
+    re.IGNORECASE,
+)
+_FACE_MISMATCH_NEGATION_RE = re.compile(
+    r"(?:画一个陌生人|画个新角色|全新人物|不用像你|不要像你|不必像你|\b(?:stranger|different\s+person|new\s+character)\b)",
+    re.IGNORECASE,
+)
+
+
+def detect_face_mismatch_feedback(user_text: str) -> dict | None:
+    """Detect explicit user feedback that a generated image's face/likeness drifted."""
+    if not isinstance(user_text, str):
+        return None
+    cleaned = user_text.strip()
+    if not cleaned or _FACE_MISMATCH_NEGATION_RE.search(cleaned):
+        return None
+    if not _FACE_MISMATCH_RE.search(cleaned):
+        return None
+    return {
+        "detected": True,
+        "reason": "face_mismatch",
+        "recommended_action": "image.edit",
+        "omit_artifact_id": True,
+        "hint": (
+            "本轮用户反馈此前成图脸部/外观不够像角色："
+            "重绘时优先调用 image.edit 并把 base_identity 身份锚点放在首位，"
+            "省略已走样的旧 artifact_id，保持动作/场景要求的同时严格贴合基础人设图的五官、发色与瞳色，不要在文字中覆盖固定长相。"
+        ),
+    }
+
+
+def face_mismatch_turn_hint(user_text: str, *, has_identity_ref: bool = True) -> str:
+    """Return a concise ephemeral turn-note when the user flags a face mismatch."""
+    signal = detect_face_mismatch_feedback(user_text)
+    if signal is None:
+        return ""
+    if not has_identity_ref:
+        return (
+            "本轮用户反馈此前成图脸部不够像角色：重绘时请严格按照已知角色固定外貌描述"
+            "（发色、发型、瞳色、气质），保持单人正面或微侧清晰人脸。"
+        )
+    return signal["hint"]
+
+
 def inject_core_image_prompt(session, request, offered, values):
     """Keep configuration in system and per-turn hints in the turn suffix."""
     session.state.pop("_image_reference_material", None)
+    session.state.pop("_image_face_mismatch", None)
+    session.state.pop("_image_mirror_selfie", None)
     actions = tuple(item.spec.action for item in offered if item.spec.action in IMAGE_ACTIONS)
     if not actions or values is None:
         set_system_instruction(request, "image_output")
@@ -642,16 +774,16 @@ def inject_core_image_prompt(session, request, offered, values):
             reference_limit = None
 
     descriptions = "\n".join(native_tool_name(action) + "：" + _PURPOSES[action] for action in actions)
+    prepared = getattr(session, "prepared", None)
+    original = prepared.get("native_input") if isinstance(prepared, Mapping) else None
+    user_text = getattr(original, "text", "")
     rule_hint = ""
     if values["trigger_mode"] == "rules":
         state = getattr(session, "state", None)
         command = state.get("functional_command") if isinstance(state, Mapping) else None
-        prepared = getattr(session, "prepared", None)
-        original = prepared.get("native_input") if isinstance(prepared, Mapping) else None
-        text = getattr(original, "text", "")
         bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, Mapping) else None
         matched = is_effective_image_request(
-            text,
+            user_text,
             command=command,
             has_images=bool(getattr(original, "images", ())),
             turn_intent_bundle=bundle,
@@ -661,15 +793,26 @@ def inject_core_image_prompt(session, request, offered, values):
                 "本轮用户文本已命中图片请求规则。若这句话确实是在要新图、自拍或改图，"
                 "直接调用对应图片工具，不要只回一段描述或反复确认。"
             )
-    # The rule match is a per-turn signal. Keeping it in system would flip the
-    # whole cached prefix on every image request, so it rides the turn suffix
-    # applied after the host clears turn context.
+    # Per-turn signals ride the uncached turn suffix so the cached system prefix
+    # stays byte-identical across ordinary, image, mirror-selfie, and regen turns.
     attachment_hint = _attachment_guidance(session) if "image.edit" in actions else ""
+    face_signal = detect_face_mismatch_feedback(user_text)
+    face_hint = ""
+    if face_signal is not None:
+        if isinstance(session.state, dict):
+            session.state["_image_face_mismatch"] = face_signal
+        face_hint = face_mismatch_turn_hint(user_text, has_identity_ref=("image.edit" in actions))
+    mirror_hint = mirror_selfie_guidance(user_text)
+    if mirror_hint and isinstance(session.state, dict):
+        session.state["_image_mirror_selfie"] = True
     state = getattr(session, "state", None)
     scene_hint = state.get("_image_scene_context", "") if isinstance(state, Mapping) else ""
     if isinstance(state, dict):
         state["_image_scene_turn_note_delivered"] = bool(scene_hint)
-    _record_turn_note(session, "\n".join(part for part in (rule_hint, attachment_hint, scene_hint) if part))
+    _record_turn_note(
+        session,
+        "\n".join(part for part in (rule_hint, attachment_hint, face_hint, mirror_hint, scene_hint) if part),
+    )
     delivery_instruction = (
         _DELIVERY_AUTO_SEND
         if values.get("image_delivery_mode", "auto_send") == "auto_send"

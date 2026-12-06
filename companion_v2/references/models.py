@@ -52,6 +52,18 @@ class ReferenceState(str, Enum):
     WITHDRAWN = "withdrawn"
 
 
+class WardrobeSlot(str, Enum):
+    """Body-part slot for multi-slot wardrobe composition and conflict stripping."""
+
+    UPPER = "upper"
+    LOWER = "lower"
+    WHOLE = "whole"
+    OUTER = "outer"
+    FEET = "feet"
+    ACCESSORY = "accessory"
+    INTIMATE = "intimate"
+
+
 MAX_LABEL = 120
 MAX_MEDIA_REF = 512
 MAX_MIME = 120
@@ -61,6 +73,8 @@ MAX_WARDROBE_NAME = 120
 MAX_WARDROBE_DESCRIPTION = 2000
 MAX_WARDROBE_TAGS = 16
 MAX_TAG = 40
+MAX_ROTATION_COOLDOWN_DAYS = 365
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -148,6 +162,42 @@ class ReferenceAsset:
         return (self.role,)
 
 
+def _validate_tag_tuple(values, *, field):
+    if not isinstance(values, tuple) or len(values) > MAX_WARDROBE_TAGS:
+        raise ReferenceValidationError(f"{field} must be a bounded tuple")
+    for tag in values:
+        _text(tag, field=field, maximum=MAX_TAG)
+    if len(set(values)) != len(values):
+        raise ReferenceValidationError(f"{field} must be unique")
+    return values
+
+
+def _validate_last_worn_at(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or value != value.strip() or len(value) > 64:
+        raise ReferenceValidationError("last_worn_at must be an ISO date or timestamp")
+    from datetime import date
+    if _ISO_DATE_RE.fullmatch(value):
+        if date.fromisoformat(value).isoformat() != value:
+            raise ReferenceValidationError("last_worn_at date is invalid")
+        return value
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise ReferenceValidationError("last_worn_at must be a valid ISO date or timestamp") from error
+    if parsed.tzinfo is None:
+        raise ReferenceValidationError("last_worn_at timestamp must include timezone")
+    return value
+
+
+def _validate_cooldown_days(value):
+    if (type(value) is not int or isinstance(value, bool)
+            or not 0 <= value <= MAX_ROTATION_COOLDOWN_DAYS):
+        raise ReferenceValidationError("rotation_cooldown_days must be an integer from 0 to 365")
+    return value
+
+
 @dataclass(frozen=True)
 class WardrobeItem:
     """An entry in the role's wardrobe; the picture, if any, is a reference asset."""
@@ -162,17 +212,17 @@ class WardrobeItem:
     revision: int = 1
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    slot: WardrobeSlot | str = WardrobeSlot.WHOLE
+    style_tags: tuple[str, ...] = ()
+    season_tags: tuple[str, ...] = ()
+    last_worn_at: str | None = None
+    rotation_cooldown_days: int = 0
 
     def __post_init__(self):
         _opaque(self.item_id, field="item_id", maximum=128)
         _text(self.name, field="name", maximum=MAX_WARDROBE_NAME)
         _text(self.description, field="description", maximum=MAX_WARDROBE_DESCRIPTION, required=False)
-        if not isinstance(self.tags, tuple) or len(self.tags) > MAX_WARDROBE_TAGS:
-            raise ReferenceValidationError("wardrobe tags must be a bounded tuple")
-        for tag in self.tags:
-            _text(tag, field="tag", maximum=MAX_TAG)
-        if len(set(self.tags)) != len(self.tags):
-            raise ReferenceValidationError("wardrobe tags must be unique")
+        _validate_tag_tuple(self.tags, field="wardrobe tags")
         if self.asset_id is not None:
             _opaque(self.asset_id, field="asset_id", maximum=128)
         if not isinstance(self.source, ReferenceSource) or not isinstance(self.state, ReferenceState):
@@ -183,3 +233,85 @@ class WardrobeItem:
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, normalize_utc(value, field=name))
+        try:
+            coerced_slot = self.slot if isinstance(self.slot, WardrobeSlot) else WardrobeSlot(str(self.slot).strip().lower())
+        except ValueError as error:
+            raise ReferenceValidationError("wardrobe slot is unsupported") from error
+        object.__setattr__(self, "slot", coerced_slot)
+        _validate_tag_tuple(self.style_tags, field="style_tags")
+        _validate_tag_tuple(self.season_tags, field="season_tags")
+        _validate_last_worn_at(self.last_worn_at)
+        _validate_cooldown_days(self.rotation_cooldown_days)
+
+    @property
+    def is_intimate(self) -> bool:
+        return self.slot is WardrobeSlot.INTIMATE
+
+
+@dataclass(frozen=True)
+class WardrobeOutfit:
+    """A named multi-slot outfit bundle referencing wardrobe items by slot."""
+
+    outfit_id: str
+    name: str
+    description: str = ""
+    slot_items: tuple[tuple[str, str], ...] = ()
+    style_tags: tuple[str, ...] = ()
+    season_tags: tuple[str, ...] = ()
+    weather_tags: tuple[str, ...] = ()
+    last_worn_at: str | None = None
+    rotation_cooldown_days: int = 3
+    is_preset: bool = False
+    source: ReferenceSource = ReferenceSource.OPERATOR
+    state: ReferenceState = ReferenceState.ACTIVE
+    revision: int = 1
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def __post_init__(self):
+        _opaque(self.outfit_id, field="outfit_id", maximum=128)
+        _text(self.name, field="name", maximum=MAX_WARDROBE_NAME)
+        _text(self.description, field="description", maximum=MAX_WARDROBE_DESCRIPTION, required=False)
+        if isinstance(self.slot_items, dict):
+            normalized = tuple(sorted((str(k).strip().lower(), str(v).strip()) for k, v in self.slot_items.items()))
+            object.__setattr__(self, "slot_items", normalized)
+        if not isinstance(self.slot_items, tuple) or len(self.slot_items) > len(WardrobeSlot):
+            raise ReferenceValidationError("outfit slot_items must be a bounded tuple of (slot, item_id) pairs")
+        seen_slots: set[str] = set()
+        normalized_pairs: list[tuple[str, str]] = []
+        for entry in self.slot_items:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ReferenceValidationError("outfit slot entry must be a (slot, item_id) pair")
+            raw_slot, item_ref = entry
+            try:
+                slot = raw_slot if isinstance(raw_slot, WardrobeSlot) else WardrobeSlot(str(raw_slot).strip().lower())
+            except ValueError as error:
+                raise ReferenceValidationError("outfit slot is unsupported") from error
+            if slot.value in seen_slots:
+                raise ReferenceValidationError("outfit cannot declare the same slot twice")
+            seen_slots.add(slot.value)
+            _opaque(item_ref, field="slot item_id", maximum=128)
+            normalized_pairs.append((slot.value, item_ref))
+        object.__setattr__(self, "slot_items", tuple(sorted(normalized_pairs)))
+        _validate_tag_tuple(self.style_tags, field="style_tags")
+        _validate_tag_tuple(self.season_tags, field="season_tags")
+        _validate_tag_tuple(self.weather_tags, field="weather_tags")
+        _validate_last_worn_at(self.last_worn_at)
+        _validate_cooldown_days(self.rotation_cooldown_days)
+        if type(self.is_preset) is not bool:
+            raise ReferenceValidationError("is_preset must be boolean")
+        if not isinstance(self.source, ReferenceSource) or not isinstance(self.state, ReferenceState):
+            raise ReferenceValidationError("a wardrobe outfit requires its source and state")
+        if type(self.revision) is not int or self.revision < 1:
+            raise ReferenceValidationError("outfit revision must be a positive integer")
+        for name in ("created_at", "updated_at"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, normalize_utc(value, field=name))
+
+    def slots_dict(self) -> dict[str, str]:
+        return dict(self.slot_items)
+
+    @property
+    def item_ids(self) -> tuple[str, ...]:
+        return tuple(item_id for _, item_id in self.slot_items)

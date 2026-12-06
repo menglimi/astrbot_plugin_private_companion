@@ -29,9 +29,25 @@ class OutfitContactEvents:
                          datetime.fromisoformat(photo["created_at"]))
 
     @staticmethod
-    def _marker(photo, expires):
-        return {"image_id": photo["image_id"], "content_hash": photo["content_hash"],
-                "purpose": "life", "expires_at": stamp(expires)}
+    def _care(photo):
+        raw = photo.get("cross_modal_care")
+        if not isinstance(raw, dict):
+            return None
+        hint = raw.get("hint") if isinstance(raw.get("hint"), str) else ""
+        voice_cue = raw.get("voice_cue") if isinstance(raw.get("voice_cue"), str) else ""
+        reasons = [item for item in (raw.get("reasons") or ()) if isinstance(item, str) and item.strip()]
+        if not (hint.strip() or voice_cue.strip()):
+            return None
+        return {"hint": hint.strip()[:240], "voice_cue": voice_cue.strip()[:120], "reasons": reasons[:8]}
+
+    @classmethod
+    def _marker(cls, photo, expires):
+        marker = {"image_id": photo["image_id"], "content_hash": photo["content_hash"],
+                  "purpose": "life", "expires_at": stamp(expires)}
+        care = cls._care(photo)
+        if care is not None and care["voice_cue"]:
+            marker["voice_cue"] = care["voice_cue"]
+        return marker
 
     def select(self, context, preferences, at):
         if preferences.reason("life") or not self.contacts.delivery.sender.supports_images:
@@ -55,14 +71,25 @@ class OutfitContactEvents:
                 or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id=?", (task_id,))):
             return None, False
         marker = self._marker(photo, expires)
-        payload = encode({"kind": "当天生成的角色穿搭图", "local_date": photo["local_date"],
-                          "weather": photo.get("weather"), "planned_activities": photo.get("activities", [])})
+        care = self._care(photo)
+        source_doc = {"kind": "当天生成的角色穿搭图", "local_date": photo["local_date"],
+                      "weather": photo.get("weather"), "planned_activities": photo.get("activities", [])}
+        if care is not None:
+            if care["hint"]:
+                source_doc["care_hint"] = care["hint"]
+            if care["reasons"]:
+                source_doc["care_reasons"] = care["reasons"]
+        payload = encode(source_doc)
         require(self.contacts.sources.publish(SourceRecord(
             ref, context.audience, digest(payload), payload), observed_at=at))
-        thought = Thought(opportunity.opportunity_id, opportunity, ThoughtKind.CONVERSATION,
+        summary = (
             "角色今天的穿搭图已生成。适合时顺手分享一个搭配灵感或小感受，用随口说话的语气，不必强行以「刚」起头或追问。"
-            "画面是角色的创作。行程只是安排，避免把它说成已经发生的经历。",
-            EvidenceSnapshot(context.scope, at, (ref,)), 1.0)
+            "画面是角色的创作。行程只是安排，避免把它说成已经发生的经历。"
+        )
+        if care is not None and care["hint"]:
+            summary += "结合天气或作息素材，如有需要可顺带一句自然不过度的关怀叮嘱。"
+        thought = Thought(opportunity.opportunity_id, opportunity, ThoughtKind.CONVERSATION,
+            summary, EvidenceSnapshot(context.scope, at, (ref,)), 1.0)
         return (opportunity, (ContactIntent("life", thought),), marker), False
 
     def validate(self, context, marker, at):
