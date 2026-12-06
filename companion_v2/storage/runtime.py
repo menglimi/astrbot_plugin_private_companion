@@ -2682,6 +2682,10 @@ class StorageRuntime:
         from .hot_indexes import ensure_hot_table_indexes
         if ensure_hot_table_indexes(connection, tables=tables, existing_indexes=existing):
             changed = True
+        if "wardrobe_items" in tables:
+            from .reference_asset_schema import WARDROBE_EXTENSION_TABLES, ensure_wardrobe_extension_tables
+            if not WARDROBE_EXTENSION_TABLES.issubset(tables):
+                changed |= ensure_wardrobe_extension_tables(connection)
         if "conversation_native_turns" in tables or "conversation_native_observations" in tables:
             from .native_conversation_schema import ensure_native_conversation_migrations
             if ensure_native_conversation_migrations(connection):

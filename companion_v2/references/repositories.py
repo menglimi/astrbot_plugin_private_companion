@@ -12,7 +12,6 @@ import json
 
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.storage.reference_asset_schema import (
-    ensure_wardrobe_extension_tables,
     reference_limit,
     wardrobe_outfit_limit,
 )
@@ -114,13 +113,6 @@ def _outfit_from_row(row):
 class ReferenceAssetRepository:
     def __init__(self, runtime: StorageRuntime):
         self._runtime = runtime
-        self._wardrobe_ext_ready = False
-
-    def _ensure_wardrobe_extensions(self) -> None:
-        if self._wardrobe_ext_ready:
-            return
-        ensure_wardrobe_extension_tables(self._runtime)
-        self._wardrobe_ext_ready = True
 
     # --- reference assets --------------------------------------------------------
 
@@ -362,13 +354,11 @@ class ReferenceAssetRepository:
     )
 
     def get_item(self, owner, item_id):
-        self._ensure_wardrobe_extensions()
         row = self._runtime.read_one(
             f"{self._WARDROBE_ITEM_SELECT} WHERE w.owner_key = ? AND w.item_id = ?", (owner, item_id))
         return _item_from_row(row) if row else None
 
     def list_items(self, owner, *, state=ReferenceState.ACTIVE, limit=None, order_by_updated=False, slot=None):
-        self._ensure_wardrobe_extensions()
         ceiling = reference_limit() if limit is None else max(1, min(int(limit), reference_limit()))
         clauses = ["w.owner_key = ?"]
         parameters = [owner]
@@ -395,7 +385,6 @@ class ReferenceAssetRepository:
         return self.count_items(owner, state=ReferenceState.ACTIVE)
 
     def put_item(self, owner, item, *, created_at, ignore_limit=False):
-        self._ensure_wardrobe_extensions()
         if not ignore_limit:
             existing = self.get_item(owner, item.item_id)
             if existing is None and self.count_active_items(owner) >= reference_limit():
@@ -435,14 +424,12 @@ class ReferenceAssetRepository:
     # --- wardrobe outfits (named multi-slot bundles) -----------------------------
 
     def get_outfit(self, owner, outfit_id):
-        self._ensure_wardrobe_extensions()
         row = self._runtime.read_one(
             "SELECT * FROM wardrobe_outfits WHERE owner_key = ? AND outfit_id = ?",
             (owner, outfit_id))
         return _outfit_from_row(row) if row else None
 
     def list_outfits(self, owner, *, state=ReferenceState.ACTIVE, limit=None):
-        self._ensure_wardrobe_extensions()
         ceiling = wardrobe_outfit_limit() if limit is None else max(1, min(int(limit), wardrobe_outfit_limit()))
         clauses = ["owner_key = ?"]
         parameters = [owner]
@@ -455,14 +442,12 @@ class ReferenceAssetRepository:
         return tuple(_outfit_from_row(row) for row in rows)
 
     def count_outfits(self, owner, *, state=ReferenceState.ACTIVE):
-        self._ensure_wardrobe_extensions()
         row = self._runtime.read_one(
             "SELECT COUNT(*) AS n FROM wardrobe_outfits WHERE owner_key = ? AND state = ?",
             (owner, ReferenceState(state).value))
         return row["n"] if row else 0
 
     def put_outfit(self, owner, outfit: WardrobeOutfit, *, created_at, ignore_limit=False):
-        self._ensure_wardrobe_extensions()
         slot_names = {slot_name for slot_name, _ in outfit.slot_items}
         if (WardrobeSlot.WHOLE.value in slot_names
                 and ({WardrobeSlot.UPPER.value, WardrobeSlot.LOWER.value} & slot_names)):
@@ -514,7 +499,6 @@ class ReferenceAssetRepository:
         return self.get_outfit(owner, outfit.outfit_id)
 
     def withdraw_outfit(self, owner, outfit_id, *, updated_at):
-        self._ensure_wardrobe_extensions()
         with self._runtime.transaction() as connection:
             changed = connection.execute(
                 "UPDATE wardrobe_outfits SET state = ?, revision = revision + 1, updated_at = ? "
@@ -525,7 +509,6 @@ class ReferenceAssetRepository:
 
     def mark_outfit_and_items_worn(self, owner, item_ids, outfit_id=None, *, worn_at, updated_at):
         """Atomically record worn timestamps for an outfit bundle and its items in one transaction."""
-        self._ensure_wardrobe_extensions()
         unique_ids = tuple(dict.fromkeys(
             item_id for item_id in (item_ids or ()) if isinstance(item_id, str) and item_id.strip()
         ))
@@ -560,7 +543,6 @@ class ReferenceAssetRepository:
         """Persist one role-level choice per local day and avoid recent repeats."""
         from datetime import date, timedelta
 
-        self._ensure_wardrobe_extensions()
         today = date.fromisoformat(local_date)
         start = (today - timedelta(days=max(0, rotation_days - 1))).isoformat()
         by_id = {item.item_id: item for item in candidates}
@@ -596,7 +578,6 @@ class ReferenceAssetRepository:
 
     def daily_outfit_item(self, owner, local_date):
         """Read the committed outfit choice without opening a write transaction."""
-        self._ensure_wardrobe_extensions()
         row = self._runtime.read_one(
             """SELECT w.*, m.slot, m.style_tags_json, m.season_tags_json,
                       m.last_worn_at, m.rotation_cooldown_days,

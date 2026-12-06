@@ -95,7 +95,9 @@ class MultiSlotWardrobeAndCrossModalTests(ContactFixture, unittest.IsolatedAsync
         app, context = await self._boot_app()
         owner = app.references.owner(context)
         repo = app.references.assets
-        ensure_wardrobe_extension_tables(app.runtime)
+        with app.runtime.read_snapshot():
+            self.assertTrue(all(app.runtime.has_table(table) for table in WARDROBE_EXTENSION_TABLES))
+            self.assertEqual(repo.list_items(owner), ())
         self.assertFalse(ensure_wardrobe_extension_tables(app.runtime))
 
         item = WardrobeItem(
