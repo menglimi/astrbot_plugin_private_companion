@@ -121,6 +121,7 @@ window.CompanionNativePerceptionPage = (() => {
     ],
   };
   const calendarFieldCount = 8;
+  const CALENDAR_FIELDS = Object.freeze(fields.model.slice(0, calendarFieldCount).map(([name]) => name));
   const optionalModelFields = new Set([
     "health_enabled", "health_proactive_enabled", "screen_context_enabled", "current_time_enabled",
     "sent_history_round_limit", "sent_history_max_chars", "sent_history_lookback_hours",
@@ -758,7 +759,7 @@ window.CompanionNativePerceptionPage = (() => {
       };
     });
   }
-  return {mount, unmount, refresh:load, searchEntries, isDirty, changedFields, saveBeforeLeave, discardChanges, subscribe(listener) {
+  return {mount, unmount, refresh:load, searchEntries, isDirty, changedFields, saveBeforeLeave, discardChanges, CALENDAR_FIELDS, subscribe(listener) {
     if (typeof listener !== "function") return () => {};
     subscribers.add(listener); listener(publicSnapshot());
     return () => subscribers.delete(listener);

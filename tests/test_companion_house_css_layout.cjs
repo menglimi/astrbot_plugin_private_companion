@@ -676,8 +676,8 @@ test("视觉打磨回归：语音保存条跨列、搜索弹窗按钮/底栏、�
   );
   assert.match(
     indexHtml,
-    /<div class="search-hint"><span>↑ ↓ 选择 · Enter 打开<\/span><span[^>]*><kbd>Esc<\/kbd>\s*关闭<\/span><\/div>/,
-    "搜索底部提示应把 <kbd>Esc</kbd> 关闭包裹在同一 span 中，避免 space-between 拆散",
+    /<div class="search-hint"><span class="search-hint-keys">[\s\S]*?<kbd>↑<\/kbd><kbd>↓<\/kbd>\s*选择[\s\S]*?<kbd>Enter<\/kbd>\s*打开[\s\S]*?<kbd>Alt\+Enter<\/kbd>\s*直切[\s\S]*?<kbd>Tab<\/kbd>\s*切范围[\s\S]*?<\/span><span class="search-hint-esc"[^>]*><kbd>Esc<\/kbd>\s*关闭<\/span><\/div>/,
+    "搜索底部提示应使用统一 <kbd> 键帽并将 <kbd>Esc</kbd> 关闭包裹在同一 span 中，避免 space-between 拆散",
   );
 
   const exprRules = parseCssRules(read("expression-config.css"));

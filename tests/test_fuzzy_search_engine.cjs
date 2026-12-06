@@ -464,7 +464,7 @@ test("CSS polish contracts: hides native search cancel buttons, enlarges 3-tier 
   assert.match(stylesCss, /#globalSearch::-webkit-search-cancel-button/);
   assert.match(stylesCss, /\[data-all-feature-filter\]::-webkit-search-cancel-button/);
   assert.match(stylesCss, /\.search-dialog\{[^}]*width:min\(860px,90vw\)/);
-  assert.match(stylesCss, /#searchDialog\.search-dialog\[open\]\{display:flex;flex-direction:column;[^}]*animation:search-dialog-in \.22s cubic-bezier\(\.22,1,\.36,1\)/);
+  assert.match(stylesCss, /#searchDialog\.search-dialog\[open\]\{display:flex;flex-direction:column;[^}]*animation:search-dialog-in 150ms cubic-bezier\(\.2,\.8,\.2,1\)/);
   assert.match(stylesCss, /#searchDialog\.search-dialog\.is-closing\{pointer-events:none;animation:search-dialog-out \.16s/);
   assert.match(stylesCss, /#searchDialog\.search-dialog\[open\]::backdrop\{[^}]*animation:search-backdrop-in/);
   assert.match(stylesCss, /#searchDialog\.search-dialog\.is-closing::backdrop\{pointer-events:none;animation:search-backdrop-out/);

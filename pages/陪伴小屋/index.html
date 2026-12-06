@@ -63,7 +63,7 @@
       root.dataset.roomBootGif=choices[Math.floor(Math.random()*choices.length)];
     })();
   </script>
-  <link rel="stylesheet" href="bundle.css?v=f9c0bf7afe4c6879">
+  <link rel="stylesheet" href="bundle.css?v=ef28ec09a8597d83">
 
 
 
@@ -116,11 +116,11 @@
     <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
     <script defer src="home-sidebar.js?v=099718eb237a"></script>
     <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
-    <script defer src="product-page.js?v=2558428a349a"></script>
+    <script defer src="product-page.js?v=06726fcaba1d"></script>
     <script defer src="confirmation-dialog.js?v=29af9be97cf0"></script>
     <script defer src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script>
     <script defer src="native-extension-management.js?v=764074f5c068"></script>
-    <script defer src="native-extension-panel.js?v=61137878a8ee"></script>
+    <script defer src="native-extension-panel.js?v=4e18a4048e6c"></script>
     <script defer src="self-relationship.js?v=935faac0d205"></script>
     <script defer src="home-environment.js?v=cc65be224d3c"></script>
     <script defer src="memory-companion-hint.js?v=ae7c3f32f945"></script>
@@ -130,7 +130,7 @@
     <script defer src="setup-guide.js?v=93a647e3a417"></script>
     <script defer src="semantic-page.js?v=fdc33a3af2e1"></script>
     <script defer src="perception-page.js?v=a5e6bb3d7961"></script>
-    <script defer src="perception-native-page.js?v=43819beaa915"></script>
+    <script defer src="perception-native-page.js?v=62192ae73208"></script>
 <script defer src="huawei-health-page.js?v=919a51313782"></script>
     <script defer src="weather-source-page.js?v=052277f1c355"></script>
     <script defer src="perception-overview.js?v=794cb7da41cc"></script>
@@ -146,9 +146,9 @@
          顶层函数还不存在，mountStage 里的两处回调因此必须惰性解析（见
          app.js 的注释）。tests/test_voxel_mount_callbacks.cjs 守住这个顺序。 -->
     <script defer src="phone-setup.js?v=a521f3a97fe7"></script>
-    <script defer src="search-engine.js?v=5b04a727956a"></script>
+    <script defer src="search-engine.js?v=72dfe99711f6"></script>
     <script defer src="layers-page.js?v=11cf048c2438"></script>
-    <script defer src="app.js?v=bdf66eecd4b8"></script>
+    <script defer src="app.js?v=163beb50ed7f"></script>
     <script defer src="role-card.js?v=3c44c5e777c7"></script>
     <script defer src="room-editor.js?v=45f085ac1b99"></script>
     <script defer src="memory-page.js?v=457d3902fb86"></script>
@@ -165,7 +165,7 @@
     <script defer src="calendar-editor.js?v=dd4f5937abfd"></script>
     <script defer src="state-editor.js?v=e0dbe3534252"></script>
     <script defer src="state-page.js?v=355241b3be0a"></script>
-    <script defer src="reply-page.js?v=b43d05177b12"></script>
+    <script defer src="reply-page.js?v=23b5d12f9756"></script>
     <script defer src="host-options-page.js?v=d66bb8e374d1"></script>
     <script defer src="workbench-page.js?v=151518aaba1d"></script>
     <script defer src="memory-settings-section.js?v=d9186484f84c"></script>
@@ -173,19 +173,19 @@
     <script defer src="output-page.js?v=e8a21d7503da"></script>
     <script defer src="role-profile-draft.js?v=b491ff10e896"></script>
     <script defer src="role-profile-migration.js?v=23c1752f74ee"></script>
-    <script defer src="role-profile-transfer.js?v=2dc0318451ee"></script>
+    <script defer src="role-profile-transfer.js?v=d627e84dfea1"></script>
     <script defer src="laya-control-center.js?v=b0a827112727"></script>
-    <script defer src="decision-page.js?v=c1ecaed6202a"></script>
+    <script defer src="decision-page.js?v=c9692363571b"></script>
     <script defer src="expression-page.js?v=0f7280c7002c"></script>
     <script defer src="pricing-workbench.js?v=5c76c1d09df5"></script>
     <script defer src="quota-currency.js?v=f2d5a4d2dc92"></script>
     <script defer src="quota-workbench.js?v=62311698f04c"></script>
-    <script defer src="models-page.js?v=1728240e62a4"></script>
-    <script defer src="image-materials-page.js?v=04dfa58f3cc2"></script>
-    <script defer src="maintenance-page.js?v=0238f27ccf1b"></script>
+    <script defer src="models-page.js?v=5e1289190bb7"></script>
+    <script defer src="image-materials-page.js?v=d34c31b1b368"></script>
+    <script defer src="maintenance-page.js?v=89d7692b0435"></script>
     <script defer src="reply-diagnostics.js?v=96b326e1bb7c"></script>
     <script defer src="delivery-audit-panel.js?v=e249eeaf56a4"></script>
-    <script defer src="appearance-page.js?v=e64b171da05e"></script>
+    <script defer src="appearance-page.js?v=8bb656fb50c1"></script>
     <script defer src="backup-page.js?v=5b6d9db97791"></script>
     <script defer src="storage-page.js?v=16a629bc23ad"></script>
     <script defer src="tuning-page.js?v=149d21b93e32"></script>
@@ -301,12 +301,12 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=f22cf7054a90"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=df0d897a1751"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=dfbdc9e74756"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=b7b835071da3"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=2531268a0c45"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=ab3e4f3601fd"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=ae9f434dbe50"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=6c1e9dfaf2c9"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=0d57860e352e"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=3ad58b96906a"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=3704a249435f"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=4c82ccabec74"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->
@@ -416,9 +416,9 @@
     <div class="confirmation-actions"><button id="confirmationCancel" class="button small" type="button">取消</button><button id="confirmationAccept" class="button primary small" type="button">确认</button><button id="confirmationSave" class="button primary small" type="button" hidden>保存并切换</button></div>
   </dialog>
   <dialog id="searchDialog" class="search-dialog" aria-label="搜索功能与设置">
-    <div class="search-field"><i data-lucide="search" aria-hidden="true"></i><input id="globalSearch" type="search" placeholder="搜索设置名称、别名、拼音或字段键…" aria-label="搜索功能与设置" aria-controls="searchResults" aria-autocomplete="list" autocomplete="off"><button class="button small search-clear" type="button" data-clear-search aria-label="清除搜索" hidden>清空</button><button class="icon-button" type="button" data-close-search aria-label="关闭搜索"><i data-lucide="x"></i></button></div>
-    <div class="search-controls"><div id="searchScope" class="search-scope" role="group" aria-label="搜索范围"><button type="button" data-search-filter="all" aria-pressed="true">全部<span data-search-filter-count></span></button><button type="button" data-search-filter="settings" aria-pressed="false">配置项<span data-search-filter-count></span></button><button type="button" data-search-filter="pages" aria-pressed="false">页面<span data-search-filter-count></span></button></div><span id="searchCount" class="search-count" role="status" aria-live="polite"></span></div>
-    <div id="searchResults" class="search-results" role="listbox" aria-label="搜索结果"></div><div class="search-hint"><span>↑ ↓ 选择 · Enter 打开</span><span class="search-hint-esc"><kbd>Esc</kbd> 关闭</span></div>
+    <div class="search-field"><i data-lucide="search" aria-hidden="true"></i><input id="globalSearch" type="search" placeholder="搜索设置名称、别名、拼音或字段键…" aria-label="搜索功能与设置" aria-controls="searchResults" aria-autocomplete="list" autocomplete="off"><button class="button small search-clear" type="button" data-clear-search aria-label="清除搜索" hidden>清空</button><button class="icon-button search-close" type="button" data-close-search aria-label="关闭搜索"><i data-lucide="x"></i></button></div>
+    <div class="search-controls"><div id="searchScope" class="search-scope" role="group" aria-label="搜索范围"><button type="button" data-search-filter="all" aria-pressed="true">全部<span data-search-filter-count></span></button><button type="button" data-search-filter="settings" aria-pressed="false">配置项<span data-search-filter-count></span></button><button type="button" data-search-filter="pages" aria-pressed="false">页面<span data-search-filter-count></span></button><button type="button" data-search-filter="actions" aria-pressed="false">快捷操作<span data-search-filter-count></span></button></div><div class="search-status-tools"><span class="search-catalog-sync" data-search-catalog-sync hidden>正在同步完整配置索引…</span><button type="button" class="search-inline-undo" data-search-inline-undo hidden>撤销上次切换</button><span id="searchCount" class="search-count" role="status" aria-live="polite"></span></div></div>
+    <div id="searchResults" class="search-results" role="listbox" aria-label="搜索结果"></div><div class="search-hint"><span class="search-hint-keys"><span class="search-hint-item"><kbd>↑</kbd><kbd>↓</kbd> 选择</span><span class="search-hint-sep" aria-hidden="true">·</span><span class="search-hint-item"><kbd>Enter</kbd> 打开</span><span class="search-hint-sep search-hint-extra" aria-hidden="true">·</span><span class="search-hint-item search-hint-extra"><kbd>Alt+Enter</kbd> 直切</span><span class="search-hint-sep search-hint-extra" aria-hidden="true">·</span><span class="search-hint-item search-hint-extra"><kbd>Tab</kbd> 切范围</span></span><span class="search-hint-esc" title="Tab 切范围 · Alt+Enter 直改显示偏好 · Esc 清空或关闭"><kbd>Esc</kbd> 关闭</span></div>
   </dialog>
   <dialog id="navigationDialog" class="navigation-dialog" aria-labelledby="navigationTitle">
     <header class="navigation-dialog-head"><h1 id="navigationTitle">全部功能</h1><button class="icon-button" data-close-navigation aria-label="关闭导航"><i data-lucide="x"></i></button></header>
