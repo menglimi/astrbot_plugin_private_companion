@@ -8,6 +8,7 @@ the same text instead of three drifting copies.
 from dataclasses import dataclass
 
 from . import background_rules as background
+from .dual_zone import LOCKED_PROTOCOLS
 
 
 DRAMA_DIRECTION = (
@@ -141,9 +142,14 @@ class SystemPromptEntry:
     risk: str
     default: str
     can_disable: bool = False
+    locked_protocol: str = ""
+
+    @property
+    def is_dual_zone(self) -> bool:
+        return bool(self.locked_protocol)
 
 
-ENTRIES = (
+_BASE_ENTRIES = (
     SystemPromptEntry(
         "voice_rules", "语音标签规则", "语音规则",
         "规定 <pc_tts> 标签内外怎么写：标签内是朗读原文，标签外是可见文字，以及代码、链接和纯文字要求的处理。",
@@ -325,5 +331,18 @@ ENTRIES = (
     ),
 )
 
+ENTRIES = tuple(
+    SystemPromptEntry(
+        entry.key,
+        entry.label,
+        entry.group,
+        entry.description,
+        entry.risk,
+        entry.default,
+        can_disable=entry.can_disable,
+        locked_protocol=LOCKED_PROTOCOLS.get(entry.key, ""),
+    )
+    for entry in _BASE_ENTRIES
+)
 ENTRY_BY_KEY = {entry.key: entry for entry in ENTRIES}
 FIELD_DEFAULTS = {entry.key: entry.default for entry in ENTRIES}

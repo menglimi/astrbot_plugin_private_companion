@@ -78,3 +78,15 @@ class SystemPromptContext:
             elif state == PROMPT_STATE_DISABLED:
                 result[key] = ""
         return result
+
+    def compose(self, context, key: str) -> str:
+        """Return Zone 1 (role override or default) paired with tamper-proof Zone 2 protocol."""
+        from .dual_zone import compose_dual_zone_prompt
+
+        states = self.prompt_states(context)
+        state, text = states[key]
+        if state == PROMPT_STATE_DISABLED:
+            return compose_dual_zone_prompt(key, "", disabled=True)
+        if state == PROMPT_STATE_CUSTOM:
+            return compose_dual_zone_prompt(key, text, disabled=False)
+        return compose_dual_zone_prompt(key, None, disabled=False)

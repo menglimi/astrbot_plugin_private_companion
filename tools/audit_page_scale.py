@@ -87,7 +87,9 @@ MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page
             # 投递状态审计账本全部使用尺度与主题语义令牌。
             "delivery-audit-panel.css",
             # 关怀与学习策略页全部使用尺度与主题语义令牌。
-            "care.css", "learning-policy.css")
+            "care.css", "learning-policy.css",
+            # 双区系统提示词保护框与灵性对比沙盒全部使用尺度与主题语义令牌。
+            "soul-sandbox-panel.css")
 # 仍在使用自有尺度的页面：只统计，不判定（逐步迁移）。
 # 2026-10-02：`shell.css` 迁入后这里是空的——`pages/陪伴小屋/*.css` 全部走尺度令牌。
 #

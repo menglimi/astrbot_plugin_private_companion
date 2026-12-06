@@ -111,7 +111,11 @@ window.CompanionProduct = (() => {
     configuration_storage_unavailable:"配置存储暂时不可用，这次没有写入；请稍后重新保存。",
     /* 投递状态审计账本错误码中文化。 */
     delivery_audit_request_invalid:"投递审计筛选参数无效，请重置条件后再试。",
-    delivery_audit_unavailable:"投递审计账本暂不可用，请稍后刷新重试。"};
+    delivery_audit_unavailable:"投递审计账本暂不可用，请稍后刷新重试。",
+    /* 灵性提示词对比沙盒错误码中文化。 */
+    soul_sandbox_request_invalid:"提示词沙盒对比参数无效，请核对所选场景或候选文本后重试。",
+    soul_sandbox_history_unavailable:"请从插件已管理的窗口里选择一条对话。",
+    soul_sandbox_compare_failed:"提示词对比组装失败，请稍后重试。"};
   /* 主题六套，按明暗分两组，每套对应小屋的一个时段或陈设风格。
      色值不在这里写——tokens.css 是唯一色源，这里只有名字与分组。
      色卡预览靠给元素套上 data-theme 真实渲染，而不是各写一份色值副本
