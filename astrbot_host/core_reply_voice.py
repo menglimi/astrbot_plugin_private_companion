@@ -991,7 +991,9 @@ async def _synthesize_chunks(
             errors=[type(error).__name__ for error in errors],
         )
     if not records:
-        raise errors[0]
+        if errors:
+            raise errors[0]
+        return [], last_language
     if errors:
         logger.warning(
             "[CompanionV2] 多块语音合成部分失败，已交付成功分块 succeeded=%d/%d failed=%d errors=%s",
@@ -1518,10 +1520,17 @@ async def prepare_core_reply_voice_message(
         if claim is not None:
             delivery.release(claim, claim["part_id"])
         return cleaned_message
-    note["state"] = "ready"
     failed_chunks = int(chunk_report.get("failed", 0))
     if failed_chunks:
         note["failed_chunks"] = failed_chunks
+    if not records:
+        note["state"] = "synthesis_failed"
+        logger.warning("[CompanionV2] 核心回复 TTS 未产出有效语音，降级为文字 event_ref=%s failed_chunks=%s",
+                       prepared.get("event_ref", "unknown"), failed_chunks)
+        if claim is not None:
+            delivery.release(claim, claim["part_id"])
+        return cleaned_message
+    note["state"] = "ready"
     if isinstance(core, dict) and claim is not None:
         core["_voice_reply_pending_claim"] = (delivery, claim)
     hide_text, hide_reason = _should_hide_text(
@@ -1725,10 +1734,21 @@ async def synthesize_deferred_whole_voice(
             delivery.release(claim, claim["part_id"])
         return None
 
-    note["state"] = "ready"
     failed_chunks = int(chunk_report.get("failed", 0))
     if failed_chunks:
         note["failed_chunks"] = failed_chunks
+    if not records:
+        note["state"] = "synthesis_failed"
+        logger.warning(
+            "[CompanionV2] 核心回复异步整轮 TTS 未产出有效语音 event_ref=%s failed_chunks=%s",
+            prepared.get("event_ref", "unknown"),
+            failed_chunks,
+        )
+        if claim is not None:
+            delivery.release(claim, claim["part_id"])
+        return None
+
+    note["state"] = "ready"
     if isinstance(core, dict) and claim is not None:
         core["_voice_reply_pending_claim"] = (delivery, claim)
     logger.info("[CompanionV2] 核心回复异步整轮 TTS 已合成 event_ref=%s language=%s chars=%s chunks=%s",

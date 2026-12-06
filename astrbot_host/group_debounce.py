@@ -10,9 +10,11 @@ import logging
 from math import isfinite
 from typing import Any
 
+from companion_v2.conversation.group_questions import question_signal
+from companion_v2.conversation.group_timing import clean_group_text
 from companion_v2.conversation.private_debounce import MAX_MERGED_CHARS, Policy, merge_texts
 
-from .private_debounce import PrivateDebounce
+from .private_debounce import PrivateDebounce, Reservation
 
 
 logger = logging.getLogger(__name__)
@@ -39,10 +41,11 @@ class GroupHighIntensityQueueConfig:
     """Opt-in high-intensity burst debounce queue for fast-moving group chats.
 
     Defaults to ``merge_scope="speaker"`` so different members never share a
-    debounce bucket. Even when ``merge_scope="group"`` is explicitly opted into,
-    speaker sovereignty is strictly preserved: non-owner utterances are never
-    merged into the final speaker's ``event.message_str`` or granted the final
-    speaker's privileges.
+    debounce bucket. ``merge_scope="group"`` is intended only for extreme
+    burst-spam groups; even when explicitly opted into, speaker sovereignty is
+    strictly preserved (non-owner utterances never overwrite the owner's
+    ``event.message_str`` or inherit privileges) and higher-priority /
+    substantive question owners cannot be preempted by low-signal noise.
     """
 
     enabled: bool = False
@@ -262,6 +265,7 @@ class GroupDebounce(PrivateDebounce):
         self._saturated: set[str] = set()
         self._group_activity: dict[str, deque[float]] = {}
         self._observed_for_reserve: dict[tuple[str, str], float] = {}
+        self._burst_owner_priority: dict[str, tuple[int, int]] = {}
 
     @property
     def high_intensity_config(self) -> GroupHighIntensityQueueConfig:
@@ -299,10 +303,46 @@ class GroupDebounce(PrivateDebounce):
             self._observed_for_reserve.pop(key, None)
         self._evict_lru(self._observed_for_reserve, MAX_OBSERVED_RESERVE_KEYS)
 
+    @staticmethod
+    def _observed_token(
+        *,
+        observed_token: str = "",
+        event_id: str = "",
+        event: Any = None,
+    ) -> str:
+        """Build an explicit per-event dedup token (never collapsing to sender_id)."""
+        explicit = str(observed_token or "").strip()
+        if explicit:
+            return f"tok:{explicit}"
+        eid = str(event_id or "").strip()
+        if eid:
+            return f"eid:{eid}"
+        if event is not None:
+            msg_id = _event_message_id(event)
+            if msg_id:
+                return f"eid:{msg_id}"
+            return f"obj:{id(event)}"
+        return ""
+
+    @staticmethod
+    def _burst_entry_priority(text: str, *, priority: int = 0) -> tuple[int, int]:
+        """Rank group burst entries so low-signal noise cannot preempt a valid question."""
+        explicit = int(priority or 0)
+        body = clean_group_text(str(text or ""))
+        if not body:
+            return (explicit, 0)
+        q_score = int(question_signal(body).get("score", 0) or 0)
+        if q_score > 0:
+            return (explicit, q_score)
+        if len(body) >= 4 and ("?" in body or "？" in body or body.endswith(("吗", "呢"))):
+            return (explicit, 40)
+        return (explicit, 0)
+
     def _release_key_if_inactive(self, key: str) -> None:
         pending = self._pending.get(key)
         if pending is None or pending.state in _TERMINAL_STATES:
             self._saturated.discard(key)
+            self._burst_owner_priority.pop(key, None)
             target_id, _, sender_id = key.rpartition("\x00")
             if self._active_senders.get(target_id) == sender_id:
                 self._active_senders.pop(target_id, None)
@@ -339,11 +379,32 @@ class GroupDebounce(PrivateDebounce):
             and self.recent_group_rate(target_id) >= self._high_intensity.burst_rate_threshold
         )
 
-    def observe(self, target_id, sender_id, *, eligible, event_id: str = ""):
+    def _remember_observed(self, target_id: str, obs_token: str, now: float) -> None:
+        if not target_id or not obs_token:
+            return
+        pair = (target_id, obs_token)
+        self._observed_for_reserve.pop(pair, None)
+        self._observed_for_reserve[pair] = now
+        self._evict_lru(self._observed_for_reserve, MAX_OBSERVED_RESERVE_KEYS)
+
+    def observe(
+        self,
+        target_id,
+        sender_id,
+        *,
+        eligible,
+        event_id: str = "",
+        event: Any = None,
+        observed_token: str = "",
+    ):
         """An intervening member or non-text event ends the prior text window."""
         now = self._clock()
         self._prune_observed(now)
-        obs_token = str(event_id or sender_id or "")
+        obs_token = self._observed_token(
+            observed_token=observed_token,
+            event_id=event_id,
+            event=event,
+        )
         burst_active = False
         if target_id and self._high_intensity.enabled:
             self._record_group_activity(target_id)
@@ -358,11 +419,11 @@ class GroupDebounce(PrivateDebounce):
                         self._observed_for_reserve.pop((target_id, obs_token), None)
                     self.flush(self._burst_group_key(target_id))
                 elif sender_id and obs_token:
-                    self._observed_for_reserve[(target_id, obs_token)] = now
+                    self._remember_observed(target_id, obs_token, now)
                 return
         if target_id:
             if eligible and sender_id and obs_token:
-                self._observed_for_reserve[(target_id, obs_token)] = now
+                self._remember_observed(target_id, obs_token, now)
             elif obs_token:
                 self._observed_for_reserve.pop((target_id, obs_token), None)
         previous = self._active_senders.get(target_id)
@@ -375,18 +436,43 @@ class GroupDebounce(PrivateDebounce):
         if eligible and sender_id:
             self._touch_active_sender(target_id, sender_id)
 
-    def reserve_group(self, target_id, sender_id, event, text, *, event_id: str = ""):
+    def reserve_group(
+        self,
+        target_id,
+        sender_id,
+        event,
+        text,
+        *,
+        event_id: str = "",
+        observed_token: str = "",
+        priority: int = 0,
+    ):
         if not target_id or not sender_id:
             return None
         now = self._clock()
-        obs_token = str(event_id or _event_message_id(event) or sender_id)
-        prior_seen = self._observed_for_reserve.pop((target_id, obs_token), None)
-        if prior_seen is None and obs_token != sender_id:
-            prior_seen = self._observed_for_reserve.pop((target_id, sender_id), None)
-        already_observed = prior_seen is not None and 0.0 <= (now - prior_seen) <= 0.05
+        self._prune_observed(now)
+        obs_token = self._observed_token(
+            observed_token=observed_token,
+            event_id=event_id,
+            event=event,
+        )
+        prior_seen = self._observed_for_reserve.pop((target_id, obs_token), None) if obs_token else None
+        if prior_seen is None and event is not None:
+            obj_token = f"obj:{id(event)}"
+            if obj_token != obs_token:
+                prior_seen = self._observed_for_reserve.pop((target_id, obj_token), None)
+        already_observed = prior_seen is not None and 0.0 <= (now - prior_seen) <= OBSERVED_RESERVE_TTL_SECONDS
         if not already_observed:
-            self.observe(target_id, sender_id, eligible=True, event_id=obs_token)
-            self._observed_for_reserve.pop((target_id, obs_token), None)
+            self.observe(
+                target_id,
+                sender_id,
+                eligible=True,
+                event_id=event_id,
+                event=event,
+                observed_token=observed_token,
+            )
+            if obs_token:
+                self._observed_for_reserve.pop((target_id, obs_token), None)
         burst_active = self.is_high_intensity(target_id)
         use_group_burst_queue = burst_active and self._high_intensity.merge_scope == "group"
         key = self._burst_group_key(target_id) if use_group_burst_queue else self._group_key(target_id, sender_id)
@@ -396,6 +482,7 @@ class GroupDebounce(PrivateDebounce):
         pending = self._pending.get(key)
         if pending is None or pending.state in _TERMINAL_STATES:
             self._saturated.discard(key)
+            self._burst_owner_priority.pop(key, None)
         if key in self._saturated:
             return None
         if pending is not None and pending.force_ready:
@@ -406,6 +493,46 @@ class GroupDebounce(PrivateDebounce):
             self._saturated.add(key)
             self.flush(key)
             return None
+        if use_group_burst_queue:
+            incoming_priority = self._burst_entry_priority(text, priority=priority)
+            if pending is not None and pending.state == "active":
+                owner_sender = event_sender_id(pending.owner)
+                current_priority = self._burst_owner_priority.get(key)
+                if current_priority is None:
+                    current_priority = max(
+                        (
+                            self._burst_entry_priority(item[1])
+                            for item in pending.entries
+                            if item[0] is pending.owner or (owner_sender and event_sender_id(item[0]) == owner_sender)
+                        ),
+                        default=(0, 0),
+                    )
+                if owner_sender and owner_sender == sender_id:
+                    reservation = self.reserve(key, event, text)
+                    if reservation is None:
+                        self._release_key_if_inactive(key)
+                        return None
+                    self._burst_owner_priority[key] = max(current_priority, incoming_priority)
+                    reservation.pending.policy = self._high_intensity.burst_policy()
+                    return reservation
+                if incoming_priority < current_priority:
+                    if self._closed or (self.policy is not None and not self.policy.enabled):
+                        return None
+                    # Preserve the higher-priority / substantive question owner in the burst
+                    # bucket so low-signal noise (e.g. "6") is folded as read-only peer context
+                    # instead of superseding the question and getting rejected at admission.
+                    self._sequence += 1
+                    peer_ticket = self._sequence
+                    pending.entries.append((event, text, getattr(event, "created_at", None)))
+                    pending.tickets.append(peer_ticket)
+                    return Reservation(pending, peer_ticket)
+            reservation = self.reserve(key, event, text)
+            if reservation is None:
+                self._release_key_if_inactive(key)
+                return None
+            self._burst_owner_priority[key] = incoming_priority
+            reservation.pending.policy = self._high_intensity.burst_policy()
+            return reservation
         reservation = self.reserve(key, event, text)
         if reservation is None:
             self._release_key_if_inactive(key)
@@ -491,4 +618,5 @@ class GroupDebounce(PrivateDebounce):
         self._saturated.clear()
         self._group_activity.clear()
         self._observed_for_reserve.clear()
+        self._burst_owner_priority.clear()
         await super().close()
